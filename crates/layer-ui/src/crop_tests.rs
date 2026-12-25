@@ -337,10 +337,10 @@ fn straighten_levels_a_drawn_line_and_applies_one_resampling_step_on_locked_laye
     locked.locked = true;
     s.layer_edit(layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(locked)).unwrap())).unwrap();
     rectangle_selection(&mut s, [100., 100., 300., 250.]);
-    let ruler = layer_core::Ruler {
-        id: layer_core::authored::PortableId::random(),
-        geometry: layer_core::RulerGeometry::Straight { start: Point { x: 10., y: 20. }, end: Point { x: 400., y: 50. } },
-    };
+    let ruler = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Straight { start: Point { x: 10., y: 20. }, end: Point { x: 400., y: 50. } },
+    );
     s.layer_edit(s.engine.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
     s.frame(2, 2).unwrap();
     let history = s.engine.document().clone();
@@ -425,11 +425,8 @@ fn straighten_image_to_guide_opens_a_level_crop_from_the_guide_bar() {
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Crop));
     invoke(&mut s, CommandId::CancelTransform);
     let id = layer_core::authored::PortableId::random();
-    s.layer_edit(s.engine.document().ruler_edit(vec![layer_core::Ruler {
-        id,
-        geometry: layer_core::RulerGeometry::Radial { center: Point { x: 10., y: 10. } },
-    }]).unwrap())
-    .unwrap();
+    let radial = layer_core::Ruler::new(id, layer_core::RulerGeometry::Radial { center: Point { x: 10., y: 10. } });
+    s.layer_edit(s.engine.document().ruler_edit(vec![radial]).unwrap()).unwrap();
     s.rulers.selected = Some(id);
     assert_eq!(s.command_disabled_reason(CommandId::StraightenToGuide).as_deref(), Some("Select a straight guide first"));
 }

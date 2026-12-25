@@ -20,6 +20,8 @@ pub(crate) const FLAG_DIRECT_SEPARATE: u32 = 1024;
 pub(crate) const FLAG_ALPHA_LOCKED: u32 = 2048;
 pub(crate) const FLAG_FRACTIONAL_CEILING: u32 = 4096;
 
+const JOINS_CONTACT: u32 = 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompactDab {
@@ -155,12 +157,24 @@ pub(crate) struct WetPickupUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct WetDepositDabs {
-    pub dabs: [CompactDab; 4],
-    pub extras: [DabExtra; 4],
-    pub fresh_paint: [[f32; 4]; 4],
+pub(crate) struct WetPlot {
+    pub dab: CompactDab,
+    pub extra: DabExtra,
+    pub fresh: [f32; 4],
+}
+
+impl WetPlot {
+    pub(crate) const EMPTY: Self = Self {
+        dab: CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }, extra: DabExtra::EMPTY, fresh: [0.0; 4],
+    };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WetDepositUniform {
     pub second: [f32; 4],
     pub second_lod: [f32; 4],
+    pub plots: [WetPlot; layer_render::MAX_WET_STAMP_PLOTS],
 }
 
 const AVERAGE_STEP_DIAMETERS: f32 = 0.15;
@@ -320,7 +334,7 @@ unsafe impl PodBytes for PreviewParams {}
 unsafe impl PodBytes for PreviewDab {}
 unsafe impl PodBytes for WetPickupUniform {}
 unsafe impl PodBytes for WetPickupDab {}
-unsafe impl PodBytes for WetDepositDabs {}
+unsafe impl PodBytes for WetDepositUniform {}
 
 pub(crate) fn as_bytes<T: PodBytes>(slice: &[T]) -> &[u8] {
     unsafe {
@@ -706,7 +720,8 @@ pub(crate) struct BinnedBatch {
     pub tile_size: u32,
     pub jobs: Vec<TileJob>,
     pub dabs: Vec<CompactDab>,
-    pub first_encoded: [CompactDab; 4],
+    pub encoded: Vec<CompactDab>,
+    pub sources: Vec<u32>,
     pub extras: Vec<DabExtra>,
     pub radii: Vec<[f32; 2]>,
     pub touched_slots: Vec<[u32; 2]>,
@@ -951,15 +966,16 @@ pub(crate) fn filter_active_dabs<'a>(
     extent: [u32; 2],
 ) -> std::borrow::Cow<'a, [Dab]> {
     let rule = style.rendering.accumulation;
-    let ok = |d: &Dab| {
+    let ok = |contact: &&[Dab]| contact.iter().any(|d| {
         !d.is_second_tip()
             && dab_is_fed(rule, d)
             && layer_render::stamp_dab_full_pixel_bounds(d, style, extent, 0).is_some()
-    };
-    if dabs.iter().all(ok) {
+    });
+    let contacts = dabs.chunks(style.copies());
+    if contacts.clone().all(|contact| ok(&contact)) {
         std::borrow::Cow::Borrowed(dabs)
     } else {
-        std::borrow::Cow::Owned(dabs.iter().filter(|d| ok(d)).cloned().collect())
+        std::borrow::Cow::Owned(contacts.filter(ok).flatten().copied().collect())
     }
 }
 
@@ -1085,13 +1101,16 @@ pub(crate) fn bin_dabs_shifted(
     let touches_clip = |(x0, y0, x1, y1): (u32, u32, u32, u32)| {
         x0 / tile_size < cx1 && x1.div_ceil(tile_size) > cx0 && y0 / tile_size < cy1 && y1.div_ceil(tile_size) > cy0
     };
+    let copies = style.copies();
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
+    let mut sources = Vec::with_capacity(dabs.len());
     for (raw_idx, dab) in dabs.iter().enumerate() {
         if !dab_is_fed(rule, dab) { continue; }
         if layer_render::stamp_dab_full_pixel_bounds(dab, style, extent, display_shift).is_some_and(touches_clip) {
             let b = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift);
-            let hit_id = first_stroke_dab.saturating_add(raw_idx as u64 + 1).min(u64::from(u32::MAX)) as u32;
+            let hit_id = first_stroke_dab.saturating_add((raw_idx / copies) as u64 + 1).min(u64::from(u32::MAX)) as u32;
             active_with_bounds.push((*dab, b, hit_id));
+            sources.push(raw_idx as u32);
         }
     }
     let packing_set: Vec<Dab> = match edit_stream {
@@ -1110,6 +1129,7 @@ pub(crate) fn bin_dabs_shifted(
     let mut extras = Vec::with_capacity(if has_extra { active_with_bounds.len() } else { 1 });
     let mut radii = Vec::with_capacity(active_with_bounds.len());
     let mut bounds = Vec::with_capacity(active_with_bounds.len());
+    let turns: Vec<_> = style.symmetry.filter(|_| copies > 1).into_iter().flat_map(|symmetry| symmetry.guide.copies()).collect();
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let grain_scale = stroke_scale.unwrap_or([inv_scale, inv_scale]);
@@ -1143,6 +1163,10 @@ pub(crate) fn bin_dabs_shifted(
                 style, dab, grain_tile, grain_axes, grain_extent, display_shift, grain_scale, [1.0, 1.0],
                 grain_placement, is_contact, relief, false,
             );
+            let turn = turns.get(sources[encoded.len()] as usize % copies);
+            let [a, b, c, d] = grain_xform;
+            let [[a, b], [c, d]] = [[a, b], [c, d]].map(|row| turn.map_or(row, |copy| copy.vector(row)));
+            let grain_xform = [a, b, c, d];
             let extra_idx = extras.len() as u32;
             let (fade, post) = if style.ordered_stamp {
                 let (gk, post) = ordered_post_params(dab, analytic, signed_radii[1].abs());
@@ -1270,24 +1294,27 @@ pub(crate) fn bin_dabs_shifted(
         };
         total_intersections
     ];
+    let mut tile_contacts: IdMap<[u32; 2], u32> = IdMap::default();
     for (idx, dab) in encoded.iter().enumerate() {
         for tile in tiles(idx) {
+            let mut dab = *dab;
+            if copies > 1 {
+                let contact = sources[idx] / copies as u32;
+                let joins = tile_contacts.insert(tile, contact) == Some(contact);
+                dab.ay_packed[0] = dab.ay_packed[0] & !JOINS_CONTACT | if joins { JOINS_CONTACT } else { 0 };
+            }
             let pos = tile_cursors.get_mut(&tile).unwrap();
-            compact_stream[*pos as usize] = *dab;
+            compact_stream[*pos as usize] = dab;
             *pos += 1;
         }
-    }
-
-    let mut first_encoded = [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4];
-    for (slot, dab) in first_encoded.iter_mut().zip(&encoded) {
-        *slot = *dab;
     }
 
     BinnedBatch {
         tile_size,
         jobs: Vec::with_capacity(sub_tiles.len()),
         dabs: compact_stream,
-        first_encoded,
+        encoded,
+        sources,
         extras,
         radii,
         touched_slots,

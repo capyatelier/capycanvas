@@ -580,6 +580,7 @@ pub(super) struct LayerInteraction {
     pub clipboard_mask: Option<(CoverageSnapshot, [i64; 2])>,
     pub path: Vec<Point>,
     pub fill_texture: Option<layer_core::FillTexture>,
+    pub symmetry: Option<layer_core::Symmetry>,
     original: Option<(OccurrenceHandle, Occurrence)>,
     visibility_sweep: Option<VisibilitySweep>,
     pub changed: bool,
@@ -1460,7 +1461,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return self.begin_crop(None);
                 }
                 if let LayerCanvasTool::Ruler { kind } = tool {
-                    self.rulers.kind = kind;
+                    self.choose_ruler_kind(kind);
                 }
                 if let LayerCanvasTool::Figure { shape, paint } = tool {
                     if shape == FigureShape::Line && paint != FigurePaint::Outline {
@@ -2249,6 +2250,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.layer_interaction.original =
                     (self.layer_interaction.tool == LayerCanvasTool::Move).then(|| (id, layer.clone()));
                 self.layer_interaction.fill_texture = matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::Gradient { .. }).then(|| self.capture_fill_texture());
+                self.layer_interaction.symmetry = self.working_symmetry();
                 self.layer_interaction.path.push(p);
             }
             PenPhase::Move | PenPhase::Up => {
@@ -2331,7 +2333,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                             } else if let Some(layer) = self.vector_figure_layer() {
                                 self.lasso_fill_path(layer, &selection)?;
                             } else {
-                                self.fill_selection(selection)?;
+                                let symmetry = self.layer_interaction.symmetry;
+                                self.fill_selection(match symmetry { Some(guide) => selection.repeated(guide), None => selection })?;
                             }
                         }
                     }
@@ -2556,11 +2559,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.tool,
             LayerCanvasTool::Select | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. }
         ) {
-            path(
-                &self.layer_interaction.path,
-                false,
-                layer_core::Affine::IDENTITY,
-            );
+            let symmetry = self.layer_interaction.symmetry.filter(|_| self.layer_interaction.tool == LayerCanvasTool::LassoFill);
+            for copy in layer_core::SymmetryCopy::all(symmetry) { path(&self.layer_interaction.path, false, copy.affine()); }
         }
         let outline = self.selection_outline();
         if !outline.is_empty() {
@@ -2572,11 +2572,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .engine
                 .document()
                 .working.occurrence.map(|id| layer_core::offsets::point(self.engine.document().layer_offset(id))).unwrap_or_default();
-            path(
-                &guide,
-                figure.shape != FigureShape::Line,
-                layer_core::Affine::translation(offset),
-            );
+            for copy in layer_core::SymmetryCopy::all(figure.symmetry) {
+                path(&guide, figure.shape != FigureShape::Line, copy.affine().then(layer_core::Affine::translation(offset)));
+            }
         }
         if let LayerCanvasTool::Gradient { shape } = self.layer_interaction.tool
             && let Some(&start) = self.layer_interaction.path.first()

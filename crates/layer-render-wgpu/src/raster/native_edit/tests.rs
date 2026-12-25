@@ -385,11 +385,11 @@ fn native_extended_fill_gradient_and_figure_pixels_survive_history_and_save() {
             }
             kinds.push(RasterOperationKind::Figure(Figure {
                 shape: FigureShape::Rectangle, paint: FigurePaint::Fill,
-                start, end, width: 4., colors, alpha_locked: false, erase: false,
+                start, end, width: 4., colors, alpha_locked: false, erase: false, symmetry: None,
             }));
             kinds.push(RasterOperationKind::Figure(Figure {
                 shape: FigureShape::Rectangle, paint: FigurePaint::Both,
-                start, end, width: 4., colors, alpha_locked: false, erase: false,
+                start, end, width: 4., colors, alpha_locked: false, erase: false, symmetry: None,
             }));
             for kind in kinds {
                 live.append_raster_operation(id, RasterOperation {

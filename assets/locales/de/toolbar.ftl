@@ -49,3 +49,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } Ebenen
     }
 toolbar-edit-shape = Form bearbeiten
+toolbar-snap-objects = Objekte einrasten

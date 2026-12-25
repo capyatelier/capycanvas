@@ -24,6 +24,10 @@ struct BlendContact {
     trace: vec2<f32>,
     seed: u32,
     salt: u32,
+    source: vec2<f32>,
+    copy: u32,
+    turn: f32,
+    side: f32,
 }
 
 struct Blended {
@@ -101,33 +105,35 @@ fn lane_pull(world: vec2<f32>, dab: Dab, diameter: f32) -> f32 {
     if BLENDER != BLEND_BRISTLE && BLENDER != BLEND_KNIFE { return 1.0; }
     let moved = length(dab.motion);
     if moved <= 0.000001 { return 1.0; }
-    let lateral = dot(world - dab.center, vec2<f32>(-dab.motion.y, dab.motion.x) / moved) / diameter;
+    let lateral = contact_side(dab) * dot(world - dab.center, vec2<f32>(-dab.motion.y, dab.motion.x) / moved) / diameter;
     let lane = bristle_profile(lateral, max(blender_scale() * 64.0, 1.0), u32(dab.contact.w));
     if BLENDER == BLEND_BRISTLE { return 1.0 - min(blender_character(), 1.0) * 0.75 * lane; }
     return 1.0 - min(blender_character(), 1.0) * 0.35 * lane;
 }
 
-fn blend_contact(world: vec2<f32>, first: u32, count: u32) -> BlendContact {
-    var result = BlendContact(0.0, 0.0, 0.0, 0.0, 0.0, vec2<f32>(1.0, 0.0), world, vec2<f32>(1.0, 0.0), world, 0u, 0u);
+fn blend_contact(world: vec2<f32>, field: vec2<f32>, first: u32, count: u32, copy: u32) -> BlendContact {
+    var result = BlendContact(0.0, 0.0, 0.0, 0.0, 0.0, vec2<f32>(1.0, 0.0), world, vec2<f32>(1.0, 0.0), world, 0u, 0u,
+        symmetry_source(style.guide, copy, world), copy, symmetry_angle(style.guide, copy), 1.0);
     var motion = vec2<f32>(0.0);
     var swirl = vec2<f32>(0.0);
-    let anchor = dabs[first];
-    result.salt = hash_u32(bitcast<u32>(anchor.center.x) ^ hash_u32(bitcast<u32>(anchor.center.y)));
-    let field = contact_field(world);
+    let anchor = dabs[first].center;
+    result.salt = hash_u32(bitcast<u32>(anchor.x) ^ hash_u32(bitcast<u32>(anchor.y)));
+    result.side = contact_side(dabs[first + copy]);
     var remaining = count;
     loop {
         if remaining == 0u { break; }
-        remaining -= 1u;
-        let dab = dabs[first + remaining];
+        remaining -= contact_copies();
+        let dab = dabs[first + remaining + copy];
         let diameter = max(max(dab.radii.x, dab.radii.y) * 2.0, 0.01);
         let moved = length(dab.motion);
         let coverage = contact_coverage_field(dab, world, field);
         if coverage <= 0.0 { continue; }
-        let strength = coverage * dab.flow;
+        let strength = coverage * abs(dab.flow);
         result.exposure += strength * moved / max(min(dab.radii.x, dab.radii.y) * 2.0, 0.01);
         if result.coverage <= 0.0 {
             result.center = dab.center;
-            result.axis = select(dab.rotation, vec2<f32>(-dab.rotation.y, dab.rotation.x), dab.radii.y > dab.radii.x);
+            let own = dabs[first + remaining].rotation;
+            result.axis = select(own, vec2<f32>(-own.y, own.x), dab.radii.y > dab.radii.x);
             result.seed = u32(dab.contact.w);
         }
         result.coverage = max(result.coverage, coverage);
@@ -137,7 +143,8 @@ fn blend_contact(world: vec2<f32>, first: u32, count: u32) -> BlendContact {
         motion += dab.motion * coverage;
         result.trace -= dab.motion * clamp(dab.material.y, 0.0, 1.0) * strength * lane_pull(world, dab, diameter);
         if BLENDER == BLEND_MARBLING {
-            swirl += curl(result.trace / max(blender_scale() * diameter, 2.0), u32(dab.contact.w)) * moved * blender_character() * strength;
+            let turned = curl(symmetry_source(style.guide, copy, result.trace) / max(blender_scale() * diameter, 2.0), u32(dab.contact.w));
+            swirl += symmetry_turned(style.guide, copy, turned) * moved * blender_character() * strength;
         }
     }
     if BLEND_PAPER && result.coverage > 0.0 {
@@ -224,27 +231,31 @@ fn paint_average() -> PaintAverage {
     return PaintAverage(vec4<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
 }
 
-fn disc_paint(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
+fn disc_paint(center: vec2<f32>, radius: f32, count: u32, rotation: f32, side: f32) -> vec4<f32> {
     var average = paint_average();
     for (var index = 0u; index < count; index += 1u) {
-        paint_average_add(&average, blend_tap(center + vogel(index, count, rotation) * radius), 1.0);
+        paint_average_add(&average, blend_tap(center + vogel(index, count, rotation, side) * radius), 1.0);
     }
     return paint_average_field(average);
 }
 
-fn disc(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
+fn disc(center: vec2<f32>, radius: f32, count: u32, rotation: f32, side: f32) -> vec4<f32> {
     if PIGMENT {
-        return disc_paint(center, radius, count, rotation);
+        return disc_paint(center, radius, count, rotation, side);
     }
     var sum = vec4<f32>(0.0);
     for (var index = 0u; index < count; index += 1u) {
-        sum += blend_tap(center + vogel(index, count, rotation) * radius);
+        sum += blend_tap(center + vogel(index, count, rotation, side) * radius);
     }
     return sum / f32(count);
 }
 
+fn turned_angle(contact: BlendContact, angle: f32) -> f32 {
+    return contact.turn + contact.side * angle;
+}
+
 fn chunk_rotation(contact: BlendContact) -> f32 {
-    return f32(contact.salt & 1023u) * 0.00614;
+    return turned_angle(contact, f32(contact.salt & 1023u) * 0.00614);
 }
 
 fn paper_at(point: vec2<f32>) -> f32 {
@@ -252,13 +263,13 @@ fn paper_at(point: vec2<f32>) -> f32 {
 }
 
 fn texture_field(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> vec4<f32> {
-    let field = disc(contact.trace, blend_radius(contact, BLEND_REACH_LIMIT), BLEND_TAPS, chunk_rotation(contact));
+    let field = disc(contact.trace, blend_radius(contact, BLEND_REACH_LIMIT), BLEND_TAPS, chunk_rotation(contact), contact.side);
     let fine = clamp(blender_scale() * contact.diameter, 1.5, BLEND_REACH_LIMIT / 3.0);
     let center = mix_space_tap(original);
     var local = center;
     var wide = vec4<f32>(0.0);
     for (var index = 0u; index < 6u; index += 1u) {
-        let angle = f32(index) * 1.0471976 + 0.5;
+        let angle = turned_angle(contact, f32(index) * 1.0471976 + 0.5);
         let offset = vec2<f32>(cos(angle), sin(angle)) * fine;
         local += blend_tap(world + offset);
         wide += blend_tap(world + offset * 3.0);
@@ -326,12 +337,12 @@ fn cubic_canvas_sample(position: vec2<f32>) -> vec4<f32> {
     return clamp(sum, low, high);
 }
 
-fn painterly_field(contact: BlendContact, world: vec2<f32>) -> vec4<f32> {
+fn painterly_field(contact: BlendContact) -> vec4<f32> {
     let stretch = 1.0 + blender_character();
     let radius = blend_radius(contact, BLEND_REACH_LIMIT / sqrt(stretch));
     let u = contact.direction * radius * sqrt(stretch);
     let v = vec2<f32>(-contact.direction.y, contact.direction.x) * radius / sqrt(stretch);
-    let rotation = (gradient_noise(world) - 0.5) * 0.4;
+    let rotation = contact.side * (gradient_noise(contact.source) - 0.5) * 0.4;
     var best = vec4<f32>(0.0);
     var best_heading = rotation;
     var lowest = 0.0;
@@ -362,12 +373,12 @@ fn painterly_field(contact: BlendContact, world: vec2<f32>) -> vec4<f32> {
     return paint_average_field(average);
 }
 
-fn crystal_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
+fn crystal_field(contact: BlendContact) -> vec4<f32> {
     let stretch = 1.0 + blender_character();
     let size = clamp(blender_scale() * contact.diameter, 2.0, BLEND_REACH_LIMIT / (2.0 * stretch + 1.0));
     let along = contact.axis;
     let across = vec2<f32>(-along.y, along.x);
-    let local = vec2<f32>(dot(world, along) / stretch, dot(world, across)) / size;
+    let local = vec2<f32>(dot(contact.source, along) / stretch, dot(contact.source, across)) / size;
     let cell = vec2<i32>(floor(local));
     var best = vec2<f32>(0.0);
     var nearest = 1e9;
@@ -383,7 +394,8 @@ fn crystal_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
         }
     }
     let point = best * size;
-    return disc(along * point.x * stretch + across * point.y, min(blender_reach() * contact.diameter, size), 8u, 0.0);
+    let center = symmetry_image(style.guide, contact.copy, along * point.x * stretch + across * point.y);
+    return disc(center, min(blender_reach() * contact.diameter, size), 8u, turned_angle(contact, 0.0), contact.side);
 }
 
 struct Strand {
@@ -425,7 +437,7 @@ fn comb_field(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> v
     let origin = mix_space_tap(original) * brush_selection_at(world);
     if fade <= 0.0 { return origin; }
     let stride = clamp(blender_reach() * contact.diameter, 3.0, 32.0) * 0.5 * (1.0 + start.coherence) / 6.0;
-    let jitter = gradient_noise(world) - 0.5;
+    let jitter = gradient_noise(contact.source) - 0.5;
     let stop = mix(0.45, 0.15, min(blender_character(), 1.0));
     if !PIGMENT {
         var sum = origin;
@@ -485,23 +497,23 @@ fn bristle_blend(near: vec4<f32>, far: vec4<f32>, trace: vec4<f32>) -> vec4<f32>
 }
 
 fn bristle_lane(world: vec2<f32>, contact: BlendContact) -> f32 {
-    let lateral = dot(world - contact.center, vec2<f32>(-contact.direction.y, contact.direction.x)) / max(contact.diameter, 0.01);
+    let lateral = contact.side * dot(world - contact.center, vec2<f32>(-contact.direction.y, contact.direction.x)) / max(contact.diameter, 0.01);
     return min(blender_character(), 1.0) * bristle_profile(lateral, max(blender_scale() * 40.0, 1.0), contact.seed ^ 0x2545f491u);
 }
 
 fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> Blended {
     let amount = blend_amount(contact);
-    let random = hash_unit(vec2<i32>(floor(world)), contact.salt);
+    let random = hash_unit(vec2<i32>(floor(contact.source)), contact.salt);
     let radius = blend_radius(contact, BLEND_REACH_LIMIT);
     switch BLENDER {
         case BLEND_BLUR: {
-            return Blended(disc(world, radius, BLEND_TAPS, chunk_rotation(contact)), amount);
+            return Blended(disc(world, radius, BLEND_TAPS, chunk_rotation(contact), contact.side), amount);
         }
         case BLEND_SHARPEN: {
             return Blended(sharpen_paint(world, original, contact), amount);
         }
         case BLEND_BRISTLE: {
-            let width = vec2<f32>(-contact.direction.y, contact.direction.x) * radius;
+            let width = contact.side * vec2<f32>(-contact.direction.y, contact.direction.x) * radius;
             let field = bristle_blend(blend_tap(contact.trace - width * random), blend_tap(contact.trace + width * (1.0 - random)),
                 blend_sample(contact.trace));
             return Blended(field, amount * (1.0 - 0.6 * bristle_lane(world, contact)));
@@ -510,16 +522,16 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
             return Blended(texture_field(world, original, contact), amount);
         }
         case BLEND_HUE: {
-            return Blended(hue_paint(original, disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact))), amount);
+            return Blended(hue_paint(original, disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact), contact.side)), amount);
         }
         case BLEND_KNIFE: {
             return Blended(mix_space_tap(cubic_canvas_sample(contact.trace)) * brush_selection_at(contact.trace), amount);
         }
         case BLEND_PAINTERLY: {
-            return Blended(painterly_field(contact, world), amount);
+            return Blended(painterly_field(contact), amount);
         }
         case BLEND_CRYSTAL: {
-            return Blended(crystal_field(world, contact), amount);
+            return Blended(crystal_field(contact), amount);
         }
         case BLEND_MARBLING: {
             return Blended(blend_sample(contact.trace), amount);
@@ -528,7 +540,7 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
             return Blended(comb_field(world, original, contact), amount);
         }
         default: {
-            return Blended(disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact)), amount * (1.0 - bristle_lane(world, contact)));
+            return Blended(disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact), contact.side), amount * (1.0 - bristle_lane(world, contact)));
         }
     }
 }
@@ -550,7 +562,18 @@ fn blended_paint(original: vec4<f32>, paint: vec4<f32>, influence: f32) -> vec4<
 
 fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, count: u32) -> MaterialOutput {
     let original = canvas_load(world);
-    let contact = blend_contact(world, first, count);
+    let field = contact_field(world);
+    var contact: BlendContact;
+    if CONTACT_COPIES {
+        var strongest = 0.0;
+        for (var left = page_copies(); left != 0u; left &= left - 1u) {
+            let candidate = blend_contact(world, field, first, count, firstTrailingBit(left));
+            let strength = candidate.exposure / (1.0 + 0.01 * distance(world, candidate.center) / max(candidate.diameter, 0.01));
+            if strength > strongest { strongest = strength; contact = candidate; }
+        }
+    } else {
+        contact = blend_contact(world, field, first, count, 0u);
+    }
     var influence = 0.0;
     var paint = vec4<f32>(0.0);
     if contact.coverage > 0.0 {

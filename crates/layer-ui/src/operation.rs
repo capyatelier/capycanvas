@@ -594,7 +594,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let empty = |s: &Selection| {
             !s.inverted
                 && match &s.shape {
-                    layer_core::SelectionShape::Contours(paths) => paths.is_empty(),
+                    layer_core::SelectionShape::Contours(paths) | layer_core::SelectionShape::Repeated(paths, _) => paths.is_empty(),
                     layer_core::SelectionShape::Pixels(pixels) => {
                         let [x0, y0, x1, y1] = pixels.bounds();
                         x0 >= x1 || y0 >= y1
@@ -1577,7 +1577,7 @@ fn outline_bounds(selection: &Selection, extent: [u32; 2]) -> Rect {
     }
     let mut local = Rect::EMPTY;
     match &selection.shape {
-        layer_core::SelectionShape::Contours(paths) => {
+        layer_core::SelectionShape::Contours(paths) | layer_core::SelectionShape::Repeated(paths, _) => {
             for p in paths.iter().flat_map(|c| c.iter()) {
                 local.include_circle(*p, 0.);
             }

@@ -440,3 +440,7 @@ color-features-export-psd-guides-dropped = { $count ->
     [one] 1 angled guide won’t be saved. Photoshop supports only horizontal and vertical guides.
    *[other] { $count } angled guides won’t be saved. Photoshop supports only horizontal and vertical guides.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+    [one] 1 symmetry guide won’t be saved in the PSD.
+   *[other] { $count } symmetry guides won’t be saved in the PSD.
+}

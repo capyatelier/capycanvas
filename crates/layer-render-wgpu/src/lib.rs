@@ -149,6 +149,8 @@ mod layer_tests;
 #[cfg(test)]
 mod taper_tests;
 #[cfg(test)]
+mod symmetry_tests;
+#[cfg(test)]
 mod delivered_pixel_tests;
 #[cfg(test)]
 mod stroke_start_tests;
@@ -3077,14 +3079,20 @@ impl WgpuRasterizer {
                 }
                 dry_material::prepare_geometry(&batch.style, &mut self.dab_upload[range.clone()]);
                 dry_material::prepare_colors(&batch.style, self.device.working_space(), &mut self.dab_upload[range.clone()]);
+                dry_material::mark_copies(&batch.style, &mut self.dab_upload[range]);
             }
             for (batch, tiles) in packet.dab_batches.iter().zip(batch_tiles) {
                 if !self.reorders_dabs(batch) {continue;}
                 for tile in tiles {
                     if tile.indices.is_empty() || tile.indices.len() == tile.dabs.len() { continue; }
                     let start = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
+                    let copies = batch.style.copies() as u32;
+                    let mut laid = None;
                     for &index in &tile.indices {
-                        let dab=*self.dab_upload.get(index as usize).ok_or(GpuRasterError::InvalidDabRange)?;
+                        let mut dab=*self.dab_upload.get(index as usize).ok_or(GpuRasterError::InvalidDabRange)?;
+                        let contact = Some((index - batch.first_dab) / copies);
+                        if copies > 1 && laid != contact { dab.dab.flow = dab.dab.flow.abs(); }
+                        laid = contact;
                         self.dab_upload.push(dab);
                     }
                     let end = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
@@ -6319,6 +6327,7 @@ impl From<Dab> for DabGpu {
 struct StyleGpu {
     color: [f32; 4],
     canvas_opacity: [f32; 4],
+    guide: [f32; 4],
     grain: [f32; 4],
     flags: [f32; 4],
     edges: [f32; 4],
@@ -6386,6 +6395,7 @@ impl StyleGpu {
         Self {
             color,
             canvas_opacity: [extent[0] as f32, extent[1] as f32, opacity, 0.0],
+            guide: [0.0; 4],
             grain: [0.0; 4],
             flags: [0.0; 4],
             edges: [0.0; 4],
@@ -6446,6 +6456,7 @@ impl StyleGpu {
             relief,
             0.0,
         ];
+        if style.copies() > 1 { result.guide = symmetry_words(style.symmetry.map(|symmetry| symmetry.guide)); }
         result.edges = [
             style.rendering.wet_edge,
             style.rendering.burnt_edge,
@@ -6827,6 +6838,13 @@ fn texture_switch(group: u32, count: usize, function: &str) -> String {
     shader + "default:{return vec4(0.);}}}\n"
 }
 
+fn symmetry_words(guide: Option<layer_core::Symmetry>) -> [f32; 4] {
+    guide.map_or([0.0; 4], |guide| {
+        let sections = f32::from(guide.sections);
+        [guide.center.x, guide.center.y, guide.axis.y.atan2(guide.axis.x), if guide.mode == layer_core::SymmetryMode::Mirror { sections } else { -sections }]
+    })
+}
+
 fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule> {
         let device = device.for_recipe();
         Deferred::new(move || {
@@ -6836,7 +6854,7 @@ fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule
                     include_str!("brush_types.wgsl"), include_str!("advanced_brush.wgsl"),
                     include_str!("brush_math.wgsl"), include_str!("paper_sample.wgsl"),
                     include_str!("contact_field.wgsl"), &dry_material::relief_source(u32::MAX),
-                    include_str!("selection_clip.wgsl"),
+                    include_str!("selection_clip.wgsl"), include_str!("symmetry.wgsl"),
                 ])),
             })
         })
@@ -7315,6 +7333,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             gamma_blend: false,
             native_grain: true,
             grain_ceiling_mapped: false,
+            symmetry: None,
         }
     }
 
@@ -7438,7 +7457,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
         let brush = spans(include_str!("brush_types.wgsl"));
         assert_eq!(brush["Dab"], mem::size_of::<DabGpu>());
         assert_eq!(brush["Style"], mem::size_of::<StyleGpu>());
-        let mask = compose_wgsl(&[include_str!("analytic_coverage.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
+        let mask = compose_wgsl(&[include_str!("analytic_coverage.wgsl"), include_str!("symmetry.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
         assert_eq!(spans(&mask)["Target"], mem::size_of::<TargetGpu>());
     }
 

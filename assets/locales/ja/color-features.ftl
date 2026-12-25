@@ -435,3 +435,6 @@ color-features-export-psd-color-mode = { $layer } は RGB カラーで保存さ�
 color-features-export-psd-guides-dropped = { $count ->
    *[other] 斜めのガイド { $count } 本は保存されません。Photoshop は水平と垂直のガイドのみ対応しています。
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] 対称ガイド { $count } 本は PSD に保存されません。
+}

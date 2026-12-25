@@ -334,14 +334,14 @@ pub(crate) fn paint_tool_controls<'a>(
 }
 
 pub(crate) fn paint_tool_choice_menu<'a>(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, class: layer_ui_kit::CapyMenuButton, label: &str, key: u64,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, class: layer_ui_kit::CapyMenuButton, [label, unset]: [&str; 2], key: u64,
     items: impl Iterator<Item = layer_ui_kit::components::controls::ToolChoiceItem<'a>> + Clone,
 ) {
     use layer_ui_kit::components::controls::ToolChoiceItem;
     use tool_settings::tool_choice_menu;
-    let selected = items.clone().find(|i| i.selected()).or_else(|| items.clone().next());
+    let selected = items.clone().find(|i| i.selected());
     paint_context_menu_button(ctx, rect, class, selected.and_then(ToolChoiceItem::icon),
-        selected.map_or("", ToolChoiceItem::label), key, tool_choice_menu(label, items));
+        selected.map_or(unset, ToolChoiceItem::label), key, tool_choice_menu(label, items));
 }
 
 pub(crate) fn paint_context_menu_button(

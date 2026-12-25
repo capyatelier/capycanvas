@@ -425,9 +425,10 @@ pub struct ShaderBrushKey {
     dry_material: u32,
     blender: Option<destination_material::Blender>,
     reach: dry_material::Reach,
+    copies: bool,
     second: (u8, Vec<layer_core::AssetId>),
     wet: Option<(u8, u8)>,
-    stamp: [(u8, u16); 2],
+    stamp: [(u8, u32); 2],
     paper_tooth: Option<layer_core::AssetId>,
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
@@ -438,6 +439,7 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
     style.alpha_locked = !mask && target.and_then(|t| document.target_owner(t)).and_then(|h| document.scene().occurrence(h)).is_some_and(|o| o.alpha_locked);
     style.blend_space = if mask { layer_core::BlendSpace::Linear } else { document.composition().blend };
     style.paper = target.filter(|_| style.needs_document_paper()).map(|target| document.paper_binding(target));
+    style.symmetry = document.symmetry().filter(|_| style.execution.mirrors()).map(|guide| layer_render::DabSymmetry { guide, placed: false });
     style
 }
 impl ShaderBrushKey {
@@ -471,6 +473,7 @@ impl ShaderBrushKey {
                 | if dry_material::dry_flow(&style) { dry_material::COMPLETION } else { 0 },
             blender: destination_material::transported(&style).then(|| destination_material::blender(&style)),
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
+            copies: style.symmetry.is_some(),
             second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
             wet,
             stamp: [paint_stamp, erase_stamp],
@@ -683,6 +686,7 @@ impl WgpuRasterizer {
         let [painting, erasing] = &styles;
         let mut strokes = Needs::default();
         strokes.stroke(self, painting, reach, mask, true);
+        if painting.symmetry.is_some() { strokes.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, reach, mask, true); }
         strokes.require(&startup.compiler, BRUSH);
         let mut eraser = Needs::default();
         eraser.stroke(self, erasing, reach, mask, true);
@@ -2025,6 +2029,7 @@ mod gpu_tests {
         let mut renderer = crate::test_support::staged_renderer(&reference, color);
         let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         document.artwork.compositions.get_mut(document.artwork.root).unwrap().blend=layer_core::BlendSpace::Perceptual;
+        let mirror=layer_core::RulerGeometry::Symmetry {center:layer_core::Point {x:64.,y:64.},end:layer_core::Point {x:64.,y:0.},mode:layer_core::SymmetryMode::Mirror,sections:2};
         for preset in [layer_core::DefaultBrushPreset::TransparentGlaze,layer_core::DefaultBrushPreset::Pencil,
             layer_core::DefaultBrushPreset::Charcoal,layer_core::DefaultBrushPreset::PastelBlock] {
             let mut brush=layer_core::default_brush(preset);
@@ -2046,6 +2051,20 @@ mod gpu_tests {
             assert!(p.gather_kernel().ready(),"{preset:?} display input gather is ready");
             if brush.contact.is_some_and(|c|c.dry.is_some()) {
                 assert!(p.copy_kernel(false).ready());
+            }
+            if preset==layer_core::DefaultBrushPreset::Charcoal {
+                let mirrored=layer_render::DabStyle {symmetry:Some(layer_render::DabSymmetry {guide:mirror.symmetry().unwrap(),placed:true}),..style.clone()};
+                let ready=|r:&WgpuRasterizer,style:&layer_render::DabStyle| dry_material::Reach::of(&brush).required_variants(style)
+                    .all(|extra|r.pipelines.dry_material.selected_kernel(style,plan.material,plan.coverage,extra).ready());
+                assert!(!ready(&renderer,&mirrored),"painting without a guide leaves the mirrored recipes alone");
+                let plain=document.clone();
+                document.apply(document.ruler_edit(vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(),mirror)]).unwrap()).unwrap();
+                assert!(renderer.startup_needs_update(&document,&brush,false),"a new guide readies the brush again");
+                let mut guided=crate::test_support::staged_renderer(&reference,color);
+                guided.prepare_startup(&document,&brush,false).unwrap();
+                crate::test_support::wait_startup(&mut guided,deadline,|progress|progress.brush_ready,format_args!("mirrored {preset:?} compilation timed out"));
+                assert!(ready(&guided,&mirrored) && ready(&guided,&style),"a guide readies the brush for both settings of Snap before pen down");
+                document=plain;
             }
         }
     }

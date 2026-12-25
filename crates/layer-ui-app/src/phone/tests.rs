@@ -842,7 +842,7 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
     assert!(close_frames > 0, "landscape Brushes close must emit animated frames");
     assert!(close_rebuilds.is_empty(), "landscape Brushes close frames 1..N must rebuild 0 components, got {close_rebuilds:?}");
 
-    let mut pt = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Illustrator);
+    let mut pt = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Photographer);
     pt.host.set_reduced_motion(false);
     pt.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     pt.now += 1_000 * MS;
@@ -17783,12 +17783,12 @@ fn astra_menu_link_at_the_end_of_reveal_is_build_independent() {
             };
             let (plain,extra)=(run(false),run(true));
             println!("BOUNDARY dark={dark} regrab={regrab} normal={plain:?} extra={extra:?}");
-            let heights=if regrab {[686.09,577.36,470.52]} else {[692.39,619.90,548.67]};
+            let heights=if regrab {[688.52,593.76,500.65]} else {[694.01,630.84,568.76]};
             if plain.iter().flatten().zip(extra.iter().flatten()).any(|(a,b)|(a-b).abs()>0.5)
                 || plain[1..=3].iter().zip(heights).any(|(pose,h)|(pose[2]-h).abs()>0.5) {bad.push((dark,regrab));}
         }
     }
-    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 692.39, 619.90, 548.67, or 686.09, 577.36, 470.52 after the regrab, whatever was built {bad:?}");
+    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 694.01, 630.84, 568.76, or 688.52, 593.76, 500.65 after the regrab, whatever was built {bad:?}");
 }
 
 #[test]
@@ -17936,7 +17936,7 @@ fn astra_r6_early_back_uses_the_preceding_row_at_device_timing() {
                 for t in (1001..=d+256).step_by(16) {
                     r.h.now=r.t0+t*MS;
                     if t==1001 || t==1017 {
-                        row.extend(r.send(t,205.5,458.,if t==1001 {Down} else {Up}));
+                        row.extend(r.send(t,205.5,426.,if t==1001 {Down} else {Up}));
                     } else if swipe && t>=d && t<=d+224 {
                         let k=(t-d)/16;
                         let p=if k==0 {Down} else if k==14 {Up} else {Move};
@@ -18513,7 +18513,7 @@ fn phone_select_and_fill_and_shape_sheets_show_their_titles_in_light_and_dark() 
     for dark in [false, true] {
         for (preset, sheets) in [
             (WorkspacePreset::Illustrator, vec![(select, "Select")]),
-            (WorkspacePreset::Photographer, vec![(select, "Select"), (fill, "Fill & Shape")]),
+            (WorkspacePreset::Photographer, vec![(select, "Select"), (fill, "Fill, Shape & Ruler")]),
         ] {
             let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, preset);
             h.dark = dark;

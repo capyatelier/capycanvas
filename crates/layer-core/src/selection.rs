@@ -322,6 +322,7 @@ impl SelectionPixels {
 pub enum SelectionShape {
     /// Even/odd interiors support holes and disjoint islands.
     Contours(Resource<[Arc<[Point]>]>),
+    Repeated(Resource<[Arc<[Point]>]>, Arc<crate::Symmetry>),
     Pixels(Arc<SelectionPixels>),
 }
 
@@ -336,10 +337,13 @@ pub struct Selection {
 impl Selection {
     pub fn content_version(&self) -> crate::raster::ContentVersion {
         let name = match &self.shape {
-            SelectionShape::Contours(paths) => paths.content_name(),
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => paths.content_name(),
             SelectionShape::Pixels(pixels) => pixels.words.content_name(),
         };
-        self.affine.0.into_iter().map(f32::to_bits).chain([u32::from(self.inverted)])
+        let guide = self.repeats().into_iter().flat_map(|s| {
+            [s.center.x.to_bits(), s.center.y.to_bits(), s.axis.x.to_bits(), s.axis.y.to_bits(), s.mode as u32, u32::from(s.sections)]
+        });
+        self.affine.0.into_iter().map(f32::to_bits).chain([u32::from(self.inverted)]).chain(guide)
             .fold(name.into(), |version, parameter| crate::raster::ContentVersion::derive(u128::from(parameter), &[version]))
     }
 
@@ -356,14 +360,17 @@ impl Selection {
                     ((word>>((p.x as u32%count)*bits))&((1<<bits)-1)) as f32/if bits==8 {255.}else{4.}
                 }
             }
-            SelectionShape::Contours(paths)=> {
-                let mut inside=false;let mut boundary=false;
-                for path in paths.iter() {for (a,b) in path.iter().zip(path.iter().cycle().skip(1)).take(path.len()) {
-                    let cross=(b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);
-                    boundary|=cross==0. && p.x>=a.x.min(b.x) && p.x<=a.x.max(b.x) && p.y>=a.y.min(b.y) && p.y<=a.y.max(b.y);
-                    if (a.y>p.y)!=(b.y>p.y) && a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y)>p.x {inside = !inside;}
-                }}
-                if inside || boundary {1.}else{0.}
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _)=> {
+                f32::from(self.copies().any(|copy| {
+                    let p=copy.point(p);
+                    let mut inside=false;let mut boundary=false;
+                    for path in paths.iter() {for (a,b) in path.iter().zip(path.iter().cycle().skip(1)).take(path.len()) {
+                        let cross=(b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);
+                        boundary|=cross==0. && p.x>=a.x.min(b.x) && p.x<=a.x.max(b.x) && p.y>=a.y.min(b.y) && p.y<=a.y.max(b.y);
+                        if (a.y>p.y)!=(b.y>p.y) && a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y)>p.x {inside = !inside;}
+                    }}
+                    inside || boundary
+                }))
             }
         };
         if self.inverted {1.-coverage}else{coverage}
@@ -391,7 +398,7 @@ impl Selection {
             ));
         }
         match &self.shape {
-            SelectionShape::Contours(paths) => {
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => {
                 if paths
                     .iter()
                     .any(|p| p.len() < 3 || p.iter().any(|v| !v.x.is_finite() || !v.y.is_finite()))
@@ -427,17 +434,29 @@ impl Selection {
     }
     pub fn contours(&self) -> &[Arc<[Point]>] {
         match &self.shape {
-            SelectionShape::Contours(paths) => paths,
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => paths,
             SelectionShape::Pixels(_) => &[],
         }
+    }
+    pub fn repeated(self, symmetry: crate::Symmetry) -> Self {
+        match self.shape {
+            SelectionShape::Contours(paths) => Self { shape: SelectionShape::Repeated(paths, Arc::new(symmetry)), ..self },
+            _ => self,
+        }
+    }
+    fn repeats(&self) -> Option<crate::Symmetry> {
+        match &self.shape { SelectionShape::Repeated(_, symmetry) => Some(**symmetry), _ => None }
+    }
+    pub fn copies(&self) -> impl Iterator<Item = crate::SymmetryCopy> + Clone {
+        crate::SymmetryCopy::all(self.repeats())
     }
     /// Conservative local bounds, including one pixel for boundary sampling.
     pub fn bounds(&self) -> Rect {
         let mut bounds = Rect::EMPTY;
         match &self.shape {
-            SelectionShape::Contours(paths) => {
-                for p in paths.iter().flat_map(|c| c.iter()) {
-                    bounds.include_circle(*p, 1.);
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => {
+                for copy in self.copies() {
+                    for p in paths.iter().flat_map(|c| c.iter()) { bounds.include_circle(copy.point(*p), 1.); }
                 }
             }
             SelectionShape::Pixels(pixels) => {
@@ -466,7 +485,9 @@ impl Selection {
     /// without the sampling margin `bounds` adds.
     pub fn coverage_bounds(&self) -> Rect {
         let local = match &self.shape {
-            SelectionShape::Contours(paths) => Rect::around(paths.iter().flat_map(|c| c.iter().copied())),
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => {
+                Rect::around(self.copies().flat_map(|copy| paths.iter().flat_map(|c| c.iter()).map(move |p| copy.point(*p))))
+            }
             SelectionShape::Pixels(pixels) => match pixels.coverage_bounds() {
                 [x0, y0, x1, y1] if x0 < x1 && y0 < y1 => Rect {
                     min: Point { x: x0 as f32, y: y0 as f32 },

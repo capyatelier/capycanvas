@@ -49,3 +49,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } calques
     }
 toolbar-edit-shape = Modifier la forme
+toolbar-snap-objects = Magnétisme des objets

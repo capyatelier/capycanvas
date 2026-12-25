@@ -440,3 +440,7 @@ color-features-export-psd-guides-dropped = { $count ->
     [one] 1 guia inclinada não será salva. O Photoshop aceita apenas guias horizontais e verticais.
    *[other] { $count } guias inclinadas não serão salvas. O Photoshop aceita apenas guias horizontais e verticais.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+    [one] 1 guia de simetria não será salva no PSD.
+   *[other] { $count } guias de simetria não serão salvas no PSD.
+}

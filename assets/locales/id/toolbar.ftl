@@ -118,3 +118,4 @@ toolbar-editing-mask = Mengedit mask { $name }
 toolbar-layer-count = { $count } lapisan
 
 toolbar-edit-shape = Edit bentuk
+toolbar-snap-objects = Lekatkan objek

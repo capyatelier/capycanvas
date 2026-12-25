@@ -2,7 +2,7 @@ use super::{effect_records, legacy_color_mode, selection_records, manifest::Mani
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
-    BlendSpace, LayerBlend, PhotoMetadata, RulerGeometry};
+    BlendSpace, LayerBlend, PhotoMetadata, RulerGeometry,SymmetryMode};
 use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -161,26 +161,35 @@ fn decode_offset(value:&Value)->DecodeResult<[i64;2]> {
     let pair=v::array(value,2)?;
     Ok([super::manifest::decimal_i64(&pair[0])?,super::manifest::decimal_i64(&pair[1])?])
 }
+fn symmetry_mode_name(mode:SymmetryMode)->&'static str {match mode {SymmetryMode::Mirror=>"mirror",SymmetryMode::Rotate=>"rotate"}}
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}
     let mut seen=BTreeSet::new(); let mut rulers=Vec::new();
-    for (id,geometry) in &guides.rulers {
+    for crate::Ruler {id,geometry,paused} in &guides.rulers {
         if !seen.insert(*id) {return Err("Duplicate ruler identity".into());} geometry.validate().map_err(|e|e.to_string())?;
-        let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?})};
-        rulers.push(json!({"id":id,"geometry":geometry}));
+        let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
+            RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections})};
+        let mut ruler=json!({"id":id,"geometry":geometry}).as_object().unwrap().clone();set_bool(&mut ruler,"paused",*paused,false);
+        rulers.push(Value::Object(ruler));
     }
     Ok(if rulers.is_empty() {json!({})} else {json!({"rulers":rulers})})
 }
 fn decode_guides(value:&Value)->DecodeResult<Guides> {
     let data=fields(value,&["rulers"])?; let mut rulers=Vec::new(); let mut seen=BTreeSet::new();
     if let Some(value)=data.get("rulers") {let records=list(value)?;if records.len()>crate::rulers::MAX_RULERS {return Err(DecodeError::Unsupported("Too many rulers".into()));}for ruler in records {
-        let ruler=fields(ruler,&["id","geometry"])?; let id=v::string(v::required(ruler,"id")?)?.parse::<PortableId>()?;
+        let ruler=fields(ruler,&["id","geometry","paused"])?; let id=v::string(v::required(ruler,"id")?)?.parse::<PortableId>()?;
         if !seen.insert(id) {return Err("Duplicate ruler identity".into());}
         let geometry=v::required(ruler,"geometry")?; let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"kind")?)?;
-        let geometry=match kind {"straight"|"parallel"=> {let data=fields(geometry,&["kind","start","end"])?; let start=v::parse_point(v::required(data,"start")?)?; let end=v::parse_point(v::required(data,"end")?)?; if kind=="straight" {RulerGeometry::Straight {start,end}} else {RulerGeometry::Parallel {start,end}}},"radial"=> {let data=fields(geometry,&["kind","center"])?; RulerGeometry::Radial {center:v::parse_point(v::required(data,"center")?)?}},name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};
+        let geometry=match kind {"straight"|"parallel"=> {let data=fields(geometry,&["kind","start","end"])?; let start=v::parse_point(v::required(data,"start")?)?; let end=v::parse_point(v::required(data,"end")?)?; if kind=="straight" {RulerGeometry::Straight {start,end}} else {RulerGeometry::Parallel {start,end}}},"radial"=> {let data=fields(geometry,&["kind","center"])?; RulerGeometry::Radial {center:v::parse_point(v::required(data,"center")?)?}},
+            "symmetry"=> {let data=fields(geometry,&["kind","center","end","mode","sections"])?;
+                let mode=match v::string(v::required(data,"mode")?)? {"mirror"=>SymmetryMode::Mirror,"rotate"=>SymmetryMode::Rotate,name=>return Err(DecodeError::Unsupported(format!("Unknown symmetry mode {name}")))};
+                let sections=v::required(data,"sections")?.as_u64().ok_or("Expected a whole number of symmetry sections")?;
+                let sections=u8::try_from(sections).map_err(|_|DecodeError::Unsupported("Too many symmetry sections".into()))?;
+                RulerGeometry::Symmetry {center:v::parse_point(v::required(data,"center")?)?,end:v::parse_point(v::required(data,"end")?)?,mode,sections}},
+            name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};
         let (start,end)=geometry.handles();
         if end==Some(start) {return Err("Ruler endpoints must be distinct".into());}
-        geometry.validate().map_err(|e|DecodeError::Unsupported(e.to_string()))?; rulers.push((id,geometry));
+        geometry.validate().map_err(|e|DecodeError::Unsupported(e.to_string()))?; rulers.push(crate::Ruler {id,geometry,paused:bool_field(ruler,"paused",false)?});
     }} Ok(Guides {rulers})
 }
 
@@ -640,7 +649,7 @@ mod tests {
         art.paint.insert(PortableId::random(),PaintSource {domain:[3,5],raster:RasterRevision::default(),base:None,operations:Arc::default()}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::full(),}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::empty(),}).unwrap();
-        art.guides.insert(PortableId::random(),Guides {rulers:vec![(PortableId::random(),RulerGeometry::Parallel {start:Point {x:1.,y:2.},end:Point {x:3.,y:4.}})]}).unwrap();
+        art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Parallel {start:Point {x:1.,y:2.},end:Point {x:3.,y:4.}})]}).unwrap();
         let program=crate::bundled_effect_catalog().filters()[0].program();let values=crate::EffectInstance::new(program.clone()).values;
         let effect=art.effects.insert(PortableId::random(),EffectApplication::new(program,values,[37,29])).unwrap();
         let output=art.outputs.get_mut(art.default_output).unwrap();output.context.phases=vec![(effect,0.75)].into();output.name="Export".into();output.sdr.exposure=0.625;

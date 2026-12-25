@@ -2723,7 +2723,7 @@ mod tests {
         assert!(node_bounds(&btree, DialogItem::Brush(BrushItem::Add), FormTarget::Activate).is_some());
         let first_brush_id = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes[0].id;
         let brush_row_b = node_bounds(&btree, DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(first_brush_id))), FormTarget::Activate).expect("brush row");
-        assert!((fill_row_h - (brush_row_b.y1 - brush_row_b.y0) as f32).abs() < 1.5, "Fill & Shape row matches brush preview row height");
+        assert!((fill_row_h - (brush_row_b.y1 - brush_row_b.y0) as f32).abs() < 1.5, "Fill, Shape & Ruler row matches brush preview row height");
 
         let phone_vp = [390.0_f32, 844.0_f32];
         let mut phone_session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);

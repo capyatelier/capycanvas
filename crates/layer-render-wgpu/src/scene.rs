@@ -2141,6 +2141,7 @@ impl Scene {
                         data[16..20].copy_from_slice(&colors[1]);
                         data[20..24].copy_from_slice(&endpoints);
                         data[24..30].copy_from_slice(&op.placement.inverse().ok_or(GpuRasterError::InvalidTransform("Invalid paint operation placement"))?.0);
+                        if let RasterOperationKind::Figure(figure) = &op.kind { *paper_axes = crate::symmetry_words(figure.symmetry); }
                         if let Some((view, grain, strength)) = &paper {
                             sources[3] = view.clone();
                             data[16..20].copy_from_slice(&grain.tile);
@@ -3477,7 +3478,7 @@ pub(super) fn operation_index(operation: layer_render::OperationUse) -> usize {
 fn shader_source(space: layer_core::color::RgbSpace) -> Cow<'static,str> {
     compose_wgsl(&[&working_color::source(space), &crate::view_color::hdr_shader(space, layer_core::color::RgbSpace::Srgb),
         include_str!("blend_codes.wgsl"), include_str!("blend_modes.wgsl"), include_str!("scene_vertex.wgsl"),
-        include_str!("relief_transfer.wgsl"), include_str!("paper_sample.wgsl"), &fill_edges::shader(),include_str!("scene_convert.wgsl"),include_str!("scene.wgsl"),
+        include_str!("relief_transfer.wgsl"), include_str!("paper_sample.wgsl"), &fill_edges::shader(),include_str!("scene_convert.wgsl"),include_str!("symmetry.wgsl"),include_str!("scene.wgsl"),
         "@group(1) @binding(3) var scene_extra:texture_2d<f32>; @group(1) @binding(4) var scene_paper:texture_2d<f32>; @group(1) @binding(5) var paper_sampling:sampler; fn gradient_record(base:u32,index:u32)->vec4<f32>{return textureLoad(scene_extra,vec2<i32>(i32(index),0),0);}",
         include_str!("float_number.wgsl"), crate::gradient::SOURCE, include_str!("scene_constant.wgsl")])
 }

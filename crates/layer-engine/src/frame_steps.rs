@@ -20,7 +20,8 @@ impl WetPending {
             self.pending.extend(
                 layer_render::stamp_expand_wet_dabs(style, slice, &mut self.last_dab)
                     .into_iter()
-                    .filter_map(|dab| layer_render::stamp_wet_valid_dab(style, dab, extent)),
+                    .map(|dab| layer_render::stamp_hairline(dab, style, 0))
+                    .filter(|dab| style.placements(*dab).any(|copy| layer_render::stamp_wet_valid_dab(style, copy, extent).is_some())),
             );
         }
         let take = if flush_tail {

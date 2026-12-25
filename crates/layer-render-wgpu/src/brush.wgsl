@@ -1,7 +1,7 @@
 struct Style {
     color: vec4<f32>,
     canvas_opacity: vec4<f32>,
-    unused_brush_material: array<vec4<f32>, 14>,
+    guide: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -31,6 +31,8 @@ struct VertexOutput {
     @location(1) flow_hardness: vec2<f32>,
     @location(2) min_radius: f32,
     @location(3) color: vec4<f32>,
+    @location(4) @interpolate(flat) pose: vec4<f32>,
+    @location(5) @interpolate(flat) radii: vec2<f32>,
 }
 
 @vertex
@@ -58,7 +60,9 @@ fn vertex_main(input: VertexInput) -> VertexOutput {
         1.0,
     );
     output.local = local;
-    output.flow_hardness = input.flow_hardness;
+    output.flow_hardness = vec2<f32>(abs(input.flow_hardness.x), input.flow_hardness.y);
+    output.pose = vec4<f32>(input.center, input.rotation);
+    output.radii = input.radii;
     output.min_radius = min(input.radii.x, input.radii.y);
     output.color = input.color;
     return output;
@@ -68,11 +72,19 @@ fn vertex_main(input: VertexInput) -> VertexOutput {
 fn analytic_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let coverage = analytic_coverage(input.local, input.flow_hardness.y, input.min_radius);
     if coverage <= 0. { discard; }
-    let alpha = clamp(
-        coverage * brush_selection_at(render_target.origin_extent.xy + input.position.xy)
+    let world = render_target.origin_extent.xy + input.position.xy;
+    var claims = 1.0;
+    for (var k = 1u; k < symmetry_sections(style.guide); k += 1u) {
+        let offset = symmetry_image(style.guide, k, world) - input.pose.xy;
+        let turned = vec2<f32>(dot(offset, input.pose.zw), input.pose.z * offset.y - input.pose.w * offset.x);
+        claims += symmetry_claim(analytic_coverage(turned / input.radii, input.flow_hardness.y, input.min_radius) - coverage);
+    }
+    var alpha = clamp(
+        coverage * brush_selection_at(world)
             * input.flow_hardness.x * style.canvas_opacity.z * input.color.a,
         0.0,
         1.0,
     );
+    if claims > 1.0 { alpha = 1.0 - pow(1.0 - alpha, 1.0 / claims); }
     return vec4<f32>(input.color.rgb * alpha, alpha);
 }

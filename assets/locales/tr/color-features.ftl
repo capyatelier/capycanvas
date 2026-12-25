@@ -440,3 +440,7 @@ color-features-export-psd-guides-dropped = { $count ->
     [one] Açılı 1 kılavuz kaydedilmeyecek. Photoshop yalnızca yatay ve dikey kılavuzları destekler.
    *[other] Açılı { $count } kılavuz kaydedilmeyecek. Photoshop yalnızca yatay ve dikey kılavuzları destekler.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+    [one] 1 simetri kılavuzu PSD’ye kaydedilmeyecek.
+   *[other] { $count } simetri kılavuzu PSD’ye kaydedilmeyecek.
+}

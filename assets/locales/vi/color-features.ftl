@@ -438,3 +438,6 @@ color-features-export-psd-color-mode = { $layer } được lưu ở hệ màu RG
 color-features-export-psd-guides-dropped = { $count ->
    *[other] { $count } đường dẫn nghiêng sẽ không được lưu. Photoshop chỉ hỗ trợ đường dẫn ngang và dọc.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] { $count } đường hướng dẫn đối xứng sẽ không được lưu trong PSD.
+}

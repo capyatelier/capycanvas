@@ -137,7 +137,7 @@ fn ruler_mesh_curve_gradient_and_lookup_boundaries_save_and_reopen() {
     let mut artwork=editable(include_bytes!("fixtures/authored-filters.capy").to_vec());
     for handle in artwork.guides.iter().map(|(h,_,_)|h).collect::<Vec<_>>() {
         let guides=artwork.guides.get_mut(handle).unwrap();
-        guides.rulers=(0..crate::rulers::MAX_RULERS).map(|n|(identity(5000+n as u128),crate::RulerGeometry::Radial {center:Point {x:n as f32,y:2.}})).collect();
+        guides.rulers=(0..crate::rulers::MAX_RULERS).map(|n|crate::Ruler::new(identity(5000+n as u128),crate::RulerGeometry::Radial {center:Point {x:n as f32,y:2.}})).collect();
     }
     for handle in artwork.effects.iter().map(|(h,_,_)|h).collect::<Vec<_>>() {
         let application=artwork.effects.get_mut(handle).unwrap();

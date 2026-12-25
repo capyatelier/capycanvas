@@ -35,6 +35,7 @@ pub struct Figure {
     pub colors: [[f32; 4]; 2],
     pub alpha_locked: bool,
     pub erase: bool,
+    pub symmetry: Option<crate::Symmetry>,
 }
 
 impl Figure {
@@ -45,7 +46,7 @@ impl Figure {
             } else {
                 self.width * 0.5
             };
-        Rect {
+        let bounds = Rect {
             min: Point {
                 x: self.start.x.min(self.end.x) - padding,
                 y: self.start.y.min(self.end.y) - padding,
@@ -54,7 +55,8 @@ impl Figure {
                 x: self.start.x.max(self.end.x) + padding,
                 y: self.start.y.max(self.end.y) + padding,
             },
-        }
+        };
+        self.symmetry.map_or(bounds, |symmetry| symmetry.reach(bounds))
     }
     pub(crate) fn valid(&self) -> bool {
         let dx = (self.end.x - self.start.x).abs();
@@ -155,6 +157,7 @@ mod tests {
             colors: [[0., 0., 0., 1.]; 2],
             alpha_locked: false,
             erase: false,
+            symmetry: None,
         }
     }
     #[test]

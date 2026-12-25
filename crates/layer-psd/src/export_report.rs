@@ -52,6 +52,7 @@ pub enum ExportChangeKind {
     MaskInversionBaked,
     LayerColorModeToRgb,
     NonOrthogonalGuidesDropped { dropped: usize },
+    SymmetryGuidesDropped { dropped: usize },
     GeneratorAsPixels { effect_id: String, effect_name: String },
     FilterMergedIntoLayer { effect_id: String, effect_name: String },
     FilterMergedWithBelow { effect_id: String, effect_name: String },
@@ -265,15 +266,14 @@ pub fn analyze_psd_export(artwork: &Artwork) -> Result<PsdExportAnalysis, PsdExp
         });
     }
 
-    let dropped_guides = count_non_orthogonal_guides(artwork);
-    if dropped_guides > 0 {
-        state.items.push(ExportChangeItem {
-            kind: ExportChangeKind::NonOrthogonalGuidesDropped {
-                dropped: dropped_guides,
-            },
-            layer_id: None,
-            layer_name: None,
-        });
+    let (symmetry, angled) = count_dropped_guides(artwork);
+    for (dropped, kind) in [
+        (angled, ExportChangeKind::NonOrthogonalGuidesDropped { dropped: angled }),
+        (symmetry, ExportChangeKind::SymmetryGuidesDropped { dropped: symmetry }),
+    ] {
+        if dropped > 0 {
+            state.items.push(ExportChangeItem { kind, layer_id: None, layer_name: None });
+        }
     }
 
     let mut nodes = state.analyze_stack(comp.result, Vec::new())?;
@@ -370,23 +370,27 @@ fn has_visible_artwork_above(scene: SceneView<'_>, paper: OccurrenceHandle) -> b
     })
 }
 
-fn count_non_orthogonal_guides(artwork: &Artwork) -> usize {
-    let mut dropped = 0usize;
+fn count_dropped_guides(artwork: &Artwork) -> (usize, usize) {
+    let (mut symmetry, mut angled) = (0usize, 0usize);
     for (_, _, guides) in artwork.guides.iter() {
-        for (_, geom) in &guides.rulers {
-            let orthogonal = match geom {
+        for ruler in &guides.rulers {
+            let orthogonal = match &ruler.geometry {
                 RulerGeometry::Straight { start, end } => {
                     ((start.x - end.x).abs() < 1e-3 && start.x.is_finite())
                         || ((start.y - end.y).abs() < 1e-3 && start.y.is_finite())
                 }
+                RulerGeometry::Symmetry { .. } => {
+                    symmetry += 1;
+                    continue;
+                }
                 _ => false,
             };
             if !orthogonal {
-                dropped += 1;
+                angled += 1;
             }
         }
     }
-    dropped
+    (symmetry, angled)
 }
 
 struct Analyzer<'a> {

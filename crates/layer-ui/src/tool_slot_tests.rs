@@ -1299,19 +1299,19 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     assert!(s.state().customization.drawer.is_none());
 
     activate_slot(&mut s, anchor);
-    let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Fill & Shape");
+    let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Fill, Shape & Ruler");
     assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape));
     let bs = s.state().brush_settings.as_ref().expect("picker view");
     assert!(bs.anchored && bs.page == LibraryPage::Library && bs.library.is_none());
     let tp = bs.drawer_picker.as_ref().expect("drawer_picker");
-    assert_eq!(tp.title.as_ref(), "Fill & Shape");
+    assert_eq!(tp.title.as_ref(), "Fill, Shape & Ruler");
     assert_eq!(
         tp.sets.iter().map(|s| match s.key { DrawerPickerSetKey::Slot { slot } => (slot, s.label.as_ref(), s.count), _ => unreachable!() }).collect::<Vec<_>>(),
         vec![
             (ToolSlotId::Fill, "Fill", 4),
             (ToolSlotId::Gradient, "Gradient", 3),
             (ToolSlotId::Figure, "Shape", 6),
-            (ToolSlotId::Ruler, "Ruler", 3),
+            (ToolSlotId::Ruler, "Ruler", 4),
         ],
     );
     assert_eq!(tp.rows.len(), 4);
@@ -1471,7 +1471,7 @@ fn phone_fill_select_and_transform_tiles_match_desktop_sketch_in_every_workspace
     };
     let (fill_picker, fill_hold) = desktop_picker(anchors[0]);
     let (select_picker, select_hold) = desktop_picker(anchors[1]);
-    assert_eq!((fill_picker.0, fill_picker.1.as_str(), fill_picker.2.clone()), (DrawerPicker::FillAndShape, "Fill & Shape", vec!["Fill".into(), "Gradient".into(), "Shape".into(), "Ruler".into()]));
+    assert_eq!((fill_picker.0, fill_picker.1.as_str(), fill_picker.2.clone()), (DrawerPicker::FillAndShape, "Fill, Shape & Ruler", vec!["Fill".into(), "Gradient".into(), "Shape".into(), "Ruler".into()]));
     assert_eq!((select_picker.0, select_picker.1.as_str()), (DrawerPicker::Select, "Select"));
     assert!(select_picker.3.iter().any(|row| row == "Move") && select_picker.3.iter().any(|row| row == "Crop"));
 

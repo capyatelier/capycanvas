@@ -46,3 +46,4 @@ toolbar-editing-layer = Đang sửa { $name }
 toolbar-editing-mask = Đang sửa mặt nạ { $name }
 toolbar-layer-count = { $count } lớp
 toolbar-edit-shape = Sửa hình dạng
+toolbar-snap-objects = Bắt dính đối tượng

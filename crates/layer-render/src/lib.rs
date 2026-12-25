@@ -134,12 +134,20 @@ pub struct CursorSegment {
     /// 0: dashed line, 1: solid line, 2: filled rectangular handle (`from`/`to`
     /// are opposite corners), 3: filled triangle in the `from`/`to` bounds with
     /// its tip at `from`, 4: dark cross, 5: dark sight with a center dot,
-    /// 6: red prohibited cursor, 7+: shared tool icon index.
+    /// 6: red prohibited cursor, 7+: shared tool icon index. Below 0: drawing
+    /// guide this many logical pixels thick, with its color in `distance`.
     /// Cross/sight bounds describe their outer size; their light surround is
     /// composited around the whole shape, never between intersecting strokes.
     /// Filled shapes have a one-pixel contrasting border.
     pub marker: f32,
     pub scale: f32,
+}
+
+impl CursorSegment {
+    pub fn guide(from: [f32; 2], to: [f32; 2], color: [u8; 3], opacity: f32, thickness: f32) -> Self {
+        let levels = color.map(|v| f32::from(v) / 255.).into_iter().chain([opacity]).map(|v| (v * 63.).round());
+        Self { from, to, distance: levels.fold(0., |packed, level| packed * 64. + level), marker: -thickness, scale: 1. }
+    }
 }
 
 /// The crop tool's shield, drawn by the renderer's presentation pass: the
@@ -207,6 +215,30 @@ pub enum DabPreview {
 }
 
 impl Dab {
+    pub fn placed(mut self, copy: layer_core::SymmetryCopy, style: &DabStyle) -> Self {
+        let turned = |v: &mut [f32]| { let [x, y] = copy.vector([v[0], v[1]]); (v[0], v[1]) = (x, y); };
+        self.center = copy.point(self.center);
+        turned(&mut self.motion);
+        turned(&mut self.rotation);
+        if self.is_completion() {
+            turned(&mut self.previous[2..]);
+            turned(&mut self.previous_contact[..2]);
+            turned(&mut self.previous_contact[2..]);
+        } else if !self.is_second_tip() && let Some(contact) = style.contact.filter(|_| style.execution != BrushExecution::Watercolor) {
+            turned(&mut self.previous[2..]);
+            if contact.has_strands() {
+                let heading = copy.vector([self.previous_contact[1], self.previous_contact[3]]);
+                [self.previous_contact[1], self.previous_contact[3]] = heading;
+            }
+        } else {
+            if copy.mirrored() { self.texture_sign[1] = -self.texture_sign[1]; }
+            if self.is_second_tip() { return self; }
+            if style.is_stamp() && !style.ordered_stamp { turned(&mut self.previous_contact[..2]); }
+            if style.execution == BrushExecution::Liquify { turned(&mut self.previous_contact[2..]); }
+        }
+        self
+    }
+
     pub fn preview_tag(self) -> DabPreview {
         match self.texture_sign[0] {
             -2. => DabPreview::LiftOnly,
@@ -330,6 +362,12 @@ pub enum DabMode {
     Erase,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DabSymmetry {
+    pub guide: layer_core::Symmetry,
+    pub placed: bool,
+}
+
 /// State shared by a contiguous dab batch. Per-dab geometry remains a compact
 /// instance record; color and texture identity are submitted only once.
 #[derive(Clone, Debug, PartialEq)]
@@ -373,8 +411,26 @@ pub struct DabStyle {
     pub gamma_blend: bool,
     pub native_grain: bool,
     pub grain_ceiling_mapped: bool,
+    pub symmetry: Option<DabSymmetry>,
 }
 impl DabStyle {
+    pub fn copies(&self) -> usize {
+        self.symmetry.filter(|symmetry| symmetry.placed).map_or(1, |symmetry| usize::from(symmetry.guide.sections))
+    }
+
+    pub fn copy_dabs<'a>(&self, dabs: &'a [Dab], copy: usize) -> impl Iterator<Item = &'a Dab> + use<'a> {
+        dabs.iter().skip(copy).step_by(self.copies())
+    }
+
+    pub fn mirrors(&self, index: usize) -> bool {
+        self.symmetry.is_some_and(|symmetry| symmetry.placed && symmetry.guide.mode == layer_core::SymmetryMode::Mirror) && index % self.copies() % 2 == 1
+    }
+
+    pub fn placements(&self, dab: Dab) -> impl Iterator<Item = Dab> + '_ {
+        let guide = self.symmetry.filter(|symmetry| !symmetry.placed).map(|symmetry| symmetry.guide);
+        std::iter::once(dab).chain(guide.into_iter().flat_map(move |guide| guide.copies().skip(1).map(move |copy| dab.placed(copy, self))))
+    }
+
     pub fn is_stamp(&self) -> bool {
         layer_core::is_stamp_config(self.execution, self.contact)
     }
@@ -428,7 +484,7 @@ impl DabStyle {
 
     pub fn wet_microbatch_k(&self) -> usize {
         let eff_spacing = self.spacing / self.wet_substeps() as f32;
-        if eff_spacing >= 0.08 { 1 } else { 3 }
+        if eff_spacing >= 0.08 { 1 } else { 3.min(MAX_WET_STAMP_PLOTS / self.copies()) }
     }
 
     fn tip_reach(&self, dab: &Dab, display_shift: u32) -> Option<[f32; 2]> {
@@ -512,6 +568,7 @@ impl DabStyle {
             gamma_blend: brush.options.as_deref().is_some_and(|o| o.gamma_blend),
             native_grain: brush.supports_native_stamp_grain(),
             grain_ceiling_mapped: brush.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainInteriorStreaks),
+            symmetry: None,
         }
     }
 }
@@ -639,15 +696,17 @@ pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl
 pub const MAX_SMUDGE_DABS_PER_BATCH: usize = 6;
 pub const MATERIAL_TILE_CELLS: u64 = 8_192;
 pub const STAMP_SLOT_SIDE: u32 = 64;
+pub const MAX_WET_STAMP_PLOTS: usize = 32;
 
 pub fn stamp_wet_dispatch_len(len: usize, k: usize, exchanged: u32) -> usize {
     let opening = k.saturating_sub(exchanged as usize).min(len);
     opening + (len - opening) / k * k
 }
 
-pub fn stamp_wet_groups<T>(dabs: &[T], k: usize, exchanged: u32) -> impl Iterator<Item = &[T]> {
-    let (opening, rest) = dabs.split_at(k.saturating_sub(exchanged as usize).min(dabs.len()));
-    opening.chunks(1).chain(rest.chunks(k))
+pub fn stamp_wet_groups<'a, T>(style: &DabStyle, dabs: &'a [T], exchanged: u32) -> impl Iterator<Item = &'a [T]> {
+    let (contact, k) = (style.copies(), style.wet_microbatch_k());
+    let (opening, rest) = dabs.split_at((k.saturating_sub(exchanged as usize) * contact).min(dabs.len()));
+    opening.chunks(contact).chain(rest.chunks(k * contact))
 }
 
 pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
@@ -749,17 +808,19 @@ pub fn stamp_wet_work(
 ) -> (usize, u64) {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let (mut taken, mut cells) = (0usize, 0u64);
-    for group in stamp_wet_groups(slice, style.wet_microbatch_k(), exchanged) {
-        let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0u32, 0u32, 0u64);
-        for dab in group {
-            if let Some((a, b, c, d)) = stamp_dab_pixel_bounds_shifted(dab, analytic, extent, 0) {
+    for group in stamp_wet_groups(style, slice, exchanged) {
+        let (mut n, mut area) = (0u64, 0u64);
+        for copy in 0..style.copies() {
+            let laid = style.copy_dabs(group, copy).filter_map(|dab| stamp_dab_pixel_bounds_shifted(dab, analytic, extent, 0));
+            let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for (a, b, c, d) in laid {
                 (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
                 n += 1;
             }
+            area += u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
         }
-        let next_cells = if n > 0 && x0 < x1 && y0 < y1 {
-            let (w, h) = (x1 - x0, y1 - y0);
-            cells.saturating_add(n * wet_load_cells(style) + u64::from(w) * u64::from(h) + 16_384)
+        let next_cells = if area > 0 {
+            cells.saturating_add(n * wet_load_cells(style) + area + 16_384)
         } else {
             cells
         };
@@ -960,7 +1021,7 @@ pub fn stamp_step_plan(
     let bounds_of = |dabs: &[Dab]| -> Vec<_> { dabs.iter().map(|d| stamp_step_bounds(style, second.as_ref(), d, extent)).collect() };
     let fits = |c: StampStepCost| c.pairs <= max_pairs && c.work <= max_work;
     if style.stamp_wet_mix() && !is_mask {
-        let mut groups = stamp_wet_groups(slice, style.wet_microbatch_k(), exchanged);
+        let mut groups = stamp_wet_groups(style, slice, exchanged);
         if let Some((ts, cursor)) = resume {
             let bounds = bounds_of(groups.next().unwrap_or_default());
             let oh = wet_overhead(style, bounds.iter().flatten().count() as u64, false);

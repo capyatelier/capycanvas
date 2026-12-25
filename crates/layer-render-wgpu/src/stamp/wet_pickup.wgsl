@@ -21,8 +21,10 @@ struct WetPickupUniform {
 @group(0) @binding(5) var tip_sampler: sampler;
 @group(0) @binding(6) var second_tex: texture_2d_array<f32>;
 
+fn first_slot() -> u32 { return pickup.extent_count_flags.w >> 16u; }
+
 fn load_raw(slot: u32, lx: u32, ly: u32) -> vec2<u32> {
-    return reservoir_buf[slot * 4096u + ly * 64u + lx];
+    return reservoir_buf[(first_slot() + slot) * 4096u + ly * 64u + lx];
 }
 
 fn spread_rounding(v: vec4<f32>, texel: vec2<u32>, phase: f32) -> vec4<f32> {
@@ -33,7 +35,7 @@ fn spread_rounding(v: vec4<f32>, texel: vec2<u32>, phase: f32) -> vec4<f32> {
 }
 
 fn store_res(slot: u32, lx: u32, ly: u32, v: vec4<f32>, held: bool) {
-    reservoir_buf[slot * 4096u + ly * 64u + lx] = pack_res(spread_rounding(v, vec2<u32>(lx, ly), pickup.dabs[0].evened.y), held);
+    reservoir_buf[(first_slot() + slot) * 4096u + ly * 64u + lx] = pack_res(spread_rounding(v, vec2<u32>(lx, ly), pickup.dabs[0].evened.y), held);
 }
 
 fn sample_work_px(px: i32, py: i32) -> vec4<f32> {

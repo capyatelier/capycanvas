@@ -412,6 +412,30 @@ fn canvas_and_navigator_checker_colors_are_exact_srgb_white_and_cccccc() {
 }
 
 #[test]
+fn upright_and_level_guides_fill_whole_pixels() {
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    frame(&mut r, &mut source(RgbSpace::Srgb, [65535; 4]));
+    let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
+    for (scale, columns) in [(1., 1), (2., 2), (3., 3)] {
+        let extent = (64. * scale) as u32;
+        let view = ViewState { width_px: extent, height_px: extent, document_to_surface: [scale, 0., 0., scale, 0., 0.] };
+        let target = crate::create_target(r.device(), [extent; 2], wgpu::TextureFormat::Rgba8UnormSrgb, "guide pixels").0;
+        for at in [31., 31.25, 31.5, 31.9] {
+            for (from, to) in [([at, 0.], [at, 64.]), ([0., at], [64., at])] {
+                presenter.set_cursor(r.device(), &[layer_render::CursorSegment::guide(from, to, [28, 113, 216], 1., 1.)], crate::OutputScale::new(scale));
+                pollster::block_on(presenter.prepare(&r)).unwrap();
+                presenter.present(&r, &target.create_view(&Default::default()), view, [0.2, 0.2, 0.2, 1.]).unwrap();
+                let bytes = crate::layer_tests::page_bytes(&r, &target);
+                let across = |i: u32| { let [x, y] = if from[0] == to[0] { [i, extent / 4] } else { [extent / 4, i] }; ((y * extent + x) * 4) as usize };
+                let reds: Vec<_> = (0..extent).map(|i| bytes[across(i)]).collect();
+                let filled = reds.iter().filter(|red| *red == reds.iter().min().unwrap()).count();
+                assert_eq!(filled, columns, "{scale}x {from:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn native_surface_rotation_preserves_artwork_cursor_and_clipped_overview() {
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
         space: RgbSpace::Srgb, depth: SampleDepth::U16,

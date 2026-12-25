@@ -50,3 +50,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } camadas
     }
 toolbar-edit-shape = Editar forma
+toolbar-snap-objects = Encaixar objetos

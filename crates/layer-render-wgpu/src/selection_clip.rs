@@ -183,16 +183,21 @@ impl SelectionClip {
         // Other affine placements are prepared once, not evaluated per brush dab.
         let translation = geometry.affine.0[..4] == [1., 0., 0., 1.];
         let mut edges = Vec::<f32>::new();
-        for contour in geometry.contours() {
-            for (a, b) in contour
-                .iter()
-                .zip(contour.iter().cycle().skip(1))
-                .take(contour.len())
-            {
-                let a = geometry.affine.map(*a);
-                let b = geometry.affine.map(*b);
-                edges.extend([a.x, a.y, b.x, b.y]);
+        let mut copy_edges = Vec::<std::ops::Range<u32>>::new();
+        for copy in geometry.copies() {
+            let first = edges.len() as u32 / 4;
+            for contour in geometry.contours() {
+                for (a, b) in contour
+                    .iter()
+                    .zip(contour.iter().cycle().skip(1))
+                    .take(contour.len())
+                {
+                    let a = geometry.affine.map(copy.point(*a));
+                    let b = geometry.affine.map(copy.point(*b));
+                    edges.extend([a.x, a.y, b.x, b.y]);
+                }
             }
+            copy_edges.push(first..edges.len() as u32 / 4);
         }
         let packing = match &geometry.shape {
             layer_core::SelectionShape::Pixels(p) => p.pixels_per_word(),
@@ -240,7 +245,8 @@ impl SelectionClip {
         };
         let words =
             (u64::from(bounds.width().div_ceil(packing)) * u64::from(bounds.height())).max(1);
-        let bytes = (32 + words * 4).next_multiple_of(16);
+        let scratch = if copy_edges.len() > 1 { words } else { 0 };
+        let bytes = (32 + (words + scratch) * 4).next_multiple_of(16);
         let source_bytes = match &geometry.shape {
             layer_core::SelectionShape::Pixels(_) => (32
                 + u64::from(source_region.width().div_ceil(packing))
@@ -322,7 +328,6 @@ impl SelectionClip {
             self.region = region;
             return Ok(());
         }
-        let edge_count = edges.len() as u32 / 4;
         if edges.is_empty() {
             edges.resize(4, 0.);
         }
@@ -333,12 +338,21 @@ impl SelectionClip {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let buffer = self.buffer.as_ref().unwrap();
-        let binding = crate::bindings::group(device, "selection raster inputs", &self.layout, [
-            params.as_entire_binding(),
-            edge_buffer.as_entire_binding(),
-            buffer.as_entire_binding(),
-            wgpu::BindingResource::TextureView(&self.no_positions),
-        ]);
+        let copies: Vec<_> = copy_edges.iter().enumerate().map(|(copy, range)| {
+            let last = u32::from(copy + 1 == copy_edges.len());
+            let contents: Vec<u8> = header.into_iter().chain([range.start, range.end, scratch as u32, last]).flat_map(u32::to_ne_bytes).collect();
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("selection contour parameters"),
+                contents: &contents,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            (range.len() as u32, crate::bindings::group(device, "selection raster inputs", &self.layout, [
+                params.as_entire_binding(),
+                edge_buffer.as_entire_binding(),
+                buffer.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&self.no_positions),
+            ]))
+        }).collect();
         // Encoder-ordered writes are essential: replay can use several different
         // selections in one submission, including in the browser backend.
         encoder.copy_buffer_to_buffer(&params, 0, buffer, 0, 32);
@@ -347,14 +361,16 @@ impl SelectionClip {
             label: Some("selection coverage initialization"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, &binding, &[]);
-        if edge_count > 0 {
-            pass.set_pipeline(&self.crossings);
-            pass.dispatch_workgroups(edge_count.min(columns), edge_count.div_ceil(columns), 1);
-        }
-        if bounds.height() > 0 {
-            pass.set_pipeline(&self.fill);
-            pass.dispatch_workgroups(bounds.height(), 1, 1);
+        for (edge_count, binding) in &copies {
+            pass.set_bind_group(0, binding, &[]);
+            if *edge_count > 0 {
+                pass.set_pipeline(&self.crossings);
+                pass.dispatch_workgroups((*edge_count).min(columns), edge_count.div_ceil(columns), 1);
+            }
+            if bounds.height() > 0 {
+                pass.set_pipeline(&self.fill);
+                pass.dispatch_workgroups(bounds.height(), 1, 1);
+            }
         }
         self.extent = Some(extent);
         self.geometry = Some(geometry.clone());

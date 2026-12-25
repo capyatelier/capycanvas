@@ -526,8 +526,8 @@ impl Document {
         for (h, _, guides) in self.artwork.guides.iter() {
             if to_canvas != Affine::IDENTITY {
                 let mut guides = guides.clone();
-                for (_, geometry) in &mut guides.rulers {
-                    *geometry = geometry.transformed(to_canvas);
+                for ruler in &mut guides.rulers {
+                    ruler.geometry = ruler.geometry.transformed(to_canvas);
                 }
                 *candidate.artwork.guides.get_mut(h).unwrap() = guides;
             }

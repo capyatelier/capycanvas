@@ -288,6 +288,7 @@ pub use numeric::{
     NumericControl, NumericError, WorkspaceValidationError, NumericKind, NumericMapping, NumericOperation, NumericRequest, NumericSliderSnap, NumericValue,
 };
 pub use session::{Notice, NoticeAction, NoticeActionId, refusal_message};
+pub use session::RulerAction;
 pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
@@ -661,6 +662,8 @@ command_ids! {
     ShowRulers,
     SnapRulers,
     DeleteRuler,
+    PauseRuler,
+    CenterRuler,
     AutoSelect,
     Fill,
     Undo,
@@ -908,6 +911,7 @@ impl CommandId {
                 | Self::FlipVertical
                 | Self::ShowRulers
                 | Self::SnapRulers
+                | Self::PauseRuler
                 | Self::EditLastStroke
                 | Self::LayerMaskEnabled
                 | Self::MoveLeaveCopy
@@ -1033,6 +1037,8 @@ impl CommandId {
             Self::Ruler | Self::ShowRulers => "ruler",
             Self::SnapRulers => "ruler-snap",
             Self::DeleteRuler => "delete",
+            Self::PauseRuler => "pause",
+            Self::CenterRuler => "cursor-sight",
             Self::AutoSelect => "auto-select",
             Self::Fill => "fill",
             Self::Undo | Self::UndoWorkspace => "undo",
@@ -1353,6 +1359,8 @@ impl CommandId {
             Self::ShowRulers => MessageId::COMMAND_SHOW_RULERS,
             Self::SnapRulers => MessageId::COMMAND_SNAP_RULERS,
             Self::DeleteRuler => MessageId::COMMAND_DELETE_RULER,
+            Self::PauseRuler => MessageId::COMMAND_PAUSE_RULER,
+            Self::CenterRuler => MessageId::COMMAND_CENTER_RULER,
             Self::AutoSelect => MessageId::COMMAND_AUTO_SELECT,
             Self::Fill => MessageId::COMMAND_FILL,
             Self::Undo => MessageId::COMMAND_UNDO,
@@ -1940,6 +1948,7 @@ pub enum UiAction {
     FrequencySeparation { id: u32, action: FrequencySeparationAction },
     SimplifyPaths { id: u32, action: SimplifyPathsAction },
     ChooseSnappedShape { index: usize },
+    Ruler { action: RulerAction },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },
     ActivateHeaderItem {
@@ -2335,7 +2344,7 @@ impl UiAction {
             | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
             | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. }
             | Self::ColorEditor { .. } | Self::PalettePrompt { .. } | Self::PaperPicker { .. }
-            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::ChooseSnappedShape { .. }
+            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::ChooseSnappedShape { .. } | Self::Ruler { .. }
             | Self::Tonal { .. } | Self::TransformReference { .. } | Self::ActivateHeaderItem { .. }
             | Self::MeasureHeader { .. } | Self::WorkspaceManager { .. } | Self::WindowFullscreen { .. }
             | Self::ShowClippedColors { .. } | Self::Navigator { .. } | Self::FilterPicker { .. } | Self::Layer { .. }
@@ -2430,7 +2439,7 @@ impl UiAction {
             },
             Self::Control { .. } | Self::ActivateTile { .. } | Self::ActivateHeaderItem { .. } | Self::DoubleClickTool { .. } | Self::ChooseToolVariant { .. } | Self::ToolSettingContact { .. }
             | Self::SetToolSetting { .. } | Self::ResetToolSetting { .. } | Self::ToggleSliderBookmark { .. } | Self::SetBrushOpacity { .. } | Self::SetBrushStrength { .. }
-            | Self::SetLayerOpacity { id: Some(_), .. } | Self::ChooseSnappedShape { .. } | Self::TransformReference { .. } | Self::Tonal { .. } | Self::SetColorSampleSize { .. }
+            | Self::SetLayerOpacity { id: Some(_), .. } | Self::ChooseSnappedShape { .. } | Self::Ruler { .. } | Self::TransformReference { .. } | Self::Tonal { .. } | Self::SetColorSampleSize { .. }
             | Self::ColorPicker { .. } | Self::CurveEditor { target: CurveEditorTarget::BrushInput { .. } | CurveEditorTarget::Effect { .. }, .. } => false,
         }
     }

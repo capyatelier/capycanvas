@@ -1422,7 +1422,11 @@ impl NumericPanelControls {
             }
             ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
-            ToolField::Menu(label, items, kind, class) => paint_tool_choice_menu(ctx, rect, class, label, key(kind, None), items.iter()),
+            ToolField::Menu(label, items, kind, class) => {
+                let none = ctx.snapshot.settings.localization.text(layer_ui::MessageId::SETTINGS_NONE);
+                let titled = class == layer_ui_kit::CapyMenuButton::ChoiceField && tile.is_none();
+                paint_tool_choice_menu(ctx, rect, class, [label, if titled { &none } else { label }], key(kind, None), items.iter());
+            }
             ToolField::BarChoice { id, label, face, items, icon } => match face {
                 CanvasBarFace::ToneStrip if items.len() > 1 => {
                     paint_bar_tone_strip(ctx, rect, items, |i| key(13, Some(i)), |i| format!("tool-options-{id}-{i}"));

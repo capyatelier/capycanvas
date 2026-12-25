@@ -13,6 +13,7 @@ mod live_edit;
 mod selection_stroke;
 mod shape_snap;
 mod stamp_journal;
+mod symmetry;
 mod vector_stroke;
 #[cfg(test)]
 mod test_support;

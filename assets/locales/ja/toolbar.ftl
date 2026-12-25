@@ -46,3 +46,4 @@ toolbar-editing-layer = 「{ $name }」を編集中
 toolbar-editing-mask = 「{ $name }」のマスクを編集中
 toolbar-layer-count = レイヤー{ $count }個
 toolbar-edit-shape = 図形を編集
+toolbar-snap-objects = オブジェクトをスナップ

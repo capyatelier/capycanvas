@@ -1829,7 +1829,7 @@ fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
     drain_gpu(&mut r, layer.scene(), extent);
     let now = web_time::Instant::now() + Duration::from_secs(5);
     r.wet.timeline_mut().stop();
-    let slot = r.wet.target(target).unwrap().strokes[&StrokeId(1)].slot;
+    let slot = r.wet.target(target).unwrap().strokes[&StrokeId(1)].slots[0];
     let mut prior = brush_record(&r, target, slot);
     for i in 1..=2 {
         let mut d = blue([80. + 35. * i as f32, 128.], 12.);
@@ -3626,7 +3626,7 @@ fn a_moving_tip_must_rest_on_the_paper_to_leave_a_lift_bead_at_any_size() {
         let mut dab = blue([64., 128.], size * 0.5);
         dab.contact[0] = 1.;
         dab.previous_contact = [1. / 240., 1., 0., 0.];
-        let (mut rec, _, _) = super::wet::StrokeRecord::open(0, &dab, &style, super::CellPitch::Fine);
+        let (mut rec, _, _) = super::wet::StrokeRecord::open(&dab, &style, super::CellPitch::Fine);
         for _ in 0..20 {
             rec.advance(&dab, &style).unwrap();
             assert_eq!(rec.dwell_factor(), 0., "moving {size} px tip at {}", dab.center.x);
@@ -4420,7 +4420,7 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
             pen.rotation = [angle.cos(), angle.sin()];
             pen.contact[0] = 1.;
             pen.previous_contact = [1. / 240., 1., azimuth, lean / 1.2];
-            let (mut stroke, _, _) = super::wet::StrokeRecord::open(0, &pen, &style, super::CellPitch::Fine);
+            let (mut stroke, _, _) = super::wet::StrokeRecord::open(&pen, &style, super::CellPitch::Fine);
             stroke.advance(&pen, &style).unwrap().0.chisel
         };
         let default_angle = brush.angle_radians;
@@ -4438,7 +4438,7 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
         dab.rotation = [twist.cos(), twist.sin()];
         dab.contact[0] = 1.;
         dab.previous_contact = [1. / 240., 1., azimuth, 0.6];
-        let (mut record, _, _) = super::wet::StrokeRecord::open(0, &dab, &follow, super::CellPitch::Fine);
+        let (mut record, _, _) = super::wet::StrokeRecord::open(&dab, &follow, super::CellPitch::Fine);
         assert!(angular_distance(record.advance(&dab, &follow).unwrap().0.chisel, dab.rotation) < 0.001);
         for azimuth in [-0.0001f32, 0.0001] {
             let mut previous = pose(default_angle + twist, azimuth, 0.);

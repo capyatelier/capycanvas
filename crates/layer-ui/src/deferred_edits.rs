@@ -197,7 +197,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         UiAction::ImageSize { action, .. } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
         UiAction::FrequencySeparation { action, .. } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
         UiAction::SimplifyPaths { action, .. } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
-        UiAction::ChooseSnappedShape { .. } => Some(Writes),
+        UiAction::ChooseSnappedShape { .. } | UiAction::Ruler { .. } => Some(Writes),
         UiAction::Tonal { .. } => Some(Reads),
         UiAction::ImportReport { action } => matches!(action, ImportReportAction::UseFlattenedImage { .. }).then_some(Writes),
         _ => None,
@@ -686,7 +686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
                 | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. }
-                | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Tonal { .. }
+                | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Ruler { .. } | UiAction::Tonal { .. }
                 | UiAction::TransformReference { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !detaches_live && !self.fill_waits_for_commit())
     }

@@ -46,7 +46,7 @@ pub(super) fn object_hit_contains((frame, reach, boxes): &ObjectHit, point: [f64
 #[derive(Debug)]
 enum HitMode {
     Filter(Vec<[f32; 2]>),
-    Canvas { transform: Option<Box<TransformHit>>, clone_disc: Option<(Point, f32)>, objects: Option<Box<ObjectHit>>, vector: Option<Box<VectorHit>> },
+    Canvas { transform: Option<Box<TransformHit>>, clone_disc: Option<(Point, f32)>, objects: Option<Box<ObjectHit>>, vector: Option<Box<VectorHit>>, guides: Option<super::rulers::GuideHits> },
 }
 
 #[derive(Debug)]
@@ -64,7 +64,7 @@ impl CanvasObjectHitSnapshot {
                 let at = [surface[0] / self.dpi, surface[1] / self.dpi];
                 handles.iter().any(|&c| super::filter_handles::filter_handle_contains(c, at))
             }
-            HitMode::Canvas { transform, clone_disc, objects, vector } => {
+            HitMode::Canvas { transform, clone_disc, objects, vector, guides } => {
                 let p = self.input.map(Point { x: surface[0], y: surface[1] });
                 let hit_transform = transform.as_deref().is_some_and(|t| match t {
                     TransformHit::All => true,
@@ -77,7 +77,7 @@ impl CanvasObjectHitSnapshot {
                         *inverted != (bounds.min.x <= p.x && p.x < bounds.max.x && bounds.min.y <= p.y && p.y < bounds.max.y)
                     }
                 });
-                if hit_transform || clone_disc.is_some_and(|(c, r)| super::clone_source::clone_disc_contains(c, r, p)) {
+                if hit_transform || guides.as_ref().is_some_and(|guides| guides.contains(p)) || clone_disc.is_some_and(|(c, r)| super::clone_source::clone_disc_contains(c, r, p)) {
                     return true;
                 }
                 if objects.is_none() && vector.is_none() { return false; }
@@ -117,7 +117,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         (0u8, doc.owner, doc.revision, doc.working.generation, self.engine.checkpoint(),
             std::mem::discriminant(&self.layer_interaction.tool), self.layer_interaction.tool.selection_tool().is_some(),
-            self.state.brush.tool, self.selection_masks.target(),
+            self.state.brush.tool, self.selection_masks.target(), self.rulers.visible,
             self.clone_disc().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(&mut h);
         self.hash_operation_hits(&mut h);
         self.hash_object_hits(&mut h);
@@ -135,9 +135,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             (!handles.is_empty()).then_some(HitMode::Filter(handles))
         } else {
             let (transform, clone_disc) = (self.transform_hit_snapshot().map(Box::new), self.clone_disc().map(|c| (c, self.disc_reach())));
-            let (objects, vector) = (self.object_hit_snapshot().map(Box::new), self.vector_hit_snapshot().map(Box::new));
-            (transform.is_some() || clone_disc.is_some() || objects.is_some() || vector.is_some())
-                .then_some(HitMode::Canvas { transform, clone_disc, objects, vector })
+            let (objects, vector, guides) = (self.object_hit_snapshot().map(Box::new), self.vector_hit_snapshot().map(Box::new), self.guide_hits());
+            (transform.is_some() || clone_disc.is_some() || objects.is_some() || vector.is_some() || guides.is_some())
+                .then_some(HitMode::Canvas { transform, clone_disc, objects, vector, guides })
         };
         let built = mode.map(|mode| Arc::new(CanvasObjectHitSnapshot {
             dpi: self.surface_scale(), input: self.state.camera.input_transform(), camera: self.state.camera.clone(), mode,

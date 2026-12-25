@@ -159,6 +159,7 @@ impl Pipelines {
                         include_str!("analytic_coverage.wgsl"),
                         include_str!("brush.wgsl"),
                         include_str!("selection_clip.wgsl"),
+                        include_str!("symmetry.wgsl"),
                     ])),
                 })
             })

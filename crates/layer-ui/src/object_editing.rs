@@ -356,7 +356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.operation.snapping { return None; }
         let targets = self.object_snap_targets().into_iter().map(|(h, b)| (h, rect(b, origin))).collect();
         let shift = Point { x: -origin[0] as f32, y: -origin[1] as f32 };
-        let rulers = if self.rulers.visible { self.engine.document().rulers().map(|ruler| layer_core::Ruler { geometry: ruler.geometry.translated(shift), ..ruler }).collect() } else { Vec::new() };
+        let rulers = self.snapping_rulers().map(|ruler| layer_core::Ruler { geometry: ruler.geometry.translated(shift), ..ruler }).collect();
         Some((Snapping::new(targets, rulers), origin))
     }
     pub(super) fn object_layer_bounds64(&self, layer: OccurrenceHandle) -> Option<[[f64; 2]; 2]> {

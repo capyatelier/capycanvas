@@ -93,10 +93,15 @@ fn mix_space_tap(paint: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(to_mix_space(working_unassociate(paint)) * paint.a, paint.a);
 }
 
-fn vogel(index: u32, count: u32, rotation: f32) -> vec2<f32> {
+fn vogel(index: u32, count: u32, rotation: f32, side: f32) -> vec2<f32> {
     let radius = sqrt((f32(index) + 0.5) / f32(count));
-    let angle = f32(index) * GOLDEN_ANGLE + rotation;
+    let angle = side * f32(index) * GOLDEN_ANGLE + rotation;
     return vec2<f32>(cos(angle), sin(angle)) * radius;
+}
+
+fn page_copies() -> u32 {
+    if !CONTACT_COPIES { return 1u; }
+    return material_sources.header.z;
 }
 
 fn material_result(fragment_position:vec4<f32>)->MaterialOutput {

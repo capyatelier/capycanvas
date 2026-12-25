@@ -1001,7 +1001,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => UiAction::SelectLibrarySet { set },
             BubbleSource::Control { control } => {
                 let group = control.tool_group_in(self.state.workspace.layout.fixed_settings()).ok_or("This tool is unavailable")?;
-                self.variant_action(self.group_activation(group))
+                self.recall_action(self.variant_action(self.group_activation(group)))
             }
         };
         let change = self.dispatch(action)?;

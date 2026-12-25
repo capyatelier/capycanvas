@@ -41,13 +41,22 @@ pub(super) fn destinations<'a>(tiles: &'a [BrushTile], damage: PixelRect, rectan
     }).collect())
 }
 
-pub(super) fn preview_end_bounds(batch: &DabBatch, dabs: &[Dab]) -> Option<layer_core::Rect> {
+pub(super) fn copy_rects(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<PixelRect> {
+    let damage = batch_pixel_rect(batch, extent);
+    if batch.style.copies() == 1 { return vec![damage]; }
+    (0..batch.style.copies()).map(|copy| {
+        let reach = batch.style.copy_dabs(dabs, copy).fold(layer_core::Rect::EMPTY, |reach, dab| reach.union(dab.bounds()));
+        pixel_rect(reach, extent).intersect(damage)
+    }).collect()
+}
+
+pub(super) fn preview_end_bounds(batch: &DabBatch, dabs: &[Dab], copy: usize) -> Option<layer_core::Rect> {
     if batch.kind != DabBatchKind::Preview || !dry_material::dry_flow(&batch.style) {
         return None;
     }
     batch
         .preview_end
-        .and_then(|i| dabs.get(i as usize))
+        .and_then(|i| dabs.get(i as usize + copy))
         .map(|d| d.bounds())
 }
 
@@ -383,25 +392,30 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
     }
     if !pointwise(&batch.style) && (!stable_blender(&batch.style) || batch.style.rendering.edge_after_stroke) {
         // Nonlocal materials retain their complete dependency sequence/region.
-        return page_coordinates(damage)
-            .map(|coordinate| BrushTile {
-                coordinate,
-                local: damage
-                    .intersect(page_rect(coordinate))
-                    .page_local(coordinate),
+        let mut pages = std::collections::BTreeMap::new();
+        for reach in copy_rects(batch, dabs, extent) {
+            for [x, y] in page_coordinates(reach) {
+                let local = reach.intersect(page_rect([x, y])).page_local([x, y]);
+                pages.entry([y, x]).and_modify(|whole: &mut PixelRect| *whole = whole.union(local)).or_insert(local);
+            }
+        }
+        return pages.into_iter()
+            .map(|([y, x], local)| BrushTile {
+                coordinate: [x, y],
+                local,
                 dabs: batch.first_dab..batch.first_dab + batch.dab_count,
                 indices: Vec::new(),
             })
             .collect();
     }
     let contact = batch.style.contact.as_ref();
-    let end = preview_end_bounds(batch, dabs);
     let unfed_dabs_are_identities = changes_pages_only_where_fed(batch);
     let mut tiles = std::collections::BTreeMap::<_, BrushTile>::new();
     for (index, original) in dabs.iter().enumerate() {
         if unfed_dabs_are_identities && feeds_no_paint(original) {
             continue;
         }
+        let end = preview_end_bounds(batch, dabs, index % batch.style.copies());
         let lift = end.is_some() && original.preview_tag() == layer_render::DabPreview::LiftOnly;
         if lift && end.is_some_and(|end| original.bounds().intersect(end).is_empty()) {
             continue;

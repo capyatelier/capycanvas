@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 const EXTENT: [u32; 2] = [768, 768];
 
-fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
+pub(crate) fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
     wait_until("the engine must settle", || {
         engine.backend_mut().poll_startup().unwrap();
         engine.render_frame().unwrap();
@@ -23,7 +23,7 @@ fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
     });
 }
 
-fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, Vec<u8>> {
+pub(crate) fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, Vec<u8>> {
     paint(engine.document())
         .raster
         .wait_data()
@@ -34,7 +34,7 @@ fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, Vec<u8>> {
         .collect()
 }
 
-fn engine(doc: Document, brush: BrushSnapshot, extent: [u32; 2], feedback: bool) -> (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>) {
+pub(crate) fn engine(doc: Document, brush: BrushSnapshot, extent: [u32; 2], feedback: bool) -> (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>) {
     let r = crate::memory::memory_tests::renderer(
         doc.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() },
@@ -50,7 +50,7 @@ fn engine(doc: Document, brush: BrushSnapshot, extent: [u32; 2], feedback: bool)
     (input, engine)
 }
 
-fn stroke(first: u64, count: usize, at: impl Fn(f32) -> ([f32; 2], f32)) -> Vec<PenEvent> {
+pub(crate) fn stroke(first: u64, count: usize, at: impl Fn(f32) -> ([f32; 2], f32)) -> Vec<PenEvent> {
     (0..count)
         .map(|i| {
             let phase = if i == 0 { PenPhase::Down } else if i + 1 == count { PenPhase::Up } else { PenPhase::Move };
@@ -65,7 +65,7 @@ fn stroke(first: u64, count: usize, at: impl Fn(f32) -> ([f32; 2], f32)) -> Vec<
         .collect()
 }
 
-fn draw(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<PenEvent>, events: &[PenEvent], cadence: usize) {
+pub(crate) fn draw(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<PenEvent>, events: &[PenEvent], cadence: usize) {
     for (index, event) in events.iter().enumerate() {
         input.push(*event).unwrap();
         if index % cadence == cadence - 1 || index + 1 == events.len() {

@@ -186,6 +186,7 @@ fn stamp_style(
         gamma_blend: false,
         native_grain: true,
         grain_ceiling_mapped: false,
+        symmetry: None,
     }
 }
 
@@ -10962,8 +10963,8 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
     let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-    let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
-    let [_, _, rx, ry] = pickup[0].center_radii;
+    let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| Some(0), |_| 0).unwrap();
+    let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
     let ay = f32::from_bits(binned.dabs[0].ay_packed[1]);
     assert!((rx * ax - 1.0).abs() < 1e-5 && (ry * ay - 1.0).abs() < 1e-5, "pickup radii {rx}, {ry} must invert the deposit axes {ax}, {ay}");
@@ -11248,8 +11249,8 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
         let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-        let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
-        pickup.last().unwrap().rot_fresh_kept
+        let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| Some(0), |_| 0).unwrap();
+        pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
     let skipped = last_exchange(&[at(0.0, 1.0), at(0.4, 0.0), at(0.8, 1.0)]);
     let direct = last_exchange(&[at(0.0, 1.0), at(0.8, 1.0)]);

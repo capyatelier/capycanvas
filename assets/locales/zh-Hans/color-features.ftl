@@ -435,3 +435,6 @@ color-features-export-psd-color-mode = { $layer } 以 RGB 颜色保存。
 color-features-export-psd-guides-dropped = { $count ->
    *[other] { $count } 条倾斜参考线将不会保存。Photoshop 仅支持水平和垂直参考线。
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] { $count } 条对称辅助线不会保存到 PSD。
+}

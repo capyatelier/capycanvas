@@ -110,7 +110,7 @@ fn contact_flags(style: &layer_render::DabStyle) -> u32 {
     }
 }
 
-type KernelKey = (u32, Entry, u8, bool, bool, bool, bool);
+type KernelKey = (u32, bool, Entry, u8, bool, bool, bool, bool);
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
@@ -130,16 +130,16 @@ impl Pipelines {
             immediate_size: 0,
         }));
         let mut kernels = std::collections::BTreeMap::new();
-        for contact in [0, 128, u32::MAX] {
+        for (contact, copies) in [0, 128, u32::MAX].into_iter().flat_map(|contact| [(contact, false), (contact, true)]) {
             for blender in blenders() {
-                let transport = dry_material::material_shader(device, Entries::Blend(blender), contact, MaterialOperation::Smudge);
+                let transport = dry_material::material_shader(device, Entries::Blend(blender), contact, copies, MaterialOperation::Smudge);
                 for entry in [Entry::Color, Entry::Coverage] {
                     let outputs = match entry {
                         Entry::Color => 0,
                         Entry::Coverage => 1 + usize::from(matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter)),
                     };
-                    kernels.insert((contact, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment), Deferred::compute(device,
-                        format!("destination material {} contact={contact:#x} {blender:?}", entry.name()),
+                    kernels.insert((contact, copies, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment), Deferred::compute(device,
+                        format!("destination material {} contact={contact:#x} copies={copies} {blender:?}", entry.name()),
                         &pipeline_layouts[outputs], &transport, entry.name()));
                 }
             }
@@ -149,7 +149,7 @@ impl Pipelines {
 
     pub fn kernel(&self, style: &layer_render::DabStyle, entry: Entry) -> &Deferred<wgpu::ComputePipeline> {
         let blender = blender(style);
-        &self.kernels[&(contact_flags(style), entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment)]
+        &self.kernels[&(contact_flags(style), style.symmetry.is_some(), entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment)]
     }
 
     fn output(&self,device:&PipelineDevice,style:&wgpu::Buffer,color:&resident::RasterWrite<'_,PageSurface>,
@@ -177,13 +177,16 @@ impl WgpuRasterizer {
         encoder: &mut crate::submission::CommandEncoder,
         batch_index: usize,
         batch: &DabBatch,
+        dabs: &[Dab],
         jobs: &[MaterialJob],
         layer_index: usize,
         target: BrushEncodingTarget,
     ) -> Result<(), GpuRasterError> {
         let preview = target.is_preview();
+        let copies = brush_tiles::copy_rects(batch, dabs, self.target_extent(batch.target));
+        let painting = |job: &MaterialJob| copies.iter().enumerate().filter(|(_, rect)| !rect.intersect(page_rect(job.coordinate)).is_empty()).fold(0, |copies, (copy, _)| copies | 1 << copy);
         let first_record = self.prepare_records(jobs.iter().map(|job| {
-            record([job.dabs.start, job.dabs.end - job.dabs.start, 0, 0], [rect_words(job.local)])
+            record([job.dabs.start, job.dabs.end - job.dabs.start, painting(job), 0], [rect_words(job.local)])
         }), encoder)?;
         let mut publications=Vec::with_capacity(jobs.len()*2);
         let mut written=Vec::with_capacity(jobs.len()*2);
@@ -344,7 +347,7 @@ mod tests {
         ] {
             assert_eq!(contact_flags(style), expected_flags);
             let b = blender(style);
-            let expected_key = (expected_flags, entry, b.kind as u8, b.paper, b.lift, b.cells, b.pigment);
+            let expected_key = (expected_flags, false, entry, b.kind as u8, b.paper, b.lift, b.cells, b.pigment);
             assert!(std::ptr::eq(
                 transport.kernel(style, entry),
                 &transport.kernels[&expected_key],

@@ -1,5 +1,5 @@
 //! Document-space drawing guides. Snapping is geometry, never pixel rendering.
-use crate::{DocumentError, Point, Rect};
+use crate::{DocumentError, Point, Rect, Symmetry, SymmetryMode};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_RULERS: usize = 1024;
@@ -11,6 +11,7 @@ pub enum RulerKind {
     Straight,
     Parallel,
     Radial,
+    Symmetry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,12 +20,21 @@ pub enum RulerGeometry {
     Straight { start: Point, end: Point },
     Parallel { start: Point, end: Point },
     Radial { center: Point },
+    Symmetry { center: Point, end: Point, mode: SymmetryMode, sections: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ruler {
     pub id: crate::authored::PortableId,
     pub geometry: RulerGeometry,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl Ruler {
+    pub fn new(id: crate::authored::PortableId, geometry: RulerGeometry) -> Self {
+        Self { id, geometry, paused: false }
+    }
 }
 
 /// A stroke owns this snapshot, so moving/changing guides cannot bend old ink.
@@ -52,30 +62,62 @@ impl RulerGeometry {
             Self::Straight { .. } => RulerKind::Straight,
             Self::Parallel { .. } => RulerKind::Parallel,
             Self::Radial { .. } => RulerKind::Radial,
+            Self::Symmetry { .. } => RulerKind::Symmetry,
         }
     }
     pub fn handles(self) -> (Point, Option<Point>) {
         match self {
             Self::Straight { start, end } | Self::Parallel { start, end } => (start, Some(end)),
             Self::Radial { center } => (center, None),
+            Self::Symmetry { center, end, .. } => (center, Some(end)),
         }
+    }
+    pub fn center(self) -> Option<Point> {
+        match self {
+            Self::Radial { center } | Self::Symmetry { center, .. } => Some(center),
+            _ => None,
+        }
+    }
+    pub fn symmetry(self) -> Option<Symmetry> {
+        let Self::Symmetry { center, end, mode, sections } = self else { return None };
+        Some(Symmetry { center, axis: unit(sub(end, center))?, mode, sections })
     }
     pub fn from_drag(kind: RulerKind, start: Point, end: Point) -> Self {
         match kind {
             RulerKind::Straight => Self::Straight { start, end },
             RulerKind::Parallel => Self::Parallel { start, end },
             RulerKind::Radial => Self::Radial { center: start },
+            RulerKind::Symmetry => Self::Symmetry { center: start, end, mode: SymmetryMode::Mirror, sections: 2 },
         }
+    }
+    pub fn with_handles(self, start: Point, end: Point) -> Self {
+        match self {
+            Self::Symmetry { mode, sections, .. } => Self::Symmetry { center: start, end, mode, sections },
+            _ => Self::from_drag(self.kind(), start, end),
+        }
+    }
+    pub fn angle(self) -> Option<f32> {
+        let (a, b) = self.handles();
+        b.map(|b| (b.y - a.y).atan2(b.x - a.x))
+    }
+    pub fn turned_to(self, angle: f32) -> Self {
+        let (a, Some(b)) = self.handles() else { return self };
+        let half = if self.center().is_some() { 0. } else { 0.5 };
+        let pivot = Point { x: a.x + (b.x - a.x) * half, y: a.y + (b.y - a.y) * half };
+        let length = (b.x - a.x).hypot(b.y - a.y);
+        let (sin, cos) = angle.sin_cos();
+        let along = |t: f32| Point { x: pivot.x + cos * length * t, y: pivot.y + sin * length * t };
+        self.with_handles(along(-half), along(1. - half))
     }
     pub fn translated(self, delta: Point) -> Self {
         let (a, b) = self.handles();
         let shift = |p: Point| Point { x: p.x + delta.x, y: p.y + delta.y };
-        Self::from_drag(self.kind(), shift(a), shift(b.unwrap_or(a)))
+        self.with_handles(shift(a), shift(b.unwrap_or(a)))
     }
     /// The same guide under a document transform, such as a straightened canvas.
     pub fn transformed(self, affine: crate::Affine) -> Self {
         let (a, b) = self.handles();
-        Self::from_drag(self.kind(), affine.map(a), affine.map(b.unwrap_or(a)))
+        self.with_handles(affine.map(a), affine.map(b.unwrap_or(a)))
     }
     pub fn validate(self) -> Result<(), DocumentError> {
         let (a, b) = self.handles();
@@ -85,12 +127,21 @@ impl RulerGeometry {
         if b.is_some_and(|b| unit(sub(b, a)).is_none()) {
             return Err(DocumentError::InvalidRuler("A ruler needs two distinct points"));
         }
+        if matches!(self, Self::Symmetry { mode, sections, .. } if !mode.admits(sections)) {
+            return Err(DocumentError::InvalidRuler("Unsupported number of symmetry sections"));
+        }
         Ok(())
     }
     /// Distance to a visible ruler body; endpoints are tested separately by UI.
     pub fn distance(self, point: Point) -> f32 {
         let (a, b) = self.handles();
         let p = sub(point, a);
+        if let Some(symmetry) = self.symmetry() {
+            return symmetry.rays().map(|d| {
+                let along = dot(p, d);
+                if along <= 0. { p.x.hypot(p.y) } else { (p.x * d.y - p.y * d.x).abs() }
+            }).fold(f32::INFINITY, f32::min);
+        }
         b.and_then(|b| unit(sub(b, a))).map_or(p.x.hypot(p.y), |d| (p.x * d.y - p.y * d.x).abs())
     }
 }
@@ -153,6 +204,9 @@ where
         .rev()
         .filter_map(|r| {
             let r = r.borrow();
+            if r.paused {
+                return None;
+            }
             let (a, b) = r.geometry.handles();
             let delta = sub(point, a);
             let (distance, origin, direction) = match r.geometry {
@@ -165,6 +219,7 @@ where
                 }
                 RulerGeometry::Parallel { .. } => (reach + delta.x.hypot(delta.y), point, unit(sub(b?, a))),
                 RulerGeometry::Radial { .. } => (reach + delta.x.hypot(delta.y), a, unit(delta)),
+                RulerGeometry::Symmetry { .. } => return None,
             };
             Some((distance, RulerConstraint { origin, direction }))
         })
@@ -188,12 +243,15 @@ pub(crate) fn validate_rulers(rulers: &[Ruler]) -> Result<(), DocumentError> {
 
 impl crate::Document {
     pub fn rulers(&self) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
-        self.artwork.guides.iter().flat_map(|(_, _, g)| g.rulers.iter().map(|(id, geometry)| Ruler { id: *id, geometry: *geometry }))
+        self.artwork.guides.iter().flat_map(|(_, _, g)| g.rulers.iter().copied())
+    }
+    pub fn symmetry(&self) -> Option<Symmetry> {
+        self.rulers().filter(|r| !r.paused).find_map(|r| r.geometry.symmetry())
     }
     pub fn ruler_edit(&self, rulers: Vec<Ruler>) -> Result<crate::Edit, DocumentError> {
         use crate::authored::*;
         validate_rulers(&rulers)?;
-        let value = (!rulers.is_empty()).then(|| Guides { rulers: rulers.into_iter().map(|r| (r.id, r.geometry)).collect() });
+        let value = (!rulers.is_empty()).then_some(Guides { rulers });
         let mut edits = Vec::new();
         let mut guides = self.artwork.guides.iter();
         if let Some((h, _, _)) = guides.next() {
@@ -224,16 +282,16 @@ mod tests {
     }
     #[test]
     fn constraints_are_local_stable_and_compose_with_affine_views() {
-        let line = Ruler { id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) } };
+        let line = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) } };
         assert!(choose_ruler([line], p(30., 40.), 12.).is_none());
         let snap = choose_ruler([line], p(30., 14.), 12.).unwrap();
         near(snap.project(p(200., 60.)), p(200., 10.));
-        let parallel = Ruler { id: identity(2), geometry: RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) } };
+        let parallel = Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) } };
         let snap = choose_ruler([parallel, line], p(30., 40.), 12.).unwrap();
         near(snap.project(p(40., 40.)), p(35., 45.));
         let snap = choose_ruler([parallel, line], p(30., 14.), 12.).unwrap();
         near(snap.project(p(40., 80.)), p(40., 10.));
-        let radial = Ruler { id: identity(3), geometry: RulerGeometry::Radial { center: p(5., 5.) } };
+        let radial = Ruler { paused: false, id: identity(3), geometry: RulerGeometry::Radial { center: p(5., 5.) } };
         let mut snap = choose_ruler([radial], p(5., 5.), 12.).unwrap();
         assert_eq!(snap.direction, None);
         snap.resolve(p(15., 15.));
@@ -248,6 +306,33 @@ mod tests {
         near(clipped[1], p(80., 80.));
     }
     #[test]
+    fn a_paused_or_symmetry_guide_never_steers_a_stroke() {
+        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
+        let mirror = Ruler::new(identity(2), RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 0.)));
+        assert!(choose_ruler([mirror], p(50., 50.), 12.).is_none());
+        assert!(choose_ruler([line, mirror], p(50., 10.), 12.).is_some());
+        assert!(choose_ruler([Ruler { paused: true, ..line }, mirror], p(50., 10.), 12.).is_none());
+    }
+    #[test]
+    fn symmetry_guides_keep_their_sections_while_they_move_and_turn() {
+        let guide = RulerGeometry::Symmetry { center: p(50., 50.), end: p(50., 20.), mode: SymmetryMode::Rotate, sections: 5 };
+        let moved = guide.translated(p(10., -5.));
+        assert_eq!(moved, RulerGeometry::Symmetry { center: p(60., 45.), end: p(60., 15.), mode: SymmetryMode::Rotate, sections: 5 });
+        let turned = guide.turned_to(0.);
+        assert_eq!(turned.center(), Some(p(50., 50.)));
+        near(turned.handles().1.unwrap(), p(80., 50.));
+        assert_eq!(turned.symmetry().unwrap().sections, 5);
+        let line = RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) }.turned_to(std::f32::consts::FRAC_PI_2);
+        near(line.handles().0, p(50., -40.));
+        near(line.handles().1.unwrap(), p(50., 60.));
+        let mirror = RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 20.));
+        for (point, distance) in [(p(58., 0.), 8.), (p(47., 900.), 3.), (p(50., 50.), 0.)] {
+            assert!((mirror.distance(point) - distance).abs() < 0.001);
+        }
+        let rays = RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., -10.), mode: SymmetryMode::Rotate, sections: 3 };
+        assert!((rays.distance(p(0., 30.)) - 30. * (60_f32).to_radians().sin()).abs() < 0.001, "between two rays, not on a full line");
+    }
+    #[test]
     fn ruler_history_is_validated_atomic_and_does_not_change_paint() {
         let mut editor = Editor::new(Document::new(
             PortableId::random(),
@@ -256,7 +341,7 @@ mod tests {
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
         let paint = editor.document().artwork.paint.clone();
-        let ruler = Ruler { id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
+        let ruler = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         assert!(editor.next_history_edit(false).is_some_and(|e| !e.changes_image(editor.document())));
         editor.undo().unwrap();
@@ -268,15 +353,16 @@ mod tests {
         for bad in [
             vec![ruler, ruler],
             vec![Ruler { id: identity(0), ..ruler }],
-            vec![Ruler { id: identity(2), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.) } }],
-            vec![Ruler { id: identity(2), geometry: RulerGeometry::Radial { center: p(f32::NAN, 0.) } }],
+            vec![Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.) } }],
+            vec![Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Radial { center: p(f32::NAN, 0.) } }],
+            vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Mirror, sections: 5 })],
+            vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Rotate, sections: 17 })],
         ] {
             let handle = editor.document().artwork.guides.iter().next().unwrap().0;
-            let values = bad.into_iter().map(|r| (r.id, r.geometry)).collect();
             let change = crate::authored::RecordChange::replace(
                 &editor.document().artwork.guides,
                 handle,
-                Some(crate::authored::Guides { rulers: values }),
+                Some(crate::authored::Guides { rulers: bad }),
             )
             .unwrap();
             let empty = crate::authored::RecordChange::replace(
@@ -296,7 +382,7 @@ mod tests {
             PortableId::random(), 128, 128,
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
-        let ruler = Ruler { id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
+        let ruler = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         let guides = editor.document().artwork.guides.clone();
         editor.perform(editor.document().ruler_edit(Vec::new()).unwrap()).unwrap();

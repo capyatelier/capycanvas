@@ -49,3 +49,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } livelli
     }
 toolbar-edit-shape = Modifica forma
+toolbar-snap-objects = Aggancia oggetti

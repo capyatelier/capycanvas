@@ -58,7 +58,7 @@ fn cancelling_a_persistent_rectangle_transform_preserves_unselected_ink_across_r
     live.append_raster_operation(id,RasterOperation {placement:Affine::IDENTITY,coverage:reveal_all(extent,[0;2]),
         kind:RasterOperationKind::Figure(Figure {shape:FigureShape::Rectangle,paint:FigurePaint::Fill,
             start:Point {x:911.,y:697.},end:Point {x:1219.,y:902.},width:4.,
-            colors:[[RgbSpace::Srgb.decode(46./255.) as f32,RgbSpace::Srgb.decode(46./255.) as f32,RgbSpace::Srgb.decode(46./255.) as f32,1.];2],alpha_locked:false,erase:false})}).unwrap();
+            colors:[[RgbSpace::Srgb.decode(46./255.) as f32,RgbSpace::Srgb.decode(46./255.) as f32,RgbSpace::Srgb.decode(46./255.) as f32,1.];2],alpha_locked:false,erase:false,symmetry:None})}).unwrap();
     flush(&mut live);crate::test_support::complete(live.backend());
     let saved=backing(&paint(live.document()).raster);
     assert!(!saved.is_empty(),"the rectangle must have real persistent raster backing");

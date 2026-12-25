@@ -117,6 +117,11 @@ fn step_fractional_cap(s: f32, w_in: f32, c: f32) -> vec2<f32> {
     return vec2<f32>(next_s, sa);
 }
 
+fn lay_contact(rule: u32, before: f32, s: f32, w: f32, cap: f32, joined: bool) -> f32 {
+    if !joined { return step_rule(rule, s, w, cap); }
+    return max(s, step_rule(rule, before, w, cap));
+}
+
 fn post_ordered_mask(loc_y: f32, m_in: f32, lod: f32, grad_k: f32, post: vec3<f32>, direct: bool) -> f32 {
     var m = m_in;
     if !direct && grad_k > 0.0 {

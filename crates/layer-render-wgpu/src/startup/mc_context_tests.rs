@@ -108,7 +108,7 @@ fn operation_batch(document: &mut Document, operation: OperationUse) -> DabBatch
         }, OperationUse::Figure => layer_core::RasterOperationKind::Figure(layer_core::Figure {
             shape: layer_core::FigureShape::Rectangle, paint: layer_core::FigurePaint::Fill,
             start: layer_core::Point {x:0.,y:0.}, end: layer_core::Point {x:64.,y:64.},
-            width: 1., colors: [[1.;4];2], alpha_locked: false, erase: false,
+            width: 1., colors: [[1.;4];2], alpha_locked: false, erase: false, symmetry: None,
         }) },
     }]);
     DabBatch { kind: DabBatchKind::RasterOperation(0), dab_count: 0,

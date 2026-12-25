@@ -115,7 +115,7 @@ impl BrushStamps {
             let (device,layout)=(r.device.for_recipe(),self.pipeline_layout.clone());
             let shader_device=device.clone();
             let shader=Deferred::new(move||shader_device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label:Some("brush stamp"),source:wgpu::ShaderSource::Wgsl(dry_material::specialize_contact(shader_source(flags),flags)),
+                label:Some("brush stamp"),source:wgpu::ShaderSource::Wgsl(dry_material::specialize_copies(dry_material::specialize_contact(shader_source(flags),flags),false)),
             }));
             Deferred::pipeline(move |mode|mode.compute(&device,&wgpu::ComputePipelineDescriptor {
                 label:Some("brush stamp"),layout:Some(&layout),module:&shader,entry_point:Some("stamp"),

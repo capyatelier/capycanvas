@@ -51,3 +51,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } слоя
     }
 toolbar-edit-shape = Изменить фигуру
+toolbar-snap-objects = Привязка объектов

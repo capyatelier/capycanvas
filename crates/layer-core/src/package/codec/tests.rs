@@ -88,12 +88,15 @@ fn fixture(depth: SampleDepth) -> Artwork {
         artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);
         Arc::make_mut(&mut artwork.outputs.get_mut(artwork.default_output).unwrap().context.phases).push((effect,2.125+index as f32));
     }
-    artwork.guides.insert(identity(60),Guides {rulers:vec![(identity(61),crate::RulerGeometry::Radial {center:Point{x:12.5,y:8.}})]}).unwrap();
+    artwork.guides.insert(identity(60),Guides {rulers:vec![crate::Ruler::new(identity(61),crate::RulerGeometry::Radial {center:Point{x:12.5,y:8.}})]}).unwrap();
     artwork.metadata=Arc::new(PhotoMetadata {exif:Some(Resource::from(vec![0,255,17,5])),
         xmp:Some(Resource::from(b"<xmp>paint</xmp>".to_vec())),iptc:Some(Resource::from(vec![0x1c,2,120,0,1,42]))});
     let output=artwork.outputs.get_mut(artwork.default_output).unwrap();
     output.name="Captured output".into(); output.sdr.exposure=0.5;
     artwork
+}
+fn manifest_of(bytes: &[u8]) -> Value {
+    let mut manifest=Value::Null; rewrite(bytes,|value|manifest=value.clone()); manifest
 }
 fn rewrite(bytes: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> { rewrite_with(bytes,Vec::new(),change) }
 fn rewrite_with(bytes: &[u8], added: Vec<(String,Vec<u8>)>, change: impl FnOnce(&mut Value)) -> Vec<u8> {
@@ -111,6 +114,30 @@ fn rewrite_with(bytes: &[u8], added: Vec<(String,Vec<u8>)>, change: impl FnOnce(
     let mut output=Vec::new(); archive::write_archive(&mut output,&mut members,64*1024*1024).unwrap(); output
 }
 
+#[test]
+fn symmetry_and_paused_guides_reopen_as_saved_and_later_kinds_are_preserved() {
+    use crate::{RulerGeometry,SymmetryMode};
+    let bytes=serialize(&prepare(&fixture(SampleDepth::U8),true));
+    let record=|manifest:&Value|manifest["objects"].as_array().unwrap().iter().position(|r|r["type"]=="capy.guides/1").unwrap();
+    let guides=|rulers:Value|rewrite(&bytes,|manifest| {let index=record(manifest);manifest["objects"][index]["data"]["rulers"]=rulers;});
+    let saved=|artwork:&Artwork| {let manifest=manifest_of(&serialize(&prepare(artwork,true)));manifest["objects"][record(&manifest)]["data"]["rulers"].clone()};
+    let id=identity(70);
+    let symmetry=|mode:&str,sections:u32|json!([{"id":id,"geometry":{"kind":"symmetry","center":[4.5,8.0],"end":[4.5,2.0],"mode":mode,"sections":sections}}]);
+    for (mode,name,sections) in [(SymmetryMode::Mirror,"mirror",2),(SymmetryMode::Mirror,"mirror",16),(SymmetryMode::Rotate,"rotate",5)] {
+        let artwork=editable(guides(symmetry(name,sections)));
+        assert_eq!(artwork.guides.iter().next().unwrap().2.rulers,[crate::Ruler::new(id,
+            RulerGeometry::Symmetry {center:Point {x:4.5,y:8.},end:Point {x:4.5,y:2.},mode,sections:sections as u8})]);
+        assert_eq!(saved(&artwork),symmetry(name,sections));
+    }
+    let paused=json!([{"id":id,"geometry":{"kind":"radial","center":[1.0,2.0]},"paused":true}]);
+    let artwork=editable(guides(paused.clone()));
+    assert!(artwork.guides.iter().next().unwrap().2.rulers[0].paused);
+    assert_eq!(saved(&artwork),paused);
+    for later in [symmetry("mirror",5),symmetry("rotate",17),symmetry("rotate",900),symmetry("spiral",4)] {
+        let outcome=open(backing(guides(later)),Default::default(),&AtomicBool::new(false)).unwrap();
+        assert!(!matches!(outcome,OpenOutcome::Candidate {..}),"{outcome:?}");
+    }
+}
 #[test]
 fn object_layer_fixtures_reopen_and_save_the_same_records() {
     for fixed in [include_bytes!("fixtures/shared-image-objects.capy").as_slice(), include_bytes!("fixtures/vector-objects.capy"),

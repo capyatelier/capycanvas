@@ -435,3 +435,6 @@ color-features-export-psd-color-mode = { $layer }은(는) RGB 색상으로 저�
 color-features-export-psd-guides-dropped = { $count ->
    *[other] 기울어진 안내선 { $count }개는 저장되지 않습니다. Photoshop은 가로 및 세로 안내선만 지원합니다.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] 대칭 안내선 { $count }개는 PSD에 저장되지 않습니다.
+}

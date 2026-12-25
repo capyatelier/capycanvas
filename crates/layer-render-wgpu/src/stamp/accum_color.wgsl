@@ -97,11 +97,18 @@ fn step_direct(
     return vec4<f32>(pack_direct_rgb(q.rgb), held_next, shown_next, 256.0 + f32(q.w));
 }
 
+struct LaidContact {
+    before: vec4<f32>,
+    claim: f32,
+}
+
 fn accum_hit_pixel(
     gx: u32, gy: u32, world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>,
     extra: DabExtra, canvas_g: f32, paper_q: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
     pidx: u32, loaded: ptr<function, bool>, state: ptr<function, vec4<f32>>, dirty: ptr<function, bool>,
+    joined: bool, laid: ptr<function, LaidContact>,
 ) {
+    if !joined { *laid = LaidContact(*state, 0.0); }
     let direct = !ACCUM_FAST && ACCUM_DIRECT;
     let ordered = ACCUM_ORDERED;
     if direct && (flags & FLAG_DIRECT_SEPARATE) == 0u && sel <= 0.0 { return; }
@@ -122,16 +129,21 @@ fn accum_hit_pixel(
     if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, extra.params.x, extra.fade_grain_lod.w, extra.post, direct); }
     if !direct && ordered { m *= sel; }
     if !direct && m <= 0.0 { return; }
-    if !(*loaded) { *state = load_color_state(pidx); *loaded = true; }
+    if !(*loaded) { *state = load_color_state(pidx); (*laid).before = *state; *loaded = true; }
+    let strength = extra.params.w * m;
+    let claim = strength * top;
+    if joined && claim <= (*laid).claim { return; }
+    (*laid).claim = claim;
+    if joined { *state = (*laid).before; }
     if direct {
-        let raw = clamp(m * extra.params.w, 0.0, 1.0);
+        let raw = clamp(strength, 0.0, 1.0);
         *state = step_direct(*state, extra.color.rgb, raw, sel, gx, gy, center, extra.hit_id, flags);
         *dirty = true;
     } else if !ACCUM_FAST && !ordered && (flags & FLAG_HAS_GRAIN) != 0u
         && (grain_mode & 31u) == GRAIN_MODE_CONTACT
         && top < 1.0 && is_contact_cap_rule(rule)
     {
-        let stepped = step_fractional_cap((*state).a, extra.params.w * m, extra.color.w * top);
+        let stepped = step_fractional_cap((*state).a, strength, extra.color.w * top);
         if stepped.y > 0.0 {
             let sa = stepped.y;
             if rule == 0u && blend_mode(blend_code) != 0u {
@@ -142,7 +154,7 @@ fn accum_hit_pixel(
             *dirty = true;
         }
     } else {
-        let next = step_color(rule, blend_code, *state, extra.color.rgb, extra.params.w * m, extra.color.w, ordered);
+        let next = step_color(rule, blend_code, *state, extra.color.rgb, strength, extra.color.w, ordered);
         if any(next != *state) {
             *state = next;
             *dirty = true;
@@ -206,6 +218,8 @@ fn main(
     var state1 = vec4<f32>(0.0);
     var dirty0 = false;
     var dirty1 = false;
+    var laid0 = LaidContact(vec4<f32>(0.0), 0.0);
+    var laid1 = LaidContact(vec4<f32>(0.0), 0.0);
 
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
@@ -214,14 +228,15 @@ fn main(
         let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
         let extra = load_dab_extra(cd.ay_packed.w);
         let center = cd.c_ax.xy;
+        let joined = joins_contact(cd);
         accum_hit_pixel(
             gx0, gy, vec2<f32>(wx0, wy), center, ax, ay, extra, grain0, pt0, sel0,
-            rule, blend_code, flags, grain_mode, pidx0, &loaded0, &state0, &dirty0,
+            rule, blend_code, flags, grain_mode, pidx0, &loaded0, &state0, &dirty0, joined, &laid0,
         );
         if has_p1 {
             accum_hit_pixel(
                 gx0 + 1u, gy, vec2<f32>(wx0 + 1.0, wy), center, ax, ay, extra, grain1, pt1, sel1,
-                rule, blend_code, flags, grain_mode, pidx0 + 1u, &loaded1, &state1, &dirty1,
+                rule, blend_code, flags, grain_mode, pidx0 + 1u, &loaded1, &state1, &dirty1, joined, &laid1,
             );
         }
     }

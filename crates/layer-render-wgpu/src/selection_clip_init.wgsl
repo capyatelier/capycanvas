@@ -1,4 +1,4 @@
-struct Params { rect: vec4<u32>, info: vec4<u32> }
+struct Params { rect: vec4<u32>, info: vec4<u32>, first_edge: u32, edge_end: u32, scratch: u32, last_copy: u32 }
 struct PackedSelection { rect: vec4<u32>, info: vec4<u32>, values: array<atomic<u32>> }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> edges: array<vec4<f32>>;
@@ -8,8 +8,8 @@ struct PackedSelection { rect: vec4<u32>, info: vec4<u32>, values: array<atomic<
 // scales with edge height, not with every pixel times every polygon edge.
 @compute @workgroup_size(64)
 fn crossings(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let index = group.y * groups.x + group.x;
-    if index >= arrayLength(&edges) { return; }
+    let index = params.first_edge + group.y * groups.x + group.x;
+    if index >= params.edge_end { return; }
     let e = edges[index];
     let first = u32(clamp(floor(min(e.y, e.w) - f32(params.rect.y)), 0., f32(params.rect.w)));
     let end = u32(clamp(ceil(max(e.y, e.w) - f32(params.rect.y)), 0., f32(params.rect.w)));
@@ -23,7 +23,7 @@ fn crossings(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) g
                 let x = u32(clamp(ceil(cross - .25 - f32(sx) * .5), 0., f32(params.rect.z)));
                 if x >= params.rect.z { continue; }
                 let bit = (x % 8u) * 4u + sy * 2u + sx;
-                atomicXor(&output.values[y * stride + x / 8u], 1u << bit);
+                atomicXor(&output.values[params.scratch + y * stride + x / 8u], 1u << bit);
             }
         }
     }
@@ -43,7 +43,7 @@ fn fill(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group
         let x = start + lane;
         let index = group.x * stride + x;
         var value = 0u;
-        if x < stride { value = atomicLoad(&output.values[index]); }
+        if x < stride { value = atomicLoad(&output.values[params.scratch + index]); }
         value ^= value << 4u;
         value ^= value << 8u;
         value ^= value << 16u;
@@ -59,11 +59,15 @@ fn fill(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group
         var incoming = carry;
         if lane > 0u { incoming ^= prefix[lane - 1u]; }
         value ^= incoming * 0x11111111u;
+        if params.scratch != 0u && x < stride {
+            atomicStore(&output.values[params.scratch + index], 0u);
+            value |= atomicLoad(&output.values[index]);
+        }
         var packed = 0u;
         for (var sample = 0u; sample < 8u; sample++) {
             packed |= countOneBits((value >> (sample * 4u)) & 15u) << (sample * 4u);
         }
-        if x < stride { atomicStore(&output.values[index], packed); }
+        if x < stride { atomicStore(&output.values[index], select(value, packed, params.last_copy != 0u)); }
         workgroupBarrier();
         if lane == 0u { carry ^= prefix[127]; }
         workgroupBarrier();

@@ -169,7 +169,7 @@ fn relief_evaluate(dab: Dab, world: vec2<f32>, paper: f32, paired: bool, require
     let profile = input.yzw;
     if gap <= k*profile.x { return vec2<f32>(0.0); }
     let loading=1.0-style.material_a.z+style.material_a.z*p*p;
-    let reference=required || (held!=0.0 && held<6.0*dab.flow*dab.color.a*loading);
+    let reference=required || (held!=0.0 && held<6.0*abs(dab.flow)*dab.color.a*loading);
     var engaged = true;
     var full_engaged = paired;
     if !rounded {

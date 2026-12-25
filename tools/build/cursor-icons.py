@@ -14,7 +14,7 @@ ICONS = (
     "ellipse-select", "polygon-select", "auto-select", "color-select",
     "selection-brush", "tonal-select", "lasso-fill", "hand", "eyedropper",
     "fill", "gradient", "gradient-radial", "gradient-reflected", "line",
-    "rectangle", "ellipse", "path", "ruler", "ruler-parallel", "ruler-radial",
+    "rectangle", "ellipse", "path", "ruler", "ruler-parallel", "ruler-radial", "ruler-symmetry",
     "ink", "charcoal",
 )
 SIZE = 64

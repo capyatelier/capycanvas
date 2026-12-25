@@ -818,6 +818,7 @@ impl Recipe {
             self.floats([c.paper,c.pressure_gain,c.edge_roughness,c.edge_scale,c.edge_relative,c.fibers,c.fiber_strength,c.depletion,c.ridge,c.hair_drag]);self.add(&c.linear_edge);
             self.add(&c.dry.is_some());if let Some(d)=c.dry {for pose in d.poses {self.floats(pose.radii);self.floats(pose.relief);}self.floats([d.softness,d.loading,d.corner,d.relief_offset]);}
         }
+        if style.copies()>1 {self.floats(crate::symmetry_words(style.symmetry.map(|symmetry|symmetry.guide)));}
         self.add(&style.retouch.is_some());if let Some(r)=&style.retouch {self.add(&(r.source,&r.references,r.flip));self.floats(r.offset);}
     }
 }

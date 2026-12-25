@@ -223,9 +223,9 @@ impl TileRoom {
         reached.into_iter().filter(|coordinate| !self.added.contains(coordinate)
             && self.before.as_ref().is_none_or(|data| !data.tiles.contains_key(&layer_core::raster::TileKey { plane: self.plane, coordinate: *coordinate }))).collect()
     }
-    fn admits(&mut self, dab: Dab) -> bool {
+    fn admits(&mut self, contact: impl Iterator<Item = Dab>) -> bool {
         if self.free >= self.whole() { return true; }
-        let fresh = self.fresh_tiles(dab);
+        let fresh: std::collections::BTreeSet<_> = contact.flat_map(|dab| self.fresh_tiles(dab)).collect();
         if fresh.len() > self.free { self.refused = true; return false; }
         self.free -= fresh.len();
         self.added.extend(fresh);
@@ -866,14 +866,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn expand_live_edit_dabs(
-        &self, target: SourceTarget, style: &DabStyle, dabs: Vec<Dab>, bounds: Rect, max_dabs: usize,
+        &self, target: SourceTarget, style: &mut DabStyle, dabs: Vec<Dab>, bounds: Rect, max_dabs: usize,
     ) -> Result<(Vec<Dab>, Rect), crate::live_edit::LiveEditNotice> {
-        if !style.stamp_wet_mix() || target.is_coverage() {
+        let mixed = style.stamp_wet_mix() && !target.is_coverage();
+        let copies = crate::symmetry::placed_copies(style);
+        if !mixed && copies == 1 {
             return Ok((dabs, bounds));
         }
-        let expanded = frame_steps::WetPending::default().push(style, &dabs, self.editor.document().target_extent(target), true);
-        if expanded.len() > max_dabs {
+        let mut expanded = if mixed {
+            frame_steps::WetPending::default().push(style, &dabs, self.editor.document().target_extent(target), true)
+        } else { dabs };
+        if expanded.len() * copies > max_dabs {
             return Err(crate::live_edit::LiveEditNotice::TooManyDabs);
+        }
+        if copies > 1 {
+            let mut placed = Vec::with_capacity(expanded.len() * copies);
+            crate::symmetry::place(style, &expanded, &mut placed);
+            expanded = placed;
         }
         let bounds = damage_for_dabs(&expanded);
         Ok((expanded, bounds))
@@ -903,12 +912,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let (target_generation, style) = (preview.target_generation, preview.pending_style.take());
             preview.pending_job_id = None;
             let editable = self.live_edit.editable.as_ref().filter(|e| is_authorized(&self.editor, e, target_generation));
-            let Some((style, target)) = style.zip(editable.map(|e| e.target)) else {
+            let Some((mut style, target)) = style.zip(editable.map(|e| e.target)) else {
                 self.cancel_live_edit_preview(None);
                 return true;
             };
             let dabs_result = dabs_result.and_then(|(dabs, bounds)| {
-                self.expand_live_edit_dabs(target, &style, dabs, bounds, crate::live_edit::LIVE_PREVIEW_MAX_DABS)
+                self.expand_live_edit_dabs(target, &mut style, dabs, bounds, crate::live_edit::LIVE_PREVIEW_MAX_DABS)
             });
             let fallback = match &dabs_result {
                 Err(LiveEditNotice::TooManyDabs) => true,
@@ -2943,10 +2952,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             before,
             last_good,
             candidate_brush,
-            style,
+            mut style,
         } = prep;
         let (dabs, bounds) = match output.0.and_then(|(dabs, bounds)| {
-            self.expand_live_edit_dabs(target, &style, dabs, bounds, crate::live_edit::MAX_LIVE_EDIT_DABS)
+            self.expand_live_edit_dabs(target, &mut style, dabs, bounds, crate::live_edit::MAX_LIVE_EDIT_DABS)
         }) {
             Ok(pair) => pair,
             Err(notice) => {
@@ -3422,6 +3431,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_up);
         self.prepare_live_edit_frame();
         self.composite_all |= rebuilt;
+        crate::symmetry::place_copies(&mut self.batches, &mut self.dabs);
 
         let time = timestamp_ns.filter(|now| *now != 0).map_or(self.animation_time, |now| {
             self.animation_seed + now.saturating_sub(*self.animation_origin_ns.get_or_insert(now)) as f32 * 1e-9
@@ -3876,9 +3886,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .iter()
             .filter(|batch| batch.kind == DabBatchKind::Persistent && batch.stroke_id == id && batch.target == target)
             .fold(self.stroke_dabs.get(&(id, target)).copied().unwrap_or(0), |next, batch| {
-                (if batch.stroke_start { 0 } else { next }) + u64::from(batch.dab_count)
+                (if batch.stroke_start { 0 } else { next }) + u64::from(batch.dab_count) * crate::symmetry::placed_copies(&batch.style) as u64
             });
-        self.ink_ledger.paint_through(target, pushed + active.wet.pending.len() as u64, mark);
+        self.ink_ledger.paint_through(target, pushed + (active.wet.pending.len() * crate::symmetry::placed_copies(&active.style)) as u64, mark);
     }
 
     /// Retire queued and active input after a renderer stops. Only already
@@ -4032,7 +4042,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
                 let is_stamp = stroke.brush.is_stamp();
-                let keep = (drawn.min(u64::from(u32::MAX)) as u32, hits.min(u64::from(u32::MAX)) as u32);
+                let copies = crate::symmetry::placed_copies(&stroke.style) as u64;
+                let keep = [drawn, hits].map(|dabs| (dabs / copies).min(u64::from(u32::MAX)) as u32).into();
                 self.builder.truncate_real(samples);
                 stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
                 stroke.live_holds.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
@@ -4431,6 +4442,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .unwrap_or_else(|| *self.transforms.back().expect("one transform is always retained"))
     }
 
+    fn stroke_symmetry(&self, style: &DabStyle) -> Option<layer_core::Symmetry> {
+        self.settings.ruler_snapping.filter(|_| style.execution.mirrors()).and_then(|_| self.document().symmetry())
+    }
+
     pub(crate) fn snap_to_ruler(&self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>) -> Option<layer_core::RulerConstraint> {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
@@ -4561,9 +4576,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
                 style.paper = style.needs_document_paper().then(|| self.document().paper_binding(target));
                 style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
-                style.selection = self.document().working.selection.as_ref().map(|selection| {
-                    std::sync::Arc::new(selection.translated(layer_core::offsets::point(self.document().target_offset(target).map(|v| -v))))
-                });
+                let into_target = layer_core::offsets::point(self.document().target_offset(target).map(|v| -v));
+                style.selection = self.document().working.selection.as_ref().map(|selection| std::sync::Arc::new(selection.translated(into_target)));
+                style.symmetry = self.stroke_symmetry(&style).map(|guide| layer_render::DabSymmetry { guide: guide.translated(into_target), placed: false });
                 let free_tiles = layer_core::ProjectLimits::default().tile_capacity().saturating_sub(self.document().saved_tiles());
                 let extra_targets: Vec<ExtraLiquifyTarget> = resolved_targets.into_iter().filter_map(|member| {
                     let SourceTarget::Paint(handle) = member.target else { return None; };
@@ -4871,7 +4886,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let dab = self.dabs[index];
             let primary_dab = translate_dab(dab, active.primary_delta);
             let admitted = if active.extra_targets.is_empty() {
-                active.room.admits(primary_dab)
+                active.room.admits(active.style.placements(primary_dab))
             } else if active.room.free >= total_whole {
                 true
             } else {
@@ -5220,6 +5235,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             style.selection = stroke.selection.clone();
             style.retouch = stroke.retouch.clone();
             style.paper = stroke.paper.clone();
+            style.symmetry = stroke.symmetry.map(|guide| layer_render::DabSymmetry { guide, placed: false });
             let wet_stamp = style.stamp_wet_mix() && !stroke.target.is_coverage();
             let raw_limit = if wet_stamp { None } else { self.completed_dab_limit };
             let mut generator = DabGenerator::new(self.document().composition().color.space);
@@ -5476,6 +5492,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.selection = active.style.selection.clone();
         stroke.retouch = active.style.retouch.clone();
         stroke.paper = active.style.paper.clone();
+        stroke.symmetry = active.style.symmetry.map(|symmetry| symmetry.guide);
+        let drawn_damage = stroke.symmetry.map_or(active.damage, |guide| guide.reach(active.damage));
         let is_stamp = stroke.brush.is_stamp();
         let tile_bound = active.room.bound(&active.before);
         let stroke_drawn_complete = !active.room.refused && active.persistent_started;
@@ -5495,7 +5513,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let completed_stroke = self.capture_live_pending_original(
                 stroke,
                 &active.before,
-                active.damage,
+                drawn_damage,
                 active.live_contact,
                 active.raw_tool,
                 active.tool_is_pen,
@@ -5560,7 +5578,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.capture_live_pending_original(
                 stroke,
                 &active.before,
-                active.damage,
+                drawn_damage,
                 active.live_contact,
                 active.raw_tool,
                 active.tool_is_pen,
@@ -6161,7 +6179,7 @@ mod tests {
         target
     }
     fn rulers_edit(document: &Document, rulers: Vec<layer_core::Ruler>) -> Edit {
-        let value = layer_core::authored::Guides { rulers:rulers.into_iter().map(|r| (r.id,r.geometry)).collect() };
+        let value = layer_core::authored::Guides { rulers };
         if let Some((handle, _, _)) = document.artwork.guides.iter().next() {
             Edit::Guides(layer_core::RecordChange::replace(&document.artwork.guides, handle, Some(value)).unwrap())
         } else { Edit::Guides(layer_core::RecordChange::insert(&document.artwork.guides, value)) }
@@ -6348,6 +6366,7 @@ mod tests {
             blend_space: Default::default(),
             paper: None,
             ordered_context: None,
+            symmetry: None,
         };
         let replay = |limit| {
             let mut generator = DabGenerator::new(engine.document().composition().color.space);
@@ -6385,6 +6404,7 @@ mod tests {
             blend_space: Default::default(),
             paper: None,
             ordered_context: None,
+            symmetry: None,
         };
         let mut replay = |limit| {
             (engine.completed_stroke, engine.completed_dab_limit, engine.rebuild_completed) = (Some(CompletedStroke::Owned(stroke.clone())), limit, true);
@@ -10879,6 +10899,7 @@ mod tests {
             engine.render_frame().unwrap();
             engine.backend.saw_reset = false;
             let guide = Ruler {
+                paused: false,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::from_drag(
                     kind,
@@ -10901,6 +10922,7 @@ mod tests {
             // A subsequent guide change does not redirect an active stroke.
             engine
                 .apply_edit(rulers_edit(engine.document(), vec![Ruler {
+                    paused: false,
                     id: layer_core::authored::PortableId::random(),
                     geometry: RulerGeometry::Parallel {
                         start: Point { x: 0., y: 0. },
@@ -10974,6 +10996,77 @@ mod tests {
                 35.
             );
         }
+    }
+
+    fn mirrored_at(x: f32) -> layer_core::Ruler {
+        layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Symmetry {
+            center: Point { x, y: 64. }, end: Point { x, y: 0. }, mode: layer_core::SymmetryMode::Mirror, sections: 2,
+        })
+    }
+
+    fn paired(dabs: &[Dab], x: f32) -> bool {
+        !dabs.is_empty() && dabs.chunks(2).all(|pair| pair.len() == 2 && pair[0].center.y == pair[1].center.y && (pair[0].center.x + pair[1].center.x - 2. * x).abs() < 0.001)
+    }
+
+    #[test]
+    fn a_symmetry_guide_pairs_live_predicted_and_replayed_contacts_as_one_stroke() {
+        let (mut producer, mut engine) = engine("symmetry", 128, 128);
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+        engine.apply_edit(rulers_edit(engine.document(), vec![mirrored_at(64.)])).unwrap();
+        engine.render_frame().unwrap();
+        engine.backend.persistent.clear();
+        let unpainted = engine.document().target_raster(engine.document().drawing_content().unwrap()).unwrap().clone();
+        producer.push(event(1, PenPhase::Down, 4.)).unwrap();
+        engine.render_frame().unwrap();
+        engine.apply_edit(rulers_edit(engine.document(), vec![mirrored_at(100.)])).unwrap();
+        producer.push(event(2, PenPhase::Move, 40.)).unwrap();
+        producer.push(PenEvent { flags: SampleFlags::PREDICTED, ..event(3, PenPhase::Move, 50.) }).unwrap();
+        engine.render_frame().unwrap();
+        assert!(paired(&engine.backend.preview, 64.), "the preview keeps the guide the stroke started with");
+        producer.push(event(4, PenPhase::Up, 60.)).unwrap();
+        engine.render_frame().unwrap();
+        let live = engine.backend.persistent.clone();
+        assert!(paired(&live, 64.));
+        engine.rebuild_all = true;
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend.persistent, live, "a replay repeats the same contacts");
+        assert!(engine.undo().unwrap());
+        assert_eq!(engine.document().target_raster(engine.document().drawing_content().unwrap()).unwrap(), &unpainted, "one undo removes both sides");
+    }
+
+    #[test]
+    fn a_paused_or_hidden_guide_and_a_vanished_one_leave_strokes_alone() {
+        let paused = layer_core::Ruler { paused: true, ..mirrored_at(64.) };
+        for (rulers, snapping, repeated) in [(vec![mirrored_at(64.)], Some(12.), true), (vec![paused], Some(12.), false), (vec![mirrored_at(64.)], None, false), (Vec::new(), Some(12.), false)] {
+            let (mut producer, mut engine) = engine("symmetry-off", 128, 128);
+            engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+            engine.set_ruler_snapping(snapping);
+            if !rulers.is_empty() { engine.apply_edit(rulers_edit(engine.document(), rulers)).unwrap(); }
+            engine.render_frame().unwrap();
+            engine.backend.persistent.clear();
+            for (sequence, phase, x) in [(1, PenPhase::Down, 4.), (2, PenPhase::Move, 30.), (3, PenPhase::Up, 40.)] {
+                producer.push(event(sequence, phase, x)).unwrap();
+                engine.render_frame().unwrap();
+            }
+            assert_eq!(engine.backend.persistent.iter().any(|dab| dab.center.x > 64.), repeated);
+        }
+    }
+
+    #[test]
+    fn a_full_drawing_refuses_a_contact_with_all_of_its_copies() {
+        let style = DabStyle { symmetry: Some(layer_render::DabSymmetry { guide: mirrored_at(512.).geometry.symmetry().unwrap(), placed: false }), ..DabStyle::for_brush(&default_brush(DefaultBrushPreset::GPen), StrokeTool::Brush) };
+        let mut room = TileRoom { before: None, plane: layer_core::raster::RasterPlane::Color, layer_planes: 1, pages: [4, 4], free: 1, added: Default::default(), refused: false, watercolor: false };
+        let (mut producer, mut painted) = engine("symmetry-room", 128, 128);
+        painted.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+        producer.push(event(1, PenPhase::Down, 40.)).unwrap();
+        producer.push(event(2, PenPhase::Up, 60.)).unwrap();
+        painted.render_frame().unwrap();
+        let contact = Dab { center: Point { x: 100., y: 100. }, radii: [8.; 2], ..painted.backend.persistent[0] };
+        assert!(!room.admits(style.placements(contact)), "one free tile holds one side only");
+        assert_eq!((room.free, room.added.len(), room.refused), (1, 0, true));
+        room.free = 2;
+        assert!(room.admits(style.placements(contact)));
+        assert_eq!((room.free, room.added.len()), (0, 2));
     }
 
     #[test]
@@ -11178,6 +11271,7 @@ mod tests {
             .unwrap();
         engine
             .apply_edit(rulers_edit(engine.document(), vec![Ruler {
+                paused: false,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::Straight {
                     start: Point { x: 0., y: 32. },
@@ -11224,6 +11318,7 @@ mod tests {
         );
         engine
             .apply_edit(rulers_edit(engine.document(), vec![Ruler {
+                paused: false,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::Radial {
                     center: Point { x: 16., y: 32. },
@@ -15528,14 +15623,14 @@ mod tests {
         assert!(rotated_pages.contains(&[1, 0]));
     }
 
-    #[test]
-    fn a_tip_with_empty_margins_damages_only_its_ink_live_edited_and_replayed() {
+    fn paint_damages_only_the_ink_of_its_tip(mirrored: bool) {
         let (mut producer, mut engine) = live_test_engine();
         engine.backend_mut().tip_bounds = Some(layer_render::TipBounds { extent: [256; 2], min: [96; 2], max: [160; 2] });
         let mut brush = engine.configured_brush().clone();
         brush.tip = layer_core::BrushTip::Mask(AssetId::from("tip:margins"));
         brush.diameter = 100.0;
         engine.set_brush(brush.clone()).unwrap();
+        if mirrored { engine.apply_edit(rulers_edit(engine.document(), vec![mirrored_at(64.)])).unwrap(); }
         let only_ink = |engine: &mut CanvasEngine<RecordingRenderer>, stage: &str| {
             let damages = std::mem::take(&mut engine.backend_mut().damages);
             assert!(!damages.is_empty(), "{stage} drew nothing");
@@ -15571,6 +15666,11 @@ mod tests {
         render_live_frame(&mut engine, 50_000_000);
         render_live_frame(&mut engine, 60_000_000);
         only_ink(&mut engine, "live edit settle");
+    }
+
+    #[test]
+    fn a_tip_with_empty_margins_damages_only_its_ink_live_edited_and_replayed() {
+        for mirrored in [false, true] { paint_damages_only_the_ink_of_its_tip(mirrored); }
     }
 
     #[test]
@@ -17559,7 +17659,7 @@ mod tests {
             .filter(|_| !wet).map(|s| layer_render::stamp_second_style(&batch.style, s));
         let clip = live.sub_range.map_or([0, 0, u32::MAX, u32::MAX], |r| r.tile_clip);
         let groups: Vec<&[Dab]> = if wet && live.tile_size.is_none() {
-            layer_render::stamp_wet_groups(slice, batch.style.wet_microbatch_k(), batch.first_stroke_dab as u32).collect()
+            layer_render::stamp_wet_groups(&batch.style, slice, batch.first_stroke_dab as u32).collect()
         } else {
             vec![slice]
         };

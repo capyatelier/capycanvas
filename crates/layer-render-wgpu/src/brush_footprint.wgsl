@@ -11,10 +11,16 @@ fn footprint_and_start(dab: Dab, world: vec2<f32>, field: vec2<f32>, held:f32, r
     return vec2<f32>(brush_footprint(dab, world, field), 0.0);
 }
 
+fn on_painted_side(dab: Dab, world: vec2<f32>) -> vec2<f32> {
+    return select(world, vec2<f32>(2.0 * dab.center.x - world.x, world.y), contact_side(dab) < 0.0);
+}
+
 fn evolving_contact(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> vec2<f32> {
-    return evolving_contact_prepared(world, dab.center, dab.radii, dab.rotation, dab.motion,
-        dab.previous, dab.contact, dab.previous_contact, dab.hardness, field,
-        dab.metric, dab.invariants.xy);
+    let side = contact_side(dab);
+    let turned = vec2<f32>(side, 1.0);
+    return evolving_contact_prepared(on_painted_side(dab, world), dab.center, dab.radii, dab.rotation * turned, dab.motion * turned,
+        dab.previous * vec4<f32>(1.0, 1.0, turned), dab.contact, dab.previous_contact * vec4<f32>(1.0, side, 1.0, 1.0), dab.hardness, field,
+        dab.metric * vec4<f32>(turned, turned.yx), dab.invariants.xy);
 }
 
 fn brush_footprint(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> f32 {

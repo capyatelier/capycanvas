@@ -2413,7 +2413,8 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         self.phone_layout()?;
         let mut primary = self.application_menu(crate::ApplicationMenu::Primary);
         let mut sections = primary.sections.split_off(2);
-        if self.state().workspace.layout.fixed_settings() {
+        {
+            let fixed = self.state().workspace.layout.fixed_settings();
             let grid = self.state().effective_phone_grid();
             let has_picker = |picker| {
                 grid.tiles.iter().any(|t| {
@@ -2421,7 +2422,15 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                 })
             };
             let mut pickers = Vec::new();
-            if !has_picker(crate::DrawerPicker::Select) {
+            if !has_picker(crate::DrawerPicker::FillAndShape) {
+                let mut item = crate::ContextMenuItem::command(
+                    self.localization().text(crate::MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE).to_string(),
+                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::FillAndShape } },
+                );
+                item.icon = Some("layer-fill-symbolic".into());
+                pickers.push(item);
+            }
+            if fixed && !has_picker(crate::DrawerPicker::Select) {
                 let cmd = self.command(crate::CommandId::Select);
                 let mut item = crate::ContextMenuItem::command(
                     cmd.label.to_string(),
@@ -2431,7 +2440,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                 item.enabled = cmd.enabled;
                 pickers.push(item);
             }
-            if !has_picker(crate::DrawerPicker::Filters) {
+            if fixed && !has_picker(crate::DrawerPicker::Filters) {
                 let mut item = crate::ContextMenuItem::command(
                     crate::Panel::Adjustments.localized_label(self.localization()).to_string(),
                     crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::Filters } },

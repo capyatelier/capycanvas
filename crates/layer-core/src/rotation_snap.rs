@@ -1,7 +1,44 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-const HOLD: f64 = 3. * PI / 180.;
-const REACH: f64 = 10. * PI / 180.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Catch {
+    pub hold: f64,
+    pub reach: f64,
+}
+
+impl Catch {
+    pub const TURN: Self = Self { hold: 3. * PI / 180., reach: 10. * PI / 180. };
+
+    pub fn apply(self, offset: f64) -> f64 { offset.signum() * self.response(offset.abs()) }
+
+    pub fn free(self, offset: f64) -> f64 {
+        if offset.abs() <= f64::from(f32::EPSILON) * 4. { return 0.; }
+        if offset.abs() >= self.reach { return offset; }
+        let (mut low, mut high) = (self.hold, self.reach);
+        for _ in 0..32 {
+            let mid = (low + high) * 0.5;
+            if self.response(mid) < offset.abs() { low = mid; } else { high = mid; }
+        }
+        offset.signum() * (low + high) * 0.5
+    }
+
+    pub fn near(self, value: f64, step: f64) -> f64 {
+        let target = (value / step).round() * step;
+        target + self.apply(value - target)
+    }
+
+    pub fn free_near(self, value: f64, step: f64) -> f64 {
+        let target = (value / step).round() * step;
+        target + self.free(value - target)
+    }
+
+    fn response(self, distance: f64) -> f64 {
+        if distance <= self.hold { return 0.; }
+        if distance >= self.reach { return distance; }
+        let t = (distance - self.hold) / (self.reach - self.hold);
+        t * t * ((2. * self.reach + self.hold) - (self.reach + self.hold) * t)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RotationSnap {
@@ -15,41 +52,17 @@ impl RotationSnap {
     pub fn rotate(&mut self, rotation: f32, delta: f32) -> Option<f32> {
         if !rotation.is_finite() || !delta.is_finite() { return None; }
         if delta == 0. { return Some(rotation); }
-        let input = if self.output == Some(rotation) { self.input } else { unsnap(f64::from(rotation)) };
+        let input = if self.output == Some(rotation) { self.input } else { Catch::TURN.free_near(f64::from(rotation), FRAC_PI_2) };
         self.input = wrap(input + wrap(f64::from(delta)));
         let rotation = wrap(Self::snap(self.input)) as f32;
         self.output = Some(rotation);
         Some(rotation)
     }
 
-    pub fn snap(rotation: f64) -> f64 {
-        let target = (rotation / FRAC_PI_2).round() * FRAC_PI_2;
-        let offset = rotation - target;
-        target + offset.signum() * response(offset.abs())
-    }
+    pub fn snap(rotation: f64) -> f64 { Catch::TURN.near(rotation, FRAC_PI_2) }
 }
 
 fn wrap(angle: f64) -> f64 { (angle + PI).rem_euclid(TAU) - PI }
-
-fn response(distance: f64) -> f64 {
-    if distance <= HOLD { return 0.; }
-    if distance >= REACH { return distance; }
-    let t = (distance - HOLD) / (REACH - HOLD);
-    t * t * ((2. * REACH + HOLD) - (REACH + HOLD) * t)
-}
-
-fn unsnap(rotation: f64) -> f64 {
-    let target = (rotation / FRAC_PI_2).round() * FRAC_PI_2;
-    let offset = rotation - target;
-    if offset.abs() <= f64::from(f32::EPSILON) * 4. { return target; }
-    if offset.abs() >= REACH { return rotation; }
-    let (mut low, mut high) = (HOLD, REACH);
-    for _ in 0..32 {
-        let mid = (low + high) * 0.5;
-        if response(mid) < offset.abs() { low = mid; } else { high = mid; }
-    }
-    target + offset.signum() * (low + high) * 0.5
-}
 
 #[cfg(test)]
 mod tests {
@@ -98,15 +111,28 @@ mod tests {
     #[test]
     fn response_is_monotonic_and_joins_free_rotation_smoothly() {
         let epsilon = 1e-7;
-        assert_eq!(response(HOLD), 0.);
-        assert!((response(HOLD + epsilon) / epsilon).abs() < 1e-4);
-        assert!(((response(REACH) - response(REACH - epsilon)) / epsilon - 1.).abs() < 1e-4);
+        let Catch { hold, reach } = Catch::TURN;
+        assert_eq!(Catch::TURN.apply(hold), 0.);
+        assert!((Catch::TURN.apply(hold + epsilon) / epsilon).abs() < 1e-4);
+        assert!(((Catch::TURN.apply(reach) - Catch::TURN.apply(reach - epsilon)) / epsilon - 1.).abs() < 1e-4);
         let mut previous = 0.;
         for step in 0..=9000 {
             let distance = (step as f64 * 0.01).to_radians();
-            let value = response(distance);
+            let value = Catch::TURN.apply(distance);
             assert!(value >= previous && value <= distance);
             previous = value;
+        }
+    }
+
+    #[test]
+    fn a_caught_value_returns_to_the_free_value_it_came_from() {
+        for catch in [Catch::TURN, Catch { hold: 4., reach: 14. }] {
+            for step in 1..=40 {
+                let free = catch.hold + (catch.reach * 1.5 - catch.hold) * step as f64 / 40.;
+                for offset in [free, -free] {
+                    assert!((catch.free(catch.apply(offset)) - offset).abs() < catch.reach * 1e-3, "{offset}");
+                }
+            }
         }
     }
 

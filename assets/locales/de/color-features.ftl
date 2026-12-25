@@ -440,3 +440,7 @@ color-features-export-psd-guides-dropped = { $count ->
     [one] 1 schräge Hilfslinie wird nicht gespeichert. Photoshop unterstützt nur horizontale und vertikale Hilfslinien.
    *[other] { $count } schräge Hilfslinien werden nicht gespeichert. Photoshop unterstützt nur horizontale und vertikale Hilfslinien.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+    [one] 1 Symmetrie-Hilfslinie wird nicht in der PSD gespeichert.
+   *[other] { $count } Symmetrie-Hilfslinien werden nicht in der PSD gespeichert.
+}

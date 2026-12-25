@@ -509,6 +509,8 @@ workspace-tool-description-snap-rulers = Batasi goresan ke garis bantu gambar
 
 workspace-tool-description-delete-ruler = Hapus garis bantu gambar terpilih
 
+workspace-tool-description-pause-ruler = Matikan garis bantu terpilih tanpa menghapusnya
+workspace-tool-description-center-ruler = Pindahkan garis bantu terpilih ke tengah halaman
 workspace-tool-description-auto-select = Seleksi area tersambung dengan warna serupa
 
 workspace-tool-description-fill = Isi area tersambung dengan warna gambar

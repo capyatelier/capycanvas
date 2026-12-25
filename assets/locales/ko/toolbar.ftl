@@ -46,3 +46,4 @@ toolbar-editing-layer = { $name } 편집 중
 toolbar-editing-mask = { $name } 마스크 편집 중
 toolbar-layer-count = 레이어 { $count }개
 toolbar-edit-shape = 도형 편집
+toolbar-snap-objects = 개체 스냅

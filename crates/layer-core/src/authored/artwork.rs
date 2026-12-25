@@ -1,6 +1,6 @@
 use super::{Handle, PortableId, Store, Image, ImageObject, PaintBase, vector::VectorObject};
 use crate::{BlendSpace, EffectProgram, EffectValue, ImageResolution, LayerBlend,
-    PhotoMetadata, RulerGeometry, Selection, SelectionMaskProperties,
+    PhotoMetadata, Ruler, Selection, SelectionMaskProperties,
     color::{DocumentColor, ProofRecipe, hdr::SdrRendition}, raster::RasterRevision};
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
@@ -147,7 +147,7 @@ pub enum Dimension { #[default] Scalar, Count, Angle, Time, SourcePixels, Compos
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSelection { pub selection: Selection }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Guides { pub rulers: Vec<(PortableId, RulerGeometry)> }
+pub struct Guides { pub rulers: Vec<Ruler> }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EvaluationContext { pub elapsed: f32, pub phases: Arc<Vec<(EffectHandle, f32)>> }
 impl EvaluationContext {

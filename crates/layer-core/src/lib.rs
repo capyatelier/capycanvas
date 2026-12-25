@@ -56,7 +56,7 @@ pub use pressure::PressureResponse;
 mod tilt;
 pub use tilt::{TiltAxes, TiltCalibration, TiltResponse};
 mod rotation_snap;
-pub use rotation_snap::RotationSnap;
+pub use rotation_snap::{Catch, RotationSnap};
 #[cfg(test)]
 mod curves_tests;
 #[cfg(test)]
@@ -72,6 +72,8 @@ mod figures;
 pub use figures::{Figure, FigurePaint, FigureShape, ellipse_outline};
 mod rulers;
 pub use rulers::{Ruler, RulerConstraint, RulerGeometry, RulerKind, choose_ruler};
+mod symmetry;
+pub use symmetry::{MAX_SYMMETRY_SECTIONS, Symmetry, SymmetryCopy, SymmetryMode};
 mod affine;
 pub mod offsets;
 pub use affine::{Affine, ImageTransform, Interpolation, LayerPlacement, TRANSFORM_SOURCE_PAGES};
@@ -631,6 +633,10 @@ impl BrushExecution {
     /// Retouching executions paint from the stroke's source, not a color.
     pub fn retouches(self) -> bool {
         matches!(self, Self::Clone | Self::Heal | Self::SpotHeal)
+    }
+
+    pub fn mirrors(self) -> bool {
+        !self.retouches() && self != Self::Liquify
     }
 
     /// Retouching executions that copy through an offset from a source point.
@@ -2239,6 +2245,7 @@ pub struct Stroke {
     pub blend_space: BlendSpace,
     pub paper: Option<paper::PaperBinding>,
     pub ordered_context: Option<OrderedStrokeContext>,
+    pub symmetry: Option<Symmetry>,
 }
 
 impl Stroke {
@@ -2294,6 +2301,7 @@ impl Stroke {
             blend_space: BlendSpace::Linear,
             paper: None,
             ordered_context: None,
+            symmetry: None,
         })
     }
 }
@@ -3229,7 +3237,7 @@ impl<'a> RootInventory<'a> {
         for selection in &self.selections {
             match &selection.shape {
                 SelectionShape::Pixels(p)=>{owners.insert((6,p.words().as_ptr() as usize as u64));},
-                SelectionShape::Contours(paths)=>owners.extend(paths.iter().map(|p|(7,p.as_ptr() as usize as u64))),
+                SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _)=>owners.extend(paths.iter().map(|p|(7,p.as_ptr() as usize as u64))),
             }
         }
         owners
@@ -3424,7 +3432,7 @@ fn edit_metadata(edit: &Edit) -> usize {
         Edit::Guides(c) => c.value.as_ref().map_or(0, |g| {
             g.rulers
                 .iter()
-                .map(|(_, g)| json_len(g).saturating_mul(4))
+                .map(|r| json_len(&r.geometry).saturating_mul(4))
                 .sum()
         }),
         Edit::ImportReport(c) => c.value.as_ref().map_or(0, authored::ImportReportRecord::metadata_bytes),
@@ -4109,7 +4117,7 @@ fn artwork_metadata(artwork: &Artwork) -> usize {
         .chain(artwork.guides.iter().map(|(_, _, v)| {
             v.rulers
                 .iter()
-                .map(|(_, g)| json_len(g).saturating_mul(4))
+                .map(|r| json_len(&r.geometry).saturating_mul(4))
                 .sum()
         }))
         .chain(artwork.outputs.iter().map(|(_, _, v)| {

@@ -37,6 +37,7 @@ fn main(
     let wx0 = f32(job.origin_x + qx0 * pitch) + half_p;
     let wy = f32(job.origin_y + qy * pitch) + half_p;
 
+    var before = vec4<f32>(0.0);
     var dirty = false;
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
@@ -47,25 +48,27 @@ fn main(
         let eff_flow = fc.x;
         let cap = fc.y;
         let center = cd.c_ax.xy;
+        let joined = joins_contact(cd);
+        if !joined { before = vec4<f32>(s0, s1, s2, s3); }
 
         let t0 = eval_tip(tip_local(vec2<f32>(wx0, wy), center, ax, ay), 0.0, 0.0, false);
         if t0 > 0.0 {
-            s0 = step_rule(rule, s0, eff_flow * t0, cap);
+            s0 = lay_contact(rule, before.x, s0, eff_flow * t0, cap, joined);
             dirty = true;
         }
         let t1 = eval_tip(tip_local(vec2<f32>(wx0 + pf, wy), center, ax, ay), 0.0, 0.0, false);
         if t1 > 0.0 {
-            s1 = step_rule(rule, s1, eff_flow * t1, cap);
+            s1 = lay_contact(rule, before.y, s1, eff_flow * t1, cap, joined);
             dirty = true;
         }
         let t2 = eval_tip(tip_local(vec2<f32>(wx0 + pf * 2.0, wy), center, ax, ay), 0.0, 0.0, false);
         if t2 > 0.0 {
-            s2 = step_rule(rule, s2, eff_flow * t2, cap);
+            s2 = lay_contact(rule, before.z, s2, eff_flow * t2, cap, joined);
             dirty = true;
         }
         let t3 = eval_tip(tip_local(vec2<f32>(wx0 + pf * 3.0, wy), center, ax, ay), 0.0, 0.0, false);
         if t3 > 0.0 {
-            s3 = step_rule(rule, s3, eff_flow * t3, cap);
+            s3 = lay_contact(rule, before.w, s3, eff_flow * t3, cap, joined);
             dirty = true;
         }
     }

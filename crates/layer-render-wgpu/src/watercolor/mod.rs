@@ -1,4 +1,5 @@
 use crate::{deferred::Deferred, paper::Grain, submission::{CommandEncoder, Submission}, GpuRasterError, PipelineDevice, Uploads};
+use layer_core::SymmetryCopy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -56,8 +57,8 @@ const RIBBON_META_STRIDE: u64 = 8_704;
 const RIBBON_META_SLOTS: usize = 32;
 const RIBBON_META_BYTES: u64 = RIBBON_META_SLOTS as u64 * RIBBON_META_STRIDE;
 const RIBBON_FIXED_BYTES: u64 = RIBBON_CELLS_BYTES + RIBBON_GEOM_BYTES + RIBBON_TMP_BYTES + RIBBON_META_BYTES;
-const BRUSH_SLOTS: u32 = 8;
-pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
+const BRUSH_SLOTS: u32 = 32;
+pub(crate) const BRUSH_RECORD_STRIDE: u64 = 304;
 const BRUSH_DELTA_STRIDE: u64 = 13 * 10 * 4;
 const BRUSH_RECORD_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_RECORD_STRIDE;
 const BRUSH_DELTA_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_DELTA_STRIDE;
@@ -189,6 +190,17 @@ impl Dab {
         };
     }
 
+    pub(crate) fn placed(self, copy: SymmetryCopy) -> Self {
+        Self {
+            centre: wet::placed_cell(copy, self.centre),
+            axis: copy.vector(self.axis),
+            move_dir: copy.vector(self.move_dir),
+            sweep: copy.vector(self.sweep),
+            chisel: copy.vector(self.chisel),
+            ..self
+        }
+    }
+
     fn uses_cell_midpoint(&self) -> bool {
         self.rb >= 3.0 && self.sweep.iter().all(|d| d.abs() <= 0.25 * self.rb)
     }
@@ -225,6 +237,7 @@ pub(crate) struct BrushRecordInit {
     pub tr_45_b: [f32; 4],
     pub stock: [f32; 4],
     pub tip_stock: [f32; 4],
+    pub guide: [f32; 4],
 }
 impl BrushRecordInit {
     fn bytes(&self) -> [u8; BRUSH_RECORD_STRIDE as usize] {
@@ -232,7 +245,7 @@ impl BrushRecordInit {
             self.wp, self.tip_cap, self.phys, self.char_p, self.dyn_p, self.aux_p,
             self.tr_c03, self.tr_g03, self.tr_p03, self.tr_45_a, self.tr_45_b,
             self.stock, self.tip_stock, [1.0, 1.0, 1.0, 0.0],
-            self.wp, self.stock,
+            self.wp, self.stock, [0.0; 4], [0.0; 4], self.guide,
         ];
         let mut out = [0u8; BRUSH_RECORD_STRIDE as usize];
         for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(rows.into_iter().flatten()) {
@@ -560,7 +573,7 @@ impl Pipelines {
     fn with_sources(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, coarse_src: &str, pitch: CellPitch, carry: CarryVariant) -> Self {
         let header = pitch.shader_header();
         let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
-            sim, include_str!("ribbon.wgsl")]);
+            include_str!("../symmetry.wgsl"), sim, include_str!("ribbon.wgsl")]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
         let selection_entry = crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None);
         let selection = crate::bindings::layout(device, "Watercolor selection", &[selection_entry]);
@@ -772,7 +785,7 @@ pub(crate) struct Phase {
     reach_reset: bool,
     fresh: BTreeSet<u32>,
     hold_dirty: bool,
-    brush_dirty_mask: u8,
+    brush_dirty_mask: u32,
     sampled: usize,
     dryness: Dryness,
     step_params_dirty: bool,
@@ -940,7 +953,7 @@ pub(crate) struct WetLayer {
     topology_changed: bool,
     fresh: BTreeSet<u32>,
     hold_dirty: bool,
-    brush_dirty_mask: u8,
+    brush_dirty_mask: u32,
     selection: wgpu::BindGroup,
     selection_buf: wgpu::Buffer,
     selected: bool,
@@ -1774,7 +1787,7 @@ impl WetLayer {
         let offset = u64::from(slot) * BRUSH_RECORD_STRIDE;
         uploads.write_at(encoder, &self.brush_record, offset, &init.bytes())?;
         encoder.clear_buffer(&self.brush_delta, u64::from(slot) * BRUSH_DELTA_STRIDE, Some(BRUSH_DELTA_STRIDE));
-        self.brush_dirty_mask &= !(1u8 << slot);
+        self.brush_dirty_mask &= !(1 << slot);
         let pitch = self.pitch();
         let side = pitch.slot_cells();
         let doc_w = self.extent[0].div_ceil(pitch.cell_pixels()).max(1);
@@ -1871,7 +1884,7 @@ impl WetLayer {
                 pos = fb_end;
             }
         }
-        self.brush_dirty_mask |= 1u8 << slot;
+        self.brush_dirty_mask |= 1 << slot;
         self.reach_needs_water = true;
         Ok(())
     }
@@ -2812,20 +2825,20 @@ impl WetLayer {
         }
     }
 
-    pub(crate) fn refresh_brush_opening(&mut self, encoder: &mut CommandEncoder, mask: u8) -> Result<(), GpuRasterError> {
+    pub(crate) fn refresh_brush_opening(&mut self, encoder: &mut CommandEncoder, mask: u32) -> Result<(), GpuRasterError> {
         self.update_brushes(encoder, mask, false)
     }
 
-    pub(crate) fn settle_brushes(&mut self, encoder: &mut CommandEncoder, mask: u8) -> Result<(), GpuRasterError> {
+    pub(crate) fn settle_brushes(&mut self, encoder: &mut CommandEncoder, mask: u32) -> Result<(), GpuRasterError> {
         self.update_brushes(encoder, mask, true)
     }
 
-    fn update_brushes(&mut self, encoder: &mut CommandEncoder, mask: u8, feed: bool) -> Result<(), GpuRasterError> {
+    fn update_brushes(&mut self, encoder: &mut CommandEncoder, mask: u32, feed: bool) -> Result<(), GpuRasterError> {
         let active = self.brush_dirty_mask & mask;
         if active == 0 { return Ok(()); }
-        let key = (Entry::SettleBrush, 0, usize::from(!feed), usize::from(active));
+        let key = (Entry::SettleBrush, 0, usize::from(!feed), active as usize);
         let group = if let Some(group) = self.groups.get(&key) { group.clone() } else {
-            let meta = self.dab_meta([u32::from(active), u32::from(!feed), 0, 0])?;
+            let meta = self.dab_meta([active, u32::from(!feed), 0, 0])?;
             let created = self.bound(Entry::SettleBrush, &[
                 self.brush_record.as_entire_binding(), meta.as_entire_binding(),
             ]);
@@ -2839,7 +2852,7 @@ impl WetLayer {
 
     pub(crate) fn apply_bead(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, bead: &wet::LastPatch, dwell_factor: f32, brush_slot: u32) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
-        self.settle_brushes(encoder, 1u8 << brush_slot)?;
+        self.settle_brushes(encoder, 1 << brush_slot)?;
         if dwell_factor <= 0.0 || bead.reach <= 0.0 { return Ok(()); }
         let pitch = self.pitch();
         let side = pitch.slot_cells();
@@ -2981,7 +2994,7 @@ impl WetLayer {
 
     pub(crate) fn step_lattice(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
-        self.settle_brushes(encoder, u8::MAX)?;
+        self.settle_brushes(encoder, u32::MAX)?;
         if self.tiles.is_empty() { return Ok(()); }
         if self.step_params_dirty {
             let params = Params { evaporation: self.evaporation, ..Params::default() };

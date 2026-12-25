@@ -358,6 +358,14 @@ fn entry(
         UiAction::Invoke {
             command: CommandId::EditLastStroke,
         } => Some(MessageId::COMMANDS_ALIAS_EDIT_LAST_STROKE),
+        UiAction::Invoke {
+            command: CommandId::PauseRuler,
+        } => Some(MessageId::COMMANDS_ALIAS_PAUSE_RULER),
+        UiAction::Layer {
+            action: LayerAction::Tool {
+                tool: LayerCanvasTool::Ruler { kind: RulerKind::Symmetry },
+            },
+        } => Some(MessageId::COMMANDS_ALIAS_SYMMETRY),
         _ => None,
     };
     let english = Localizer::shared(UiLanguage::English);
@@ -1233,8 +1241,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::TransformDistort => l.text(MessageId::COMMANDS_START_A_TRANSFORM_FIRST),
             C::ColorMixOklab | C::ColorMixLinear | C::ColorMixClassic | C::ColorMixPaint => l.text(MessageId::COMMANDS_PAINT_MIXING_UNAVAILABLE),
             C::TaperAuto | C::TaperOff | C::TaperFixed | C::TaperProportional => l.text(MessageId::COMMANDS_TAPER_UNAVAILABLE),
-            C::SnapRulers => l.text(MessageId::COMMANDS_SHOW_RULERS_FIRST),
-            C::DeleteRuler => l.text(MessageId::COMMANDS_SELECT_A_RULER_FIRST),
+            C::SnapRulers | C::DeleteRuler | C::PauseRuler | C::CenterRuler if !self.rulers.visible => l.text(MessageId::COMMANDS_SHOW_RULERS_FIRST),
+            C::DeleteRuler | C::PauseRuler => l.text(MessageId::COMMANDS_SELECT_A_RULER_FIRST),
+            C::CenterRuler => l.text(MessageId::COMMANDS_SELECT_A_CENTERED_GUIDE_FIRST),
             C::CompleteSelection
                 if self.layer_interaction.tool
                     != (LayerCanvasTool::Selection { kind: SelectionTool::Polygon }) =>

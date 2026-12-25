@@ -175,6 +175,11 @@ fn ribbon_dab_distance_wg(pos: vec2<f32>, scale: f32) -> f32 {
     return tip_distance(kind, pos - wg_dab.pos.xy, wg_dab.chisel.xy, g.x * scale, g.y * scale, g.z);
 }
 
+fn ribbon_share(selected: f32, pos: vec2<f32>) -> f32 {
+    if selected <= 0.0 || wg_brush.guide.w == 0.0 { return selected; }
+    return selected * copy_share(wg_brush.guide, u32(round(wg_brush.aux_p.z)), wg_dab, pos);
+}
+
 fn add_wg_limb(entry: u32, value: f32) {
     let bits = bitcast<u32>(value);
     let exponent = (bits >> 23u) & 255u;
@@ -506,9 +511,12 @@ fn ribbon_precompute_contact(@builtin(global_invocation_id) id: vec3<u32>, @buil
     let c = u32(ry * ribbon_meta.bbox.z + rx);
     let meta0 = ribbon_cells_ro.stat[c].meta0;
     let lword = meta0.x;
-    let sel_frac = bitcast<f32>(meta0.w);
+    var sel_frac = bitcast<f32>(meta0.w);
     let global = ribbon_meta.bbox.xy + vec2<i32>(rx, ry);
     let cell_pos = vec2<f32>(global);
+    if sel_frac > 0.0 && brush_records[bslot].guide.w != 0.0 {
+        sel_frac *= copy_share(brush_records[bslot].guide, u32(round(brush_records[bslot].aux_p.z)), ribbon_meta.dabs[i], cell_pos);
+    }
     if ribbon_cells_ro.stat[c].meta1.y == MISSING || (lword & LINK_ADMITTED) == 0u || sel_frac <= 0.0 || !ribbon_within_dab(i, cell_pos, false) {
         ribbon_geom_rw[geom_idx].v2.z = 0u;
         return;
@@ -537,7 +545,7 @@ fn ribbon_precompute_contact(@builtin(global_invocation_id) id: vec3<u32>, @buil
                 let rxc = cell_pos - ribbon_meta.dabs[i].pos.xy;
                 let axis = ribbon_meta.dabs[i].dir.zw;
                 let rb_s = max(half_width, 1.0 / SCALE);
-                let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
+                let lat = brush_records[bslot].tr_45_b.z * (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
                 let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * ((4.0 * SCALE) / 128.0);
                 let along = (ribbon_meta.dabs[i].motion.y + dot(rxc, axis)) / (2.0 * rb_s);
                 let dry_var = vnoise((clamp(lat, -1.0, 1.0) * 0.5 + 0.5) * strands, 0.08 * along * strands + brush_records[bslot].aux_p.x, 0.0);
@@ -581,7 +589,7 @@ fn ribbon_precompute_contact(@builtin(global_invocation_id) id: vec3<u32>, @buil
         let rxc = cell_pos - ribbon_meta.dabs[i].pos.xy;
         let axis = ribbon_meta.dabs[i].dir.zw;
         let rb_s = max(half_width, 1.0 / SCALE);
-        let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
+        let lat = brush_records[bslot].tr_45_b.z * (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
         let u_loc = dot(rxc, axis);
         let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * ((4.0 * SCALE) / 128.0);
         let along = (ribbon_meta.dabs[i].motion.y + u_loc) / (2.0 * rb_s);
@@ -605,7 +613,7 @@ fn ribbon_precompute_contact(@builtin(global_invocation_id) id: vec3<u32>, @buil
             let half_e = max(0.5 * (0.85 * rb_s + ribbon_meta.dabs[i].geom.y), 1e-6);
             let env = clamp(1.0 - ((u_loc - mid) / half_e) * ((u_loc - mid) / half_e), 0.0, 1.0);
             if env > 0.0 && uu > 0.0 && uu < 1.0 {
-                let sgn = select(-1.0, 1.0, lat >= 0.0);
+                let sgn = select(-1.0, 1.0, lat >= 0.0) * brush_records[bslot].tr_45_b.z;
                 ridge_env = env;
                 ridge_side = sgn * 6.75 * uu * uu * (1.0 - uu)
                     * (0.4 + 1.2 * vnoise(2.0 * lat + 5.0, 1.5 * along + brush_records[bslot].dyn_p.w, 0.0))
@@ -661,7 +669,7 @@ fn ribbon_hair_drag(cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32, brush_s
     let rxc = cell_pos - wg_dab.pos.xy;
     let axis = wg_dab.dir.zw;
     let rb_s = max(wg_dab.geom.x, 1.0 / SCALE);
-    let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
+    let lat = wg_brush.tr_45_b.z * (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let ell = lat * rb_s;
     let travel = wg_dab.motion.y;
     let film_h = max(w_h - c_h, 0.0);
@@ -768,7 +776,7 @@ fn ribbon_stage_fields(lane: u32, span_idx: u32, cur_masks: vec4<u32>, u_bflags:
                         let wet_r = smoothstep(0.4, 1.0, w_h / c_h) * (1.0 - smoothstep(0.15, 0.55, film_h))
                             * smoothstep(-0.2, 0.1, brush_sat - w_h / c_h) * 1.5 * smoothstep(0.25, 0.45, ext_now - w_h / c_h);
                         let r_side = bitcast<f32>(ribbon_geom_ro[u32(gi)].v2.y);
-                        mag = ridge_prefix * wet_r * r_env * r_side * wg_dab.rate.w * bitcast<f32>(ribbon_cells_rw.stat[c].meta0.w);
+                        mag = ridge_prefix * wet_r * r_env * r_side * wg_dab.rate.w * ribbon_share(bitcast<f32>(ribbon_cells_rw.stat[c].meta0.w), vec2<f32>(global));
                     }
                 }
                 if run_shear && is_body {
@@ -870,7 +878,7 @@ fn ribbon_stage_rel_max_and_demand(lane: u32, cur_masks: vec4<u32>, u_water: vec
                             contact = v0.xy * select(1.0, v0.w, w_sim <= WET);
                             profile = clamp(contact.y / max(rel_max, 1e-9), 0.0, 1.0);
                         }
-                        let q = ribbon_water_exchange(cell_pos, p_cell, bitcast<f32>(meta0.z), w_sim, c_h, sel_frac, contact, profile);
+                        let q = ribbon_water_exchange(cell_pos, p_cell, bitcast<f32>(meta0.z), w_sim, c_h, ribbon_share(sel_frac, cell_pos), contact, profile);
                         let q_out = max(q, 0.0);
                         req.x = q_out;
                         req.y = max(-q, 0.0);
@@ -965,6 +973,7 @@ fn ribbon_stage_inject(lane: u32, cur_masks: vec4<u32>, u_water: vec4<u32>) {
                     let gi = ribbon_geom_index(global);
                     let in_body = is_body && gi >= 0 && ribbon_geom_ro[u32(gi)].v2.z != 0u;
                     let blot = bitcast<f32>(meta0.z);
+                    let share = ribbon_share(sel_frac, cell_pos);
                     var contact = vec3<f32>(0.0);
                     var sample_pixels = 0u;
                     if in_body {
@@ -977,7 +986,7 @@ fn ribbon_stage_inject(lane: u32, cur_masks: vec4<u32>, u_water: vec4<u32>) {
                     let profile = clamp(contact.y / max(rel_max, 1e-9), 0.0, 1.0);
                     var q = 0.0;
                     if in_body || (w_sim > c_h && ex_suction) {
-                        q = ribbon_water_exchange(cell_pos, p_cell, blot, w_sim, c_h, sel_frac, contact.xy, profile);
+                        q = ribbon_water_exchange(cell_pos, p_cell, blot, w_sim, c_h, share, contact.xy, profile);
                     }
                     var streak_f = 1.0;
                     if q != 0.0 {
@@ -987,7 +996,7 @@ fn ribbon_stage_inject(lane: u32, cur_masks: vec4<u32>, u_water: vec4<u32>) {
                             let rxc = cell_pos - wg_dab.pos.xy;
                             let axis = wg_dab.dir.zw;
                             let rb_s = max(wg_dab.geom.x, 1.0 / SCALE);
-                            let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
+                            let lat = wg_brush.tr_45_b.z * (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
                             let u_loc = dot(rxc, axis);
                             let strands = wg_brush.char_p.y * 2.0 * rb_s * ((4.0 * SCALE) / 128.0);
                             let along = (wg_dab.motion.y + u_loc) / (2.0 * rb_s);
@@ -1013,7 +1022,7 @@ fn ribbon_stage_inject(lane: u32, cur_masks: vec4<u32>, u_water: vec4<u32>) {
                     dw_acc = w_sim - w1;
                     wg_dp[lane] += from_s;
                     wg_dpt[lane].x += alpha_app;
-                    let a_sel = contact.x * sel_frac;
+                    let a_sel = contact.x * share;
                     {
                         let dp0 = ribbon_cells_rw.live[c].dep;
                         var dep_out_xyz = dp0.xyz * wg_dpt[lane].y;

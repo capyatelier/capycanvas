@@ -46,3 +46,4 @@ toolbar-editing-layer = Düzenleniyor: { $name }
 toolbar-editing-mask = Maske düzenleniyor: { $name }
 toolbar-layer-count = { $count } katman
 toolbar-edit-shape = Şekli düzenle
+toolbar-snap-objects = Nesneleri hizala

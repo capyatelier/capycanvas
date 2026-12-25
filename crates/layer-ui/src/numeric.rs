@@ -223,6 +223,15 @@ impl NumericControl {
             scrub_snap: None,
         }
     }
+    pub fn degrees(min: f64, max: f64) -> Self {
+        Self {
+            scale: 180. / std::f64::consts::PI,
+            step: std::f64::consts::PI / 180.,
+            resolution: 0.00001,
+            digits: 1,
+            ..Self::number(min, max, 0.01, 3).unit("°")
+        }
+    }
     pub fn unit(mut self, unit: &str) -> Self {
         self.unit = unit.into();
         self.slider_snap = match unit {

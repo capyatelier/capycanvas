@@ -226,7 +226,7 @@ impl<'a> Accounting<'a> {
                     pixels.words().len().saturating_mul(4)
                 } else { 0 }
             }
-            SelectionShape::Contours(paths) => paths.iter().map(|path| {
+            SelectionShape::Contours(paths) | SelectionShape::Repeated(paths, _) => paths.iter().map(|path| {
                 if self.selections.insert(path.as_ptr() as usize) {
                     path.len().saturating_mul(std::mem::size_of::<Point>())
                 } else { 0 }

@@ -766,6 +766,7 @@ pub(crate) fn resolve_live_brush_and_style(
         .needs_document_paper()
         .then(|| editable.stroke.paper.clone().unwrap_or_else(|| doc.paper_binding(editable.target)));
     style.grain_seed = Some(editable.seed_stroke_id.0);
+    style.symmetry = editable.stroke.symmetry.map(|guide| layer_render::DabSymmetry { guide, placed: false });
 
     if !is_live_edit_eligible(
         &brush,

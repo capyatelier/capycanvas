@@ -46,3 +46,4 @@ toolbar-editing-layer = กำลังแก้ไข { $name }
 toolbar-editing-mask = กำลังแก้ไขมาสก์ { $name }
 toolbar-layer-count = { $count } เลเยอร์
 toolbar-edit-shape = แก้ไขรูปทรง
+toolbar-snap-objects = ดูดติดวัตถุ

@@ -79,7 +79,7 @@ fn ellipse_distance(point: vec2<f32>, axes: vec2<f32>) -> f32 {
     }
     return select(length(p-q),-length(p-q),inside);
 }
-fn figure_color(p: vec2<f32>) -> vec4<f32> {
+fn figure_coverage(p: vec2<f32>) -> vec2<f32> {
     let code = u32(settings.options.y)%16u;
     let shape = code%3u;
     let paint = code/3u;
@@ -99,16 +99,21 @@ fn figure_color(p: vec2<f32>) -> vec4<f32> {
             d=length(max(q,vec2<f32>(0.)))+min(max(q.x,q.y),0.);
         } else { d=ellipse_distance(local,radius); }
     }
-    let foreground=vec4<f32>(settings.color.rgb*settings.color.a,settings.color.a);
-    if shape==0u { return foreground*clamp(.5-d,0.,min(1.,settings.options.z)); }
-    if paint==1u { return foreground*clamp(.5-d,0.,1.); }
+    if shape==0u { return vec2(clamp(.5-d,0.,min(1.,settings.options.z)),0.); }
+    if paint==1u { return vec2(clamp(.5-d,0.,1.),0.); }
     let outer=clamp(.5+half_width-d,0.,1.);
     let inner=clamp(.5-half_width-d,0.,1.);
-    let outline=outer-inner;
-    if paint==0u { return foreground*outline; }
-    let interior=inner;
+    return vec2(outer-inner,select(inner,0.,paint==0u));
+}
+fn figure_color(p: vec2<f32>, guide: vec4<f32>) -> vec4<f32> {
+    var coverage=figure_coverage(p);
+    for (var copy=1u;copy<symmetry_sections(guide);copy++) {
+        coverage=max(coverage,figure_coverage(symmetry_source(guide,copy,p)));
+        coverage.y=min(coverage.y,1.-coverage.x);
+    }
+    let foreground=vec4<f32>(settings.color.rgb*settings.color.a,settings.color.a);
     let background=vec4<f32>(settings.source_over.rgb*settings.source_over.a,settings.source_over.a);
-    return foreground*outline+background*interior;
+    return foreground*coverage.x+background*coverage.y;
 }
 fn scene_clip(v:Vertex) {
     if any(v.uv<vec2<f32>(0.)) || any(v.uv>vec2<f32>(1.)) {discard;}
@@ -202,7 +207,7 @@ fn scene_fill_over(input:FillInput)->vec4<f32> {
 }
 @fragment fn fragment_figure(v:Vertex)->@location(0) vec4<f32> {
     scene_clip(v);
-    let src=figure_color(scene_operation_point(scene_operation_local(v)))*scene_read(front,v).r;
+    let src=figure_color(scene_operation_point(scene_operation_local(v)),settings.paper_axes)*scene_read(front,v).r;
     let dst=scene_read(back,v);
     if settings.options.y>=16. {return select(dst*(1.-src.a),dst,settings.options.w>.5);}
     return scene_operation_over(src,dst);

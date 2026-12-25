@@ -46,3 +46,4 @@ toolbar-editing-layer = 正在編輯{ $name }
 toolbar-editing-mask = 正在編輯{ $name }的遮罩
 toolbar-layer-count = { $count } 個圖層
 toolbar-edit-shape = 編輯形狀
+toolbar-snap-objects = 吸附物件

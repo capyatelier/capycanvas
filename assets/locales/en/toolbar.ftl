@@ -46,3 +46,4 @@ toolbar-editing-layer = Editing { $name }
 toolbar-editing-mask = Editing { $name } mask
 toolbar-layer-count = { $count } layers
 toolbar-edit-shape = Edit shape
+toolbar-snap-objects = Snap objects

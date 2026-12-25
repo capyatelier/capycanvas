@@ -44,6 +44,7 @@ fn main(
     let g2 = 1.0 - d * (1.0 / 3.0);
     let g3 = 1.0;
 
+    var before = vec4<f32>(0.0);
     var dirty = false;
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
@@ -53,13 +54,15 @@ fn main(
         let fc = unpack2x16unorm(cd.ay_packed.z);
         let loc = tip_local(world, cd.c_ax.xy, ax, ay);
         let tip = eval_tip(loc, 0.0, 0.0, false);
+        let joined = joins_contact(cd);
+        if !joined { before = vec4<f32>(s0, s1, s2, s3); }
         if tip > 0.0 {
             let b = fc.x * tip;
             let cap = fc.y;
-            s0 = step_rule(rule, s0, b * g0, cap);
-            s1 = step_rule(rule, s1, b * g1, cap);
-            s2 = step_rule(rule, s2, b * g2, cap);
-            s3 = step_rule(rule, s3, b * g3, cap);
+            s0 = lay_contact(rule, before.x, s0, b * g0, cap, joined);
+            s1 = lay_contact(rule, before.y, s1, b * g1, cap, joined);
+            s2 = lay_contact(rule, before.z, s2, b * g2, cap, joined);
+            s3 = lay_contact(rule, before.w, s3, b * g3, cap, joined);
             dirty = true;
         }
     }

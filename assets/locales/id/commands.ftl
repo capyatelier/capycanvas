@@ -177,6 +177,8 @@ command-snap-rulers = Lekatkan ke garis bantu
 
 command-delete-ruler = Hapus garis bantu
 
+command-pause-ruler = Jeda garis bantu
+command-center-ruler = Pusatkan di halaman
 command-auto-select = Seleksi otomatis
 
 command-fill = Isi
@@ -832,6 +834,7 @@ commands-show-rulers-first = Tampilkan garis bantu terlebih dahulu
 
 commands-select-a-ruler-first = Pilih garis bantu terlebih dahulu
 
+commands-select-a-centered-guide-first = Pilih garis bantu radial atau simetri terlebih dahulu
 commands-use-the-polygon-selection-tool = Gunakan alat seleksi poligon
 
 commands-place-at-least-three-points-first = Tempatkan setidaknya tiga titik terlebih dahulu
@@ -1318,3 +1321,5 @@ command-import-report = Laporan Impor…
 command-edit-last-stroke = Perbarui Goresan Terakhir
 commands-help-edit-last-stroke = Goresan terakhir digambar ulang saat Anda mengubah pengaturan kuas.
 commands-alias-edit-last-stroke = kuas langsung gambar ulang goresan edit goresan terakhir
+commands-alias-symmetry = cermin menggambar cermin panduan gambar penggaris simetris
+commands-alias-pause-ruler = matikan simetri matikan garis bantu

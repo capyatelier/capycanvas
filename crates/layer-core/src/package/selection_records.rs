@@ -61,6 +61,7 @@ pub fn encode_selection(selection: &Selection, resources: &mut impl SelectionRes
                 .collect::<Result<Vec<_>, _>>().map(Value::Array)).collect::<Result<Vec<_>, _>>()?;
             json!({"contours":paths})
         },
+        SelectionShape::Repeated(..) => return Err("A saved selection cannot repeat".into()),
         SelectionShape::Pixels(pixels) => json!({"pixels":resources.pixels(pixels)?}),
     };
     let mut result = Map::new();

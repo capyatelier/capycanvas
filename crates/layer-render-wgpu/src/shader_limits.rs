@@ -270,6 +270,7 @@ pub(crate) mod tests {
                 &header,
                 include_str!("paper_sample.wgsl"),
                 include_str!("selection_clip.wgsl"),
+                include_str!("symmetry.wgsl"),
                 include_str!("watercolor/sim.wgsl"),
                 include_str!("watercolor/ribbon.wgsl"),
             ]);

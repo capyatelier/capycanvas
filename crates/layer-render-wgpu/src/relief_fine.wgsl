@@ -109,7 +109,7 @@ fn relief_contact(dab:Dab,world:vec2<f32>,paper:f32,held:f32,required:bool)->vec
     var blend=1.0;
     let fine=contact_feature(16384u,radius<8.0) && radius<8.0 && !contact_feature(4096u,style.material_a.x>0.0);
     if fine {
-        let dose=6.0*dab.flow*dab.color.a;
+        let dose=6.0*abs(dab.flow)*dab.color.a;
         if dose<=0.0 {return vec2<f32>(0.0);}
         filtered=relief_supersampled(dab,world,paper,dose);
         blend=relief_transfer((radius-4.0)*0.25);

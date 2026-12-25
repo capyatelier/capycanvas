@@ -1,8 +1,26 @@
 
 override CONTACT_FLAGS: u32 = 4294967295u;
 override CONTACT_ABSENT: u32 = 0u;
+override CONTACT_COPIES: bool = true;
 fn contact_feature(bit: u32, dynamic: bool) -> bool {
     return (CONTACT_ABSENT & bit) == 0u && select((CONTACT_FLAGS & bit) != 0u, dynamic, CONTACT_FLAGS == 4294967295u);
+}
+
+fn contact_copies() -> u32 {
+    if !CONTACT_COPIES { return 1u; }
+    return max(u32(abs(style.guide.w)), 1u);
+}
+
+fn joins_contact(dab: Dab) -> bool {
+    return CONTACT_COPIES && dab.flow < 0.0;
+}
+
+fn copy_strength(laid: f32, dab: Dab, world: vec2<f32>) -> f32 {
+    return laid / (1.0 + 0.01 * distance(world, dab.center) / max(dab.radii.x, dab.radii.y));
+}
+
+fn contact_side(dab: Dab) -> f32 {
+    return select(1.0, -1.0, CONTACT_COPIES && dab.invariants.z < 0.0);
 }
 
 fn contact_uniform() -> bool {

@@ -937,6 +937,16 @@ impl Recipes {
     }
 }
 
+fn whole_pixel_line(from: [f32; 2], to: [f32; 2], thickness: f32, scale: f32) -> [[f32; 2]; 2] {
+    let [mut from, mut to] = [from, to].map(|p| p.map(|v| v * scale));
+    let half = 0.5 * thickness * scale;
+    for (from, to) in from.iter_mut().zip(&mut to).filter(|(from, to)| (**from - **to).abs() < 0.01) {
+        *from = (*from - half).round() + half;
+        *to = *from;
+    }
+    [from, to]
+}
+
 impl ViewportPresenter {
     /// Bind an immutable guide built on this device without staging any image
     /// pixels through the host. The previous buffer remains valid until here.
@@ -2060,13 +2070,11 @@ impl ViewportPresenter {
 
     pub fn set_cursor(&mut self, device: &wgpu::Device, segments: &[CursorSegment], output_scale: crate::OutputScale) {
         let scale = output_scale.factor();
-        let vertices = segments.iter().map(|s| CursorSegment {
-                from: s.from.map(|v| v * scale),
-                to: s.to.map(|v| v * scale),
-                distance: s.distance * scale,
-                marker: s.marker,
-                scale,
-            });
+        let vertices = segments.iter().map(|s| {
+            let guide = s.marker < 0.;
+            let [from, to] = if guide { whole_pixel_line(s.from, s.to, -s.marker, scale) } else { [s.from, s.to].map(|p| p.map(|v| v * scale)) };
+            CursorSegment { from, to, distance: if guide { s.distance } else { s.distance * scale }, marker: s.marker, scale }
+        });
         if self.cursor_vertices.iter().copied().eq(vertices.clone()) { return; }
         self.overlays_changed = true;
         self.cursor_vertices.clear();

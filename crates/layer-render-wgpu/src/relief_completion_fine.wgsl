@@ -2,7 +2,7 @@ fn relief_contact(dab:Dab,world:vec2<f32>,paper:f32,held:f32,required:bool)->vec
     if dab.texture_sign.x!=2.0 {return relief_segment_contact(dab,world,paper,held,required);}
     let radius=min(dab.radii.x,dab.radii.y);
     let coarse=contact_feature(4096u,style.material_a.x>0.0) || radius>=8.0;
-    let dose=6.0*dab.flow*dab.color.a;
+    let dose=6.0*abs(dab.flow)*dab.color.a;
     if !coarse && dose<=0.0 {return vec2<f32>(0.0);}
     let count=select(5u,1u,coarse);
     var middle=vec2<f32>(0.0);

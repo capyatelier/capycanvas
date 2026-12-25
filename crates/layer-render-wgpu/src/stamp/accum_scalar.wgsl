@@ -4,7 +4,7 @@ fn scalar_hit_lane(
     d: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>, lod: f32, edge: f32,
     gxform: vec4<f32>, fade: vec4<f32>, post: vec3<f32>, canvas_g: f32, paper_q: f32, gd: f32,
     eff_flow: f32, cap: f32, sel: f32, rule: u32, flags: u32, grain_mode: u32,
-    s: ptr<function, f32>, dirty: ptr<function, bool>,
+    joined: bool, before: f32, s: ptr<function, f32>, dirty: ptr<function, bool>,
 ) {
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
     var t = 0.0;
@@ -32,7 +32,8 @@ fn scalar_hit_lane(
     }
     if m * sel <= 0.0 { return; }
     let contact = !ACCUM_ORDERED && (flags & FLAG_HAS_GRAIN) != 0u && (grain_mode & 31u) == GRAIN_MODE_CONTACT;
-    let next_s = step_scalar_contact(rule, *s, eff_flow * sel * m, cap, top, contact);
+    let laid = step_scalar_contact(rule, select(*s, before, joined), eff_flow * sel * m, cap, top, contact);
+    let next_s = select(laid, max(*s, laid), joined);
     if next_s != *s {
         *s = next_s;
         *dirty = true;
@@ -115,6 +116,7 @@ fn main(
         );
     }
 
+    var before = vec4<f32>(0.0);
     var dirty = false;
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
@@ -145,16 +147,18 @@ fn main(
             lod = le.x;
             edge = le.y;
         }
+        let joined = joins_contact(cd);
+        if !joined { before = vec4<f32>(s0, s1, s2, s3); }
         let d0 = vec2<f32>(wx0, wy) - cd.c_ax.xy;
-        scalar_hit_lane(d0, ax, ay, lod, edge, gxform, fade, post, gc0, pt0, gd, eff_flow, cap, sel.x, rule, flags, grain_mode, &s0, &dirty);
+        scalar_hit_lane(d0, ax, ay, lod, edge, gxform, fade, post, gc0, pt0, gd, eff_flow, cap, sel.x, rule, flags, grain_mode, joined, before.x, &s0, &dirty);
         if valid_n > 1u {
-            scalar_hit_lane(d0 + vec2<f32>(1.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc1, pt1, gd, eff_flow, cap, sel.y, rule, flags, grain_mode, &s1, &dirty);
+            scalar_hit_lane(d0 + vec2<f32>(1.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc1, pt1, gd, eff_flow, cap, sel.y, rule, flags, grain_mode, joined, before.y, &s1, &dirty);
         }
         if valid_n > 2u {
-            scalar_hit_lane(d0 + vec2<f32>(2.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc2, pt2, gd, eff_flow, cap, sel.z, rule, flags, grain_mode, &s2, &dirty);
+            scalar_hit_lane(d0 + vec2<f32>(2.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc2, pt2, gd, eff_flow, cap, sel.z, rule, flags, grain_mode, joined, before.z, &s2, &dirty);
         }
         if valid_n > 3u {
-            scalar_hit_lane(d0 + vec2<f32>(3.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc3, pt3, gd, eff_flow, cap, sel.w, rule, flags, grain_mode, &s3, &dirty);
+            scalar_hit_lane(d0 + vec2<f32>(3.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc3, pt3, gd, eff_flow, cap, sel.w, rule, flags, grain_mode, joined, before.w, &s3, &dirty);
         }
     }
 

@@ -48,15 +48,29 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
     let tooth = contact_paper(world);
     let field = contact_field_with_paper(world, tooth);
     let selected = brush_selection_at(world);
-    let skip_tag=preview_skip_tag(world);
+    let skip_tag=preview_skip_tag(world,0u);
+    var held=vec2<f32>(0.0);
+    var held_strength=0.0;
     for (var offset = 0u; offset < range.y; offset += 1u) {
         let dab = dabs[range.x + offset];
-        if preview_skips(dab.texture_sign.x,skip_tag) {continue;}
-        let footprint=footprint_and_start(dab,world,field,dose,!aggregate)*selected;
+        let skipped=preview_skips(dab,world,skip_tag);
+        if skipped && !CONTACT_COPIES {continue;}
+        var footprint=vec2<f32>(0.0);
+        if !skipped {footprint=footprint_and_start(dab,world,field,dose,!aggregate)*selected;}
+        if CONTACT_COPIES {
+            var strength=copy_strength(footprint.x,dab,world);
+            if offset>0u && joins_contact(dab) {
+                footprint=vec2<f32>(select(footprint.x,held.x,held_strength>=strength),max(footprint.y,held.y));
+                strength=max(strength,held_strength);
+            }
+            held=footprint;
+            held_strength=strength;
+            if offset+1u<range.y && joins_contact(dabs[range.x+offset+1u]) {continue;}
+        }
         let coverage=footprint.x;
         if aggregate {
             if grip {dose=relief_dose(dab,footprint,dose);}
-            else {dose+=coverage*dab.flow*dab.color.a;}
+            else {dose+=coverage*abs(dab.flow)*dab.color.a;}
             continue;
         }
         if coverage <= 0.0 { continue; }

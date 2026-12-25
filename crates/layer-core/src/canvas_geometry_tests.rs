@@ -95,7 +95,7 @@ fn fixture() -> Document {
     fixture::paint_mut(&mut doc,"Child").raster=raster(RasterPlane::Color,color,&[[0,0]]);
     let square=Selection::polygon(vec![Point{x:100.,y:100.},Point{x:200.,y:100.},Point{x:200.,y:200.},Point{x:100.,y:200.}]).unwrap();
     fixture::saved(&mut doc,"Saved",square.clone());doc.working.selection=Some(square);
-    doc.artwork.guides.insert(PortableId::random(),Guides {rulers:vec![(PortableId::from_bytes([4;16]),RulerGeometry::Straight {start:Point{x:1.,y:2.},end:Point{x:30.,y:40.}})]}).unwrap();
+    doc.artwork.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::from_bytes([4;16]),RulerGeometry::Straight {start:Point{x:1.,y:2.},end:Point{x:30.,y:40.}})]}).unwrap();
     fixture::activate(&mut doc,"Current ink");doc
 }
 

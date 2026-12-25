@@ -1,6 +1,7 @@
 struct Style {
     color: vec4<f32>,
     canvas_opacity: vec4<f32>,
+    guide: vec4<f32>,
     grain: vec4<f32>,
     flags: vec4<f32>,
     edges: vec4<f32>,

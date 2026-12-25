@@ -118,6 +118,16 @@ fn select_sections(vector_editing: bool) -> &'static [&'static [CommandId]] {
     }
 }
 
+impl DrawerPicker {
+    pub(crate) const fn tool_group(self) -> Option<ToolControlGroup> {
+        match self {
+            Self::Brush { family } => Some(ToolControlGroup::for_brush_family(family)),
+            Self::FillAndShape => Some(ToolControlGroup::FillAndShape),
+            Self::Select => Some(ToolControlGroup::Select),
+            Self::Filters => None,
+        }
+    }
+}
 impl ToolbarControl {
     pub(crate) fn tool_group_in(self, fixed_settings: bool) -> Option<ToolControlGroup> {
         let group = self.tool_group();
@@ -470,6 +480,9 @@ impl ToolSlotId {
                         V::Ruler {
                             kind: RulerKind::Radial,
                         },
+                        V::Ruler {
+                            kind: RulerKind::Symmetry,
+                        },
                     ]
                 }
             }
@@ -598,6 +611,7 @@ impl ToolVariant {
                 RulerKind::Straight => "ruler",
                 RulerKind::Parallel => "ruler-parallel",
                 RulerKind::Radial => "ruler-radial",
+                RulerKind::Symmetry => "ruler-symmetry",
             },
             Self::Gradient {shape}=>match shape {layer_core::GradientShape::Linear=>"gradient",layer_core::GradientShape::Radial=>"gradient-radial",layer_core::GradientShape::Reflected=>"gradient-reflected"},
         }
@@ -654,6 +668,9 @@ impl ToolVariant {
             Self::Ruler {
                 kind: RulerKind::Radial,
             } => MessageId::TOOL_RULERS_RADIAL,
+            Self::Ruler {
+                kind: RulerKind::Symmetry,
+            } => MessageId::TOOL_RULERS_SYMMETRY,
             Self::Gradient {shape}=>match shape {layer_core::GradientShape::Linear=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_LINEAR,
                 layer_core::GradientShape::Radial=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_RADIAL,
                 layer_core::GradientShape::Reflected=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_REFLECTED},
@@ -1566,12 +1583,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return false;
             }
             if let Some(picker) = d.picker {
-                return match picker {
-                    DrawerPicker::Brush { family } => ToolControlGroup::for_brush_family(family).active(&self.state),
-                    DrawerPicker::FillAndShape => ToolControlGroup::FillAndShape.active(&self.state),
-                    DrawerPicker::Select => ToolControlGroup::Select.active(&self.state),
-                    DrawerPicker::Filters => false,
-                };
+                return picker.tool_group().is_some_and(|group| group.active(&self.state));
             }
             match self.state.anchor_control(d.anchor) {
                 Some(ToolbarControl::ToolOptions { .. }) => true,
@@ -1626,9 +1638,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.anchor_control(anchor)
             .and_then(|c| c.tool_group_in(self.state.workspace.layout.fixed_settings_at(anchor)))
             .or_else(|| {
-                (anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet }
-                    && self.state.customization.drawer.as_ref().and_then(|d| d.picker) == Some(DrawerPicker::Select))
-                    .then_some(ToolControlGroup::Select)
+                (anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet })
+                    .then(|| self.state.customization.drawer.as_ref()?.picker?.tool_group())
+                    .flatten()
             })
     }
     pub(crate) fn choose_tool_variant(
@@ -1670,7 +1682,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|d| !matches!(d.anchor, DrawerAnchor::Column { .. }))
             .map(|d| d.anchor);
         let previous = self.tool_origin.replace((anchor, group));
-        let change = match self.dispatch(self.variant_action(variant)) {
+        let action = self.recall_action(self.variant_action(variant));
+        let change = match self.dispatch(action) {
             Ok(change) => change,
             Err(error) => { self.tool_origin = previous; return Err(error.into()); },
         };

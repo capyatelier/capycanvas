@@ -1,15 +1,21 @@
-struct WetDepositDabs {
-    dabs: array<CompactDab, 4>,
-    extras: array<DabExtra, 4>,
-    fresh_paint: array<vec4<f32>, 4>,
+struct WetPlot {
+    dab: CompactDab,
+    extra: DabExtra,
+    fresh: vec4<f32>,
+}
+
+const WET_PLOTS: u32 = 32u;
+
+struct WetDepositUniform {
     second: vec4<f32>,
     second_lod: vec4<f32>,
+    plots: array<WetPlot, WET_PLOTS>,
 }
 
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(2) var<storage, read> reservoir_buf: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> amount_buf: array<u32>;
-@group(0) @binding(4) var<uniform> wet_dabs: WetDepositDabs;
+@group(0) @binding(4) var<uniform> wet_dabs: WetDepositUniform;
 @group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
 @group(1) @binding(2) var tip_sampler: sampler;
 @group(1) @binding(4) var<uniform> frame: AccumUniform;
@@ -131,10 +137,15 @@ fn wet_load_h(aword_idx: u32, lane: u32, h_pair: ptr<function, vec2<f32>>, h_loa
     }
 }
 
+fn plot_local(plot: u32, d: vec2<f32>) -> vec2<f32> {
+    let ay = wet_dabs.plots[plot].dab.ay_packed.xy;
+    return vec2<f32>(dot(d, wet_dabs.plots[plot].dab.c_ax.zw), dot(d, vec2<f32>(bitcast<f32>(ay.x), bitcast<f32>(ay.y))));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let job = jobs[wg.x];
-    let mask = job.dab_start & ((1u << min(job.dab_count, 4u)) - 1u);
+    let mask = job.dab_start;
     if mask == 0u { return; }
     let sub_x = job.sub_origin & 0xffffu;
     let sub_y = job.sub_origin >> 16u;
@@ -168,25 +179,36 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         var rem = mask;
 
         while rem != 0u {
-            let plot_idx = countTrailingZeros(rem);
-            rem &= rem - 1u;
-            let c_ax = wet_dabs.dabs[plot_idx].c_ax;
-            let ay_u = wet_dabs.dabs[plot_idx].ay_packed.xy;
-            let ay = vec2<f32>(bitcast<f32>(ay_u.x), bitcast<f32>(ay_u.y));
-            let d = world - c_ax.xy;
-            let loc = vec2<f32>(dot(d, c_ax.zw), dot(d, ay));
-            let tip_pe = wet_dabs.extras[plot_idx].params.xy;
-            var m = eval_tip(loc, tip_pe.x, tip_pe.y, no_aa);
-            if m <= 0.0 { continue; }
-            if (flags & FLAG_TILT_FADE) != 0u {
-                m *= clamp(1.0 - dot(d, wet_dabs.extras[plot_idx].fade_grain_lod.xy), 0.0, 1.0);
-                if m <= 0.0 { continue; }
+            let contact = wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w;
+            var plot_idx = 0u;
+            var laid = vec2<f32>(0.0);
+            var nearest = 0.0;
+            loop {
+                let candidate = countTrailingZeros(rem);
+                rem &= rem - 1u;
+                let d = world - wet_dabs.plots[candidate].dab.c_ax.xy;
+                let local = plot_local(candidate, d);
+                let tip_pe = wet_dabs.plots[candidate].extra.params.xy;
+                var m = eval_tip(local, tip_pe.x, tip_pe.y, no_aa);
+                if (flags & FLAG_TILT_FADE) != 0u {
+                    m *= clamp(1.0 - dot(d, wet_dabs.plots[candidate].extra.fade_grain_lod.xy), 0.0, 1.0);
+                }
+                if m > 0.0 {
+                    let grained = wet_grain(m, world, d, candidate, flags, &canvas_g, &paper_q, &paper_loaded);
+                    let strength = clamp(wet_dabs.plots[candidate].extra.params.w * grained.x, 0.0, 1.0);
+                    let nearer = strength * grained.y / (1.0 + 0.01 * length(local));
+                    if nearer > nearest { nearest = nearer; laid = vec2<f32>(strength, grained.y); plot_idx = candidate; }
+                }
+                if rem == 0u || wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w != contact { break; }
             }
-            let stepped = wet_step_grain_cap(m, world, d, plot_idx, flags, aword_idx, lane, &canvas_g, &paper_q, &paper_loaded, &h_pair, &h_loaded, &h);
+            if laid.x <= 0.0 { continue; }
+            let loc = plot_local(plot_idx, world - wet_dabs.plots[plot_idx].dab.c_ax.xy);
+            wet_load_h(aword_idx, lane, &h_pair, &h_loaded, &h);
+            let stepped = wet_step(h, laid.x, wet_dabs.plots[plot_idx].extra.color.w, laid.y, flags);
             let sa = stepped.y;
             if sa <= 0.0 { continue; }
-            let held = sample_reservoir(plot_idx, loc);
-            var fresh = wet_dabs.fresh_paint[plot_idx];
+            let held = sample_reservoir(wet_dabs.plots[plot_idx].dab.ay_packed.z, loc);
+            var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
             let mix_space = frame.blend_params.w & 0xffu;
             let transparency = frame.blend_params.w >> 8u;

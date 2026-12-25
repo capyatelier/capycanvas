@@ -135,6 +135,10 @@ impl Default for BrushContact {
 }
 
 impl BrushContact {
+    pub fn has_strands(&self) -> bool {
+        self.dry.is_none() && self.fibers > 0. && self.fiber_strength > 0.
+    }
+
     /// How far a flat-sided contact's corners are cut, as a share of its short side.
     pub fn corner(&self) -> Option<f32> {
         self.dry.map_or(self.rectangular.then_some(0.0), |dry| (dry.corner > 0.0).then_some(dry.corner))

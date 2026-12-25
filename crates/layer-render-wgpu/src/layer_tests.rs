@@ -340,6 +340,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         gamma_blend: false,
         native_grain,
         grain_ceiling_mapped,
+        symmetry: None,
     }
 }
 

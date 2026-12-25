@@ -58,12 +58,12 @@ fn blend_source(blend: Blend) -> &'static str {
 }
 
 /// A destination-material module for one operation and contact specialization.
-pub(super) fn material_shader(device: &PipelineDevice, entries: Entries, flags: u32, operation: MaterialOperation) -> Deferred<wgpu::ShaderModule> {
+pub(super) fn material_shader(device: &PipelineDevice, entries: Entries, flags: u32, copies: bool, operation: MaterialOperation) -> Deferred<wgpu::ShaderModule> {
     let device = device.for_recipe();
     Deferred::new(move || {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("layer destination brush shader"),
-            source: wgpu::ShaderSource::Wgsl(material_source(device.working_space(), device.float_sampling_wgsl(), entries, flags, operation)),
+            source: wgpu::ShaderSource::Wgsl(specialize_copies(material_source(device.working_space(), device.float_sampling_wgsl(), entries, flags, operation), copies)),
         })
     })
 }
@@ -126,6 +126,10 @@ pub(super) fn specialize_contact(source: Cow<'static,str>, flags:u32)->Cow<'stat
         &format!("const CONTACT_FLAGS: u32 = {flags}u;")).into()
 }
 
+pub(super) fn specialize_copies(source: Cow<'static, str>, copies: bool) -> Cow<'static, str> {
+    source.replace("override CONTACT_COPIES: bool = true;", &format!("const CONTACT_COPIES: bool = {copies};")).into()
+}
+
 pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&str,entries:Entries,flags:u32,operation:MaterialOperation)->Cow<'static,str> {
     use MaterialOperation as M;
     let kernel=matches!(entries,Entries::Kernel(..));
@@ -156,6 +160,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
             else if scatter { source+=include_str!("material_scatter.wgsl"); }
             else { source+=&format!("const BLENDER: u32 = {}u;\nconst BLEND_PAPER: bool = {};\nconst BLEND_LIFT: bool = {};\nconst BLEND_TAPS: u32 = {}u;\n{}",
                 blender.kind as u8, blender.paper, blender.lift, if blender.paper {11} else {12}, include_str!("material_blend.wgsl"));
+                source+=include_str!("symmetry.wgsl");
             }
             source.into()
         }
@@ -259,6 +264,15 @@ pub(super) fn prepare_colors(style: &layer_render::DabStyle, space: layer_core::
     }
 }
 
+pub(super) fn mark_copies(style: &layer_render::DabStyle, dabs: &mut [DabGpu]) {
+    let copies = style.copies();
+    if copies == 1 { return; }
+    for (index, dab) in dabs.iter_mut().enumerate() {
+        if index % copies != 0 { dab.dab.flow = -dab.dab.flow; }
+        if style.mirrors(index) && style.contact.is_none_or(|contact| contact.dry.is_none()) { dab.invariants[2] = -1.; }
+    }
+}
+
 pub(super) fn prepare_geometry(style: &layer_render::DabStyle, dabs: &mut [DabGpu]) {
     let Some(dry)=style.contact.and_then(|c|c.dry) else {return};
     for d in dabs {
@@ -329,7 +343,7 @@ pub(super) struct Pipelines {
     pub kernels: Kernels,
     copy: [Deferred<wgpu::ComputePipeline>; 2],
     gather: Deferred<wgpu::ComputePipeline>,
-    pub(super) variants: std::collections::BTreeMap<(u32, Blend), Kernels>,
+    pub(super) variants: std::collections::BTreeMap<(u32, Blend, bool), Kernels>,
     multiply: Kernels,
     blended: Kernels,
 }
@@ -450,37 +464,39 @@ impl Pipelines {
         });
         let pipeline_layouts: [_; 2] = std::array::from_fn(|coverage| pipeline_layout(&layouts[coverage]));
         let start = if in_place { Start::Stored } else { Start::Sampled };
-        let make_shader = |flags: u32, blend: Blend, operation: MaterialOperation| {
+        let make_shader = |flags: u32, blend: Blend, copies: bool, operation: MaterialOperation| {
             let device = device.for_recipe();
             Deferred::new(move || device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("layer specialized contact shader"),
-                source: wgpu::ShaderSource::Wgsl(material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, blend), flags, operation)),
+                source: wgpu::ShaderSource::Wgsl(specialize_copies(material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, blend), flags, operation), copies)),
             }))
         };
-        let make_pair = |flags: u32, blend: Blend, operation: MaterialOperation| -> [Deferred<wgpu::ComputePipeline>; 2] {
-            let shader = make_shader(flags, blend, operation);
+        let make_pair = |flags: u32, blend: Blend, copies: bool, operation: MaterialOperation| -> [Deferred<wgpu::ComputePipeline>; 2] {
+            let shader = make_shader(flags, blend, copies, operation);
             std::array::from_fn(|coverage| {
                 let entry = if coverage == 0 { "compute_color" } else { "compute_coverage" };
-                Deferred::compute(device, format!("dry material {entry} operation={} contact={flags:#x} blend={blend:?}", operation as u32),
+                Deferred::compute(device, format!("dry material {entry} operation={} contact={flags:#x} blend={blend:?} copies={copies}", operation as u32),
                     &pipeline_layouts[coverage], &shader, entry)
             })
         };
-        let make_kernels = |flags: u32, blend: Blend| -> Kernels {
-            let deposit_shader = make_shader(flags, blend, MaterialOperation::Deposit);
-            let deposit = Deferred::compute(device, format!("dry material compute_color operation={} contact={flags:#x} blend={blend:?}", MaterialOperation::Deposit as u32),
+        let make_kernels = |flags: u32, blend: Blend, copies: bool| -> Kernels {
+            let deposit_shader = make_shader(flags, blend, copies, MaterialOperation::Deposit);
+            let deposit = Deferred::compute(device, format!("dry material compute_color operation={} contact={flags:#x} blend={blend:?} copies={copies}", MaterialOperation::Deposit as u32),
                 &pipeline_layouts[0], &deposit_shader, "compute_color");
-            let coverage = make_pair(flags, blend, MaterialOperation::Coverage);
-            let clone = (flags == u32::MAX || flags & 64 == 0).then(|| make_pair(flags, blend, MaterialOperation::Clone));
+            let coverage = make_pair(flags, blend, copies, MaterialOperation::Coverage);
+            let clone = (!copies && (flags == u32::MAX || flags & 64 == 0)).then(|| make_pair(flags, blend, copies, MaterialOperation::Clone));
             Kernels { deposit, coverage, clone }
         };
         let pages = Deferred::wgsl(device, "dry material pages",
             material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, Blend::Normal), u32::MAX, MaterialOperation::Deposit));
         let copy = std::array::from_fn(|coverage| Deferred::compute(device, "dry unchanged pixels", &pipeline_layouts[coverage], &pages, "copy_color"));
         let gather = Deferred::compute(device, "dry display inputs", &pipeline_layout(&gather_layout), &pages, "gather_display");
-        let kernels = make_kernels(u32::MAX, Blend::Normal);
-        let variants = variant_keys().map(|(f, blend)| ((f, blend), make_kernels(f, blend))).collect();
-        let multiply = make_kernels(u32::MAX, Blend::Multiply);
-        let blended = make_kernels(u32::MAX, Blend::Other);
+        let kernels = make_kernels(u32::MAX, Blend::Normal, false);
+        let variants = variant_keys().flat_map(|(flags, blend)| [(flags, blend, false), (flags, blend, true)])
+            .chain([Blend::Normal, Blend::Multiply, Blend::Other].map(|blend| (u32::MAX, blend, true)))
+            .map(|key @ (flags, blend, copies)| (key, make_kernels(flags, blend, copies))).collect();
+        let multiply = make_kernels(u32::MAX, Blend::Multiply, false);
+        let blended = make_kernels(u32::MAX, Blend::Other, false);
         Self { in_place, layouts, gather_layout, kernels, copy, gather, variants, multiply, blended }
     }
 
@@ -500,7 +516,9 @@ impl Pipelines {
         let flags = extra | contact_flags(style.contact)
             | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 };
         let blend = Blend::of(style.rendering.blend_mode);
-        self.variants.get(&(flags, blend)).unwrap_or(match blend {
+        let copies = style.symmetry.is_some();
+        self.variants.get(&(flags, blend, copies)).unwrap_or_else(|| match blend {
+            _ if copies => &self.variants[&(u32::MAX, blend, true)],
             Blend::Normal => &self.kernels,
             Blend::Multiply => &self.multiply,
             Blend::Other => &self.blended,
@@ -608,22 +626,15 @@ impl WgpuRasterizer {
         let marker=batch_index*self.style_stride as usize+mem::offset_of!(StyleGpu,material_a)+12;
         let aggregate=f32::from_ne_bytes(self.style_upload[marker..marker+4].try_into().unwrap())>0.5
             && aggregate_kernel(&batch.style);
-        let owner = if batch.kind == DabBatchKind::Preview && dry_flow(&batch.style) {
-            batch
-                .preview_end
-                .and_then(|i| self.dab_upload.get((batch.first_dab + i) as usize))
-                .map(|d| d.dab.bounds())
-        } else {
-            None
-        };
+        let owners: Vec<_> = batch.preview_end.filter(|_| batch.kind == DabBatchKind::Preview && dry_flow(&batch.style)).into_iter()
+            .flat_map(|end| (0..batch.style.copies()).map(move |copy| (batch.first_dab + end) as usize + copy))
+            .filter_map(|end| Some(self.dab_upload.get(end)?.dab.bounds())).collect();
         for job in jobs {
             if job.dabs.is_empty() {
                 continue;
             }
             let dabs = &self.dab_upload[job.dabs.start as usize..job.dabs.end as usize];
-            let owns = owner.is_some_and(|end| {
-                !crate::brush_tiles::plain_preview_page(Some(end), job.coordinate)
-            });
+            let owns = owners.iter().any(|end| !crate::brush_tiles::plain_preview_page(Some(*end), job.coordinate));
             let extra = if aggregate { AGGREGATE } else { 0 }
                 | batch_contact_flags(&batch.style, dabs, owns);
             pass.set_bind_group(0, &job.output, &[style_offset]);
@@ -877,7 +888,7 @@ mod tests {
                 ..packet(document.scene(), extent) };
             let tiles = crate::brush_tiles::plan_packet(frame, |_| extent).unwrap().remove(0);
             assert!(!tiles.is_empty(), "{case:?}");
-            let end = crate::brush_tiles::preview_end_bounds(&batch, &dabs);
+            let end = crate::brush_tiles::preview_end_bounds(&batch, &dabs, 0);
             let mut extras = std::collections::BTreeSet::new();
             let mut plain = false;
             let mut owned = false;
@@ -914,7 +925,7 @@ mod tests {
                             let selected_extra = route(&style, extra);
                             let expected = p.selected_kernel(&style, plan.material, coverage, selected_extra).clone();
                             if selected_extra != extra {
-                                let entry = Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra, Blend::Normal))
+                                let entry = Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra, Blend::Normal, false))
                                     .expect("a specialized exact recipe");
                                 match (plan.material, coverage) {
                                     (MaterialOperation::Deposit, false) => entry.deposit = expected.clone(),
@@ -1079,11 +1090,11 @@ mod tests {
         let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
         let cases = [
             (0x6843, MaterialOperation::Deposit, false, false,
-                material.variants.get(&(0x6843, Blend::Normal)).expect("fine aggregate Pencil recipe").get(MaterialOperation::Deposit, false)),
+                material.variants.get(&(0x6843, Blend::Normal, false)).expect("fine aggregate Pencil recipe").get(MaterialOperation::Deposit, false)),
             (0x6843 | COMPLETION, MaterialOperation::Deposit, false, false,
-                material.variants.get(&(0x6843 | COMPLETION, Blend::Normal)).expect("fine aggregate Pencil completion recipe").get(MaterialOperation::Deposit, false)),
+                material.variants.get(&(0x6843 | COMPLETION, Blend::Normal, false)).expect("fine aggregate Pencil completion recipe").get(MaterialOperation::Deposit, false)),
             (0x7043 | COMPLETION, MaterialOperation::Deposit, false, false,
-                material.variants.get(&(0x7043 | COMPLETION, Blend::Normal)).expect("fine aggregate rounded completion recipe").get(MaterialOperation::Deposit, false)),
+                material.variants.get(&(0x7043 | COMPLETION, Blend::Normal, false)).expect("fine aggregate rounded completion recipe").get(MaterialOperation::Deposit, false)),
             (u32::MAX, MaterialOperation::Coverage, false, true,
                 material.selected_kernel(&style, MaterialOperation::Coverage, false, 0)),
             (u32::MAX, MaterialOperation::Coverage, true, true,
@@ -1134,7 +1145,7 @@ mod tests {
                         + kernels.coverage.iter().filter(|k| k.ready()).count()
                         + kernels.clone.as_ref().map_or(0, |c| c.iter().filter(|k| k.ready()).count())
                 };
-                let specialized = |blend: Blend| p.variants.iter().filter(|((_, b), _)| *b == blend).map(|(_, kernels)| ready(kernels)).sum::<usize>();
+                let specialized = |blend: Blend| p.variants.iter().filter(|((_, b, _), _)| *b == blend).map(|(_, kernels)| ready(kernels)).sum::<usize>();
                 let kind = Blend::of(blend);
                 let blended = specialized(kind) + ready(if kind == Blend::Multiply { &p.multiply } else { &p.blended });
                 let other_blended = specialized(if kind == Blend::Multiply { Blend::Other } else { Blend::Multiply })
@@ -1652,7 +1663,7 @@ mod tests {
             }
             assert_eq!(style.rendering.accumulation, BrushAccumulation::Uniform);
             let plan = BrushPassPlan::for_style(&style);
-            let key = (contact_flags(style.contact) | 128, Blend::of(style.rendering.blend_mode));
+            let key = (contact_flags(style.contact) | 128, Blend::of(style.rendering.blend_mode), false);
             let kernels = match route {
                 Route::Unskipped => {
                     let p = &r.pipelines.dry_material;

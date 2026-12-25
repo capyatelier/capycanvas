@@ -75,7 +75,7 @@ fn vertex_main(input: VertexInput) -> VertexOutput {
         0.0,
         1.0,
     );
-    output.flow_hardness = vec2<f32>(input.flow_hardness.x, input.invariants.z);
+    output.flow_hardness = vec2<f32>(abs(input.flow_hardness.x), input.invariants.z);
     output.min_radius = input.invariants.w;
     output.color = input.color;
     output.texture_sign = input.invariants.xy;
@@ -113,7 +113,11 @@ fn coverage_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     );
     let coverage = relief_contact(dab, input.world, paper, 0.0, true).x;
     if coverage <= 0.0 { discard; }
-    let alpha = (1.0 - exp(-coverage * input.flow_hardness.x * input.color.a * 6.0 * style.canvas_opacity.z))
+    var claims = 1.0;
+    for (var k = 1u; k < symmetry_sections(style.guide); k += 1u) {
+        claims += symmetry_claim(relief_contact(dab, symmetry_image(style.guide, k, input.world), paper, 0.0, true).x - coverage);
+    }
+    let alpha = (1.0 - exp(-coverage / claims * input.flow_hardness.x * input.color.a * 6.0 * style.canvas_opacity.z))
         * brush_selection_at(input.world);
     return vec4<f32>(input.color.rgb * alpha, alpha);
 }

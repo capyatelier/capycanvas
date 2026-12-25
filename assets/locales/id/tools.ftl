@@ -254,7 +254,12 @@ tool-rulers-parallel = Sejajar
 tool-rulers-radial = Radial
 
 tool-rulers-straight = Lurus
+tool-rulers-symmetry = Simetri
 
+tool-symmetry-mirror = Cermin
+tool-symmetry-rotate = Putar
+tool-control-ruler-guide = Garis bantu
+tool-control-ruler-sections = Bagian
 tool-setting-angle = Sudut ujung
 tool-setting-taper-type = Jenis peruncingan
 tool-setting-taper-start = Peruncingan awal
@@ -767,7 +772,7 @@ tool-group-drawing = Menggambar
 brush-library-title = Kuas
 brush-library-blenders-title = Pembaur
 brush-library-erasers-title = Penghapus
-brush-library-fill-and-shape-title = Isian & Bentuk
+brush-library-fill-and-shape-title = Isian, Bentuk & Penggaris
 tool-picker-set-shape = Bentuk
 brush-library-recent = Terbaru
 brush-library-search = Cari kuas

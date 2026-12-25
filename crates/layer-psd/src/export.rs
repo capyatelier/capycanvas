@@ -2527,8 +2527,8 @@ fn encode_merged_image_data(
 fn encode_guides(artwork: &Artwork) -> Option<Vec<u8>> {
     let mut entries: Vec<GuideV1> = Vec::new();
     for (_, _, guides) in artwork.guides.iter() {
-        for (_, geom) in &guides.rulers {
-            if let RulerGeometry::Straight { start, end } = geom {
+        for ruler in &guides.rulers {
+            if let RulerGeometry::Straight { start, end } = &ruler.geometry {
                 if (start.x - end.x).abs() < 1e-3 && start.x.is_finite() {
                     entries.push(GuideV1 {
                         location: (start.x * 32.0).round() as i32,

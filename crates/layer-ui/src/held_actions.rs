@@ -358,11 +358,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         Err(GateError::Failed(error)) => return Err(error),
                     }
                 }
-                self.dispatch(if choice.canvas == LayerCanvasTool::Paint {
+                let action = if choice.canvas == LayerCanvasTool::Paint {
                     brush_action
                 } else {
-                    UiAction::Layer { action: LayerAction::Tool { tool: choice.canvas } }
-                })
+                    self.recall_action(UiAction::Layer { action: LayerAction::Tool { tool: choice.canvas } })
+                };
+                self.dispatch(action)
             }
             Restore::Toggle(command, selected) if self.command(command).selected != selected => {
                 self.dispatch(UiAction::Invoke { command })

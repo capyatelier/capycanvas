@@ -67,6 +67,7 @@ impl CanvasBarSlot {
 pub enum CanvasBarPlacement {
     NearObject,
     BottomEdge,
+    ToolSettings,
 }
 
 /// Identifies one bar presentation; edits from an older one are rejected.
@@ -87,6 +88,7 @@ pub enum CanvasBarMenu {
     Refine,
     WarpGrid,
     EditShape,
+    Symmetry,
 }
 impl CanvasBarMenu {
     pub fn id(self) -> &'static str {
@@ -97,6 +99,7 @@ impl CanvasBarMenu {
             Self::Refine => "refine",
             Self::WarpGrid => "warp_grid",
             Self::EditShape => "edit_shape",
+            Self::Symmetry => "symmetry",
         }
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
@@ -107,6 +110,7 @@ impl CanvasBarMenu {
             Self::Refine => MessageId::TOOLBAR_REFINE,
             Self::WarpGrid => MessageId::TOOL_ACTION_GROUP_TRANSFORM_WARP_GRID,
             Self::EditShape => MessageId::TOOLBAR_EDIT_SHAPE,
+            Self::Symmetry => MessageId::TOOL_RULERS_SYMMETRY,
         })
     }
     pub fn icon(self) -> Option<&'static str> {
@@ -116,7 +120,7 @@ impl CanvasBarMenu {
             Self::Mask => Some("mask"),
             Self::Refine => Some("feather"),
             Self::WarpGrid => Some("warp"),
-            Self::EditShape => None,
+            Self::EditShape | Self::Symmetry => None,
         }
     }
     /// The command a host that does not open the menu runs.
@@ -125,14 +129,14 @@ impl CanvasBarMenu {
             Self::Copy => Some(CommandId::CopySelectionToLayer),
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
-            Self::Adjust | Self::WarpGrid | Self::EditShape => None,
+            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry => None,
         }
     }
     /// Commands whose state the menu button shows.
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry => &[],
         }
     }
 }
@@ -182,6 +186,7 @@ pub enum CanvasBarEditorGroup {
     CropSize,
     CropAngle,
     PathWidth,
+    GuideAngle,
 }
 
 impl CanvasBarEditorGroup {
@@ -194,6 +199,7 @@ impl CanvasBarEditorGroup {
             Self::CropSize => MessageId::TOOL_CONTROL_GROUP_SIZE,
             Self::CropAngle => MessageId::TOOL_CONTROL_CROP_STRAIGHTEN,
             Self::PathWidth => MessageId::RESOURCES_PATH_WIDTH,
+            Self::GuideAngle => MessageId::TOOL_CONTROL_TRANSFORM_ANGLE,
         })
     }
 
@@ -206,6 +212,7 @@ impl CanvasBarEditorGroup {
             Self::CropSize => &["crop_width", "crop_height"],
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
+            Self::GuideAngle => &["ruler_angle"],
         }
     }
 
@@ -219,6 +226,7 @@ impl CanvasBarEditorGroup {
             ],
             CanvasBarKind::Crop => &[Self::CropSize, Self::CropAngle],
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => &[Self::PathWidth],
+            CanvasBarKind::Guide => &[Self::GuideAngle],
             _ => &[],
         }
     }
@@ -421,6 +429,8 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         | CommandId::FinishPath
         | CommandId::DeleteRuler
         | CommandId::SnapRulers
+        | CommandId::PauseRuler
+        | CommandId::CenterRuler
         | CommandId::PlacementOriginalSize
         | CommandId::DuplicateVectorPaths => return "".into(),
         CommandId::LoadSelectionLayer => MessageId::TOOLBAR_LOAD,
@@ -479,7 +489,8 @@ pub(super) struct CanvasBarKey {
     kind: CanvasBarKind,
     toolbar: ToolbarContext,
     transaction: u64,
-    guide: Option<u64>,
+    guide: Option<layer_core::PortableId>,
+    symmetry: Option<(layer_core::SymmetryMode, u8)>,
     snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
@@ -813,22 +824,18 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// A guide selected with the Ruler or Move tool.
     fn guide_plan(&self) -> Option<Plan> {
-        let tool = self.layer_interaction.tool;
-        if !self.rulers.visible || !matches!(tool, LayerCanvasTool::Ruler { .. } | LayerCanvasTool::Move) {
-            return None;
-        }
-        let ruler = self.selected_ruler()?;
-        let straight = matches!(ruler.geometry, layer_core::RulerGeometry::Straight { .. });
+        if !self.guide_bar_tool() { return None; }
+        let own = match self.selected_ruler()?.geometry.kind() {
+            RulerKind::Straight => Some(PlanItem::Command(CommandId::StraightenToGuide)),
+            RulerKind::Symmetry => Some(PlanItem::Menu(CanvasBarMenu::Symmetry)),
+            RulerKind::Parallel | RulerKind::Radial => None,
+        };
         Some(Plan {
             kind: CanvasBarKind::Guide,
             label: None,
-            items: [CommandId::DeleteRuler, CommandId::SnapRulers]
-                .into_iter()
-                .chain(straight.then_some(CommandId::StraightenToGuide))
-                .map(PlanItem::Command)
-                .collect(),
+            items: [PlanItem::Command(CommandId::SnapRulers)].into_iter().chain(own).chain([PlanItem::Command(CommandId::DeleteRuler)]).collect(),
             completion: Vec::new(),
-            placement: None,
+            placement: Some(CanvasBarPlacement::ToolSettings),
         })
     }
 
@@ -1018,9 +1025,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 [CommandId::CropDeleteCroppedPixels, CommandId::ResetTransform].iter().map(item).collect(),
             ],
             CanvasBarKind::Guide => {
-                let mut sections = vec![vec![item(&CommandId::ShowRulers)]];
+                let centered = self.selected_ruler().is_some_and(|r| r.geometry.center().is_some());
+                let mut sections = vec![[CommandId::PauseRuler].iter().chain(centered.then_some(&CommandId::CenterRuler)).chain([&CommandId::ShowRulers]).map(item).collect()];
                 if self.fixed_settings_presented() && self.layer_interaction.tool == LayerCanvasTool::Move {
-                    sections.push([CommandId::MoveLeaveCopy, CommandId::TransformSnapping].iter().map(item).collect());
+                    let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
+                    sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
+                }
+                if let Some(ToolOption::Choice { label, items, .. }) = self.saved_guides() {
+                    sections.push(vec![ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])]);
                 }
                 sections
             }
@@ -1128,14 +1140,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         .collect()
     }
 
-    /// Document-space points of the selected guide's handles.
-    fn guide_handles(&self) -> Vec<Point> {
-        self.selected_ruler().map_or_else(Vec::new, |ruler| {
-            let (a, b) = ruler.geometry.handles();
-            [Some(a), b].into_iter().flatten().collect()
-        })
-    }
-
     fn canvas_bar_anchor(&self, kind: CanvasBarKind) -> Option<[f32; 4]> {
         match kind {
             CanvasBarKind::Placement | CanvasBarKind::Transform => self.transform_document_bounds().or_else(|| self.object_frame_bounds()),
@@ -1145,13 +1149,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
             | CanvasBarKind::Crop
+            | CanvasBarKind::Guide
             | CanvasBarKind::Settings => None,
             CanvasBarKind::Selection => self.canvas_bar.selection.as_ref().and_then(|s| s.1),
-            CanvasBarKind::Guide => {
-                let handles = self.guide_handles();
-                let b = Rect::around(handles.iter().copied());
-                (!handles.is_empty()).then_some([b.min.x, b.min.y, b.max.x, b.max.y])
-            }
             CanvasBarKind::CloneSource => self.clone_disc_bounds(),
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds(),
             CanvasBarKind::VectorSnap => self.recent_snap_bounds(),
@@ -1233,7 +1233,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             kind: plan.kind,
             toolbar: ToolbarContext { generation: 0, ..self.state.toolbar_context() },
             transaction: if self.operation.active() { self.operation.serial() } else { 0 },
-            guide: self.selected_ruler_token().filter(|_| plan.kind == CanvasBarKind::Guide),
+            guide: self.selected_ruler().map(|r| r.id).filter(|_| plan.kind == CanvasBarKind::Guide),
+            symmetry: self.selected_ruler().and_then(|r| r.geometry.symmetry()).map(|guide| (guide.mode, guide.sections)),
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),
@@ -1588,7 +1589,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn canvas_bar_menu_item(&self, menu: CanvasBarMenu) -> CanvasBarItem {
-        let current = menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id));
+        let current = match (menu, self.selected_ruler().and_then(|r| r.geometry.symmetry())) {
+            (CanvasBarMenu::Symmetry, Some(guide)) => Some(self.symmetry_label(guide.mode, guide.sections)),
+            _ => menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id)),
+        };
         CanvasBarItem {
             icon_only: current.is_none() && menu.icon().is_some(),
             menu: Some(menu),
@@ -1701,6 +1705,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }],
             ],
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
+            CanvasBarMenu::Symmetry => self.symmetry_menu(),
             CanvasBarMenu::EditShape => self.active_recent_snap().map(|snap| {
                 vec![snap.set.candidates.iter().enumerate().map(|(index, candidate)| ContextMenuItem {
                     selected: Some(index == snap.set.chosen),
@@ -1874,11 +1879,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
             | CanvasBarKind::Crop
+            | CanvasBarKind::Guide
             | CanvasBarKind::Settings => Vec::new(),
-            CanvasBarKind::Guide => {
-                let to_logical = self.document_to_logical();
-                self.guide_handles().into_iter().map(to_logical).collect()
-            }
             CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints | CanvasBarKind::VectorSnap => {
                 let [x0, y0, x1, y1] = match kind {
                     CanvasBarKind::Selection => match self.canvas_bar.selection.as_ref().and_then(|s| s.1) { Some(bounds) => bounds, None => return Vec::new() },
@@ -1939,6 +1941,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.canvas_bar.slot_mut(slot).hides = self.canvas_bar.slot(slot).hides.wrapping_add(1);
             hold = self.bar_hold_for(slot);
         }
+        let at_settings = placement == CanvasBarPlacement::ToolSettings;
         let state = self.canvas_bar.slot_mut(slot);
         if state.hold().is_some_and(|old| old != hold) || hold % 2 == 1 {
             state.suppressed = true;
@@ -1969,11 +1972,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Some(layout) => layout,
                     None => computed.get_or_insert_with(|| self.layout(viewport)),
                 };
-                let widen_to = (!slot.is_settings()).then(|| bar_width(&measure, measure.items.len().min(1)));
+                let widen_to = (!slot.is_settings() && !at_settings).then(|| bar_width(&measure, measure.items.len().min(1)));
                 let area = self.canvas_bar_area(resolved, viewport, widen_to);
                 let widened = !slot.is_settings() && area.width > resolved.work_area.width;
                 let obstacles = floating_obstacles(resolved);
-                let compact_edges = if slot.is_settings() { resolved.compact_edges.clone() } else { Vec::new() };
+                let compact_edges = if slot.is_settings() || at_settings { resolved.compact_edges.clone() } else { Vec::new() };
                 (area, widened, obstacles, compact_edges)
             };
             Some(CanvasBarGeometry {
@@ -1993,7 +1996,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     placement
                 },
-                position: if slot.is_settings() {
+                position: if slot.is_settings() || at_settings {
                     self.state.workspace.layout.settings_bar_position
                 } else {
                     SettingsBarPosition::BottomCenter
@@ -2020,6 +2023,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     };
                     let (layout, fit) = place_settings_bar(bar, &geometry.measure, resolved_ref);
                     (layout.bounds, layout.items, layout.side, Some(fit))
+                } else if at_settings {
+                    let measure = &geometry.measure;
+                    let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let resolved = match resolved {
+                        Some(layout) => layout,
+                        None => computed.get_or_insert_with(|| self.layout(geometry.viewport)),
+                    };
+                    (place_settings_bar_box([bar_width(measure, shown), measure.height], resolved), shown, CanvasBarSide::BottomEdge, None)
                 } else {
                     let measure = &geometry.measure;
                     let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);

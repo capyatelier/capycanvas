@@ -440,3 +440,7 @@ color-features-export-psd-guides-dropped = { $count ->
     [one] 1 repère incliné ne sera pas enregistré. Photoshop prend uniquement en charge les repères horizontaux et verticaux.
    *[other] { $count } repères inclinés ne seront pas enregistrés. Photoshop prend uniquement en charge les repères horizontaux et verticaux.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+    [one] 1 repère de symétrie ne sera pas enregistré dans le PSD.
+   *[other] { $count } repères de symétrie ne seront pas enregistrés dans le PSD.
+}

@@ -2797,9 +2797,7 @@ pub(super) fn contact_diameter(brush: &BrushSnapshot, diameter_scale: f32) -> f3
 }
 
 pub(super) fn has_strands(brush: &BrushSnapshot) -> bool {
-    is_swept_contact(brush) && brush.contact.is_some_and(|c| {
-        c.dry.is_none() && c.fibers > 0. && c.fiber_strength > 0.
-    })
+    is_swept_contact(brush) && brush.contact.is_some_and(|c| c.has_strands())
 }
 
 fn carry_heading(incoming: [f32; 2], dab: &mut Dab) {

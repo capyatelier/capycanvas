@@ -27,14 +27,18 @@ fn smudge_fragment(fragment_position: vec2<f32>, origin: vec2<f32>, first: u32, 
     let pixel = vec2<i32>(floor(fragment_position));
     var state = select(textureLoad(stroke_coverage_texture, pixel, 0), vec4<f32>(0.0), style.canvas_opacity.w > 0.5);
     let size = style.deformation.w;
+    var laid = state;
     for (var i = 0u; i < count; i += 1u) {
         let dab = dabs[first + i];
+        if !joins_contact(dab) { laid = state; }
         let coverage = blender_cell_coverage(dab, origin, size);
         if coverage <= 0.0 { continue; }
-        let strength = coverage * dab.flow;
+        let strength = coverage * abs(dab.flow);
         let dose = strength * length(dab.motion) / max(min(dab.radii.x, dab.radii.y) * 2.0, 0.01) * max(style.deformation.y, 0.0);
-        state.x = min(state.x + floor(min(dose, 16.0) * 1048576.0 + 0.5), 16777216.0);
-        var pull = state.yz / 4096.0 + dab.motion * clamp(dab.material.y, 0.0, 1.0) * strength;
+        let exposed = min(laid.x + floor(min(dose, 16.0) * 1048576.0 + 0.5), 16777216.0);
+        if joins_contact(dab) && exposed <= state.x { continue; }
+        state.x = exposed;
+        var pull = laid.yz / 4096.0 + dab.motion * clamp(dab.material.y, 0.0, 1.0) * strength;
         pull *= min(1.0, (128.0 - size) / max(length(pull), 0.000001));
         let fixed_pull = round(pull * 4096.0);
         state.y = fixed_pull.x;

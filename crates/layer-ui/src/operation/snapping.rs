@@ -115,7 +115,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         let mut targets = vec![(None, Rect::from_extent(doc.composition().size))];
         targets.extend(self.measured_snap_bounds().into_iter().map(|(h, b)| (Some(h), b)));
-        Some(Snapping::new(targets, if self.rulers.visible { doc.rulers().collect() } else { Vec::new() }))
+        Some(Snapping::new(targets, self.snapping_rulers().collect()))
     }
 }
 
@@ -139,7 +139,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         assert!(snap.guides.is_empty());
     }
     #[test] fn ruler_intersection_respects_the_motion_constraint() {
-        let ruler=Ruler{id:layer_core::authored::PortableId::random(),geometry:RulerGeometry::Straight{start:Point{x:0.,y:0.},end:Point{x:0.,y:100.}}};
+        let ruler=Ruler::new(layer_core::authored::PortableId::random(),RulerGeometry::Straight{start:Point{x:0.,y:0.},end:Point{x:0.,y:100.}});
         let mut snap=Snapping::new(vec![],vec![ruler]);
         let bounds=Rect{min:Point{x:-8.,y:30.},max:Point{x:12.,y:50.}};
         let offset=snap.correction(bounds,Point::default(),Some(Point{x:1.,y:1.}),1.);

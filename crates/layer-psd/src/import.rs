@@ -30,7 +30,7 @@ use crate::{
 use layer_core::{
     Artwork, Attachment, Document, Guides, ImageResolution, LayerBlend, MAX_NAME_BYTES,
     Occurrence, OccurrenceContent, OccurrenceHandle, Point, PortableId, ResolutionUnit,
-    RulerGeometry, Stack,
+    Ruler, RulerGeometry, Stack,
 };
 use psd_format::{
     BlockData, Compression, Head, HeadReadLimits, HeadView, Header, ImageData, ImageResource, LayerRecord, PsdFile,
@@ -3187,12 +3187,12 @@ fn parse_resolution(file: &PsdFile) -> Option<ImageResolution> {
     Some(res)
 }
 
-fn parse_guides(file: &PsdFile) -> (Vec<(PortableId, RulerGeometry)>, u32) {
+fn parse_guides(file: &PsdFile) -> (Vec<Ruler>, u32) {
     let w = file.header.width as f32;
     let h = file.header.height as f32;
     let mut rulers = Vec::new();
     let mut dropped = 0u32;
-    let push_guide = |rulers: &mut Vec<(PortableId, RulerGeometry)>,
+    let push_guide = |rulers: &mut Vec<Ruler>,
                       dropped: &mut u32,
                       location: i32,
                       vertical: bool| {
@@ -3216,7 +3216,7 @@ fn parse_guides(file: &PsdFile) -> (Vec<(PortableId, RulerGeometry)>, u32) {
                 *dropped = (*dropped).saturating_add(1);
                 return;
             }
-            rulers.push((PortableId::random(), geom));
+            rulers.push(Ruler::new(PortableId::random(), geom));
         }
     };
 

@@ -358,14 +358,18 @@ fn hiding_the_canvas_bar_keeps_apply_and_cancel_at_the_bottom_edge() {
 }
 
 fn measured_bar_layout(s: &mut UiSession<Recorder>, dimensions: CanvasBarMeasure) -> Option<CanvasBarLayout> {
+    measured_bar_layout_in(s, CanvasBarSlot::Command, dimensions)
+}
+
+fn measured_bar_layout_in(s: &mut UiSession<Recorder>, slot: CanvasBarSlot, dimensions: CanvasBarMeasure) -> Option<CanvasBarLayout> {
     let context = dimensions.context;
     s.dispatch(UiAction::MeasureCanvasBar { measure: dimensions }).unwrap();
-    let presentation = *s.canvas_bar_presentation()?;
+    let presentation = *s.bar_presentation(slot)?;
     if presentation.context != context { return None; }
     if presentation.layout.is_none() {
         s.dispatch(UiAction::RevealCanvasBar { context, hold: presentation.hold }).unwrap();
     }
-    s.canvas_bar_presentation().filter(|value| value.context == context)?.layout
+    s.bar_presentation(slot).filter(|value| value.context == context)?.layout
 }
 
 #[test]
@@ -1549,7 +1553,7 @@ fn guide_pen(s: &mut UiSession<Recorder>, sequence: u64, phase: PenPhase, [x, y]
 }
 
 #[test]
-fn guide_bar_anchors_to_the_selected_guide_under_ruler_and_move() {
+fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
     let mut s = mode_session();
     invoke(&mut s, CommandId::Ruler);
     guide_pen(&mut s, 1, PenPhase::Down, [200., 400.]);
@@ -1558,15 +1562,13 @@ fn guide_bar_anchors_to_the_selected_guide_under_ruler_and_move() {
     let bar = s.state.canvas_bar.clone().expect("the guide bar");
     assert_eq!(bar.context.kind, CanvasBarKind::Guide);
     assert_eq!(bar.label, None);
-    assert_eq!(bar.placement, CanvasBarPlacement::NearObject);
-    let [x0, y0, x1, y1] = bar.anchor.unwrap();
-    assert!((x0 - 200.).abs() < 0.01 && (y0 - 400.).abs() < 0.01 && (x1 - 400.).abs() < 0.01 && (y1 - 500.).abs() < 0.01);
+    assert_eq!((bar.placement, bar.anchor), (CanvasBarPlacement::ToolSettings, None));
     assert_eq!(
         bar_items(&bar.items),
         [
-            (CommandId::DeleteRuler, "", false),
             (CommandId::SnapRulers, "", true),
             (CommandId::StraightenToGuide, "Straighten", false),
+            (CommandId::DeleteRuler, "", false),
         ]
     );
     assert!(bar.completion.is_empty());
@@ -1579,23 +1581,21 @@ fn guide_bar_anchors_to_the_selected_guide_under_ruler_and_move() {
         "Guides is in More"
     );
     let layout = measured_bar_layout(&mut s, CanvasBarMeasure { completion: Vec::new(), ..measure(&bar, 80.) }).unwrap();
-    let (a, b) = s.engine.document().rulers().next().unwrap().geometry.handles();
-    let lowest = [a, b.unwrap()].map(|p| s.document_to_logical()(p)[1]).into_iter().fold(f32::NEG_INFINITY, f32::max);
-    assert_eq!(layout.side, CanvasBarSide::Below);
-    assert!(layout.bounds.y > lowest + crate::session::rulers::HIT_DISTANCE, "clear of the lower handle");
+    let resolved = s.layout(s.logical_viewport.unwrap());
+    assert_eq!(layout.bounds, place_settings_bar_box([layout.bounds.width, layout.bounds.height], &resolved));
     let actions = |s: &UiSession<Recorder>| s.state.tool_actions.iter().map(|a| a.command).collect::<Vec<_>>();
-    assert_eq!(actions(&s), [CommandId::ShowRulers, CommandId::SnapRulers, CommandId::DeleteRuler]);
+    assert_eq!(actions(&s), [CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);
 
     invoke(&mut s, CommandId::Brush);
     assert!(s.state.canvas_bar.is_none(), "painting tools leave the guide alone");
     assert_eq!(actions(&s), [CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
     invoke(&mut s, CommandId::Move);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "above the selection bar");
-    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ShowRulers, CommandId::SnapRulers, CommandId::DeleteRuler]);
+    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);
     let overlay = |s: &UiSession<Recorder>| {
         let mut segments = Vec::new();
         s.append_ruler_overlay(&mut segments);
-        segments.iter().filter(|segment| segment.marker == 1.).count()
+        segments.iter().filter(|segment| segment.marker == 2. && segment.to[0] - segment.from[0] > 6.).count()
     };
     assert!(overlay(&s) > 0, "Move highlights the selected guide");
 

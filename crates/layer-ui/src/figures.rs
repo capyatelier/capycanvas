@@ -105,6 +105,21 @@ impl FigureOptions {
     }
 }
 
+pub(super) fn repeated_path(path: &layer_core::authored::vector::PathItem, symmetry: layer_core::Symmetry) -> Result<layer_core::authored::vector::PathItem, String> {
+    use layer_core::authored::vector::*;
+    let mut subpaths = Vec::new();
+    for copy in symmetry.copies() {
+        let placed = path.geometry.transformed(|[x, y]| {
+            let p = copy.point(Point { x: x as f32, y: y as f32 });
+            [f64::from(p.x), f64::from(p.y)]
+        })?;
+        let placed = PathItem::new(path.id, Arc::new(placed), path.style.clone());
+        let placed = if copy.mirrored() { placed.reversed()? } else { placed };
+        subpaths.extend_from_slice(placed.geometry.subpaths());
+    }
+    Ok(PathItem::new(path.id, Arc::new(PathGeometry::new(subpaths)?), path.style.clone()))
+}
+
 impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn vector_figure_layer(&self) -> Option<layer_core::authored::OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| !self.state.colors.transparent())
@@ -144,7 +159,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             FigurePaint::Both => vec![fill(colors[1])?, outline(colors[0], Cap::Butt)?],
         }))
     }
-    fn figure_path(&self, figure: &Figure, id: layer_core::authored::vector::ItemId) -> Result<layer_core::authored::vector::PathItem, String> {
+    pub(super) fn figure_path(&self, figure: &Figure, id: layer_core::authored::vector::ItemId) -> Result<layer_core::authored::vector::PathItem, String> {
         use layer_core::authored::vector::*;
         let (start, end) = ([f64::from(figure.start.x), f64::from(figure.start.y)], [f64::from(figure.end.x), f64::from(figure.end.y)]);
         let join = if figure.shape == FigureShape::Ellipse { Join::Round } else { Join::Miter };
@@ -216,6 +231,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             colors,
             alpha_locked,
             erase: self.state.colors.transparent(),
+            symmetry: self.layer_interaction.symmetry.map(|guide| guide.translated(Point { x: -offset.x, y: -offset.y })),
         })
     }
 
@@ -234,7 +250,8 @@ impl<B: CanvasRenderer> UiSession<B> {
         if let Some(layer) = self.vector_figure_layer() { return self.commit_vector_figure(layer, &figure); }
         if self.figure_options.needs_path(figure.shape) {
             if self.state.colors.transparent() { return Err(self.localization().text(MessageId::COMMANDS_PATHS_NEED_A_COLOR).to_string()); }
-            let path = self.figure_path(&figure, layer_core::authored::vector::ItemId(1))?;
+            let mut path = self.figure_path(&figure, layer_core::authored::vector::ItemId(1))?;
+            if let Some(symmetry) = figure.symmetry { path = repeated_path(&path, symmetry)?; }
             return self.paint_path(path);
         }
         let both = figure.paint == FigurePaint::Both;

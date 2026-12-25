@@ -801,3 +801,6 @@ color-features-export-psd-color-mode = { $layer } disimpan dalam warna RGB.
 color-features-export-psd-guides-dropped = { $count ->
    *[other] { $count } panduan miring tidak akan disimpan. Photoshop hanya mendukung panduan horizontal dan vertikal.
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] { $count } garis bantu simetri tidak akan disimpan di PSD.
+}

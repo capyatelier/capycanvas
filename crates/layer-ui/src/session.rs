@@ -189,6 +189,7 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
+pub use rulers::RulerAction;
 pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{BRUSH_LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
@@ -3396,9 +3397,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ShowRulers => idle,
             CommandId::SnapRulers => idle && self.rulers.visible,
-            CommandId::DeleteRuler => {
-                idle && self.selected_ruler().is_some()
-            }
+            CommandId::DeleteRuler | CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
+            CommandId::CenterRuler => idle && self.selected_ruler().is_some_and(|r| r.geometry.center().is_some()),
             CommandId::CompleteSelection => self.layer_interaction.tool == (LayerCanvasTool::Selection { kind: SelectionTool::Polygon }) && self.layer_interaction.path.len() >= 3,
             CommandId::CancelSelection => {
                 !self.layer_interaction.path.is_empty() && self.layer_interaction.tool.selection_tool().is_some()
@@ -3448,6 +3448,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             || self.operation.placing()
                             || self.mode_apply_pending()
                             || self.vector_paths.drafting()
+                            || self.rulers.preview.is_some()
                             || can_undo)
                 }
             }
@@ -3652,6 +3653,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::GamutWarning && self.state.gamut_warning)
             || (id == CommandId::ShowRulers && self.rulers.visible)
             || (id == CommandId::SnapRulers && self.rulers.snapping)
+            || (id == CommandId::PauseRuler && self.selected_ruler().is_some_and(|r| r.paused))
             || self.clone_command_selected(id)
             || self.warp_command_selected(id)
             || (id == CommandId::LayerMaskEnabled
@@ -3808,7 +3810,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | C::SelectAll | C::Deselect | C::InvertSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection
                 | C::BorderSelection | C::SmoothSelection | C::TransformSelectionOutline | C::FillSelection | C::ClearSelected
                 | C::ClearOutside | C::CompleteSelection | C::CancelSelection | C::RemoveSelectionPoint | C::CropCanvasToSelection
-                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::DeleteRuler | C::ClearLayer | C::Cut
+                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::DeleteRuler | C::ClearLayer | C::Cut
                 | C::DiscardPaintEdits | C::RasterizeSource | C::RasterizeLayer | C::MergeDown | C::MergeVisible | C::FlattenImage
                 | C::StampVisible | C::MergeGroup | C::Trim | C::LiquifyReset
             ) || (mask_editing && self.command_canvas_tool(*command).is_some_and(LayerCanvasTool::returns_to_artwork)),
@@ -4381,7 +4383,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         )?);
                     }
                     PhoneAction::Picker { picker } => {
-                        if !matches!(picker, DrawerPicker::Filters | DrawerPicker::Brush { .. })
+                        if !matches!(picker, DrawerPicker::Filters | DrawerPicker::FillAndShape | DrawerPicker::Brush { .. })
                             && !self.state.workspace.layout.fixed_settings()
                         {
                             return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
@@ -5026,6 +5028,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.choose_snapped_shape(index)?;
                 (DOCUMENT | BRUSH | COMMANDS | CANVAS_BAR, true)
             }
+            UiAction::Ruler { action } => {
+                self.ruler_action(action)?;
+                (DOCUMENT | BRUSH | COMMANDS, true)
+            }
             UiAction::LayerDropPreview { .. } => unreachable!(),
             UiAction::LayerContextMenu { request, target } => {
                 self.layer_context_receipt = None;
@@ -5047,7 +5053,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Layer { action } => {
                 self.require_idle()?;
                 let host = matches!(action, LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. });
+                let ruler = match action { LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } => Some(kind), _ => None };
                 self.layer_action(action)?;
+                if let Some(kind) = ruler { self.choose_guide(kind)?; }
                 self.refresh_document();
                 (DOCUMENT | BRUSH | if host { HOST } else { 0 }, !host)
             }
@@ -5291,7 +5299,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 (changed | brush_reset.regions, brush_reset.canvas_wake)
             }
-            UiAction::ChooseToolVariant { anchor, variant } => return self.choose_tool_variant(anchor,variant),
+            UiAction::ChooseToolVariant { anchor, variant } => {
+                let change = self.choose_tool_variant(anchor, variant)?;
+                let ToolVariant::Ruler { kind } = variant else { return Ok(change) };
+                self.choose_guide(kind)?;
+                return Ok(change.merged(self.changed(DOCUMENT | BRUSH | COMMANDS, true)));
+            }
             UiAction::Bubble { action } => return self.bubble_action(action),
             UiAction::DoubleClickTool { control } => {
                 let control = self.state.resolve_group(control, self.state.workspace.layout.fixed_settings()).map_or(control, |(_, _, _, resolved)| resolved);
@@ -7269,7 +7282,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | COMMANDS | BRUSH, true))
             }
             CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string().into()),
-            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::DeleteRuler => {
+            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::PauseRuler | CommandId::CenterRuler | CommandId::DeleteRuler => {
                 self.ruler_command(command)?;
                 Ok((BRUSH | DOCUMENT, true))
             }
@@ -7532,6 +7545,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Undo | CommandId::Redo => {
                 let redo = command == CommandId::Redo;
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if !redo && self.undo_ruler_preview() { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if let Some(local) = self.local_transform_history(redo) {
                     return Ok(self.invoke_local_step_history(local)?);
                 }
@@ -8342,6 +8356,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_crop_control(&id, value)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
+        if id.starts_with("ruler_") {
+            self.set_ruler_control(&id, value, record_history)?;
+            return Ok((BRUSH | DOCUMENT, true, false));
+        }
         self.edit_brush_inner([(id.as_str(), value)], Vec::new(), record_history)?;
         Ok((BRUSH, self.edit_last_stroke.enabled, false))
     }
@@ -8694,7 +8712,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             let tool = self.layer_interaction.tool;
             let moving = tool == LayerCanvasTool::Move;
-            let guides = matches!(tool, LayerCanvasTool::Ruler { .. }) || (moving && self.selected_ruler().is_some());
+            let guide = self.selected_ruler().filter(|_| moving || matches!(tool, LayerCanvasTool::Ruler { .. }));
+            let guides = matches!(tool, LayerCanvasTool::Ruler { .. }) || guide.is_some();
             let mixing = tool == LayerCanvasTool::Paint && tool_settings::color_mixing_visible_for(self.state.brush.base, self.engine.configured_brush());
             let editing_points = tool == LayerCanvasTool::EditPoints && self.selected_vector_items().is_some();
             let arranging = moving && self.selected_vector_items().is_some();
@@ -8703,7 +8722,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .then_some(CommandId::MoveLeaveCopy)
                 .into_iter()
                 .chain(moving.then_some(CommandId::TransformSnapping))
-                .chain(guides.then_some([CommandId::ShowRulers, CommandId::SnapRulers, CommandId::DeleteRuler]).into_iter().flatten())
+                .chain(guides.then_some([CommandId::SnapRulers, CommandId::ShowRulers]).into_iter().flatten())
+                .chain(guide.map(|_| CommandId::PauseRuler))
+                .chain(guide.filter(|r| r.geometry.center().is_some()).map(|_| CommandId::CenterRuler))
+                .chain(guides.then_some(CommandId::DeleteRuler))
                 .chain(mixing.then_some(tool_settings::COLOR_MIXING_COMMANDS).into_iter().flatten())
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
                 .chain(turning.into_iter().flatten())
@@ -8805,6 +8827,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(ToolSetting::ungrouped)
                 .chain(self.region_tools.controls(&self.state.localization).into_iter().filter(|c| c.id == "grain_depth"))
                 .collect()
+        } else if self.guide_bar_tool() && self.selected_ruler().is_some() {
+            self.ruler_controls()
         } else if let Some(width) = self.selected_vector_outline_width() {
             vec![ToolSetting {
                 preview: false,
@@ -8843,7 +8867,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference) {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
-        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else { self.tonal_extra() };
+        self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else { self.tonal_extra() };
         self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
         self.state.layer_tools.selection_resize = self.selection_masks.refine_view();
@@ -9651,15 +9675,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.reconcile_transform();
         self.layer_preview_revisions.update(self.engine.document());
-        if self
-            .rulers
-            .selected
-            .is_some_and(|id| !self.engine.document().rulers().any(|r| r.id == id))
-            && self.layer_interaction.path.is_empty()
-        {
-            self.rulers.selected = None;
-            self.refresh_tools();
-        }
+        self.drop_missing_ruler();
         let _ = self.sync_filter_picker_selection();
         let drawing_target = self.engine.document().drawing_target();
         self.end_dry_mask_session(drawing_target);
@@ -10503,6 +10519,7 @@ mod tests {
     include!("toolbar_component_tests.rs");
     include!("tool_slot_tests.rs");
     include!("canvas_bar_tests.rs");
+    include!("ruler_tests.rs");
     include!("settings_bar_tests.rs");
     include!("move_pixels_tests.rs");
     include!("held_action_tests.rs");
@@ -12873,7 +12890,7 @@ mod tests {
         s.frame(1, 1).unwrap();
         invoke(&mut s, CommandId::Ruler);
         assert!(s.state.tool_set.groups.is_empty());
-        assert_eq!(s.state.tool_set.subtools.len(), 3);
+        assert_eq!(s.state.tool_set.subtools.len(), 4);
         assert_eq!(s.state.tool_actions.len(), 3);
         assert!(s.command(CommandId::ShowRulers).checkable);
         assert!(s.command(CommandId::SnapRulers).checkable);
@@ -12921,7 +12938,7 @@ mod tests {
         let (a, b) = s.engine.document().rulers().next().unwrap().geometry.handles();
         assert!((a.y - 135.).abs() < 0.001);
         send(&mut s, PenPhase::Down, [a.x, a.y]);
-        send(&mut s, PenPhase::Up, [a.x - 20., a.y + 20.]);
+        send(&mut s, PenPhase::Up, [a.x - 20., a.y - 40.]);
         let (moved, end) = s.engine.document().rulers().next().unwrap().geometry.handles();
         assert!((moved.x - 80.).abs() < 0.001);
         assert_eq!(end, b);

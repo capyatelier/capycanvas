@@ -49,6 +49,10 @@ impl CoarseForce {
         Self { center, radius: radius.max(0.25), segment: [0.; 2], drag, goal }
     }
 
+    pub(crate) fn placed(self, copy: layer_core::SymmetryCopy) -> Self {
+        Self { center: super::wet::placed_cell(copy, self.center), segment: copy.vector(self.segment), goal: copy.vector(self.goal), ..self }
+    }
+
     fn words(&self) -> [u32; 8] {
         [self.center[0], self.center[1], self.radius, self.drag, self.goal[0], self.goal[1], self.segment[0], self.segment[1]].map(f32::to_bits)
     }

@@ -462,13 +462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             value: 0.,
             details: Default::default(),
         };
-        let degrees = NumericControl {
-            scale: 180. / std::f64::consts::PI,
-            step: std::f64::consts::PI / 180.,
-            resolution: 0.00001,
-            digits: 1,
-            ..NumericControl::number(-std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_4, 0.01, 3).unit("°")
-        };
+        let degrees = NumericControl::degrees(-std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_4);
         let [w, h] = session.frame.size;
         vec![
             tool_settings::ToolSetting { id: "crop_width", value: w, ..pixels(MessageId::TOOL_CONTROL_CROP_WIDTH) },

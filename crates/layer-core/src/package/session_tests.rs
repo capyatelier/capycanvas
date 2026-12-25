@@ -48,7 +48,7 @@ fn fixture_with(color_reduction:Option<ColorReduction>)->Editor {
     let stack=art.compositions.get(art.root).unwrap().result;
     let mut entries=art.stacks.get(stack).unwrap().entries.clone();entries.extend([lookup_occurrence,selection]);
     *art.stacks.get_mut(stack).unwrap()=Stack {entries};
-    art.guides.insert(PortableId::random(),Guides {rulers:vec![(PortableId::random(),RulerGeometry::Parallel {start:Point{x:1.,y:2.},end:Point{x:9.,y:3.}})]}).unwrap();
+    art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Parallel {start:Point{x:1.,y:2.},end:Point{x:9.,y:3.}})]}).unwrap();
     art.metadata=Arc::new(PhotoMetadata {exif:Some(Resource::from(vec![11;53])),xmp:Some(Resource::from(vec![13;67])),iptc:Some(Resource::from(vec![17;31]))});
     let mut document=Document::from_artwork(art).unwrap();
     document.working=WorkingState {generation:0,selection:Some(pixels()),selection_overlays:SelectionOverlays {
@@ -98,7 +98,7 @@ fn perform_all(editor:&mut Editor) {
     let mut effect=EffectInstance::new(program);effect.set("resource",EffectValue::Lut3d(Some(lut(0.75)))).unwrap();
     change!(effects,Effect,lookup,EffectApplication::new(effect.program,effect.values,[19,11]));
     change!(selections,SavedSelection,saved,SavedSelection {selection:Selection::polygon(vec![Point{x:2.,y:1.},Point{x:17.,y:1.},Point{x:17.,y:8.}]).unwrap(),});
-    change!(guides,Guides,guides,Guides {rulers:vec![(PortableId::random(),RulerGeometry::Radial {center:Point{x:7.,y:5.}})]});
+    change!(guides,Guides,guides,Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Radial {center:Point{x:7.,y:5.}})]});
     let mut proof=ProofRecipe::new("Print 色".into(),ColorProfile::Builtin(RgbSpace::AdobeRgb));proof.simulate_paper=true;
     change!(outputs,Output,output,Output {composition:root,name:"Output 色".into(),context:EvaluationContext {elapsed:0.,phases:Arc::new(vec![(lookup,0.625)])},
         sdr:SdrRendition {exposure:0.5,contrast:1.25,headroom:2.,highlight_color:0.25,balance:0.125},proof:Some(proof)});

@@ -8,7 +8,7 @@ use layer_core::{
     Affine, Artwork, Attachment, BlendSpace, ColorMixSpace, CoverageSource, EffectApplication, EffectInstance,
     EffectValue, GradientDefinition, GradientStop, Guides, ImageResolution, LayerBlend, Lut3d,
     MaskUse, Occurrence, OccurrenceContent, PaintSource, Point, PortableId, ResolutionUnit,
-    RulerGeometry, SavedSelection, Selection, SelectionPixels, SelectionShape, Stack,
+    Ruler, RulerGeometry, SavedSelection, Selection, SelectionPixels, SelectionShape, Stack,
     bundled_effect_catalog,
     color::{
         ColorProfile, ColorReduction, DocumentColor, RgbColor, RgbSpace, SampleDepth, f16,
@@ -207,14 +207,14 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
                 PortableId::random(),
                 Guides {
                     rulers: vec![
-                        (
+                        Ruler::new(
                             PortableId::random(),
                             RulerGeometry::Straight {
                                 start: Point { x: 4.0, y: 0.0 },
                                 end: Point { x: 4.0, y: 8.0 },
                             },
                         ),
-                        (
+                        Ruler::new(
                             PortableId::random(),
                             RulerGeometry::Straight {
                                 start: Point { x: 0.0, y: 3.0 },
@@ -2173,14 +2173,14 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
 
     let guides = Guides {
         rulers: vec![
-            (
+            Ruler::new(
                 PortableId::random(),
                 RulerGeometry::Straight {
                     start: Point { x: 4.0, y: 0.0 },
                     end: Point { x: 4.0, y: 16.0 },
                 },
             ),
-            (
+            Ruler::new(
                 PortableId::random(),
                 RulerGeometry::Straight {
                     start: Point { x: 0.0, y: 0.0 },

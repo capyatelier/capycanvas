@@ -948,6 +948,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
                         Ok(self.changed(r, false))
                     }
+                    None if self.commit_ruler_preview(false)? => {
+                        self.refresh_tools();
+                        Ok(self.changed(regions::BRUSH | regions::DOCUMENT, true))
+                    }
                     None => {
                         if is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value) {
                             self.request_settings_save()?;
@@ -999,6 +1003,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let mut r = regions::BRUSH | regions::DOCUMENT;
                     if self.refresh_commands() { r |= regions::COMMANDS; }
                     r
+                } else if self.cancel_ruler_preview() {
+                    regions::BRUSH | regions::DOCUMENT
                 } else {
                     let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
                     if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }

@@ -18,7 +18,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
 | Edit shape | A held vector pen stroke just snapped to a shape | Edit shape ▾ dropdown to swap between close shape fits in one undo step | Beside the snapped shape (bottom edge on phones) |
 | Polygon | A polygon selection or vector path is under construction | Remove Last Point │ Cancel, Finish, all icons | Bottom edge |
 | Crop | The Crop tool is active | Ratio ▾ (Free, Original, 1:1, 4:5, 2:3, 5:7, 16:9), Swap Orientation, Fit Content, Straighten │ Cancel, Apply. More adds Overlay ▸ (Thirds, Grid, Diagonal, Golden Ratio), Delete Cropped Paint Pixels and Reset | Bottom edge |
-| Guide | A guide is selected with the Ruler or Move tool and guides are shown | Delete, Snap, and Straighten for a straight guide. More adds Show guides | Beside the guide's handles |
+| Guide | A guide is selected with the Ruler or Move tool and guides are shown | Snap │ Straighten for a straight guide, or Mirror ×2 ▾ for a symmetry guide │ Delete. More adds Pause guide, Center on page, Angle and Show guides | In place of the tool settings bar |
 | Clone source | The Clone Stamp's or Healing Brush's source disc was tapped | Aligned, Source ▾ (Reference layers, This layer), Flip Horizontal, Set Source. More adds Flip Vertical and Reset Offset | Beside the disc |
 | Quick Mask | Quick Mask is on | "Quick Mask" · Invert, Fill, Clear, Refine ▾, Save as Selection Layer, all icons │ Exit | Bottom edge |
 | Selection Layer | A Selection Layer is being edited | "Editing *name*" · Load, Invert │ Return to Artwork | Bottom edge |
@@ -32,7 +32,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
   - A Selection Layer's Invert (`InvertSelectionLayer`) inverts its stored coverage and stays in the mode; Load (`LoadSelectionLayer`) makes it the selection and returns to the artwork.
   - Enable (`LayerMaskEnabled`) is an eye toggle, on while the mask applies. Apply Mask (`ApplyLayerMask`) is unavailable, with a reason, on groups, effect layers and disabled masks. Edit Content (`EditLayerContent`) returns to the layer's pixels.
   - More adds the mode's Layer menu: the Quick Mask menu, the Selection Layer's menu or the mask's menu.
-- **Guide bar:** it anchors to the bounds of the guide's handles and keeps clear of them. A Move click that misses every guide deselects it, and the selected guide is highlighted under Move as under Ruler. On a straight guide, Straighten (Straighten Image to Guide) opens the Crop tool turned level with the guide.
+- **Guide bar:** it takes the tool settings bar's place and stays there while the guide moves, so Snap keeps its position. Mirror ×2 ▾ (`CanvasBarMenu::Symmetry`) chooses Mirror or Rotate and the number of sections. Under Move, More also has the layer items and its Snap reads "Snap objects". A Move click that misses every guide deselects it, and the selected guide is highlighted under Move as under Ruler. On a straight guide, Straighten (Straighten Image to Guide) opens the Crop tool turned level with the guide.
 
 - **Selection bar visibility:**
   - Hidden under painting tools and while editing a mask, Quick Mask or a Selection Layer.

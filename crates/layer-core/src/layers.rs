@@ -1287,6 +1287,7 @@ mod organization_tests {
                     colors: [color; 2],
                     alpha_locked: false,
                     erase: false,
+                    symmetry: None,
                 }),
             ]
             .map(|kind| RasterOperation {

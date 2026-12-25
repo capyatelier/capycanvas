@@ -426,3 +426,6 @@ color-features-export-psd-color-mode = { $layer } จะถูกบันทึ
 color-features-export-psd-guides-dropped = { $count ->
    *[other] เส้นนำแนวเอียง { $count } เส้นจะไม่ถูกบันทึก Photoshop รองรับเฉพาะเส้นนำแนวนอนและแนวตั้ง
 }
+color-features-export-psd-symmetry-guides-dropped = { $count ->
+   *[other] เส้นนำทางสมมาตร { $count } เส้นจะไม่ถูกบันทึกใน PSD
+}

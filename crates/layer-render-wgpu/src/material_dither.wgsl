@@ -122,7 +122,7 @@ fn dither_contact_dose(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> f32 {
     var coverage = 0.0;
     if DITHER_CELLS { coverage = blender_cell_coverage(dab, floor(world / style.deformation.w) * style.deformation.w, style.deformation.w); }
     else { coverage = contact_coverage_field(dab, world, field); }
-    return coverage * dab.flow
+    return coverage * abs(dab.flow)
         * length(dab.motion) / max(min(dab.radii.x, dab.radii.y) * 2.0, 0.01)
         * max(style.deformation.y, 0.0);
 }
@@ -156,8 +156,10 @@ fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, c
     }
     if exposure.x < 0.0 {
         if edges {
+            var laid = total;
             for (var index = begin; index < count; index += 1u) {
-                total = dither_exposure(vec4<f32>(total), vec4<f32>(dither_contact_dose(dabs[first + index], world, field))).x;
+                if !joins_contact(dabs[first + index]) { laid = total; }
+                total = max(total, dither_exposure(vec4<f32>(laid), vec4<f32>(dither_contact_dose(dabs[first + index], world, field))).x);
             }
         }
         return MaterialOutput(vec4<f32>(total, 0.0, 0.0, 0.0), exposure, vec4<f32>(0.0));
@@ -177,20 +179,22 @@ fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, c
     let f5 = contact_field(p5);
     let f6 = contact_field(p6);
     let f7 = contact_field(p7);
+    var laid = MaterialOutput(vec4<f32>(total), exposure, pairs);
     for (var index = begin; index < count; index += 1u) {
         let dab = dabs[first + index];
+        if !joins_contact(dab) { laid = MaterialOutput(vec4<f32>(total), exposure, pairs); }
         let amount = dither_contact_dose(dab, world, field);
         if amount <= 0.0 { continue; }
-        if edges { total = dither_exposure(vec4<f32>(total), vec4<f32>(amount)).x; }
+        if edges { total = max(total, dither_exposure(laid.color, vec4<f32>(amount)).x); }
         if dither_sources_in_solid_core(dab, world) {
-            exposure = dither_exposure(exposure, amount * vec4<f32>(0.0, 1.0, 1.0, 1.0));
-            pairs = dither_exposure(pairs, vec4<f32>(amount));
+            exposure = max(exposure, dither_exposure(laid.coverage, amount * vec4<f32>(0.0, 1.0, 1.0, 1.0)));
+            pairs = max(pairs, dither_exposure(laid.wetness, vec4<f32>(amount)));
         } else {
-            exposure = dither_exposure(exposure, amount * vec4<f32>(0.0,
-                brush_footprint(dab, p1, f1), brush_footprint(dab, p2, f2), brush_footprint(dab, p3, f3)));
-            pairs = dither_exposure(pairs, amount * vec4<f32>(
+            exposure = max(exposure, dither_exposure(laid.coverage, amount * vec4<f32>(0.0,
+                brush_footprint(dab, p1, f1), brush_footprint(dab, p2, f2), brush_footprint(dab, p3, f3))));
+            pairs = max(pairs, dither_exposure(laid.wetness, amount * vec4<f32>(
                 brush_footprint(dab, p4, f4), brush_footprint(dab, p5, f5),
-                brush_footprint(dab, p6, f6), brush_footprint(dab, p7, f7)));
+                brush_footprint(dab, p6, f6), brush_footprint(dab, p7, f7))));
         }
     }
     return MaterialOutput(vec4<f32>(total, 0.0, 0.0, 0.0), exposure, pairs);
