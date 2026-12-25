@@ -1364,9 +1364,9 @@ pub struct BrushWetMix {
     pub wetness: f32,
     #[serde(default, deserialize_with = "deserialize_mix_space_lenient")]
     pub mix_space: ColorMixSpace,
-    /// How much each part of a wet brush's load mixes with the rest of the
-    /// load: zero keeps the paint where the tip picked it up, one carries a
-    /// single color averaged over the whole tip.
+    /// How much each part of the load mixes with the rest of the load: zero
+    /// keeps the paint where the tip picked it up, one carries a single color
+    /// averaged over the whole tip.
     pub average: f32,
     /// How much of the selected color firm pressure reloads into each wet
     /// contact; a light touch only moves the paint already there.

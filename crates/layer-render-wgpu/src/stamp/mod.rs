@@ -27,7 +27,7 @@ use binning::{
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
-    rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
+    rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted, wet_unevened,
 };
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, LayerBlend, SecondTipMode,
@@ -1017,8 +1017,15 @@ pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
     wet_deposit_variant(is_f32, style, None)
 }
 
-pub(crate) fn wet_requirements(mode: StorageMode, style: &DabStyle) -> (usize, bool) {
-    (wet_variant(mode == StorageMode::ColorF32, style), style.wet_mix.blur > 0.0)
+pub(crate) const LOAD_BLURRED: u8 = 1;
+pub(crate) const LOAD_AVERAGED: u8 = 2;
+
+pub(crate) fn load_spread(style: &DabStyle) -> u8 {
+    if style.wet_mix.average > 0.0 { LOAD_AVERAGED } else if style.wet_mix.blur > 0.0 { LOAD_BLURRED } else { 0 }
+}
+
+pub(crate) fn wet_requirements(mode: StorageMode, style: &DabStyle) -> (usize, u8) {
+    (wet_variant(mode == StorageMode::ColorF32, style), load_spread(style))
 }
 
 pub(crate) fn wet_second(style: &DabStyle) -> Option<(&layer_core::BrushSecondTip, [f32; 4])> {
@@ -1078,15 +1085,18 @@ fn prepare_wet_microbatch(
     let rule = style.rendering.accumulation;
     let mut pickup_dabs = Vec::with_capacity(chunk.len());
     let mut fresh_paint = [[0.0; 4]; 4];
+    let mut unevened = 1.0;
     for &dab in chunk {
         if !dab_is_fed(rule, &dab) || dab_pixel_bounds(&dab, analytic, extent).is_none() { continue; }
         let reloads = dab.reloads_paint();
-        let steps = if cursor.exchanged == 0 || reloads {
+        let travelled = if cursor.exchanged == 0 || reloads {
             f32::INFINITY
         } else {
-            (dab.contact[2] - cursor.distance).max(0.0) / WET_STEP_DIAMETERS
+            (dab.contact[2] - cursor.distance).max(0.0)
         };
-        let factors = stamp_wet_dab_factors(style, &dab, cursor.exchanged, steps);
+        let factors = stamp_wet_dab_factors(style, &dab, cursor.exchanged, travelled / WET_STEP_DIAMETERS);
+        unevened = wet_unevened(unevened, style.wet_mix.average, travelled);
+        let rounding_phase = if style.wet_mix.average > 0.0 { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
         *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };
         if let Some(paint) = fresh_paint.get_mut(pickup_dabs.len()) {
             *paint = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.empty_alpha];
@@ -1096,6 +1106,7 @@ fn prepare_wet_microbatch(
             rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, if reloads { -1.0 - factors.kept } else { factors.kept }],
             fg_hold: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.hold],
             tip_fade: [0.0; 4],
+            evened: [1.0 - unevened, rounding_phase, 0.0, 0.0],
         });
     }
     if pickup_dabs.is_empty() { return None; }
@@ -1465,7 +1476,7 @@ pub(crate) struct StampPacketRequirements {
     pub copy_slots: bool,
     pub wet: [bool; WET_DEPOSIT_COUNT],
     pub wet_paper: [bool; 8],
-    pub wet_blur: bool,
+    pub wet_spread: u8,
 }
 
 impl StampEngine {
@@ -2133,13 +2144,13 @@ impl StampEngine {
             }
         };
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
-            let (variant, blur) = wet_requirements(mode, style);
+            let (variant, spread) = wet_requirements(mode, style);
             if style.grain_eligibility().paper_tooth {
                 reqs.wet_paper[wet_base_from_deposit(variant)] = true;
             } else {
                 reqs.wet[variant] = true;
             }
-            reqs.wet_blur |= blur;
+            reqs.wet_spread |= spread;
         };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
             if !stroke.is_mask && stroke.style.stamp_wet_mix() {
@@ -3779,10 +3790,10 @@ impl WgpuRasterizer {
         let paper = batch.style.grain_eligibility().paper_tooth;
         let variants = self.dispatched_accum_variants(&batch.style, is_mask);
         if wet_mix {
-            let (variant, blur) = wet_requirements(planned_storage, &batch.style);
-            if !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float, paper) {
+            let (variant, spread) = wet_requirements(planned_storage, &batch.style);
+            if !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper) {
                 self.compilation.require(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, blur, !is_float, paper),
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, spread, !is_float, paper),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -4126,8 +4137,8 @@ impl WgpuRasterizer {
                     && !active_empty
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
                 || if wet_mix {
-                    let (variant, blur) = wet_requirements(planned_storage, &style);
-                    !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float, paper)
+                    let (variant, spread) = wet_requirements(planned_storage, &style);
+                    !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper)
                 } else {
                     !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask, paper)
                 }
@@ -4661,7 +4672,7 @@ impl WgpuRasterizer {
         #[cfg(test)] for c in chunks { crate::test_support::record_stamp_job_pairs(encoder.submission(), &c.jobs, true); }
         let base_wet_idx = wet_base_variant(is_f32, style);
         let (second_view, second_lod) = second.map_or((tip_view, 0.0), |(view, lod)| (view, *lod));
-        let blur = style.wet_mix.blur.clamp(0.0, 1.0);
+        let (blur, spread) = (style.wet_mix.blur.clamp(0.0, 1.0), load_spread(style));
         let mix_space = style.wet_mix.mix_space as u32;
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let is_behind = style.mode == DabMode::Paint && style.rendering.blend_mode == BrushBlendMode::Behind;
@@ -4804,8 +4815,9 @@ impl WgpuRasterizer {
                     pass.set_bind_group(0, &pickup_bg, &[]);
                     pass.set_bind_group(1, selection, &[0]);
                     pass.dispatch_workgroups(8, 8, 1);
-                    if blur > 0.0 {
-                        pass.set_pipeline(&self.pipelines.stamp.wet_blur_h[base_wet_idx >> 2]);
+                    if spread != 0 {
+                        let along = if spread == LOAD_AVERAGED { &self.pipelines.stamp.wet_average_h } else { &self.pipelines.stamp.wet_blur_h };
+                        pass.set_pipeline(&along[base_wet_idx >> 2]);
                         pass.set_bind_group(0, &pickup_bg, &[]);
                         pass.set_bind_group(1, selection, &[0]);
                         pass.dispatch_workgroups(8, 8, k);
@@ -5778,9 +5790,8 @@ impl WgpuRasterizer {
         id: u64,
         request: &BrushStampRequest,
     ) -> Result<Option<StampPreview>, GpuRasterError> {
-        let needs_blur = request.style.wet_mix.blur > 0.0;
         let use_paper = request.style.grain_eligibility().paper_tooth;
-        let ready = self.pipelines.stamp.wet_pipelines(wet_variant(false, &request.style), needs_blur, use_paper)
+        let ready = self.pipelines.stamp.wet_pipelines(wet_variant(false, &request.style), load_spread(&request.style), use_paper)
             .cloned().collect::<Vec<_>>().into_iter().all(|pl| self.background_pipeline_ready(&pl));
         if !ready || !self.paper_ready(&request.style, crate::startup::OTHER)?
             || self.missing_brush_texture(&request.style).is_some()

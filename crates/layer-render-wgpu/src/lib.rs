@@ -2622,7 +2622,7 @@ impl WgpuRasterizer {
         for (paper, wet) in [(false, stamp_reqs.wet.as_slice()), (true, stamp_reqs.wet_paper.as_slice())] {
             for (variant, _) in wet.iter().enumerate().filter(|(_, used)| **used) {
                 self.require_brush(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_blur, include_half, paper),
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_spread, include_half, paper),
                     &mut compiling.compute,
                 );
             }

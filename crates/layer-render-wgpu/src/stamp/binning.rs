@@ -140,6 +140,7 @@ pub(crate) struct WetPickupDab {
     pub rot_fresh_kept: [f32; 4],
     pub fg_hold: [f32; 4],
     pub tip_fade: [f32; 4],
+    pub evened: [f32; 4],
 }
 
 #[repr(C)]
@@ -163,6 +164,7 @@ pub(crate) struct WetDepositDabs {
 }
 
 pub const WET_STEP_DIAMETERS: f32 = 0.4;
+const AVERAGE_STEP_DIAMETERS: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WetDabFactors {
@@ -204,6 +206,11 @@ pub(crate) fn wet_exchange(fresh: f32, pull: f32, steps: f32) -> (f32, f32) {
     }
     let kept_now = kept.powf(steps);
     (fresh * (1.0 - kept_now) / (1.0 - kept), kept_now)
+}
+
+pub(crate) fn wet_unevened(before: f32, average: f32, travelled: f32) -> f32 {
+    let spread = 1.0 - average.clamp(0.0, 1.0);
+    if travelled.is_infinite() { spread } else { before * spread.powf(travelled / AVERAGE_STEP_DIAMETERS) }
 }
 
 #[repr(C)]

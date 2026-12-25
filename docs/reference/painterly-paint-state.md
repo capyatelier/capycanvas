@@ -89,6 +89,9 @@ selected color under firm pressure while a light touch only moves paint.
 A wet stamp's Transparency sets the alpha it deposits: Fill only raises it,
 Keep leaves each pixel's alpha and mixes color, and Smear moves alpha toward the
 carried paint's, so an empty reservoir thins the paint it crosses.
+Its Average pickup mixes each part of the load toward the average of the load
+under the tip, by that share for every 0.15 diameters travelled, so spacing does
+not change it.
 
 Smudge and the other blenders do not use that reservoir. Their page kernel
 reverse-composes the ordered contact motion into one backtrace, samples a field

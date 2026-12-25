@@ -999,6 +999,7 @@ pub(crate) struct StampPipelines {
     pub wet_seed: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_pickup: [Deferred<wgpu::ComputePipeline>; 8],
     pub wet_blur_h: [Deferred<wgpu::ComputePipeline>; 2],
+    pub wet_average_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_deposit: [Deferred<wgpu::ComputePipeline>; super::WET_DEPOSIT_COUNT],
     pub wet_deposit_paper: [Deferred<wgpu::ComputePipeline>; 8],
@@ -1308,6 +1309,7 @@ impl StampPipelines {
             Deferred::compute(device, "stamp wet pickup", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "pickup_main")
         });
         let wet_blur_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_h"));
+        let wet_average_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet average h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "average_h"));
         let wet_blur_v = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur v", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_v"));
         let wet_deposit = std::array::from_fn(|i| {
             let shader = Deferred::wgsl(device, "stamp wet deposit", wet_deposit_wgsl(space, i, false));
@@ -1363,6 +1365,7 @@ impl StampPipelines {
             wet_seed,
             wet_pickup,
             wet_blur_h,
+            wet_average_h,
             wet_blur_v,
             wet_deposit,
             wet_deposit_paper,
@@ -1506,31 +1509,32 @@ impl StampPipelines {
         .flatten())
     }
 
-    pub fn wet_pipelines(&self, variant: usize, include_blur: bool, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+    pub fn wet_pipelines(&self, variant: usize, spread: u8, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let base = super::wet_base_from_deposit(variant);
         [
             Some(&self.wet_seed[base & 1]),
             Some(&self.wet_pickup[base]),
             Some(if paper { &self.wet_deposit_paper[base] } else { &self.wet_deposit[variant] }),
-            include_blur.then_some(&self.wet_blur_h[base >> 2]),
-            include_blur.then_some(&self.wet_blur_v[base >> 2]),
+            (spread & super::LOAD_BLURRED != 0).then_some(&self.wet_blur_h[base >> 2]),
+            (spread & super::LOAD_AVERAGED != 0).then_some(&self.wet_average_h[base >> 2]),
+            (spread != 0).then_some(&self.wet_blur_v[base >> 2]),
         ]
         .into_iter()
         .flatten()
     }
 
-    pub fn wet_stroke_pipelines(&self, variant: usize, include_blur: bool, include_half: bool, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+    pub fn wet_stroke_pipelines(&self, variant: usize, spread: u8, include_half: bool, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let base = super::wet_base_from_deposit(variant);
         let mode = if base & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
-        self.wet_pipelines(variant, include_blur, paper).chain([
+        self.wet_pipelines(variant, spread, paper).chain([
             Some(&self.copy_slots),
             Some(self.color_resolve(mode, false, ResolveRoute::Wet)),
             include_half.then(|| self.color_resolve(mode, true, ResolveRoute::Wet)),
         ].into_iter().flatten())
     }
 
-    pub fn wet_stroke_ready(&self, variant: usize, include_blur: bool, include_half: bool, paper: bool) -> bool {
-        self.wet_stroke_pipelines(variant, include_blur, include_half, paper).all(Deferred::ready)
+    pub fn wet_stroke_ready(&self, variant: usize, spread: u8, include_half: bool, paper: bool) -> bool {
+        self.wet_stroke_pipelines(variant, spread, include_half, paper).all(Deferred::ready)
     }
 
     pub fn preview_ready(&self, mode: StorageMode, variants: u16, include_half: bool, include_mask: bool, paper: bool) -> bool {

@@ -759,8 +759,7 @@ pub fn stamp_wet_work(
         }
         let next_cells = if n > 0 && x0 < x1 && y0 < y1 {
             let (w, h) = (x1 - x0, y1 - y0);
-            let blur = if style.wet_mix.blur > 0.0 { n * 8_192 } else { 0 };
-            cells.saturating_add(n * 4_096 + blur + u64::from(w) * u64::from(h) + 16_384)
+            cells.saturating_add(n * wet_load_cells(style) + u64::from(w) * u64::from(h) + 16_384)
         } else {
             cells
         };
@@ -858,9 +857,15 @@ fn stamp_step_bounds(style: &DabStyle, second: Option<&DabStyle>, dab: &Dab, ext
     stamp_dab_is_fed(style.rendering.accumulation, &dab).then(|| stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0))?
 }
 
+fn wet_load_cells(style: &DabStyle) -> u64 {
+    const LOAD_CELLS: u64 = 64 * 64;
+    let mix = style.wet_mix;
+    LOAD_CELLS * if mix.average > 0.0 { 4 } else if mix.blur > 0.0 { 3 } else { 1 }
+}
+
 fn wet_overhead(style: &DabStyle, n: u64, with_pickup: bool) -> u64 {
     if n == 0 { return 0; }
-    let pickup = if with_pickup { n * (4_096 + if style.wet_mix.blur > 0.0 { 8_192 } else { 0 }) } else { 0 };
+    let pickup = if with_pickup { n * wet_load_cells(style) } else { 0 };
     pickup + 16_384
 }
 

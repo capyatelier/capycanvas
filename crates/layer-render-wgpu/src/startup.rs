@@ -310,7 +310,7 @@ impl Needs {
             if style.stamp_wet_mix() && !mask {
                 let wet_f32 = mode == crate::stamp::pool::StorageMode::ColorF32;
                 self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, false, paper).cloned());
-                self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), style.wet_mix.blur > 0.0, paper).cloned());
+                self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), crate::stamp::load_spread(style), paper).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
                 return;
             }
@@ -426,7 +426,7 @@ pub struct ShaderBrushKey {
     blender: destination_material::Blender,
     reach: dry_material::Reach,
     second: (u8, Vec<layer_core::AssetId>),
-    wet: Option<(u8, bool)>,
+    wet: Option<(u8, u8)>,
     stamp: [(u8, u16); 2],
     paper_tooth: Option<layer_core::AssetId>,
 }
@@ -454,7 +454,7 @@ impl ShaderBrushKey {
         let paint_stamp = stamp_of(&style);
         let wet_f32 = crate::stamp::binning::style_storage(&style, mask, depth) == crate::stamp::pool::StorageMode::ColorF32;
         let wet = (style.stamp_wet_mix() && !mask)
-            .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, style.wet_mix.blur > 0.0));
+            .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, crate::stamp::load_spread(&style)));
         let paper_tooth = WgpuRasterizer::tooth_paper_binding(&style).as_ref().and_then(paper::PaperTile::id_for);
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_style(&style);

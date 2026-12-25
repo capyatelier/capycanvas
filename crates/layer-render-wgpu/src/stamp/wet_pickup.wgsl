@@ -3,6 +3,7 @@ struct WetPickupDab {
     rot_fresh_kept: vec4<f32>,
     fg_hold: vec4<f32>,
     tip_fade: vec4<f32>,
+    evened: vec4<f32>,
 }
 
 struct WetPickupUniform {
@@ -24,8 +25,15 @@ fn load_raw(slot: u32, lx: u32, ly: u32) -> vec2<u32> {
     return reservoir_buf[slot * 4096u + ly * 64u + lx];
 }
 
+fn spread_rounding(v: vec4<f32>, texel: vec2<u32>, phase: f32) -> vec4<f32> {
+    if phase == 0.0 { return v; }
+    let noise = fract(52.9829189 * fract(dot(vec2<f32>(texel), vec2<f32>(0.06711056, 0.00583715))) + phase);
+    let half_float = (bitcast<vec3<u32>>(v.rgb) + vec3<u32>(u32(noise * 8192.0))) & vec3<u32>(0xffffe000u);
+    return vec4<f32>(bitcast<vec3<f32>>(half_float), floor(v.a * 32767.0 + noise) / 32767.0);
+}
+
 fn store_res(slot: u32, lx: u32, ly: u32, v: vec4<f32>, held: bool) {
-    reservoir_buf[slot * 4096u + ly * 64u + lx] = pack_res(v, held);
+    reservoir_buf[slot * 4096u + ly * 64u + lx] = pack_res(spread_rounding(v, vec2<u32>(lx, ly), pickup.dabs[0].evened.y), held);
 }
 
 fn sample_work_px(px: i32, py: i32) -> vec4<f32> {
@@ -165,43 +173,99 @@ struct Blurred {
     held: bool,
 }
 
+struct LoadSum {
+    paint: vec4<f32>,
+    lo: vec4<f32>,
+    residual: vec4<f32>,
+    hi: f32,
+    weight: f32,
+}
+
+fn add_paint(sum: ptr<function, LoadSum>, paint: vec4<f32>, w: f32) {
+    (*sum).paint += paint * w;
+    (*sum).weight += w;
+    if PIGMENT && w > 0.0 && working_has_color(paint.a) {
+        let sp = paint_working_to_ks(paint.rgb / paint.a);
+        let share = w * paint.a;
+        let k = share * share * sp.strength;
+        (*sum).lo += sp.lo * k;
+        (*sum).hi += sp.hi * k;
+        (*sum).residual += vec4<f32>(sp.residual * k, k);
+    }
+}
+
+fn mean_paint(sum: LoadSum) -> Blurred {
+    if sum.weight <= 0.0 { return Blurred(vec4<f32>(0.0), false); }
+    let average = sum.paint / sum.weight;
+    let k = sum.residual.w;
+    if !PIGMENT || k <= 0.0 { return Blurred(average, true); }
+    return Blurred(vec4<f32>(paint_ks_to_working(sum.lo / k, sum.hi / k, sum.residual.xyz / k) * average.a, average.a), true);
+}
+
 fn blur_axis(id: vec3<u32>, horiz: bool) -> Blurred {
     let sigma = max(pickup.wet_params.x, 0.25);
     let rad = min(10, max(1, i32(ceil(sigma * 2.2))));
     let inv2s2 = 0.5 / (sigma * sigma);
     let src_slot = select(id.z + 4u, id.z, horiz);
-    var sum = vec4<f32>(0.0);
-    var wsum = 0.0;
-    var lo = vec4<f32>(0.0);
-    var hi = 0.0;
-    var residual = vec4<f32>(0.0);
+    var sum = LoadSum();
     for (var j = -rad; j <= rad; j += 1) {
         let sx = select(id.x, u32(clamp(i32(id.x) + j, 0, 63)), horiz);
         let sy = select(u32(clamp(i32(id.y) + j, 0, 63)), id.y, horiz);
         let raw = load_raw(src_slot, sx, sy);
-        let w = select(0.0, exp(-f32(j * j) * inv2s2), res_held(raw));
-        let paint = unpack_res(raw);
-        sum += paint * w;
-        wsum += w;
-        if PIGMENT && w > 0.0 && working_has_color(paint.a) {
-            let sp = paint_working_to_ks(paint.rgb / paint.a);
-            let share = w * paint.a;
-            let k = share * share * sp.strength;
-            lo += sp.lo * k;
-            hi += sp.hi * k;
-            residual += vec4<f32>(sp.residual * k, k);
-        }
+        add_paint(&sum, unpack_res(raw), select(0.0, exp(-f32(j * j) * inv2s2), res_held(raw)));
     }
-    if wsum <= 0.0 { return Blurred(vec4<f32>(0.0), false); }
-    let average = sum / wsum;
-    if !PIGMENT || residual.w <= 0.0 { return Blurred(average, true); }
-    return Blurred(vec4<f32>(paint_ks_to_working(lo / residual.w, hi / residual.w, residual.xyz / residual.w) * average.a, average.a), true);
+    return mean_paint(sum);
+}
+
+const TIP_TAPS: u32 = 64u;
+const GOLDEN_ANGLE: f32 = 2.39996323;
+
+var<workgroup> tip_taps: array<LoadSum, TIP_TAPS>;
+var<workgroup> tip_mean: Blurred;
+
+fn tap_tip(slot: u32, tap: u32) -> LoadSum {
+    let dab = pickup.dabs[slot];
+    let no_aa = (pickup.extent_count_flags.w & 512u) != 0u;
+    let turn = f32(tap) * GOLDEN_ANGLE;
+    let u = vec2<f32>(cos(turn), sin(turn)) * sqrt((f32(tap) + 0.5) / f32(TIP_TAPS));
+    let texel = vec2<u32>((u * 0.5 + vec2<f32>(0.5)) * 64.0);
+    let raw = load_raw(slot, texel.x, texel.y);
+    var sum = LoadSum();
+    add_paint(&sum, unpack_res(raw), select(0.0, eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa), res_held(raw)));
+    return sum;
+}
+
+fn mean_taps() -> Blurred {
+    var sum = LoadSum();
+    for (var tap = 0u; tap < TIP_TAPS; tap += 1u) {
+        let one = tip_taps[tap];
+        sum = LoadSum(sum.paint + one.paint, sum.lo + one.lo, sum.residual + one.residual, sum.hi + one.hi, sum.weight + one.weight);
+    }
+    return mean_paint(sum);
+}
+
+fn even_out(paint: vec4<f32>, mean: vec4<f32>, evened: f32) -> vec4<f32> {
+    if paint.a <= 1e-5 || mean.a <= 1e-5 { return mix(paint, mean, evened); }
+    let alpha = mix(paint.a, mean.a, evened);
+    let share = clamp(evened * mean.a / alpha, 0.0, 1.0);
+    return vec4<f32>(stamp_mix_color(paint.rgb / paint.a, mean.rgb / mean.a, share, pickup.extent_count_flags.w & 15u) * alpha, alpha);
 }
 
 @compute @workgroup_size(8, 8)
 fn blur_h(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= 64u || id.y >= 64u || id.z >= pickup.extent_count_flags.z { return; }
     let out = blur_axis(id, true);
+    store_res(id.z + 4u, id.x, id.y, out.paint, out.held);
+}
+
+@compute @workgroup_size(8, 8)
+fn average_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) tap: u32) {
+    tip_taps[tap] = tap_tip(id.z, tap);
+    workgroupBarrier();
+    if tap == 0u { tip_mean = mean_taps(); }
+    workgroupBarrier();
+    var out = blur_axis(id, true);
+    if out.held && tip_mean.held { out.paint = even_out(out.paint, tip_mean.paint, pickup.dabs[id.z].evened.x); }
     store_res(id.z + 4u, id.x, id.y, out.paint, out.held);
 }
 

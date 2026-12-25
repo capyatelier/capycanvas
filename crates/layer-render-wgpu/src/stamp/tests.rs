@@ -10077,6 +10077,8 @@ fn a_wet_exchange_over_a_distance_does_not_depend_on_how_it_is_split() {
                 assert!((split - once).abs() < 1e-5, "fresh={fresh} pull={pull} displaced={displaced}: {parts} steps give {split}, one gives {once}");
             }
         }
+        let (once, split) = (binning::wet_unevened(1.0, pull, 0.4), (0..8).fold(1.0, |before, _| binning::wet_unevened(before, pull, 0.05)));
+        assert!((once - split).abs() < 1e-5, "evening out a load over eight short steps must equal one long one: {split}, {once}");
         let long = binning::wet_exchange(fresh, pull, 2.0);
         let twice = (0..2).fold(0.0, |l, _| exchange(l, 0.0, 1.0, 0.0, whole));
         assert!((exchange(0.0, 0.0, 1.0, 0.0, long) - twice).abs() < 1e-5, "a long step must equal its whole steps");
@@ -10213,6 +10215,45 @@ fn wet_stamp_drags_canvas_color_by_distance_not_dab_spacing() {
     };
     let mapped = dragged_blue(0.08, thin, BrushAccumulation::Flow, Some(no_pull))[80];
     assert!(mapped < 0.05, "a pressure mapping that zeroes pull must stop the drag: {mapped}");
+}
+
+#[test]
+fn an_averaged_wet_load_evens_out_by_distance_not_dab_spacing() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let extent = [160u32, 64u32];
+    let mut doc = paint_document(extent, "averaged-load");
+    let halves = rgba8_source(extent, |x, y| match (x < 64, y < 32) { (false, _) => [0; 4], (_, true) => [0, 0, 255, 255], _ => [255, 255, 0, 255] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(halves.into()));
+    let tid = target(&doc);
+    let split = |spacing: f32, average: f32| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut brush = wet_test_brush(BrushWetMix { dilution: 1.0, charge: 0.0, attack: 0.0, pull: 0.95, average, mix_space: ColorMixSpace::LinearRgb, ..Default::default() }, BrushAccumulation::Flow);
+        brush.diameter = 24.0;
+        brush.spacing = spacing;
+        let dabs = wet_stroke_dabs(&brush, tid, 24.0, 140.0, 32.0);
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let work = layer_render::stamp_wet_work(&style, &dabs, extent, 0, None).1;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let pixels = canonical_pixels(&mut r);
+        let blue = |y: usize| { let p = pixels[y * extent[0] as usize + 90]; p[2] / p[3].max(1e-5) };
+        (blue(26) - blue(38), work)
+    };
+    let ((kept, plain_work), (full, averaged_work)) = (split(0.05, 0.0), split(0.05, 1.0));
+    assert!(averaged_work > plain_work, "averaging must count toward a frame's stamp work: {averaged_work}, plain {plain_work}");
+    assert!(kept > 0.9 && full.abs() < 0.05, "a load keeps its two colours unless it is averaged: kept {kept}, averaged {full}");
+    let (dense, sparse) = (split(0.05, 0.05).0, split(0.4, 0.05).0);
+    assert!(dense > 0.1 && dense < 0.8 * kept, "partial averaging must leave part of the difference: {dense} of {kept}");
+    assert!((dense - sparse).abs() < 0.08, "averaging must follow distance, not spacing: dense {dense}, sparse {sparse}");
 }
 
 #[test]

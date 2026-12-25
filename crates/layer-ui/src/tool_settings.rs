@@ -1611,7 +1611,7 @@ pub(crate) fn mixes_color(b: &BrushSnapshot) -> bool {
 pub(crate) fn is_stamp_mixing_setting(id: &str) -> bool {
     matches!(
         id,
-        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter"
+        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter" | "average_pickup"
     )
 }
 
@@ -2015,7 +2015,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
     Definition::field("blur", MessageId::TOOL_SETTING_BLUR, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
-    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average)).neutral(0.0),
+    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.is_stamp() || b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
     Definition::field("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.stretch)).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.refill)).neutral(0.0),
     Definition::field("spread", MessageId::TOOL_SETTING_SPREAD, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach)),
@@ -2198,7 +2198,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if !keep(d.id, d.group.map_or("", MessageId::key)) || !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
-                && !(d.id == "pull" && brush.moves_paint_only()) { return None; }
+                && !(matches!(d.id, "pull" | "average_pickup") && brush.moves_paint_only()) { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -2506,6 +2506,7 @@ mod tests {
             (DefaultBrushPreset::ColorMixer, &["pull", "average_pickup", "persistence", "pressure_refill"], &["spread"]),
             (DefaultBrushPreset::WetBlender, &["average_pickup", "persistence", "pressure_refill"], &["spread"]),
             (DefaultBrushPreset::MixingBrush, &["average_pickup", "pressure_refill"], &["persistence", "spread"]),
+            (DefaultBrushPreset::AcrylicRound, &["pull", "average_pickup"], &["persistence", "spread"]),
             (DefaultBrushPreset::GPen, &[], &["spread", "average_pickup", "streaks"]),
         ] {
             let ids = ids(preset);
