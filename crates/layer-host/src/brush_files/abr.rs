@@ -620,6 +620,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if settings.keys().any(|key| key.ends_with("@tilt") && key != "angle@tilt") {
                 curves.insert(BrushCurveKey::Input(PenInput::Tilt), CurveChoice::Points(vec![[0.0, 1.0], [1.0, 1.0 - FULL_LEAN_OF_PEN_LYING_DOWN]]));
             }
+            if settings.contains_key("angle@pressure") {
+                curves.insert(BrushCurveKey::Setting("angle@pressure"), CurveChoice::Points(FALLING_CURVE.to_vec()));
+            }
             start_from_flattest_tip(&mut settings, &mut curves);
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),

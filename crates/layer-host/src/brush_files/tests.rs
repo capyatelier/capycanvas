@@ -393,6 +393,23 @@ fn photoshop_tilt_paints_in_full_upright_and_least_when_the_pen_lies_down() {
 }
 
 #[test]
+fn photoshop_pressure_and_fade_turn_the_tip_counterclockwise() {
+    let turning = |control| photoshop_round("Turning").with("useTipDynamics", Value::Boolean(true)).with("angleDynamics", Value::Descriptor(
+        Descriptor::new("brVr").with("bVTy", Value::Integer(control)).with("fStp", Value::Integer(20)),
+    ));
+    let read = read_photoshop(&[turning(2), turning(1)]);
+    for (brush, sensor) in read.manifest.brushes.iter().zip([layer_core::BrushSensor::Pressure, layer_core::BrushSensor::FadeSteps]) {
+        let brush = brush.to_snapshot().unwrap();
+        let turn = brush.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Rotation && m.sensor == sensor).unwrap();
+        for quarter in [0.0, 0.25, 0.5, 1.0] {
+            let angle = turn.output_bias + turn.output_scale * turn.curve.sample(quarter);
+            let ahead = (angle + quarter * std::f32::consts::TAU) / std::f32::consts::TAU;
+            assert!((ahead - ahead.round()).abs() < 1e-4, "{sensor:?} at {quarter}: {angle}");
+        }
+    }
+}
+
+#[test]
 fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
     let shaped = |control, jitter, least| photoshop_round("Flat")
         .with("useTipDynamics", Value::Boolean(true))
