@@ -631,7 +631,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 12] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 26] = [
     DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::Scrape,
     DefaultBrushPreset::CalligraphyPen,
@@ -644,6 +644,20 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 12] = [
     DefaultBrushPreset::CharcoalDust,
     DefaultBrushPreset::PastelStipple,
     DefaultBrushPreset::Sumi,
+    DefaultBrushPreset::Marker,
+    DefaultBrushPreset::PaintMarker,
+    DefaultBrushPreset::PaintMarkerChisel,
+    DefaultBrushPreset::PermanentFineMarker,
+    DefaultBrushPreset::Monoline,
+    DefaultBrushPreset::FountainPen,
+    DefaultBrushPreset::Airbrush,
+    DefaultBrushPreset::Spray,
+    DefaultBrushPreset::Spatter,
+    DefaultBrushPreset::ToothbrushSpray,
+    DefaultBrushPreset::MistyGrain,
+    DefaultBrushPreset::Scumble,
+    DefaultBrushPreset::Eraser,
+    DefaultBrushPreset::SoftEraser,
 ];
 pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
     tool_defaults(preset, layer_core::default_brush(preset))

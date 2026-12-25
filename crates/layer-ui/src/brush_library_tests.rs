@@ -2205,7 +2205,7 @@ fn choosing_brush_from_mixed_set_activates_its_own_tool() {
 
 #[test]
 fn copies_of_stock_brushes_keep_their_auto_taper_ends() {
-    for (preset, mode) in [(DefaultBrushPreset::Airbrush, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
+    for (preset, mode) in [(DefaultBrushPreset::Sketcher, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
         let mut s = open_brush_library(preset);
         brush_settings(&mut s, crate::BrushSettingsAction::Duplicate).unwrap();
         let copy = s.state.brush.preset;
@@ -2219,7 +2219,7 @@ fn copies_of_stock_brushes_keep_their_auto_taper_ends() {
 #[test]
 fn own_brush_options_keep_the_presets_auto_taper_ends() {
     let options = layer_core::BrushOptions { screen_size: true, ..Default::default() };
-    for (preset, mode) in [(DefaultBrushPreset::Airbrush, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
+    for (preset, mode) in [(DefaultBrushPreset::Sketcher, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
         let brush = crate::tools::ToolMemory::configured(
             preset as u32,
             crate::tools::defaults(preset),

@@ -110,7 +110,8 @@ available for mouse and screenless tablets without adding input prediction lead.
 
 Taper narrows a line's ends. Auto, Off, Fixed and Proportional are one choice that
 opens the Taper section, between Smoothing and Tip. Brushes that can taper start at
-Auto; a saved choice wins.
+Auto, except the presets without a springy point in `UNTAPERED_PRESETS` (markers,
+sprays, erasers, broad nibs), which start at Off; a saved choice wins.
 - Auto is decided at pen-down from the event's tool
   (`BrushSnapshot::taper_for_input`): a pen or its eraser draws with Off, and a
   mouse, finger or unknown tool with ends of 5 widths at pointiness 0.5. The end

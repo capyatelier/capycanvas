@@ -235,7 +235,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         DefaultBrushPreset::Pencil,
         DefaultBrushPreset::PastelBlock,
         DefaultBrushPreset::Paintbrush,
-        DefaultBrushPreset::Airbrush,
+        DefaultBrushPreset::FineDaggerAirbrush,
         DefaultBrushPreset::TexturedFlat,
         DefaultBrushPreset::DryScumble,
         DefaultBrushPreset::TransparentGlaze,
@@ -305,6 +305,26 @@ fn every_brush_defaults_to_ten_percent_smoothing_that_saves_nothing() {
 }
 
 #[test]
+fn auto_taper_starts_on_only_for_tools_that_come_to_a_point() {
+    use layer_core::TaperMode;
+    let auto = |preset| crate::tools::defaults(preset).taper.mode == TaperMode::Auto;
+    let blunt: Vec<_> = DefaultBrushPreset::ALL.into_iter().filter(|&preset| auto(preset)).filter(|&preset| {
+        match crate::tools::group(preset as u32) {
+            ToolGroup::Marker | ToolGroup::Eraser | ToolGroup::Oil => true,
+            ToolGroup::Airbrush => preset != DefaultBrushPreset::FineDaggerAirbrush,
+            _ => false,
+        }
+    }).collect();
+    assert_eq!(blunt, [], "these ends stay full width");
+    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::CalligraphyPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::Marker, DefaultBrushPreset::Monoline] {
+        assert!(!auto(preset), "{preset:?}");
+    }
+    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Fude, DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal, DefaultBrushPreset::Paintbrush] {
+        assert!(auto(preset), "{preset:?}");
+    }
+}
+
+#[test]
 fn pens_default_to_auto_taper_that_saves_nothing() {
     use layer_core::TaperMode;
     let pen = DefaultBrushPreset::GPen as u32;
@@ -346,12 +366,6 @@ fn pens_default_to_auto_taper_that_saves_nothing() {
     assert_eq!(mode(&s), TaperMode::Off, "a stored choice wins");
 
     let mut s = sized(Platform::Android, Some(DeviceClass::Phone), [412, 891], None);
-    for choice in crate::brush_catalog() {
-        s.select_brush(choice.id).unwrap();
-        let untapered = [29, 113, 118, 119, 124, 125, 126, 133, 137, 144, 147].contains(&choice.id);
-        let expected = if layer_engine::can_taper(s.engine.configured_brush()) && !untapered { TaperMode::Auto } else { TaperMode::Off };
-        assert_eq!(mode(&s), expected, "{}", choice.label);
-    }
     s.select_brush(DefaultBrushPreset::MultiplyGlaze as u32).unwrap();
     assert!(!s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
 }
