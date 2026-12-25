@@ -480,6 +480,7 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     let existing = index.map(|index| &mappings[index]);
     let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
     let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
+    let rule = existing.and_then(|m| m.rule.clone());
     let peak = existing
         .filter(|m| m.combine == BrushCombine::Multiply)
         .map_or(1., |m| if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias })
@@ -487,14 +488,14 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     let mapping = (amount != 0.).then(|| if let Some(scale) = additive_scale(target) {
         BrushMapping {
             sensor, target, combine: BrushCombine::Add, input_min, input_max,
-            output_scale: scale * amount, output_bias: 0., curve, rule: None,
+            output_scale: scale * amount, output_bias: 0., curve, rule,
         }
     } else {
         BrushMapping {
             sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
             output_scale: peak * amount,
             output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
-            curve, rule: None,
+            curve, rule,
         }
     });
     match (index, mapping) {
@@ -2402,6 +2403,15 @@ mod tests {
         let cleared = edit_value(&edited, "flow@random", 0.0).unwrap();
         let rest: Vec<_> = before.iter().filter(|m| !(m.target == BrushTarget::Flow && m.sensor == BrushSensor::Random)).cloned().collect();
         assert_eq!(cleared.mappings.to_vec(), rest, "clearing removes only that variation");
+    }
+
+    #[test]
+    fn editing_a_variation_keeps_when_it_counts() {
+        let brush = default_brush(DefaultBrushPreset::BandedInk);
+        let turn = |brush: &BrushSnapshot| brush.mappings.iter().find(|m| m.target == BrushTarget::Rotation).unwrap().clone();
+        let edited = edit_value(&brush, "angle@stroke_random", 0.5).unwrap();
+        assert_ne!(turn(&edited).output_scale, turn(&brush).output_scale);
+        assert_eq!((turn(&edited).rule, turn(&brush).when().len()), (turn(&brush).rule, 1));
     }
 
     #[test]

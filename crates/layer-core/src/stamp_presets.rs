@@ -132,19 +132,37 @@ fn turned_per_stroke(degrees: f32) -> BrushMapping {
     added(BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::Rotation, -degrees.to_radians(), degrees.to_radians(), 1.) })
 }
 
-const LANDING_HOLD: f32 = 256.;
+const LANDING_STEPS: u32 = 15;
 
-fn landing_steps(target: BrushTarget, first: f32, after: [f32; 2]) -> BrushMapping {
-    let (low, high) = (first.min(after[0]), first.max(after[1]));
-    let curve = BrushCurve { samples: std::array::from_fn(|step| {
-        let value = if step == 0 { first } else { after[0] + (after[1] - after[0]) * (step - 1) as f32 / 14. };
-        (value - low) / (high - low)
-    }) };
+fn by_stamp(target: BrushTarget, values: [f32; 16]) -> BrushMapping {
+    let (low, high) = values.iter().fold((f32::MAX, f32::MIN), |(low, high), value| (low.min(*value), high.max(*value)));
+    let curve = BrushCurve { samples: values.map(|value| (value - low) / (high - low)) };
     BrushMapping { sensor: BrushSensor::FadeSteps, curve, ..pressure(target, low, high, 1.) }
 }
 
-fn landing_only(target: BrushTarget, kept: f32, rules: &[BrushMapping]) -> Vec<BrushMapping> {
-    [&[landing_steps(target, kept, [LANDING_HOLD; 2])], rules, &[landing_steps(target, 1., [LANDING_HOLD.recip(); 2])]].concat()
+fn landing_steps(target: BrushTarget, first: f32, after: [f32; 2]) -> BrushMapping {
+    by_stamp(target, std::array::from_fn(|step| if step == 0 { first } else { after[0] + (after[1] - after[0]) * (step - 1) as f32 / 14. }))
+}
+
+fn on_stamps(first: u32, last: u32, key: u32, mapping: BrushMapping) -> BrushMapping {
+    let range = [first, last].map(|stamp| Some((stamp - 1) as f32 / LANDING_STEPS as f32));
+    let when = vec![BrushCondition { sensor: BrushSensor::FadeSteps, range }];
+    BrushMapping { rule: Some(Arc::new(BrushRule { key, curve: None, when, scale: None })), ..mapping }
+}
+
+fn sumi_landing_ink(kept: f32) -> BrushMapping {
+    let [light, heavy] = [-0.12482853, 1.6035666].map(|ink| kept + (1. - kept) * ink);
+    let curve = BrushCurve { samples: [0.0952381, 0., 0.007936508, 0.017857144, 0.032539684, 0.030555556, 0.027777778, 0.026984127, 0.027777778, 0.025793651, 0.021428572, 0.63293654, 0.6003968, 1., 0.86944443, 0.709127] };
+    BrushMapping { curve, ..pressure(BrushTarget::GrainFillGaps, light, heavy, 1.) }
+}
+
+fn sumi_landing_gaps() -> BrushMapping {
+    let shares = [0.5694, 1.375, 0.6875, 0.1375, 0.1375, 1.375, 1.71875, 1.71875, 1.71875, 1.71875, 2.253125, 2.253125, 2.253125, 2.253125, 1.2919, 0.];
+    let shares: [[f32; 2]; 16] = std::array::from_fn(|step| [BrushCurve::LINEAR.samples[step], shares[step] / 2.253125]);
+    let scale = BrushRuleScale { sensor: BrushSensor::FadeSteps, input_min: 0., input_max: 1., curve: Some(RuleCurve::new(&shares, true)) };
+    let curve = BrushCurve { samples: [0.9354839, 1., 0.9516129, 0.83870965, 0.83870965, 0.6579974, 0.50092655, 0.38524508, 0.2967377, 0.22697899, 0.17067276, 0.12432999, 0.08556245, 0.0526825, 0.024465036, 0.] };
+    let rule = Some(Arc::new(BrushRule { key: 0, curve: None, when: Vec::new(), scale: Some(scale) }));
+    BrushMapping { curve, rule, ..added(pressure(BrushTarget::Spacing, 0., 0.3016115, 1.)) }
 }
 
 fn ink_stroke(texture: &str, contact_fill: f32, repeat_length: f32) -> BrushGrain {
@@ -174,15 +192,16 @@ fn pale_strands() -> BrushRendering {
 
 fn landing_tuft(touch: &str, face: &str, diameter: f32, degrees: f32, opening_width: f32, more: &[BrushMapping]) -> BrushSnapshot {
     let tip = BrushTip::Masks { assets: [touch, face].map(AssetId::from).into(), order: BrushTipOrder::Once };
-    let ink = [
-        added(within(pressure(BrushTarget::GrainFillGaps, 1.4, 0., 1.), 0.22, 0.4)),
-        added(BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::GrainFillGaps, 0.2, 0.85, 1.) }),
+    let key = more.len() as u32 + 4;
+    let landing = [
+        on_stamps(1, 1, key, pressure(BrushTarget::GrainFillGaps, 0., 0., 1.)),
+        on_stamps(1, 1, key, added(within(pressure(BrushTarget::GrainFillGaps, 1.4, 0., 1.), 0.22, 0.4))),
+        on_stamps(1, 1, key, added(BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::GrainFillGaps, 0.2, 0.85, 1.) })),
+        on_stamps(1, 1, key + 3, turned_per_stroke(9.)),
+        landing_steps(BrushTarget::Diameter, 1., [opening_width, 1.]),
     ];
-    let mappings = [
-        more, &landing_only(BrushTarget::GrainFillGaps, 0., &ink), &landing_only(BrushTarget::Rotation, 1., &[turned_per_stroke(9.)]),
-        &[landing_steps(BrushTarget::Diameter, 1., [opening_width, 1.])],
-    ].concat();
-    BrushSnapshot { path: BrushPath { fade_steps: 15, ..Default::default() }, ..ink_tuft(tip, diameter, degrees, [0.06, 1.04], &mappings) }
+    let mappings = [more, &landing].concat();
+    BrushSnapshot { path: BrushPath { fade_steps: LANDING_STEPS, ..Default::default() }, ..ink_tuft(tip, diameter, degrees, [0.06, 1.04], &mappings) }
 }
 
 pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
@@ -774,12 +793,12 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             spacing: 0.025,
             angle_radians: FRAC_PI_2,
             mappings: Arc::from([
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 3.1111112, output_bias: -2.8864198, curve: BrushCurve { samples: [0.9047619, 1., 0.99206346, 0.98214287, 0.96746033, 0.96944445, 0.9722222, 0.97301584, 0.9722222, 0.9742063, 0.9785714, 0.3670635, 0.3996032, 0., 0.13055556, 0.29087302] }, rule: None },
-                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.81, output_bias: 0.19, curve: BrushCurve { samples: [0., 1., 1., 0.36419752, 0.41975307, 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 3.1111112, output_bias: -0.22469136, curve: BrushCurve { samples: [0.0952381, 0., 0.007936508, 0.017857144, 0.032539684, 0.030555556, 0.027777778, 0.026984127, 0.027777778, 0.025793651, 0.021428572, 0.63293654, 0.6003968, 1., 0.86944443, 0.709127] }, rule: None },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.857, output_bias: 0.473, curve: BrushCurve { samples: [0.20301561, 1., 0.88152933, 0.21696861, 0.12022, 0.122877546, 0.13368483, 0.12572181, 0.1070432, 0.09020067, 0.10473334, 0.11887237, 0.12642406, 0.13908532, 0.22024772, 0.33548734] }, rule: None },
+                on_stamps(1, 1, 0, sumi_landing_ink(0.19)),
+                on_stamps(4, 4, 0, sumi_landing_ink(0.485)),
                 BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 16000., output_scale: 0.2, output_bias: 0.8, curve: BrushCurve { samples: [1., 0.93333334, 0.72512627, 0.61702913, 0.53333336, 0.46251616, 0.4, 0.34340948, 0.2913236, 0.24281222, 0.19722703, 0.15409483, 0.11305769, 0.073837064, 0.03621118, 0.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.06, output_bias: 0.97, curve: BrushCurve::LINEAR, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.857, output_bias: 0.473, curve: BrushCurve { samples: [0.20301561, 1., 0.88152933, 0.21696861, 0.12022, 0.122877546, 0.13368483, 0.12572181, 0.1070432, 0.09020067, 0.10473334, 0.11887237, 0.12642406, 0.13908532, 0.22024772, 0.33548734] }, rule: None },
+                on_stamps(5, 5, 0, sumi_landing_ink(0.53)),
                 BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 42., output_scale: 0.972, output_bias: 0.178, curve: BrushCurve { samples: [1., 0.88374484, 0.76748973, 0.46502057, 0.4722222, 0.49279836, 0.24464197, 0.053497944, 0.014403292, 0., 0.010288066, 0.014403292, 0.014403292, 0.014403292, 0.014403292, 0.014403292] }, rule: None },
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.02, output_scale: 1., output_bias: 0., curve: BrushCurve { samples: [0., 0.068820514, 0.13764103, 0.20646153, 0.27528206, 0.34410256, 0.41292307, 0.4817436, 0.5505641, 0.61975, 0.69125, 0.76275, 0.83425, 0.90575, 0.97725, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 16000., output_scale: 0.15, output_bias: 0.85, curve: BrushCurve { samples: [1., 0.96121264, 0.78769517, 0.68391865, 0.59931034, 0.5252789, 0.45827174, 0.396394, 0.33848825, 0.28378353, 0.23173457, 0.18193838, 0.13408662, 0.08793692, 0.043294523, 0.] }, rule: None },
@@ -789,22 +808,19 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.948, output_bias: 0.052, curve: BrushCurve { samples: [0., 0.048170127, 0.10469631, 0.16487454, 0.22755426, 0.2921623, 0.35834983, 0.42588034, 0.4945823, 0.56432515, 0.63500595, 0.70654136, 0.7788625, 0.85191125, 0.925638, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.15, output_bias: 1., curve: BrushCurve { samples: [1., 0.74, 0.55, 0.63, 0.71, 0.79, 0.87, 0.87, 0.54, 0.24, 0.03, 0., 0., 0., 0., 0.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 2., output_scale: 0.38183567, output_bias: 0.75, curve: BrushCurve { samples: [0., 0.1864419, 0.45781434, 0.7509936, 0.95174503, 1., 0.9769877, 0.94369155, 0.89143896, 0.8327552, 0.7827174, 0.74312985, 0.7036676, 0.67186254, 0.65549827, 0.6547319] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Spacing, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.13386364, output_bias: 0., curve: BrushCurve { samples: [0.9354839, 1., 0.9516129, 0.83870965, 0.83870965, 0.6579974, 0.50092655, 0.38524508, 0.2967377, 0.22697899, 0.17067276, 0.12432999, 0.08556245, 0.0526825, 0.024465036, 0.] }, rule: None },
+                by_stamp(BrushTarget::Spacing, [1.5694, 2.375, 1.1875, 0.2375, 0.2375, 2.375, 2.96875, 2.96875, 2.96875, 2.96875, 3.503125, 3.503125, 3.503125, 3.503125, 2.2919, 1.]),
                 BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.7, output_scale: 0.7, output_bias: 1., curve: BrushCurve { samples: [0., 0., 0., 1., 1., 1., 1., 1., 0.9611896, 0.84995335, 0.6900879, 0.50555545, 0.32031825, 0.15833846, 0.043578316, 0.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.24, output_bias: 1., curve: BrushCurve { samples: [0.7258065, 0.09677419, 0.09677419, 1., 1., 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.09677419, 0.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::GrainEdgeSoftness, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.902439, output_bias: 0.09756097, curve: BrushCurve { samples: [0., 1., 1., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::Spacing, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.8025, output_bias: 1., curve: BrushCurve { samples: [0.3158946, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 0.7628294, 1., 1., 1., 1., 0.7167129, 0.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Spacing, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.13386364, output_bias: -0.13386364, curve: BrushCurve { samples: [0.06451613, 0., 0.048387095, 0.16129032, 0.16129032, 0.34200257, 0.49907345, 0.6147549, 0.7032623, 0.773021, 0.8293272, 0.87567, 0.91443753, 0.9473175, 0.975535, 1.] }, rule: None },
+                sumi_landing_gaps(),
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.618, output_bias: 0.382, curve: BrushCurve { samples: [1., 1., 0.9692557, 0.7491909, 0.26375404, 0., 0.097087376, 0.15210356, 0.26375404, 0.40453073, 0.50970876, 0.72977346, 0.8446602, 0.9288026, 0.98058254, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.75, output_scale: 1.408, output_bias: 0.922, curve: BrushCurve { samples: [0.055397727, 1., 0.765625, 0.43892047, 0.20454545, 0.07741477, 0.019886363, 0., 0.012073863, 0.048295453, 0.09090909, 0.140625, 0.1796875, 0.16477273, 0.10369318, 0.055397727] }, rule: None },
-                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::Spacing, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.15, output_bias: 0.1, curve: BrushCurve { samples: [0.782609, 0.782609, 0.347826, 0., 0., 0.782609, 1., 1., 1., 1., 1., 1., 1., 1., 0.782609, 0.782609] }, rule: None },
                 BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 5.7, output_bias: 1., curve: BrushCurve { samples: [0.13333334, 0., 0., 0.9649123, 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::ScatterAcross, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.099, output_bias: 0., curve: BrushCurve { samples: [0., 0., 0., 1., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::Rotation, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 255.9961, output_bias: 0.00390625, curve: BrushCurve { samples: [0.0011866824, 1., 1., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Random, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.024543693, output_bias: 0.030805077, curve: BrushCurve::LINEAR, rule: None },
-                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::Rotation, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 255.9961, output_bias: 0.00390625, curve: BrushCurve { samples: [0.012680247, 0., 0., 1., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.] }, rule: None },
+                on_stamps(1, 1, 27, added(BrushMapping { sensor: BrushSensor::Random, ..pressure(BrushTarget::Rotation, 0.1001165, 0.1798835, 1.) })),
+                on_stamps(4, 5, 27, added(BrushMapping { sensor: BrushSensor::Random, ..pressure(BrushTarget::Rotation, 1.6029144, 7.8861, 1.) })),
             ]),
-            path: BrushPath { jitter_across: 0.003, fade_steps: 15, ..Default::default() },
+            path: BrushPath { jitter_across: 0.003, fade_steps: LANDING_STEPS, ..Default::default() },
             shape: BrushShape { size_jitter: 0.007, follow_direction: 1., ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(SUMI_STROKE_TEXTURE)),

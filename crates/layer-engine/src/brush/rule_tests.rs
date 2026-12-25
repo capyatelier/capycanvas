@@ -112,6 +112,20 @@ fn factors_and_additions_are_limited_one_by_one() {
 }
 
 #[test]
+fn additions_count_after_every_factor_wherever_they_stand() {
+    let rules = json!([
+        {"id": "a", "target": "size", "how": "multiply", "value": 3}, {"id": "b", "target": "size", "how": "add", "value": 4},
+        {"id": "c", "target": "hardness", "how": "multiply", "value": 0.5},
+    ]);
+    let brush = brush_of(&stamp(json!({"size": 2}), rules));
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let brush = BrushSnapshot { mappings: order.map(|index| brush.mappings[index].clone()).into(), ..brush.clone() };
+        assert_eq!(2.0 * stroke(&brush)[0].radii[0], 10.0, "{order:?}");
+        assert_eq!(brush.target_range(BrushTarget::Diameter), (10.0, 10.0), "{order:?}");
+    }
+}
+
+#[test]
 fn a_rule_keeps_its_random_numbers_when_others_come_and_go() {
     let turn = json!({"id": "turn", "target": "angle", "how": "add", "by": "random", "out": [-180, 180]});
     let other = json!({"id": "a", "target": "hardness", "how": "multiply", "by": "random", "out": [0, 1]});

@@ -178,25 +178,39 @@ fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<R
     rules
 }
 
-fn rule(m: &BrushMapping, target: &'static str, i: usize, fade_steps: u32) -> Option<Rule> {
-    let by = *Input::ALL.iter().find(|input| input.sensor() == m.sensor)?;
+fn sensed<const N: usize>(sensor: BrushSensor, ends: [Option<f32>; N], fade_steps: u32) -> Option<(Input, [Option<f64>; N])> {
+    let by = *Input::ALL.iter().find(|input| input.sensor() == sensor)?;
     let steps = f64::from(fade_steps);
-    let sensed = |v: f32| match by {
+    if by == Input::Stamp && fade_steps == 0 || by.turns() && !ends.iter().flatten().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    Some((by, ends.map(|end| end.map(|v| match by {
         Input::Tilt => degrees(v),
         Input::Twist | Input::Direction => shortest_where(f64::from(v) * 360.0, |d| (d / 360.0) as f32 == v),
         Input::Stamp => shortest_where(f64::from(v) * steps + 1.0, |d| ((d - 1.0) / steps) as f32 == v),
         _ => shortest(v),
+    }))))
+}
+
+fn rule(m: &BrushMapping, target: &'static str, i: usize, fade_steps: u32) -> Option<Rule> {
+    let response = |sensor, ends: [f32; 2], curve| {
+        let (by, range) = sensed(sensor, ends.map(Some), fade_steps)?;
+        Some(Response { by, range: range.map(Option::unwrap_or_default), curve })
     };
-    if by == Input::Stamp && fade_steps == 0 || by.turns() && ![m.input_min, m.input_max].iter().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    let exact = |curve: &RuleCurve| Some(Curve { points: curve.straight_points()?.into_iter().map(|point| point.map(shortest)).collect(), straight: true });
+    let curve = match m.rule.as_deref().and_then(|rule| rule.curve.as_ref()) { Some(curve) => Some(exact(curve)?), None => self::curve(&m.curve)? };
+    let driven = response(m.sensor, [m.input_min, m.input_max], curve)?;
+    let when: When = m.when().iter().map(|when| sensed(when.sensor, when.range, fade_steps)).collect::<Option<_>>()?;
+    let scale = match m.scale() {
+        Some(scale) => Some(response(scale.sensor, [scale.input_min, scale.input_max], match &scale.curve { Some(curve) => Some(exact(curve)?), None => None })?),
+        None => None,
+    };
     let turned = m.target == BrushTarget::Rotation && m.combine != BrushCombine::Multiply;
     let decode = |d: f64| if turned { d.to_radians() } else { d };
     let encode = |v: f64| if turned { v.to_degrees() } else { v };
     let low = shortest_where(encode(f64::from(m.output_bias)), |d| decode(d) as f32 == m.output_bias);
     let high = shortest_where(encode(decode(low) + f64::from(m.output_scale)), |d| (decode(d) - decode(low)) as f32 == m.output_scale);
     let how = match m.combine { BrushCombine::Replace => How::Replace, BrushCombine::Multiply => How::Multiply, BrushCombine::Add => How::Add };
-    let response = Response { by, range: [sensed(m.input_min), sensed(m.input_max)], curve: curve(&m.curve)? };
-    let id = format!("{i:02}-{}-{target}", by.id());
-    Some(Rule { id, target, how, effect: Effect::Driven(response, [low, high]), when: When::new(), scale: None })
+    let id = format!("{i:02}-{}-{target}", driven.by.id());
+    Some(Rule { id, target, how, effect: Effect::Driven(driven, [low, high]), when, scale })
 }
 
 fn curve(curve: &BrushCurve) -> Option<Option<Curve>> {

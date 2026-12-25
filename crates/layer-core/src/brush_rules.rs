@@ -51,6 +51,11 @@ impl RuleCurve {
         segment_value(segment, (x - segment[0][0]) / (segment[0][1] - segment[0][0]))
     }
 
+    pub(crate) fn straight_points(&self) -> Option<Vec<[f32; 2]>> {
+        let line = |[[_, _, end, cubic], [_, slope, square, last]]: &[[f32; 4]; 2]| [*cubic, *square, *last] == [0.0; 3] && slope.is_finite() && end.is_finite();
+        self.0.iter().all(line).then(|| self.0.first().map(|[[x, ..], [y, ..]]| [*x, *y]).into_iter().chain(self.0.iter().map(|[[_, x, y, _], _]| [*x, *y])).collect())
+    }
+
     pub fn heights(&self) -> impl Iterator<Item = f32> {
         self.0.first().map(|segment| segment[1][0]).into_iter().chain(self.0.iter().map(|segment| segment[0][2]))
     }
@@ -88,10 +93,7 @@ impl RuleSum {
         match how {
             BrushCombine::Replace => (self.value, self.factor, self.extra) = (change, 1.0, 0.0),
             BrushCombine::Add => self.extra = limited(self.extra + change, self.most),
-            BrushCombine::Multiply => {
-                if self.extra != 0.0 { (self.value, self.factor, self.extra) = (self.total(), 1.0, 0.0); }
-                self.factor = limited(self.factor * change, MAX_RULE_VALUE);
-            }
+            BrushCombine::Multiply => self.factor = limited(self.factor * change, MAX_RULE_VALUE),
         }
     }
 

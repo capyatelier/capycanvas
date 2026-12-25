@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    AssetId, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondColorSource, SecondTipMode, TaperMode,
-    default_brush,
+    AssetId, BrushCombine, BrushExecution, BrushMapping, BrushRule, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondColorSource, SecondTipMode,
+    TaperMode, default_brush,
 };
 use needs::View;
 use std::{cell::RefCell, collections::HashMap};
@@ -70,7 +70,13 @@ fn rules_as_compiled(brush: &mut BrushSnapshot, spoken: impl Fn(usize) -> bool) 
     let steps = std::mem::replace(&mut brush.path.fade_steps, 0).max(1) as f32;
     let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, _)| spoken(*index)).map(|(_, mapping)| {
         let by_stamp = if mapping.sensor == BrushSensor::FadeSteps { steps } else { 1.0 };
-        BrushMapping { input_min: mapping.input_min * by_stamp, input_max: mapping.input_max * by_stamp, rule: None, ..mapping.clone() }
+        let rule = mapping.rule.as_deref().filter(|rule| rule.curve.is_some() || rule.scale.is_some() || !rule.when.is_empty()).map(|rule| {
+            let mut rule = BrushRule { key: 0, ..rule.clone() };
+            for end in rule.when.iter_mut().filter(|when| when.sensor == BrushSensor::FadeSteps).flat_map(|when| when.range.iter_mut().flatten()) { *end *= steps; }
+            if let Some(scale) = rule.scale.as_mut().filter(|scale| scale.sensor == BrushSensor::FadeSteps) { (scale.input_min, scale.input_max) = (scale.input_min * steps, scale.input_max * steps); }
+            rule.into()
+        });
+        BrushMapping { input_min: mapping.input_min * by_stamp, input_max: mapping.input_max * by_stamp, rule, ..mapping.clone() }
     }).collect();
     mappings.sort_by_key(|mapping| mapping.target as u8);
     brush.mappings = mappings.into();
@@ -84,22 +90,16 @@ fn differences(told: &BrushSnapshot, brush: &BrushSnapshot) -> Vec<String> {
 
 #[test]
 fn every_built_in_brush_keeps_its_values_as_a_recipe() {
-    let mut beyond_rules = Vec::new();
     for preset in DefaultBrushPreset::ALL {
         let brush = default_brush(preset);
         let (made, told) = through_text(&brush, tool_of(&brush));
-        if !made.left_out.is_empty() {
-            assert!(made.left_out.iter().all(|what| what.ends_with("comes after an addition")), "{preset:?}: {:?}", made.left_out);
-            beyond_rules.push(preset);
-            continue;
-        }
+        assert_eq!(made.left_out, [""; 0], "{preset:?}");
         let [mut brush, mut told] = [brush, told].map(|brush| without_what_the_engine_ignores(brush, &made.recipe));
         rules_as_compiled(&mut brush, |index| made.recipe.main.rules.iter().any(|rule| rule.id.starts_with(&format!("{index:02}-"))));
         rules_as_compiled(&mut told, |_| true);
         let differences = differences(&told, &brush);
         assert!(differences.is_empty(), "{preset:?}: {differences:#?}");
     }
-    assert_eq!(beyond_rules, [DefaultBrushPreset::Sumi, DefaultBrushPreset::SplinterSumi, DefaultBrushPreset::BandedInk]);
 }
 
 #[test]
@@ -120,6 +120,8 @@ fn what_the_format_has_no_place_for_is_named() {
     };
     let by_time = BrushMapping { sensor: BrushSensor::StrokeTime, ..BrushMapping::pressure_size() };
     assert_eq!(left_out(DefaultBrushPreset::Paintbrush, &|b| b.mappings = [by_time.clone()].into()), ["Diameter by StrokeTime"]);
+    let wider = |combine| BrushMapping { combine, ..BrushMapping::pressure_size() };
+    assert_eq!(left_out(DefaultBrushPreset::Paintbrush, &|b| b.mappings = [BrushCombine::Add, BrushCombine::Multiply].map(wider).into()), ["Diameter by Pressure comes after an addition"]);
     assert_eq!(left_out(DefaultBrushPreset::Pencil, &|b| b.color_dynamics.stamp_hue_jitter = 0.5), [""; 0]);
     assert_eq!(left_out(DefaultBrushPreset::Blur, &|b| b.aspect = 2.0), [""; 0]);
     assert_eq!(left_out(DefaultBrushPreset::Paintbrush, &|b| b.wet_mix.charge_depletion = 0.5), [""; 0]);

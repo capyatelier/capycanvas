@@ -2989,18 +2989,19 @@ struct RuleInputs<'a> {
 
 impl RuleInputs<'_> {
     fn apply(&self, brush: &BrushSnapshot, rules: &[BrushMapping], values: &mut Registers, transfer: Option<Transfer>) {
-        let Some(first) = rules.first() else { return };
-        let (mut target, mut slot) = (first.target, values.at(first.target));
-        let mut sum = RuleSum::new(target, *slot);
-        for (index, mapping) in rules.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
-            if mapping.target != target {
-                *slot = sum.total();
-                (target, slot) = (mapping.target, values.at(mapping.target));
-                sum = RuleSum::new(target, *slot);
+        let rules = &rules[..rules.len().min(MAX_BRUSH_MAPPINGS)];
+        let mut done = 0u32;
+        for (start, first) in rules.iter().enumerate() {
+            let target = first.target;
+            if done & (1 << target as u32) != 0 { continue; }
+            done |= 1 << target as u32;
+            let slot = values.at(target);
+            let mut sum = RuleSum::new(target, *slot);
+            for (index, mapping) in rules.iter().enumerate().skip(start).filter(|(_, mapping)| mapping.target == target) {
+                self.take(&mut sum, brush, index, mapping, transfer);
             }
-            self.take(&mut sum, brush, index, mapping, transfer);
+            *slot = sum.total();
         }
-        *slot = sum.total();
     }
 
     #[inline(always)]

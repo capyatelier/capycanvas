@@ -2135,7 +2135,8 @@ impl BrushSnapshot {
         let natural_set = (natural && self.curve_evaluator == CurveEvaluator::NaturalTable)
             .then_some(self.natural_curves.as_deref())
             .flatten();
-        let widened = |range: (f32, f32), mapping: &BrushMapping| {
+        let either = |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.max(b.1));
+        let widened = |[range, extra]: [(f32, f32); 2], mapping: &BrushMapping| {
             let samples = if mapping.sensor == BrushSensor::Pressure
                 && let Some(set) = natural_set
                 && let Some(table) = ResponseChannel::for_pressure_target(target)
@@ -2155,7 +2156,7 @@ impl BrushSnapshot {
                 }
             }
             if !curve_min.is_finite() {
-                return range;
+                return [range, extra];
             }
             let flat_taper = tapered_diameter
                 && target == BrushTarget::Diameter
@@ -2178,8 +2179,8 @@ impl BrushSnapshot {
                 (outputs[0].min(outputs[1]), outputs[0].max(outputs[1]))
             };
             let changed = match mapping.combine {
-                BrushCombine::Replace => contribution,
-                BrushCombine::Add => (range.0 + contribution.0, range.1 + contribution.1),
+                BrushCombine::Replace => [contribution, (0.0, 0.0)],
+                BrushCombine::Add => [range, (extra.0 + contribution.0, extra.1 + contribution.1)],
                 BrushCombine::Multiply => {
                     let products = [
                         range.0 * contribution.0,
@@ -2187,18 +2188,23 @@ impl BrushSnapshot {
                         range.1 * contribution.0,
                         range.1 * contribution.1,
                     ];
-                    products
+                    let product = products
                         .into_iter()
                         .fold((f32::INFINITY, f32::NEG_INFINITY), |bounds, value| {
                             (bounds.0.min(value), bounds.1.max(value))
-                        })
+                        });
+                    [product, extra]
                 }
             };
-            if mapping.when().is_empty() && mapping.scale().is_none() { changed } else { (changed.0.min(range.0), changed.1.max(range.1)) }
+            if mapping.when().is_empty() && mapping.scale().is_none() { return changed; }
+            [either(changed[0], range), either(changed[1], extra)]
         };
-        let over = |range, rules: &[BrushMapping]| rules.iter().filter(|rule| rule.target == target).fold(range, widened);
+        let over = |range, rules: &[BrushMapping]| {
+            let [range, extra] = rules.iter().filter(|rule| rule.target == target).fold([range, (0.0, 0.0)], widened);
+            (range.0 + extra.0, range.1 + extra.1)
+        };
         let every_image = over((base, base), &self.mappings);
-        self.tip_images.iter().map(|image| over(every_image, &image.rules)).fold(every_image, |all, own| (all.0.min(own.0), all.1.max(own.1)))
+        self.tip_images.iter().map(|image| over(every_image, &image.rules)).fold(every_image, either)
     }
 }
 
