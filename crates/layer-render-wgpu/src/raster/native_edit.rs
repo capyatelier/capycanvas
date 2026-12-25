@@ -321,7 +321,6 @@ impl WgpuRasterizer {
         renderer.memory.invalidate_limits();
         renderer.refresh_memory_limits();
         renderer.compilation=self.compilation.clone();
-        #[cfg(not(target_arch="wasm32"))]
         if let Some(wake)=&self.preparation_wake {renderer.set_preparation_wake(wake.clone());}
         #[cfg(target_arch="wasm32")]
         {

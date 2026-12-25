@@ -75,6 +75,29 @@ fn a_bake_waiting_for_memory_is_not_ready_and_completes_once_room_is_made() {
 }
 
 #[test]
+fn a_bake_waiting_on_a_decode_is_woken_when_it_lands() {
+    let (mut document, mut r, _) = crate::memory::memory_tests::durable_color_renderer();
+    let extent = document.composition().size;
+    let (target, batch) = merge_visible(&mut document);
+    let frame = FramePacket { dab_batches: std::slice::from_ref(&batch), view: crate::test_support::view([512; 2]), ..crate::test_support::packet(document.scene(), extent) };
+    r.ensure_document_metadata(extent, document.scene()).unwrap();
+    let (signal, woken) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+    let mut waits = 0;
+    loop {
+        while woken.try_recv().is_ok() {}
+        if r.prepare_bakes(frame) { break; }
+        if r.bake_preflight.as_ref().unwrap().waiting() {
+            waits += 1;
+            woken.recv_timeout(std::time::Duration::from_secs(10)).expect("a landed decode wakes the canvas that holds the bake's frame");
+        }
+    }
+    assert!(waits > 0, "the bake reads stored pixels");
+    assert!(r.take_bake_failure().is_none());
+    assert!(page_coordinates(PixelRect::full(extent)).all(|coordinate| r.prepared_bake(target, 0, coordinate).is_some()));
+}
+
+#[test]
 fn a_bake_larger_than_the_memory_limit_stays_a_failure() {
     let extent = [PAGE_SIZE * 12; 2];
     let mut document = layer_core::Document::new(layer_core::PortableId::random(), extent[0], extent[1],
