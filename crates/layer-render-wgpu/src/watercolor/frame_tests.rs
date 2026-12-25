@@ -21,8 +21,7 @@ fn wash() -> DabStyle {
 
 fn drying() -> DabStyle {
     let mut style = wash();
-    let transport = style.transport.as_mut().unwrap();
-    (transport.distance, transport.water_load) = (0., 0.25);
+    style.transport.as_mut().unwrap().water_load = 0.25;
     style
 }
 
@@ -3756,17 +3755,12 @@ fn bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and_dup
 #[test]
 fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_second_preset() {
     let extent = [1024, 512];
-    let run_pair = |second_preset: DefaultBrushPreset, wet_flow: f32, dry_flow: f32, distance: f32| {
+    let run_pair = |second_preset: DefaultBrushPreset| {
         let layer = paint_document(extent, "two independent washes");
         let target = target(&layer);
         let mut r = pinned_renderer(Default::default()).unwrap();
         let first_style = wash();
-        let mut second_brush = layer_core::default_brush(second_preset);
-        if let Some(t) = second_brush.transport.as_mut() {
-            t.wet_flow = wet_flow;
-            t.dry_flow = dry_flow;
-            t.distance = distance;
-        }
+        let second_brush = layer_core::default_brush(second_preset);
         let second_style = DabStyle::for_brush(&second_brush, StrokeTool::Brush);
         let left_dabs: Vec<_> = (0..6).map(|i| {
             let mut d = blue([128.0 + i as f32 * 8.0, 256.0], 32.);
@@ -3841,9 +3835,9 @@ fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_s
         (snapshots, float_pixels(&r, &right_out))
     };
 
-    let (left_a, right_a) = run_pair(DefaultBrushPreset::WatercolorGlaze, 0.05, 0.90, 2.0);
-    let (left_b, right_b) = run_pair(DefaultBrushPreset::DryBrush, 1.0, 0.05, 40.0);
-    assert_eq!(left_a, left_b, "first wash tiles must match bit-for-bit at every tick regardless of second stroke preset or old wash knobs");
+    let (left_a, right_a) = run_pair(DefaultBrushPreset::WatercolorGlaze);
+    let (left_b, right_b) = run_pair(DefaultBrushPreset::DryBrush);
+    assert_eq!(left_a, left_b, "first wash tiles must match bit-for-bit at every tick regardless of second stroke preset");
     assert_ne!(right_a, right_b, "second stroke marks must differ between Glaze and DryBrush");
 }
 

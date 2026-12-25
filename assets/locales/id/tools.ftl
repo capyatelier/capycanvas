@@ -271,11 +271,9 @@ tool-setting-paint-fade = Pudar cat
 tool-setting-blur = Buram
 tool-setting-wetness-variation = Variasi basah
 
-tool-setting-distance = Jarak rembesan
 
 tool-setting-distortion = Distorsi
 
-tool-setting-dry-flow = Rembesan kering
 tool-setting-drying-time = Waktu pengeringan
 
 tool-setting-edge-width = Lebar tepi
@@ -331,7 +329,6 @@ tool-setting-watercolor-edge-softness = Kelembutan tepi
 tool-setting-wet-edge = Tepi basah
 tool-setting-burnt-edge = Tepi terbakar
 
-tool-setting-wet-flow = Rembesan basah
 
 tool-tonal-bright-hdr = HDR terang · di atas +1 stop
 
@@ -674,9 +671,6 @@ tool-setting-about-scatter-cell-size = Ukuran blok piksel yang tersebar.
 tool-setting-about-swirl-size = Seberapa besar setiap pusaran.
 tool-setting-about-wet-edge = Seberapa gelap tepi sapuan cat air yang mengering.
 tool-setting-about-edge-width = Seberapa lebar tepi gelap sapuan cat air.
-tool-setting-about-wet-flow = Seberapa bebas warna mengalir ke cat basah.
-tool-setting-about-dry-flow = Seberapa mudah warna merambat ke kertas kering.
-tool-setting-about-distance = Nilai yang lebih tinggi membuat warna merembes lebih jauh.
 tool-setting-about-water-load = Seberapa banyak air yang ditinggalkan setiap goresan di kertas.
 tool-setting-about-drying-time = Berapa lama goresan yang sarat air tetap basah.
 tool-setting-about-watercolor-edge-softness = Seberapa lembut tepi sapuan.

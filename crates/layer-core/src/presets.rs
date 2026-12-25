@@ -14,10 +14,6 @@ pub const BRISTLE_LINES_TIP_ASSET: &str = "builtin:brush-tip/bristle-lines-v1";
 pub const NARROW_ELLIPSE_TIP_ASSET: &str = "builtin:brush-tip/narrow-ellipse-v1";
 pub const LEAF_TIP_ASSET: &str = "builtin:brush-tip/leaf-v1";
 pub const SCATTERED_DOTS_TIP_ASSET: &str = "builtin:brush-tip/scattered-dots-v1";
-pub const WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET: &str = "builtin:brush-transport/long-narrow-v1";
-pub const WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET: &str = "builtin:brush-transport/long-broad-v1";
-pub const WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET: &str = "builtin:brush-transport/short-narrow-v1";
-pub const WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET: &str = "builtin:brush-transport/short-broad-v1";
 pub const WATERCOLOR_FIBER_PER_CHARACTER: f32 = 0.25;
 const WATERCOLOR_STRENGTH_EXPONENT: f32 = 1.5;
 
@@ -633,7 +629,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 1.0,
             ridge: 1.0,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::WetWatercolor => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
@@ -648,7 +643,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.6,
             ridge: 0.6,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET,
         })),
         DefaultBrushPreset::WatercolorDetail => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
@@ -663,7 +657,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.5,
             ridge: 0.5,
             hair_drag: 0.5,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::FlatWash => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Flat,
@@ -678,7 +671,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.8,
             ridge: 0.8,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::Mop => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Mop,
@@ -693,7 +685,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.5,
             ridge: 0.3,
             hair_drag: 0.5,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::Filbert => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Filbert,
@@ -708,7 +699,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.8,
             ridge: 0.4,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::Rigger => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Rigger,
@@ -723,7 +713,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.6,
             ridge: 0.5,
             hair_drag: 0.5,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::WatercolorGlaze => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
@@ -738,7 +727,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 0.4,
             ridge: 0.3,
             hair_drag: 0.3,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::Charger => in_own_frame(|| {
             let brush = watercolor_brush(WatercolorBrushSpec {
@@ -754,10 +742,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 character: 1.12,
                 ridge: 0.8,
                 hair_drag: 0.5,
-                conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
             });
             BrushSnapshot {
-                transport: brush.transport.map(|transport| BrushTransport { wet_flow: 0.78, dry_flow: 0.1, distance: 21.0, ..transport }),
                 contact: brush.contact.map(|contact| BrushContact {
                     edge_roughness: 0.68,
                     edge_scale: 11.0,
@@ -781,7 +767,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 1.0,
             ridge: 1.0,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::LiftingBrush => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
@@ -796,7 +781,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 1.0,
             ridge: 0.0,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::DryBrush => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
@@ -811,7 +795,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             character: 1.5,
             ridge: 1.0,
             hair_drag: 1.0,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
         DefaultBrushPreset::InkWash => in_own_frame(|| {
             let mut brush = watercolor_brush(WatercolorBrushSpec {
@@ -827,7 +810,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 character: 0.4,
                 ridge: 1.15,
                 hair_drag: 0.65,
-                conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
             });
             brush.color_rgba_linear = [0.022, 0.022, 0.028, 1.0];
             brush.flow = 0.62;
@@ -903,7 +885,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             | DefaultBrushPreset::Smoky
             | DefaultBrushPreset::PowderPastel
             | DefaultBrushPreset::Scumble
-            | DefaultBrushPreset::SprayCan
             | DefaultBrushPreset::Spatter
     ) {
         brush.fixed_auto_taper = true;
@@ -965,9 +946,6 @@ fn blender(kind: BlenderKind, spec: BlenderSpec) -> BrushSnapshot {
         spacing: 0.04,
         execution: BrushExecution::Smudge,
         wet_mix: BrushWetMix {
-            amount_of_paint: 0.0,
-            density: 0.92,
-            attack: 0.82,
             pull: spec.pull,
             mix_space: spec.mix_space,
             ..BrushWetMix::default()
@@ -1031,7 +1009,6 @@ struct WatercolorBrushSpec {
     character: f32,
     ridge: f32,
     hair_drag: f32,
-    conductance: &'static str,
 }
 
 fn watercolor_brush(spec: WatercolorBrushSpec) -> BrushSnapshot {
@@ -1063,17 +1040,9 @@ fn watercolor_brush(spec: WatercolorBrushSpec) -> BrushSnapshot {
             attack: 0.82,
             pull: spec.pull,
             blur: 0.0,
-            mix_space: ColorMixSpace::Oklab,
             ..BrushWetMix::default()
         },
         transport: Some(BrushTransport {
-            conductance: AssetId::from(spec.conductance),
-            scale: 0.25,
-            rotation_radians: 0.0,
-            contrast: 0.75,
-            wet_flow: 0.52,
-            dry_flow: 0.16,
-            distance: 13.0,
             water_load: spec.water_load,
             capacity: spec.capacity,
             pull_scale: spec.pull_scale,
@@ -1191,7 +1160,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nine_presets_keep_fixed_auto_ends_through_saved_brushes() {
+    fn eight_presets_keep_fixed_auto_ends_through_saved_brushes() {
         use crate::{BrushOptions, BrushTaper, TaperMode};
         let fixed = [
             DefaultBrushPreset::Airbrush,
@@ -1201,7 +1170,6 @@ mod tests {
             DefaultBrushPreset::Smoky,
             DefaultBrushPreset::PowderPastel,
             DefaultBrushPreset::Scumble,
-            DefaultBrushPreset::SprayCan,
             DefaultBrushPreset::Spatter,
         ];
         for preset in DefaultBrushPreset::ALL {
@@ -1355,16 +1323,15 @@ mod tests {
             assert!((resolved_pull - pull).abs() < 1e-5, "{preset:?}: {resolved_pull} vs {pull}");
 
             let contact = brush.contact.expect("watercolor contact");
-            let (fibers, roughness, scale, gain, flows, distance) = match preset {
-                DefaultBrushPreset::Charger => (18.0, 0.68, 11.0, 0.4, (0.78, 0.1), 21.0),
-                DefaultBrushPreset::InkWash => (30.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0),
-                _ => (14.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0),
+            let (fibers, roughness, scale, gain) = match preset {
+                DefaultBrushPreset::Charger => (18.0, 0.68, 11.0, 0.4),
+                DefaultBrushPreset::InkWash => (30.0, 0.2, 24.0, BrushContact::default().pressure_gain),
+                _ => (14.0, 0.2, 24.0, BrushContact::default().pressure_gain),
             };
             assert_eq!(contact.fibers, fibers, "{preset:?}");
             assert_eq!(contact.edge_roughness, roughness, "{preset:?}");
             assert_eq!(contact.edge_scale, scale, "{preset:?}");
             assert_eq!(contact.pressure_gain, gain, "{preset:?}");
-            assert_eq!((transport.wet_flow, transport.dry_flow, transport.distance), (flows.0, flows.1, distance), "{preset:?}");
             assert!((contact.fiber_strength / WATERCOLOR_FIBER_PER_CHARACTER - char_k).abs() < 1e-5, "{preset:?}");
             assert!((contact.ridge - ridge).abs() < 1e-5, "{preset:?}");
             assert!((contact.hair_drag - hair_drag).abs() < 1e-5, "{preset:?}");
@@ -1388,10 +1355,15 @@ mod tests {
         value["transport"].as_object_mut().unwrap().remove("pull_scale");
         value["contact"].as_object_mut().unwrap().remove("ridge");
         value["contact"].as_object_mut().unwrap().remove("hair_drag");
+        for (key, saved) in [("conductance", serde_json::json!("builtin:brush-transport/long-broad-v1")), ("scale", 0.25.into()),
+            ("rotation_radians", 0.5.into()), ("contrast", 0.75.into()), ("wet_flow", 0.78.into()), ("dry_flow", 0.1.into()), ("distance", 21.into())] {
+            value["transport"][key] = saved;
+        }
         let legacy: BrushSnapshot = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(legacy.shape.watercolor_tip, WatercolorTip::Round);
         assert_eq!(legacy.transport.as_ref().unwrap().capacity, 1.0);
         assert_eq!(legacy.transport.as_ref().unwrap().pull_scale, 1.0);
+        assert_eq!(legacy.transport.as_ref().unwrap().water_load, brush.transport.as_ref().unwrap().water_load);
         assert_eq!(legacy.contact.unwrap().ridge, 1.0);
         assert_eq!(legacy.contact.unwrap().hair_drag, 1.0);
         legacy.validate().unwrap();
@@ -1484,7 +1456,7 @@ mod tests {
             let brush = default_brush(preset);
             let expected = if paint.contains(&preset) {
                 ColorMixSpace::Paint
-            } else if oklab.contains(&preset) || brush.execution == BrushExecution::Watercolor {
+            } else if oklab.contains(&preset) {
                 ColorMixSpace::Oklab
             } else {
                 ColorMixSpace::LinearRgb

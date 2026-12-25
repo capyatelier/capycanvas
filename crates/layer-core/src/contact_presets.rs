@@ -135,7 +135,7 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         Arc::from([size_mapping])
     };
     let taper = if preset == Drafting4H {
-        BrushTaper { mode: TaperMode::Auto, pointiness: 0.74, proportional_shares: [0.05, 0.24], ..Default::default() }
+        BrushTaper { mode: TaperMode::Auto, ..Default::default() }
     } else {
         Default::default()
     };
@@ -199,12 +199,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.98;
             brush.spacing = 0.12;
             brush.shape.follow_direction = 1.0;
-            brush.taper = BrushTaper {
-                mode: TaperMode::Auto,
-                pointiness: 0.55,
-                proportional_shares: [0.22, 0.26],
-                ..brush.taper
-            };
+            brush.taper.mode = TaperMode::Auto;
             brush.mappings = Arc::from([
                 BrushMapping {
                     curve: BrushCurve {

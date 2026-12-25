@@ -1441,9 +1441,6 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "swirl_size" => MessageId::TOOL_SETTING_ABOUT_SWIRL_SIZE,
         "wet_edge" => MessageId::TOOL_SETTING_ABOUT_WET_EDGE,
         "edge_width" => MessageId::TOOL_SETTING_ABOUT_EDGE_WIDTH,
-        "wet_flow" => MessageId::TOOL_SETTING_ABOUT_WET_FLOW,
-        "dry_flow" => MessageId::TOOL_SETTING_ABOUT_DRY_FLOW,
-        "distance" => MessageId::TOOL_SETTING_ABOUT_DISTANCE,
         "water_load" => MessageId::TOOL_SETTING_ABOUT_WATER_LOAD,
         "drying_time" => MessageId::TOOL_SETTING_ABOUT_DRYING_TIME,
         "watercolor_edge_softness" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_EDGE_SOFTNESS,
@@ -2067,9 +2064,6 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("scatter_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.cell_size)),
     Definition::field("swirl_size", MessageId::TOOL_SETTING_SWIRL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.scale)),
     Definition::field("edge_width", MessageId::TOOL_SETTING_EDGE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl::number(0.0, 32.0, 1.0, 1).unit("px"), |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.edge_width)).neutral(0.0),
-    Definition::field("wet_flow", MessageId::TOOL_SETTING_WET_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.wet_flow)),
-    Definition::field("dry_flow", MessageId::TOOL_SETTING_DRY_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.dry_flow)).neutral(0.0),
-    Definition::field("distance", MessageId::TOOL_SETTING_DISTANCE, Some(MessageId::TOOL_SETTING_GROUP_BLEED), || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"), |b| b.transport.as_mut().map(|t| &mut t.distance)),
     Definition::field("water_load", MessageId::TOOL_SETTING_WATER_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.water_load)),
     Definition::field("watercolor_character", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|c| &mut c.fiber_strength)),
     Definition::custom("watercolor_character_scale", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }, get_watercolor_character, set_watercolor_character),
@@ -2659,7 +2653,7 @@ mod tests {
             for id in dead {
                 assert!(!all_applicable.contains(&id), "{preset:?} hides dead {id} from rings");
             }
-            for (id, value) in [("wet_edge", 0.4), ("edge_width", 3.), ("wet_flow", 0.5), ("dry_flow", 0.4), ("distance", 10.),
+            for (id, value) in [("wet_edge", 0.4), ("edge_width", 3.),
                 ("flow", 0.3), ("opacity", 0.7), ("paint", 0.2), ("spacing", 0.05), ("size_jitter", 0.1), ("rotation_jitter", 0.2),
                 ("hardness", 0.6), ("watercolor_character", 0.3), ("angle", 0.5)] {
                 let edited = edit(&brush, id, value, &english).unwrap_or_else(|e| panic!("{preset:?} keeps saved {id}: {e}"));

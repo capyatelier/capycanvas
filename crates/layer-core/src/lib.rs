@@ -110,9 +110,8 @@ pub use project::{ProjectAsset, ProjectAssetFormat, ProjectLimits};
 pub use presets::{
     BRISTLE_LINES_TIP_ASSET, DefaultBrushPreset, LEAF_TIP_ASSET, NARROW_ELLIPSE_TIP_ASSET,
     ROUGH_BLOB_TIP_ASSET, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
-    WATERCOLOR_FIBER_PER_CHARACTER, WATERCOLOR_TIP_TEXTURE_ASSET, WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-    WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET, WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET,
-    WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET, default_brush, stamp_baseline, watercolor_paint_amount, watercolor_strength,
+    WATERCOLOR_FIBER_PER_CHARACTER, WATERCOLOR_TIP_TEXTURE_ASSET, default_brush, stamp_baseline,
+    watercolor_paint_amount, watercolor_strength,
 };
 
 use std::{
@@ -1534,19 +1533,6 @@ pub struct BrushBounds {
 /// Watercolor transport settings saved with a brush preset.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushTransport {
-    pub conductance: AssetId,
-    /// Texture repeats per 256 document pixels.
-    pub scale: f32,
-    pub rotation_radians: f32,
-    /// Shapes the texture response. `0` is uniform paper; `1` follows the
-    /// conductance texture at full contrast.
-    pub contrast: f32,
-    /// Exchange rate when both endpoints were already wet before this dab.
-    pub wet_flow: f32,
-    /// Exchange rate when the dab reaches an initially dry endpoint.
-    pub dry_flow: f32,
-    /// Maximum transport hop in document pixels.
-    pub distance: f32,
     /// Water deposited into the persistent R8 wetness field.
     pub water_load: f32,
     #[serde(default = "default_one", deserialize_with = "deserialize_or_one")]
@@ -1952,19 +1938,8 @@ impl BrushSnapshot {
             self.bounds.maximum_opacity,
         ];
         let transport_invalid = self.transport.as_ref().is_some_and(|transport| {
-            let unit = [
-                transport.contrast,
-                transport.wet_flow,
-                transport.dry_flow,
-                transport.water_load,
-            ];
-            unit.iter()
-                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-                || !transport.scale.is_finite()
-                || !(0.125..=16.0).contains(&transport.scale)
-                || !transport.rotation_radians.is_finite()
-                || !transport.distance.is_finite()
-                || !(0.0..=96.0).contains(&transport.distance)
+            !transport.water_load.is_finite()
+                || !(0.0..=1.0).contains(&transport.water_load)
                 || !transport.capacity.is_finite()
                 || !(0.01..=16.0).contains(&transport.capacity)
                 || !transport.pull_scale.is_finite()

@@ -487,7 +487,8 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
     assert!(!s.state.tool_actions.iter().any(|action| action.group() == Some(ToolActionGroup::ColorMixing)));
 
     let legacy = [("flow", 0.3), ("paint", 0.2), ("dilution", 0.3), ("opacity", 0.7), ("hardness", 0.6), ("spacing", 0.05),
-        ("size_jitter", 0.1), ("rotation_jitter", 0.2), ("edge_width", 6.0), ("wet_edge", 0.5)];
+        ("size_jitter", 0.1), ("rotation_jitter", 0.2), ("edge_width", 6.0), ("wet_edge", 0.5),
+        ("wet_flow", 0.5), ("dry_flow", 0.4), ("distance", 10.0)];
     let mut saved_value = serde_json::to_value(s.editing_state()).unwrap();
     for (id, value) in legacy {
         saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()][id] = serde_json::json!(value);
@@ -495,6 +496,8 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(EditingState::restore(&saved_value.to_string(), &Localizer::shared(UiLanguage::English))).unwrap();
     reopened.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let kept = &reopened.editing_state().tools.overrides[&(DefaultBrushPreset::WatercolorWash as u32)];
+    assert_eq!(["wet_flow", "dry_flow", "distance"].map(|id| kept[id]), [0.5, 0.4, 10.0]);
     let brush = reopened.engine.configured_brush();
     assert_eq!((brush.flow, brush.wet_mix.amount_of_paint, brush.wet_mix.dilution, brush.opacity, brush.hardness, brush.spacing),
         (0.3, 0.2, 0.3, 0.7, 0.6, 0.05));

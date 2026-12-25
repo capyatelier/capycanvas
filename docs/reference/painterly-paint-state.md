@@ -162,8 +162,8 @@ Strength (`watercolor_strength`), Edge softness (`watercolor_edge_softness`) and
 Dilution, Paint load, Hardness, Spacing, Size variation, Rotation variation and
 the old Character from its panels; their saved values still apply. The retired
 wash keys (`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are
-hidden from Tool Settings, Tool Options, Brush Settings and bubble rings, while
-remaining readable for saved-data compatibility. Tool Settings hides its Color
+hidden from Tool Settings, Tool Options, Brush Settings and bubble rings. Saved
+values stay in the workspace and change nothing. Tool Settings hides its Color
 mixing choice, which the wash does not read.
 
 Deterministic random rotation and small symmetric size jitter remain contact
@@ -174,13 +174,11 @@ tilt, or twist without changing the raster interface.
 
 ### Saved transport settings
 
-`BrushTransport` saves a brush-owned, document-anchored conductance texture plus
-scale, contrast, maximum distance, water load, wet-to-wet flow, wet-to-dry
-flow, `capacity` and `pull_scale` (both defaulting to `1`). Four built-in
-seamless fields cover long/short and broad/narrow fibers. The wash reads water
-load, `capacity` and `pull_scale`; the layer's Paper shapes the flow, so the
-conductance texture, scale, contrast, wet-to-wet flow, wet-to-dry flow and
-maximum distance remain saved for compatibility.
+`BrushTransport` saves the watercolor brush's water load, `capacity` and
+`pull_scale` (the last two default to `1`). The layer's Paper shapes the flow.
+Brushes saved by 1.1.3 also hold a conductance texture with its scale, rotation
+and contrast, wet-to-wet flow, wet-to-dry flow and a maximum distance; reading
+ignores them.
 
 ### Saved wetness
 
