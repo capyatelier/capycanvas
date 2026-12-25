@@ -49,6 +49,7 @@ fn generate(directory:&Path)->SessionDocumentState {
         capture.state.pending_import=true;
         capture.state.pending_import_source=Some("Coverage.psd".into());
         capture.state.pending_import_mark_seen=true;
+        (capture.state.guides_hidden,capture.state.guides_unsnapped)=(true,true);
         let mut store=pollster::block_on(layer_core::package::session_store::SessionStore::open(&directory.join(key))).unwrap();
         pollster::block_on(capture.checkpoint(&mut store,&AtomicBool::new(false))).unwrap();
         drop(store);std::fs::remove_file(directory.join(key).join(".lock")).unwrap();

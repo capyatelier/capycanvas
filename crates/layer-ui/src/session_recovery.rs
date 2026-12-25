@@ -101,6 +101,10 @@ pub struct SessionDocumentState {
     pub pending_import_source: Option<String>,
     #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
     pub pending_import_mark_seen: bool,
+    #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
+    pub guides_hidden: bool,
+    #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
+    pub guides_unsnapped: bool,
 }
 fn deserialize_lenient_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<bool,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -229,7 +233,8 @@ impl<R:CanvasRenderer> UiSession<R> {
     }
     fn session_document_state(&self)->SessionDocumentState {
         let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,library_faces:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,gallery_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,changed_choices:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,settings_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&*self.state;
-        self.files.session_state(document_file,SessionCamera::capture(camera))
+        let guides_off=[(CommandId::ShowRulers,self.rulers.visible),(CommandId::SnapRulers,self.rulers.snapping)].map(|(command,on)|!self.settled_toggle(command,on));
+        self.files.session_state(document_file,SessionCamera::capture(camera),guides_off)
     }
     pub fn session_stamp(&self)->SessionStamp {
         SessionStamp {artwork:self.engine.document().artwork.id,camera_navigation:self.camera_navigation_revision(),epoch:self.state.document_file.epoch,revision:self.engine.document().revision,
@@ -266,6 +271,8 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.engine.restore_editor(restore.editor).map_err(error)?;
         self.files.saved_rasters=super::document_files::SavedRasters::restored(restore.state.saved_rasters,self.engine.document(),restore.state.saved_checkpoint,self.engine.checkpoint());
         self.state.camera=camera;
+        self.rulers.visible = !restore.state.guides_hidden;
+        self.rulers.snapping = !restore.state.guides_unsnapped;
         self.initial_fit=false;
         self.restored_view=Some((restore.state.camera.clone(),self.camera_navigation_revision()));
         self.files.saved_checkpoint=restore.state.saved_checkpoint;
@@ -296,6 +303,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn can_replace_startup_session(&self,stamp:&SessionStamp)->bool {
         let mut current=self.session_stamp();
         current.state.camera=stamp.state.camera.clone();
+        (current.state.guides_hidden,current.state.guides_unsnapped)=(stamp.state.guides_hidden,stamp.state.guides_unsnapped);
         self.document_switch_interaction_idle(false, &[]) && self.deferred_edits.is_empty() && current==*stamp && !self.state.document_file.modified
             && self.state.document_file.location.is_none() && !self.engine.can_undo() && !self.engine.can_redo()
     }
@@ -677,7 +685,7 @@ pub(crate) mod tests {
     pub(crate) fn checkpoint<R:CanvasRenderer>(session:&UiSession<R>)->StoredSession {
         StoredSession::capture(&session.capture_session().unwrap(),&AtomicBool::new(false)).unwrap()
     }
-    fn restore(saved:&StoredSession,interrupted:bool)->UiSession<Recorder> {
+    pub(crate) fn restore(saved:&StoredSession,interrupted:bool)->UiSession<Recorder> {
         let restored=saved.load();
         let mut session=UiSession::from_project(Recorder::default(),restored.document().clone(),None,[500,400],Platform::Gtk).unwrap();
         session.frame(0,0).unwrap();let observed=restored.state.destination.clone();session.restore_session(restored,interrupted,observed).unwrap();session
@@ -1343,12 +1351,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unreadable_pending_import_flag_defaults_to_false_during_recovery() {
+    fn unreadable_flags_default_to_false_during_recovery() {
         let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();
         let mut value=serde_json::to_value(original.session_document_state()).unwrap();
-        value.as_object_mut().unwrap().insert("pending_import".into(),serde_json::json!("unknown"));
+        for flag in ["pending_import","guides_hidden","guides_unsnapped"] {value[flag]=serde_json::json!("unknown");}
         let metadata=SessionMetadata {value,profiles:Vec::new()};
         let (decoded,_)=SessionRestore::decode_metadata(metadata).unwrap();
-        assert!(!decoded.pending_import);
+        assert!(!decoded.pending_import && !decoded.guides_hidden && !decoded.guides_unsnapped);
     }
 }

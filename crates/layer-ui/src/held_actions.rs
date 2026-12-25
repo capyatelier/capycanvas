@@ -34,6 +34,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.applying_hold || self.interaction.hold_base.is_some() || self.interaction.spring.is_some()
             || self.interaction.restores.iter().any(|restore| matches!(restore, Restore::Tool(..)))
     }
+    pub(super) fn settled_toggle(&self, command: CommandId, live: bool) -> bool {
+        let held = &self.interaction;
+        held.restores.iter().chain(held.momentary.iter().map(|(_, restore)| restore)).chain(held.spring.iter().map(|spring| &spring.restore))
+            .find_map(|restore| match restore {
+                Restore::Toggle(toggled, selected) if *toggled == command => Some(*selected),
+                _ => None,
+            })
+            .unwrap_or(live)
+    }
+
     pub(super) fn press_hold(&mut self, token: String, action: UiAction) {
         self.interaction.holds.retain(|(t, _)| *t != token);
         self.interaction.holds.push((token, action));

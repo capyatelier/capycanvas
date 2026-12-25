@@ -567,6 +567,50 @@ fn semicolon_switches_snapping_and_reverses_it_while_drawing() {
 }
 
 #[test]
+fn a_drawing_that_comes_back_keeps_snap_and_show_guides_as_they_were() {
+    use crate::session_recovery::tests::{checkpoint, restore};
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let middle = page_middle(&s).x;
+    invoke(&mut s, CommandId::Brush);
+    s.frame(9, 9).unwrap();
+    let (checkpointed, authored) = (s.engine.checkpoint(), guides(&s));
+    let mut stamps = vec![s.session_stamp()];
+    for (command, shown, snapping) in [(CommandId::SnapRulers, true, false), (CommandId::ShowRulers, false, false), (CommandId::ShowRulers, true, false),
+        (CommandId::SnapRulers, true, true), (CommandId::ShowRulers, false, true)] {
+        invoke(&mut s, command);
+        assert!(s.session_stamp() != *stamps.last().unwrap(), "the change is saved by itself");
+        assert_eq!((s.engine.checkpoint(), guides(&s)), (checkpointed, authored.clone()), "without an edit to undo");
+        stamps.push(s.session_stamp());
+        let mut back = restore(&checkpoint(&s), true);
+        assert_eq!((back.rulers.visible, back.rulers.snapping), (shown, snapping));
+        invoke(&mut back, CommandId::Brush);
+        back.engine.backend_mut().last_style = None;
+        guide_drag(&mut back, &[[middle - 60., 60.], [middle - 50., 70.], [middle - 40., 90.]]);
+        back.frame(1_000_000_000, 1_000_000_000).unwrap();
+        let painted = back.engine.backend().last_style.as_ref().unwrap();
+        assert_eq!(painted.symmetry.is_some(), shown && snapping, "the first stroke mirrors only as it did before");
+    }
+}
+
+#[test]
+fn a_held_semicolon_is_never_the_remembered_setting() {
+    let mut s = page_session();
+    invoke(&mut s, CommandId::Brush);
+    let remembered = |s: &UiSession<Recorder>| !s.session_stamp().state.guides_unsnapped;
+    key(&mut s, ";", true, false, false);
+    assert!(!s.rulers.snapping && remembered(&s));
+    guide_drag(&mut s, &[[50., 50.], [80., 60.], [120., 70.]]);
+    key(&mut s, ";", false, false, false);
+    assert!(remembered(&s), "nor while the stroke it was held for finishes");
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.frame(1_020_000_000, 1_020_000_000).unwrap();
+    key(&mut s, ";", true, false, false);
+    key(&mut s, ";", false, false, false);
+    assert!(!s.rulers.snapping && !remembered(&s), "a tap is");
+}
+
+#[test]
 fn the_symmetry_menu_changes_mode_and_sections_in_one_step() {
     let mut s = page_session();
     pick_ruler(&mut s, RulerKind::Symmetry);

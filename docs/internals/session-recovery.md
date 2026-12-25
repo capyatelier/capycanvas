@@ -34,9 +34,10 @@ not its stored drawing or recovery status.
 ## Capture and completeness
 
 [`SessionCapture`](../../crates/layer-ui/src/session_recovery.rs) freezes the
-editor, bounded undo/redo, working selection and editing targets, camera, manual
-save checkpoint, name, save destination and last successful export recipe and
-destination at one committed owner boundary. Camera
+editor, bounded undo/redo, working selection and editing targets, camera, the
+Show guides and Snap to guides switches, manual save checkpoint, name, save
+destination and last successful export recipe and destination at one committed
+owner boundary. Camera
 position is a document point at the viewport center, so a changed window size
 does not move the drawing away. Workspace and preference state use their existing
 stores. Incomplete gestures, previews, file requests and GPU handles are transient.
