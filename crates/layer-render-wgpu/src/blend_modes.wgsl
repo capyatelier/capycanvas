@@ -1,6 +1,7 @@
 // Layer blend modes on straight colors. Float documents clamp no result; Unit
-// modes clamp their operands to [0, 1]. Perceptual Soft Light is Photoshop's
-// formula, and Linear Soft Light the W3C one.
+// modes clamp their operands to [0, 1], and Soft Light adds back what a float
+// backdrop holds outside it. Perceptual Soft Light is Photoshop's formula, and
+// Linear Soft Light the W3C one.
 fn blend_luma(code: u32) -> vec3<f32> {
     return select(WORKING_LUMA, vec3<f32>(.3, .59, .11), (code & (BLEND_PERCEPTUAL | BLEND_ORDERED)) != 0u);
 }
@@ -54,7 +55,8 @@ fn blend(s: vec3<f32>, d: vec3<f32>, code: u32) -> vec3<f32> {
                 return select(2.*du*su+du*du*(1.-2.*su),2.*du*(1.-su)+sqrt(du)*(2.*su-1.),su>vec3<f32>(.5));
             }
             let curve = select(((16.*du-12.)*du+4.)*du,sqrt(du),du>vec3<f32>(.25));
-            return select(du-(1.-2.*su)*du*(1.-du),du+(2.*su-1.)*(curve-du),su>vec3<f32>(.5));
+            let soft = select(du-(1.-2.*su)*du*(1.-du),du+(2.*su-1.)*(curve-du),su>vec3<f32>(.5));
+            return select(soft,soft+(d-du),extended);
         }
         case 6u: { return blend_set_lum(s, dot(d, weights), weights, extended, ordered); }
         case 7u: { return min(s,d); }

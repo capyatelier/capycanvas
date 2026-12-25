@@ -52,6 +52,7 @@ fn hard_light(s: f64, d: f64) -> f64 {
 pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space: BlendSpace) -> Rgb {
     use LayerBlend as B;
     let unit = |c: Rgb| c.map(|v| v.clamp(0., 1.));
+    let outside: Rgb = std::array::from_fn(|i| if float { d[i] - d[i].clamp(0., 1.) } else { 0. });
     let (s, d) = if mode.range() == BlendRange::Unit { (unit(s), unit(d)) } else { (s, d) };
     let each = |f: &dyn Fn(f64, f64) -> f64| -> Rgb { std::array::from_fn(|i| f(s[i], d[i])) };
     let bounded = |v: f64| if float { v } else { v.clamp(0., 1.) };
@@ -64,10 +65,13 @@ pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space
         B::SoftLight if space == BlendSpace::Perceptual => each(&|s, d| {
             if s > 0.5 { 2. * d * (1. - s) + d.sqrt() * (2. * s - 1.) } else { 2. * d * s + d * d * (1. - 2. * s) }
         }),
-        B::SoftLight => each(&|s, d| {
-            let curve = if d > 0.25 { d.sqrt() } else { ((16. * d - 12.) * d + 4.) * d };
-            if s > 0.5 { d + (2. * s - 1.) * (curve - d) } else { d - (1. - 2. * s) * d * (1. - d) }
-        }),
+        B::SoftLight => {
+            let soft = each(&|s, d| {
+                let curve = if d > 0.25 { d.sqrt() } else { ((16. * d - 12.) * d + 4.) * d };
+                if s > 0.5 { d + (2. * s - 1.) * (curve - d) } else { d - (1. - 2. * s) * d * (1. - d) }
+            });
+            std::array::from_fn(|i| soft[i] + outside[i])
+        }
         B::Color => set_lum(s, lum(d, w), w, float),
         B::Darken => each(&f64::min),
         B::Lighten => each(&f64::max),
@@ -453,6 +457,30 @@ fn every_blend_mode_matches_the_reference_on_every_path_and_depth() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_neutral_gray_of_soft_light_leaves_highlights_brighter_than_white_unchanged() {
+    for depth in [SampleDepth::F16, SampleDepth::F32] {
+        let mut document = drawing(depth, BlendSpace::Linear);
+        let gray = document.soft_light_neutral();
+        let neutral = paint(&mut document, "Dodge & Burn", source(depth, |_, _| [gray, gray, gray, 1.]));
+        let photo = paint(&mut document, "Photo", source(depth, |x, y| [x as f32 / 16., y as f32 / 8., (x + y) as f32 / 12., 1.]));
+        let paper = *document.scene().order().last().unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(document.composition().color).expect("physical GPU required");
+        set_entries(&mut document, vec![photo, paper]);
+        let before = exported(&r, &document);
+        set_entries(&mut document, vec![neutral, photo, paper]);
+        document.artwork.occurrences.get_mut(neutral).unwrap().blend = LayerBlend::SoftLight;
+        crate::test_support::settled_pixels(&mut r, &document);
+        let after = exported(&r, &document);
+        assert!(before.iter().any(|p| p[0] > 3.));
+        for (i, (before, after)) in before.iter().zip(&after).enumerate() {
+            for c in 0..4 {
+                assert!((before[c] - after[c]).abs() <= tolerance(depth, before[c]), "{depth:?} pixel {i} channel {c}: {} became {}", before[c], after[c]);
             }
         }
     }

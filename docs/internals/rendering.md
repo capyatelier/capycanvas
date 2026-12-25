@@ -803,7 +803,8 @@ documents leave them out of their menus; a layer that already uses one keeps it.
 | Pin Light | Clamped to [0, 1] | Unbounded |
 | Divide | `d / max(s, 2⁻¹⁴)`, at most 1; a zero source gives 1 over any color and 0 over black | `d / max(s, 2⁻¹⁴)` |
 | Screen | `s + d − s·d` | `s + d − min(s, 1)·min(d, 1)`, which keeps rising above 1 |
-| Overlay, Soft Light, Hard Light, Color Burn, Color Dodge, Glow Dodge, Vivid Light, Hard Mix, Exclusion | Unit | Unit, not offered |
+| Soft Light, Glow Dodge | Unit | Unit, keeping the backdrop's part outside [0, 1]; not offered |
+| Overlay, Hard Light, Color Burn, Color Dodge, Vivid Light, Hard Mix, Exclusion | Unit | Unit, not offered |
 | Hue, Saturation, Color, Luminosity | W3C `ClipColor` | `ClipColor` without its upper bound |
 | Darker Color, Lighter Color | Unbounded | Unbounded |
 
@@ -831,7 +832,8 @@ outside [0, 1].
 - Color layers weigh luminance by the document's primaries instead of Rec. 601,
   in every document, and no longer clip above 1 in float documents.
 - In float documents, Add no longer clamps at 1, Screen follows its extension
-  above 1, and Overlay and Soft Light clamp operands outside [0, 1].
+  above 1, Overlay clamps operands outside [0, 1], and Soft Light changes only the
+  backdrop's part inside [0, 1].
 - Unit modes clamp operands outside [0, 1] in 8- and 16-bit documents too; there
   only effect layers produce such values.
 
