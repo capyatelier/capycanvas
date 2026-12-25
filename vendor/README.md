@@ -172,6 +172,12 @@ Registry archive SHA-256 values from the previous workspace lockfile:
 | wgpu-hal | `b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58` |
 | wgpu-types | `99dad6f1fbdbbdb4c278a6508b059d44688f5cebddf78d005a46a31340269286` |
 
+`wgpu-dx12-on-demand-command-signatures.patch` creates a Direct3D command
+signature on the first indirect call that needs it. Upstream creates three with
+every pipeline layout, and Intel drivers compile a shader for each one that sets
+root constants. On a Surface Laptop 5 that kept the canvas thread busy for 23 s of
+a first launch. A failure is reported when the command encoding ends.
+
 `wgpu-dx12-storage-barriers.patch` honors tracker-requested barriers between
 texture accesses that remain in the Direct3D unordered-access state. Write-only
 storage dispatches need that barrier just as read/write dispatches do; dropping
@@ -376,8 +382,9 @@ cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --features vulkan --lib \
   vulkan::temp_tests --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
 ```
 
-On Windows, run the `dx12::pipeline_desc::tests` and
-`auxil::dxgi::exception::tests` HAL tests with the `dx12` feature. Metal delegate
+On Windows, run the `dx12::pipeline_desc::tests`,
+`dx12::command_signature::tests` and `auxil::dxgi::exception::tests` HAL tests
+with the `dx12` feature. Metal delegate
 journeys need macOS; cross-target checks validate compilation only.
 
 `wgpu-webgpu-async-pipelines.patch` exposes WebGPU-only asynchronous render and

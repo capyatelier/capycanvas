@@ -166,60 +166,10 @@ impl super::Device {
         // maximum number of CBV/SRV/UAV descriptors in heap for Tier 1
         let capacity_views = limits.max_non_sampler_bindings as u64;
 
-        let draw_mesh = if features
-            .features_wgpu
-            .contains(wgt::FeaturesWGPU::EXPERIMENTAL_MESH_SHADER)
-        {
-            Some(Self::create_command_signature(
-                &raw,
-                None,
-                size_of::<wgt::DispatchIndirectArgs>(),
-                &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
-                    ..Default::default()
-                }],
-                0,
-            )?)
-        } else {
-            None
-        };
-
         let shared = super::DeviceShared {
             adapter,
             zero_buffer,
-            cmd_signatures: super::CommandSignatures {
-                draw: Self::create_command_signature(
-                    &raw,
-                    None,
-                    size_of::<wgt::DrawIndirectArgs>(),
-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
-                        ..Default::default()
-                    }],
-                    0,
-                )?,
-                draw_indexed: Self::create_command_signature(
-                    &raw,
-                    None,
-                    size_of::<wgt::DrawIndexedIndirectArgs>(),
-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-                        ..Default::default()
-                    }],
-                    0,
-                )?,
-                draw_mesh,
-                dispatch: Self::create_command_signature(
-                    &raw,
-                    None,
-                    size_of::<wgt::DispatchIndirectArgs>(),
-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-                        ..Default::default()
-                    }],
-                    0,
-                )?,
-            },
+            cmd_signatures: super::CommandSignatures::default(),
             heap_views: descriptor::GeneralHeap::new(
                 &raw,
                 Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -279,30 +229,6 @@ impl super::Device {
             counters: Default::default(),
             limits: limits.clone(),
         })
-    }
-
-    fn create_command_signature(
-        raw: &Direct3D12::ID3D12Device,
-        root_signature: Option<&Direct3D12::ID3D12RootSignature>,
-        byte_stride: usize,
-        arguments: &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC],
-        node_mask: u32,
-    ) -> Result<Direct3D12::ID3D12CommandSignature, crate::DeviceError> {
-        let mut signature = None;
-        unsafe {
-            raw.CreateCommandSignature(
-                &Direct3D12::D3D12_COMMAND_SIGNATURE_DESC {
-                    ByteStride: byte_stride as u32,
-                    NumArgumentDescs: arguments.len() as u32,
-                    pArgumentDescs: arguments.as_ptr(),
-                    NodeMask: node_mask,
-                },
-                root_signature,
-                &mut signature,
-            )
-        }
-        .into_device_result("Command signature creation")?;
-        signature.ok_or(crate::DeviceError::Unexpected)
     }
 
     // Blocks until the dedicated present queue is finished with all of its work.
@@ -892,6 +818,7 @@ impl crate::Device for super::Device {
             pass: super::PassState::new(),
             temp: super::Temp::default(),
             end_of_pass_timer_query: None,
+            indirect_error: None,
             counters: Arc::clone(&self.counters),
         })
     }
@@ -1453,77 +1380,19 @@ impl crate::Device for super::Device {
         }
         .into_device_result("Root signature creation")?;
 
-        let special_constants = if let Some(root_index) = special_constants_root_index {
-            let cmd_signatures = if desc
-                .flags
-                .contains(crate::PipelineLayoutFlags::INDIRECT_BUILTIN_UPDATE)
-            {
-                let constant_indirect_argument_desc = Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-                    Anonymous: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                        Constant: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                            RootParameterIndex: root_index,
-                            DestOffsetIn32BitValues: 0,
-                            Num32BitValuesToSet: 3,
-                        },
-                    },
-                };
-                let special_constant_buffer_args_len = size_of::<super::SpecialConstants>();
-
-                Some(super::CommandSignatures {
-                    draw: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len + size_of::<wgt::DrawIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                    draw_indexed: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len
-                            + size_of::<wgt::DrawIndexedIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                    // Mesh pipelines don't support updating special constants.
-                    draw_mesh: None,
-                    dispatch: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len + size_of::<wgt::DispatchIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                })
-            } else {
-                None
-            };
-            Some(super::PipelineLayoutSpecialConstants {
+        let special_constants =
+            special_constants_root_index.map(|root_index| super::PipelineLayoutSpecialConstants {
                 root_index,
-                indirect_cmd_signatures: cmd_signatures,
-            })
-        } else {
-            None
-        };
+                indirect_cmd_signatures: desc
+                    .flags
+                    .contains(crate::PipelineLayoutFlags::INDIRECT_BUILTIN_UPDATE)
+                    .then(|| {
+                        Arc::new(super::CommandSignatures::updating_special_constants(
+                            raw.clone(),
+                            root_index,
+                        ))
+                    }),
+            });
 
         if let Some(label) = desc.label {
             raw.set_name(label)?;

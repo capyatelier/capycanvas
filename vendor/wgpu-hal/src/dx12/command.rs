@@ -15,7 +15,7 @@ use crate::{
         self,
         dxgi::{name::ObjectExt as _, result::HResult as _},
     },
-    dx12::borrow_interface_temporarily,
+    dx12::{borrow_interface_temporarily, command_signature::IndirectCall},
     AccelerationStructureEntries, CommandEncoder as _,
 };
 
@@ -297,6 +297,39 @@ impl super::CommandEncoder {
         self.pass.dirty_root_elements = (1 << layout.total_root_elements) - 1;
     }
 
+    fn execute_indirect(
+        &mut self,
+        call: IndirectCall,
+        max_count: u32,
+        (arguments, offset): (&Direct3D12::ID3D12Resource, wgt::BufferAddress),
+        counter: Option<(&Direct3D12::ID3D12Resource, wgt::BufferAddress)>,
+    ) {
+        let updates_constants = counter.is_none() && !matches!(call, IndirectCall::DrawMesh);
+        let signatures = self
+            .pass
+            .layout
+            .special_constants
+            .as_ref()
+            .filter(|_| updates_constants)
+            .and_then(|sc| sc.indirect_cmd_signatures.as_deref())
+            .unwrap_or(&self.shared.cmd_signatures);
+        match signatures.get(&self.device, call) {
+            Ok(signature) => unsafe {
+                self.list.as_ref().unwrap().ExecuteIndirect(
+                    signature,
+                    max_count,
+                    arguments,
+                    offset,
+                    counter.map(|(buffer, _)| buffer),
+                    counter.map_or(0, |(_, offset)| offset),
+                )
+            },
+            Err(error) => {
+                self.indirect_error.get_or_insert(error);
+            }
+        }
+    }
+
     fn write_pass_end_timestamp_if_requested(&mut self) {
         if let Some((query_set_raw, index)) = self.end_of_pass_timer_query.take() {
             use crate::CommandEncoder as _;
@@ -428,6 +461,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
+        self.indirect_error = None;
         if let Some(list) = self.list.take() {
             if unsafe { list.Close() }.is_ok() {
                 self.free_lists.push(list);
@@ -437,6 +471,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         let raw = self.list.take().unwrap();
         unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
+        if let Some(error) = self.indirect_error.take() {
+            self.free_lists.push(raw);
+            return Err(error);
+        }
         Ok(super::CommandBuffer { raw })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
@@ -1393,24 +1431,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
-        let cmd_signature = &self
-            .pass
-            .layout
-            .special_constants
-            .as_ref()
-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
-            .unwrap_or_else(|| &self.shared.cmd_signatures)
-            .draw;
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                cmd_signature,
-                draw_count,
-                &buffer.resource,
-                offset,
-                None,
-                0,
-            )
-        }
+        self.execute_indirect(
+            IndirectCall::Draw,
+            draw_count,
+            (&buffer.resource, offset),
+            None,
+        );
     }
     unsafe fn draw_indexed_indirect(
         &mut self,
@@ -1432,24 +1458,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
-        let cmd_signature = &self
-            .pass
-            .layout
-            .special_constants
-            .as_ref()
-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
-            .unwrap_or_else(|| &self.shared.cmd_signatures)
-            .draw_indexed;
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                cmd_signature,
-                draw_count,
-                &buffer.resource,
-                offset,
-                None,
-                0,
-            )
-        }
+        self.execute_indirect(
+            IndirectCall::DrawIndexed,
+            draw_count,
+            (&buffer.resource, offset),
+            None,
+        );
     }
     unsafe fn draw_mesh_tasks_indirect(
         &mut self,
@@ -1458,14 +1472,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         self.prepare_dispatch([0; 3]);
-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
-            self.list.as_ref().unwrap().cast().unwrap();
-        let Some(cmd_signature) = &self.shared.cmd_signatures.draw_mesh else {
-            panic!("Feature `MESH_SHADING` not enabled");
-        };
-        unsafe {
-            cmd_list6.ExecuteIndirect(cmd_signature, draw_count, &buffer.resource, offset, None, 0);
-        }
+        self.execute_indirect(
+            IndirectCall::DrawMesh,
+            draw_count,
+            (&buffer.resource, offset),
+            None,
+        );
     }
     unsafe fn draw_indirect_count(
         &mut self,
@@ -1476,16 +1488,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         unsafe { self.prepare_draw(0, 0) };
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.draw,
-                max_count,
-                &buffer.resource,
-                offset,
-                &count_buffer.resource,
-                count_offset,
-            )
-        }
+        self.execute_indirect(
+            IndirectCall::Draw,
+            max_count,
+            (&buffer.resource, offset),
+            Some((&count_buffer.resource, count_offset)),
+        );
     }
     unsafe fn draw_indexed_indirect_count(
         &mut self,
@@ -1496,16 +1504,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         unsafe { self.prepare_draw(0, 0) };
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.draw_indexed,
-                max_count,
-                &buffer.resource,
-                offset,
-                &count_buffer.resource,
-                count_offset,
-            )
-        }
+        self.execute_indirect(
+            IndirectCall::DrawIndexed,
+            max_count,
+            (&buffer.resource, offset),
+            Some((&count_buffer.resource, count_offset)),
+        );
     }
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -1516,21 +1520,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         self.prepare_dispatch([0; 3]);
-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
-            self.list.as_ref().unwrap().cast().unwrap();
-        let Some(ref command_signature) = self.shared.cmd_signatures.draw_mesh else {
-            panic!("Feature `MESH_SHADING` not enabled");
-        };
-        unsafe {
-            cmd_list6.ExecuteIndirect(
-                command_signature,
-                max_count,
-                &buffer.resource,
-                offset,
-                &count_buffer.resource,
-                count_offset,
-            );
-        }
+        self.execute_indirect(
+            IndirectCall::DrawMesh,
+            max_count,
+            (&buffer.resource, offset),
+            Some((&count_buffer.resource, count_offset)),
+        );
     }
 
     // compute
@@ -1592,24 +1587,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.prepare_dispatch([0; 3]);
         }
 
-        let cmd_signature = &self
-            .pass
-            .layout
-            .special_constants
-            .as_ref()
-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
-            .unwrap_or_else(|| &self.shared.cmd_signatures)
-            .dispatch;
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                cmd_signature,
-                1,
-                &buffer.resource,
-                offset,
-                None,
-                0,
-            )
-        }
+        self.execute_indirect(
+            IndirectCall::Dispatch,
+            1,
+            (&buffer.resource, offset),
+            None,
+        );
     }
 
     unsafe fn build_acceleration_structures<'a, T>(

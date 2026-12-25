@@ -1,0 +1,676 @@
+diff --git a/wgpu-hal/src/dx12/command.rs b/wgpu-hal/src/dx12/command.rs
+index 531233902d..c80b0f4377 100644
+--- a/wgpu-hal/src/dx12/command.rs
++++ b/wgpu-hal/src/dx12/command.rs
+@@ -15,7 +15,7 @@ use crate::{
+         self,
+         dxgi::{name::ObjectExt as _, result::HResult as _},
+     },
+-    dx12::borrow_interface_temporarily,
++    dx12::{borrow_interface_temporarily, command_signature::IndirectCall},
+     AccelerationStructureEntries, CommandEncoder as _,
+ };
+ 
+@@ -297,6 +297,39 @@ impl super::CommandEncoder {
+         self.pass.dirty_root_elements = (1 << layout.total_root_elements) - 1;
+     }
+ 
++    fn execute_indirect(
++        &mut self,
++        call: IndirectCall,
++        max_count: u32,
++        (arguments, offset): (&Direct3D12::ID3D12Resource, wgt::BufferAddress),
++        counter: Option<(&Direct3D12::ID3D12Resource, wgt::BufferAddress)>,
++    ) {
++        let updates_constants = counter.is_none() && !matches!(call, IndirectCall::DrawMesh);
++        let signatures = self
++            .pass
++            .layout
++            .special_constants
++            .as_ref()
++            .filter(|_| updates_constants)
++            .and_then(|sc| sc.indirect_cmd_signatures.as_deref())
++            .unwrap_or(&self.shared.cmd_signatures);
++        match signatures.get(&self.device, call) {
++            Ok(signature) => unsafe {
++                self.list.as_ref().unwrap().ExecuteIndirect(
++                    signature,
++                    max_count,
++                    arguments,
++                    offset,
++                    counter.map(|(buffer, _)| buffer),
++                    counter.map_or(0, |(_, offset)| offset),
++                )
++            },
++            Err(error) => {
++                self.indirect_error.get_or_insert(error);
++            }
++        }
++    }
++
+     fn write_pass_end_timestamp_if_requested(&mut self) {
+         if let Some((query_set_raw, index)) = self.end_of_pass_timer_query.take() {
+             use crate::CommandEncoder as _;
+@@ -428,6 +461,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         Ok(())
+     }
+     unsafe fn discard_encoding(&mut self) {
++        self.indirect_error = None;
+         if let Some(list) = self.list.take() {
+             if unsafe { list.Close() }.is_ok() {
+                 self.free_lists.push(list);
+@@ -437,6 +471,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
+         let raw = self.list.take().unwrap();
+         unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
++        if let Some(error) = self.indirect_error.take() {
++            self.free_lists.push(raw);
++            return Err(error);
++        }
+         Ok(super::CommandBuffer { raw })
+     }
+     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
+@@ -1393,24 +1431,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             unsafe { self.prepare_draw(0, 0) };
+         }
+ 
+-        let cmd_signature = &self
+-            .pass
+-            .layout
+-            .special_constants
+-            .as_ref()
+-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+-            .unwrap_or_else(|| &self.shared.cmd_signatures)
+-            .draw;
+-        unsafe {
+-            self.list.as_ref().unwrap().ExecuteIndirect(
+-                cmd_signature,
+-                draw_count,
+-                &buffer.resource,
+-                offset,
+-                None,
+-                0,
+-            )
+-        }
++        self.execute_indirect(
++            IndirectCall::Draw,
++            draw_count,
++            (&buffer.resource, offset),
++            None,
++        );
+     }
+     unsafe fn draw_indexed_indirect(
+         &mut self,
+@@ -1432,24 +1458,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             unsafe { self.prepare_draw(0, 0) };
+         }
+ 
+-        let cmd_signature = &self
+-            .pass
+-            .layout
+-            .special_constants
+-            .as_ref()
+-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+-            .unwrap_or_else(|| &self.shared.cmd_signatures)
+-            .draw_indexed;
+-        unsafe {
+-            self.list.as_ref().unwrap().ExecuteIndirect(
+-                cmd_signature,
+-                draw_count,
+-                &buffer.resource,
+-                offset,
+-                None,
+-                0,
+-            )
+-        }
++        self.execute_indirect(
++            IndirectCall::DrawIndexed,
++            draw_count,
++            (&buffer.resource, offset),
++            None,
++        );
+     }
+     unsafe fn draw_mesh_tasks_indirect(
+         &mut self,
+@@ -1458,14 +1472,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         draw_count: u32,
+     ) {
+         self.prepare_dispatch([0; 3]);
+-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
+-            self.list.as_ref().unwrap().cast().unwrap();
+-        let Some(cmd_signature) = &self.shared.cmd_signatures.draw_mesh else {
+-            panic!("Feature `MESH_SHADING` not enabled");
+-        };
+-        unsafe {
+-            cmd_list6.ExecuteIndirect(cmd_signature, draw_count, &buffer.resource, offset, None, 0);
+-        }
++        self.execute_indirect(
++            IndirectCall::DrawMesh,
++            draw_count,
++            (&buffer.resource, offset),
++            None,
++        );
+     }
+     unsafe fn draw_indirect_count(
+         &mut self,
+@@ -1476,16 +1488,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         max_count: u32,
+     ) {
+         unsafe { self.prepare_draw(0, 0) };
+-        unsafe {
+-            self.list.as_ref().unwrap().ExecuteIndirect(
+-                &self.shared.cmd_signatures.draw,
+-                max_count,
+-                &buffer.resource,
+-                offset,
+-                &count_buffer.resource,
+-                count_offset,
+-            )
+-        }
++        self.execute_indirect(
++            IndirectCall::Draw,
++            max_count,
++            (&buffer.resource, offset),
++            Some((&count_buffer.resource, count_offset)),
++        );
+     }
+     unsafe fn draw_indexed_indirect_count(
+         &mut self,
+@@ -1496,16 +1504,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         max_count: u32,
+     ) {
+         unsafe { self.prepare_draw(0, 0) };
+-        unsafe {
+-            self.list.as_ref().unwrap().ExecuteIndirect(
+-                &self.shared.cmd_signatures.draw_indexed,
+-                max_count,
+-                &buffer.resource,
+-                offset,
+-                &count_buffer.resource,
+-                count_offset,
+-            )
+-        }
++        self.execute_indirect(
++            IndirectCall::DrawIndexed,
++            max_count,
++            (&buffer.resource, offset),
++            Some((&count_buffer.resource, count_offset)),
++        );
+     }
+     unsafe fn draw_mesh_tasks_indirect_count(
+         &mut self,
+@@ -1516,21 +1520,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         max_count: u32,
+     ) {
+         self.prepare_dispatch([0; 3]);
+-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
+-            self.list.as_ref().unwrap().cast().unwrap();
+-        let Some(ref command_signature) = self.shared.cmd_signatures.draw_mesh else {
+-            panic!("Feature `MESH_SHADING` not enabled");
+-        };
+-        unsafe {
+-            cmd_list6.ExecuteIndirect(
+-                command_signature,
+-                max_count,
+-                &buffer.resource,
+-                offset,
+-                &count_buffer.resource,
+-                count_offset,
+-            );
+-        }
++        self.execute_indirect(
++            IndirectCall::DrawMesh,
++            max_count,
++            (&buffer.resource, offset),
++            Some((&count_buffer.resource, count_offset)),
++        );
+     }
+ 
+     // compute
+@@ -1592,24 +1587,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             self.prepare_dispatch([0; 3]);
+         }
+ 
+-        let cmd_signature = &self
+-            .pass
+-            .layout
+-            .special_constants
+-            .as_ref()
+-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+-            .unwrap_or_else(|| &self.shared.cmd_signatures)
+-            .dispatch;
+-        unsafe {
+-            self.list.as_ref().unwrap().ExecuteIndirect(
+-                cmd_signature,
+-                1,
+-                &buffer.resource,
+-                offset,
+-                None,
+-                0,
+-            )
+-        }
++        self.execute_indirect(
++            IndirectCall::Dispatch,
++            1,
++            (&buffer.resource, offset),
++            None,
++        );
+     }
+ 
+     unsafe fn build_acceleration_structures<'a, T>(
+diff --git a/wgpu-hal/src/dx12/command_signature.rs b/wgpu-hal/src/dx12/command_signature.rs
+new file mode 100644
+index 0000000000..abc57212bd
+--- /dev/null
++++ b/wgpu-hal/src/dx12/command_signature.rs
+@@ -0,0 +1,161 @@
++use once_cell::sync::OnceCell;
++use windows::Win32::Graphics::Direct3D12;
++
++use super::{RootIndex, SpecialConstants};
++use crate::auxil::dxgi::result::HResult as _;
++
++#[derive(Clone, Copy, Debug)]
++pub(super) enum IndirectCall {
++    Draw,
++    DrawIndexed,
++    DrawMesh,
++    Dispatch,
++}
++
++impl IndirectCall {
++    fn argument(self) -> (Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE, usize) {
++        match self {
++            Self::Draw => (
++                Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
++                size_of::<wgt::DrawIndirectArgs>(),
++            ),
++            Self::DrawIndexed => (
++                Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
++                size_of::<wgt::DrawIndexedIndirectArgs>(),
++            ),
++            Self::DrawMesh => (
++                Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
++                size_of::<wgt::DispatchIndirectArgs>(),
++            ),
++            Self::Dispatch => (
++                Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
++                size_of::<wgt::DispatchIndirectArgs>(),
++            ),
++        }
++    }
++}
++
++/// Command signatures created on their first indirect call, because drivers may
++/// compile a shader for each one.
++#[derive(Debug, Default)]
++pub(super) struct CommandSignatures {
++    special_constants: Option<(Direct3D12::ID3D12RootSignature, RootIndex)>,
++    created: [OnceCell<Direct3D12::ID3D12CommandSignature>; 4],
++}
++
++impl CommandSignatures {
++    pub(super) fn updating_special_constants(
++        root_signature: Direct3D12::ID3D12RootSignature,
++        root_index: RootIndex,
++    ) -> Self {
++        Self {
++            special_constants: Some((root_signature, root_index)),
++            created: Default::default(),
++        }
++    }
++
++    pub(super) fn get(
++        &self,
++        device: &Direct3D12::ID3D12Device,
++        call: IndirectCall,
++    ) -> Result<&Direct3D12::ID3D12CommandSignature, crate::DeviceError> {
++        self.created[call as usize].get_or_try_init(|| self.create(device, call))
++    }
++
++    fn create(
++        &self,
++        device: &Direct3D12::ID3D12Device,
++        call: IndirectCall,
++    ) -> Result<Direct3D12::ID3D12CommandSignature, crate::DeviceError> {
++        let (call_type, call_size) = call.argument();
++        let call_argument = Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
++            Type: call_type,
++            ..Default::default()
++        };
++        let with_constants;
++        let (root_signature, arguments, byte_stride) = match &self.special_constants {
++            Some((root_signature, root_index)) => {
++                with_constants = [
++                    Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
++                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
++                        Anonymous: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0 {
++                            Constant: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
++                                RootParameterIndex: *root_index,
++                                DestOffsetIn32BitValues: 0,
++                                Num32BitValuesToSet: 3,
++                            },
++                        },
++                    },
++                    call_argument,
++                ];
++                (
++                    Some(root_signature),
++                    &with_constants[..],
++                    size_of::<SpecialConstants>() + call_size,
++                )
++            }
++            None => (None, core::slice::from_ref(&call_argument), call_size),
++        };
++        let mut signature = None;
++        unsafe {
++            device.CreateCommandSignature(
++                &Direct3D12::D3D12_COMMAND_SIGNATURE_DESC {
++                    ByteStride: byte_stride as u32,
++                    NumArgumentDescs: arguments.len() as u32,
++                    pArgumentDescs: arguments.as_ptr(),
++                    NodeMask: 0,
++                },
++                root_signature,
++                &mut signature,
++            )
++        }
++        .into_device_result("Command signature creation")?;
++        signature.ok_or(crate::DeviceError::Unexpected)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Adapter as _, Device as _, Instance as _};
++
++    #[test]
++    fn a_pipeline_layout_creates_a_command_signature_only_for_the_indirect_call_it_serves() {
++        let instance = unsafe {
++            crate::dx12::Instance::init(&crate::InstanceDescriptor {
++                name: "command signatures",
++                flags: wgt::InstanceFlags::empty(),
++                memory_budget_thresholds: Default::default(),
++                backend_options: Default::default(),
++                telemetry: None,
++                display: None,
++            })
++        }
++        .unwrap();
++        let exposed = unsafe { instance.enumerate_adapters(None) }.remove(0);
++        let open = unsafe {
++            exposed.adapter.open(
++                wgt::Features::empty(),
++                &wgt::Limits::downlevel_defaults(),
++                &wgt::MemoryHints::default(),
++            )
++        }
++        .unwrap();
++        let layout = unsafe {
++            open.device
++                .create_pipeline_layout(&crate::PipelineLayoutDescriptor {
++                    label: None,
++                    flags: crate::PipelineLayoutFlags::all(),
++                    bind_group_layouts: &[],
++                    immediate_size: 0,
++                })
++        }
++        .unwrap();
++        let constants = layout.shared.special_constants.unwrap();
++        let signatures = constants.indirect_cmd_signatures.unwrap();
++        let created = || signatures.created.each_ref().map(|cell| cell.get().is_some());
++        assert_eq!(created(), [false; 4]);
++        signatures.get(&open.device.raw, IndirectCall::Dispatch).unwrap();
++        assert_eq!(created(), [false, false, false, true]);
++    }
++}
+diff --git a/wgpu-hal/src/dx12/device.rs b/wgpu-hal/src/dx12/device.rs
+index d65b68b216..890fc6faa5 100644
+--- a/wgpu-hal/src/dx12/device.rs
++++ b/wgpu-hal/src/dx12/device.rs
+@@ -166,60 +166,10 @@ impl super::Device {
+         // maximum number of CBV/SRV/UAV descriptors in heap for Tier 1
+         let capacity_views = limits.max_non_sampler_bindings as u64;
+ 
+-        let draw_mesh = if features
+-            .features_wgpu
+-            .contains(wgt::FeaturesWGPU::EXPERIMENTAL_MESH_SHADER)
+-        {
+-            Some(Self::create_command_signature(
+-                &raw,
+-                None,
+-                size_of::<wgt::DispatchIndirectArgs>(),
+-                &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                    Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+-                    ..Default::default()
+-                }],
+-                0,
+-            )?)
+-        } else {
+-            None
+-        };
+-
+         let shared = super::DeviceShared {
+             adapter,
+             zero_buffer,
+-            cmd_signatures: super::CommandSignatures {
+-                draw: Self::create_command_signature(
+-                    &raw,
+-                    None,
+-                    size_of::<wgt::DrawIndirectArgs>(),
+-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+-                        ..Default::default()
+-                    }],
+-                    0,
+-                )?,
+-                draw_indexed: Self::create_command_signature(
+-                    &raw,
+-                    None,
+-                    size_of::<wgt::DrawIndexedIndirectArgs>(),
+-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+-                        ..Default::default()
+-                    }],
+-                    0,
+-                )?,
+-                draw_mesh,
+-                dispatch: Self::create_command_signature(
+-                    &raw,
+-                    None,
+-                    size_of::<wgt::DispatchIndirectArgs>(),
+-                    &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                        Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+-                        ..Default::default()
+-                    }],
+-                    0,
+-                )?,
+-            },
++            cmd_signatures: super::CommandSignatures::default(),
+             heap_views: descriptor::GeneralHeap::new(
+                 &raw,
+                 Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+@@ -281,30 +231,6 @@ impl super::Device {
+         })
+     }
+ 
+-    fn create_command_signature(
+-        raw: &Direct3D12::ID3D12Device,
+-        root_signature: Option<&Direct3D12::ID3D12RootSignature>,
+-        byte_stride: usize,
+-        arguments: &[Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC],
+-        node_mask: u32,
+-    ) -> Result<Direct3D12::ID3D12CommandSignature, crate::DeviceError> {
+-        let mut signature = None;
+-        unsafe {
+-            raw.CreateCommandSignature(
+-                &Direct3D12::D3D12_COMMAND_SIGNATURE_DESC {
+-                    ByteStride: byte_stride as u32,
+-                    NumArgumentDescs: arguments.len() as u32,
+-                    pArgumentDescs: arguments.as_ptr(),
+-                    NodeMask: node_mask,
+-                },
+-                root_signature,
+-                &mut signature,
+-            )
+-        }
+-        .into_device_result("Command signature creation")?;
+-        signature.ok_or(crate::DeviceError::Unexpected)
+-    }
+-
+     // Blocks until the dedicated present queue is finished with all of its work.
+     //
+     // Once this method completes, the surface is able to be resized or deleted.
+@@ -892,6 +818,7 @@ impl crate::Device for super::Device {
+             pass: super::PassState::new(),
+             temp: super::Temp::default(),
+             end_of_pass_timer_query: None,
++            indirect_error: None,
+             counters: Arc::clone(&self.counters),
+         })
+     }
+@@ -1453,77 +1380,19 @@ impl crate::Device for super::Device {
+         }
+         .into_device_result("Root signature creation")?;
+ 
+-        let special_constants = if let Some(root_index) = special_constants_root_index {
+-            let cmd_signatures = if desc
+-                .flags
+-                .contains(crate::PipelineLayoutFlags::INDIRECT_BUILTIN_UPDATE)
+-            {
+-                let constant_indirect_argument_desc = Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                    Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+-                    Anonymous: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0 {
+-                        Constant: Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+-                            RootParameterIndex: root_index,
+-                            DestOffsetIn32BitValues: 0,
+-                            Num32BitValuesToSet: 3,
+-                        },
+-                    },
+-                };
+-                let special_constant_buffer_args_len = size_of::<super::SpecialConstants>();
+-
+-                Some(super::CommandSignatures {
+-                    draw: Self::create_command_signature(
+-                        &self.raw,
+-                        Some(&raw),
+-                        special_constant_buffer_args_len + size_of::<wgt::DrawIndirectArgs>(),
+-                        &[
+-                            constant_indirect_argument_desc,
+-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+-                                ..Default::default()
+-                            },
+-                        ],
+-                        0,
+-                    )?,
+-                    draw_indexed: Self::create_command_signature(
+-                        &self.raw,
+-                        Some(&raw),
+-                        special_constant_buffer_args_len
+-                            + size_of::<wgt::DrawIndexedIndirectArgs>(),
+-                        &[
+-                            constant_indirect_argument_desc,
+-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+-                                ..Default::default()
+-                            },
+-                        ],
+-                        0,
+-                    )?,
+-                    // Mesh pipelines don't support updating special constants.
+-                    draw_mesh: None,
+-                    dispatch: Self::create_command_signature(
+-                        &self.raw,
+-                        Some(&raw),
+-                        special_constant_buffer_args_len + size_of::<wgt::DispatchIndirectArgs>(),
+-                        &[
+-                            constant_indirect_argument_desc,
+-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+-                                ..Default::default()
+-                            },
+-                        ],
+-                        0,
+-                    )?,
+-                })
+-            } else {
+-                None
+-            };
+-            Some(super::PipelineLayoutSpecialConstants {
++        let special_constants =
++            special_constants_root_index.map(|root_index| super::PipelineLayoutSpecialConstants {
+                 root_index,
+-                indirect_cmd_signatures: cmd_signatures,
+-            })
+-        } else {
+-            None
+-        };
++                indirect_cmd_signatures: desc
++                    .flags
++                    .contains(crate::PipelineLayoutFlags::INDIRECT_BUILTIN_UPDATE)
++                    .then(|| {
++                        Arc::new(super::CommandSignatures::updating_special_constants(
++                            raw.clone(),
++                            root_index,
++                        ))
++                    }),
++            });
+ 
+         if let Some(label) = desc.label {
+             raw.set_name(label)?;
+diff --git a/wgpu-hal/src/dx12/mod.rs b/wgpu-hal/src/dx12/mod.rs
+index c91c4d92cc..b78cbcc368 100644
+--- a/wgpu-hal/src/dx12/mod.rs
++++ b/wgpu-hal/src/dx12/mod.rs
+@@ -79,6 +79,7 @@ Otherwise, we pass a range corresponding only to the current bind group.
+ 
+ mod adapter;
+ mod command;
++mod command_signature;
+ mod conv;
+ mod dcomp;
+ mod descriptor;
+@@ -98,6 +99,7 @@ use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
+ use arrayvec::ArrayVec;
+ use hashbrown::HashMap;
+ use parking_lot::{Mutex, RwLock};
++use command_signature::CommandSignatures;
+ use suballocation::Allocator;
+ use windows::{
+     core::{Free as _, Interface},
+@@ -741,14 +743,6 @@ struct Idler {
+     fence: Direct3D12::ID3D12Fence,
+ }
+ 
+-#[derive(Debug, Clone)]
+-struct CommandSignatures {
+-    draw: Direct3D12::ID3D12CommandSignature,
+-    draw_indexed: Direct3D12::ID3D12CommandSignature,
+-    draw_mesh: Option<Direct3D12::ID3D12CommandSignature>,
+-    dispatch: Direct3D12::ID3D12CommandSignature,
+-}
+-
+ struct DeviceShared {
+     adapter: DxgiAdapter,
+     zero_buffer: Direct3D12::ID3D12Resource,
+@@ -993,6 +987,9 @@ pub struct CommandEncoder {
+     /// the given pool & location.
+     end_of_pass_timer_query: Option<(Direct3D12::ID3D12QueryHeap, u32)>,
+ 
++    /// The first command signature failure of this encoding, reported when it ends.
++    indirect_error: Option<crate::DeviceError>,
++
+     counters: Arc<wgt::HalCounters>,
+ }
+ 
+@@ -1291,7 +1288,7 @@ unsafe impl Sync for PipelineLayoutShared {}
+ #[derive(Debug, Clone)]
+ struct PipelineLayoutSpecialConstants {
+     root_index: RootIndex,
+-    indirect_cmd_signatures: Option<CommandSignatures>,
++    indirect_cmd_signatures: Option<Arc<CommandSignatures>>,
+ }
+ 
+ unsafe impl Send for PipelineLayoutSpecialConstants {}

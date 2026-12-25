@@ -79,6 +79,7 @@ Otherwise, we pass a range corresponding only to the current bind group.
 
 mod adapter;
 mod command;
+mod command_signature;
 mod conv;
 mod dcomp;
 mod descriptor;
@@ -98,6 +99,7 @@ use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 use arrayvec::ArrayVec;
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
+use command_signature::CommandSignatures;
 use suballocation::Allocator;
 use windows::{
     core::{Free as _, Interface},
@@ -741,14 +743,6 @@ struct Idler {
     fence: Direct3D12::ID3D12Fence,
 }
 
-#[derive(Debug, Clone)]
-struct CommandSignatures {
-    draw: Direct3D12::ID3D12CommandSignature,
-    draw_indexed: Direct3D12::ID3D12CommandSignature,
-    draw_mesh: Option<Direct3D12::ID3D12CommandSignature>,
-    dispatch: Direct3D12::ID3D12CommandSignature,
-}
-
 struct DeviceShared {
     adapter: DxgiAdapter,
     zero_buffer: Direct3D12::ID3D12Resource,
@@ -992,6 +986,9 @@ pub struct CommandEncoder {
     /// If set, the end of the next render/compute pass will write a timestamp at
     /// the given pool & location.
     end_of_pass_timer_query: Option<(Direct3D12::ID3D12QueryHeap, u32)>,
+
+    /// The first command signature failure of this encoding, reported when it ends.
+    indirect_error: Option<crate::DeviceError>,
 
     counters: Arc<wgt::HalCounters>,
 }
@@ -1291,7 +1288,7 @@ unsafe impl Sync for PipelineLayoutShared {}
 #[derive(Debug, Clone)]
 struct PipelineLayoutSpecialConstants {
     root_index: RootIndex,
-    indirect_cmd_signatures: Option<CommandSignatures>,
+    indirect_cmd_signatures: Option<Arc<CommandSignatures>>,
 }
 
 unsafe impl Send for PipelineLayoutSpecialConstants {}
