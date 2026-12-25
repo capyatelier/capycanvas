@@ -35,9 +35,9 @@ pub(crate) fn generate(directory:&Path) {
         std::fs::write(directory.join(format!("samples-{depth:?}.capy")),serialize(&prepare(&fixture(depth),true))).unwrap();
     }
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/package/codec/fixtures");
-    for name in ["authored-filters.capy","shared-image-objects.capy","vector-objects.capy","vector-future.capy","illustration-conversions.capy","layer-color-modes.capy","papers.capy"] {
-        std::fs::write(directory.join(name),serialize(&prepare(&editable(std::fs::read(fixtures.join(name)).unwrap()),true))).unwrap();
-    }
+    let resave=|name:&str,to:&Path| std::fs::write(to.join(name),serialize(&prepare(&editable(std::fs::read(fixtures.join(name)).unwrap()),true))).unwrap();
+    for name in ["authored-filters.capy","shared-image-objects.capy","vector-objects.capy","vector-future.capy","illustration-conversions.capy","papers.capy"] {resave(name,directory);}
+    resave("layer-color-modes.capy",&directory.join("newer"));
     std::fs::copy(fixtures.join(VIEW_ONLY),directory.join("newer").join(VIEW_ONLY)).unwrap();
     for (name,extent,layers) in [("widest-canvas.capy",[crate::MAX_EXTENT,TILE_SIZE],1),("past-old-tile-count.capy",[128*TILE_SIZE,65*TILE_SIZE],2)] {
         std::fs::write(directory.join("newer").join(name),serialize(&prepare(&photo_layers(extent,layers),false))).unwrap();

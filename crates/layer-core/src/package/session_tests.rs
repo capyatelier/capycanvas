@@ -25,7 +25,8 @@ fn pixels()->Selection {
 fn lut(marker:f32)->Arc<Lut3d> {
     Arc::new(Lut3d::from_samples(2,[[0.;3],[1.;3]],Arc::from("Lookup 色"),vec![[marker;3];8].into()).unwrap())
 }
-fn fixture()->Editor {
+fn fixture()->Editor {fixture_with(Some(ColorReduction::Grayscale))}
+fn fixture_with(color_reduction:Option<ColorReduction>)->Editor {
     let initial=Document::new(PortableId::random(),19,11,DocumentNames {paint:"Ink 色".into(),paper:"Paper".into()});
     let mut art=initial.artwork.clone();
     let paint=art.paint.iter().next().unwrap().0;
@@ -35,7 +36,7 @@ fn fixture()->Editor {
     let coverage=art.coverage.insert(PortableId::random(),CoverageSource {domain:[19,11],raster:raster(RasterPlane::Mask,127,false),
         default_coverage:0.375,operations:Arc::default()}).unwrap();
     *art.occurrences.get_mut(ink).unwrap()=Occurrence {content:OccurrenceContent::Paint(paint),name:"Ink 色".into(),visible:false,
-        opacity:0.625,blend:LayerBlend::Multiply,locked:true,alpha_locked:true,reference:true,color_reduction:Some(ColorReduction::Grayscale),attachment:Attachment::None,
+        opacity:0.625,blend:LayerBlend::Multiply,locked:true,alpha_locked:true,reference:true,color_reduction,attachment:Attachment::None,
         offset:[2,-3],
         mask:Some(MaskUse {source:coverage,enabled:false,linked:false,inverted:true,offset:[3,1]})};
     let saved=art.selections.insert(PortableId::random(),SavedSelection {selection:pixels(),}).unwrap();

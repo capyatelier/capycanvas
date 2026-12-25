@@ -166,7 +166,7 @@ pub(super) fn generate(directory: &Path) {
             },
         ).unwrap();
     }
-    save(directory, "layers.capy", &layers);
+    save(&directory.join("newer"), "layers.capy", &layers);
 
     for (n, depth) in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32].into_iter().enumerate() {
         let mut artwork = Artwork::new([16;2]).unwrap();

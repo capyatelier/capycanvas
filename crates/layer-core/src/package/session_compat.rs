@@ -15,12 +15,12 @@ fn write_compat_fixtures() {
 }
 
 pub(crate) fn generate(directory:&Path) {
-    let mut unsupported=fixture();perform_all(&mut unsupported);unsupported.undo().unwrap();unsupported.undo().unwrap();
+    let mut unsupported=fixture_with(None);perform_all(&mut unsupported);unsupported.undo().unwrap();unsupported.undo().unwrap();
     let mut store=pollster::block_on(SessionStore::open(&directory.join("unsupported-session"))).unwrap();
     pollster::block_on(store.checkpoint(&capture(&unsupported),json!({"tab":"Release 色"}).into(),&AtomicBool::new(false))).unwrap();drop(store);
     std::fs::remove_file(directory.join("unsupported-session/.lock")).unwrap();
     let root=directory.join("session");
-    let mut editor=fixture();
+    let mut editor=fixture_with(None);
     for marker in [37,59,71] {
         let target=editor.document().working.target.unwrap();
         editor.perform(Edit::SetRaster{target,revision:raster(RasterPlane::Mask,marker,false)}).unwrap();
