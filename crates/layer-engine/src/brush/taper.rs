@@ -232,7 +232,6 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
     if brush.execution != BrushExecution::Dry
         || brush.mixes_stamp_paint()
         || !allowed_blend
-        || rendering.edge_width != 0.
         || brush.transport.is_some()
         || brush.stabilization.filter == layer_core::InputFilter::Ordered
         || brush.diameter.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
@@ -241,10 +240,7 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
     }
     if let Some(contact) = brush.contact {
         let expected = if contact.dry.is_some() { BrushAccumulation::Flow } else { BrushAccumulation::Uniform };
-        if rendering.accumulation != expected
-            || rendering.wet_edge != 0.
-            || rendering.burnt_edge != 0.
-        {
+        if rendering.accumulation != expected {
             return None;
         }
     }

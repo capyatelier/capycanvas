@@ -103,13 +103,12 @@ pub(crate) const RESOLVE_ALPHA_LOCKED: u32 = 4;
 pub(crate) const RESOLVE_PERCEPTUAL: u32 = 8;
 pub(crate) const RESOLVE_PER_STROKE_GRAIN: u32 = 16;
 pub(crate) const RESOLVE_INVERT_GRAIN: u32 = 32;
-pub(crate) const RESOLVE_APPLY_EDGES: u32 = 64;
+pub(crate) const RESOLVE_WET_EDGE: u32 = 64;
 pub(crate) const RESOLVE_NO_AA: u32 = 128;
 pub(crate) const RESOLVE_HAS_BASE: u32 = 256;
 pub(crate) const RESOLVE_MASK: u32 = 512;
 pub(crate) const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024;
 pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
-pub(crate) const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192;
 pub(crate) const RESOLVE_SHARP_GRAIN: u32 = 16384;
 pub(crate) const RESOLVE_ORDERED: u32 = 131072;
 pub(crate) const RESOLVE_HARD_CUT: u32 = 262144;
@@ -132,6 +131,7 @@ pub(crate) struct ResolveParams {
     pub out_origin_reduce: [u32; 4],
     pub slots: [[i32; 4]; 9],
     pub amount_slots: [[i32; 4]; 9],
+    pub depth_slots: [[i32; 4]; 9],
     pub preview_slots: [i32; 4],
 }
 

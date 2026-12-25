@@ -307,6 +307,9 @@ impl Needs {
             let include_half = !mask && !is_float;
             let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.depth);
             let paper = style.grain_eligibility().paper_tooth;
+            if crate::stamp::wet_edge(style, mask) {
+                self.compute.extend(r.pipelines.stamp.edge_depth_pipelines().cloned());
+            }
             if style.stamp_wet_mix() && !mask {
                 let wet_f32 = mode == crate::stamp::pool::StorageMode::ColorF32;
                 self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, false, paper).cloned());
@@ -389,7 +392,6 @@ impl Needs {
                 self.compute.push(pipelines.gather_kernel().clone());
             }
         }
-        if plan.stroke_edge { self.render.push(r.pipelines.stroke_edge.clone()); }
     }
 }
 pub(super) struct Startup {

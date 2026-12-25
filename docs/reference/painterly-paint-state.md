@@ -11,8 +11,7 @@ Painterly brushes extend the existing incremental wgpu material pass. They are
 not a second renderer and have no CPU pixel implementation. `layer-engine`
 computes sequential input, dynamics, contact placement, stroke distance, and
 explicit stroke start/end boundaries. `layer-render-wgpu` owns every canvas
-sample, transfer, coverage update, watercolor wash step and write, and edge
-operation.
+sample, transfer, coverage update, and watercolor wash step and write.
 
 The renderer implements these bounded kinds of state:
 
@@ -40,8 +39,7 @@ only lifecycle contract needed by the renderer:
 - `stroke_start` releases starting-paint pages and lazily resets coverage pages;
 - every persistent batch processes only newly emitted contacts; smudge and
   liquify advance their own ordered canvas feedback;
-- `stroke_end` optionally applies the legacy final edge pass for non-watercolor
-  brushes that request it;
+- `stroke_end` runs the healing pass for healing brushes;
 - preview batches fork committed coverage into recyclable sparse scratch, but
   cannot mutate persistent color or material state.
 
@@ -190,7 +188,7 @@ both. The floor keeps edges and material identity until the layer is merged
 down, or until a Watercolor dab on it settles the wetness into the layer's
 pixels. Strokes never write wetness.
 
-## Uniform coverage and edges
+## Uniform coverage and watercolor edges
 
 Uniform accumulation stores raw contact coverage for the current stroke.
 Ordinary drawing contacts combine requests as `c1=c0+(1-c0)*request`; Uniform
@@ -214,14 +212,8 @@ stroke first touches them; there is no canvas-wide reset. Kernels that write
 whole pages, such as dry and Smudge kernels, read the shared zero page for that
 first batch instead of clearing.
 
-An after-stroke edge brush reuses those same pages. At pen-up, a full-screen
-triangle is scissored independently to each touched page and reads a 3×3-page
-coverage neighborhood. The edge strength is derived from the local coverage
-gradient and applies the configured wet/burnt edge to the copied destination
-color. Brushes that opt out never encode this pass.
-
-Neither Watercolor nor saved wetness uses that pen-up operation. A layer with
-saved wetness composes through a shader that samples pigment plus a sparse 3×3
+Stamp brushes draw their [wet edge](../internals/brushes.md#wet-edge) as they
+paint, with no pass at pen-up. A layer with saved wetness composes through a shader that samples pigment plus a sparse 3×3
 wetness neighborhood and derives two bounded binary morphology bands from the
 unioned mask. It displays a darker, denser immediate rim, a slightly lighter
 inner band, and a faint outer bleed in every frame without mutating stored
@@ -258,8 +250,7 @@ The release harness runs each brush on three fresh canvases, warms the exact
 pipeline outside the timing window, and aggregates all frames rather than
 choosing a favorable repetition. Coverage-only, mixing-stamp,
 and smudge-advection brushes measure each primitive independently. Combined
-brushes exercise attachment composition. The legacy optional after-stroke edge
-kernel is reported in pen-up timing; the Watercolor wash's steps and layer
+brushes exercise attachment composition. The Watercolor wash's steps and layer
 writes are included in ordinary move-frame work.
 
 - `artifacts/benchmarks/painter-brushes-4k.md`

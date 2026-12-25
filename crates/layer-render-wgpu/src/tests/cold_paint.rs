@@ -782,7 +782,7 @@ fn native_cache_keeps_dither_originals_after_publication_and_revisits() {
 }
 
 #[test]
-fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges() {
+fn native_cache_retires_blend_scratch_before_artwork_and_finishes_the_stroke() {
     for (depth, execution) in [SampleDepth::U8, SampleDepth::U16].into_iter()
         .flat_map(|depth| [BrushExecution::Dry, BrushExecution::Smudge].map(|execution| (depth, execution))) {
         let mut a = document(DocumentColor { space: RgbSpace::ProPhoto, depth });
@@ -793,16 +793,11 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
         let mut bounded = renderer(&b, RESIDENT);
         let mut style = test_style(execution);
         style.rendering.accumulation = BrushAccumulation::Uniform;
-        style.rendering.edge_after_stroke = true;
-        style.rendering.wet_edge = 0.8;
-        style.rendering.burnt_edge = 0.4;
-        style.rendering.edge_width = 4.;
         let mut batch = DabBatch {
             stroke_end: false,
             ..crate::test_support::dab_batch(id, style, Rect::default())
         };
-        // Consecutive and returning writes exercise both ping-pong roles. The
-        // final edge pass must recreate destinations at the distant earlier mark.
+        // Consecutive and returning writes exercise both ping-pong roles.
         for (phase, x) in [257., 257., 1281., 257., 1281.].into_iter().enumerate() {
             let mut dab = test_dab([x, 255.], [0.1, 0.2, 0.8, 0.7], 0.6);
             dab.radii = [14., 10.];
@@ -827,8 +822,7 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
             assert!(bounded.paint_layers[0].pages.iter()
                 .filter(|p| p.secondary.is_some()).count() <= 8);
         }
-        // An idle redraw can retire every companion while the stroke is still
-        // active. Pen-up must recreate both distant sets of edge destinations.
+        // An idle redraw can retire every companion while the stroke is still active.
         bounded.submit(packet(&b, false)).unwrap();
         retire_scratch(&mut bounded, 0, &[], &[]);
         assert!(bounded.paint_layers[0].pages.iter().all(|p| p.secondary.is_none()));

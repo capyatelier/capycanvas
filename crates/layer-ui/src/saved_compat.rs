@@ -295,7 +295,8 @@ fn generated_saved_documents_set_every_field() {
     for id in brush_ids() {
         let brush=layer_core::default_brush(preset(id).unwrap());
         for control in crate::tool_settings::controls(id,&brush,&english) {
-            assert!(editing["tools"]["overrides"][id.to_string()].get(control.id).is_some(),"brush {id} missing {}",control.id);
+            let key=crate::tool_settings::stored(control.id,&brush);
+            assert!(editing["tools"]["overrides"][id.to_string()].get(key).is_some(),"brush {id} missing {key}");
         }
     }
     std::fs::remove_dir_all(directory).unwrap();

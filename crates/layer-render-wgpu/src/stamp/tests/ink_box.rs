@@ -67,8 +67,9 @@ impl Canvas {
 }
 
 fn inked(r: &WgpuRasterizer, style: &DabStyle) -> DabStyle {
-    let tip_bounds = TipBounds::of_tip(&style.tip, |id| r.tip_bounds(id));
-    assert_eq!(tip_bounds.len(), style.tip.assets().len(), "every uploaded tip has an ink box");
+    let tip_bounds = style.ink_bounds(|id| r.tip_bounds(id));
+    let boxes = if wet_edge(style, true) { 0 } else { style.tip.assets().len() };
+    assert_eq!(tip_bounds.len(), boxes, "every uploaded tip has an ink box unless a wet edge reads past it");
     DabStyle { tip_bounds, ..style.clone() }
 }
 
@@ -167,11 +168,11 @@ fn off_centre_ink_paints_the_same_pixels_wet_erasing_masked_and_with_a_second_ti
     let single = DabStyle { tip: BrushTip::Mask(tips[0].clone()), ..dry.clone() };
     let mut cases = Vec::new();
     for rule in [BrushAccumulation::Flow, BrushAccumulation::Uniform, BrushAccumulation::Max, BrushAccumulation::Gradual] {
-        for (anti_aliasing, edges) in [(true, 0.0), (false, 0.0), (true, 0.7)] {
+        for anti_aliasing in [true, false] {
             let mut style = dry.clone();
-            style.rendering = BrushRendering { accumulation: rule, anti_aliasing, wet_edge: edges, burnt_edge: edges, edge_width: 5.0, ..style.rendering };
-            cases.push((format!("dry {rule:?} aa={anti_aliasing} edges={edges}"), style, paint_target));
-            for classic_tip_lod in [false, true].into_iter().filter(|_| edges == 0.0) {
+            style.rendering = BrushRendering { accumulation: rule, anti_aliasing, ..style.rendering };
+            cases.push((format!("dry {rule:?} aa={anti_aliasing}"), style, paint_target));
+            for classic_tip_lod in [false, true] {
                 let mut style = ordered_tip::ordered(rule);
                 style.rendering.anti_aliasing = anti_aliasing;
                 (style.tip, style.classic_tip_lod) = (single.tip.clone(), classic_tip_lod);

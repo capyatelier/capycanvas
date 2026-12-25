@@ -473,7 +473,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             FountainPen => p!(&["angle", "smoothing_strength"], &["roundness", T]),
             AntiquePen => p!(&["smoothing_strength"], &["roundness", T, "angle"]),
             CalligraphyPen => p!(&["angle", "smoothing_strength"], &[T, "roundness"]),
-            FloodedReedPen => p!(&["angle"], &["roundness"]),
+            FloodedReedPen => p!(&["angle"], &["roundness", T]),
             Fude => p!(&["smoothing_strength"], &["roundness", "opacity", T]),
             WetInk => p!(&["smoothing_strength"], &["opacity", T, "hardness"]),
             BlottyInkFlooded => p!(&["edge_roughness", "edge_size"], &["size_jitter", "opacity", T]),
@@ -626,7 +626,9 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 27] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 29] = [
+    DefaultBrushPreset::FloodedReedPen,
+    DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::Scrape,
     DefaultBrushPreset::CalligraphyPen,
@@ -1426,6 +1428,7 @@ impl ToolMemory {
     }
     pub(crate) fn set_override_for(&mut self, id: u32, setting: &str, value: f32, erasing: bool, localizer: &Localizer) -> Result<(), String> {
         let defaults = self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)?;
+        let setting = crate::tool_settings::stored(setting, &defaults);
         let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
         let use_eraser = erasing && self.is_borrowed_eraser(id) && Self::is_eraser_working_setting(setting);
@@ -1905,6 +1908,7 @@ impl ToolMemory {
         }
     }
     fn retain_settings(
+        preset: DefaultBrushPreset,
         brush: BrushSnapshot,
         brush_type: Option<crate::BrushType>,
         texture: Option<&crate::SavedBrushTexture>,
@@ -1916,6 +1920,7 @@ impl ToolMemory {
             None => brush,
         };
         Self::apply_saved_texture(&mut current, texture);
+        crate::tool_settings::read_old_stamp_edges(preset, &current, values);
         let mut dormant_grain = (current.grain.is_none() && crate::tool_settings::takes_texture(&current)).then(|| {
             let mut woken = current.clone();
             crate::SavedBrushTexture::DocumentPaper.apply(&mut woken);
@@ -1993,7 +1998,7 @@ impl ToolMemory {
                 if crate::BrushType::of(&base_defaults).is_none() {
                     own.brush_type = None;
                 }
-                Self::retain_settings(base_defaults, own.brush_type, own.texture.as_ref(), &mut own.settings);
+                Self::retain_settings(base, base_defaults, own.brush_type, own.texture.as_ref(), &mut own.settings);
             }
             let natural = own.settings.get("curve_evaluator").copied() == Some(1.0);
             own.curves.retain(|&key, choice| crate::brush_settings::valid_curve_choice(key, choice, false, natural));
@@ -2016,8 +2021,8 @@ impl ToolMemory {
         self.textures.retain(|id, texture| known_in(id, live_brushes_for_tex) && texture.is_valid());
         let mut overrides = std::mem::take(&mut self.overrides);
         overrides.retain(|&id, values| {
-            let Ok(base) = self.defaults(id) else { return false };
-            Self::retain_settings(base, self.brush_types.get(&id).copied(), self.textures.get(&id), values);
+            let (Ok(preset), Ok(base)) = (self.base(id), self.defaults(id)) else { return false };
+            Self::retain_settings(preset, base, self.brush_types.get(&id).copied(), self.textures.get(&id), values);
             !values.is_empty()
         });
         self.overrides = overrides;

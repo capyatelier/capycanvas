@@ -16,7 +16,7 @@ destination-dependent behavior.
 
 The engine implements solid/textured dry contacts and destination-aware
 smudge, mixing stamps, layer-wide watercolor, uniform
-accumulation, live and optional post-stroke edges, blend, and liquify contacts.
+accumulation, wet edges on stamps, blend, and liquify contacts.
 The same packet and native UI boundary select all of them.
 
 Pencil, charcoal and the new ink family use the [swept contact
@@ -70,7 +70,7 @@ ABI.
 
 One semantic model does not mean one pipeline. A renderer-private
 `BrushPassPlan` compiles each frozen batch style once into its raster family,
-typed material operation, sparse state attachments, and edge work. Allocation, committed rendering, and prediction consume that same plan.
+typed material operation and sparse state attachments. Allocation, committed rendering, and prediction consume that same plan.
 Readiness keys include the blend mode, which selects the material module;
 returning to a blend reuses its prepared pipelines.
 The selected pipeline is prepared before pen-down:
@@ -273,22 +273,18 @@ rounding each contact to 2⁻²⁰ units and saturating at 16. Addition stays ex
 through 2²⁴ ticks, so frame partitions do not change the result. Prediction copies
 the full state, and each pass preserves required state outside its dirty rectangle.
 
-Explicit post-stroke edges add a third slab holding total destination exposure
-in its red channel. Uniform pixels still accumulate this total, and the edge
-pass converts its ticks to normalized coverage. Ordinary Dither needs no total
-exposure: zero donor weights already select the original. State pages match by
-coordinate and exact slab count, including prediction and queued brush changes.
+Dither needs no total exposure: zero donor weights already select the original.
+State pages match by coordinate, including prediction and queued brush changes.
 
 Original pages survive native-cache pressure until the completed stroke retires its sources;
 their color companions remain resident during that period. Alpha lock converts
 candidates to the destination alpha before ordering and replaces transparent
 candidates with the original. The final donor load repeats that conversion.
-Layer color-mode enforcement and explicitly requested post-stroke edges retain
-their usual policies. Ordinary Dither can choose transparency and therefore
-lower alpha.
+Layer color-mode enforcement retains its usual policy. Dither can choose
+transparency and therefore lower alpha.
 
-Dither state pages retire with the stroke originals. Their two ping-pong surfaces require 4 MiB per touched 256×256 page, or
-6 MiB with post-stroke edges. A narrow tip or large Spread can leave no eligible
+Dither state pages retire with the stroke originals. Their two ping-pong surfaces require 4 MiB per touched 256×256 page.
+A narrow tip or large Spread can leave no eligible
 neighbor among the seven fixed candidates; those pixels retain original paint.
 
 The engine merges consecutive Dither contacts into batches of at most 64,
@@ -306,9 +302,8 @@ shared footprint evaluator.
 
 The first positive destination dose classifies the fixed palette. If every
 eligible donor equals the original after alpha lock, the permutation channel
-stores `−1` as a uniform-palette marker. Such pixels skip donor accumulation;
-only explicit post-stroke edges need their total destination dose. This
-classification uses static bounds and selection, including donors not yet
+stores `−1` as a uniform-palette marker. Such pixels skip donor accumulation.
+This classification uses static bounds and selection, including donors not yet
 reached by the tip. A new stroke resets it through the usual stroke owner check.
 
 Watercolor carries clean paint and picked-up pigment in separate belly and

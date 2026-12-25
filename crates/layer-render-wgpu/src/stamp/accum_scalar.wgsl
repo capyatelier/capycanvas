@@ -1,3 +1,5 @@
+override ACCUM_EDGE_DEPTH: bool = false;
+
 @group(0) @binding(0) var<storage, read_write> stroke_buf: array<vec2<u32>>;
 
 fn scalar_hit_lane(
@@ -32,7 +34,12 @@ fn scalar_hit_lane(
     }
     if m * sel <= 0.0 { return; }
     let contact = !ACCUM_ORDERED && (flags & FLAG_HAS_GRAIN) != 0u && (grain_mode & 31u) == GRAIN_MODE_CONTACT;
-    let laid = step_scalar_contact(rule, select(*s, before, joined), eff_flow * sel * m, cap, top, contact);
+    var w = eff_flow * sel * m;
+    if ACCUM_EDGE_DEPTH {
+        let inside = select(m, clamp(3.0 * m - 1.5, 0.0, 1.0), lod >= 0.0);
+        w = 1.0 - eff_flow * (1.0 - inside);
+    }
+    let laid = step_scalar_contact(rule, select(*s, before, joined), w, cap, top, contact);
     let next_s = select(laid, max(*s, laid), joined);
     if next_s != *s {
         *s = next_s;

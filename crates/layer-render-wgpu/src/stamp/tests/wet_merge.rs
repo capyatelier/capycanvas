@@ -94,27 +94,9 @@ fn a_wet_merge_leaves_the_holes_between_its_slots_clear() {
 }
 
 #[test]
-fn a_page_only_the_wet_edge_reaches_merges_nothing() {
-    let style = wet_style(|style| {
-        style.rendering.wet_edge = 0.6;
-        style.rendering.edge_width = 12.0;
-    });
-    let dabs = [wet_dab([240.0, 96.0])];
-    let bounded = lift(None, &style, &dabs, &[]);
-    assert_eq!(bounded.merges, [([0, 0], PixelRect::new(192, 64, 256, 128), [8, 8])]);
-    let full = lift(None, &style, &dabs, &[[0, 0], [1, 0]]);
-    assert_eq!(full.merges, [whole_page([0, 0]), whole_page([256, 0])]);
-    assert_eq!(bounded.pages.len(), 2);
-    assert!(bounded.pages[1].iter().all(|pixel| *pixel == [0.0; 4]));
-    assert!(bounded.pages == full.pages);
-}
-
-#[test]
 fn a_full_wet_edge_at_a_slot_border_merges_like_a_whole_page() {
     let edged = wet_style(|style| {
         style.rendering.wet_edge = 1.0;
-        style.rendering.burnt_edge = 1.0;
-        style.rendering.edge_width = 16.0;
     });
     let cases = [
         ([179.0, 96.0], PixelRect::new(128, 64, 192, 128)),

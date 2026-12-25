@@ -3425,9 +3425,6 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
             assert_eq!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), tapers);
         }
     }
-    s.select_brush(DefaultBrushPreset::FloodedReedPen as u32).unwrap();
-    assert!(!layer_engine::can_taper(s.engine.configured_brush()));
-    assert!(!s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
 
     let calligraphy = DefaultBrushPreset::CalligraphyPen as u32;
     s.select_brush(calligraphy).unwrap();

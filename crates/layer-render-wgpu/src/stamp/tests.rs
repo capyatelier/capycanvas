@@ -1339,40 +1339,6 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
         }
     }
 
-    let mut edge_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
-    edge_style.rendering.wet_edge = 0.8;
-    edge_style.rendering.burnt_edge = 0.8;
-    edge_style.rendering.edge_width = 4.0;
-    edge_style.rendering.edge_after_stroke = true;
-    let edge_dab = make_dab([64.0, 64.0], 30.0, [0.8, 0.8, 0.8, 1.0], 1.0, 0.9);
-    submit_ready(
-        &mut r,
-        FramePacket {
-            reset_layers: true,
-            dabs: &[edge_dab],
-            dab_batches: &[make_batch(tid, 16, DabBatchKind::Persistent, true, false, 0, 1, edge_style.clone(), extent)],
-            ..packet(doc.scene(), extent)
-        },
-    )
-    .unwrap();
-    let live_edge = canonical_pixels(&mut r);
-    submit_settled(
-        &mut r,
-        FramePacket {
-            dabs: &[],
-            dab_batches: &[make_batch(tid, 16, DabBatchKind::Persistent, false, true, 0, 0, edge_style, extent)],
-            ..packet(doc.scene(), extent)
-        },
-    );
-    let merged_edge = canonical_pixels(&mut r);
-    let rim_live = pixel_at(&live_edge, extent[0], 92, 64);
-    let rim_merged = pixel_at(&merged_edge, extent[0], 92, 64);
-    assert!(rim_merged[3] > rim_live[3] + 0.05, "edge_after_stroke must boost wet rim alpha on pen-up: live={rim_live:?} merged={rim_merged:?}");
-    assert!(
-        rim_merged[0] / rim_merged[3] < rim_live[0] / rim_live[3] - 0.08,
-        "edge_after_stroke must darken rim pigment on pen-up: live={rim_live:?} merged={rim_merged:?}"
-    );
-
     let hdr_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     let s1 = [make_dab([24.0, 64.0], 12.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0)];
     let s2 = [make_dab([48.0, 64.0], 12.0, [0.1, 0.3, 0.9, 1.0], 1.0, 1.0)];
@@ -1427,17 +1393,19 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
 }
 
 mod ordered_preview;
+mod wet_edge;
 mod wet_merge;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
     let extent = [128, 128];
-    for depth in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32] {
+    for (depth, wet_edge) in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32].into_iter().flat_map(|depth| [(depth, 0.0), (depth, 0.6)]) {
         let color = DocumentColor { space: RgbSpace::Srgb, depth };
         let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-        let style = stamp_style(BrushAccumulation::Flow, 0.7, BlendSpace::Perceptual, BrushBlendMode::Multiply);
+        let mut style = stamp_style(BrushAccumulation::Flow, 0.7, BlendSpace::Perceptual, BrushBlendMode::Multiply);
+        style.rendering.wet_edge = wet_edge;
         let bg = make_dab([64.0, 64.0], 50.0, [0.7, 0.5, 0.3, 0.8], 1.0, 0.5);
         submit_settled(
             &mut r,
@@ -1474,7 +1442,7 @@ fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
     }
 
     for default_cov in [0.0_f32, 0.5, 1.0] {
-        for mode in [DabMode::Paint, DabMode::Erase] {
+        for (mode, wet_edge) in [(DabMode::Paint, 0.0), (DabMode::Paint, 0.6), (DabMode::Erase, 0.0), (DabMode::Erase, 0.6)] {
             let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
             let mut doc = doc_with_color(extent, color);
             let mut mask = reveal_all(extent, [0, 0]);
@@ -1494,6 +1462,7 @@ fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
             );
             let mut mask_style = stamp_style(BrushAccumulation::Flow, 0.75, BlendSpace::Linear, BrushBlendMode::Normal);
             mask_style.mode = mode;
+            mask_style.rendering.wet_edge = wet_edge;
             let mdab = make_dab([64.0, 64.0], 30.0, [1.0, 1.0, 1.0, 1.0], 0.8, 0.4);
             submit_ready(
                 &mut r,
@@ -4420,12 +4389,11 @@ fn fused_reduced_stamp_resolve_matches_settled_display_across_levels_and_formats
         for blend_space in [BlendSpace::Linear, BlendSpace::Perceptual] {
             for (level, zoom) in [(1u32, 0.45f32), (2u32, 0.22f32)] {
                 for with_base in [false, true] {
-                    for (label, mode, blend_mode, wet_edge, burnt_edge, edge_after_stroke) in [
-                        ("normal", DabMode::Paint, BrushBlendMode::Normal, 0.0, 0.0, false),
-                        ("multiply", DabMode::Paint, BrushBlendMode::Multiply, 0.0, 0.0, false),
-                        ("erase", DabMode::Erase, BrushBlendMode::Normal, 0.0, 0.0, false),
-                        ("live_edges", DabMode::Paint, BrushBlendMode::Normal, 0.6, 0.5, false),
-                        ("after_edges", DabMode::Paint, BrushBlendMode::Normal, 0.6, 0.5, true),
+                    for (label, mode, blend_mode, wet_edge) in [
+                        ("normal", DabMode::Paint, BrushBlendMode::Normal, 0.0),
+                        ("multiply", DabMode::Paint, BrushBlendMode::Multiply, 0.0),
+                        ("erase", DabMode::Erase, BrushBlendMode::Normal, 0.0),
+                        ("wet edge", DabMode::Paint, BrushBlendMode::Normal, 0.6),
                     ] {
                         let color = DocumentColor { space: RgbSpace::Srgb, depth };
                         let mut doc = doc_with_color(extent, color);
@@ -4485,9 +4453,6 @@ fn fused_reduced_stamp_resolve_matches_settled_display_across_levels_and_formats
                         let mut style = stamp_style(BrushAccumulation::Flow, 0.8, blend_space, blend_mode);
                         style.mode = mode;
                         style.rendering.wet_edge = wet_edge;
-                        style.rendering.burnt_edge = burnt_edge;
-                        style.rendering.edge_width = 6.0;
-                        style.rendering.edge_after_stroke = edge_after_stroke;
 
                         let dabs = [
                             make_dab([300.0, 320.0], 170.0, [0.9, 0.2, 0.15, 0.85], 0.45, 0.8),
@@ -4523,28 +4488,16 @@ fn fused_reduced_stamp_resolve_matches_settled_display_across_levels_and_formats
                         submit_settled(&mut r, build_packet(scene, extent, view, blend_space, &[], &[end_batch]));
                         let settled_pixels = r.readback_srgb_rgba8().unwrap();
 
-                        if !edge_after_stroke {
-                            let max_diff = live_pixels
-                                .iter()
-                                .zip(settled_pixels.iter())
-                                .map(|(&a, &b)| a.abs_diff(b))
-                                .max()
-                                .unwrap_or(0);
-                            assert!(
-                                max_diff <= 1,
-                                "depth={depth:?} blend={blend_space:?} level={level} base={with_base} {label}: live fused reduced resolve differed from settled display by {max_diff}"
-                            );
-                        } else {
-                            let end_after_cold = {
-                                let mut r_cold = WgpuRasterizer::new_native_headless(color).unwrap();
-                                submit_settled(&mut r_cold, build_packet(scene, extent, view, blend_space, &[], &[]));
-                                r_cold.readback_srgb_rgba8().unwrap()
-                            };
-                            assert_ne!(
-                                settled_pixels, end_after_cold,
-                                "depth={depth:?} blend={blend_space:?} level={level} base={with_base} {label}: stroke with deferred edges must be visible after settle"
-                            );
-                        }
+                        let max_diff = live_pixels
+                            .iter()
+                            .zip(settled_pixels.iter())
+                            .map(|(&a, &b)| a.abs_diff(b))
+                            .max()
+                            .unwrap_or(0);
+                        assert!(
+                            max_diff <= 1,
+                            "depth={depth:?} blend={blend_space:?} level={level} base={with_base} {label}: live fused reduced resolve differed from settled display by {max_diff}"
+                        );
                     }
                 }
             }
@@ -10713,15 +10666,13 @@ fn wet_test_dab(x: f32, distance: f32, pull: f32, deposit: f32) -> Dab {
 }
 
 #[test]
-fn a_watercolour_edge_darkens_most_at_the_outline_and_fades_inward() {
+fn a_wet_edge_darkens_most_at_the_outline_and_fades_inward() {
     let extent = [128u32, 128u32];
     let doc = paint_document(extent, "tapered-edge");
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
-    style.rendering.wet_edge = 0.8;
-    style.rendering.burnt_edge = 0.8;
-    style.rendering.edge_width = 12.0;
+    style.rendering.wet_edge = 1.0;
     let dab = make_dab([64.0, 64.0], 40.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0);
     submit_settled(
         &mut r,
@@ -10738,7 +10689,7 @@ fn a_watercolour_edge_darkens_most_at_the_outline_and_fades_inward() {
     let darkening: Vec<f32> = (2..=15).map(|depth| 1.0 - lightness(104 - depth) / paper).collect();
     let rim = darkening[0];
     assert!(rim > 0.1, "the outline darkens: {darkening:?}");
-    assert!(darkening[5] < 0.75 * rim && darkening[9] < 0.4 * rim && darkening[13] < 0.02, "the rim fades inward: {darkening:?}");
+    assert!(darkening[4] < 0.5 * rim && darkening[9] == 0.0 && darkening[13] == 0.0, "the rim fades inward: {darkening:?}");
     assert!(darkening.windows(2).all(|w| w[1] <= w[0] + 0.01 && w[0] - w[1] < 0.35 * rim), "the rim fades without a hard inner line: {darkening:?}");
 }
 
@@ -10753,7 +10704,6 @@ fn an_even_wash_at_the_alpha_cutoff_grows_no_edge_inside() {
         style.rendering.alpha_threshold = 0.5;
         if edges {
             style.rendering.wet_edge = 1.0;
-            style.rendering.edge_width = 8.0;
         }
         submit_settled(
             &mut r,
@@ -10773,37 +10723,33 @@ fn an_even_wash_at_the_alpha_cutoff_grows_no_edge_inside() {
 #[test]
 fn opposite_and_turned_sides_of_a_hard_dab_get_the_same_edge() {
     let extent = [128u32, 128u32];
-    for width in [1.0, 2.0, 16.0] {
-        let doc = paint_document(extent, "symmetric-edge");
-        let tid = target(&doc);
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
-        style.rendering.anti_aliasing = false;
-        style.rendering.wet_edge = 1.0;
-        style.rendering.burnt_edge = 1.0;
-        style.rendering.edge_width = width;
-        submit_settled(
-            &mut r,
-            FramePacket {
-                reset_layers: true,
-                dabs: &[make_dab([64.0, 64.0], 40.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0)],
-                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
-                ..packet(doc.scene(), extent)
-            },
-        );
-        let px = canonical_pixels(&mut r);
-        let lightness = |x: u32, y: u32| { let p = pixel_at(&px, extent[0], x, y); p[0] / p[3] };
-        for depth in 0..3u32 {
-            let sides = [lightness(24 + depth, 63), lightness(103 - depth, 63), lightness(63, 24 + depth), lightness(63, 103 - depth)];
-            let spread = sides.iter().fold(0.0f32, |m, &v| m.max(v)) - sides.iter().fold(1.0f32, |m, &v| m.min(v));
-            assert!(spread < 0.01, "width {width} depth {depth}: {sides:?}");
-        }
-        assert!(lightness(24, 63) < lightness(64, 64) - 0.05, "width {width} darkens the outline");
+    let doc = paint_document(extent, "symmetric-edge");
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.rendering.anti_aliasing = false;
+    style.rendering.wet_edge = 1.0;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[make_dab([64.0, 64.0], 40.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0)],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let lightness = |x: u32, y: u32| { let p = pixel_at(&px, extent[0], x, y); p[0] / p[3] };
+    for depth in 0..3u32 {
+        let sides = [lightness(24 + depth, 63), lightness(103 - depth, 63), lightness(63, 24 + depth), lightness(63, 103 - depth)];
+        let spread = sides.iter().fold(0.0f32, |m, &v| m.max(v)) - sides.iter().fold(1.0f32, |m, &v| m.min(v));
+        assert!(spread < 0.01, "depth {depth}: {sides:?}");
     }
+    assert!(lightness(24, 63) < lightness(64, 64) - 0.05, "the outline darkens");
 }
 
 #[test]
-fn paper_holes_inside_a_wash_grow_no_watercolour_edge() {
+fn paper_holes_inside_a_wash_grow_no_wet_edge() {
     let extent = [128u32, 128u32];
     let doc = paint_document(extent, "holes-no-edge");
     let tid = target(&doc);
@@ -10814,8 +10760,6 @@ fn paper_holes_inside_a_wash_grow_no_watercolour_edge() {
     let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     style.grain = Some(BrushGrain { depth: 1.0, texture: Some(grain_id), scale: 1.0, placement: GrainPlacement::PerStroke, ..Default::default() });
     style.rendering.wet_edge = 0.8;
-    style.rendering.burnt_edge = 0.8;
-    style.rendering.edge_width = 8.0;
     let mut dab = make_dab([64.0, 64.0], 60.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0);
     dab.material[0] = 1.0;
     submit_settled(
@@ -10874,7 +10818,6 @@ fn keep_and_a_colourless_smear_lay_no_wet_edge_rim_on_a_clear_layer() {
     for (transparency, deposit) in [(WetTransparency::Keep, 1.0), (WetTransparency::Smear, 0.0)] {
         let mut style = DabStyle::for_brush(&wet_transparency_brush(transparency, 0.9), StrokeTool::Brush);
         style.rendering.wet_edge = 1.0;
-        style.rendering.edge_width = 16.0;
         let most = wet_stamp_over_base(clear, style, &wet_drag(40..92, 0.9, deposit)).iter().map(|p| p[3]).fold(0.0, f32::max);
         assert!(most < 0.002, "{transparency:?} leaves a clear layer clear: {most}");
     }
@@ -12021,8 +11964,6 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     plain_brush.wet_mix = BrushWetMix { dilution: 0.2, pull: 0.0, ..Default::default() };
     let mut edge_brush = plain_brush.clone();
     edge_brush.rendering.wet_edge = 0.9;
-    edge_brush.rendering.burnt_edge = 0.9;
-    edge_brush.rendering.edge_width = 4.0;
     let mut edab = make_dab([64.0, 32.0], 24.0, [0.9, 0.7, 0.5, 1.0], 0.8, 0.8);
     edab.contact = [1.0, 0.0, 0.0, 1.0];
     submit_settled(
@@ -12050,8 +11991,8 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     let plain_luma = if rim_plain[3] > 1e-4 { rim_plain[0] / rim_plain[3] } else { 0.0 };
     let edge_luma = if rim_edge[3] > 1e-4 { rim_edge[0] / rim_edge[3] } else { 0.0 };
     assert!(
-        edge_luma < plain_luma - 0.05,
-        "Wet/burnt edges must darken wet stamp rim: plain={rim_plain:?} edge={rim_edge:?}"
+        edge_luma < plain_luma && rim_edge[3] > rim_plain[3] + 0.1,
+        "A wet edge must darken the rim of a mixing stamp: plain={rim_plain:?} edge={rim_edge:?}"
     );
 
     let mut white_doc = paint_document(extent, "wet-mult");
@@ -12581,14 +12522,14 @@ fn second_tip_prediction_withdraws_to_the_committed_field() {
     predicted.push(second_hit(206.0, 64.0, 18.0));
     let bp = make_batch(tid, 7, DabBatchKind::Preview, false, false, 0, predicted.len() as u32, style.clone(), extent);
     submit_ready(&mut r, FramePacket { dabs: &predicted, dab_batches: &[bp], ..packet(doc.scene(), extent) }).unwrap();
-    assert!(!r.stamp.active.as_ref().unwrap().second_preview_slots.is_empty());
+    assert!(!r.stamp.active.as_ref().unwrap().preview_fields[SECOND_HITS].is_empty());
     let live = canonical_pixels(&mut r);
     assert!(pixel_at(&live, extent[0], 150, 64)[3] > 0.5, "predicted hits must show over committed paint");
     assert!(pixel_at(&live, extent[0], 206, 64)[3] > 0.5, "predicted paint must take predicted hits");
 
     let idle = make_batch(tid, 7, DabBatchKind::Persistent, false, false, 0, 0, style.clone(), extent);
     submit_ready(&mut r, FramePacket { dabs: &[], dab_batches: &[idle], ..packet(doc.scene(), extent) }).unwrap();
-    assert!(r.stamp.active.as_ref().unwrap().second_preview_slots.is_empty());
+    assert!(r.stamp.active.as_ref().unwrap().preview_fields[SECOND_HITS].is_empty());
     assert_eq!(canonical_pixels(&mut r), before, "withdrawn prediction must restore the committed pixels");
     assert_eq!(paint_frames(&mut r, &doc, extent, &style, &[]), before);
     complete(&r);
@@ -13760,7 +13701,7 @@ fn ordered_fast_resolve_gates_match_semantics() {
     };
     let fast = |s: &DabStyle, has_base: Option<bool>| {
         let code = resolve_blend_code(s, doc_color);
-        is_fast_resolve_style(s, false, doc_color, false, false, has_base, code)
+        is_fast_resolve_style(s, false, doc_color, false, has_base, code)
     };
     assert!(fast(&base(), Some(true)));
     assert!(fast(&base(), Some(false)));
@@ -13776,12 +13717,10 @@ fn ordered_fast_resolve_gates_match_semantics() {
 
     let mut wet = base();
     wet.rendering.wet_edge = 0.25;
-    assert_eq!(layer_render::stamp_edge_radius(&wet), 0);
     assert!(!fast(&wet, Some(true)));
 
     let mut burnt = base();
     burnt.rendering.burnt_edge = 0.25;
-    assert_eq!(layer_render::stamp_edge_radius(&burnt), 0);
     assert!(!fast(&burnt, Some(true)));
 
     let mut hard_zero = base();
@@ -13933,7 +13872,7 @@ fn ordered_styles_never_require_general_resolve() {
                                                     let doc_color = DocumentColor { space: RgbSpace::Srgb, depth };
                                                     let code = resolve_blend_code(&style, doc_color);
                                                     let per_stroke = style.grain.as_ref().is_some_and(|g| g.placement == GrainPlacement::PerStroke);
-                                                    let fast = is_fast_resolve_style(&style, is_mask, doc_color, per_stroke, false, Some(true), code);
+                                                    let fast = is_fast_resolve_style(&style, is_mask, doc_color, per_stroke, Some(true), code);
                                                     if fast {
                                                         for half in [false, true] {
                                                             assert!(prepared.contains(&p.color_resolve(m, half, pipelines::ResolveRoute::Fast).identity()));

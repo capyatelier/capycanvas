@@ -848,7 +848,7 @@ fn a_stroke_that_feeds_no_paint_is_one_history_step_that_stores_no_page() {
 #[test]
 fn native_alpha_reuse_stamp_edged_flow_contacts_force_native_alpha_recomposition() {
     let extent = [517, 259];
-    for name in ["brightness_to_opacity", "threshold"] { for burnt in [false, true] {
+    for name in ["brightness_to_opacity", "threshold"] {
         let mut doc = document_at(extent);
         composition_mut(&mut doc).color.depth = SampleDepth::F32;
         composition_mut(&mut doc).blend = layer_core::BlendSpace::Linear;
@@ -876,90 +876,20 @@ fn native_alpha_reuse_stamp_edged_flow_contacts_force_native_alpha_recomposition
         let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::Airbrush);
         style.blend_space = frame.blend_space;
         style.rendering.accumulation = BrushAccumulation::Flow;
-        style.rendering.edge_after_stroke = false;
-        style.rendering.wet_edge = if burnt { 0. } else { 0.8 };
-        style.rendering.burnt_edge = if burnt { 0.8 } else { 0. };
+        style.rendering.wet_edge = 0.8;
         assert!(style.is_stamp());
         dab.color_rgba_linear = [0.8, 0.9, 0.4, 0.9];
         let batch = dab_batch(target, style, dab.bounds());
         let contact = FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame };
         crate::test_support::submit_ready(&mut cached, contact).unwrap(); crate::test_support::submit_ready(&mut native, contact).unwrap();
         let actual = display_pixels(&cached);
-        assert!(actual != before, "{name} burnt={burnt} stamp edged paint must visibly change native alpha output");
+        assert!(actual != before, "{name} stamp edged paint must visibly change native alpha output");
         let expected = pixels(&native, crate::test_support::document_texture(&native));
         let error = quality(&actual, &expected, cached.scale_display.as_ref().unwrap().plan, cached.scale_display.as_ref().unwrap().texture().format());
-        assert!(error[2] < 2e-5, "{name} burnt={burnt} stamp edged paint must match native recomposition: {error:?}");
+        assert!(error[2] < 2e-5, "{name} stamp edged paint must match native recomposition: {error:?}");
         assert!(cached.changed_cells.as_ref().unwrap().reusable(target, [0, 0]).is_none());
         assert_eq!(cached.metrics.native_effect_reuse_candidate_cells, candidates);
         assert!(cached.metrics.native_effect_forced_cells > forced);
-    }}
-}
-
-#[test]
-fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() {
-    let extent = [1029, 517];
-    for name in ["brightness_to_opacity", "threshold"] {
-        let mut doc = document_at(extent);
-        composition_mut(&mut doc).color.depth = SampleDepth::F32;
-        composition_mut(&mut doc).blend = layer_core::BlendSpace::Linear;
-        let target = source_at(&doc, 0);
-        let filter = attach_filter(&mut doc, name);
-        if name == "threshold" { set_effect_value(&mut doc, filter, "transparency", EffectValue::Choice(0)); }
-        let mut frame = packet(doc.scene(), extent);
-        frame.composite_all = false; frame.blend_space = layer_core::BlendSpace::Linear;
-        frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
-        let mut cached = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        let mut native = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        native.test.reference = true;
-        for r in [&mut cached, &mut native] { crate::test_support::submit_ready(r, frame).unwrap(); }
-        let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
-        style.blend_space = frame.blend_space;
-        let mut dab = crate::tests::test_dab([125.5, 126.5], [0.1, 0.2, 0.8, 0.7], 0.6);
-        dab.radii = [24., 20.]; dab.motion = [13.25, -24.5]; dab.material = [0., 0.8, 0.9, 0.7];
-        for position in [[125.5, 126.5], [901.5, 387.5]] {
-            dab.center = layer_core::Point { x: position[0], y: position[1] };
-            let batch = dab_batch(target, style.clone(), dab.bounds());
-            for r in [&mut cached, &mut native] {
-                crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
-            }
-        }
-        for r in [&mut cached, &mut native] { for _ in 0..2 { crate::test_support::submit_ready(r, frame).unwrap(); r.wait_idle().unwrap(); } }
-        for coordinate in [[0, 0], [3, 1]] { assert!(cached.changed_cells.as_ref().unwrap().buffer(target, coordinate).is_some()); }
-        style.rendering.edge_after_stroke = true;
-        style.rendering.wet_edge = 0.8; style.rendering.burnt_edge = 0.4; style.rendering.edge_width = 4.;
-        let mut batch = dab_batch(target, style, dab.bounds());
-        batch.stroke_id = layer_core::StrokeId(17); batch.stroke_end = false;
-        for (step, position) in [[125.5, 126.5], [901.5, 387.5]].into_iter().enumerate() {
-            dab.center = layer_core::Point { x: position[0], y: position[1] };
-            batch.damage = dab.bounds(); batch.stroke_start = step == 0;
-            for r in [&mut cached, &mut native] {
-                crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
-            }
-        }
-        let before = display_pixels(&cached);
-        let earlier_source = |r: &WgpuRasterizer| {
-            let selected=r.current_raster_version(target,RasterPlane::Color,[0,0]).unwrap();
-            let read=r.read_layer_color(target,[0,0],&selected,None).unwrap();
-            pixels(r, &read.value().texture)
-        };
-        let source_before = earlier_source(&cached);
-        batch.stroke_start = false; batch.stroke_end = true; batch.dab_count = 0;
-        batch.damage = Default::default();
-        let terminal = FramePacket { dab_batches: std::slice::from_ref(&batch), ..frame };
-        crate::test_support::submit_ready(&mut cached, terminal).unwrap(); crate::test_support::submit_ready(&mut native, terminal).unwrap();
-        let actual = display_pixels(&cached);
-        let plan = cached.scale_display.as_ref().unwrap().plan;
-        let first_page_changed = actual.iter().zip(&before).enumerate().any(|(i, (a, b))| {
-            i as u32 % plan.size[0] < PAGE_SIZE / 4 && i as u32 / plan.size[0] < PAGE_SIZE / 4 && a != b
-        });
-        assert!(earlier_source(&cached) != source_before, "{name} zero-dab terminal edge pass must change authored pixels on an earlier distant stroke page");
-        if name == "brightness_to_opacity" { assert!(first_page_changed, "zero-dab terminal edge pass must visibly change earlier native alpha output"); }
-        let expected = pixels(&native, crate::test_support::document_texture(&native));
-        let error = quality(&actual, &expected, plan, cached.scale_display.as_ref().unwrap().texture().format());
-        assert!(error[2] < 2e-5, "{name} terminal edge output must match native recomposition: {error:?}");
-        for coordinate in [[0, 0], [3, 1]] {
-            assert!(cached.changed_cells.as_ref().unwrap().reusable(target, coordinate).is_none(), "{name} zero-dab terminal must force earlier page {coordinate:?}");
-        }
     }
 }
 
@@ -1248,7 +1178,7 @@ fn partial_opacity_dry_relief_under_native_effect_keeps_native_prediction() {
 }
 
 #[test]
-fn multiply_and_edged_analytic_contacts_predict_at_reduced_level_and_preserve_committed_stroke_edges() {
+fn multiply_analytic_contacts_predict_at_reduced_level_and_match_the_reference_when_committed() {
     use layer_core::DefaultBrushPreset::{DryChiselMarker, FloodedReedPen, PermanentFineMarker};
 
     let extent = [1024, 1024];
@@ -1322,17 +1252,14 @@ fn multiply_and_edged_analytic_contacts_predict_at_reduced_level_and_preserve_co
         let preview_pages = r.preview_pages_for(target);
         assert!(!preview_pages.is_empty());
         assert!(preview_pages.iter().all(|p| p.active().size().width < PAGE_SIZE), "{preset:?} preview pages are reduced");
-        if preset == FloodedReedPen {
-            let rect_pages = crate::page_coordinates(crate::pixel_rect(preview_damage, extent)).count();
-            assert!(r.preview_layers[&target].footprint.len() < rect_pages, "edged preview stays sparse ({} < {rect_pages})", r.preview_layers[&target].footprint.len());
-        }
+        let rect_pages = crate::page_coordinates(crate::pixel_rect(preview_damage, extent)).count();
+        assert!(r.preview_layers[&target].footprint.len() < rect_pages, "{preset:?} preview stays sparse ({} < {rect_pages})", r.preview_layers[&target].footprint.len());
         assert_ne!(display_pixels(&r), before_preview_display, "{preset:?} reduced preview is visible");
 
         send(&mut r, &doc, &[], &[], false);
         assert_eq!(display_pixels(&r), before_preview_display, "{preset:?} cancel restores display");
         assert_eq!(r.readback_srgb_rgba8().unwrap(), before_preview_rgba, "{preset:?} cancel restores exact pixels");
 
-        let before_end_rgba = r.readback_srgb_rgba8().unwrap();
         let commit_tail = DabBatch {
             kind: DabBatchKind::Persistent,
             stroke_id: StrokeId(31),
@@ -1343,8 +1270,7 @@ fn multiply_and_edged_analytic_contacts_predict_at_reduced_level_and_preserve_co
         };
         send(&mut r, &doc, &preview_dabs, std::slice::from_ref(&commit_tail), false);
         send(&mut reference, &ref_doc, &preview_dabs, &[DabBatch { target: ref_target, ..commit_tail }], true);
-        let pre_edge_rgba = r.readback_srgb_rgba8().unwrap();
-        assert_eq!(pre_edge_rgba, reference.readback_srgb_rgba8().unwrap(), "{preset:?} accepted tail matches native reference before edge");
+        assert_eq!(r.readback_srgb_rgba8().unwrap(), reference.readback_srgb_rgba8().unwrap(), "{preset:?} accepted tail matches native reference");
 
         let zero_dab_end = DabBatch {
             kind: DabBatchKind::Persistent,
@@ -1356,15 +1282,7 @@ fn multiply_and_edged_analytic_contacts_predict_at_reduced_level_and_preserve_co
         };
         send(&mut r, &doc, &[], std::slice::from_ref(&zero_dab_end), false);
         send(&mut reference, &ref_doc, &[], &[DabBatch { target: ref_target, ..zero_dab_end }], true);
-        let committed_rgba = r.readback_srgb_rgba8().unwrap();
-        assert_eq!(committed_rgba, reference.readback_srgb_rgba8().unwrap(), "{preset:?} committed paint matches native reference");
-        if preset == FloodedReedPen {
-            let earlier_changed = (0..512usize).any(|y| (0..512usize).any(|x| {
-                let i = (y * 1024 + x) * 4;
-                committed_rgba[i..i + 4] != pre_edge_rgba[i..i + 4]
-            }));
-            assert!(earlier_changed && pre_edge_rgba != before_end_rgba, "FloodedReedPen zero-dab stroke_end isolates post-stroke edge on earlier pages");
-        }
+        assert_eq!(r.readback_srgb_rgba8().unwrap(), reference.readback_srgb_rgba8().unwrap(), "{preset:?} committed paint matches native reference");
     }
 
     let make_effect = || {
@@ -1450,7 +1368,6 @@ fn checker_case_inputs(blend_mode: BrushBlendMode, color: [f32; 4]) -> (layer_re
     style.opacity = 1.0;
     style.rendering.blend_mode = blend_mode;
     style.rendering.accumulation = BrushAccumulation::Uniform;
-    style.rendering.edge_after_stroke = false;
     let dab = Dab {
         center: layer_core::Point { x: 512.5, y: 512.5 },
         radii: [96., 96.],
@@ -1501,7 +1418,6 @@ fn sub_block_thin_multiply_span_keeps_native_preview_without_acceptance_jump() {
     style.opacity = 1.0;
     style.rendering.blend_mode = BrushBlendMode::Multiply;
     style.rendering.accumulation = BrushAccumulation::Uniform;
-    style.rendering.edge_after_stroke = false;
     let dab = Dab {
         center: layer_core::Point { x: 764.5, y: 512.5 },
         radii: [0.5, 0.5],
@@ -1525,7 +1441,7 @@ fn sub_block_thin_multiply_span_keeps_native_preview_without_acceptance_jump() {
 }
 
 #[test]
-fn split_persistent_edged_packet_reserves_earlier_companions_and_matches_merged_and_separate() {
+fn split_persistent_packet_matches_merged_and_separate() {
     let extent = [1024, 1024];
     let make = || {
         let mut doc = document_at(extent);
@@ -1601,7 +1517,7 @@ fn split_persistent_edged_packet_reserves_earlier_companions_and_matches_merged_
     let before = crate::test_support::PassCounts::snapshot();
     submit(&mut split_r, &split_doc, &all_dabs, &[b1.clone(), b2.clone()]);
     let delta = crate::test_support::PassCounts::snapshot().delta(before);
-    assert_eq!(delta.raster_output_misses, 0, "split persistent edged packet must have zero output misses");
+    assert_eq!(delta.raster_output_misses, 0, "split persistent packet must have zero output misses");
     let split_pages = read_pages(&split_r, split_target);
     let split_rgba = split_r.readback_srgb_rgba8().unwrap();
 
@@ -1645,16 +1561,4 @@ fn split_persistent_edged_packet_reserves_earlier_companions_and_matches_merged_
     let worst_merged = max_diff(&split_pages, &merged_pages);
     assert!(worst_merged.1 <= 1e-5, "split packet must match merged raw pages: worst={worst_merged:?}");
     assert_eq!(split_rgba, merged_rgba, "split packet must match merged RGBA");
-
-    let (unedged_doc, unedged_target, mut unedged_r) = make();
-    let mut unedged_style = style;
-    unedged_style.rendering.edge_after_stroke = false;
-    let unedged_batch = DabBatch { target: unedged_target, style: unedged_style, ..merged_batch };
-    submit(&mut unedged_r, &unedged_doc, &all_dabs, std::slice::from_ref(&unedged_batch));
-    let unedged_pages = read_pages(&unedged_r, unedged_target);
-    fn page_at(pages: &[([u32; 2], Vec<u8>)], coord: [u32; 2]) -> &[u8] {
-        &pages.iter().find(|(c, _)| *c == coord).unwrap().1
-    }
-    assert_ne!(page_at(&split_pages, [0, 3]), page_at(&unedged_pages, [0, 3]), "post-stroke edge must run on earlier leg page [0, 3]");
-    assert_ne!(page_at(&split_pages, [1, 1]), page_at(&unedged_pages, [1, 1]), "post-stroke edge must run across x/y=256 onto [1, 1]");
 }

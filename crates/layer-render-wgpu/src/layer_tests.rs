@@ -704,13 +704,6 @@ fn small_swept_contact_preview_matches_commit_and_preserves_distant_pixels() {
             let i = (y * 1024 + x) * 4 + 3;
             assert!(committed[i] < original[i], "{preset:?} must erase at ({x}, {y})");
         }
-        let committed = if stroke.style.rendering.edge_after_stroke {
-            render(&mut r, &[base], &[base_batch.clone()], true);
-            let mut before_pen_up = stroke.clone();
-            before_pen_up.stroke_end = false;
-            render(&mut r, &[first, last], &[before_pen_up], false);
-            r.readback_srgb_rgba8().unwrap()
-        } else { committed };
         render(&mut r, &[base], &[base_batch], true);
         stroke.kind = DabBatchKind::Preview;
         stroke.stroke_end = false;

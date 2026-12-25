@@ -759,19 +759,17 @@ fn analytic_contact_eligible(style: &layer_render::DabStyle) -> bool {
 pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
     analytic_contact_eligible(style)
         && style.rendering.blend_mode == BrushBlendMode::Normal
-        && !style.rendering.edge_after_stroke
 }
 
 pub(super) fn full_color_reduced_preview_eligible(style: &layer_render::DabStyle) -> bool {
     analytic_contact_eligible(style) && style.mode == DabMode::Paint
-        && (style.rendering.blend_mode == BrushBlendMode::Multiply
-            || (style.rendering.blend_mode == BrushBlendMode::Normal && style.rendering.edge_after_stroke))
+        && style.rendering.blend_mode == BrushBlendMode::Multiply
 }
 
 fn dry_relief_preview_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && style.rendering.blend_mode == BrushBlendMode::Normal
         && style.contact.is_some_and(|c| c.dry.is_some()) && contact_flags(style.contact) & !(67|2048|4096|32768) == 0
-        && !style.rendering.edge_after_stroke && !style.alpha_locked && style.selection.is_none()
+        && !style.alpha_locked && style.selection.is_none()
 }
 
 pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {
@@ -804,13 +802,12 @@ mod tests {
             radius: f32,
             moving: bool,
             mixed: bool,
-            coverage: bool,
             opacity: f32,
             preview: bool,
             ownership: bool,
         }
         let base = Case { name: "round-flow-small-moving", preset: Pencil,
-            radius: 3., moving: true, mixed: false, coverage: false, opacity: 1., preview: false, ownership: false };
+            radius: 3., moving: true, mixed: false, opacity: 1., preview: false, ownership: false };
         let cases = [
             base,
             Case { name: "round-flow-small-tap", moving: false, ..base },
@@ -826,8 +823,6 @@ mod tests {
             Case { name: "charcoal-flow-small", preset: Charcoal, ..base },
             Case { name: "charcoal-flow-coarse", preset: Charcoal, radius: 12., ..base },
             Case { name: "round-flow-grouped", opacity: 0.55, radius: 6., ..base },
-            Case { name: "round-flow-coverage", coverage: true, radius: 12., ..base },
-            Case { name: "round-flow-mixed-coverage", mixed: true, coverage: true, radius: 6., ..base },
             Case { name: "rounded-flow-moving", preset: PastelBlock, ..base },
             Case { name: "rounded-flow-tap", preset: PastelBlock, moving: false, radius: 12., ..base },
             Case { name: "rounded-flow-mixed", preset: PastelBlock, mixed: true, radius: 6., ..base },
@@ -836,7 +831,6 @@ mod tests {
             Case { name: "round-flow-preview-owner-coarse", preview: true, ownership: true, radius: 12., ..base },
             Case { name: "round-flow-preview-owner-mixed", preview: true, ownership: true, mixed: true, radius: 6., ..base },
             Case { name: "rounded-flow-preview-owner", preset: PastelBlock, preview: true, ownership: true, radius: 6., ..base },
-            Case { name: "round-flow-preview-coverage", preview: true, coverage: true, radius: 12., ..base },
         ];
         let extent = [768, 256];
         let document = Document::new(PortableId::random(), extent[0], extent[1],
@@ -845,8 +839,6 @@ mod tests {
         for case in cases {
             let mut style = preset_style(case.preset);
             style.opacity = case.opacity;
-            style.rendering.edge_after_stroke = case.coverage;
-            style.rendering.wet_edge = if case.coverage { 0.1 } else { 0. };
             let dry = style.contact.unwrap().dry.unwrap();
             let rounded = matches!(case.preset, PastelBlock);
             assert_eq!(dry.corner > 0., rounded, "{}", case.name);
@@ -916,38 +908,29 @@ mod tests {
                     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
                     if write_only { crate::test_support::write_only_dry_material(&mut r); }
                     let plan = BrushPassPlan::for_style(&style);
-                    assert_eq!(plan.coverage, case.coverage, "{case:?}");
+                    assert_eq!((plan.material, plan.coverage), (MaterialOperation::Deposit, false), "{case:?}");
                     let base_flags = contact_flags(style.contact);
                     let mut identities = Vec::new();
                     for &extra in &extras {
-                        for coverage in [false, true].into_iter().filter(|&coverage| !coverage || plan.coverage) {
-                            let p = &r.pipelines.dry_material;
-                            let selected_extra = route(&style, extra);
-                            let expected = p.selected_kernel(&style, plan.material, coverage, selected_extra).clone();
-                            if selected_extra != extra {
-                                let entry = Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra, Blend::Normal, false))
-                                    .expect("a specialized exact recipe");
-                                match (plan.material, coverage) {
-                                    (MaterialOperation::Deposit, false) => entry.deposit = expected.clone(),
-                                    (MaterialOperation::Coverage, c) => entry.coverage[usize::from(c)] = expected.clone(),
-                                    (MaterialOperation::Clone, c) => entry.clone.as_mut().unwrap()[usize::from(c)] = expected.clone(),
-                                    _ => unreachable!(),
-                                }
-                            }
-                            let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra);
-                            pollster::block_on(r.compilation.prepare_all([selected,&expected])).unwrap();
-                            assert!(std::ptr::eq(selected.compile(), expected.compile()),
-                                "{case:?} write_only={write_only} extra={extra:#x} coverage={coverage}: selected recipe identity");
-                            identities.push((extra, coverage, expected));
+                        let selected_extra = route(&style, extra);
+                        let expected = r.pipelines.dry_material.selected_kernel(&style, plan.material, false, selected_extra).clone();
+                        if selected_extra != extra {
+                            Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra, Blend::Normal, false))
+                                .expect("a specialized exact recipe").deposit = expected.clone();
                         }
+                        let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, false, extra);
+                        pollster::block_on(r.compilation.prepare_all([selected,&expected])).unwrap();
+                        assert!(std::ptr::eq(selected.compile(), expected.compile()),
+                            "{case:?} write_only={write_only} extra={extra:#x}: selected recipe identity");
+                        identities.push((extra, expected));
                     }
                     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..frame }).unwrap();
                     let blank = r.readback_srgb_rgba8().unwrap();
                     crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: false, ..frame }).unwrap();
                     let rgba = r.readback_srgb_rgba8().unwrap();
                     assert!(rgba != blank, "{case:?} write_only={write_only}: composed paint must be visible");
-                    for (extra, coverage, expected) in identities {
-                        let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra);
+                    for (extra, expected) in identities {
+                        let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, false, extra);
                         assert!(std::ptr::eq(selected.compile(), expected.compile()), "{case:?}: recipe identity after encoding");
                     }
                     let layer = r.paint_layers.iter().find(|layer| layer.id == target).unwrap();
@@ -955,46 +938,22 @@ mod tests {
                         let expected=r.current_raster_version(target,RasterPlane::Color,p.coordinate).unwrap();
                         (p.coordinate,page_bytes(&r,&p.active().read(expected,None).unwrap().value().texture))
                     }).collect::<Vec<_>>();
-                    let mut coverage = layer.coverage_pages.iter().map(|p| {
-                        let input=r.raster_intent(target,RasterPlane::Color,p.coordinate).unwrap();
-                        let state=p.state.as_ref().filter(|state|state.matches(batch.stroke_id,&input)).unwrap();
-                        (p.coordinate,page_bytes(&r,&p.active().read(&state.version,None).unwrap().value().texture))
-                    }).collect::<Vec<_>>();
                     let mut preview = r.preview_pages_for(target).iter().map(|p| {
                         let expected=r.preview_expected(target,RasterPlane::Color,p.coordinate,scene::PreviewStage::Final).unwrap();
                         (p.coordinate,page_bytes(&r,&p.active().read(expected,None).unwrap().value().texture))
                     }).collect::<Vec<_>>();
-                    let mut preview_coverage = r.preview_coverage_pages.iter().map(|p| {
-                        let expected=r.preview_pass_expected(target,RasterPlane::Color,p.coordinate,scene::PreviewStage::Final,scene::PreviewPass::Coverage).unwrap();
-                        (p.coordinate,page_bytes(&r,&p.active().read(expected,None).unwrap().value().texture))
-                    }).collect::<Vec<_>>();
-                    for pages in [&mut color, &mut coverage, &mut preview, &mut preview_coverage] { pages.sort_by_key(|(coordinate, _)| *coordinate); }
+                    for pages in [&mut color, &mut preview] { pages.sort_by_key(|(coordinate, _)| *coordinate); }
                     let painted = if case.preview { &preview } else { &color };
                     assert!(painted.iter().any(|(_, bytes)| bytes.as_chunks::<16>().0.iter()
                         .any(|p| f32::from_le_bytes(p[12..16].try_into().unwrap()) > 0.)), "{case:?}: raw paint must be nonempty");
-                    if plan.coverage {
-                        assert_eq!(plan.material, MaterialOperation::Coverage, "{case:?}");
-                        if case.preview {
-                            assert!(coverage.is_empty() && preview_coverage.is_empty(),
-                                "{case:?}: a single preview reads persistent paint and writes color");
-                        } else {
-                            assert!(layer.coverage_pages.iter().any(|p| p.owner == Some(batch.stroke_id)),
-                                "{case:?}: the coverage entry must own a destination");
-                            assert!(coverage.iter().any(|(_, bytes)| bytes.as_chunks::<4>().0.iter()
-                                .any(|p| f32::from_le_bytes(*p) > 0.)),
-                                "{case:?}: the coverage entry must write coverage");
-                        }
-                    }
-                    (color, coverage, preview, preview_coverage, rgba)
+                    (color, preview, rgba)
                 };
                 let exact = render(|_, extra| extra);
                 for (name, route) in [("full", superset_flags as fn(&layer_render::DabStyle, u32) -> u32), ("tip class", class_flags)] {
                     let routed = render(route);
                     assert!(exact.0 == routed.0, "{case:?} write_only={write_only} {name}: persistent color bytes differ");
-                    assert!(exact.1 == routed.1, "{case:?} write_only={write_only} {name}: persistent coverage bytes differ");
-                    assert!(exact.2 == routed.2, "{case:?} write_only={write_only} {name}: preview color bytes differ");
-                    assert!(exact.3 == routed.3, "{case:?} write_only={write_only} {name}: preview coverage bytes differ");
-                    assert!(exact.4 == routed.4, "{case:?} write_only={write_only} {name}: composed RGBA bytes differ");
+                    assert!(exact.1 == routed.1, "{case:?} write_only={write_only} {name}: preview color bytes differ");
+                    assert!(exact.2 == routed.2, "{case:?} write_only={write_only} {name}: composed RGBA bytes differ");
                 }
             }
         }
@@ -1595,8 +1554,7 @@ mod tests {
         use layer_core::{Point, Rect, StrokeId};
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Route { Stored, Unskipped, WriteOnly, General }
-        struct Case { name: &'static str, blend: BrushBlendMode, locked: bool, opacity: f32, edged: bool,
-            edge_params: [f32; 3], tight_damage: bool, end_stroke: bool,
+        struct Case { name: &'static str, blend: BrushBlendMode, locked: bool, opacity: f32, tight_damage: bool,
             under: Option<Dab>, batches: Vec<Vec<Dab>>, covered: Option<[usize; 2]>, coverage_check: Option<([usize; 2], [usize; 2])> }
         let extent = [512, 256];
         let at = |x: f32, y: f32, radius: f32, hardness: f32, color: [f32; 4]| Dab { center: Point { x, y }, radii: [radius; 2],
@@ -1624,8 +1582,7 @@ mod tests {
             vec![swept_dab([360., 128.], [420., 128.], 24., [0.35, 0.2, 0.65, 1.])],
             vec![swept_dab([48., 56.], [64., 56.], 18., [0.35, 0.2, 0.65, 1.])],
         ];
-        let plain = Case { name: "", blend: BrushBlendMode::Multiply, locked: false, opacity: 1., edged: false,
-            edge_params: [0., 0., 0.], tight_damage: false, end_stroke: false,
+        let plain = Case { name: "", blend: BrushBlendMode::Multiply, locked: false, opacity: 1., tight_damage: false,
             under: None, batches: Vec::new(), covered: None, coverage_check: None };
         let translucent = Some(at(256., 128., 90., 0.3, [0.2, 0.5, 0.3, 0.5]));
         let half_alpha_full = Some(at(256., 128., 300., 1., [0.3, 0.5, 0.4, 0.5]));
@@ -1638,15 +1595,14 @@ mod tests {
             Case { name: "opaque crossing", blend: BrushBlendMode::Screen, under: Some(at(256., 128., 300., 1., [0.3, 0.4, 0.6, 1.])),
                 batches: path(36, crossing, 30., 0.9), covered: Some([256, 146]), ..plain },
             Case { name: "grouped deposit", opacity: 0.55, under: translucent, batches: stationary(256.5, 128.5, 20., [0.6, 0.3, 0.1, 1.]), ..plain },
-            Case { name: "grouped edge with a new pigment", opacity: 0.55, edged: true, under: translucent,
-                batches: vec![vec![at(256.5, 128.5, 20., 1., [0.6, 0.3, 0.1, 1.])], vec![at(256.5, 128.5, 20., 1., [0.1, 0.5, 0.8, 1.])]],
-                covered: Some([256, 128]), ..plain },
+            Case { name: "grouped deposit with a new pigment", opacity: 0.55, under: translucent,
+                batches: vec![vec![at(256.5, 128.5, 20., 1., [0.6, 0.3, 0.1, 1.])], vec![at(256.5, 128.5, 20., 1., [0.1, 0.5, 0.8, 1.])]], ..plain },
             Case { name: "feather over clear and translucent paint", blend: BrushBlendMode::Overlay, under: translucent,
                 batches: path(18, sweep, 28., 0.2), ..plain },
-            Case { name: "multiply edged clear off-page return", edged: true, edge_params: [0.85, 0.65, 2.6],
-                tight_damage: true, end_stroke: true, batches: off_page_return(), coverage_check: Some(([56, 56], [180, 128])), ..plain },
-            Case { name: "multiply edged half-alpha off-page return", edged: true, edge_params: [0.85, 0.65, 2.6],
-                tight_damage: true, end_stroke: true, under: half_alpha_full, batches: off_page_return(), coverage_check: Some(([56, 56], [180, 128])), ..plain },
+            Case { name: "multiply clear off-page return",
+                tight_damage: true, batches: off_page_return(), coverage_check: Some(([56, 56], [180, 128])), ..plain },
+            Case { name: "multiply half-alpha off-page return",
+                tight_damage: true, under: half_alpha_full, batches: off_page_return(), coverage_check: Some(([56, 56], [180, 128])), ..plain },
         ];
         let render = |case: &Case, route: Route| {
             let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
@@ -1656,11 +1612,6 @@ mod tests {
             let target = target(&document);
             let mut style = preset_style(layer_core::DefaultBrushPreset::GPen);
             (style.rendering.blend_mode, style.alpha_locked, style.opacity) = (case.blend, case.locked, case.opacity);
-            style.rendering.edge_after_stroke = case.edged;
-            if case.edge_params[2] > 0. {
-                (style.rendering.wet_edge, style.rendering.burnt_edge, style.rendering.edge_width) =
-                    (case.edge_params[0], case.edge_params[1], case.edge_params[2]);
-            }
             assert_eq!(style.rendering.accumulation, BrushAccumulation::Uniform);
             let plan = BrushPassPlan::for_style(&style);
             let key = (contact_flags(style.contact) | 128, Blend::of(style.rendering.blend_mode), false);
@@ -1733,9 +1684,7 @@ mod tests {
             }
             let mut batch = dab_batch(target, style.clone(), Rect::from_extent(extent));
             (batch.stroke_id, batch.stroke_end) = (StrokeId(2), false);
-            let last_index = case.batches.len() - 1;
-            let commit_count = if case.end_stroke { last_index } else { case.batches.len() };
-            for (i, dabs) in case.batches[..commit_count].iter().enumerate() {
+            for (i, dabs) in case.batches.iter().enumerate() {
                 if i == 1 && let Some([x, y]) = case.covered {
                     let pages = coverage(&r);
                     let (_, bytes) = pages.iter().find(|(coordinate, _)| *coordinate == [x as u32 / 256, y as u32 / 256]).unwrap();
@@ -1745,7 +1694,7 @@ mod tests {
                 (batch.dab_count, batch.stroke_start, batch.damage) = (dabs.len() as u32, i == 0, damage_for(dabs));
                 submit(&mut r, dabs, &batch);
             }
-            let preview_dabs = if case.end_stroke { &case.batches[last_index] } else { &case.batches[0] };
+            let preview_dabs = &case.batches[0];
             (batch.kind, batch.stroke_start, batch.dab_count, batch.damage) =
                 (DabBatchKind::Preview, false, preview_dabs.len() as u32, damage_for(preview_dabs));
             submit(&mut r, preview_dabs, &batch);
@@ -1755,11 +1704,6 @@ mod tests {
             }).collect::<Vec<_>>();
             preview.sort_by_key(|(coordinate, _)| *coordinate);
             assert!(!preview.is_empty(), "{}: the prediction forks committed paint", case.name);
-            if case.end_stroke {
-                (batch.kind, batch.stroke_start, batch.stroke_end, batch.dab_count, batch.damage) =
-                    (DabBatchKind::Persistent, false, false, preview_dabs.len() as u32, damage_for(preview_dabs));
-                submit(&mut r, preview_dabs, &batch);
-            }
             let committed = coverage(&r);
             if let Some(([ix, iy], [ox, oy])) = case.coverage_check {
                 let (_, bytes) = committed.iter().find(|(c, _)| *c == [0, 0]).expect("page [0, 0] coverage");
@@ -1770,26 +1714,15 @@ mod tests {
                 assert!(cov_at(ix, iy) > 0., "{}: inside local rect coverage must be positive", case.name);
                 assert!(cov_at(ox, oy) > 0., "{}: outside local rect prior coverage must be preserved", case.name);
             }
-            let pre_edge = color_pages(&r);
-            let post_edge = if case.end_stroke {
-                (batch.kind, batch.stroke_start, batch.stroke_end, batch.dab_count, batch.damage) =
-                    (DabBatchKind::Persistent, false, true, 0, Rect::EMPTY);
-                submit(&mut r, &[], &batch);
-                let after = color_pages(&r);
-                assert_ne!(after, pre_edge, "{}: stroke_end must apply post-stroke edge", case.name);
-                after
-            } else {
-                pre_edge.clone()
-            };
             let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, plan.coverage, 0);
             assert!(std::ptr::eq(selected, r.pipelines.dry_material.variants[&key].get(plan.material, plan.coverage)), "{}: routed recipe", case.name);
-            [pre_edge, committed, preview, vec![([0; 2], r.readback_srgb_rgba8().unwrap())], post_edge]
+            [color_pages(&r), committed, preview, vec![([0; 2], r.readback_srgb_rgba8().unwrap())]]
         };
         for case in &cases {
             let stored = render(case, Route::Stored);
             for route in [Route::Unskipped, Route::WriteOnly] {
                 let other = render(case, route);
-                for (part, (a, b)) in ["pre-edge color", "stroke coverage", "prediction", "composite", "post-edge color"].into_iter().zip(stored.iter().zip(&other)) {
+                for (part, (a, b)) in ["color", "stroke coverage", "prediction", "composite"].into_iter().zip(stored.iter().zip(&other)) {
                     assert!(a == b, "{} {route:?}: {part} bytes differ", case.name);
                 }
             }
@@ -1797,7 +1730,7 @@ mod tests {
             let within = |part: usize, tolerance: f32| stored[part].len() == general[part].len()
                 && stored[part].iter().zip(&general[part]).all(|((p, a), (q, b))| p == q && a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0)
                     .all(|(a, b)| (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs() <= tolerance));
-            assert!(within(0, 1. / 32.) && within(2, 1. / 32.) && within(4, 1. / 32.), "{}: specialized and general paint differ beyond rounding near full coverage", case.name);
+            assert!(within(0, 1. / 32.) && within(2, 1. / 32.), "{}: specialized and general paint differ beyond rounding near full coverage", case.name);
             assert!(within(1, f32::EPSILON), "{}: specialized and general stroke coverage differ beyond rounding", case.name);
             assert!(stored[3][0].1.iter().zip(&general[3][0].1).all(|(a, b)| a.abs_diff(*b) <= 2), "{}: specialized and general composites differ", case.name);
         }
@@ -1838,18 +1771,14 @@ mod tests {
             locked.alpha_locked = true;
             assert!(!reduced_preview_eligible(&locked));
 
-            let mut selected = style.clone();
+            let mut selected = style;
             selected.selection = Some(Arc::new(layer_core::Selection::full()));
             assert!(!reduced_preview_eligible(&selected));
-
-            let mut edged = style;
-            edged.rendering.edge_after_stroke = true;
-            assert!(!reduced_preview_eligible(&edged));
         }
     }
 
     #[test]
-    fn multiply_and_edged_analytic_contacts_use_reduced_preview_and_dedicated_multiply_kernel() {
+    fn multiply_analytic_contacts_use_reduced_preview_and_dedicated_multiply_kernel() {
         use layer_core::DefaultBrushPreset::{DryChiselMarker, FloodedReedPen, PermanentFineMarker};
 
         let float_sampling = crate::pipeline_device::float_sampling_wgsl(false);
@@ -1881,12 +1810,6 @@ mod tests {
             assert!(other_source.contains("const MATERIAL_MULTIPLY_BLEND: bool = false;"));
             assert!(other_source.contains("switch blend_mode("));
         }
-
-        let mut normal_edged = crate::layer_tests::preset_style(FloodedReedPen);
-        normal_edged.rendering.blend_mode = BrushBlendMode::Normal;
-        assert!(reduced_preview_eligible(&normal_edged));
-        assert!(full_color_reduced_preview_eligible(&normal_edged));
-        assert!(!contribution_preview_eligible(&normal_edged));
 
         let mut difference = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
         difference.rendering.blend_mode = BrushBlendMode::Difference;

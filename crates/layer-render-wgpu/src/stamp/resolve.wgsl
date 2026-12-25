@@ -15,6 +15,7 @@ struct ResolveParams {
     out_origin_reduce: vec4<u32>,
     slots: array<vec4<i32>, 9>,
     amount_slots: array<vec4<i32>, 9>,
+    depth_slots: array<vec4<i32>, 9>,
     preview_slots: vec4<i32>,
 }
 
@@ -36,13 +37,12 @@ const RESOLVE_ALPHA_LOCKED: u32 = 4u;
 const RESOLVE_PERCEPTUAL: u32 = 8u;
 const RESOLVE_PER_STROKE_GRAIN: u32 = 16u;
 const RESOLVE_INVERT_GRAIN: u32 = 32u;
-const RESOLVE_APPLY_EDGES: u32 = 64u;
+const RESOLVE_WET_EDGE: u32 = 64u;
 const RESOLVE_NO_AA: u32 = 128u;
 const RESOLVE_HAS_BASE: u32 = 256u;
 const RESOLVE_MASK: u32 = 512u;
 const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024u;
 const RESOLVE_PITCH_4: u32 = 2048u;
-const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192u;
 const RESOLVE_SHARP_GRAIN: u32 = 16384u;
 const RESOLVE_ORDERED: u32 = 131072u;
 const RESOLVE_HARD_CUT: u32 = 262144u;
@@ -61,6 +61,16 @@ fn slot_at(tx: u32, ty: u32) -> i32 {
 fn amount_slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
     return lane_i32(params.amount_slots[idx >> 2u], idx & 3u);
+}
+
+fn depth_slot_at(tx: u32, ty: u32) -> i32 {
+    let idx = ty * 6u + tx;
+    return lane_i32(params.depth_slots[idx >> 2u], idx & 3u);
+}
+
+fn read_field(slot: u32, lx: u32, ly: u32) -> f32 {
+    let pair = unpack2x16unorm(read_field_word(slot, lx, ly));
+    return select(pair.x, pair.y, (lx & 1u) != 0u);
 }
 
 fn preview_slot_at(local_u: vec2<u32>, preview_shift: u32) -> i32 {
@@ -113,40 +123,19 @@ fn apply_alpha_threshold(a: f32, thresh: f32, no_aa: bool) -> f32 {
     return clamp(clamped * smoothstep(low, high, clamped), 0.0, 1.0);
 }
 
-fn stroke_outline(local_p: vec2<i32>, mode_flags: u32) -> f32 {
-    let world = vec2<f32>(params.page_origin_extent.xy) + vec2<f32>(local_p) + vec2<f32>(0.5);
-    return apply_alpha_threshold(read_stroke_sample(local_p, world, mode_flags).a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+fn edge_ring(local_u: vec2<u32>) -> f32 {
+    let slot = depth_slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);
+    if slot < 0 { return params.grain_edge.y; }
+    let shallow = 1.0 - read_field(u32(slot), local_u.x & 63u, local_u.y & 63u);
+    return params.grain_edge.y * shallow * sqrt(shallow);
 }
 
-fn wet_outline(local_p: vec2<i32>, mode_flags: u32) -> f32 {
-    let shifted = local_p + vec2<i32>(64, 64);
-    if any(shifted < vec2<i32>(0)) || any(shifted >= vec2<i32>(384)) {
-        return 0.0;
-    }
-    let aslot = amount_slot_at(u32(shifted.x >> 6), u32(shifted.y >> 6));
-    if aslot < 0 {
-        return 0.0;
-    }
-    let a = read_wet_amount(u32(aslot), u32(shifted.x & 63), u32(shifted.y & 63));
-    return apply_alpha_threshold(a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+fn ring_coverage(a: f32, ring: f32) -> f32 {
+    return 1.0 - pow(1.0 - clamp(a, 0.0, 1.0), 1.0 + 3.0 * ring);
 }
 
-const EDGE_BASES = array<vec2<f32>, 3>(vec2<f32>(1.0, 0.167), vec2<f32>(0.833, 0.333), vec2<f32>(0.667, 0.5));
-fn edge_profile(coord: vec2<i32>, mode_flags: u32, wet: bool, centre: f32) -> f32 {
-    if centre <= 0.0 { return 0.0; }
-    let r = clamp(params.grain_edge.w, 1.0, 16.0);
-    var bases = EDGE_BASES;
-    var outside = 0.0;
-    for (var i = 0u; i < 24u; i += 1u) {
-        let base = bases[i / 8u] * r;
-        let turned = select(base, base.yx, (i & 4u) != 0u);
-        let signs = vec2<f32>(select(1.0, -1.0, (i & 1u) != 0u), select(1.0, -1.0, (i & 2u) != 0u));
-        let p = coord + vec2<i32>(round(turned) * signs);
-        var c = 0.0;
-        if wet { c = wet_outline(p, mode_flags); } else { c = stroke_outline(p, mode_flags); }
-        outside += 1.0 - smoothstep(0.5 * centre, centre, c);
-    }
-    return min(outside / 12.0, 1.0);
+fn ring_color(color: vec3<f32>, ring: f32) -> vec3<f32> {
+    return color * mix(vec3<f32>(1.0), clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 0.9 * ring);
 }
 
 fn quantize_native_color(raw_val: vec4<f32>) -> vec4<f32> {
@@ -390,12 +379,13 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if slot < 0 || aslot < 0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
-        let h_raw = read_wet_amount(u32(aslot), local_u.x & 63u, local_u.y & 63u);
+        let h_raw = read_field(u32(aslot), local_u.x & 63u, local_u.y & 63u);
         if h_raw <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
         let ordered = (mode_flags & RESOLVE_ORDERED) != 0u;
-        let load = select(1.0, params.alpha_threshold_grain_lod.z, ordered);
+        let edged = (mode_flags & RESOLVE_WET_EDGE) != 0u;
+        let load = select(1.0, params.alpha_threshold_grain_lod.z, ordered || edged);
         let pooled = select(h_raw, pool_ordered(h_raw * load, params.grain_edge.y) / load, ordered);
         let extra = max(pooled, 1.0);
         var a = pooled / extra;
@@ -414,21 +404,19 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
             return untouched_value(base, mode_flags, convert_mode);
         }
         var work = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
-        let coverage_scale = clamp(a * extra / max(h_raw, 1e-5), 0.0, 1.0);
-        if ordered {
-            work = add_coat(work, h_raw * load, a * extra * load, mode_flags);
+        var shown = a * extra;
+        var opacity = params.constant_color.a;
+        var ring = 0.0;
+        if edged {
+            ring = edge_ring(local_u);
+            shown = ring_coverage(shown * opacity, ring);
+            opacity = 1.0;
         }
-        if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
-            let band = a * edge_profile(coord, mode_flags, true, apply_alpha_threshold(h_raw, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u));
-            let gain = select(params.grain_edge.y, 0.0, (mode_flags & RESOLVE_WET_HOLDS_ALPHA) != 0u);
-            let added_alpha = gain * band * (1.0 - work.a) * 0.45;
-            let work_a = clamp(work.a + added_alpha, 0.0, 1.0);
-            let darken = clamp((params.grain_edge.y * 0.18 + params.grain_edge.z * 0.62) * band, 0.0, 0.8);
-            var work_rgb = select(vec3<f32>(0.0), work.rgb / work.a, work.a > 1e-6);
-            work_rgb = mix(work_rgb, work_rgb * (1.0 - darken), band);
-            work = vec4<f32>(work_rgb * work_a, work_a);
+        if ordered || edged {
+            work = add_coat(work, h_raw * load, shown * load, mode_flags);
         }
-        let blend_t = clamp(coverage_scale * params.constant_color.a * selected, 0.0, 1.0);
+        let coverage_scale = clamp(shown / max(h_raw, 1e-5), 0.0, 1.0);
+        let blend_t = clamp(coverage_scale * opacity * selected, 0.0, 1.0);
         if blend_t <= 0.0 && burn_w <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
@@ -439,6 +427,9 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         *touched = true;
         var out_lin = mix(base, work, blend_t);
+        if edged && out_lin.a > 1e-6 {
+            out_lin = vec4<f32>(ring_color(out_lin.rgb / out_lin.a, ring * shown * selected) * out_lin.a, out_lin.a);
+        }
         if burn_w > 0.0 {
             let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
             let burnt = apply_burnt_edge(
@@ -463,15 +454,13 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     }
 
     var pigment = resolve_pigment(raw);
-    if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
-        let band = a * edge_profile(coord, mode_flags, false, apply_alpha_threshold(raw.a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u));
-        let added_alpha = params.grain_edge.y * band * (1.0 - a) * 0.45;
-        a = clamp(a + added_alpha, 0.0, 1.0);
-        let darken = clamp((params.grain_edge.y * 0.18 + params.grain_edge.z * 0.62) * band, 0.0, 0.8);
-        pigment = mix(pigment, pigment * (1.0 - darken), band);
+    a *= params.constant_color.a;
+    if (mode_flags & RESOLVE_WET_EDGE) != 0u {
+        let ring = edge_ring(local_u);
+        a = ring_coverage(a, ring);
+        pigment = ring_color(pigment, ring);
     }
-
-    let a_eff = clamp(a * params.constant_color.a * brush_selection_at(world), 0.0, 1.0);
+    let a_eff = clamp(a * brush_selection_at(world), 0.0, 1.0);
     if a_eff <= 0.0 {
         return untouched_value(base, mode_flags, convert_mode);
     }

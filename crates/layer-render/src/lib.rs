@@ -487,6 +487,10 @@ impl DabStyle {
         if eff_spacing >= 0.08 { 1 } else { 3.min(MAX_WET_STAMP_PLOTS / self.copies()) }
     }
 
+    pub fn ink_bounds(&self, known: impl Fn(&AssetId) -> Option<TipBounds>) -> std::sync::Arc<[TipBounds]> {
+        if stamp_wet_edge(self, true) { Default::default() } else { TipBounds::of_tip(&self.tip, known) }
+    }
+
     fn tip_reach(&self, dab: &Dab, display_shift: u32) -> Option<[f32; 2]> {
         let layer = ((dab.previous[3].max(0.0) + 0.5) as usize).min(self.tip_bounds.len().saturating_sub(1));
         let Some(bounds) = self.tip_bounds.get(layer).filter(|_| !dab.is_second_tip()) else { return Some([1.0; 2]) };
@@ -865,18 +869,23 @@ pub struct StampStepPlan {
 }
 
 pub fn stamp_second_style(style: &DabStyle, second: &layer_core::BrushSecondTip) -> DabStyle {
+    stamp_field_style(style, second.tip.clone(), style.rendering.anti_aliasing)
+}
+
+fn stamp_field_style(style: &DabStyle, tip: BrushTip, anti_aliasing: bool) -> DabStyle {
     DabStyle {
         mode: DabMode::Paint,
         blend_space: layer_core::BlendSpace::Linear,
-        tip: second.tip.clone(),
+        tip,
         opacity: 1.0,
         alpha_locked: false,
         grain: None,
         rendering: layer_core::BrushRendering {
             accumulation: layer_core::BrushAccumulation::Max,
-            anti_aliasing: style.rendering.anti_aliasing,
+            anti_aliasing,
             ..Default::default()
         },
+        wet_mix: BrushWetMix::default(),
         selection: None,
         ..style.clone()
     }
@@ -884,6 +893,28 @@ pub fn stamp_second_style(style: &DabStyle, second: &layer_core::BrushSecondTip)
 
 pub fn stamp_second_hit(hit: &Dab) -> Dab {
     Dab { color_rgba_linear: [0.0, 0.0, 0.0, 1.0], ..*hit }
+}
+
+pub fn stamp_wet_edge(style: &DabStyle, is_mask: bool) -> bool {
+    style.rendering.wet_edge > 0.0
+        && style.is_stamp()
+        && !style.ordered_stamp
+        && (is_mask || !style.stamp_wet_mix() || style.wet_mix.lays_paint())
+}
+
+pub fn stamp_depth_style(style: &DabStyle) -> DabStyle {
+    stamp_field_style(style, style.tip.clone(), true)
+}
+
+pub fn stamp_depth_dab(style: &DabStyle, dab: &Dab, is_mask: bool) -> Option<Dab> {
+    let dab = stamp_hairline(*dab, style, 0);
+    let paint_left = if is_mask || !style.stamp_wet_mix() { 1.0 } else { (dab.material[2] / style.wet_mix.charge).clamp(1e-6, 1.0) };
+    (!dab.is_second_tip() && stamp_dab_is_fed(style.rendering.accumulation, &dab)).then(|| Dab {
+        color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
+        flow: paint_left.powf(2.0 / 3.0),
+        hardness: if style.tip == BrushTip::AnalyticEllipse { dab.hardness.min(0.75) } else { dab.hardness },
+        ..dab
+    })
 }
 
 pub type PixelBox = (u32, u32, u32, u32);
@@ -1016,6 +1047,16 @@ pub fn stamp_step_plan(
     batch: &DabBatch, slice: &[Dab], extent: [u32; 2], exchanged: u32,
     resume: Option<(u32, StampCursor)>, max_work: u64, max_pairs: u64,
 ) -> StampStepPlan {
+    let passes = 1 + u64::from(stamp_wet_edge(&batch.style, batch.target.is_coverage()));
+    let mut plan = stamp_pass_plan(batch, slice, extent, exchanged, resume, max_work / passes, max_pairs / passes);
+    plan.cost = StampStepCost { pairs: plan.cost.pairs * passes, work: plan.cost.work * passes };
+    plan
+}
+
+fn stamp_pass_plan(
+    batch: &DabBatch, slice: &[Dab], extent: [u32; 2], exchanged: u32,
+    resume: Option<(u32, StampCursor)>, max_work: u64, max_pairs: u64,
+) -> StampStepPlan {
     let (style, is_mask) = (&batch.style, batch.target.is_coverage());
     let second = stamp_second_field(style, is_mask).map(|s| stamp_second_style(style, s));
     let bounds_of = |dabs: &[Dab]| -> Vec<_> { dabs.iter().map(|d| stamp_step_bounds(style, second.as_ref(), d, extent)).collect() };
@@ -1095,15 +1136,6 @@ pub fn paint_work(
         }
     }
     cells
-}
-
-pub fn stamp_edge_radius(style: &DabStyle) -> u32 {
-    let r = style.rendering;
-    if !style.ordered_stamp && (r.wet_edge > 0.0 || r.burnt_edge > 0.0) {
-        r.edge_width.clamp(1.0, 16.0).ceil() as u32
-    } else {
-        0
-    }
 }
 
 pub fn stamp_dab_flow_cap(rule: layer_core::BrushAccumulation, dab: &Dab) -> (f32, f32) {
@@ -1349,8 +1381,7 @@ pub fn stamp_reduced_plan_kind(
         BrushAccumulation::Flow | BrushAccumulation::Uniform | BrushAccumulation::Max
     ) || !style.rendering.anti_aliasing
         || style.rendering.alpha_threshold > 0.0
-        || style.rendering.wet_edge > 0.0
-        || style.rendering.burnt_edge > 0.0
+        || stamp_wet_edge(style, is_mask)
         || per_dab_blend
         || style.ordered_stamp
         || stamp_second_field(style, is_mask).is_some()
@@ -1415,7 +1446,6 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
     pad: u32,
 ) {
     let rule = style.rendering.accumulation;
-    let halo = stamp_edge_radius(style).max(pad);
     let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
     let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
     let tile = layer_core::raster::TILE_SIZE;
@@ -1447,10 +1477,10 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
                     }
                     let smax_x = (smin_x + STAMP_SLOT_SIDE).min(extent[0]);
                     let smax_y = (smin_y + STAMP_SLOT_SIDE).min(extent[1]);
-                    let ex0 = smin_x.saturating_sub(halo);
-                    let ey0 = smin_y.saturating_sub(halo);
-                    let ex1 = smax_x.saturating_add(halo).min(extent[0]);
-                    let ey1 = smax_y.saturating_add(halo).min(extent[1]);
+                    let ex0 = smin_x.saturating_sub(pad);
+                    let ey0 = smin_y.saturating_sub(pad);
+                    let ex1 = smax_x.saturating_add(pad).min(extent[0]);
+                    let ey1 = smax_y.saturating_add(pad).min(extent[1]);
                     for py in (ey0 / tile)..ey1.div_ceil(tile) {
                         for px in (ex0 / tile)..ex1.div_ceil(tile) {
                             pages.insert([px, py]);

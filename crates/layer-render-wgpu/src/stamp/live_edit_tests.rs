@@ -867,7 +867,8 @@ fn live_edit_failures_undo_redo_and_save_reopen_parity() {
     let stroke_points = [[180.0, 210.0], [280.0, 250.0], [380.0, 230.0]];
     let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
     let brush_a = dry_brush(30.0, 0.8, 0.9);
-    let brush_b = dry_brush(66.0, 0.55, 0.95);
+    let mut brush_b = dry_brush(66.0, 0.55, 0.95);
+    brush_b.rendering.wet_edge = 0.5;
     let ref_b = reference_tiles(&base_doc, target, brush_b.clone(), &stroke_points, 700, None);
 
     let (mut producer, mut engine) = make_engine(base_doc);
@@ -2362,9 +2363,6 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
         edge_a.wet_mix = layer_core::BrushWetMix { pull: 0.3, ..Default::default() };
         edge_a.rendering.accumulation = BrushAccumulation::Flow;
         edge_a.rendering.wet_edge = 0.8;
-        edge_a.rendering.burnt_edge = 0.8;
-        edge_a.rendering.edge_width = 4.0;
-        edge_a.rendering.edge_after_stroke = true;
         let mut edge_b = edge_a.clone();
         edge_b.diameter = 256.0;
 
@@ -2386,7 +2384,7 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
         assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(edge_b)), LiveEditSubmitResult::Accepted);
         let _ = drive_until_settled(&mut e, now);
         let settled_disp = display_bytes(&e, &mut pres, extent);
-        assert_display_eq(&preview_disp, &settled_disp, "edge_after_stroke rim must match between completed preview and settled");
+        assert_display_eq(&preview_disp, &settled_disp, "the wet edge must match between completed preview and settled");
     }
 
     let (ground_doc, ground_target) = multi_color_ground(extent);

@@ -170,8 +170,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   brush paints with its first tip alone and only Off is usable. Off dims the
   well and rows and keeps every value. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.
-- **Edges and pressure.** Wet edge and Burnt edge (Blending) appear on stamps
-  that draw their edges after the stroke (`rendering.edge_after_stroke`);
+- **Edges and pressure.** Wet edge (Blending) appears on stamps that lay paint.
+  Its stored key is `wet_edge_strength`; brushes imported from Procreate keep
+  `wet_edge` and `burnt_edge`, which follow Procreate's curves, and show both.
   Pressure smoothing appears on brushes using the ordered input filter.
 - **Color mixing.** Mixing offers a four-button icon radio bar — Pigment
   (Kubelka–Munk), Oklab, Linear light and Gamma-encoded RGB — with each button's

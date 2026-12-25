@@ -215,6 +215,32 @@ fn a_stroke_along_the_axis_lays_what_one_stroke_lays() {
 }
 
 #[test]
+fn a_mirrored_wet_edge_rims_each_arm_and_none_where_they_meet() {
+    let draws = |preset, guided: bool, wet_edge: f32, events: &[PenEvent]| {
+        let mut canvas = canvas(false);
+        set_guide(&mut canvas, guided.then(|| guide(SymmetryMode::Mirror, 2)));
+        let mut brush = plain(preset, 60.);
+        (brush.opacity, brush.rendering.wet_edge) = (0.5, wet_edge);
+        painted(&mut canvas, brush, events)
+    };
+    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::Chisel] {
+        let arm = wave(1, [100., 150.], [170., 350.]);
+        let [plain, alone] = [0., 1.].map(|wet_edge| draws(preset, false, wet_edge, &arm));
+        assert!(patches_apart(&plain, &alone, 2, 10., |x, y| [x, y]).0 > 100, "{preset:?}: the edge shows");
+        let found = patches_apart(&draws(preset, true, 1., &arm), &alone, 2, 3., |x, y| [x.min(511 - x), y]);
+        assert_eq!(found.0, 0, "{preset:?}: each arm has the edge of one stroke: {found:?}");
+
+        let darkest = |guided, length: f32| {
+            let across = stroke(1, 60, |t| ([120. + length * t, 256.], 1.));
+            let [plain, edged] = [0., 1.].map(|wet_edge| draws(preset, guided, wet_edge, &across));
+            (300..380).map(|x| (256 * 512 + x) * 4 + 3).map(|alpha| edged[alpha].abs_diff(plain[alpha])).max().unwrap()
+        };
+        let [end, joined, unbroken] = [(false, 200.), (true, 200.), (false, 320.)].map(|(guided, length)| darkest(guided, length));
+        assert!(joined <= unbroken + 1 && end > unbroken + 20, "{preset:?}: inside the other arm {joined}, in one long stroke {unbroken}, at a bare end {end}");
+    }
+}
+
+#[test]
 fn sixteen_copies_pull_paint_across_the_center() {
     let mut canvas = canvas_of([2048; 2], false);
     set_guide(&mut canvas, Some(guide_at(1024., SymmetryMode::Mirror, 16)));

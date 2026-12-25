@@ -330,13 +330,10 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
 }
 
 #[test]
-fn tapered_stamp_with_wet_and_burnt_edges_matches_whole_stroke_and_replay() {
+fn tapered_stamp_with_a_wet_edge_matches_whole_stroke_and_replay() {
     let extent = [1024u32, 512];
     let events = stroke(100, 180, |t| ([80. + 860. * t, 256. + 30. * (t * std::f32::consts::TAU).sin()], 0.85));
-    for (accumulation, edge_after_stroke) in [
-        (layer_core::BrushAccumulation::Flow, false),
-        (layer_core::BrushAccumulation::Uniform, true),
-    ] {
+    for accumulation in [layer_core::BrushAccumulation::Flow, layer_core::BrushAccumulation::Uniform] {
         let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
         assert!(brush.is_stamp());
         brush.diameter = 48.;
@@ -344,8 +341,6 @@ fn tapered_stamp_with_wet_and_burnt_edges_matches_whole_stroke_and_replay() {
         brush.stabilization.strength = 0.;
         brush.rendering.accumulation = accumulation;
         brush.rendering.wet_edge = 0.6;
-        brush.rendering.burnt_edge = 0.35;
-        brush.rendering.edge_after_stroke = edge_after_stroke;
         brush.color_rgba_linear = [0.2, 0.45, 0.75, 1.];
         brush.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [3., 3.], ..Default::default() };
         assert!(layer_engine::can_taper(&brush));
@@ -384,15 +379,14 @@ fn tapered_stamp_with_wet_and_burnt_edges_matches_whole_stroke_and_replay() {
 
         let mut plain = brush.clone();
         plain.rendering.wet_edge = 0.;
-        plain.rendering.burnt_edge = 0.;
         let (no_edge, _) = run(plain, events.len(), false);
         let (whole, _) = run(brush.clone(), events.len(), false);
         let (live, saw_mid) = run(brush.clone(), 4, false);
         let (replayed, _) = run(brush, 4, true);
-        assert!(saw_mid, "{accumulation:?}/{edge_after_stroke}: taper must hold a live preview slice mid-stroke");
-        assert!(whole != no_edge, "{accumulation:?}/{edge_after_stroke}: wet_edge + burnt_edge must visibly affect resolved pixels");
-        assert!(live == replayed, "{accumulation:?}/{edge_after_stroke}: live stamp edge taper matches unconsumed-suffix replay");
-        assert!(live == whole, "{accumulation:?}/{edge_after_stroke}: sliced live stamp edge taper has no slice boundary seam vs whole stroke");
+        assert!(saw_mid, "{accumulation:?}: taper must hold a live preview slice mid-stroke");
+        assert!(whole != no_edge, "{accumulation:?}: the wet edge must change the stroke");
+        assert!(live == replayed, "{accumulation:?}: live stamp edge taper matches unconsumed-suffix replay");
+        assert!(live == whole, "{accumulation:?}: sliced live stamp edge taper has no slice boundary seam vs whole stroke");
     }
 }
 

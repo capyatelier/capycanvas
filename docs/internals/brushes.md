@@ -404,6 +404,24 @@ the first tip's first image, or the rough blob
 (`tool_settings::borrow_second_tip_image`), so choosing a mode changes nothing
 else.
 
+## Wet edge
+
+`BrushRendering::wet_edge` pools paint along the outline of a stamp stroke and
+leaves its middle alone. While it is above 0, the stroke keeps a second scalar
+field, the edge depth: the largest value over its stamps of how far a pixel lies
+inside the tip. A round tip measures the distance to its rim; an image tip reads
+its 8 × 8 mip, so paper grain and holes in the tip count as inside. A mixing
+brush that runs out of paint counts as further inside, so its edge fades with
+the paint it has left (`ACCUM_EDGE_DEPTH` in `accum_scalar.wgsl`). When the
+stroke resolves, shallow pixels gain coverage and a deeper color of the same hue
+(`edge_ring` in `resolve.wgsl`). The largest value doesn't depend on the order
+or number of frames, so painting, undo and Edit last stroke give the same edge.
+`layer_render::stamp_wet_edge` decides which strokes have one: contact brushes,
+and mixing brushes that lay no paint, have none.
+
+Brushes imported from Procreate use Procreate's own wet and burnt edge curves
+instead (`pool_ordered` and `ordered_burn`) and store no depth.
+
 ## Feedback and replay
 
 The engine can draw temporary predicted contacts to reduce the apparent gap

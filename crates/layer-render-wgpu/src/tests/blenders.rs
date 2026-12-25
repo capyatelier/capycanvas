@@ -284,23 +284,6 @@ fn dither_selection_weights_samples_without_mixing_or_crossing_excluded_paint() 
     }
 }
 
-#[test]
-fn dither_poststroke_edges_decode_exposure_without_darkening_the_interior() {
-    let mut canvas = canvas();
-    canvas.fill(canvas.base, [0.6, 0.5, 0.4, 1.]);
-    let before = canvas.composite();
-    let mut brush = brush(P::DitherBlender, 48.);
-    brush.blender.cell_size = 1.;
-    brush.rendering.edge_after_stroke = true;
-    brush.rendering.burnt_edge = 1.;
-    brush.rendering.edge_width = 4.;
-    let dabs: Vec<_> = contacts(&brush, &line([8., 64.], [120., 64.])).into_iter().cycle().take(1000).collect();
-    canvas.stroke(100, &brush, &dabs, 6, false);
-    let after = canvas.composite();
-    assert_eq!(pixel(&after, 64, 64), pixel(&before, 64, 64), "the center is not an edge");
-    assert!(after.iter().zip(&before).any(|(a, b)| a[0] < b[0] - 0.01), "the requested burnt edge is visible");
-}
-
 fn canvas() -> Canvas {
     Canvas::new(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None)
 }

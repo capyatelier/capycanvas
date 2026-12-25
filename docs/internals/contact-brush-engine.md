@@ -281,7 +281,7 @@ Changing pigment colors, selections and locked alpha retain ordered deposition.
 Full-opacity normal beveled blocks skip contact evaluation when the stored
 pixel exactly equals their final stroke result. This comparison has no tolerance
 and changes neither contact eligibility nor partial pigment transfer. Ellipse,
-partial-opacity, coverage and after-stroke edge passes retain their evaluation.
+partial-opacity and coverage passes retain their evaluation.
 Read/write destinations update only the dirty rectangle. Readonly destinations
 first restore pixels outside that rectangle through a small copy kernel, then
 evaluate contact only inside it. All readonly copies finish in a separate compute

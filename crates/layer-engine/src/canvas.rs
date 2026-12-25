@@ -5787,7 +5787,7 @@ fn pending_rasters(document: &Document) -> impl Iterator<Item = &layer_core::ras
 pub(crate) fn stroke_style(renderer: &impl CanvasRenderer, brush: &BrushSnapshot, tool: StrokeTool) -> DabStyle {
     let mut style = DabStyle::for_brush(brush, tool);
     if style.is_stamp() {
-        style.tip_bounds = layer_render::TipBounds::of_tip(&style.tip, |id| renderer.tip_bounds(id));
+        style.tip_bounds = style.ink_bounds(|id| renderer.tip_bounds(id));
     }
     style
 }
@@ -15586,7 +15586,7 @@ mod tests {
         assert!(crate::is_live_edit_eligible(&airbrush, StrokeTool::Brush, Some(target)));
 
         let mut paintbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
-        paintbrush.rendering.burnt_edge = 1.0;
+        paintbrush.rendering.wet_edge = 1.0;
         let style = DabStyle::for_brush(&paintbrush, StrokeTool::Brush);
         assert!(crate::is_live_edit_eligible(&paintbrush, StrokeTool::Brush, Some(target)));
 
@@ -15605,8 +15605,7 @@ mod tests {
             previous_contact: [0.0; 4],
         };
         let pages = layer_render::stamp_touched_pages(&style, &[dab], [512, 256], 0);
-        assert!(pages.contains(&[0, 0]));
-        assert!(pages.contains(&[1, 0]));
+        assert_eq!(pages.into_iter().collect::<Vec<_>>(), [[0, 0]], "a wet edge stays on the pages its paint touches");
 
         let mut rotated_tip_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
         let analytic_style = DabStyle::for_brush(&rotated_tip_brush, StrokeTool::Brush);

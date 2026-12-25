@@ -414,7 +414,7 @@ fn erasing_is_the_same_in_both_spaces() {
 }
 
 #[test]
-fn edged_contact_brushes_use_deposit_and_contactless_dry_routes_to_stamps() {
+fn contact_brushes_use_deposit_and_contactless_dry_routes_to_stamps() {
     let mut stamp_style = test_style(BrushExecution::Dry);
     stamp_style.rendering.wet_edge = 0.6;
     stamp_style.blend_space = BlendSpace::Perceptual;
@@ -891,40 +891,6 @@ fn engine_generated_smudge_strength_zero_is_noop_and_opacity_bounds_retraces() {
 }
 
 #[test]
-fn dither_sparse_contact_pages_match_rectangular_evaluation() {
-    let mut reference = None;
-    for rectangular in [false, true] {
-        let mut canvas = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [512, 512]);
-        canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([256.; 2], [0.1, 0.6, 0.3, 1.], 10000., 1.));
-        canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([1256., 256.], [0.9, 0.1, 0.05, 1.], 1000., 1.));
-        let before = canvas.composite();
-        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender);
-        brush.blender.cell_size = 1.;
-        brush.diameter = 128.;
-        brush.blender.reach = 0.25;
-        brush.contact = Some(layer_core::BrushContact { edge_roughness: 0.9, ..Default::default() });
-        brush.rendering.edge_after_stroke = rectangular;
-        brush.validate().unwrap();
-        let dabs: Vec<_> = [[260., 258.], [90., 160.], [252., 264.]].into_iter().enumerate().map(|(i, center)| {
-            let mut dab = soft(center, [1.; 4], 90., 0.7);
-            let angle = 0.8 + i as f32 * 0.2;
-            dab.radii = [90., 8.];
-            dab.rotation = [angle.cos(), angle.sin()];
-            dab.previous = [76., 10.2, (-0.6f32).cos(), (-0.6f32).sin()];
-            dab.motion = [150., -100.];
-            dab.contact = [0.73, 0.2, 0.4, 17.];
-            dab.previous_contact = [0.41, 0.7, 0.1, 17.];
-            dab
-        }).collect();
-        canvas.stroke(100, &brush, &dabs, dabs.len(), false);
-        let actual = canvas.composite();
-        assert!(actual.iter().zip(&before).any(|(a, b)| a != b), "the evolving fixture must move paint");
-        if let Some(expected) = &reference { assert_eq!(&actual, expected, "sparse bounds must include every evolving contact"); }
-        else { reference = Some(actual); }
-    }
-}
-
-#[test]
 fn dither_and_uniform_brushes_can_share_a_queued_frame() {
     let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender);
     brush.diameter = 96.;
@@ -933,11 +899,7 @@ fn dither_and_uniform_brushes_can_share_a_queued_frame() {
     let dither = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
     let mut uniform = test_style(BrushExecution::Dry);
     uniform.rendering.accumulation = BrushAccumulation::Uniform;
-    let mut edged = dither.clone();
-    edged.rendering.edge_after_stroke = true;
-    edged.rendering.wet_edge = 0.;
-    edged.rendering.burnt_edge = 0.;
-    let styles = [uniform.clone(), dither.clone(), edged.clone(), uniform, dither, edged];
+    let styles = [uniform.clone(), dither.clone(), uniform, dither];
     let dabs: Vec<_> = (0..styles.len()).map(|i| {
         let mut dab = soft([244. + i as f32 * 6., 64.], [0.1, 0.2, 0.9, 0.4], 48., 0.7);
         dab.motion = [96., 0.];

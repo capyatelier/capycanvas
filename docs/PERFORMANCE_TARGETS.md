@@ -192,6 +192,9 @@ measured on low and mid tiers:
   and Spray Can rates held; Soft Eraser flick p99 27.3 → 35.2 ms from one block.
   Airbrush and Smarden still miss rate and gap. Hard Eraser's held edge stays
   scalloped until it settles or lifts.
+- Live wet edge on stamps (2026-12-25, on `269b50df27`; TB336FU standing in for
+  the TCL, 300 px): hard round with a 40% edge 48.5 → 81.7 fresh/s, pen lag p95
+  117 → 44 ms; Tea Gouache Wash 72.7 → 72.8 fresh/s, 42 → 48 ms.
 - Blenders on mixing stamps (2026-12-25, `a69ff71e91` → `b283c4e150`; TB336FU
   standing in for the TCL, 300 px fresh/s): Wet Blender 31.1 → 70.6, Color Mixer
   38.1 → 70.7, Split Pickup 51.2 → 73.7. Worst median gap p99 86.8 → 27.2 ms.

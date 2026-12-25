@@ -20,7 +20,8 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 25] = [
+const STAMPS: [DefaultBrushPreset; 26] = [
+    DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::Sumi,
     DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::FlicksFlecks,
@@ -73,7 +74,8 @@ const DRY: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::PastelPencil,
 ];
 
-const INK: [DefaultBrushPreset; 18] = [
+const INK: [DefaultBrushPreset; 19] = [
+    DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FineDaggerAirbrush,
@@ -415,10 +417,9 @@ fn round_and_blunt_ends_follow_their_profiles_over_the_last_width() {
 }
 
 #[test]
-fn stamp_brushes_with_wet_or_burnt_edges_still_taper() {
+fn stamp_brushes_with_a_wet_edge_still_taper() {
     let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
     brush.rendering.wet_edge = 0.4;
-    brush.rendering.burnt_edge = 0.25;
     brush.taper = taper(TaperMode::Proportional, [0.25, 0.25]);
     assert!(super::can_taper(&brush));
     assert!(!super::can_taper(&layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash)));

@@ -2,8 +2,8 @@
 //! beside its label, constraints and visibility so native hosts never guess.
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
-use std::sync::Arc;
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondColorSource, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
+use std::{collections::BTreeMap, sync::Arc};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, DefaultBrushPreset, LiquifyMode, MAX_BRUSH_DIAMETER, SecondColorSource, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -306,7 +306,7 @@ impl Definition {
             | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
             "timed_emission" => supports_timed_emission(brush),
             "flow@random" | "opacity@random" => brush.execution != BrushExecution::Watercolor,
-            "wet_edge" | "burnt_edge" => edged_stamp(brush),
+            "wet_edge" | "burnt_edge" => imported_stamp(brush),
             "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
             "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
             "paint" | "dilution" => brush.execution != BrushExecution::Smudge,
@@ -569,8 +569,27 @@ fn textured(brush: &BrushSnapshot) -> bool {
     brush.is_stamp() && brush.grain.is_some()
 }
 
-fn edged_stamp(brush: &BrushSnapshot) -> bool {
-    brush.is_stamp() && (brush.rendering.edge_after_stroke || brush.stabilization.filter == layer_core::InputFilter::Ordered)
+fn imported_stamp(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && brush.stabilization.filter == layer_core::InputFilter::Ordered
+}
+
+fn own_stamp(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && !imported_stamp(brush)
+}
+
+pub(crate) fn read_old_stamp_edges(preset: DefaultBrushPreset, brush: &BrushSnapshot, values: &mut BTreeMap<String, f32>) {
+    let imported = imported_stamp(brush) || values.get("input_filter") == Some(&1.0);
+    if !brush.is_stamp() || imported || !["wet_edge", "burnt_edge"].iter().any(|key| values.contains_key(*key)) { return; }
+    let built_in = match preset {
+        DefaultBrushPreset::TeaGouacheWash => [0.95, 0.95],
+        DefaultBrushPreset::CoffeeGouacheWash => [0.66, 0.72],
+        _ => [0.0; 2],
+    };
+    let darkness = |[wet, burnt]: [f32; 2]| 0.18 * wet + 0.62 * burnt;
+    let mut take = |key: &str, built_in: f32| values.remove(key).filter(|value| (0.0..=1.0).contains(value)).unwrap_or(built_in);
+    let saved = darkness([take("wet_edge", built_in[0]), take("burnt_edge", built_in[1])]);
+    let scale = if darkness(built_in) > 0.0 { layer_core::default_brush(preset).rendering.wet_edge / darkness(built_in) } else { 0.1 };
+    values.entry("wet_edge_strength".into()).or_insert((saved * scale).min(1.0));
 }
 
 const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBlendMode::Multiply, BrushBlendMode::Screen,
@@ -1744,12 +1763,14 @@ pub(crate) fn supports(brush: &BrushSnapshot, id: &str) -> bool {
 }
 
 const TAPER_START: &str = "taper_start";
+const WET_EDGE: &str = "wet_edge";
 const TAPER_END: &str = "taper_end";
 
 pub(crate) fn row(id: &str) -> &str {
     match id {
         "taper_start_widths" | "taper_start_share" => TAPER_START,
         "taper_end_widths" | "taper_end_share" => TAPER_END,
+        "wet_edge_strength" => WET_EDGE,
         id => id,
     }
 }
@@ -1809,6 +1830,7 @@ pub(crate) fn stored<'a>(id: &'a str, brush: &BrushSnapshot) -> &'a str {
     match id {
         TAPER_START => if proportional { "taper_start_share" } else { "taper_start_widths" },
         TAPER_END => if proportional { "taper_end_share" } else { "taper_end_widths" },
+        WET_EDGE if own_stamp(brush) => "wet_edge_strength",
         id => id,
     }
 }
@@ -1861,9 +1883,11 @@ const DEFINITIONS: &[Definition] = &[
     Definition::custom("opacity@random", MessageId::BRUSH_SETTINGS_OPACITY_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
         |b| variation(b, "opacity@random"), |b, v| set_variation(b, "opacity@random", v)).editor().neutral(0.0),
     Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
-        |b| (b.execution == BrushExecution::Watercolor || edged_stamp(b)).then_some(&mut b.rendering.wet_edge)).editor(),
+        |b| (b.execution == BrushExecution::Watercolor || imported_stamp(b)).then_some(&mut b.rendering.wet_edge)).editor(),
+    Definition::field("wet_edge_strength", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
+        |b| own_stamp(b).then_some(&mut b.rendering.wet_edge)).editor(),
     Definition::field("burnt_edge", MessageId::TOOL_SETTING_BURNT_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
-        |b| edged_stamp(b).then_some(&mut b.rendering.burnt_edge)).editor(),
+        |b| imported_stamp(b).then_some(&mut b.rendering.burnt_edge)).editor(),
     Definition::field("hardness", MessageId::TOOL_SETTING_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.hardness)),
     Definition::custom(
         "roundness",
@@ -2500,7 +2524,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 52);
+        assert_eq!(tapering, 54);
     }
 
     #[test]
@@ -2747,7 +2771,6 @@ mod tests {
         let keys = [
             "pressure_smoothing",
             "spacing_offset_px",
-            "wet_edge",
             "burnt_edge",
         ];
         for key in keys {
@@ -2758,7 +2781,11 @@ mod tests {
         }
         let wash = default_brush(DefaultBrushPreset::TeaGouacheWash);
         let wash_rows: Vec<_> = controls(DefaultBrushPreset::TeaGouacheWash as u32, &wash, &english).into_iter().map(|c| c.id).collect();
-        assert!(wash_rows.contains(&"wet_edge") && wash_rows.contains(&"burnt_edge"), "stamps that draw their edges show both edge rows");
+        assert!([&shown, &wash_rows].iter().all(|rows| rows.contains(&"wet_edge") && !rows.contains(&"burnt_edge")), "stamps have one edge");
+        assert_eq!(edit(&stamp, "wet_edge", 0.5, &english).unwrap().rendering.wet_edge, 0.5);
+        for unedged in [DefaultBrushPreset::Smudge, DefaultBrushPreset::Pencil, DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::FloodedReedPen] {
+            assert!(!controls(unedged as u32, &default_brush(unedged), &english).iter().any(|c| c.id == "wet_edge"), "{unedged:?}");
+        }
         let mut ordered = stamp.clone();
         ordered.stabilization.filter = layer_core::InputFilter::Ordered;
         let imported_rows: Vec<_> = controls(stamp_id, &ordered, &english).into_iter().map(|c| c.id).collect();
@@ -2768,6 +2795,7 @@ mod tests {
         let settings: std::collections::BTreeMap<String, f32> = [
             ("pressure_smoothing", 0.25),
             ("spacing_offset_px", 0.5),
+            ("input_filter", 1.0),
             ("wet_edge", 0.6),
             ("burnt_edge", 0.35),
         ]
@@ -2799,6 +2827,45 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn old_wet_and_burnt_edges_open_as_the_strength_that_looks_closest() {
+        let english = Localizer::shared(UiLanguage::English);
+        let [tea, coffee, paint, watercolor] = [DefaultBrushPreset::TeaGouacheWash, DefaultBrushPreset::CoffeeGouacheWash,
+            DefaultBrushPreset::Paintbrush, DefaultBrushPreset::WatercolorWash];
+        for (preset, saved, strength) in [
+            (tea, serde_json::json!({"wet_edge": 0.95, "burnt_edge": 0.95}), 0.4),
+            (tea, serde_json::json!({"burnt_edge": 0.0, "edge_width": 9.0, "edge_after_stroke": 1.0}), 0.09),
+            (tea, serde_json::json!({"wet_edge": 0.0, "burnt_edge": 0.0}), 0.0),
+            (coffee, serde_json::json!({"wet_edge": 0.66}), 0.2),
+            (coffee, serde_json::json!({"wet_edge": 1.0, "burnt_edge": 1.0}), 0.283),
+            (paint, serde_json::json!({"wet_edge": 1.0, "burnt_edge": 1.0}), 0.08),
+            (paint, serde_json::json!({"wet_edge": 5.0, "burnt_edge": 0.5}), 0.031),
+        ] {
+            let own = crate::tools::OWN_BRUSH_FIRST;
+            let workspace = serde_json::json!({"tools": {
+                "overrides": {(preset as u32).to_string(): saved},
+                "brushes": {own.to_string(): {"base": preset as u32, "name": "Mine", "settings": saved}},
+            }});
+            let tools = crate::EditingState::restore(&workspace.to_string(), &english).tools;
+            let file = serde_json::json!({"format": "capy.brushes", "version": 1, "kind": "pack", "brushes": [
+                {"uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{preset:?}"), "name": "Mine", "settings": saved},
+            ]});
+            let pack = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap()).unwrap();
+            let opened = [tools.brush(preset as u32).unwrap(), tools.brush(own).unwrap(), pack.brushes[0].to_snapshot().unwrap()];
+            for brush in opened {
+                let edges = brush.rendering;
+                assert!((edges.wet_edge - strength).abs() < 1e-3 && edges.burnt_edge == 0.0, "{preset:?} {saved}: {edges:?}");
+            }
+        }
+        let kept = serde_json::json!({"tools": {"overrides": {
+            (paint as u32).to_string(): {"input_filter": 1.0, "wet_edge": 0.6, "burnt_edge": 0.35},
+            (watercolor as u32).to_string(): {"wet_edge": 0.7},
+        }}});
+        let tools = crate::EditingState::restore(&kept.to_string(), &english).tools;
+        let edges = |preset| { let edges = tools.brush(preset as u32).unwrap().rendering; [edges.wet_edge, edges.burnt_edge] };
+        assert_eq!([edges(paint), edges(watercolor)], [[0.6, 0.35], [0.7, default_brush(watercolor).rendering.burnt_edge]]);
     }
 
     #[test]

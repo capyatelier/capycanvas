@@ -941,16 +941,10 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 fn contact_touched_pages(
-    style: &DabStyle,
     dabs: &[Dab],
     extent: [u32; 2],
 ) -> std::collections::BTreeSet<[u32; 2]> {
     let mut pages = std::collections::BTreeSet::new();
-    let edge = if style.rendering.edge_after_stroke {
-        layer_render::stamp_edge_radius(style) as f32
-    } else {
-        0.0
-    };
     let tile = TILE_SIZE;
     for dab in dabs {
         if dab.is_second_tip() {
@@ -960,10 +954,10 @@ fn contact_touched_pages(
         if b.is_empty() {
             continue;
         }
-        let min_x = (b.min.x - edge).floor().max(0.0) as u32;
-        let min_y = (b.min.y - edge).floor().max(0.0) as u32;
-        let max_x = ((b.max.x + edge).ceil().max(0.0) as u32).min(extent[0]);
-        let max_y = ((b.max.y + edge).ceil().max(0.0) as u32).min(extent[1]);
+        let min_x = b.min.x.floor().max(0.0) as u32;
+        let min_y = b.min.y.floor().max(0.0) as u32;
+        let max_x = (b.max.x.ceil().max(0.0) as u32).min(extent[0]);
+        let max_y = (b.max.y.ceil().max(0.0) as u32).min(extent[1]);
         if min_x >= max_x || min_y >= max_y {
             continue;
         }
@@ -1003,7 +997,7 @@ pub(crate) fn admit_live_replacement_with_capacity(
         let pad = layer_render::stamp_conservative_reduced_pad(style, editable.target.is_coverage());
         stamp_touched_pages(style, dabs, extent, pad)
     } else {
-        contact_touched_pages(style, dabs, extent)
+        contact_touched_pages(dabs, extent)
     };
     let bytes_per_pixel: u64 = if editable.target.is_coverage() { 4 } else { 8 };
     let capture_bytes = (pages.len() as u64)

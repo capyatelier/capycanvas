@@ -102,7 +102,7 @@ const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> preview_buf: array<vec2<u32>>;
-fn read_stroke_alpha(slot: u32, lx: u32, ly: u32) -> f32 {
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
     let idx = (slot & PREVIEW_SLOT_MASK) * 1024u + ly * 16u + (lx >> 2u);
     var q: vec2<u32>;
     if (slot & PREVIEW_SLOT_BIT) != 0u {
@@ -110,9 +110,10 @@ fn read_stroke_alpha(slot: u32, lx: u32, ly: u32) -> f32 {
     } else {
         q = stroke_buf[idx];
     }
-    let pair = select(q.x, q.y, (lx & 2u) != 0u);
-    let vals = unpack2x16unorm(pair);
-    return select(vals.x, vals.y, (lx & 1u) != 0u);
+    return select(q.x, q.y, (lx & 2u) != 0u);
+}
+fn read_stroke_alpha(slot: u32, lx: u32, ly: u32) -> f32 {
+    return read_field(slot, lx, ly);
 }
 fn read_stroke_alpha_2x2(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     let base = (slot & PREVIEW_SLOT_MASK) * 1024u + ly * 16u + (lx >> 2u);
@@ -139,9 +140,6 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
 }
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return params.constant_color.rgb;
-}
-fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
-    return 0.0;
 }
 "#;
 
@@ -173,9 +171,6 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
 }
-fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
-    return 0.0;
-}
 "#;
 
 const RESOLVE_COLOR_HDR16_IO: &str = r#"
@@ -206,12 +201,6 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
 }
-fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
-    let q = preview_buf[slot * 1024u + ly * 16u + (lx >> 2u)];
-    let word = select(q.x, q.y, (lx & 2u) != 0u);
-    let pair = unpack2x16unorm(word);
-    return select(pair.x, pair.y, (lx & 1u) != 0u);
-}
 "#;
 
 const RESOLVE_COLOR_F32_IO: &str = r#"
@@ -235,13 +224,6 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
 }
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
-}
-fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
-    let q = preview_buf[slot * 512u + ly * 8u + (lx >> 3u)];
-    let k = (lx >> 1u) & 3u;
-    let word = select(select(q.x, q.y, k == 1u), select(q.z, q.w, k == 3u), k >= 2u);
-    let pair = unpack2x16unorm(word);
-    return select(pair.x, pair.y, (lx & 1u) != 0u);
 }
 "#;
 
@@ -279,28 +261,15 @@ const RESOLVE_FULL_SAMPLE: &str = concat!(
 "#
 );
 
-const SECOND_READ_SCALAR: &str = r#"
-fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
-    let idx = (slot & PREVIEW_SLOT_MASK) * 1024u + ly * 16u + (lx >> 2u);
-    var q: vec2<u32>;
-    if (slot & PREVIEW_SLOT_BIT) != 0u {
-        q = preview_buf[idx];
-    } else {
-        q = stroke_buf[idx];
-    }
-    return select(q.x, q.y, (lx & 2u) != 0u);
-}
-"#;
-
-const SECOND_READ_PAIRS: &str = r#"
-fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
+const FIELD_READ_PAIRS: &str = r#"
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
     let q = preview_buf[slot * 1024u + ly * 16u + (lx >> 2u)];
     return select(q.x, q.y, (lx & 2u) != 0u);
 }
 "#;
 
-const SECOND_READ_WIDE: &str = r#"
-fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
+const FIELD_READ_WIDE: &str = r#"
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
     let q = preview_buf[slot * 512u + ly * 8u + (lx >> 3u)];
     let k = (lx >> 1u) & 3u;
     return select(select(q.x, q.y, k == 1u), select(q.z, q.w, k == 3u), k >= 2u);
@@ -316,10 +285,7 @@ fn read_second_grid(gx: i32, gy: i32) -> f32 {
     if slot < 0 {
         return 0.0;
     }
-    let lx = u32(gx & 63);
-    let word = read_second_word(u32(slot), lx, u32(gy & 63));
-    let pair = unpack2x16unorm(word);
-    return select(pair.x, pair.y, (lx & 1u) != 0u);
+    return read_field(u32(slot), u32(gx & 63), u32(gy & 63));
 }
 fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> vec4<f32> {
     let shifted = local_p + vec2<i32>(64, 64);
@@ -334,13 +300,6 @@ fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> 
 
 pub(crate) const SECOND_MODES: [StorageMode; 4] =
     [StorageMode::Scalar, StorageMode::ColorSdr, StorageMode::ColorHdr16, StorageMode::ColorF32];
-
-const SECOND_IO: [(&str, &str); 4] = [
-    (RESOLVE_SCALAR_IO, SECOND_READ_SCALAR),
-    (RESOLVE_COLOR_SDR_IO, SECOND_READ_PAIRS),
-    (RESOLVE_COLOR_HDR16_IO, SECOND_READ_PAIRS),
-    (RESOLVE_COLOR_F32_IO, SECOND_READ_WIDE),
-];
 
 const RESOLVE_REDUCED_COMMON: &str = r#"
 const IS_SCALAR: bool = false;
@@ -370,8 +329,8 @@ fn box_slot_empty(start: vec2<u32>, box_size: vec2<u32>) -> bool {
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return params.constant_color.rgb;
 }
-fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
-    return 0.0;
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
+    return 0u;
 }
 "#;
 
@@ -590,26 +549,35 @@ fn sample_grain_dab(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: 
 "#;
 
 fn resolve_wgsl(space: layer_core::color::RgbSpace, sampling: &str, mode: StorageMode, out_kind: ResolveOut) -> String {
-    let (io, sample) = match mode {
-        StorageMode::Scalar => (RESOLVE_SCALAR_IO, RESOLVE_FULL_SAMPLE),
-        StorageMode::ColorSdr => (RESOLVE_COLOR_SDR_IO, RESOLVE_FULL_SAMPLE),
-        StorageMode::ColorHdr16 => (RESOLVE_COLOR_HDR16_IO, RESOLVE_FULL_SAMPLE),
-        StorageMode::ColorF32 => (RESOLVE_COLOR_F32_IO, RESOLVE_FULL_SAMPLE),
-        StorageMode::ReducedSingle => (RESOLVE_REDUCED_COMMON, RESOLVE_REDUCED_SINGLE_IO),
-        StorageMode::ReducedAnchor4 => (RESOLVE_REDUCED_COMMON, RESOLVE_REDUCED_ANCHOR4_IO),
+    let sample = match mode {
+        StorageMode::ReducedSingle => RESOLVE_REDUCED_SINGLE_IO,
+        StorageMode::ReducedAnchor4 => RESOLVE_REDUCED_ANCHOR4_IO,
+        _ => RESOLVE_FULL_SAMPLE,
     };
-    compose_resolve(space, sampling, out_kind, &[io, sample])
+    let [io, field] = resolve_io(mode);
+    compose_resolve(space, sampling, out_kind, &[io, field, sample])
 }
 
-fn resolve_second_wgsl(space: layer_core::color::RgbSpace, sampling: &str, io: (&str, &str), out_kind: ResolveOut) -> String {
+fn resolve_io(mode: StorageMode) -> [&'static str; 2] {
+    match mode {
+        StorageMode::Scalar => [RESOLVE_SCALAR_IO, ""],
+        StorageMode::ColorSdr => [RESOLVE_COLOR_SDR_IO, FIELD_READ_PAIRS],
+        StorageMode::ColorHdr16 => [RESOLVE_COLOR_HDR16_IO, FIELD_READ_PAIRS],
+        StorageMode::ColorF32 => [RESOLVE_COLOR_F32_IO, FIELD_READ_WIDE],
+        StorageMode::ReducedSingle | StorageMode::ReducedAnchor4 => [RESOLVE_REDUCED_COMMON, ""],
+    }
+}
+
+fn resolve_second_wgsl(space: layer_core::color::RgbSpace, sampling: &str, mode: StorageMode, out_kind: ResolveOut) -> String {
+    let [io, field] = resolve_io(mode);
     compose_resolve(
         space,
         sampling,
         out_kind,
         &[
-            io.0,
+            io,
             RESOLVE_GRID,
-            io.1,
+            field,
             include_str!("second_tip.wgsl"),
             RESOLVE_SECOND_SAMPLE,
         ],
@@ -668,6 +636,7 @@ pub(crate) const RESOLVE_WET: u32 = RESOLVE_PACKED << 1;
 const WET_MODES: [StorageMode; 2] = [StorageMode::ColorHdr16, StorageMode::ColorF32];
 const RESOLVE_WET_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 4.0)];
 const RESOLVE_PLAIN_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 5.0)];
+const EDGE_DEPTH_ONLY: &[(&str, f64)] = &[("ACCUM_EDGE_DEPTH", 1.0)];
 const FAST_MODES: [StorageMode; 2] = [StorageMode::Scalar, StorageMode::ColorSdr];
 
 fn accum_mode_used(mode: StorageMode) -> usize {
@@ -975,6 +944,7 @@ pub(crate) struct StampPipelines {
     pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
     pub accum_paper: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; SECOND_MODES.len()],
     pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
+    pub accum_edge_depth: Deferred<wgpu::ComputePipeline>,
     pub resolve: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_half: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_direct: [Deferred<wgpu::ComputePipeline>; 2],
@@ -1228,6 +1198,9 @@ impl StampPipelines {
             device, "stamp accum color fast".into(), &accum_pl_layout,
             &accum_shaders[StorageMode::ColorSdr.index()], ACCUM_ORDERED | ACCUM_COPIES, true,
         );
+        let accum_edge_depth = Deferred::compute_with_constants(
+            device, "stamp accum edge depth", &accum_pl_layout, &accum_shaders[StorageMode::Scalar.index()], "main", EDGE_DEPTH_ONLY,
+        );
         let resolve_shaders = modes.map(|mode| {
             Deferred::wgsl(device, "stamp resolve", resolve_wgsl(space, sampling, mode, ResolveOut::Rgba32Float))
         });
@@ -1258,15 +1231,15 @@ impl StampPipelines {
         ];
         let resolve_fast = FAST_MODES.map(|m| specialized(m, "fast", &resolve_pl_layout, &resolve_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
         let resolve_fast_half = FAST_MODES.map(|m| specialized(m, "fast half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
-        let second_shaders = SECOND_IO.map(|io| {
-            Deferred::wgsl(device, "stamp resolve second", resolve_second_wgsl(space, sampling, io, ResolveOut::Rgba32Float))
+        let second_shaders = SECOND_MODES.map(|mode| {
+            Deferred::wgsl(device, "stamp resolve second", resolve_second_wgsl(space, sampling, mode, ResolveOut::Rgba32Float))
         });
         let resolve_second = std::array::from_fn(|i| {
             let mode = SECOND_MODES[i];
             Deferred::compute(device, format!("stamp resolve second {mode:?}"), &resolve_pl_layout, &second_shaders[i], "main")
         });
-        let second_half_shaders = SECOND_IO.map(|io| {
-            Deferred::wgsl(device, "stamp resolve second half", resolve_second_wgsl(space, sampling, io, ResolveOut::Rgba16Float))
+        let second_half_shaders = SECOND_MODES.map(|mode| {
+            Deferred::wgsl(device, "stamp resolve second half", resolve_second_wgsl(space, sampling, mode, ResolveOut::Rgba16Float))
         });
         let resolve_second_half = std::array::from_fn(|i| {
             let mode = SECOND_MODES[i];
@@ -1336,6 +1309,7 @@ impl StampPipelines {
             accum,
             accum_paper,
             accum_color_fast,
+            accum_edge_depth,
             resolve,
             resolve_half,
             resolve_direct,
@@ -1442,6 +1416,10 @@ impl StampPipelines {
 
     pub fn second_ready(&self, mode: StorageMode, variants: u32, include_half: bool) -> bool {
         self.second_pipelines(mode, variants, include_half).all(Deferred::ready)
+    }
+
+    pub fn edge_depth_pipelines(&self) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        [&self.accum_edge_depth, &self.copy_slots].into_iter()
     }
 
     pub fn resolve_mask_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
@@ -1566,7 +1544,7 @@ mod tests {
                 .chain(SECOND_MODES.contains(&mode).then(|| accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, true)))
                 .chain(SECOND_MODES.iter().position(|&second| second == mode).into_iter().flat_map(|i| {
                     [ResolveOut::Rgba32Float, ResolveOut::Rgba16Float]
-                        .map(|out| resolve_second_wgsl(layer_core::color::RgbSpace::Srgb, sampling, SECOND_IO[i], out))
+                        .map(|out| resolve_second_wgsl(layer_core::color::RgbSpace::Srgb, sampling, SECOND_MODES[i], out))
                 })) {
                     let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{mode:?} filterable={filterable}: {e}"));
                     let info = naga::valid::Validator::new(
@@ -1739,6 +1717,7 @@ mod tests {
                 }
             }
         }
+        check("stamp accum edge depth", &accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::Scalar, false), EDGE_DEPTH_ONLY);
         let color_sdr = accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::ColorSdr, false);
         for variant in [0, ACCUM_ORDERED, ACCUM_COPIES, ACCUM_ORDERED | ACCUM_COPIES] {
             let constants = accum_constants(ACCUM_ORDERED | ACCUM_COPIES, variant, true);

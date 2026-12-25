@@ -3370,7 +3370,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[BlottyInk], &["edge_roughness", "smoothing_strength"], &["taper", "edge_size"]),
         (&[FountainPen, CalligraphyPen], &["angle", "smoothing_strength"], &["taper", "roundness"]),
         (&[AntiquePen], &["smoothing_strength"], &["taper", "angle", "roundness"]),
-        (&[FloodedReedPen], &["angle"], &["roundness"]),
+        (&[FloodedReedPen], &["angle"], &["taper", "roundness"]),
         (&[Fude], &["smoothing_strength"], &["taper", "opacity", "roundness"]),
         (&[InkWash, WatercolorWash, WatercolorDetail, WatercolorGlaze, Charger], &["water_load"], &["pull", "watercolor_capacity", "watercolor_character_scale", "watercolor_edge_softness"]),
         (&[WetInk], &["smoothing_strength"], &["taper", "hardness", "opacity"]),

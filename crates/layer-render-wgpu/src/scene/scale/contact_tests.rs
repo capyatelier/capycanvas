@@ -2177,7 +2177,7 @@ fn sized_writers()->Vec<(String,layer_render::DabStyle,bool,usize)> {
     use DefaultBrushPreset::*;
     let style=crate::layer_tests::preset_style;
     let mut writers=vec![("a Pencil".to_string(),style(Pencil),true,1),("a Pencil stored write-only".into(),style(Pencil),false,1),
-        ("a smudge".into(),style(Smudge),true,0),("a wet-edged brush".into(),wet_edged_brush(),true,0),
+        ("a smudge".into(),style(Smudge),true,0),
         ("a clone stamp".into(),clone_stamp(),true,1),("a Liquify push".into(),style(LiquifyPush),true,0),("a Liquify twirl".into(),style(LiquifyTwirl),true,0)];
     for cell_size in [1,4,layer_core::BLENDER_CELL_SIZE_LIMIT] {
         writers.push((format!("a Dither blender with {cell_size} px cells"),celled(DitherBlender,cell_size),true,0));
@@ -2213,7 +2213,7 @@ fn batched_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget
 }
 fn clone_stamp()->layer_render::DabStyle {retouching(DefaultBrushPreset::CloneStamp)}
 fn wet_edged_brush()->layer_render::DabStyle {
-    let mut style=crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);style.rendering.wet_edge=0.6;style
+    let mut style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);style.rendering.wet_edge=0.6;style
 }
 fn select_retouch(r:&mut WgpuRasterizer,target:SourceTarget,style:&layer_render::DabStyle) {
     let Some(retouch)=style.retouch.clone() else {return;};
@@ -2350,13 +2350,12 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
     let rows=[("a Pencil",style(Pencil),true,1),("an alpha-locked Pencil",locked,true,1),("an ink pen",style(GPen),true,1),
         ("an eraser",erasing,true,1),("a textured flat",style(TexturedFlat),true,1),("a multiply pencil",multiply,true,1),
         ("a Pencil stored write-only",style(Pencil),false,1),("an ink pen stored write-only",style(GPen),false,1),("a smudge",style(Smudge),true,0),
-        ("a wet-edged brush",wet_edged_brush(),true,0),
         ("a Dither blender",style(DitherBlender),true,0),("a Dither blender without cells",celled(DitherBlender,1),true,0),("a Scatter blender",style(ScatterBlender),true,0),
         ("a clone stamp",clone_stamp(),true,1),("a clone stamp stored write-only",clone_stamp(),false,1),("a Liquify push",style(LiquifyPush),true,0),
         ("a smudge under a tip",style(Smudge),true,1),("a smudge under two tips",style(Smudge),true,2),("a soft blender under a tip",style(SoftBlender),true,1),
         ("a Dither blender under a tip",style(DitherBlender),true,1),("a Dither blender without cells under a tip",celled(DitherBlender,1),true,1),("a Scatter blender under a tip",style(ScatterBlender),true,1),
         ("a Scatter blender under two tips",style(ScatterBlender),true,2),("a Pencil under two tips",style(Pencil),true,2),
-        ("a Pencil stored write-only under two tips",style(Pencil),false,2),("a wet-edged brush under a tip",wet_edged_brush(),true,1),
+        ("a Pencil stored write-only under two tips",style(Pencil),false,2),
         ("a Liquify push under a tip",style(LiquifyPush),true,1),("a Liquify twirl under a tip",style(LiquifyTwirl),true,1),
         ("a Liquify crystals brush under a tip",style(LiquifyCrystals),true,1)];
     for (label,style,in_place,tips) in rows {
@@ -2438,7 +2437,6 @@ fn patches_bit_for_bit_for_each_kind_of_page_record(paper:bool) {
         Stroked::new("a page Liquify pushed in place without a tip",&painted,LiquifyPush,0),
         Stroked::new("a page Liquify pushed in place under a tip",&painted,LiquifyPush,1),
         Stroked::new("a page Liquify twirled in place under a tip",&painted,LiquifyTwirl,1),
-        Stroked {style:wet_edged_brush(),..Stroked::new("a page a wet-edged brush drew on in place without a tip",&painted,Pencil,0)},
     ].map(|stroked|Stroked {display,..stroked}));
     for (size,frames) in FRAME_ROW_SIZES {
         let doc=over_paper(sized_drawing(size),paper);

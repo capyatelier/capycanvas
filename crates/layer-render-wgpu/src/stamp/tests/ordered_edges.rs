@@ -280,9 +280,9 @@ fn simple_ordered_keeps_fast_resolve_and_display_shift() {
     assert!(s.ordered_stamp && !s.stamp_direct_feedback(false));
     let check = |s: &DabStyle| {
         let code = resolve_blend_code(s, doc_color);
-        let fast = is_fast_resolve_style(s, false, doc_color, false, false, Some(true), code);
+        let fast = is_fast_resolve_style(s, false, doc_color, false, Some(true), code);
         let shift = choose_preview_display_shift_for(view, s, s, &[], [1024; 2],
-            StorageMode::Scalar, false, 0., 0, false, 0, doc_color, true);
+            StorageMode::Scalar, false, 0., false, 0, doc_color, true);
         (fast, shift)
     };
     let mut control = s.clone();

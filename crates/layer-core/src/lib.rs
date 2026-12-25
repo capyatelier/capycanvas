@@ -1319,7 +1319,6 @@ pub struct BrushRendering {
     pub wet_edge: f32,
     pub burnt_edge: f32,
     pub edge_width: f32,
-    pub edge_after_stroke: bool,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
 }
@@ -1344,7 +1343,6 @@ impl Default for BrushRendering {
             wet_edge: 0.0,
             burnt_edge: 0.0,
             edge_width: 0.0,
-            edge_after_stroke: false,
             anti_aliasing: true,
         }
     }

@@ -519,8 +519,29 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
             settings.remove(crate::tool_settings::SECOND_COLOR_SOURCE);
         }
     };
-    for b in &mut manifest.brushes { drop_unknown_choices(&mut b.settings); }
-    for ov in &mut manifest.overrides { drop_unknown_choices(&mut ov.settings); }
+    let typed = |brush: layer_core::BrushSnapshot, brush_type: Option<BrushType>| match brush_type {
+        Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
+        None => brush,
+    };
+    let mut bases = BTreeMap::new();
+    for b in &mut manifest.brushes {
+        drop_unknown_choices(&mut b.settings);
+        if let Ok(preset) = b.base_preset() {
+            let brush = typed(tools::baseline(preset, [(&b.settings, b.images(), b.brush_type)]), b.brush_type);
+            crate::tool_settings::read_old_stamp_edges(preset, &brush, &mut b.settings);
+            bases.insert(b.uid, (preset, brush));
+        }
+    }
+    for ov in &mut manifest.overrides {
+        drop_unknown_choices(&mut ov.settings);
+        let base = match ov.target {
+            PortableBrushRef::Builtin(preset) => Some((preset, tools::baseline(preset, [(&ov.settings, ov.images(), ov.brush_type)]))),
+            PortableBrushRef::Own(uid) => bases.get(&uid).cloned(),
+        };
+        if let Some((preset, brush)) = base {
+            crate::tool_settings::read_old_stamp_edges(preset, &typed(brush, ov.brush_type), &mut ov.settings);
+        }
+    }
     manifest.validate()?;
     manifest.canonicalize();
     Ok(manifest)

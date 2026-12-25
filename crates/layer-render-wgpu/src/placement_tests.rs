@@ -399,52 +399,48 @@ fn a_prediction_and_commit_cover_an_offset_source_beyond_and_within_the_canvas_a
 }
 
 #[test]
-fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
-    for edge_width in [1., 16.] {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let mut document = paint_document([128; 2], "full coverage wet edge");
-        super::submit(&mut r, document.scene(), &[], &[], true);
-        let original = r.readback_srgb_rgba8().unwrap();
-        let mut ink = dab([1., 0., 0., 1.]);
-        ink.radii = [32.; 2];
-        let mut stroke = batch(target(&document));
-        stroke.style = crate::tests::test_style(BrushExecution::Dry);
-        stroke.style.rendering.wet_edge = 1.;
-        stroke.style.rendering.burnt_edge = 1.;
-        stroke.style.rendering.edge_width = edge_width;
-        stroke.damage = ink.bounds();
-        assert!(stroke.style.is_stamp());
-        assert!(stroke.style.contact.is_none() && stroke.style.grain.is_none());
-        assert!(matches!(stroke.style.tip, BrushTip::AnalyticEllipse));
-        let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
-        let view = packet(document.scene(), [128, 128]).view;
-        crate::test_support::wait_until("the prediction's pipelines must compile", || {
-            r.poll_startup().unwrap();
-            r.poll_pending(view).unwrap();
-            match r.preflight_stamp_preview(&preview, &[ink], view) {
-                crate::stamp::StampPreviewPreflight::Ready => Ok(()),
-                pending => Err(pending),
-            }
-        });
-        super::submit(&mut r, document.scene(), &[ink], &[preview], false);
-        let prediction = r.readback_srgb_rgba8().unwrap();
-        for y in 63..=65 { for x in 63..=65 {
-            assert_eq!(&prediction[(y * 128 + x) * 4..][..4], &[255, 0, 0, 255]);
-        } }
-        assert_eq!(&prediction[..4], &[0; 4]);
-        assert!(paint(&document).raster.is_empty());
-        super::submit(&mut r, document.scene(), &[], &[], false);
-        assert_eq!(r.readback_srgb_rgba8().unwrap(), original);
-        paint_mut(&mut document).raster = layer_core::raster::RasterRevision::pending();
-        super::submit(&mut r, document.scene(), &[ink], &[stroke], false);
-        let committed = r.readback_srgb_rgba8().unwrap();
-        for y in 63..=65 { for x in 63..=65 {
-            assert_eq!(&committed[(y * 128 + x) * 4..][..4], &[255, 0, 0, 255]);
-        } }
-        assert!(!paint(&document).raster.wait_data().unwrap().tiles.is_empty());
-        super::submit(&mut r, document.scene(), &[], &[], true);
-        assert_eq!(r.readback_srgb_rgba8().unwrap(), committed);
-    }
+fn wet_edge_full_coverage_stays_finite() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut document = paint_document([128; 2], "full coverage wet edge");
+    super::submit(&mut r, document.scene(), &[], &[], true);
+    let original = r.readback_srgb_rgba8().unwrap();
+    let mut ink = dab([1., 0., 0., 1.]);
+    ink.radii = [32.; 2];
+    let mut stroke = batch(target(&document));
+    stroke.style = crate::tests::test_style(BrushExecution::Dry);
+    stroke.style.rendering.wet_edge = 1.;
+    stroke.damage = ink.bounds();
+    assert!(stroke.style.is_stamp());
+    assert!(stroke.style.contact.is_none() && stroke.style.grain.is_none());
+    assert!(matches!(stroke.style.tip, BrushTip::AnalyticEllipse));
+    let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
+    let view = packet(document.scene(), [128, 128]).view;
+    crate::test_support::wait_until("the prediction's pipelines must compile", || {
+        r.poll_startup().unwrap();
+        r.poll_pending(view).unwrap();
+        match r.preflight_stamp_preview(&preview, &[ink], view) {
+            crate::stamp::StampPreviewPreflight::Ready => Ok(()),
+            pending => Err(pending),
+        }
+    });
+    super::submit(&mut r, document.scene(), &[ink], &[preview], false);
+    let prediction = r.readback_srgb_rgba8().unwrap();
+    for y in 63..=65 { for x in 63..=65 {
+        assert_eq!(&prediction[(y * 128 + x) * 4..][..4], &[255, 0, 0, 255]);
+    } }
+    assert_eq!(&prediction[..4], &[0; 4]);
+    assert!(paint(&document).raster.is_empty());
+    super::submit(&mut r, document.scene(), &[], &[], false);
+    assert_eq!(r.readback_srgb_rgba8().unwrap(), original);
+    paint_mut(&mut document).raster = layer_core::raster::RasterRevision::pending();
+    super::submit(&mut r, document.scene(), &[ink], &[stroke], false);
+    let committed = r.readback_srgb_rgba8().unwrap();
+    for y in 63..=65 { for x in 63..=65 {
+        assert_eq!(&committed[(y * 128 + x) * 4..][..4], &[255, 0, 0, 255]);
+    } }
+    assert!(!paint(&document).raster.wait_data().unwrap().tiles.is_empty());
+    super::submit(&mut r, document.scene(), &[], &[], true);
+    assert_eq!(r.readback_srgb_rgba8().unwrap(), committed);
 }
 
 #[test]
@@ -585,7 +581,7 @@ fn prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduc
     send(&mut fresh, &fresh_layer, &[ink], &[stroke.clone()], false);
     assert_eq!(read(&mut fresh), accepted, "canvas={canvas} reduced={reduced}: fresh persistent oracle excludes preview/cancel reuse");
     let maximum = accepted.iter().zip(&prediction).map(|(a,b)|a.abs_diff(*b)).max().unwrap();
-    assert!(maximum <= 1, "canvas={canvas} reduced={reduced}: prediction matches committed material: maximum={maximum}, edge_after_stroke={}", stroke.style.rendering.edge_after_stroke);
+    assert!(maximum <= 1, "canvas={canvas} reduced={reduced}: prediction matches committed material: maximum={maximum}");
     let data = paint(&layer).raster.wait_data().unwrap();
     assert!(data.tiles.contains_key(&layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [1, 0] }), "canvas={canvas} reduced={reduced}");
     assert!(std::sync::Arc::ptr_eq(paint(&layer).base.as_ref().unwrap().image.storage(), &source), "canvas={canvas} reduced={reduced}");
@@ -706,7 +702,7 @@ fn a_stable_blender_preview_whose_contacts_miss_the_canvas_predicts_nothing() {
         let dabs = [[-25., 0.], [0., -25.]].map(|[x, y]| Dab { center: Point { x, y }, radii: [20.; 2], ..dab([0.1, 0.3, 0.8, 1.]) });
         let mut preview = batch(target(&document));
         preview.style = DabStyle { contact: None, ..preset_style(preset) };
-        assert!(stable_blender(&preview.style) && !preview.style.rendering.edge_after_stroke);
+        assert!(stable_blender(&preview.style));
         preview.kind = DabBatchKind::Preview;
         preview.stroke_end = false;
         preview.dab_count = 2;

@@ -649,13 +649,7 @@ fn stable_blender(style: &layer_render::DabStyle) -> bool {
 }
 
 fn stroke_coverage_slabs(style: &layer_render::DabStyle) -> u32 {
-    if ordered_dither(style) { 2 + u32::from(style.rendering.edge_after_stroke) } else { 1 }
-}
-
-/// Pen-up passes that revisit every page the stroke painted: a wet or burnt
-/// edge, or healing.
-fn revisits_stroke(style: &layer_render::DabStyle) -> bool {
-    style.rendering.edge_after_stroke || style.execution.heals()
+    1 + u32::from(ordered_dither(style))
 }
 
 fn reduced_preview_level_cap(batch: &DabBatch, dabs: &[Dab]) -> u32 {
@@ -733,7 +727,6 @@ pub(crate) fn preview_batch(batch: &DabBatch) -> bool {
 struct BrushPassPlan {
     material: MaterialOperation,
     coverage: bool,
-    stroke_edge: bool,
 }
 
 impl BrushPassPlan {
@@ -742,7 +735,6 @@ impl BrushPassPlan {
         let coverage = (style.rendering.accumulation == BrushAccumulation::Uniform
             && (!grouped || matches!(style.execution, BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal)))
             || (style.opacity < 1. && !grouped)
-            || style.rendering.edge_after_stroke
             || stable_blender(style);
         let material = match style.execution {
             BrushExecution::Liquify => MaterialOperation::Liquify,
@@ -754,7 +746,6 @@ impl BrushPassPlan {
         Self {
             material,
             coverage,
-            stroke_edge: style.rendering.edge_after_stroke,
         }
     }
 }
@@ -856,8 +847,8 @@ struct LayerPage {
     derived:Option<scene::PreviewVersion>,
     coordinate: [u32; 2],
     primary: resident::Resident<PageSurface>,
-    // Inactive color is overwritten by a full-page copy, dry draw or post-stroke
-    // edge pass before use. Only a new primary needs a separate clear.
+    // Inactive color is overwritten by a full-page copy or dry draw before use.
+    // Only a new primary needs a separate clear.
     secondary: Option<resident::Resident<PageSurface>>,
     active_secondary: bool,
     primary_needs_clear: bool,
@@ -1050,7 +1041,6 @@ struct Pipelines {
     dry_material: dry_material::Pipelines,
     destination_material: destination_material::Pipelines,
     stamp: stamp::pipelines::StampPipelines,
-    stroke_edge: Deferred<wgpu::RenderPipeline>,
     watercolor_composite: Deferred<wgpu::RenderPipeline>,
     watercolor_compute: (bindings::Layout, Deferred<wgpu::ComputePipeline>),
     export: Deferred<wgpu::RenderPipeline>,
@@ -1281,7 +1271,6 @@ pub struct WgpuRasterizer {
     retouch: Option<Box<retouch_sources::RetouchSources>>,
     liquify: Option<Box<liquify::Liquify>>,
     liquify_sources: Option<liquify_sources::LiquifySources>,
-    edge_layout: bindings::Layout,
     watercolor_layout: bindings::Layout,
     style_buffer: wgpu::Buffer,
     style_bind_group: wgpu::BindGroup,
@@ -1434,7 +1423,6 @@ impl WgpuRasterizer {
         let advanced_texture_layout = recipes.advanced_texture_layout.clone();
         let target_layout = recipes.target_layout.clone();
         let material_layout = recipes.material_layout.clone();
-        let edge_layout = recipes.edge_layout.clone();
         let watercolor_layout = recipes.watercolor_layout.clone();
         let style_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let style_stride =
@@ -1709,7 +1697,6 @@ impl WgpuRasterizer {
             retouch: None,
             liquify: None,
             liquify_sources: None,
-            edge_layout,
             watercolor_layout,
             style_buffer,
             style_bind_group,
@@ -2551,6 +2538,9 @@ impl WgpuRasterizer {
                 );
             }
         }
+        if stamp_reqs.edge_depth {
+            self.require_brush(self.pipelines.stamp.edge_depth_pipelines(), &mut compiling.compute);
+        }
         if stamp_reqs.promote {
             self.require_brush([&self.pipelines.stamp.promote], &mut compiling.compute);
         }
@@ -2694,7 +2684,7 @@ impl WgpuRasterizer {
 
     fn stroke_finish_pages<'a>(&'a self, batch: &'a DabBatch) -> impl Iterator<Item = [u32; 2]> + 'a {
         self.paint_layers.iter()
-            .filter(move |layer| batch.stroke_end && revisits_stroke(&batch.style) && layer.id == batch.target)
+            .filter(move |layer| batch.stroke_end && batch.style.execution.heals() && layer.id == batch.target)
             .flat_map(|layer| &layer.coverage_pages)
             .filter(move |page| page.owner == Some(batch.stroke_id))
             .map(|page| page.coordinate)
@@ -2736,7 +2726,7 @@ impl WgpuRasterizer {
             bounds
         } else if batch.style.execution==BrushExecution::Liquify {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(PixelRect::full(extent))
-        } else if pointwise(&batch.style) && !(batch.stroke_end && batch.style.rendering.edge_after_stroke) {
+        } else if pointwise(&batch.style) {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(bounds)
         } else {bounds}
     }
@@ -2752,34 +2742,14 @@ impl WgpuRasterizer {
         tiles: &[Vec<BrushTile>],
     ) -> std::collections::BTreeSet<(SourceTarget, [u32; 2])> {
         let mut destination_pages = std::collections::BTreeSet::new();
-        let has_ending_edge = batches.iter().any(|b| {
-            b.kind == DabBatchKind::Persistent
-                && !b.style.is_stamp()
-                && b.style.execution != BrushExecution::Liquify
-                && b.stroke_end
-                && b.style.rendering.edge_after_stroke
-        });
-        let mut stroke_pages: std::collections::BTreeMap<(SourceTarget, layer_core::StrokeId), Vec<[u32; 2]>> = std::collections::BTreeMap::new();
         for (batch, tiles) in batches.iter().zip(tiles).filter(|(batch, _)| {
             batch.kind == DabBatchKind::Persistent
                 && !batch.target.is_coverage()
                 && !batch.style.is_stamp()
                 && batch.style.execution != BrushExecution::Liquify
+                && !self.in_place_dry_material(batch)
         }) {
-            let revisits = batch.stroke_end && batch.style.rendering.edge_after_stroke;
-            if has_ending_edge && !revisits {
-                stroke_pages.entry((batch.target, batch.stroke_id)).or_default()
-                    .extend(tiles.iter().map(|tile| tile.coordinate));
-            }
-            if !self.in_place_dry_material(batch) || revisits {
-                destination_pages.extend(tiles.iter().map(|tile| (batch.target, tile.coordinate)));
-            }
-            if revisits {
-                destination_pages.extend(self.stroke_finish_pages(batch).map(|page| (batch.target, page)));
-                if let Some(earlier) = stroke_pages.remove(&(batch.target, batch.stroke_id)) {
-                    destination_pages.extend(earlier.into_iter().map(|page| (batch.target, page)));
-                }
-            }
+            destination_pages.extend(tiles.iter().map(|tile| (batch.target, tile.coordinate)));
         }
         destination_pages
     }
@@ -3127,7 +3097,6 @@ impl WgpuRasterizer {
                     || source.iter().all(|d|d.color_rgba_linear[..3]==source[0].color_rgba_linear[..3]));
                 record.material_b[..3].copy_from_slice(&source[0].color_rgba_linear[..3]);
             }
-            record.stable_blender[0] = if ordered_dither(&batch.style) { 1. } else if stable_blender(&batch.style) { 2. } else { 0. };
             let offset = index * self.style_stride as usize;
             let bytes = style_bytes(&record);
             let destination = &mut self.style_upload[offset..offset + bytes.len()];
@@ -3356,61 +3325,6 @@ impl WgpuRasterizer {
         self.retouch_drawn();
         self.material_reads=None;
         encoded?;
-        Ok(())
-    }
-
-    fn encode_stroke_edge(
-        &mut self,
-        encoder: &mut crate::submission::CommandEncoder,
-        batch_index: usize,
-        batch: &DabBatch,
-    ) -> Result<(), GpuRasterError> {
-        self.prepare_target_selection(encoder, &batch.style, self.target_extent(batch.target))?;
-        struct Job {
-            coordinate:[u32;2], destination_secondary:bool,
-            intent:raster::contents::Intent, bind_group:wgpu::BindGroup,
-        }
-        let receipt=encoder.submission();
-        let layer_index=self.paint_layers.iter().position(|layer|layer.id==batch.target)
-            .ok_or(GpuRasterError::MissingPaintLayer(batch.target))?;
-        let layer=&self.paint_layers[layer_index];
-        let mut jobs=Vec::new();
-        for coverage in layer.coverage_pages.iter().filter(|page|page.owner==Some(batch.stroke_id)) {
-            let coordinate=coverage.coordinate;
-            self.accepted_raster_output(batch.target,RasterOutput::Color(coordinate))?;
-            self.accepted_raster_output(batch.target,RasterOutput::Companion(coordinate))?;
-            let page=prepared_raster_output(layer.pages.iter().find(|page|page.coordinate==coordinate))?;
-            let intent=self.raster_intent(batch.target,RasterPlane::Color,coordinate)?;
-            let color=page.active().read(intent.version(),Some(&receipt)).ok_or(GpuRasterError::Invariant("accepted input is not readable"))?;
-            let mut coverage_views=Vec::with_capacity(9);
-            for y in -1_i32..=1 {for x in -1_i32..=1 {
-                let [x,y]=[coordinate[0] as i32+x,coordinate[1] as i32+y];
-                let view=if x<0 || y<0 {&self.empty_scalar_view}else {
-                    layer.coverage_pages.iter().find(|page|page.coordinate==[x as u32,y as u32] && page.owner==Some(batch.stroke_id))
-                        .map(|page| {
-                            let current=self.raster_intent(batch.target,RasterPlane::Color,page.coordinate)?;
-                            let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&current)).ok_or(GpuRasterError::Invariant("prepared encode stroke edge state is inconsistent"))?;
-                            page.active().read(&state.version,Some(&receipt)).map(|read|&read.value().view).ok_or(GpuRasterError::Invariant("accepted input is not readable"))
-                        }).transpose()?.unwrap_or(&self.empty_scalar_view)
-                };
-                coverage_views.push(view);
-            }}
-            jobs.push(Job {coordinate,destination_secondary:!page.active_secondary,intent,
-                bind_group:views_group(&self.device,"layer post-stroke edge sources",&self.edge_layout,
-                    std::iter::once(&color.value().view).chain(coverage_views.iter().copied()))});
-        }
-        for job in &jobs {
-            let page=self.paint_layers[layer_index].pages.iter_mut().find(|page|page.coordinate==job.coordinate).unwrap();
-            let write=page.write(job.destination_secondary,&job.intent,&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
-            let view=write.value().view.clone();let output=write.encoded(layer_core::raster::ContentName::fresh());
-            let mut pass=encoder.color_pass("layer post-stroke edge page",&view,wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-            pass.set_pipeline(&self.pipelines.stroke_edge);
-            pass.set_bind_group(0,&self.style_bind_group,&[batch_index as u32*self.style_stride as u32]);
-            pass.set_bind_group(1,self.paint_target_binding(&batch.style),&[self.layer_target_offset(batch.target,job.coordinate)]);
-            pass.set_bind_group(2,&job.bind_group,&[]);pass.draw(0..3,0..1);drop(pass);
-            let actual=encoder.submission();self.record_raster_write(batch.target,output.publish(&actual))?;
-        }
-        for job in jobs {self.paint_layers[layer_index].pages.iter_mut().find(|page|page.coordinate==job.coordinate).unwrap().active_secondary=job.destination_secondary;}
         Ok(())
     }
 
@@ -5653,9 +5567,6 @@ impl WgpuRasterizer {
                     target: BrushEncodingTarget::Persistent,
                 },
             )?;
-            if batch.stroke_end && BrushPassPlan::for_style(&batch.style).stroke_edge {
-                self.encode_stroke_edge(&mut encoder, index, batch)?;
-            }
             if batch.stroke_end && batch.style.execution.heals() {
                 let cooperative = !packet.reset_layers && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
                 self.encode_heal(batch, &mut encoder, cooperative)?;
@@ -6056,7 +5967,6 @@ impl WgpuRasterizer {
             && original_batches.iter().all(|b| {
                 matches!(b.kind, DabBatchKind::Persistent | DabBatchKind::Preview)
                     && (pointwise(&b.style) || b.style.execution == BrushExecution::Liquify)
-                    && !(b.stroke_end && b.style.rendering.edge_after_stroke)
             });
         let mut changed_cells = self.changed_cells.take().unwrap();
         for &(id, region) in &self.transform_damage { changed_cells.force(id, region); }
@@ -6341,7 +6251,6 @@ struct StyleGpu {
     contact_a: [f32; 4],
     contact_b: [f32; 4],
     contact_c: [f32; 4],
-    stable_blender: [f32; 4],
     grain_axes: [f32; 4],
     contact_d: [f32; 4],
 }
@@ -6409,7 +6318,6 @@ impl StyleGpu {
             contact_a: [0.0; 4],
             contact_b: [0.0; 4],
             contact_c: [0.0; 4],
-            stable_blender: [0.0; 4],
             grain_axes: [0.0; 4],
             contact_d: [0.0; 4],
         }
@@ -6457,12 +6365,7 @@ impl StyleGpu {
             0.0,
         ];
         if style.copies() > 1 { result.guide = symmetry_words(style.symmetry.map(|symmetry| symmetry.guide)); }
-        result.edges = [
-            style.rendering.wet_edge,
-            style.rendering.burnt_edge,
-            style.rendering.edge_width,
-            style.rendering.alpha_threshold,
-        ];
+        result.edges[3] = style.rendering.alpha_threshold;
         result.operation = [first, count, 1, u32::from(style.mode == DabMode::Erase)];
         result.deformation = [
             liquify_mode_code(style.deform.mode),
@@ -6515,7 +6418,6 @@ impl StyleGpu {
         if stable_blender(style) {
             result.deformation[3] = style.blender.cell_size;
             result.transport_b[1] = style.diameter;
-            result.transport_b[3] = f32::from(style.rendering.edge_after_stroke);
         }
         result
     }
@@ -6633,13 +6535,6 @@ fn create_material_layout(device: &PipelineDevice) -> bindings::Layout {
     .chain([bindings::buffer(12, stages, wgpu::BufferBindingType::Uniform, true, NonZeroU64::new(160))])
     .collect::<Vec<_>>();
     bindings::layout(device, "layer material source neighborhood layout", &entries)
-}
-
-fn fragment_textures_layout(device: &wgpu::Device, count: u32, label: &str) -> bindings::Layout {
-    let entries = (0..count)
-        .map(|binding| bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, false))
-        .collect::<Vec<_>>();
-    bindings::layout(device, label, &entries)
 }
 
 fn create_style_buffer(device: &wgpu::Device, stride: u64, capacity: usize) -> wgpu::Buffer {
@@ -6813,7 +6708,6 @@ struct PipelineLayouts<'a> {
     advanced_texture: &'a wgpu::BindGroupLayout,
     target: &'a wgpu::BindGroupLayout,
     material: &'a wgpu::BindGroupLayout,
-    edge: &'a wgpu::BindGroupLayout,
     watercolor: &'a wgpu::BindGroupLayout,
 }
 
@@ -6867,19 +6761,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
         device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES), &outputs);
     let destination_material = destination_material::Pipelines::new(device, material_layouts, outputs);
     let stamp = stamp::pipelines::StampPipelines::new(device, layouts.target);
-    let stroke_edge_shader = {
-        let device = device.for_recipe();
-        Deferred::new(move || {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("layer post-stroke edge shader"),
-                source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
-                    &working_color::shader(&device),
-                    include_str!("stroke_edge.wgsl"),
-                    include_str!("selection_clip.wgsl"),
-                ])),
-            })
-        })
-    };
     let watercolor_shader = {
         let device = device.for_recipe();
         Deferred::new(move || {
@@ -6898,15 +6779,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
             })
         })
     };
-    let edge_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("layer post-stroke edge pipeline layout"),
-        bind_group_layouts: &[
-            Some(layouts.style),
-            Some(layouts.target),
-            Some(layouts.edge),
-        ],
-        immediate_size: 0,
-    });
     let watercolor_pipeline_layout =
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layer live watercolor composite pipeline layout"),
@@ -6933,25 +6805,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
-    };
-    let stroke_edge = {
-        let (device, layout, shader) = (
-            device.for_recipe(),
-            edge_pipeline_layout.clone(),
-            stroke_edge_shader.clone(),
-        );
-        Deferred::pipeline(move |mode| {
-            fullscreen_pipeline_recipe(
-                mode,
-                &device,
-                &layout,
-                &shader,
-                "fragment_main",
-                None,
-                device.working_format(),
-                "layer post-stroke edge",
-            )
-        })
     };
     let watercolor_composite = {
         let (device, layout, shader) = (
@@ -7003,7 +6856,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
         dry_material,
         destination_material,
         stamp,
-        stroke_edge,
         watercolor_composite,
         watercolor_compute,
         export,

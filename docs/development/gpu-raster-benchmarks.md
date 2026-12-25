@@ -198,9 +198,7 @@ coral/indigo/gold/teal palette over localized color swatches:
 This gives every new state primitive an independent path: coverage-only,
 mixing stamps, the simulated Watercolor wash, and smudge advection are
 timed directly. The watercolor cases time the wash's dab injection, steps and
-paced layer writes in the frames they measure; the optional post-stroke edge
-remains in the pen-up distribution only for non-watercolor brushes that request
-it.
+paced layer writes in the frames they measure.
 
 ## Run
 

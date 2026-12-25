@@ -184,7 +184,6 @@ pub(super) struct Recipes {
     pub advanced_texture_layout: crate::bindings::Layout,
     pub target_layout: crate::bindings::Layout,
     pub material_layout: crate::bindings::Layout,
-    pub edge_layout: crate::bindings::Layout,
     pub watercolor_layout: crate::bindings::Layout,
     pub pipelines: Arc<Pipelines>,
     pub scene: scene::Pipelines,
@@ -249,7 +248,6 @@ impl Recipes {
         let advanced_texture_layout = create_advanced_texture_layout(device);
         let target_layout = create_target_layout(device);
         let material_layout = create_material_layout(device);
-        let edge_layout = fragment_textures_layout(device, 10, "layer post-stroke edge sources");
         let watercolor_layout = bindings::layout(device, "layer watercolor pigment and wetness neighborhood",
             &(0..10).map(|i| bindings::texture(i, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, false)).collect::<Vec<_>>());
         let pipelines = create_pipelines(
@@ -260,7 +258,6 @@ impl Recipes {
                 advanced_texture: &advanced_texture_layout,
                 target: &target_layout,
                 material: &material_layout,
-                edge: &edge_layout,
                 watercolor: &watercolor_layout,
             },
         );
@@ -274,7 +271,7 @@ impl Recipes {
         let portable = Arc::new(portable_blend::Pipelines::new(&device.for_recipe()));
         *device.blend_pipelines.lock().unwrap() = Arc::downgrade(&portable);
         Self { sampler, brush_sampler, brush_clamp_v_sampler, style_layout, float_texture_layout, advanced_texture_layout, target_layout,
-            material_layout, edge_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
+            material_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
     }
 }
 fn adapter_summary(info: &wgpu::AdapterInfo) -> layer_render::GpuAdapter {

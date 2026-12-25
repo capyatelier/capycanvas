@@ -390,7 +390,7 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
     if dabs.is_empty() || damage.is_empty() {
         return Vec::new();
     }
-    if !pointwise(&batch.style) && (!stable_blender(&batch.style) || batch.style.rendering.edge_after_stroke) {
+    if !pointwise(&batch.style) && !stable_blender(&batch.style) {
         // Nonlocal materials retain their complete dependency sequence/region.
         let mut pages = std::collections::BTreeMap::new();
         for reach in copy_rects(batch, dabs, extent) {
@@ -810,58 +810,7 @@ mod tests {
             crate::layer_tests::preset_style(Preset::CloneStamp), crate::layer_tests::preset_style(Preset::DitherBlender)] {
             assert!(planned(batch(&style, 1)), "{style:?}");
         }
-        let edged = layer_render::DabStyle { rendering: layer_core::BrushRendering { edge_after_stroke: true, ..dry.rendering }, ..dry.clone() };
-        assert!(pages(&batch(&edged, 1), &unfed[..1]).is_empty());
-        assert_eq!(pages(&batch(&edged, 1), &[fed]), [[3, 0]]);
         let smudge = crate::tests::test_style(BrushExecution::Smudge);
         assert_eq!(pages(&batch(&smudge, 1), &unfed[..1]).len(), 4);
-    }
-
-    #[test]
-    fn pointwise_edged_contacts_use_sparse_hull_tiles_matching_unedged() {
-        let extent = [4248, 2832];
-        let paint = SourceTarget::Paint(layer_core::PaintHandle::from_index(1));
-        let edged = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::FloodedReedPen);
-        assert!(edged.rendering.edge_after_stroke);
-        let mut unedged = edged.clone();
-        unedged.rendering.edge_after_stroke = false;
-        let angle = -0.6f32;
-        let (sin, cos) = angle.sin_cos();
-        let dabs = [
-            Dab {
-                center: layer_core::Point { x: 1600., y: 1200. },
-                radii: [512., 190.],
-                rotation: [cos, sin],
-                motion: [280., -200.],
-                previous: [512., 190., cos, sin],
-                contact: [1.0, 0., 120., 0.],
-                previous_contact: [1.0, 0., 0., 0.],
-                ..crate::layer_tests::dab([0.05, 0.05, 0.05, 1.])
-            },
-            Dab {
-                center: layer_core::Point { x: 1920., y: 1000. },
-                radii: [512., 190.],
-                rotation: [cos, sin],
-                motion: [320., -200.],
-                previous: [512., 190., cos, sin],
-                contact: [1.0, 0., 500., 0.],
-                previous_contact: [1.0, 0., 120., 0.],
-                ..crate::layer_tests::dab([0.05, 0.05, 0.05, 1.])
-            },
-        ];
-        let damage = dabs.iter().fold(layer_core::Rect::EMPTY, |r, d| r.union(d.bounds()));
-        let make = |style| DabBatch {
-            dab_count: dabs.len() as u32,
-            stroke_end: false,
-            ..crate::test_support::dab_batch(paint, style, damage)
-        };
-        let edged_tiles = plan(&make(edged), &dabs, extent);
-        let unedged_tiles = plan(&make(unedged), &dabs, extent);
-        let rect_pages = page_coordinates(batch_pixel_rect(&make(crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::FloodedReedPen)), extent)).count();
-        assert_eq!(edged_tiles.len(), unedged_tiles.len());
-        assert!(edged_tiles.len() < rect_pages, "sparse hull tiles ({}) must cull below rect ({rect_pages})", edged_tiles.len());
-        for (a, b) in edged_tiles.iter().zip(&unedged_tiles) {
-            assert_eq!((a.coordinate, a.local, &a.dabs, &a.indices), (b.coordinate, b.local, &b.dabs, &b.indices));
-        }
     }
 }

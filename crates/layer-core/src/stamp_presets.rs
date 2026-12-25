@@ -810,7 +810,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             spacing: 0.55,
             shape: BrushShape { size_jitter: 0.42, ..tumbling() },
             path: BrushPath { scatter_radial: true, ..scattered(0.24, 0.22) },
-            rendering: BrushRendering { accumulation: BrushAccumulation::Max, edge_width: 1.45, ..Default::default() },
+            rendering: BrushRendering { accumulation: BrushAccumulation::Max, ..Default::default() },
             mappings: Arc::from([size(0.5, 1.), added(speed(BrushTarget::ScatterAlong, 0., 0.16, [120., 600.]))]),
             ..Default::default()
         }),
@@ -829,10 +829,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: surface("rough", Subtract, 0.47, 0.6, -0.02, 1.1),
             rendering: BrushRendering {
                 alpha_threshold: 0.27,
-                burnt_edge: 0.95,
-                edge_after_stroke: true,
-                edge_width: 4.4,
-                wet_edge: 0.95,
+                wet_edge: 0.4,
                 ..Default::default()
             },
             mappings: Arc::from([size(0.69, 1.), flow(0.59, 1., 0.7), pressure(BrushTarget::GrainDepth, 1., 0.72, 1.)]),
@@ -846,7 +843,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 opacity: 0.81,
                 spacing: 0.082,
                 grain: surface("rough", Subtract, 0.56, 0.57, 0.045, 1.1),
-                rendering: BrushRendering { burnt_edge: 0.72, edge_width: 3.4, wet_edge: 0.66, ..tea.rendering },
+                rendering: BrushRendering { wet_edge: 0.2, ..tea.rendering },
                 wet_mix: BrushWetMix { dilution: 0.3, charge_depletion: 0.021, ..tea.wet_mix },
                 ..tea
             }

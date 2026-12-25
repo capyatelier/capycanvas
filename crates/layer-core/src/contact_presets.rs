@@ -277,10 +277,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.depletion = 0.0012;
             brush.rendering = BrushRendering {
                 blend_mode: BrushBlendMode::Multiply,
-                edge_width: 2.6,
-                edge_after_stroke: true,
-                wet_edge: 0.85,
-                burnt_edge: 0.65,
                 ..brush.rendering
             };
             brush.mappings = Arc::from([

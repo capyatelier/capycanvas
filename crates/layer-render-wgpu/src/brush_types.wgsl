@@ -15,7 +15,6 @@ struct Style {
     contact_a: vec4<f32>,
     contact_b: vec4<f32>,
     contact_c: vec4<f32>,
-    stable_blender: vec4<f32>,
     grain_axes: vec4<f32>,
     contact_d: vec4<f32>,
 }

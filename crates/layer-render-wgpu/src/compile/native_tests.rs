@@ -69,7 +69,7 @@ fn device_teardown_joins_inflight_recipes_before_releasing_the_device() {
     let scope = renderer.device.compilation().unwrap();
     let coordinator = scope.0.coordinator.clone();
     let device = renderer.device.for_compilation();
-    let pipeline = renderer.pipelines.stroke_edge.clone();
+    let pipeline = renderer.pipelines.watercolor_composite.clone();
     let held = Arc::new(());
     let weak = Arc::downgrade(&held);
     let (entered, started) = mpsc::channel();

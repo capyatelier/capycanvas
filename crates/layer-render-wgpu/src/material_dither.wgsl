@@ -143,26 +143,16 @@ fn dither_sources_in_solid_core(dab: Dab, world: vec2<f32>) -> bool {
 fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, count: u32) -> MaterialOutput {
     let pixel = vec2<i32>(floor(fragment_position));
     var exposure = select(textureLoad(stroke_coverage_texture, pixel, 0), vec4<f32>(0.0), style.canvas_opacity.w > 0.5);
-    let edges = style.transport_b.w > 0.5;
-    var total = 0.0;
-    if edges { total = select(textureLoad(stroke_coverage_texture, pixel + vec2<i32>(0, 512), 0).x, 0.0, style.canvas_opacity.w > 0.5); }
-    if exposure.x < 0.0 && !edges { return MaterialOutput(vec4<f32>(0.0), exposure, vec4<f32>(0.0)); }
+    if exposure.x < 0.0 { return MaterialOutput(vec4<f32>(0.0), exposure, vec4<f32>(0.0)); }
     let field = contact_field(world);
     var begin = 0u;
     if exposure.x == 0.0 {
         while begin < count && dither_contact_dose(dabs[first + begin], world, field) <= 0.0 { begin += 1u; }
-        if begin == count { return MaterialOutput(vec4<f32>(total, 0.0, 0.0, 0.0), exposure, vec4<f32>(0.0)); }
+        if begin == count { return MaterialOutput(vec4<f32>(0.0), exposure, vec4<f32>(0.0)); }
         exposure.x = dither_palette(world);
     }
     if exposure.x < 0.0 {
-        if edges {
-            var laid = total;
-            for (var index = begin; index < count; index += 1u) {
-                if !joins_contact(dabs[first + index]) { laid = total; }
-                total = max(total, dither_exposure(vec4<f32>(laid), vec4<f32>(dither_contact_dose(dabs[first + index], world, field))).x);
-            }
-        }
-        return MaterialOutput(vec4<f32>(total, 0.0, 0.0, 0.0), exposure, vec4<f32>(0.0));
+        return MaterialOutput(vec4<f32>(0.0), exposure, vec4<f32>(0.0));
     }
     var pairs = select(textureLoad(stroke_coverage_texture, pixel + vec2<i32>(0, 256), 0), vec4<f32>(0.0), style.canvas_opacity.w > 0.5);
     let p1 = dither_point(1u, world);
@@ -179,13 +169,12 @@ fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, c
     let f5 = contact_field(p5);
     let f6 = contact_field(p6);
     let f7 = contact_field(p7);
-    var laid = MaterialOutput(vec4<f32>(total), exposure, pairs);
+    var laid = MaterialOutput(vec4<f32>(0.0), exposure, pairs);
     for (var index = begin; index < count; index += 1u) {
         let dab = dabs[first + index];
-        if !joins_contact(dab) { laid = MaterialOutput(vec4<f32>(total), exposure, pairs); }
+        if !joins_contact(dab) { laid = MaterialOutput(vec4<f32>(0.0), exposure, pairs); }
         let amount = dither_contact_dose(dab, world, field);
         if amount <= 0.0 { continue; }
-        if edges { total = max(total, dither_exposure(laid.color, vec4<f32>(amount)).x); }
         if dither_sources_in_solid_core(dab, world) {
             exposure = max(exposure, dither_exposure(laid.coverage, amount * vec4<f32>(0.0, 1.0, 1.0, 1.0)));
             pairs = max(pairs, dither_exposure(laid.wetness, vec4<f32>(amount)));
@@ -197,7 +186,7 @@ fn smudge_fragment(fragment_position: vec2<f32>, world: vec2<f32>, first: u32, c
                 brush_footprint(dab, p6, f6), brush_footprint(dab, p7, f7))));
         }
     }
-    return MaterialOutput(vec4<f32>(total, 0.0, 0.0, 0.0), exposure, pairs);
+    return MaterialOutput(vec4<f32>(0.0), exposure, pairs);
 }
 
 fn dither_palette(world: vec2<f32>) -> f32 {

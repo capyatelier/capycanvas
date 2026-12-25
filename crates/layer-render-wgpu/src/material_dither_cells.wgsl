@@ -59,13 +59,9 @@ fn transport_coverage(@builtin(global_invocation_id) id: vec3<u32>) {
             if cell.dirty != 0u {
                 textureStore(material_coverage_output, pixel, cell.state.coverage);
                 textureStore(material_coverage_output, pixel + vec2<i32>(0, 256), cell.state.wetness);
-                if style.transport_b.w > 0.5 { textureStore(material_coverage_output, pixel + vec2<i32>(0, 512), cell.state.color); }
             } else {
                 textureStore(material_coverage_output, pixel, textureLoad(stroke_coverage_texture, pixel, 0));
                 textureStore(material_coverage_output, pixel + vec2<i32>(0, 256), textureLoad(stroke_coverage_texture, pixel + vec2<i32>(0, 256), 0));
-                if style.transport_b.w > 0.5 {
-                    textureStore(material_coverage_output, pixel + vec2<i32>(0, 512), textureLoad(stroke_coverage_texture, pixel + vec2<i32>(0, 512), 0));
-                }
             }
         }
     }
