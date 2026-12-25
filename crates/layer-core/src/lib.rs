@@ -26,9 +26,7 @@ pub use image_metadata::{ImageResolution, PhotoMetadata, ResolutionUnit};
 mod brush_options;
 pub use brush_options::*;
 mod contact;
-pub use contact::{
-    BrushBristles, BrushContact, BrushDryMedia, BrushDryPose,
-};
+pub use contact::{BrushContact, BrushDryMedia, BrushDryPose};
 mod contact_presets;
 pub use contact_presets::CONTACT_BRUSH_PRESETS;
 mod stamp_presets;
@@ -1756,7 +1754,7 @@ impl BrushSnapshot {
         self.execution_class() == BrushExecution::Dry
             && self.tip == BrushTip::AnalyticEllipse
             && self.transport.is_none()
-            && self.contact.is_some_and(|contact| contact.dry.is_none() && contact.bristles.is_none())
+            && self.contact.is_some_and(|contact| contact.dry.is_none())
     }
 
     pub fn needs_document_paper(&self) -> bool {
@@ -1787,7 +1785,7 @@ impl BrushSnapshot {
 
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
-        contact.bristles.is_none() && contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
+        contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
             && contact.fiber_strength == 0. && contact.depletion == 0.
             && self.tip == BrushTip::AnalyticEllipse && self.execution_class() == BrushExecution::Dry && self.grain.is_none()
             && self.hardness >= contact_presets::PEN_HARDNESS && self.flow >= contact_presets::PEN_FLOW
@@ -1876,7 +1874,6 @@ impl BrushSnapshot {
             return false;
         }
         self.active_second_tip().is_some_and(|second| second.mode == SecondTipMode::Color)
-            || self.contact.is_some_and(|contact| contact.bristles.is_some())
             || self.color_dynamics.stamp_secondary_jitter > 0.0
             || self.color_dynamics.stroke_secondary_jitter > 0.0
             || self.mappings.iter().any(|mapping| {
@@ -4651,11 +4648,12 @@ mod tests {
     }
 
     #[test]
-    fn a_contact_saved_with_removed_ink_settings_opens_without_them() {
+    fn a_contact_saved_with_removed_settings_opens_without_them() {
         let contact = default_brush(DefaultBrushPreset::Fude).contact.unwrap();
         let mut saved = serde_json::to_value(contact).unwrap();
-        for (key, value) in [("pooling", 0.8), ("breakup", 0.6), ("breakup_speed", 12.)] {
-            assert!(saved.as_object_mut().unwrap().insert(key.into(), value.into()).is_none(), "{key} is not written");
+        let bristles = serde_json::json!({ "texture_scale": 1.0, "splay": 0.65, "load": 0.8, "streak_rgba_linear": [0.02, 0.02, 0.018, 1.0] });
+        for (key, value) in [("pooling", 0.8.into()), ("breakup", 0.6.into()), ("breakup_speed", 12.into()), ("bristles", bristles)] {
+            assert!(saved.as_object_mut().unwrap().insert(key.into(), value).is_none(), "{key} is not written");
         }
         assert_eq!(serde_json::from_value::<BrushContact>(saved).unwrap(), contact);
     }
@@ -4715,7 +4713,6 @@ mod tests {
             assert_eq!(brush.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel, "{preset:?}");
         }
         assert!(default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat).uses_second_color());
-        assert!(default_brush(DefaultBrushPreset::BristlePaintbrush).uses_second_color());
         assert!(!default_brush(DefaultBrushPreset::GPen).uses_second_color());
         assert!(!default_brush(DefaultBrushPreset::Paintbrush).uses_second_color());
         assert!(!default_brush(DefaultBrushPreset::Smudge).uses_second_color());

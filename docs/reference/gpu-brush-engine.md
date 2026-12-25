@@ -60,7 +60,7 @@ Uniform retouching retains raw contact coverage independently of source alpha;
 source transparency limits the accumulated transfer before stroke Opacity is applied.
 Full-opacity beveled blocks and partial-opacity ordinary dry contacts skip
 contact work at an exact final RGBA value for normal constant-color batches.
-Variable colors, selections, locked alpha, bristles and coverage passes retain
+Variable colors, selections, locked alpha and coverage passes retain
 their existing evaluation.
 
 The current fixed-size `Dab` already carries geometry, motion, resolved color,
@@ -178,8 +178,7 @@ The full brush retains three kinds of state.
 
 - a double-buffered 64×64 RGBA32Float reservoir for brush-local spatial paint;
 - loaded color/material and water;
-- contact orientation and the previous pose;
-- optional bristle/contact data added behind a separate feature stage.
+- contact orientation and the previous pose.
 
 ### Per-step transient state
 

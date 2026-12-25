@@ -128,7 +128,7 @@ fn dither_contact_dose(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> f32 {
 }
 
 fn dither_sources_in_solid_core(dab: Dab, world: vec2<f32>) -> bool {
-    if style.flags.x <= 0.5 || bristles_enabled()
+    if style.flags.x <= 0.5
         || contact_feature(1u, style.contact_a.x > 0.5) || contact_feature(64u, style.contact_a.z > 0.5) { return false; }
     let radius = max(min(dab.radii.x, dab.radii.y), 0.005);
     let solid = max(1.0 - max(1.0 - clamp(dab.hardness, 0.0, 1.0), 1.0 / radius), 0.0);

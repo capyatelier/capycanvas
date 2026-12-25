@@ -622,6 +622,12 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             wet_mix: BrushWetMix { pull: 0.87, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
         }),
+        P::BristlePaintbrush => BrushSnapshot {
+            diameter: 92.,
+            color_dynamics: BrushColorDynamics::default(),
+            second_tip: Some(BrushSecondTip { tip: images(&[LOADED_BRISTLES_TIP_ASSET]), mode: SecondTipMode::Color, strength: 0.8, ..Default::default() }),
+            ..stamp_brush(P::DoubleLoadedAcrylicFlat)
+        },
         P::Mongoose => in_own_frame(|| BrushSnapshot {
             tip: images(&[MUNGRISDALE_R3V1_01_TIP_ASSET, MUNGRISDALE_R3V1_02_TIP_ASSET, MUNGRISDALE_R3V1_03_TIP_ASSET, MUNGRISDALE_R3V1_04_TIP_ASSET]),
             diameter: 90.,

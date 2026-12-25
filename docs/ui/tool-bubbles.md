@@ -175,7 +175,7 @@ everything rests.
   canvas's zoom, behind every bubble, and follows each change; the pointer
   hides while it shows, and the setting's name and value show below. Halo arcs
   for the other settings that shape a single dab (opacity, hardness, angle,
-  grain depth, material hardness, bristle scale and load;
+  grain depth and material hardness;
   `tool_settings::shapes_dab`) show the same dab. Taper arcs
   (`tool_settings::shapes_taper`) show a short straight line of the brush with
   both ends tapered instead, fitted to the inner diameter of the first halo ring

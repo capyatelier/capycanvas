@@ -9,9 +9,7 @@ CPU engine and pixel work in the GPU renderer. Every platform uses both parts.
 Solid dry media use analytic relief and stationary paper to decide where pigment
 contacts the canvas. Ink and textured paint share swept placement with their own
 material response. See [Contact brush engine](contact-brush-engine.md) for the
-implementation and [design decisions](../history/brushes/dry-media-contact.md). The
-[Bristle Paintbrush](../development/bristle-paintbrush.md) sweeps a fan of hairs
-through the same contact path.
+implementation and [design decisions](../history/brushes/dry-media-contact.md).
 
 ## Brush definitions and strokes
 
@@ -148,7 +146,7 @@ differ by more than 2 % of the wider one (at least 0.05 px), most densely at the
 tip, so round ends are not drawn as cones. Dry media also add contacts where the
 contact pressure changes by more than 2 %, and at each end's boundary, and their
 start, corner and end caps come from the shaped contacts. Any brush that can taper
-shows the controls: every Uniform contact brush without dry media or bristles, and
+shows the controls: every Uniform contact brush without dry media, and
 every Flow dry-media brush, whose size follows one Pressure mapping that rises, or
 stays flat and multiplies or replaces, and whose other size mappings multiply
 (`layer_engine::can_taper`); other brushes ignore it. Taper shapes only the
@@ -391,15 +389,14 @@ strength `k`:
   load carries two colors that turn with the tip.
 
 By default (`SecondColorSource::ColorPanel`), brushes that use a second color
-— a Two colors stamp tip, contact bristle streaks (`contact.bristles`), or
-secondary color dynamics (`stamp_secondary_jitter`, `stroke_secondary_jitter`,
+— a Two colors stamp tip or secondary color dynamics (`stamp_secondary_jitter`, `stroke_secondary_jitter`,
 `BrushTarget::SecondaryColor`) — take their primary from the color panel's
 foreground swatch (or the temporary paint when active) and their second color
 from the background swatch, regardless of which swatch is selected. Single-color
 brushes keep the selected swatch. Setting `secondary_color_source` to
 `SecondColorSource::Brush` ("This brush" in the Color section) keeps the brush's
-own stored `secondary_color_rgba_linear` for all three uses (also feeding
-`bristles.streak_rgba_linear`) without swatch changes overwriting it.
+own stored `secondary_color_rgba_linear` for both uses without swatch changes
+overwriting it.
 
 Path modes apply only to dry stamps and Two colors only to wet ones; any other
 combination paints as Off. Off keeps the original pipelines, so a brush without

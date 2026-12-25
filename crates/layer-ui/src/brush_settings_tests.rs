@@ -520,7 +520,7 @@ fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
 #[test]
 fn a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order() {
     use crate::BrushSettingsSection as S;
-    assert_eq!(S::ALL, [S::Main, S::Stroke, S::Tip, S::Texture, S::SecondTip, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Blender, S::Color, S::Blending, S::Mixing, S::Smoothing, S::Pen]);
+    assert_eq!(S::ALL, [S::Main, S::Stroke, S::Tip, S::Texture, S::SecondTip, S::Material, S::Watercolor, S::Liquify, S::Blender, S::Color, S::Blending, S::Mixing, S::Smoothing, S::Pen]);
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     let view = s.state.brush_settings.clone().unwrap();
     let main_head = |view: &crate::BrushSettingsView| view.group(S::Main).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
@@ -1208,10 +1208,6 @@ fn style_only_setting(id: &str) -> bool {
             | "grain_start_at_stroke_start"
             | "grain_repeat_across"
             | "material_hardness"
-            | "bristle_scale"
-            | "bristle_load"
-            | "bristle_gap"
-            | "bristle_stagger"
             | "paint"
             | "dilution"
             | "charge"
@@ -1547,12 +1543,6 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
 
     let eraser = open_brush_settings(DefaultBrushPreset::Eraser);
     assert!(eraser.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).is_none());
-
-    let bristle = open_brush_settings(DefaultBrushPreset::BristlePaintbrush);
-    let bristle_view = bristle.state.brush_settings.as_ref().unwrap();
-    for hidden in ["hardness", "spacing", "roundness", "angle_follow", "size_jitter", "rotation_jitter", "count"] {
-        assert!(!shows(bristle_view, hidden), "Bristle must hide {hidden}");
-    }
 
     let mut spray = open_brush_settings(DefaultBrushPreset::Spray);
     spray.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::WetPaint } }).unwrap();
@@ -2996,7 +2986,7 @@ fn stale_header_and_row_menu_actions_cannot_mutate_the_next_brush() {
 #[test]
 fn brush_settings_search_finds_rows_by_the_words_other_apps_use() {
     use crate::BrushSettingsAction;
-    let mut sessions: Vec<_> = [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::BristlePaintbrush, DefaultBrushPreset::TeaGouacheWash, DefaultBrushPreset::BrushedInk]
+    let mut sessions: Vec<_> = [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::TeaGouacheWash, DefaultBrushPreset::BrushedInk]
         .into_iter().map(open_brush_settings).collect();
     let mut found = |query: &str| sessions.iter_mut().flat_map(|s| {
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: query.into() } }).unwrap();
@@ -3011,7 +3001,7 @@ fn brush_settings_search_finds_rows_by_the_words_other_apps_use() {
     for (query, expected) in [
         ("jitter", "size_jitter"), ("scatter", "scatter_across"), ("grain", "grain_depth"), ("dual brush", "second_mode"),
         ("wet edges", "wet_edge"), ("build-up", "timed_emission"), ("airbrush", "timed_emission"), ("fall off", "falloff_distance"),
-        ("streamline", "smoothing_strength"), ("minimum diameter", "size"), ("bristle", "bristle_scale"), ("dry brush", "Texture"),
+        ("streamline", "smoothing_strength"), ("minimum diameter", "size"), ("dry brush", "Texture"),
         ("spatter", "second_mode"), ("movement", "grain_placement"), ("depth", "grain_depth"), ("timed emission", "timed_emission"),
     ] {
         let ids = found(query);
@@ -3330,7 +3320,6 @@ fn brush_type_tooltips_match_approved_english_and_exist_in_every_language() {
         (BrushType::Stamp, "A stamp image is placed over and over along the stroke, at a set distance apart. Close together, the stamps overlap into a solid line. Pen pressure, tilt and speed can change the size, rotation and opacity of each stamp, and jitter adds random variation."),
         (BrushType::DryMedia, "Graphite simulation, also used for charcoal, chalk and crayon. A pressure map is calculated from a 3D pen tip and a height map of the paper, so light strokes only color the raised grain. A non-linear contact equation simulates the hardness of the material: hard pencils need more pressure to make a dark mark."),
         (BrushType::Ink, "A nib shape is swept along the stroke to draw one continuous line, instead of a row of stamps. Pressure changes the size of the nib, which sets the width of the line. A flat, angled nib draws thick lines in one direction and thin lines in the other, like a calligraphy pen."),
-        (BrushType::Bristle, "Simulation of a flat brush made of separate hairs, where each hair paints its own streak. Pressing harder spreads the brush and puts more hairs on the paper. Each hair runs out of paint along the stroke, which leaves dry gaps."),
         (BrushType::WetPaint, "Simulation of the paint carried on a brush. The brush is loaded with your color when the stroke starts. As it moves, it picks up color from the layer and mixes it in. Pigment mixing uses the Kubelka-Munk model of real paint, so blue and yellow make green."),
         (BrushType::Watercolor, "Live fluid simulation, 60 steps a second. A lattice Boltzmann solver moves water through the paper in cells 4-8 pixels wide. A second, coarser solver in the Stable Fluids family pushes open puddles around."),
         (BrushType::Blender, "Smears the color already on the layer, without adding any of its own. Each point under the brush takes color from where the brush just came from, so colors stretch along the stroke and mix with what is there."),
@@ -3583,55 +3572,6 @@ fn angle_follows_alone_decides_what_turns_the_tip() {
     let mut ordered = layer_core::default_brush(DefaultBrushPreset::HogFlat);
     ordered.stabilization.filter = layer_core::InputFilter::Ordered;
     assert!(!follows.options_for(&ordered).iter().any(|(value, _)| *value == 4), "the ordered stamp engine keeps turning the tip");
-}
-
-#[test]
-fn bristle_clump_settings_edit_in_the_bristles_section_and_survive_saved_state_and_brush_files() {
-    use crate::BrushSettingsSection;
-    let english = Localizer::shared(UiLanguage::English);
-    let preset = DefaultBrushPreset::BristlePaintbrush as u32;
-    let mut s = open_brush_settings(DefaultBrushPreset::BristlePaintbrush);
-    let view = s.state.brush_settings.as_ref().unwrap();
-    let section: Vec<_> = view.group(BrushSettingsSection::Bristles).unwrap().rows.iter().map(|row| row.setting.id).collect();
-    for id in ["bristle_groups", "bristle_gap", "bristle_stagger"] {
-        assert!(section.contains(&id), "{id} belongs with the bristles: {section:?}");
-        assert!(!view.row(id).unwrap().changed, "{id} starts at the stock value");
-    }
-    let clumps = [("bristle_groups", 5.), ("bristle_gap", 0.3), ("bristle_stagger", 0.6)];
-    for (id, value) in clumps {
-        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
-    }
-    let edited = s.engine.configured_brush().contact.unwrap().bristles.unwrap();
-    assert_eq!((edited.groups, edited.gap, edited.stagger), (5, 0.3, 0.6));
-    assert!(s.dispatch(UiAction::SetToolSetting { id: "bristle_groups".into(), value: 2.5 }).is_err());
-
-    let saved: std::collections::BTreeMap<String, f32> = s.tools.overrides[&preset].clone();
-    assert!(clumps.iter().all(|(id, value)| saved.get(*id) == Some(value)), "{saved:?}");
-    let restored = EditingState::restore(&serde_json::to_string(&s.editing_state()).unwrap(), &english);
-    assert_eq!(restored.tools.overrides[&preset], saved);
-
-    let manifest = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert!(clumps.iter().all(|(id, value)| parsed.brushes[0].settings.get(*id) == Some(value)), "{:?}", parsed.brushes[0].settings);
-    let unpacked = parsed.brushes[0].to_snapshot().unwrap().contact.unwrap().bristles.unwrap();
-    assert_eq!((unpacked.groups, unpacked.gap, unpacked.stagger), (5, 0.3, 0.6));
-
-    let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
-    malformed["tools"]["overrides"][preset.to_string()]["bristle_gap"] = serde_json::json!("wide");
-    let mut reopened = session(Platform::Gtk);
-    reopened.restore_editing(EditingState::restore(&malformed.to_string(), &english)).unwrap();
-    reopened.select_brush(preset).unwrap();
-    let kept = reopened.engine.configured_brush().contact.unwrap().bristles.unwrap();
-    assert_eq!((kept.groups, kept.gap, kept.stagger), (5, 0., 0.6), "an unreadable gap falls back alone");
-
-    let bristles = |s: &UiSession<Recorder>| s.engine.configured_brush().contact.unwrap().bristles.unwrap();
-    for groups in [0., 5., 0.] {
-        s.dispatch(UiAction::SetToolSetting { id: "bristle_groups".into(), value: groups }).unwrap();
-        let edited = bristles(&s);
-        assert_eq!((edited.groups, edited.gap, edited.stagger), (groups as u8, 0.3, 0.6), "turning clumps off and on keeps their shape");
-    }
-    let stock = crate::ToolMemory::configured_for_export(preset, &Default::default(), &Default::default(), &Default::default(), Default::default(), None).unwrap();
-    assert_eq!(stock.contact.unwrap().bristles, Some(layer_core::BrushBristles::default()));
 }
 
 #[test]
@@ -4173,4 +4113,32 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
         &*crate::tool_settings::paper_tooth_note(&ordered, false, &english),
         &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_UNAVAILABLE),
     );
+}
+
+#[test]
+fn saved_bristle_settings_and_brush_type_open_as_a_stamp_brush() {
+    let english = Localizer::shared(UiLanguage::English);
+    let preset = DefaultBrushPreset::BristlePaintbrush as u32;
+    let mut s = session(Platform::Gtk);
+    s.select_brush(preset).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.5 }).unwrap();
+    let expected = s.engine.configured_brush().clone();
+    let settings = std::collections::BTreeMap::from([("flow", 0.5), ("bristle_load", 0.4), ("bristle_scale", 1.5)].map(|(id, value)| (id.to_string(), value)));
+    let bristles = serde_json::to_value(&settings).unwrap();
+
+    let mut saved = serde_json::to_value(s.editing_state()).unwrap();
+    saved["tools"]["overrides"][preset.to_string()] = bristles.clone();
+    let restored = EditingState::restore(&saved.to_string(), &english);
+    assert_eq!(restored.tools.overrides[&preset], settings);
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(restored).unwrap();
+    assert_eq!(*reopened.engine.configured_brush(), expected);
+
+    let mut pack = serde_json::to_value(s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap()).unwrap();
+    pack["brushes"][0]["settings"] = bristles;
+    let read = |pack: &serde_json::Value| crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(pack).unwrap()).unwrap();
+    assert_eq!(read(&pack).brushes[0].to_snapshot().unwrap().flow, expected.flow);
+    pack["brushes"][0]["brush_type"] = "bristle".into();
+    assert_eq!(read(&pack).brushes[0].brush_type, Some(BrushType::Stamp));
+    assert!(read(&pack).brushes[0].to_snapshot().unwrap().is_stamp());
 }

@@ -174,7 +174,7 @@ impl WgpuRasterizer {
         if level==0 {return Ok(self.texture_sets.iter().find(|set|set.key==*key).unwrap().bind_group.clone());}
         let grain_level=texture.create_view(&wgpu::TextureViewDescriptor {base_mip_level:level,mip_level_count:Some(1),..Default::default()});
         Ok(create_advanced_texture_bind_group(&self.device,&self.advanced_texture_layout,
-            [self.texture_view(&key.primary)?,&grain_level,self.texture_view(&key.transport)?],&self.brush_sampler))
+            [self.texture_view(&key.primary)?,&grain_level],&self.brush_sampler))
     }
 
     pub(super) fn create_stamp_output_buffer(&self, label: &str, width: u32, height: u32) -> wgpu::Buffer {

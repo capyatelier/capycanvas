@@ -11,7 +11,7 @@ var<uniform> render_target: Target;
 
 @group(2) @binding(1)
 var grain_texture: texture_2d<f32>;
-@group(2) @binding(3)
+@group(2) @binding(2)
 var brush_sampler: sampler;
 
 struct VertexInput {

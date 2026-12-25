@@ -122,7 +122,7 @@ impl LaidByStartPose {
     const CELL: u32 = 32;
 
     fn new(dab: Dab, style: &layer_render::DabStyle) -> Option<Self> {
-        let contact = style.contact.filter(|c| c.dry.is_none() && c.bristles.is_none())?;
+        let contact = style.contact.filter(|c| c.dry.is_none())?;
         let unstreaked = contact.fiber_strength == 0.;
         let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.depletion == 0.;
         let full = dab.flow * dab.color_rgba_linear[3] >= 1.;
@@ -171,126 +171,6 @@ impl LaidByStartPose {
         cells(area.min_y(), area.max_y()).flat_map(|y| cells(area.min_x(), area.max_x()).map(move |x| PixelRect::new(x[0], y[0], x[1], y[1])))
             .filter(|&cell| !self.holds(cell)).fold(PixelRect::EMPTY, PixelRect::union)
     }
-}
-
-/// Everything a fan span paints lies in the convex hull of its contact
-/// rectangles at the start and end poses, widened by the bulge of a roll and
-/// antialiasing. Each hull edge is a constraint `normal · p <= limit`.
-struct FanRegion {
-    bounds: layer_core::Rect,
-    edges: Vec<([f64; 2], f64)>,
-}
-
-impl FanRegion {
-    fn new(dab: Dab) -> Self {
-        let turn = fan_turn(dab).abs();
-        let end = [f64::from(dab.center.x), f64::from(dab.center.y)];
-        let start = [end[0] - f64::from(dab.motion[0]), end[1] - f64::from(dab.motion[1])];
-        let (width, depth) = (dab.previous[1].max(dab.radii[1]).max(0.5), dab.previous[0].max(dab.radii[0]).max(0.5));
-        let margin = f64::from(turn * width.max(depth) * 0.5 + 2.);
-        let mut corners = Vec::with_capacity(8);
-        for (centre, normal, width, depth) in [
-            (start, [dab.previous[2], dab.previous[3]], dab.previous[1], dab.previous[0]),
-            (end, dab.rotation, dab.radii[1], dab.radii[0]),
-        ] {
-            let normal = [f64::from(normal[0]), f64::from(normal[1])];
-            let fan = [-normal[1], normal[0]];
-            let (w, d) = (f64::from(width.max(0.5)) + margin, f64::from(depth.max(0.5)) + margin);
-            for (a, b) in [(1., 1.), (1., -1.), (-1., -1.), (-1., 1.)] {
-                corners.push([
-                    centre[0] + fan[0] * w * a + normal[0] * d * b,
-                    centre[1] + fan[1] * w * a + normal[1] * d * b,
-                ]);
-            }
-        }
-        let hull = convex_hull(corners);
-        let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for p in &hull {
-            for i in 0..2 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
-        }
-        let edges = (0..hull.len())
-            .map(|i| {
-                let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
-                let normal = [b[1] - a[1], a[0] - b[0]];
-                (normal, normal[0] * a[0] + normal[1] * a[1])
-            })
-            .collect();
-        Self {
-            bounds: layer_core::Rect {
-                min: layer_core::Point { x: min[0] as f32, y: min[1] as f32 },
-                max: layer_core::Point { x: max[0] as f32, y: max[1] as f32 },
-            },
-            edges,
-        }
-    }
-
-    /// The bounds of this region within one tile, if any.
-    fn clip(&self, tile: layer_core::Rect) -> Option<layer_core::Rect> {
-        let corners = [
-            tile.min,
-            layer_core::Point { x: tile.max.x, y: tile.min.y },
-            tile.max,
-            layer_core::Point { x: tile.min.x, y: tile.max.y },
-        ];
-        let mut polygon: Vec<[f64; 2]> = corners
-            .iter()
-            .map(|p| [f64::from(p.x), f64::from(p.y)])
-            .collect();
-        for plane in &self.edges {
-            polygon = clip_polygon(&polygon, *plane);
-        }
-        polygon.iter().fold(None, |result: Option<layer_core::Rect>, p| {
-            let q = layer_core::Point { x: p[0] as f32, y: p[1] as f32 };
-            let rect = layer_core::Rect { min: q, max: q };
-            Some(result.map_or(rect, |r| r.union(rect)))
-        })
-    }
-}
-
-/// A bristle fan span's roll between its two poses.
-fn fan_turn(dab: Dab) -> f32 {
-    (dab.previous[2] * dab.rotation[1] - dab.previous[3] * dab.rotation[0])
-        .atan2(dab.previous[2] * dab.rotation[0] + dab.previous[3] * dab.rotation[1])
-}
-
-/// Counter-clockwise hull by Andrew's monotone chain.
-fn convex_hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-    let mut hull: Vec<[f64; 2]> = Vec::with_capacity(points.len() * 2);
-    for pass in 0..2 {
-        let floor = hull.len();
-        for index in 0..points.len() {
-            let p = if pass == 0 { points[index] } else { points[points.len() - 1 - index] };
-            while hull.len() >= floor + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0. {
-                hull.pop();
-            }
-            hull.push(p);
-        }
-        hull.pop();
-    }
-    hull
-}
-
-fn clip_polygon(polygon: &[[f64; 2]], (normal, limit): ([f64; 2], f64)) -> Vec<[f64; 2]> {
-    let side = |p: [f64; 2]| normal[0] * p[0] + normal[1] * p[1] - limit;
-    let mut output = Vec::with_capacity(polygon.len() + 1);
-    for i in 0..polygon.len() {
-        let a = polygon[i];
-        let b = polygon[(i + 1) % polygon.len()];
-        let (sa, sb) = (side(a), side(b));
-        if sa <= 0. {
-            output.push(a);
-        }
-        if (sa <= 0.) != (sb <= 0.) {
-            let t = sa / (sa - sb);
-            output.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-        }
-    }
-    output
 }
 
 fn contact_bounds(mut dab: Dab, radius: f32, corner: Option<f32>) -> layer_core::Rect {
@@ -485,7 +365,6 @@ fn changes_pages_only_where_fed(batch: &DabBatch) -> bool {
     let style = &batch.style;
     batch.kind == DabBatchKind::Persistent && matches!(batch.target, SourceTarget::Paint(_))
         && style.execution == BrushExecution::Dry && style.mode == DabMode::Paint && !style.alpha_locked
-        && !style.contact.is_some_and(|contact| contact.bristles.is_some())
 }
 
 fn feeds_no_paint(dab: &Dab) -> bool {
@@ -516,7 +395,6 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
             .collect();
     }
     let contact = batch.style.contact.as_ref();
-    let fan = contact.is_some_and(|c| c.bristles.is_some());
     let end = preview_end_bounds(batch, dabs);
     let unfed_dabs_are_identities = changes_pages_only_where_fed(batch);
     let mut tiles = std::collections::BTreeMap::<_, BrushTile>::new();
@@ -532,13 +410,10 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
             && contact.is_some_and(|c|c.dry.is_some_and(|d|d.corner==0.)) {midpoint_contact(*original)} else {*original};
         let dab=&shape;
         let plane=completion_plane(*dab,contact);
-        let radius = contact.filter(|_| !fan).map_or(0., |contact| contact_radius(*dab, contact));
-        let hull = (contact.is_some() && !fan && dab.previous[0] > 0.)
+        let radius = contact.map_or(0., |contact| contact_radius(*dab, contact));
+        let hull = (contact.is_some() && dab.previous[0] > 0.)
             .then(|| ContactHull::new(*dab, radius));
-        let region = fan.then(|| FanRegion::new(*dab));
-        let footprint = if let Some(region) = &region {
-            region.bounds
-        } else if contact.is_some() {
+        let footprint = if contact.is_some() {
             contact_bounds(*dab, radius, contact.and_then(|c| c.corner()))
         } else {
             dab.bounds()
@@ -565,25 +440,6 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
                     continue;
                 }
             }
-            let mut clipped = bounds;
-            if let Some(region) = &region {
-                let tile = page_rect(coordinate);
-                let rect = layer_core::Rect {
-                    min: layer_core::Point { x: tile.min_x() as f32, y: tile.min_y() as f32 },
-                    max: layer_core::Point { x: tile.max_x() as f32, y: tile.max_y() as f32 },
-                };
-                let Some(area) = region.clip(rect) else {
-                    continue;
-                };
-                let area = layer_core::Rect {
-                    min: layer_core::Point { x: area.min.x - 1., y: area.min.y - 1. },
-                    max: layer_core::Point { x: area.max.x + 1., y: area.max.y + 1. },
-                };
-                clipped = pixel_rect(area, extent).intersect(bounds);
-                if clipped.is_empty() {
-                    continue;
-                }
-            }
             if let Some(hull) = &hull {
                 let tile = page_rect(coordinate);
                 let rect = tile.to_rect();
@@ -591,7 +447,7 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
                     continue;
                 }
             }
-            let mut area = clipped.intersect(page_rect(coordinate));
+            let mut area = bounds.intersect(page_rect(coordinate));
             if let Some(laid) = &laid {
                 area = laid.rest(area);
                 if area.is_empty() {
@@ -854,21 +710,17 @@ mod tests {
             material: [0., 0., 1., 0.], motion: [0.; 2], previous: [20., 20., 1., 0.],
             contact: [1., 0., 2., 7.], previous_contact: [1., 0., 1., 7.],
         });
-        for contact in [Some(layer_core::BrushContact::default()), Some(layer_core::BrushContact {
-            bristles: Some(Default::default()), ..Default::default()
-        })] {
-            let mut style = crate::tests::test_style(BrushExecution::Dry);
-            style.contact = contact;
-            let mut batch = crate::test_support::dab_batch(SourceTarget::Paint(layer_core::PaintHandle::from_index(1)), style, PixelRect::full([1024, 256]).to_rect());
-            batch.first_dab = 7;
-            batch.dab_count = dabs.len() as u32;
-            let tiles = plan(&batch, &dabs, [1024, 256]);
-            assert_eq!(tiles.len(), 2);
-            assert_eq!(tiles[0].coordinate, [0, 0]);
-            assert_eq!(tiles[0].indices, [7, 9]);
-            assert!(tiles[1].indices.is_empty());
-            assert_eq!(tiles[1].dabs, 8..9);
-        }
+        let mut style = crate::tests::test_style(BrushExecution::Dry);
+        style.contact = Some(Default::default());
+        let mut batch = crate::test_support::dab_batch(SourceTarget::Paint(layer_core::PaintHandle::from_index(1)), style, PixelRect::full([1024, 256]).to_rect());
+        batch.first_dab = 7;
+        batch.dab_count = dabs.len() as u32;
+        let tiles = plan(&batch, &dabs, [1024, 256]);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].coordinate, [0, 0]);
+        assert_eq!(tiles[0].indices, [7, 9]);
+        assert!(tiles[1].indices.is_empty());
+        assert_eq!(tiles[1].dabs, 8..9);
         let stamp_style = crate::tests::test_style(BrushExecution::Dry);
         assert!(stamp_style.is_stamp());
         let binned = crate::stamp::binning::bin_dabs(
@@ -941,7 +793,6 @@ mod tests {
         assert!(planned(DabBatch { kind: DabBatchKind::Preview, ..batch(&dry, 1) }));
         assert!(planned(DabBatch { target: SourceTarget::Coverage(layer_core::CoverageHandle::from_index(1)), ..batch(&dry, 1) }));
         for style in [layer_render::DabStyle { mode: DabMode::Erase, ..dry.clone() }, layer_render::DabStyle { alpha_locked: true, ..dry.clone() },
-            crate::layer_tests::preset_style(Preset::BristlePaintbrush),
             crate::layer_tests::preset_style(Preset::CloneStamp), crate::layer_tests::preset_style(Preset::DitherBlender)] {
             assert!(planned(batch(&style, 1)), "{style:?}");
         }
@@ -950,104 +801,6 @@ mod tests {
         assert_eq!(pages(&batch(&edged, 1), &[fed]), [[3, 0]]);
         let wet = crate::tests::test_style(BrushExecution::Wet);
         assert_eq!(pages(&batch(&wet, 1), &unfed[..1]).len(), 4);
-    }
-
-    #[test]
-    fn fan_tiles_keep_every_pixel_the_moving_contact_touches_and_skip_the_rest() {
-        let touched = |dab: Dab, p: [f32; 2]| {
-            let end = [dab.center.x, dab.center.y];
-            let start = [end[0] - dab.motion[0], end[1] - dab.motion[1]];
-            (0..=64).any(|step| {
-                let t = step as f32 / 64.;
-                let mix = |a: f32, b: f32| a + (b - a) * t;
-                let normal = [mix(dab.previous[2], dab.rotation[0]), mix(dab.previous[3], dab.rotation[1])];
-                let length = normal[0].hypot(normal[1]).max(0.0001);
-                let normal = [normal[0] / length, normal[1] / length];
-                let q = [p[0] - mix(start[0], end[0]), p[1] - mix(start[1], end[1])];
-                let across = (q[1] * normal[0] - q[0] * normal[1]).abs();
-                let along = (q[0] * normal[0] + q[1] * normal[1]).abs();
-                across <= mix(dab.previous[1], dab.radii[1]).max(0.5) + 1.
-                    && along <= mix(dab.previous[0], dab.radii[0]).max(0.5) + 1.
-            })
-        };
-        let mut style = crate::tests::test_style(BrushExecution::Dry);
-        style.contact = Some(layer_core::BrushContact {
-            bristles: Some(Default::default()),
-            ..Default::default()
-        });
-        let mut seed = 0x2545_f491_u32;
-        let mut random = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as f32 / u32::MAX as f32
-        };
-        let (mut kept, mut skipped) = (0, 0);
-        for case in 0..60 {
-            let angle = random() * std::f32::consts::TAU;
-            let turn = if case % 3 == 0 { (random() - 0.5) * 0.6 } else { 0. };
-            let travel = if case % 5 == 0 { 0. } else { random() * 400. };
-            let heading = random() * std::f32::consts::TAU;
-            let dab = Dab {
-                center: layer_core::Point { x: 700. + random() * 200., y: 700. + random() * 200. },
-                radii: [20. + random() * 120., 50. + random() * 450.],
-                rotation: [(angle + turn).cos(), (angle + turn).sin()],
-                motion: [heading.cos() * travel, heading.sin() * travel],
-                color_rgba_linear: [1.; 4],
-                flow: 1.,
-                hardness: 1.,
-                texture_sign: [1.; 2],
-                material: [f32::from(u8::from(case % 3 == 0)), 0., 1., 0.],
-                previous: [20. + random() * 120., 50. + random() * 450., angle.cos(), angle.sin()],
-                contact: [1., 0., 2., 7.],
-                previous_contact: [1., 0., if case % 4 == 0 { 0. } else { 1. }, 7.],
-            };
-            let batch = DabBatch {
-                preview_end: None,
-                stroke_id: StrokeId(1),
-                target: SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
-                kind: DabBatchKind::Persistent,
-                stroke_start: false,
-                stroke_end: false,
-                held_preview: false,
-                first_dab: 0,
-                dab_count: 1,
-                first_stroke_dab: 0,
-                style: style.clone(),
-                damage: layer_core::Rect {
-                    min: layer_core::Point { x: 0., y: 0. },
-                    max: layer_core::Point { x: 1600., y: 1600. },
-                },
-            };
-            let mut planned = vec![false; 1600 * 1600];
-            for tile in plan(&batch, &[dab], [1600, 1600]) {
-                let origin = [tile.coordinate[0] * PAGE_SIZE, tile.coordinate[1] * PAGE_SIZE];
-                for y in origin[1] + tile.local.min_y()..origin[1] + tile.local.max_y() {
-                    let row = y as usize * 1600;
-                    planned[row + (origin[0] + tile.local.min_x()) as usize..row + (origin[0] + tile.local.max_x()) as usize]
-                        .fill(true);
-                }
-            }
-            let reach = dab.radii[0].max(dab.radii[1]).max(dab.previous[0]).max(dab.previous[1]) * 1.5 + 2.;
-            let start = [dab.center.x - dab.motion[0], dab.center.y - dab.motion[1]];
-            let near = |x: f32, y: f32| {
-                x >= dab.center.x.min(start[0]) - reach && x <= dab.center.x.max(start[0]) + reach
-                    && y >= dab.center.y.min(start[1]) - reach && y <= dab.center.y.max(start[1]) + reach
-            };
-            for y in (0..1600).step_by(3) {
-                for x in (0..1600).step_by(3) {
-                    let covered = planned[y as usize * 1600 + x as usize];
-                    let p = [x as f32 + 0.5, y as f32 + 0.5];
-                    if near(p[0], p[1]) && touched(dab, p) {
-                        assert!(covered, "case {case}: pixel {x},{y} is outside the planned tiles");
-                        kept += 1;
-                    } else if !covered {
-                        skipped += 1;
-                    }
-                }
-            }
-        }
-        assert!(kept > 10_000 && skipped > kept * 2, "kept {kept}, skipped {skipped}");
     }
 
     #[test]

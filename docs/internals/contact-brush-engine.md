@@ -13,7 +13,7 @@ Pencil, Pointy Pencil, Shading Pencil, Charcoal, Chalk, Pastel Block and Crayon 
 [analytic relief contact](../../crates/layer-render-wgpu/src/relief.wgsl).
 Their edge taper comes from missing paper contacts, with a narrow transition in
 pigment transfer. Contact geometry does not multiply the result by a broad opacity
-feather. Ink, paint, scumble and bristles retain their own material response.
+feather. Ink, paint and scumble retain their own material response.
 
 Each dry brush has three built-in poses: upright, writing at 40°, and side contact
 at 60° from the surface normal. Cubic Hermite interpolation resolves the dimensions
@@ -108,7 +108,7 @@ their variation identity and the immutable settling curve for that endpoint;
 contacts evaluate lazily for the lift.
 Anchor steps use size-only evaluation when the quarter-minor-radius bound matters.
 Samples held during mid-stroke
-rest are discarded. Wet stamps, bristle contact and time-based spraying retain
+rest are discarded. Wet stamps and time-based spraying retain
 their own contact behavior.
 
 Uniform dry media hold the opening contact and prefix within one captured
@@ -311,7 +311,7 @@ Pointwise deposition and transported materials share their compositing helpers
 but compile separate dependency sets. Each module serves one material operation
 and one set of contact flags. A branch on a module constant still hands every
 function it calls to the device compiler, so a module composes stub entry points
-for the features it cannot reach: relief, bristles, evolving contact, retouch
+for the features it cannot reach: relief, evolving contact, retouch
 sampling, the selection lookup in aggregate kernels, which only run without a
 selection, and, in normal-blend kernels, the blend-mode formulas. Dry kernels
 for other blend modes and wet and watercolor page kernels compile only their
@@ -378,9 +378,7 @@ projects the sweep in the nib's metric, avoiding scalloped edges on angled nibs.
 Ink combines contact requests as coverage union; Strength controls transfer and
 Opacity limits the stroke's contribution. Boundary roughness uses stationary noise. Brushed ink uses coherent
 strand gaps and declining ink supply.
-The [Bristle Paintbrush](../development/bristle-paintbrush.md) retains its hair fan
-and paint-loading evaluator. These responses are distinct from solid dry-media
-relief; a textured paintbrush is not classified as dry pigment by its texture alone.
+These responses are distinct from solid dry-media relief; a textured paintbrush is not classified as dry pigment by its texture alone.
 
 `BrushContact::rectangular` sweeps a rectangle instead of an ellipse, for the Block
 Eraser. Coverage follows depth measured along the rectangle's own axes: the

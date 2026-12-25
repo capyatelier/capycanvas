@@ -49,7 +49,6 @@ pub(crate) type IdSet<K> = std::collections::HashSet<K, layer_core::authored::ve
 
 mod builtin_masks;
 mod paper;
-mod bristle_table;
 #[cfg(test)]
 mod kernel_spirv;
 #[cfg(test)]
@@ -758,8 +757,7 @@ impl BrushPassPlan {
     fn for_style(style: &layer_render::DabStyle) -> Self {
         let grouped = pointwise(style) && style.opacity < 1.;
         let coverage = (style.rendering.accumulation == BrushAccumulation::Uniform
-            && (!grouped || style.contact.is_some_and(|c| c.bristles.is_some())
-                || matches!(style.execution, BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal)))
+            && (!grouped || matches!(style.execution, BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal)))
             || (style.opacity < 1. && !grouped)
             || style.rendering.edge_after_stroke
             || stable_blender(style);
@@ -1050,8 +1048,6 @@ impl MaskAsset {
 
 fn publishes_brush_outline(id: &AssetId) -> bool {
     id.0.as_ref() != WHITE_MASK_ASSET
-        && id.0.as_ref() != bristle_table::HAIRS_ASSET
-        && id.0.as_ref() != bristle_table::FIELD_ASSET
         && layer_core::paper::paper_id_from_asset(&id.0).is_none()
         && !layer_core::tip_masks::is_builtin_stroke_texture(&id.0)
 }
@@ -1068,7 +1064,6 @@ struct TipArrayAsset {
 struct TextureSetKey {
     primary: AssetId,
     grain: AssetId,
-    transport: AssetId,
 }
 
 struct TextureSet {
@@ -2329,14 +2324,7 @@ impl WgpuRasterizer {
             .and_then(paper::PaperTile::id_for)
             .or_else(|| style.grain.as_ref().and_then(|g| g.texture.clone()))
             .unwrap_or_else(|| white.clone());
-        if style.contact.is_some_and(|c| c.bristles.is_some()) {
-            return TextureSetKey {
-                primary: AssetId::from(bristle_table::HAIRS_ASSET),
-                grain,
-                transport: AssetId::from(bristle_table::FIELD_ASSET),
-            };
-        }
-        TextureSetKey { primary, grain, transport: white }
+        TextureSetKey { primary, grain }
     }
 
     fn prepare_paper(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<(), GpuRasterError> {
@@ -2482,11 +2470,10 @@ impl WgpuRasterizer {
         }
         let primary = self.texture_view(&key.primary)?;
         let grain = self.texture_view(&key.grain)?;
-        let transport = self.texture_view(&key.transport)?;
         let bind_group = create_advanced_texture_bind_group(
             &self.device,
             &self.advanced_texture_layout,
-            [primary, grain, transport],
+            [primary, grain],
             &self.brush_sampler,
         );
         let relief = self.papers.relief(&key.grain).unwrap_or(1.);
@@ -2526,7 +2513,7 @@ impl WgpuRasterizer {
             return None;
         }
         tips.into_iter()
-            .chain([key.primary, key.grain, key.transport])
+            .chain([key.primary, key.grain])
             .chain(tooth_paper)
             .find(|id| {
                 self.texture_view(id).is_err()
@@ -6451,12 +6438,9 @@ struct StyleGpu {
     contact_a: [f32; 4],
     contact_b: [f32; 4],
     contact_c: [f32; 4],
-    bristles: [f32; 4],
-    bristle_streak: [f32; 4],
     stable_blender: [f32; 4],
     grain_axes: [f32; 4],
     contact_d: [f32; 4],
-    bristle_clumps: [f32; 4],
 }
 
 impl WgpuRasterizer {
@@ -6521,12 +6505,9 @@ impl StyleGpu {
             contact_a: [0.0; 4],
             contact_b: [0.0; 4],
             contact_c: [0.0; 4],
-            bristles: [0.0; 4],
-            bristle_streak: [0.0; 4],
             stable_blender: [0.0; 4],
             grain_axes: [0.0; 4],
             contact_d: [0.0; 4],
-            bristle_clumps: [0.0; 4],
         }
     }
 
@@ -6615,11 +6596,6 @@ impl StyleGpu {
             result.deformation = [style.wet_mix.stretch, 0., style.wet_mix.refill, style.wet_mix.average];
         }
         if let Some(contact) = style.contact {
-            if let Some(bristles) = contact.bristles {
-                result.bristles = [1., bristles.texture_scale, bristles.load, bristles.splay];
-                result.bristle_streak = bristles.streak_rgba_linear;
-                result.bristle_clumps = [f32::from(bristles.groups), bristles.gap, bristles.stagger, 0.];
-            }
             let paper = contact.paper * grain.map_or(1., |grain| grain.depth) * relief;
             result.contact_a = [1.0, paper, f32::from(contact.dry.is_some()), contact.edge_roughness];
             let edge_scale = contact.resolved_edge_scale(style.diameter);
@@ -6741,8 +6717,8 @@ fn create_texture_layout(device: &wgpu::Device, filterable: bool) -> bindings::L
 
 fn create_advanced_texture_layout(device: &wgpu::Device) -> bindings::Layout {
     let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
-    let entries = (0..3).map(|binding| bindings::texture(binding, stages, true))
-        .chain([bindings::sampler(3, stages, wgpu::SamplerBindingType::Filtering)])
+    let entries = (0..2).map(|binding| bindings::texture(binding, stages, true))
+        .chain([bindings::sampler(2, stages, wgpu::SamplerBindingType::Filtering)])
         .collect::<Vec<_>>();
     bindings::layout(device, "layer advanced brush texture layout", &entries)
 }
@@ -6842,7 +6818,7 @@ fn create_texture_bind_group(
 fn create_advanced_texture_bind_group(
     device: &wgpu::Device,
     layout: &bindings::Layout,
-    views: [&wgpu::TextureView; 3],
+    views: [&wgpu::TextureView; 2],
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     let resources = views.map(wgpu::BindingResource::TextureView).into_iter();
@@ -7334,43 +7310,6 @@ fn resample_r8_square(src: &[u8], src_w: u32, src_h: u32, side: u32) -> Vec<u8> 
         }
     }
     out
-}
-
-fn periodic_value_noise(
-    normalized_x: f32,
-    normalized_y: f32,
-    cells_x: u32,
-    cells_y: u32,
-    seed: u32,
-) -> f32 {
-    let grid_x = normalized_x * cells_x as f32;
-    let grid_y = normalized_y * cells_y as f32;
-    let x0 = grid_x.floor() as u32 % cells_x;
-    let y0 = grid_y.floor() as u32 % cells_y;
-    let x1 = (x0 + 1) % cells_x;
-    let y1 = (y0 + 1) % cells_y;
-    let fraction_x = grid_x.fract();
-    let fraction_y = grid_y.fract();
-    let smooth_x = fraction_x * fraction_x * (3.0 - 2.0 * fraction_x);
-    let smooth_y = fraction_y * fraction_y * (3.0 - 2.0 * fraction_y);
-    let top = lattice_noise(x0, y0, seed)
-        + (lattice_noise(x1, y0, seed) - lattice_noise(x0, y0, seed)) * smooth_x;
-    let bottom = lattice_noise(x0, y1, seed)
-        + (lattice_noise(x1, y1, seed) - lattice_noise(x0, y1, seed)) * smooth_x;
-    top + (bottom - top) * smooth_y
-}
-
-fn lattice_noise(x: u32, y: u32, seed: u32) -> f32 {
-    let mut value = x
-        .wrapping_mul(0x9e37_79b9)
-        .wrapping_add(y.wrapping_mul(0x85eb_ca6b))
-        ^ seed;
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb_352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846c_a68b);
-    value ^= value >> 16;
-    (value & 0x00ff_ffff) as f32 / 0x00ff_ffff_u32 as f32
 }
 
 #[cfg(test)]

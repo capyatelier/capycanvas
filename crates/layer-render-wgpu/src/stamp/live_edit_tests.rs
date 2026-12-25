@@ -76,10 +76,6 @@ fn set_brush_with_contact(engine: &mut CanvasEngine<WgpuRasterizer>, brush: Brus
         preset_id,
         contact_generation: 1,
         primary_color_linear: brush.color_rgba_linear,
-        secondary_color_linear: brush
-            .contact
-            .and_then(|c| c.bristles)
-            .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
     };
     engine.set_brush(brush).unwrap();
     engine.set_live_contact(Some(meta));
@@ -965,9 +961,6 @@ fn live_edit_phase2_contact_dry_media_settled_parity_and_cancel() {
     let make_preset = |preset: DefaultBrushPreset, diameter: f32, opacity: f32, accum: Option<BrushAccumulation>| {
         let mut b = default_brush(preset);
         b.color_rgba_linear = [0.85, 0.2, 0.15, 1.0];
-        if let Some(bristles) = b.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-            bristles.streak_rgba_linear = [0.15, 0.75, 0.3, 1.0];
-        }
         b.diameter = diameter;
         b.opacity = opacity;
         b.stabilization.strength = 0.0;
@@ -988,7 +981,6 @@ fn live_edit_phase2_contact_dry_media_settled_parity_and_cancel() {
         ("GPen", make_preset(DefaultBrushPreset::GPen, 16.0, 1.0, None), make_preset(DefaultBrushPreset::GPen, 32.0, 1.0, None)),
         ("Monoline", make_preset(DefaultBrushPreset::Monoline, 18.0, 1.0, None), make_preset(DefaultBrushPreset::Monoline, 34.0, 1.0, None)),
         ("WetInk", make_preset(DefaultBrushPreset::WetInk, 24.0, 1.0, None), make_preset(DefaultBrushPreset::WetInk, 44.0, 1.0, None)),
-        ("BristlePaintbrush", make_preset(DefaultBrushPreset::BristlePaintbrush, 28.0, 1.0, None), make_preset(DefaultBrushPreset::BristlePaintbrush, 46.0, 1.0, None)),
     ];
 
     for (index, (name, brush_a, brush_b)) in cases.into_iter().enumerate() {

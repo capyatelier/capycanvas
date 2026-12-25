@@ -124,7 +124,7 @@ Size and Strength usually come first. Clear Water and Lifting Brush omit
 Strength because they apply no fresh pigment. Immutable
 brush capabilities and execution family choose the remaining primary controls;
 changing a value to zero does not change that layout. Dry media place Texture
-strength before Material hardness. Bristles promote Load and Scale, wet paint
+strength before Material hardness. Wet paint
 promotes Paint and Pull, watercolor promotes Water load (and Tip angle for Flat
 and Filbert tips), and smudge promotes Pull. Ordinary brushes promote Hardness
 when applicable. A promoted field appears once, without a category heading.
@@ -134,7 +134,7 @@ It ranges from 0 to 100, defaults to 6 and uses a logarithmic slider with 30 at
 75% travel. Each brush retains its value; selection and coverage-mask tools omit
 it. Command search labels the control Smoothing.
 
-Secondary categories follow a shared order: Taper, Tip, Material, Texture, Bristles,
+Secondary categories follow a shared order: Taper, Tip, Material, Texture,
 Mixing, Watercolor, Bleed, Liquify and Blending. Brush Color mixing joins the
 secondary Mixing category in Tool Options. For brushes that can taper, the Taper section opens with
 the Taper type choice (Auto, Off, Fixed, Proportional), a labeled row of icon radio

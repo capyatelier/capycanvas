@@ -21,7 +21,6 @@ pub struct LiveContactMetadata {
     pub preset_id: u32,
     pub contact_generation: u64,
     pub primary_color_linear: [f32; 4],
-    pub secondary_color_linear: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -747,12 +746,6 @@ pub(crate) fn resolve_live_brush_and_style(
     )
     .into_owned();
     brush.color_rgba_linear = editable.contact.primary_color_linear;
-    if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-        bristles.streak_rgba_linear = match brush.color_dynamics.secondary_color_source {
-            layer_core::SecondColorSource::ColorPanel => editable.contact.secondary_color_linear,
-            layer_core::SecondColorSource::Brush => brush.color_dynamics.secondary_color_rgba_linear,
-        };
-    }
     if editable.target.is_coverage() {
         brush = brush.normalized_for_mask();
         brush.color_rgba_linear = [1.0, 1.0, 1.0, editable.contact.primary_color_linear[3]];
@@ -1214,26 +1207,26 @@ mod tests {
             },
         );
 
-        let mut bristle = default_brush(DefaultBrushPreset::BristlePaintbrush);
-        bristle.color_rgba_linear = [0.15, 0.58, 0.34, 1.0];
-        bristle.color_dynamics = rich_dynamics;
-        bristle.taper = BrushTaper {
+        let mut ink = default_brush(DefaultBrushPreset::BrushedInk);
+        ink.color_rgba_linear = [0.15, 0.58, 0.34, 1.0];
+        ink.color_dynamics = rich_dynamics;
+        ink.taper = BrushTaper {
             mode: TaperMode::Proportional,
             fixed_widths: [0.0, 0.0],
             proportional_shares: [0.22, 0.31],
             pointiness: 0.42,
         };
-        let bristle_stroke = rich_stroke(&bristle, true, true, &[6]);
+        let ink_stroke = rich_stroke(&ink, true, true, &[6]);
         assert_wire_matches_run(
-            "bristle_paintbrush",
+            "brushed_ink",
             LiveEditDabJob {
                 id: 2,
                 target_generation: 2,
                 is_settle: true,
-                stroke: bristle_stroke,
+                stroke: ink_stroke,
                 live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(202),
-                brush: bristle,
+                brush: ink,
                 space: RgbSpace::DisplayP3,
                 max_dabs: MAX_LIVE_EDIT_DABS,
             },

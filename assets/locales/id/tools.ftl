@@ -261,14 +261,8 @@ tool-setting-taper-start = Peruncingan awal
 tool-setting-taper-end = Peruncingan akhir
 tool-setting-taper-pointiness = Ketajaman peruncingan
 
-tool-setting-bristle-load = Muatan cat
 
-tool-setting-bristle-scale = Skala bulu
 
-tool-setting-bristle-scale-tooltip = Ukuran tekstur bulu relatif terhadap ukuran kuas yang diatur
-tool-setting-bristle-groups = Gumpalan
-tool-setting-bristle-gap = Celah gumpalan
-tool-setting-bristle-stagger = Gumpalan tak rata
 
 tool-setting-dilution = Pengenceran
 tool-setting-charge = Muatan cat
@@ -291,7 +285,6 @@ tool-setting-grain-depth = Kekuatan tekstur
 
 tool-setting-group-bleed = Rembesan
 
-tool-setting-group-bristles = Bulu
 
 tool-setting-group-liquify = Cairkan
 
@@ -594,7 +587,6 @@ brush-settings-type = Mesin
 brush-settings-type-stamp = Stempel
 brush-settings-type-dry-media = Media kering
 brush-settings-type-ink = Tinta
-brush-settings-type-bristle = Bulu kuas
 brush-settings-type-wet-paint = Cat basah
 brush-settings-type-watercolor = Cat air
 brush-settings-type-blender = Pembaur
@@ -603,7 +595,6 @@ brush-settings-type-dropped = Beralih ke { $type }. Dilepas: { $dropped }.
 brush-settings-type-about-stamp = Gambar stempel ditempatkan berulang kali sepanjang goresan pada jarak tertentu. Jika rapat, stempel saling bertumpuk menjadi garis utuh. Tekanan, kemiringan, dan kecepatan pena dapat mengubah ukuran, rotasi, dan opasitas tiap stempel, sementara variasi acak menambahkan perbedaan alami.
 brush-settings-type-about-dry-media = Simulasi grafit, juga dipakai untuk arang, kapur, dan krayon. Peta tekanan dihitung dari ujung pena 3D dan peta ketinggian kertas, sehingga goresan tipis hanya mewarnai serat yang menonjol. Persamaan kontak non-linear menyimulasikan kekerasan bahan: pensil keras butuh tekanan lebih kuat untuk hasil yang gelap.
 brush-settings-type-about-ink = Bentuk mata pena disapu sepanjang goresan untuk menggambar satu garis menyambung, bukan deretan stempel. Tekanan mengubah ukuran mata pena yang menentukan ketebalan garis. Mata pena pipih yang miring menghasilkan garis tebal di satu arah dan tipis di arah lain, seperti pena kaligrafi.
-brush-settings-type-about-bristle = Simulasi kuas pipih yang tersusun dari helai bulu terpisah, dengan tiap helai melukis garisnya sendiri. Menekan lebih kuat melebarkan kuas dan menempelkan lebih banyak bulu ke kertas. Cat pada tiap helai habis sepanjang goresan sehingga meninggalkan celah kering.
 brush-settings-type-about-wet-paint = Simulasi cat yang dibawa kuas. Kuas terisi warna Anda saat goresan dimulai. Saat bergerak, kuas mengangkat warna dari lapisan dan mencampurnya. Pencampuran pigmen memakai model Kubelka-Munk seperti cat asli, sehingga biru dan kuning menghasilkan hijau.
 brush-settings-type-about-watercolor = Simulasi fluida langsung, 60 langkah per detik. Pemecah lattice Boltzmann mengalirkan air melalui kertas dalam sel selebar 4-8 piksel. Pemecah kedua yang lebih kasar dari keluarga Stable Fluids mendorong genangan terbuka.
 brush-settings-type-about-blender = Menggeser warna yang sudah ada di lapisan tanpa menambah warna baru. Tiap titik di bawah kuas mengambil warna dari tempat kuas baru saja lewat, sehingga warna tertarik sepanjang goresan dan menyatu dengan warna di sekitarnya.
@@ -660,11 +651,7 @@ tool-setting-about-stroke-lightness-jitter = Mencerahkan atau menggelapkan setia
 tool-setting-about-stroke-secondary-jitter = Mencampur sejumlah acak warna kedua ke setiap goresan.
 tool-setting-about-tilt-gradation = Memudarkan ujung kuas ke satu sisi saat pena dimiringkan.
 tool-setting-about-alpha-threshold = Memotong bagian samar setiap tapukan agar tepinya padat.
-tool-setting-about-bristle-scale = Seberapa berjauhan jejak bulu kuas.
-tool-setting-about-bristle-load = Seberapa banyak cat yang dibawa bulu kuas sebelum goresan mengering.
-tool-setting-about-bristle-groups = Berapa banyak gumpalan yang dibentuk bulu kuas. Pada 0, bulu tersebar merata.
-tool-setting-about-bristle-gap = Seberapa lebar celah kering di antara gumpalan. Menekan lebih kuat mempersempitnya.
-tool-setting-about-bristle-stagger = Seberapa tidak rata gumpalan menyentuh kertas saat sentuhan ringan.
+tool-setting-about-watercolor-capacity = Seberapa banyak cat yang dibawa bulu kuas sebelum goresan mengering.
 tool-setting-about-paint = Seberapa banyak warna segar yang dibawa kuas ke goresan.
 tool-setting-about-pull = Seberapa banyak warna yang diambil kuas dari kanvas.
 tool-setting-about-dilution = Mengencerkan cat agar lebih transparan.
@@ -747,7 +734,6 @@ brush-settings-about-stroke = Bagaimana tapukan diberi jarak dan disebar sepanja
 brush-settings-about-texture = Kertas atau pola yang terlihat menembus cat
 brush-settings-about-color = Perubahan warna acak untuk setiap tapukan atau goresan
 brush-settings-about-material = Bagaimana bahan kering terkikis di atas kertas
-brush-settings-about-bristles = Bagaimana bulu kuas membawa cat dan meninggalkan garis
 brush-settings-about-blender = Bagaimana pencampur menggeser dan mencampur warna
 brush-settings-about-mixing = Bagaimana cat bercampur dengan warna yang sudah ada di kanvas
 brush-settings-about-watercolor = Bagaimana sapuan cat air merembes, menggenang, dan mengering
@@ -875,7 +861,7 @@ brush-library-export-abr-title = Ekspor untuk Photoshop
 brush-library-export-abr-body = Beberapa pengaturan di “{ $name }” tidak didukung dalam file .abr Photoshop:
 brush-library-export-abr-lossless = Ekspor “{ $name }” sebagai file .abr Photoshop.
 brush-library-export-abr-confirm = Ekspor
-brush-library-export-abr-loss-engine = Kuas media kering, bulu, campur basah, cat air, gosok, dan cairkan diekspor sebagai kuas cap yang lebih sederhana.
+brush-library-export-abr-loss-engine = Kuas media kering, campur basah, cat air, gosok, dan cairkan diekspor sebagai kuas cap yang lebih sederhana.
 brush-library-export-abr-loss-multi-tip = Ujung kuas multi-gambar hanya mengekspor gambar ujung pertama.
 brush-library-export-abr-loss-curves = Kurva pena khusus tidak disimpan dalam file .abr.
 brush-library-export-abr-loss-taper = Pengaturan peruncingan goresan tidak disimpan dalam file .abr.

@@ -925,7 +925,7 @@ coverage before evaluating dabs. Fully covered pixels gain no paint; the coverag
 pass still copies their scalar coverage into its next output. In place, Normal
 strokes and other blend modes on layers without alpha lock also leave the stored
 color untouched; elsewhere the alpha lock applies again.
-Stroke starts and bristles retain their ordinary evaluation.
+Stroke starts retain their ordinary evaluation.
 Brush blend modes call the layer formulas in the same space, so an Overlay brush
 matches an Overlay layer. The brush's blend code carries the space (bit 8), a
 uniform, so no pipeline is specialized for it. Edged brushes that Linear light

@@ -516,20 +516,8 @@ impl ColorState {
     }
     pub fn load_paint(&self, brush: &mut layer_core::BrushSnapshot, space: RgbSpace) -> Result<(), String> {
         brush.color_rgba_linear = self.primary_for(brush).linear_in(space)?;
-        let second = match brush.color_dynamics.secondary_color_source {
-            layer_core::SecondColorSource::ColorPanel if brush.uses_second_color() => {
-                let second = self.background.linear_in(space)?;
-                brush.color_dynamics.secondary_color_rgba_linear = second;
-                Some(second)
-            }
-            layer_core::SecondColorSource::Brush => Some(brush.color_dynamics.secondary_color_rgba_linear),
-            layer_core::SecondColorSource::ColorPanel => None,
-        };
-        if let (Some(second), Some(bristles)) = (
-            second,
-            brush.contact.as_mut().and_then(|contact| contact.bristles.as_mut()),
-        ) {
-            bristles.streak_rgba_linear = second;
+        if brush.color_dynamics.secondary_color_source == layer_core::SecondColorSource::ColorPanel && brush.uses_second_color() {
+            brush.color_dynamics.secondary_color_rgba_linear = self.background.linear_in(space)?;
         }
         Ok(())
     }

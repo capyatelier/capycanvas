@@ -5,7 +5,7 @@ fn blender_cell_coverage(dab: Dab, cell_origin: vec2<f32>, size: f32) -> f32 {
     let low = origin + 0.5;
     let high = end - 0.5;
     if all(low == high) { return contact_coverage(dab, low); }
-    if brush_selection.info.y == 0u && style.flags.x > 0.5 && !bristles_enabled()
+    if brush_selection.info.y == 0u && style.flags.x > 0.5
         && !contact_feature(1u, style.contact_a.x > 0.5) && !contact_feature(64u, style.contact_a.z > 0.5) {
         return min(min(contact_coverage(dab, low), contact_coverage(dab, high)),
             min(contact_coverage(dab, vec2<f32>(low.x, high.y)), contact_coverage(dab, vec2<f32>(high.x, low.y))));

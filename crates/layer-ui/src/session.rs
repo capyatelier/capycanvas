@@ -20051,21 +20051,6 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_bristle_brush_outlines_its_fan() {
-        let mut s = session(Platform::Gtk);
-        let mut brush = default_brush(DefaultBrushPreset::BristlePaintbrush);
-        brush.diameter = 200.0;
-        s.engine.set_brush(brush).unwrap();
-        s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.0)));
-        let cursor = s.canvas_cursor().unwrap();
-        let reach = cursor.segments.iter()
-            .filter(|segment| segment.marker == 0.0)
-            .map(|segment| (segment.from[0] - cursor.center[0]).hypot(segment.from[1] - cursor.center[1]))
-            .fold(0.0_f32, f32::max);
-        assert!(reach > 20.0, "the hover outline spans the fan: {reach}");
-    }
-
-    #[test]
     fn contact_cursor_uses_live_pressure_without_depositing_another_dab() {
         let mut s = session(Platform::Gtk);
         let mut settings=s.state.settings.clone();settings.pressure_curve=layer_core::PressureResponse::linear();

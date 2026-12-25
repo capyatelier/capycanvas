@@ -231,7 +231,7 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
     for (preset, primary) in [
         (P::Pencil, vec!["size", "flow", "material_hardness"]),
         (P::GPen, vec!["size", "flow", "smoothing_strength"]),
-        (P::BristlePaintbrush, vec!["size", "flow", "bristle_load", "bristle_scale"]),
+        (P::HogFlat, vec!["size", "flow", "pull", "charge"]),
         (P::WetRound, vec!["size", "flow", "paint", "pull"]),
         (P::WatercolorWash, vec!["size", "watercolor_strength", "water_load"]),
         (P::FlatWash, vec!["size", "watercolor_strength", "water_load", "angle"]),
@@ -1705,7 +1705,7 @@ fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
             }
         }
     }
-    assert!(["size", "flow", "strength", "opacity", "hardness", "angle", "grain_depth", "material_hardness", "bristle_scale", "bristle_load"].iter().all(|id| seen.contains(id)), "{seen:?}");
+    assert!(["size", "flow", "strength", "opacity", "hardness", "angle", "grain_depth", "material_hardness"].iter().all(|id| seen.contains(id)), "{seen:?}");
 }
 
 

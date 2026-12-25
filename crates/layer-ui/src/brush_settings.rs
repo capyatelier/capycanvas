@@ -15,7 +15,6 @@ pub enum BrushSettingsSection {
     Texture,
     Color,
     Material,
-    Bristles,
     Blender,
     Mixing,
     Watercolor,
@@ -27,8 +26,8 @@ pub enum BrushSettingsSection {
 }
 
 impl BrushSettingsSection {
-    pub const ALL: [Self; 15] = [
-        Self::Main, Self::Stroke, Self::Tip, Self::Texture, Self::SecondTip, Self::Material, Self::Bristles, Self::Watercolor,
+    pub const ALL: [Self; 14] = [
+        Self::Main, Self::Stroke, Self::Tip, Self::Texture, Self::SecondTip, Self::Material, Self::Watercolor,
         Self::Liquify, Self::Blender, Self::Color, Self::Blending, Self::Mixing, Self::Smoothing, Self::Pen,
     ];
 
@@ -41,7 +40,6 @@ impl BrushSettingsSection {
             Self::SecondTip => "layer-second-tip-symbolic",
             Self::Color => "layer-palette-symbolic",
             Self::Material => "layer-material-hardness-symbolic",
-            Self::Bristles => "layer-bristle-scale-symbolic",
             Self::Blender => "layer-blend-symbolic",
             Self::Mixing => "layer-color-pickup-symbolic",
             Self::Watercolor => "layer-watercolor-symbolic",
@@ -61,7 +59,6 @@ impl BrushSettingsSection {
             Self::SecondTip => MessageId::BRUSH_SETTINGS_SECOND_TIP,
             Self::Color => MessageId::BRUSH_SETTINGS_SECTION_COLOR,
             Self::Material => MessageId::TOOL_SETTING_GROUP_MATERIAL,
-            Self::Bristles => MessageId::TOOL_SETTING_GROUP_BRISTLES,
             Self::Blender => MessageId::TOOL_SETTING_GROUP_BLENDER,
             Self::Mixing => MessageId::TOOL_SETTING_GROUP_MIXING,
             Self::Watercolor => MessageId::TOOL_SETTING_GROUP_WATERCOLOR,
@@ -81,7 +78,6 @@ impl BrushSettingsSection {
             Self::SecondTip => MessageId::BRUSH_SETTINGS_ABOUT_SECOND_TIP,
             Self::Color => MessageId::BRUSH_SETTINGS_ABOUT_COLOR,
             Self::Material => MessageId::BRUSH_SETTINGS_ABOUT_MATERIAL,
-            Self::Bristles => MessageId::BRUSH_SETTINGS_ABOUT_BRISTLES,
             Self::Blender => MessageId::BRUSH_SETTINGS_ABOUT_BLENDER,
             Self::Mixing => MessageId::BRUSH_SETTINGS_ABOUT_MIXING,
             Self::Watercolor => MessageId::BRUSH_SETTINGS_ABOUT_WATERCOLOR,
@@ -115,7 +111,6 @@ impl BrushSettingsSection {
             (MessageId::TOOL_SETTING_GROUP_TEXTURE, Self::Texture),
             (MessageId::BRUSH_SETTINGS_SECTION_COLOR, Self::Color),
             (MessageId::TOOL_SETTING_GROUP_MATERIAL, Self::Material),
-            (MessageId::TOOL_SETTING_GROUP_BRISTLES, Self::Bristles),
             (MessageId::TOOL_SETTING_GROUP_BLENDER, Self::Blender),
             (MessageId::TOOL_SETTING_GROUP_MIXING, Self::Mixing),
             (MessageId::TOOL_SETTING_GROUP_WATERCOLOR, Self::Watercolor),
@@ -452,10 +447,10 @@ pub struct BrushSettingsColor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrushType {
+    #[serde(alias = "bristle")]
     Stamp,
     DryMedia,
     Ink,
-    Bristle,
     WetPaint,
     Watercolor,
     Blender,
@@ -463,11 +458,10 @@ pub enum BrushType {
 }
 
 impl BrushType {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Stamp,
         Self::DryMedia,
         Self::Ink,
-        Self::Bristle,
         Self::WetPaint,
         Self::Watercolor,
         Self::Blender,
@@ -479,7 +473,6 @@ impl BrushType {
             layer_core::BrushExecution::Dry => match brush.contact {
                 None => Self::Stamp,
                 Some(contact) if contact.dry.is_some() => Self::DryMedia,
-                Some(contact) if contact.bristles.is_some() => Self::Bristle,
                 Some(_) => Self::Ink,
             },
             layer_core::BrushExecution::Wet => Self::WetPaint,
@@ -497,7 +490,6 @@ impl BrushType {
             Self::Stamp => MessageId::BRUSH_SETTINGS_TYPE_STAMP,
             Self::DryMedia => MessageId::BRUSH_SETTINGS_TYPE_DRY_MEDIA,
             Self::Ink => MessageId::BRUSH_SETTINGS_TYPE_INK,
-            Self::Bristle => MessageId::BRUSH_SETTINGS_TYPE_BRISTLE,
             Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_WET_PAINT,
             Self::Watercolor => MessageId::BRUSH_SETTINGS_TYPE_WATERCOLOR,
             Self::Blender => MessageId::BRUSH_SETTINGS_TYPE_BLENDER,
@@ -510,7 +502,6 @@ impl BrushType {
             Self::Stamp => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_STAMP,
             Self::DryMedia => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_DRY_MEDIA,
             Self::Ink => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_INK,
-            Self::Bristle => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_BRISTLE,
             Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WET_PAINT,
             Self::Watercolor => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WATERCOLOR,
             Self::Blender => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_BLENDER,
@@ -524,7 +515,6 @@ impl BrushType {
             Self::Stamp => Paintbrush,
             Self::DryMedia => Pencil,
             Self::Ink => GPen,
-            Self::Bristle => BristlePaintbrush,
             Self::WetPaint => WetRound,
             Self::Watercolor => WatercolorWash,
             Self::Blender => Smudge,
@@ -2990,7 +2980,6 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "second_mode" | "second_follow" => &["second tip", "dual brush", "dual tip", "spatter"],
         "second_size" | "second_spacing" | "second_strength" | "second_scatter_across" | "second_scatter_along" | "second_count"
         | "second_angle" | "second_roundness" | "second_rotation_jitter" => &["second tip", "dual brush", "spatter"],
-        "bristle_scale" | "bristle_load" | "bristle_groups" | "bristle_gap" | "bristle_stagger" => &["bristle", "bristles", "hair"],
         "grain_placement" => &["texture", "grain", "movement", "moving", "pattern"],
         "grain_mode" => &["texture", "grain", "blend", "depth"],
         "grain_scale" | "grain_rotation" | "grain_brightness" | "grain_contrast" | "grain_grows" | "grain_turns" | "grain_invert"

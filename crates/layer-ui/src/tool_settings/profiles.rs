@@ -43,7 +43,6 @@ pub(crate) const SCATTER_SPRAY: ControlProfile = ControlProfile::new(&["scatter_
 pub(crate) const HARDNESS_OPACITY: ControlProfile = ControlProfile::new(&["hardness"], &["opacity"]);
 pub(crate) const HARDNESS: ControlProfile = ControlProfile::new(&["hardness"], &[]);
 pub(crate) const GENERIC_MASK_STAMP: ControlProfile = ControlProfile::new(&["spacing"], &["opacity"]);
-pub(crate) const BRISTLE_CONTACT: ControlProfile = ControlProfile::new(&["bristle_load", "bristle_scale"], &[]);
 pub(crate) const GENERIC_WET: ControlProfile = ControlProfile::new(&["paint", "pull"], &[]);
 
 pub(crate) const WATERCOLOR_ROUND: ControlProfile = ControlProfile::new(&["water_load"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]);

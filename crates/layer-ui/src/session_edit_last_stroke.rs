@@ -282,10 +282,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             preset_id: self.state.brush.preset,
             contact_generation: self.edit_last_stroke.contact_generation,
             primary_color_linear: brush.color_rgba_linear,
-            secondary_color_linear: brush
-                .contact
-                .and_then(|c| c.bristles)
-                .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
         }
     }
 
@@ -350,9 +346,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             if let Some(secondary) = synced_secondary {
                 next.color_dynamics.secondary_color_rgba_linear = secondary;
-                if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-                    bristles.streak_rgba_linear = secondary;
-                }
             }
             apply_matching_curves(&mut next, &reset_curve_keys, &own_overrides, &resolved_curves);
             Some(next)
@@ -483,9 +476,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             next.color_dynamics.secondary_color_rgba_linear = secondary;
-            if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-                bristles.streak_rgba_linear = secondary;
-            }
             Some(next)
         }));
         self.engine.settle_last_stroke(edit);
@@ -586,9 +576,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if let Some(secondary) = secondary_color_change {
                 next.color_dynamics.secondary_color_rgba_linear = secondary;
-                if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-                    bristles.streak_rgba_linear = secondary;
-                }
             }
             if !edits.is_empty() {
                 next = apply_setting_edits(

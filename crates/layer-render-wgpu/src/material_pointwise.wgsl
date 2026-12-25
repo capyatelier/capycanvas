@@ -30,7 +30,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         && !grouped && deposit_unchanged(result,background,dabs[range.x].color.rgb) {
         return MaterialOutput(result,vec4<f32>(0.0),vec4<f32>(0.0));
     }
-    if !grouped && contact_uniform() && !bristles_enabled() && stroke_coverage >= 1.0 {
+    if !grouped && contact_uniform() && stroke_coverage >= 1.0 {
         return MaterialOutput(result, vec4<f32>(stroke_coverage, 0.0, 0.0, 1.0), vec4<f32>(0.0));
     }
     if MATERIAL_OPERATION == OP_DEPOSIT && grouped && style.material_a.w>0.5
@@ -52,23 +52,17 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
     for (var offset = 0u; offset < range.y; offset += 1u) {
         let dab = dabs[range.x + offset];
         if preview_skips(dab.texture_sign.x,skip_tag) {continue;}
-        let contact=material_contact(dab,world,field,stroke_coverage,selected,dose);
-        if (contact.flags & MATERIAL_HELD) != 0u {
-            stroke_coverage=max(stroke_coverage,contact.coverage);
-            continue;
-        }
-        let pigment=contact.pigment;
-        let coverage=contact.coverage;
-        let repaint=(contact.flags & MATERIAL_REPAINT) != 0u;
+        let footprint=footprint_and_start(dab,world,field,dose,!aggregate)*selected;
+        let coverage=footprint.x;
         if aggregate {
-            if grip {dose=relief_dose(dab,vec2<f32>(coverage,contact.reference),dose);}
+            if grip {dose=relief_dose(dab,footprint,dose);}
             else {dose+=coverage*dab.flow*dab.color.a;}
             continue;
         }
         if coverage <= 0.0 { continue; }
         var requested_alpha = brush_alpha(dab,coverage/max(selected,0.000001))*selected;
         if grip {
-            let next=relief_dose(dab,vec2<f32>(coverage,contact.reference)/max(selected,0.000001),dose);
+            let next=relief_dose(dab,footprint/max(selected,0.000001),dose);
             requested_alpha=(1.0-exp(dose-next))*selected;
             if style.color.a<=0.5 {
                 if selected==1.0 && MATERIAL_OPERATION!=OP_CLONE {dose=next;}
@@ -78,8 +72,8 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
                 }
             }
         }
-        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE && !bristles_enabled() && requested_alpha < 1.0 {
-            let laid = brush_alpha(dab,contact.reference/max(selected,0.000001))*selected;
+        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE && requested_alpha < 1.0 {
+            let laid = brush_alpha(dab,footprint.y/max(selected,0.000001))*selected;
             requested_alpha = clamp(working_ratio(requested_alpha-laid,1.0-laid),0.0,1.0);
         }
         if telescoped {
@@ -93,20 +87,13 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
                 source_alpha = clamp(working_ratio(clone_source.a*(next-stroke_coverage),
                     1.0-clone_source.a*stroke_coverage),0.0,1.0);
                 stroke_coverage = next;
-            } else if bristles_enabled() && contact_uniform() {
-                if repaint { stroke_coverage = 0.0; }
-                let next = max(stroke_coverage,source_alpha);
-                source_alpha = clamp(working_ratio(next-stroke_coverage,1.0-stroke_coverage),0.0,1.0);
-                stroke_coverage = next;
             } else {
                 if MATERIAL_OPERATION == OP_CLONE { source_alpha *= clone_source.a; }
                 stroke_coverage += (1.0-stroke_coverage)*source_alpha;
             }
         } else if contact_uniform() {
-            if repaint && style.canvas_opacity.z == 1.0 { stroke_coverage = 0.0; }
             let next_coverage = select(stroke_coverage + (1.0 - stroke_coverage) * requested_alpha,
-                max(stroke_coverage, requested_alpha), MATERIAL_OPERATION == OP_CLONE
-                    || (bristles_enabled() && style.canvas_opacity.z == 1.0));
+                max(stroke_coverage, requested_alpha), MATERIAL_OPERATION == OP_CLONE);
             if MATERIAL_OPERATION == OP_CLONE {
                 source_alpha = clamp(
                     stroke_increment(clone_source.a * stroke_coverage, clone_source.a * next_coverage),
@@ -133,7 +120,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         let erased = result * (1.0 - source_alpha);
         if source_alpha > 0.0 {
             if !deposited { deposited = true; result = deposit_paint(result); }
-            let color = select(pigment, clone_source.rgb, MATERIAL_OPERATION == OP_CLONE);
+            let color = select(dab.color.rgb, clone_source.rgb, MATERIAL_OPERATION == OP_CLONE);
             if over_start { result = grouped_deposit(result, background, color, source_alpha); }
             else { result = source_over(result, color, source_alpha); }
         }

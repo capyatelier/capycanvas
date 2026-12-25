@@ -1058,7 +1058,6 @@ mod tests {
                 assert!(source.contains("override CONTACT_FLAGS: u32 = 4294967295u;"));
             } else {
                 assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {expected_flags}u;")));
-                assert!(!source.contains("fn bristle_paint("));
             }
         }
 

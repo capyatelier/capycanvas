@@ -9511,9 +9511,6 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
             grain.depth = grain.depth.max(0.85);
             grain.texture = texture;
         }
-        if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-            bristles.load = 0.2;
-        }
         let points: Arc<[layer_core::StrokePoint]> = (0..=24u32)
             .map(|i| {
                 let t = i as f32 / 24.0;
@@ -9569,7 +9566,6 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
         (DefaultBrushPreset::Charcoal, false),
         (DefaultBrushPreset::DryScumble, false),
         (DefaultBrushPreset::TexturedFlat, false),
-        (DefaultBrushPreset::BristlePaintbrush, false),
         (DefaultBrushPreset::OpaqueGouache, false),
         (DefaultBrushPreset::GrainyBlender, true),
         (DefaultBrushPreset::Smudge, true),

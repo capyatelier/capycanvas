@@ -900,14 +900,12 @@ fn two_color_brushes_use_panel_foreground_and_background_regardless_of_selected_
     assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(cyan));
 
     s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
-    s.select_brush(DefaultBrushPreset::BristlePaintbrush as u32).unwrap();
     assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
-    assert_eq!(s.engine.configured_brush().contact.unwrap().bristles.unwrap().streak_rgba_linear, lin(cyan));
     assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(cyan));
 
     s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
     assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(cyan));
-    assert_eq!(s.engine.configured_brush().contact.unwrap().bristles.unwrap().streak_rgba_linear, lin(gold));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(gold));
 
     s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
     s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
@@ -947,7 +945,6 @@ fn this_brush_uses_stored_second_color_and_ignores_swatch_changes() {
 
     for preset in [
         DefaultBrushPreset::DoubleLoadedAcrylicFlat,
-        DefaultBrushPreset::BristlePaintbrush,
         DefaultBrushPreset::Paintbrush,
     ] {
         s.select_brush(preset as u32).unwrap();
@@ -971,17 +968,11 @@ fn this_brush_uses_stored_second_color_and_ignores_swatch_changes() {
             action: BrushSettingsAction::SetColor { id: "secondary_color".into(), color: teal },
         }).unwrap();
         assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
-        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
-            assert_eq!(bristles.streak_rgba_linear, lin(teal));
-        }
 
         s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: yellow } }).unwrap();
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
         s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
         assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
-        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
-            assert_eq!(bristles.streak_rgba_linear, lin(teal));
-        }
 
         s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 0.0 }).unwrap();
         assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap().colors.is_empty());
@@ -989,9 +980,6 @@ fn this_brush_uses_stored_second_color_and_ignores_swatch_changes() {
 
         s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
         assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
-        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
-            assert_eq!(bristles.streak_rgba_linear, lin(teal));
-        }
         s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: red } }).unwrap();
         s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: blue } }).unwrap();
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();

@@ -892,39 +892,35 @@ fn engine_generated_smudge_strength_zero_is_noop_and_opacity_bounds_retraces() {
 
 #[test]
 fn dither_sparse_contact_pages_match_rectangular_evaluation() {
-    for bristles in [false, true] {
-        let mut reference = None;
-        for rectangular in [false, true] {
-            let mut canvas = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [512, 512]);
-            canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([256.; 2], [0.1, 0.6, 0.3, 1.], 10000., 1.));
-            canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([1256., 256.], [0.9, 0.1, 0.05, 1.], 1000., 1.));
-            let before = canvas.composite();
-            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender);
-            brush.blender.cell_size = 1.;
-            brush.diameter = 128.;
-            brush.blender.reach = if bristles { 0.06 } else { 0.25 };
-            brush.contact = Some(layer_core::BrushContact { edge_roughness: 0.9,
-                bristles: bristles.then(Default::default), ..Default::default() });
-            brush.rendering.edge_after_stroke = rectangular;
-            brush.validate().unwrap();
-            let dabs: Vec<_> = [[260., 258.], [90., 160.], [252., 264.]].into_iter().enumerate().map(|(i, center)| {
-                let mut dab = soft(center, [1.; 4], 90., 0.7);
-                let angle = 0.8 + i as f32 * 0.2;
-                dab.radii = [90., 8.];
-                dab.rotation = [angle.cos(), angle.sin()];
-                dab.previous = [76., 10.2, (-0.6f32).cos(), (-0.6f32).sin()];
-                dab.motion = if bristles { [300., -100.] } else { [150., -100.] };
-                if bristles { dab.center.x += 160.; }
-                dab.contact = [0.73, 0.2, 0.4, 17.];
-                dab.previous_contact = [0.41, 0.7, 0.1, 17.];
-                dab
-            }).collect();
-            canvas.stroke(100, &brush, &dabs, dabs.len(), false);
-            let actual = canvas.composite();
-            assert!(actual.iter().zip(&before).any(|(a, b)| a != b), "the evolving/bristle fixture must move paint, bristles={bristles}");
-            if let Some(expected) = &reference { assert_eq!(&actual, expected, "sparse bounds must include every evolving/bristle contact, bristles={bristles}"); }
-            else { reference = Some(actual); }
-        }
+    let mut reference = None;
+    for rectangular in [false, true] {
+        let mut canvas = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [512, 512]);
+        canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([256.; 2], [0.1, 0.6, 0.3, 1.], 10000., 1.));
+        canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([1256., 256.], [0.9, 0.1, 0.05, 1.], 1000., 1.));
+        let before = canvas.composite();
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender);
+        brush.blender.cell_size = 1.;
+        brush.diameter = 128.;
+        brush.blender.reach = 0.25;
+        brush.contact = Some(layer_core::BrushContact { edge_roughness: 0.9, ..Default::default() });
+        brush.rendering.edge_after_stroke = rectangular;
+        brush.validate().unwrap();
+        let dabs: Vec<_> = [[260., 258.], [90., 160.], [252., 264.]].into_iter().enumerate().map(|(i, center)| {
+            let mut dab = soft(center, [1.; 4], 90., 0.7);
+            let angle = 0.8 + i as f32 * 0.2;
+            dab.radii = [90., 8.];
+            dab.rotation = [angle.cos(), angle.sin()];
+            dab.previous = [76., 10.2, (-0.6f32).cos(), (-0.6f32).sin()];
+            dab.motion = [150., -100.];
+            dab.contact = [0.73, 0.2, 0.4, 17.];
+            dab.previous_contact = [0.41, 0.7, 0.1, 17.];
+            dab
+        }).collect();
+        canvas.stroke(100, &brush, &dabs, dabs.len(), false);
+        let actual = canvas.composite();
+        assert!(actual.iter().zip(&before).any(|(a, b)| a != b), "the evolving fixture must move paint");
+        if let Some(expected) = &reference { assert_eq!(&actual, expected, "sparse bounds must include every evolving contact"); }
+        else { reference = Some(actual); }
     }
 }
 
@@ -1116,27 +1112,6 @@ fn engine_generated_opacity_keeps_later_opaque_pigment_changes_inside_the_stroke
             "{space:?} chunk={chunk}: later opaque pigment must repaint within the stroke without increasing its Opacity ceiling: background={background:?}, opacity={opacity}, channel{c}, actual={actual:?}, expected={expected:?}");}
     }
 
-}
-
-#[test]
-fn engine_generated_bristle_partial_opacity_matches_full_stroke_group_composite() {
-    let mut brush=layer_core::default_brush(layer_core::DefaultBrushPreset::BristlePaintbrush);
-    brush.diameter=64.;brush.flow=0.3;brush.color_rgba_linear=[0.7,0.2,0.4,1.];
-    let dabs=opacity_contacts(&brush,4);
-    for chunk in [1,dabs.len()] {
-        let draw=|opacity| {
-            let mut canvas=Canvas::new(DocumentColor {depth:SampleDepth::F32,..Default::default()},BlendSpace::Linear,None);
-            canvas.fill(canvas.base,[0.1,0.6,0.3,0.6]);let before=canvas.composite();
-            let mut brush=brush.clone();brush.opacity=opacity;canvas.stroke(7,&brush,&dabs,chunk,false);
-            (before,canvas.composite())
-        };
-        let (before,full)=draw(1.);let (_,limited)=draw(0.4);
-        assert!(full.iter().zip(&before).any(|(a,b)|(a[3]-b[3]).abs()>0.01),"Bristle paints a real stroke");
-        for (i,((b,g),f)) in before.iter().zip(&full).zip(&limited).enumerate() {for c in 0..4 {
-            let expected=b[c]*0.6+g[c]*0.4;
-            assert!((f[c]-expected).abs()<0.00002,"Bristle group Opacity chunk={chunk} pixel{i} channel{c}: {f:?} expected={expected} full={g:?} before={b:?}");
-        }}
-    }
 }
 
 #[test]
@@ -1473,7 +1448,7 @@ fn continuous_contact_scaled_prediction_reduces_cancels_and_matches_commit() {
         assert_eq!((&accepted, &accepted), (&exact, &reference.r.readback_srgb_rgba8().unwrap()), "{preset:?}");
     }
     let mut c = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, [1024; 2]);
-    for (preset, scale) in [(P::Monoline, 0.75), (P::BrushedInk, 0.75), (P::BristlePaintbrush, 0.5)] {
+    for (preset, scale) in [(P::Monoline, 0.75), (P::BrushedInk, 0.75)] {
         let mut style = crate::layer_tests::preset_style(preset); style.blend_space = BlendSpace::Perceptual;
         let b = DabBatch { kind: DabBatchKind::Preview, stroke_id: StrokeId(11), dab_count: 1, stroke_start: true, stroke_end: false,
             ..crate::test_support::dab_batch(c.base, style, first.bounds()) };

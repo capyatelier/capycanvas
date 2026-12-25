@@ -94,7 +94,7 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   selected (`BrushSettingsView::naming`): Enter saves, Esc cancels, clicking
   away saves, and the name rules (`UiSession::check_brush_name`) show under the
   field. Built-in names stay fixed; their tooltip says to duplicate the brush.
-- **Sections.** Main, Stroke, Tip, Texture, Second tip, Material, Bristles,
+- **Sections.** Main, Stroke, Tip, Texture, Second tip, Material,
   Watercolor, Liquify, Blender, Color, Blending, Mixing, Smoothing and taper,
   and Dynamics (`BrushSettingsSection::Pen`, pressure icon), in that order.
   Each sidebar row, and each section pill in the narrow layout, shows a section

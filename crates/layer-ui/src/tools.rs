@@ -507,7 +507,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Spotter | OilFineRound => p!(&["pull", "charge"], &[]),
             TeaGouacheWash => p!(&["dilution"], &["grain_depth", "charge", "charge_depletion", "pull"]),
             CoffeeGouacheWash => p!(&["dilution", "pull"], &["grain_depth", "charge", "charge_depletion"]),
-            DoubleLoadedAcrylicFlat => p!(&["second_strength", "pull"], &["angle", "charge"]),
+            DoubleLoadedAcrylicFlat | BristlePaintbrush => p!(&["second_strength", "pull"], &["angle", "charge"]),
             ScatteredGouache => p!(&["scatter_across", "spacing"], &["size_jitter", "rotation_jitter"]),
             AcrylicFan => p!(&["angle"], &["roundness", "spacing"]),
             HogFlat => p!(&["pull", "charge"], &["charge_depletion", "angle"]),
@@ -545,7 +545,6 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             OpaqueGouache => p!(&["pull", "grain_depth"], &[]),
             Spray => p!(&["hardness"], &["count", "scatter_across"]),
             MultiplyGlaze | TexturedFlat | DryScumble | TransparentGlaze => p!(&["hardness"], &[]),
-            BristlePaintbrush => &profiles::BRISTLE_CONTACT,
             WetRound | LoadedOil | PaletteKnife | MixingBrush => &profiles::GENERIC_WET,
             Smudge | SoftBlender | WatercolorBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
             | PainterlyBlender | CrystalBlender | Marbling | CombBlender | DitherBlender
@@ -559,7 +558,6 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
     match crate::BrushType::of(brush) {
         Some(crate::BrushType::DryMedia) => &profiles::DRY_PENCIL,
         Some(crate::BrushType::Ink) => &profiles::LINE_PEN,
-        Some(crate::BrushType::Bristle) => &profiles::BRISTLE_CONTACT,
         Some(crate::BrushType::WetPaint) => &profiles::GENERIC_WET,
         Some(crate::BrushType::Watercolor) if chisel(brush) => &profiles::WATERCOLOR_CHISEL,
         Some(crate::BrushType::Watercolor) => &profiles::WATERCOLOR_ROUND,
@@ -1308,7 +1306,7 @@ impl ToolMemory {
         let brush_type = self.brush_types.get(&id).copied().or_else(|| self.brushes.get(&id).and_then(|own| own.brush_type));
         if self.is_native_eraser(id) && brush_type.is_none_or(|t| crate::BrushType::of(&brush) == Some(t)) { return true; }
         match brush_type {
-            Some(t) => matches!(t, crate::BrushType::Stamp | crate::BrushType::DryMedia | crate::BrushType::Ink | crate::BrushType::Bristle),
+            Some(t) => matches!(t, crate::BrushType::Stamp | crate::BrushType::DryMedia | crate::BrushType::Ink),
             None => brush.execution == layer_core::BrushExecution::Dry && !brush.moves_paint_only(),
         }
     }

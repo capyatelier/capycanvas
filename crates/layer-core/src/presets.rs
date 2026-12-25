@@ -230,7 +230,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::PastelBlock | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
         DefaultBrushPreset::CharcoalPencil | DefaultBrushPreset::PastelPencil => crate::contact_presets::dry_pencil(preset),
         DefaultBrushPreset::BlockEraser => crate::contact_presets::block_eraser(),
-        DefaultBrushPreset::BristlePaintbrush => crate::contact_presets::bristle_paintbrush(),
         DefaultBrushPreset::GPen
         | DefaultBrushPreset::MaruPen
         | DefaultBrushPreset::KaburaPen
@@ -265,7 +264,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::MistyGrain | DefaultBrushPreset::PaintMarkerChisel | DefaultBrushPreset::CharcoalDust
         | DefaultBrushPreset::PastelStipple | DefaultBrushPreset::KneadedEraser | DefaultBrushPreset::Scrape
         | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel
-        | DefaultBrushPreset::Sumi | DefaultBrushPreset::FlyingWhite | DefaultBrushPreset::WatercolorBlender => crate::stamp_presets::stamp_brush(preset),
+        | DefaultBrushPreset::Sumi | DefaultBrushPreset::FlyingWhite | DefaultBrushPreset::WatercolorBlender
+        | DefaultBrushPreset::BristlePaintbrush => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -1490,6 +1490,7 @@ mod tests {
             P::Spotter,
             P::AllaPrima,
             P::HogFlat,
+            P::BristlePaintbrush,
             P::Mongoose,
             P::PaintingKnife,
             P::TeaGouacheWash,

@@ -3,7 +3,7 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 41] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -29,7 +29,6 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
     DefaultBrushPreset::BrushedInk,
-    DefaultBrushPreset::BristlePaintbrush,
     DefaultBrushPreset::Chalk,
     DefaultBrushPreset::TexturedFlat,
     DefaultBrushPreset::DryScumble,
@@ -150,32 +149,6 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         rendering: BrushRendering { accumulation: BrushAccumulation::Flow, ..Default::default() },
         mappings,
         taper,
-        ..Default::default()
-    }
-}
-
-pub(crate) fn bristle_paintbrush() -> BrushSnapshot {
-    BrushSnapshot {
-        diameter: 92.,
-        opacity: 1.,
-        flow: 1.,
-        color_rgba_linear: [0.12, 0.025, 0.012, 1.],
-        seed: 0x4252_4953,
-        grain: Some(crate::presets::paper_grain(0.6)),
-        contact: Some(BrushContact {
-            bristles: Some(BrushBristles::default()),
-            paper: 1.,
-            ..Default::default()
-        }),
-        shape: BrushShape {
-            follow_twist: 1.,
-            ..Default::default()
-        },
-        rendering: BrushRendering {
-            accumulation: BrushAccumulation::Uniform,
-            ..Default::default()
-        },
-        mappings: Arc::from([]),
         ..Default::default()
     }
 }

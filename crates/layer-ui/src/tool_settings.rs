@@ -208,7 +208,6 @@ impl ToolSetting {
         match self.id {
             "tonal_lower" => localizer.text(MessageId::TOOL_SETTING_TONAL_LOWER_TOOLTIP),
             "tonal_upper" => localizer.text(MessageId::TOOL_SETTING_TONAL_UPPER_TOOLTIP),
-            "bristle_scale" => localizer.text(MessageId::TOOL_SETTING_BRISTLE_SCALE_TOOLTIP),
             _ => self.label.clone(),
         }
     }
@@ -302,7 +301,6 @@ impl Definition {
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
             "taper_pointiness" => taper(|mode| matches!(mode, TaperMode::Fixed | TaperMode::Proportional)),
             "watercolor_strength" => brush.wet_mix.dilution < 1.,
-            "hardness" => !brush.contact.is_some_and(|c| c.bristles.is_some()),
             "spacing" => brush.contact.is_none() || brush.execution_class() == BrushExecution::Watercolor,
             "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
             | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
@@ -763,10 +761,6 @@ fn grain<T>(brush: &mut BrushSnapshot, field: fn(&mut layer_core::BrushGrain) ->
     brush.grain.as_mut().map(field)
 }
 
-fn has_aspect(brush: &BrushSnapshot) -> bool {
-    !brush.contact.is_some_and(|c| c.bristles.is_some())
-}
-
 fn lays_no_pigment(brush: &BrushSnapshot) -> bool {
     brush.moves_paint_only()
         || (brush.execution_class() == BrushExecution::Watercolor
@@ -863,7 +857,7 @@ fn tip_proportion() -> NumericControl {
 }
 
 fn get_proportion(brush: &BrushSnapshot) -> Option<f32> {
-    has_aspect(brush).then(|| if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect })
+    Some(if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect })
 }
 
 fn set_proportion(brush: &mut BrushSnapshot, value: f32) -> bool {
@@ -924,19 +918,6 @@ fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
         return false;
     }
     brush.shape.count = value as u8;
-    true
-}
-
-fn get_bristle_groups(brush: &BrushSnapshot) -> Option<f32> {
-    brush.contact?.bristles.map(|b| f32::from(b.groups))
-}
-
-fn set_bristle_groups(brush: &mut BrushSnapshot, value: f32) -> bool {
-    let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) else { return false };
-    if value.fract() != 0.0 || !(0.0..=f32::from(layer_core::BrushBristles::MAX_GROUPS)).contains(&value) {
-        return false;
-    }
-    bristles.groups = value as u8;
     true
 }
 
@@ -1073,7 +1054,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         label: MessageId::BRUSH_SETTINGS_SQUASH_DIRECTION,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
-        applicable: has_aspect,
+        applicable: |_| true,
         options: || SQUASH_DIRECTIONS.to_vec(),
         get: |b| u8::from(b.aspect < 1.0),
         set: |b, v| match v {
@@ -1097,7 +1078,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         label: MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
-        applicable: has_aspect,
+        applicable: |_| true,
         options: || ANGLE_FOLLOWS.to_vec(),
         get: get_angle_follow,
         set: set_angle_follow,
@@ -1183,7 +1164,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn retired(id: &str) -> bool {
-    matches!(id, "edge_width" | "wet_flow" | "dry_flow" | "distance")
+    matches!(id, "edge_width" | "wet_flow" | "dry_flow" | "distance" | "bristle_load" | "bristle_scale")
 }
 
 pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
@@ -1254,8 +1235,6 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "material_hardness"
             | "edge_roughness"
             | "edge_size"
-            | "bristle_load"
-            | "bristle_scale"
             | "paint"
             | "pull"
             | "dilution"
@@ -1408,11 +1387,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "stroke_secondary_jitter" => MessageId::TOOL_SETTING_ABOUT_STROKE_SECONDARY_JITTER,
         "tilt_gradation" => MessageId::TOOL_SETTING_ABOUT_TILT_GRADATION,
         "alpha_threshold" => MessageId::TOOL_SETTING_ABOUT_ALPHA_THRESHOLD,
-        "bristle_scale" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_SCALE,
-        "bristle_load" | "watercolor_capacity" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_LOAD,
-        "bristle_groups" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_GROUPS,
-        "bristle_gap" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_GAP,
-        "bristle_stagger" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_STAGGER,
+        "watercolor_capacity" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_CAPACITY,
         "paint" | "watercolor_strength" => MessageId::TOOL_SETTING_ABOUT_PAINT,
         "pull" => MessageId::TOOL_SETTING_ABOUT_PULL,
         "dilution" => MessageId::TOOL_SETTING_ABOUT_DILUTION,
@@ -1501,7 +1476,7 @@ pub(crate) fn home_group(id: &str) -> Option<MessageId> {
 }
 
 pub(crate) fn defined(id: &str) -> bool {
-    DEFINITIONS.iter().any(|d| d.id == id || row(d.id) == id)
+    retired(id) || DEFINITIONS.iter().any(|d| d.id == id || row(d.id) == id)
 }
 
 pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
@@ -1617,7 +1592,6 @@ const GROUP_ORDER: &[MessageId] = &[
     MessageId::TOOL_SETTING_GROUP_TIP,
     MessageId::TOOL_SETTING_GROUP_MATERIAL,
     MessageId::TOOL_SETTING_GROUP_TEXTURE,
-    MessageId::TOOL_SETTING_GROUP_BRISTLES,
     MessageId::TOOL_SETTING_GROUP_MIXING,
     MessageId::TOOL_SETTING_GROUP_WATERCOLOR,
     MessageId::TOOL_SETTING_GROUP_BLEED,
@@ -1713,7 +1687,6 @@ pub(crate) fn supports_dynamic(brush: &BrushSnapshot, base: &str) -> bool {
         return false;
     }
     match base {
-        "angle" => has_aspect(brush),
         "grain_depth" => brush.contact.is_none(),
         "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width" => {
             textured(brush)
@@ -2041,34 +2014,6 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("stroke_secondary_jitter", MessageId::BRUSH_SETTINGS_STROKE_SECONDARY_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_secondary_jitter)).editor().neutral(0.0),
     Definition::field("tilt_gradation", MessageId::BRUSH_SETTINGS_TILT_GRADATION, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation)).neutral(0.0),
     Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
-    Definition::field(
-        "bristle_scale",
-        MessageId::TOOL_SETTING_BRISTLE_SCALE,
-        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
-        || NumericControl { min: 0.25, soft_min: 0.25, max: 4., soft_max: 2., ..NumericControl::percent() },
-        |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.texture_scale),
-    ),
-    Definition::field("bristle_load", MessageId::TOOL_SETTING_BRISTLE_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.load)),
-    Definition::custom(
-        "bristle_groups",
-        MessageId::TOOL_SETTING_BRISTLE_GROUPS,
-        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
-        || NumericControl {
-            resolution: 1.0,
-            slider_snap: crate::NumericSliderSnap::Resolution,
-            ..NumericControl::number(0.0, f64::from(layer_core::BrushBristles::MAX_GROUPS), 1.0, 0)
-        },
-        get_bristle_groups,
-        set_bristle_groups,
-    ).editor().neutral(0.0),
-    Definition::field(
-        "bristle_gap",
-        MessageId::TOOL_SETTING_BRISTLE_GAP,
-        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
-        || NumericControl { max: f64::from(layer_core::BrushBristles::MAX_GAP), soft_max: f64::from(layer_core::BrushBristles::MAX_GAP), ..NumericControl::percent() },
-        |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.gap),
-    ).editor().neutral(0.0),
-    Definition::field("bristle_stagger", MessageId::TOOL_SETTING_BRISTLE_STAGGER, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.stagger)).editor().neutral(0.0),
     Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
     Definition::field("dilution", MessageId::TOOL_SETTING_DILUTION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.dilution)),
     Definition::field("charge", MessageId::TOOL_SETTING_CHARGE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge)).editor().neutral(1.0),
@@ -2236,7 +2181,7 @@ pub fn shapes_taper(id: &str) -> bool {
 }
 
 pub fn shapes_dab(id: &str) -> bool {
-    matches!(id, "size" | "flow" | "strength" | "watercolor_strength" | "opacity" | "hardness" | "roundness" | "thickness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
+    matches!(id, "size" | "flow" | "strength" | "watercolor_strength" | "opacity" | "hardness" | "roundness" | "thickness" | "angle" | "grain_depth" | "material_hardness")
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -2760,22 +2705,6 @@ mod tests {
         ] {
             assert!(edit(&brush, id, value, &Localizer::shared(UiLanguage::English)).is_err());
         }
-    }
-
-    #[test]
-    fn bristle_controls_preserve_relative_scale_when_resizing_and_round_trip() {
-        let brush = default_brush(DefaultBrushPreset::BristlePaintbrush);
-        let scaled = edit(&brush, "bristle_scale", 2., &Localizer::shared(UiLanguage::English)).unwrap();
-        let resized = edit(&scaled, "size", 1000., &Localizer::shared(UiLanguage::English)).unwrap();
-        assert_eq!(scaled.contact, resized.contact);
-        let restored: BrushSnapshot =
-            serde_json::from_str(&serde_json::to_string(&resized).unwrap()).unwrap();
-        assert_eq!(resized, restored);
-        assert!(
-            controls(DefaultBrushPreset::Paintbrush as u32, &default_brush(DefaultBrushPreset::Paintbrush), &Localizer::shared(UiLanguage::English))
-                .iter()
-                .all(|c| c.id != "bristle_scale")
-        );
     }
 
     #[test]

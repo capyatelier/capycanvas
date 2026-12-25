@@ -27,8 +27,7 @@ carries the batches and changed regions between them.
 
 For pencils, charcoal and ink, the GPU sweeps a contact footprint between poses.
 The CPU retains a new pose when the path bends or pressure and orientation change
-enough to need one. A straight, steady stroke needs fewer records. Bristle
-brushes also use this swept path, with individual hairs contributing to the mark.
+enough to need one. A straight, steady stroke needs fewer records.
 
 The paper stays still. Its height field is sampled in canvas coordinates;
 pressure determines which parts of the tooth receive pigment, while tilt changes

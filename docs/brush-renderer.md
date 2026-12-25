@@ -61,7 +61,7 @@ One contact primitive supports G‑Pen, pencil, eraser, paintbrush, airbrush,
 chalk, marker, scatter/spray, dual texture, blend, smudge, wet mix, and liquify.
 Sensor mappings control geometry, coverage, color, material transfer, and
 deformation. Dry flow configuration remains the exact zero-state fast path.
-Full-opacity Uniform contact profiles, Uniform retouching, bristles and wet materials use
+Full-opacity Uniform contact profiles, Uniform retouching and wet materials use
 stroke-ID-keyed R32Float coverage. Partial-opacity pointwise paint retains one
 immutable RGBA starting page per touched page; loaded wet paint
 uses the spatial GPU reservoir; and smudge uses ordered backtrace advection. Watercolor

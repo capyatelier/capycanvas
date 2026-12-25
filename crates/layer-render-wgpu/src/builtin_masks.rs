@@ -44,7 +44,7 @@ impl Masks {
             .iter()
             .chain(crate::stamp::second_tip_assets(style))
             .cloned()
-            .chain([key.primary, key.grain, key.transport])
+            .chain([key.primary, key.grain])
         {
             if let Some(mask) = self.0.iter_mut().find(|m| m.id == id) {
                 mask.requested = true;
@@ -91,17 +91,7 @@ pub(super) fn all() -> &'static [(&'static str, PreparedMask)] {
 // Recipes are cheap to enumerate. Procedural textures are generated only when
 // selected by the startup dependency queue (or immediately by eager hosts).
 pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> {
-    let tables: [(&'static str, Generate); 3] = [
-        (WHITE_MASK_ASSET, |_| Ok(PreparedMask { width: 1, height: 1, pixels: vec![255].into(), outline: None })),
-        (bristle_table::HAIRS_ASSET, |_| {
-            let (width, height, pixels) = bristle_table::hairs();
-            Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
-        }),
-        (bristle_table::FIELD_ASSET, |_| {
-            let (width, height, pixels) = bristle_table::field();
-            Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
-        }),
-    ];
+    let white: Generate = |_| Ok(PreparedMask { width: 1, height: 1, pixels: vec![255].into(), outline: None });
     let tip: Generate = |asset| {
         let (width, height, pixels) = layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip");
         Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
@@ -110,8 +100,7 @@ pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> 
         let (width, height, pixels) = layer_core::tip_masks::builtin_stroke_texture_pixels(asset).expect("built-in stroke texture");
         Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
     };
-    tables
-        .into_iter()
+    std::iter::once((WHITE_MASK_ASSET, white))
         .chain(layer_core::tip_masks::BUILTIN_TIPS.iter().map(move |&asset| (asset, tip)))
         .chain(layer_core::tip_masks::builtin_stroke_textures().map(move |asset| (asset, texture)))
 }

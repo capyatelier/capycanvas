@@ -4120,12 +4120,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     preset_id: 0,
                     contact_generation: 0,
                     primary_color_linear: self.settings.brush.color_rgba_linear,
-                    secondary_color_linear: self
-                        .settings
-                        .brush
-                        .contact
-                        .and_then(|c| c.bristles)
-                        .map_or([0.; 4], |b| b.streak_rgba_linear),
                 });
                 let tool = self.stroke_tool(&event);
                 let eligible = crate::live_edit::is_live_edit_eligible(
@@ -5649,11 +5643,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             preset_id: 0,
             contact_generation: 0,
             primary_color_linear: stroke.brush.color_rgba_linear,
-            secondary_color_linear: stroke
-                .brush
-                .contact
-                .and_then(|c| c.bristles)
-                .map_or([0.; 4], |b| b.streak_rgba_linear),
         });
         let eligible = live_eligible_brush
             && crate::live_edit::is_live_edit_eligible(
@@ -6307,43 +6296,36 @@ mod tests {
     }
 
     #[test]
-    fn non_flow_and_bristle_previews_keep_contact_headings() {
-        for preset in [
-            DefaultBrushPreset::BristlePaintbrush,
-            DefaultBrushPreset::Pencil,
-        ] {
-            let (mut input, mut engine) = engine("preview contact headings", 512, 256);
-            let mut brush = default_brush(preset);
-            brush.stabilization.strength = 0.;
-            if preset == DefaultBrushPreset::Pencil {
-                brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
-            }
-            engine.set_brush(brush).unwrap();
-            for i in 0..32 {
-                let mut pen = event(
-                    i + 1,
-                    if i == 0 {
-                        PenPhase::Down
-                    } else {
-                        PenPhase::Move
-                    },
-                    100. + i as f32 * 3.,
-                );
-                pen.timestamp_ns = 1_000_000_000 + i * 4_000_000;
-                pen.tilt_radians = [0.7, 0.5];
-                input.push(pen).unwrap();
+    fn non_flow_previews_keep_contact_headings() {
+        let (mut input, mut engine) = engine("preview contact headings", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Pencil);
+        brush.stabilization.strength = 0.;
+        brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+        engine.set_brush(brush).unwrap();
+        for i in 0..32 {
+            let mut pen = event(
+                i + 1,
+                if i == 0 {
+                    PenPhase::Down
+                } else {
+                    PenPhase::Move
+                },
+                100. + i as f32 * 3.,
+            );
+            pen.timestamp_ns = 1_000_000_000 + i * 4_000_000;
+            pen.tilt_radians = [0.7, 0.5];
+            input.push(pen).unwrap();
+            engine
+                .render_frame_for(pen.timestamp_ns, pen.timestamp_ns + 8_000_000)
+                .unwrap();
+            assert!(
                 engine
-                    .render_frame_for(pen.timestamp_ns, pen.timestamp_ns + 8_000_000)
-                    .unwrap();
-                assert!(
-                    engine
-                        .backend
-                        .preview
-                        .iter()
-                        .all(|dab| !dab.is_completion()),
-                    "{preset:?}, sample {i}"
-                );
-            }
+                    .backend
+                    .preview
+                    .iter()
+                    .all(|dab| !dab.is_completion()),
+                "sample {i}"
+            );
         }
     }
 
@@ -11083,25 +11065,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hovering_bristle_fan_turns_with_a_measured_barrel() {
-        let (_producer, mut engine) = engine("hover-twist", 256, 256);
-        engine.set_brush(default_brush(DefaultBrushPreset::BristlePaintbrush)).unwrap();
-        let facing = |twist: f32, flags: SampleFlags| {
-            let mut hover = DabGenerator::default();
-            let mut sample = event(1, PenPhase::Hover, 128.);
-            sample.tilt_radians = [0.3, 0.];
-            sample.twist_radians = twist;
-            sample.flags = flags;
-            let outline = engine.cursor_contacts(sample, &mut hover, 0);
-            outline[0].rotation[1].atan2(outline[0].rotation[0])
-        };
-        let measured = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::BARREL_TWIST.0);
-        let turned = facing(1.1, measured) - facing(0.6, measured);
-        assert!((turned - 0.5).abs() < 0.1, "the outline follows the barrel: {turned}");
-        assert_eq!(facing(1.1, SampleFlags::PRIMARY), facing(0.6, SampleFlags::PRIMARY), "pens without a sensor face their lean");
-    }
-
-    #[test]
     fn hover_heading_holds_across_pan_zoom_rotate_and_preserves_hover_independent_down() {
         let brush = default_brush(DefaultBrushPreset::PaintMarker);
         let angle_of = |d: Dab| d.rotation[1].atan2(d.rotation[0]);
@@ -14971,7 +14934,6 @@ mod tests {
             preset_id: 7,
             contact_generation: generation,
             primary_color_linear: [0.8, 0.1, 0.1, 1.0],
-            secondary_color_linear: [0.1, 0.1, 0.8, 1.0],
         };
         eng_live.set_live_contact(Some(meta(1)));
         let s1_down = event(1, PenPhase::Down, 20.0);
@@ -15457,7 +15419,6 @@ mod tests {
             preset_id: 1,
             contact_generation: 1,
             primary_color_linear: brush.color_rgba_linear,
-            secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
         }));
         (producer, engine)
     }
@@ -15885,7 +15846,6 @@ mod tests {
             preset_id: 1,
             contact_generation: 1,
             primary_color_linear: brush.color_rgba_linear,
-            secondary_color_linear: [0.; 4],
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
         render_live_frame(&mut engine, 10_000_000);
@@ -16182,7 +16142,6 @@ mod tests {
                 preset_id: 1,
                 contact_generation: 1,
                 primary_color_linear: brush.color_rgba_linear,
-                secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
             }));
             for i in 0..=40u64 {
                 let phase = match i {
@@ -16500,7 +16459,6 @@ mod tests {
             preset_id: 99,
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
-            secondary_color_linear: [0.0; 4],
         }));
         let down = event(1, PenPhase::Down, 64.0);
         let up = event(2, PenPhase::Up, 64.0);
@@ -16516,7 +16474,6 @@ mod tests {
             preset_id: 42,
             contact_generation: 2,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
-            secondary_color_linear: [0.0; 4],
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 10, 64.0);
         render_live_frame(&mut engine, 20_000_000);
@@ -16588,7 +16545,6 @@ mod tests {
             preset_id: 42,
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
-            secondary_color_linear: [0.0; 4],
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
 
@@ -16605,7 +16561,6 @@ mod tests {
             preset_id: 42,
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
-            secondary_color_linear: [0.0; 4],
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
 
@@ -17209,7 +17164,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: initial.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut ts = 10_000_000u64;
         for i in 0..=16u64 {
@@ -17347,7 +17301,6 @@ mod tests {
                 preset_id: DefaultBrushPreset::HogFlat as u32,
                 contact_generation: 1,
                 primary_color_linear: oil.color_rgba_linear,
-                secondary_color_linear: [0.0; 4],
             }));
             let mut ts = 10_000_000u64;
             for i in 0..=16u64 {
@@ -17453,7 +17406,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: oil.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut ts = 10_000_000u64;
         for i in 0..=12u64 {
@@ -17515,7 +17467,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: analytic.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut ts = 10_000_000u64;
         for i in 0..=16u64 {
@@ -17575,7 +17526,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: wide_oil.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut wts = 10_000_000u64;
         for i in 0..=16u64 {
@@ -17618,7 +17568,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: mask_oil.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut mts = 10_000_000u64;
         for i in 0..=16u64 {
@@ -17763,7 +17712,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: [1.0; 4],
-            secondary_color_linear: [0.0; 4],
         }));
 
         let mut ts = 10_000_000u64;
@@ -17853,7 +17801,6 @@ mod tests {
                 preset_id: DefaultBrushPreset::HogFlat as u32,
                 contact_generation: 1,
                 primary_color_linear: oil.color_rgba_linear,
-                secondary_color_linear: [0.0; 4],
             }));
             let mut ts = 10_000_000u64;
             for i in 0..=16u64 {
@@ -18001,7 +17948,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 1,
             primary_color_linear: oil.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         let mut ts = 10_000_000u64;
         for i in 0..=16u64 {
@@ -18379,7 +18325,6 @@ mod tests {
             preset_id: DefaultBrushPreset::HogFlat as u32,
             contact_generation: 2,
             primary_color_linear: oil.color_rgba_linear,
-            secondary_color_linear: [0.0; 4],
         }));
         for i in 0..=4u64 {
             let phase = if i == 0 { PenPhase::Down } else if i == 4 { PenPhase::Up } else { PenPhase::Move };

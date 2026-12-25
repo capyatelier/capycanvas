@@ -918,7 +918,7 @@ fn a_hairline_flat_nib_lays_no_ink_more_than_a_pixel_beyond_its_bounds() {
     brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
     brush.grain = None;
     brush.contact = brush.contact.map(|contact| layer_core::BrushContact {
-        bristles: None, paper: 0., edge_roughness: 0., fiber_strength: 0., depletion: 0., ..contact
+        paper: 0., edge_roughness: 0., fiber_strength: 0., depletion: 0., ..contact
     });
     let rotation = [0.96f32.sqrt(), 0.2];
     let radii = [20., 0.5];

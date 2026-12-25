@@ -110,19 +110,13 @@ fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, s
     let has = |bit: u32| flags == u32::MAX || flags & bit != 0;
     if allow_relief && flags != u32::MAX && flags & 64 != 0 {
         compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("contact_field.wgsl"),
-            &relief_source(flags),include_str!("bristle_absent.wgsl"),include_str!("dry_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
+            &relief_source(flags),include_str!("dry_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     } else {
         let relief = if allow_relief && has(64) { relief_source(flags) } else { include_str!("relief_absent.wgsl").into() };
         compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("analytic_coverage.wgsl"),
             include_str!("brush_coverage.wgsl"),include_str!("contact_field.wgsl"),
             if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},
             &relief,
-            if has(512) {include_str!("bristle.wgsl")} else {include_str!("bristle_absent.wgsl")},
-            match (has(512), has(1024)) {
-                (false, _) => "",
-                (true, true) => include_str!("bristle_clumps.wgsl"),
-                (true, false) => include_str!("bristle_clumps_absent.wgsl"),
-            },
             include_str!("brush_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     }
 }
@@ -137,7 +131,6 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
     use MaterialOperation as M;
     let kernel=matches!(entries,Entries::Kernel(..));
     let start=if let Entries::Kernel(start,_)=entries {start} else {Start::Sampled};
-    let leaf=if flags==u32::MAX || flags&(64|512)==512 {include_str!("material_contact.wgsl")} else {include_str!("dry_material_contact.wgsl")};
     let clone=if operation==M::Clone {compose_wgsl(&[include_str!("retouch_sample.wgsl"),include_str!("material_clone.wgsl")])} else {include_str!("clone_absent.wgsl").into()};
     let preview = if flags == u32::MAX || flags & COMPLETION != 0 {
         include_str!("preview.wgsl")
@@ -194,7 +187,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
     let blend = blend_source(blend_kind);
     let source=compose_wgsl(&[&working_color::source(space),include_str!("blend_codes.wgsl"),blend,float_sampling,
         &destination(start),include_str!("brush_types.wgsl"),include_str!("brush_textures.wgsl"),&clone,
-        include_str!("material_common.wgsl"),&operation_source,leaf,entry,&coverage_source_with_relief(flags, kernel),
+        include_str!("material_common.wgsl"),&operation_source,entry,&coverage_source_with_relief(flags, kernel),
         if flags!=u32::MAX && flags&AGGREGATE!=0 {include_str!("selection_absent.wgsl")} else {include_str!("selection_clip.wgsl")}]);
     let state=matches!(entries,Entries::Blend(blender) if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter));
     let source=if state {source.replace("var material_coverage_output: texture_storage_2d<r32float, write>",
@@ -364,8 +357,6 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
         | (u32::from(c.depletion > 0.) << 5)
         | (u32::from(c.dry.is_some()) << 6)
         | (u32::from(c.linear_edge) << 8)
-        | (u32::from(c.bristles.is_some()) << 9)
-        | (u32::from(c.bristles.is_some_and(|b| b.clumped())) << 10)
         | (u32::from(c.dry.is_some_and(|d|d.poses.iter().any(|p|p.relief[2]>0.000001))) << 11)
         | (u32::from(c.dry.is_some_and(|d|d.corner>0.)) << 12)
         | (u32::from(c.dry.is_some_and(|d|d.relief_offset!=0.)) << 15)
@@ -443,7 +434,6 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
         }
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
-    flags.extend(flags.clone().into_iter().filter(|f| f & 512 != 0).map(|f| f | 1024));
     flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | COMPLETION));
@@ -669,7 +659,7 @@ impl WgpuRasterizer {
 }
 
 pub(super) fn single_pigment_marked(style: &layer_render::DabStyle) -> bool {
-    style.execution == BrushExecution::Dry && style.contact.is_some_and(|c| c.bristles.is_none())
+    style.execution == BrushExecution::Dry && style.contact.is_some()
         && style.rendering.blend_mode == BrushBlendMode::Normal && !style.alpha_locked && style.selection.is_none()
 }
 
@@ -765,7 +755,7 @@ impl Reach {
 fn analytic_contact_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && !style.alpha_locked && style.selection.is_none()
         && matches!(style.tip, BrushTip::AnalyticEllipse)
-        && style.contact.is_some_and(|contact| contact.dry.is_none() && contact.bristles.is_none())
+        && style.contact.is_some_and(|contact| contact.dry.is_none())
 }
 
 pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
@@ -1147,7 +1137,7 @@ mod tests {
         let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 128, 128,
             layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
-        for preset in [Preset::GPen, Preset::Pencil, Preset::Airbrush, Preset::Paintbrush, Preset::Charcoal, Preset::BristlePaintbrush,
+        for preset in [Preset::GPen, Preset::Pencil, Preset::Airbrush, Preset::Paintbrush, Preset::Charcoal,
             Preset::MultiplyGlaze, Preset::CloneStamp, Preset::HealingBrush] {
             for blend in [BrushBlendMode::Multiply, BrushBlendMode::Overlay] {
                 let mut brush = layer_core::default_brush(preset);
@@ -1388,8 +1378,6 @@ mod tests {
         let relief = names(&[include_str!("relief_transfer.wgsl"),include_str!("relief.wgsl"), include_str!("relief_fine.wgsl")], &["relief_contact"]);
         let completion = names(&[include_str!("relief_completion.wgsl")], &["relief_contact"]);
         let fine_completion = names(&[include_str!("relief_completion_fine.wgsl")], &["relief_contact"]);
-        let bristle = names(&[include_str!("bristle.wgsl")], &["bristles_enabled", "bristle_footprint"]);
-        let clumps = names(&[include_str!("bristle_clumps.wgsl")], &["bristle_clump", "bristle_clump_held", "bristle_clump_tips"]);
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
         let blend = names(&[include_str!("blend_modes.wgsl")], &["blend"]);
         let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
@@ -1410,8 +1398,6 @@ mod tests {
                 if flags & 64 == 0 { absent(&present, &relief, &what); }
                 absent(&present, &completion, &what);
                 absent(&present, &fine_completion, &what);
-                if flags & 512 == 0 { absent(&present, &bristle, &what); }
-                if flags & 1024 == 0 { absent(&present, &clumps, &what); }
                 if operation != MaterialOperation::Clone { absent(&present, &clone, &what); }
                 if extra == AGGREGATE { absent(&present, &BTreeSet::from(["brush_selection".to_string()]), &what); }
                 absent(&present, &blend, &what);
@@ -1421,18 +1407,6 @@ mod tests {
                 absent(&present, &fine_completion, &format!("{preset:?} broad completion"));
             }
         }
-        let mut edited = layer_core::default_brush(layer_core::DefaultBrushPreset::BristlePaintbrush);
-        let fan = contact_flags(edited.contact) | 128;
-        edited.contact.as_mut().unwrap().bristles.as_mut().unwrap().groups = 5;
-        let clumped = contact_flags(edited.contact) | 128;
-        assert_ne!(clumped, fan, "clumps select their own kernel");
-        for entry in ["compute_color", "compute_coverage"] {
-            let reached = compiled(Entries::Kernel(Start::Stored, Blend::Normal), clumped, MaterialOperation::Coverage, entry);
-            assert!(clumps.is_subset(&reached), "{entry}: a clumped fan reaches its clumps");
-            let plain = compiled(Entries::Kernel(Start::Stored, Blend::Normal), fan, MaterialOperation::Coverage, entry);
-            absent(&plain, &clumps, &format!("{entry}: a plain fan"));
-        }
-        assert!(variant_flags().contains(&clumped), "a clumped fan has its own kernel");
         use crate::destination_material::{self as destination, Entry, Taps};
         let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "exchange_pickup", "footprint_tap"]);
         for flags in [0, 128, u32::MAX] {
@@ -1442,7 +1416,6 @@ mod tests {
                         let what = format!("{operation:?} {taps:?} {entry:?} {flags:#x}");
                         let present = compiled(destination::module(operation, false, destination::PLAIN, taps), flags, operation, entry.name());
                         for feature in [&relief, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
-                        if flags != u32::MAX { absent(&present, &bristle, &what); }
                         assert_eq!(present.is_disjoint(&gathered), taps == Taps::Near, "{what} reads gathered taps only in a far kernel: {:?}", present.intersection(&gathered).collect::<Vec<_>>());
                         let operations: Vec<_> = fragments.iter().filter(|f| present.contains(**f)).collect();
                         assert_eq!(operations.len(), usize::from(!matches!(entry, Entry::Reservoir | Entry::Gather | Entry::ReservoirGather)), "{what} reaches {operations:?}");
@@ -1859,11 +1832,10 @@ mod tests {
     fn contact_presets_keep_the_specialized_variant_set_bounded() {
         assert_eq!(
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
-            vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
+            vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x101, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
-        assert_eq!(variant_flags().len(), 130);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Multiply).count(), 86);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Other).count(), 86);
+        let blended = |kind| variant_keys().filter(|&(_, blend)| blend == kind).count();
+        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (126, 82, 82));
     }
 
     #[test]

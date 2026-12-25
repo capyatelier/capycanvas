@@ -241,8 +241,7 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
     }
     if let Some(contact) = brush.contact {
         let expected = if contact.dry.is_some() { BrushAccumulation::Flow } else { BrushAccumulation::Uniform };
-        if contact.bristles.is_some()
-            || rendering.accumulation != expected
+        if rendering.accumulation != expected
             || rendering.wet_edge != 0.
             || rendering.burnt_edge != 0.
         {
