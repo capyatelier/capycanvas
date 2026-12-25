@@ -629,6 +629,8 @@ impl WgpuRasterizer {
         self.memory.sync_report(Kind::RasterPool,self.raster_memory_report());
         let extra=self.retention_above_grant().then(||self.trim_display_to_grant(scene.as_deref())).flatten();
         if self.victims_marked() {self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
+        if self.scene_tiers.display.used()>self.memory.retention_limit().saturating_add(self.scene_tiers.retiring.used())
+            && cache.as_deref_mut().is_some_and(scene::scale::Cache::release_stand_in) {self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));}
         self.record_trim();
         let trimmed=crate::residency::Batch::joined(trimmed.into_iter().chain(extra));
         if self.warm.is_none() {self.memory.carry_overdraft(self.scene_tiers.display.used());}
@@ -918,7 +920,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn composition_memory(&self,scene:Option<&scene::Scene>)->[u64;2] {self.composition_with(scene,self.scale_display.as_ref())}
     fn composition_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>)->[u64;2] {
-        [0,self.scene_tiers.windows.used().saturating_sub(cache.map_or(0,scene::scale::Cache::parked_window_charges))
+        [0,self.scene_tiers.windows.used().saturating_sub(cache.map_or(0,scene::scale::Cache::releasable_window_charges))
             .saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
     }
     pub(super) fn publish_memory(&self) { let _ = self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref()); }

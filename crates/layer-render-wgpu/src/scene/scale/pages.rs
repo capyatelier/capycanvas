@@ -4110,6 +4110,14 @@ pub(super) mod query_tests {
             assert!(next.previous.is_none(),"complete {complete}: the replaced window is released once the new window commits");
             assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(plan.bounds),"complete {complete}: the new window presents once it commits");
         }
+        let near=PixelRect::new(0,0,1024,1024);
+        let zoomed_out=FramePacket {view:layer_render::ViewState {width_px:512,height_px:512,document_to_surface:[0.5,0.,0.,0.5,0.,0.]},..frame};
+        let mut detailed=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,near),evaluation:Evaluation::Display},document.scene().order().len());
+        write_cells(frame,&mut detailed,&mut renderer,&mut encoder,&mut commands,usize::MAX);
+        let (mut next,_)=Cache::select(Some(detailed),&renderer,zoomed_out,Request {plan:display_mips::Plan::window(extent,1,near),evaluation:Evaluation::Display});
+        write_cells(zoomed_out,&mut next,&mut renderer,&mut encoder,&mut commands,1);
+        next.release_previous(&renderer,zoomed_out);
+        assert!(next.presented_page(near).is_some_and(|page|page.covers_view()),"zooming out keeps the finished picture under the first cells of the new window");
         let plan=display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,512));
         let mut shown=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
         write_cells(frame,&mut shown,&mut renderer,&mut encoder,&mut commands,1);

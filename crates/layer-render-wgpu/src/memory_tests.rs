@@ -2146,7 +2146,7 @@ fn retained_photo_display() -> (layer_core::Document, WgpuRasterizer, layer_rend
     (doc, r, view)
 }
 
-fn pin_the_free_device(r: &WgpuRasterizer) -> MemoryOwner {
+pub(crate) fn pin_the_free_device(r: &WgpuRasterizer) -> MemoryOwner {
     let budget = r.factory.memory_budget();
     let snapshot = budget.snapshot();
     let other = budget.register_owner(Kind::Other, MemoryClass::Pinned, Some(snapshot.devices[0].device));

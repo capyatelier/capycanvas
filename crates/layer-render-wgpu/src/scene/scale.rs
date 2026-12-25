@@ -1015,8 +1015,7 @@ impl Cache {
         self.current_picture().into_iter().chain(self.previous.as_deref().and_then(Self::current_picture))
             .filter(|image|image.whole()==Some(blend)).min_by_key(|image|image.image().plan.level)
     }
-    fn outshines(&self,next:&Self,view:layer_render::ViewState)->bool {
-        let visible=display_mips::view_bounds(view,self.plan.extent,0).unwrap_or(PixelRect::EMPTY);
+    fn outshines(&self,next:&Self,visible:PixelRect)->bool {
         next.gesture.is_none() && self.cover(visible).is_none() && self.covers_any(next.hole_area(visible))
     }
     fn release_previous(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>) {
@@ -1028,15 +1027,16 @@ impl Cache {
             None=>self.neighbour=None,
         }
         let Some(previous)=self.previous.as_deref() else {return;};
+        let visible=display_mips::view_bounds(packet.view,self.plan.extent,0).unwrap_or(PixelRect::EMPTY);
         let finer_cover = previous.plan.level > self.plan.level
             && self.overview.as_deref().is_none_or(|overview| previous.plan.level < overview.plan.level)
             && previous.pixels.committed_root().is_some_and(|root| root.complete() && root.whole().is_some() && !root.image().plan.bounds.intersect(self.plan.bounds).is_empty());
         let pictured=self.overview.as_deref().is_some_and(|overview|overview.picture().is_some());
-        let outshone=unedited && !self.complete && !pictured && r.document_floor().is_none() && previous.outshines(self,packet.view);
+        let outshone=unedited && !self.complete && !pictured && r.document_floor().is_none() && previous.outshines(self,visible);
         if self.complete && previous.retained(r) && previous.parks_beside(r,self) {
             let level=self.previous.take().expect("a standing previous level");
             self.park(r,level);
-        } else if self.complete || !finer_cover && !outshone && (pictured || previous.picture().is_none() && self.pixels.committed_root().is_some()) {
+        } else if self.complete || !finer_cover && !outshone && (pictured || previous.cover(visible).is_none() && self.pixels.committed_root().is_some()) {
             self.previous=None;
         } else if outshone {self.outshone=revision;}
     }
@@ -1064,8 +1064,8 @@ impl Cache {
         self.matches_beside(r,active) && (self.same_graph(active) && self.published()
             || self.parked_scene.as_ref().zip(active.expected_frame()).is_some_and(|(scene,frame)|frame.same_committed_scene(scene)))
     }
-    pub(crate) fn parked_window_charges(&self)->u64 {
-        self.neighbour.as_deref().map_or(0,|level|level._geometry_charge.bytes()+level.pixels.charged_bytes()+level.above.charged_bytes())
+    pub(crate) fn releasable_window_charges(&self)->u64 {
+        [&self.neighbour,&self.previous].into_iter().flatten().map(|level|level._geometry_charge.bytes()+level.pixels.charged_bytes()+level.above.charged_bytes()).sum()
     }
     pub(crate) fn release_evicted(&mut self)->bool {
         let mut released=false;

@@ -1271,6 +1271,34 @@ fn a_crossing_at_the_pinned_grant_keeps_the_previous_level_under_pressure_until_
 }
 
 #[test]
+fn a_replaced_picture_that_fills_holes_yields_its_memory_when_the_display_is_above_its_grant() {
+    let extent = CROSSING_EXTENT;
+    let doc = crossing_document(Crossed::Raster);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    settle_at(&mut r, FramePacket { view: crossing_view(0.2), ..packet(doc.scene(), extent) });
+    let zoomed = FramePacket { view: crossing_view(0.26), ..packet(doc.scene(), extent) };
+    let old = r.scale_display.take().unwrap();
+    let plan = display_mips::Plan::at(extent, old.plan.level - 1);
+    let (next, _) = Cache::select(Some(old), &r, zoomed, Request { plan, evaluation: Evaluation::Display });
+    let filling = next.releasable_window_charges();
+    assert!(next.previous.is_some() && filling > 0, "the picture before the zoom fills the new window's holes");
+    r.scale_display = Some(next);
+    assert_eq!(r.composition_memory(r.scene.as_deref())[1] + filling, r.scene_tiers.windows.used() + r.scale_display.as_ref().unwrap().pinned_page_bytes(), "a picture that only fills holes is not pinned");
+    let grants = |r: &mut WgpuRasterizer| {
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        r.apply_frame_grants(&mut encoder);
+        encoder.submit(&r.queue);
+        r.scale_display.as_ref().unwrap().previous.is_some()
+    };
+    assert!(grants(&mut r), "it stays while there is room");
+    let other = crate::memory::memory_tests::pin_the_free_device(&r);
+    r.factory.memory_budget().flush_reports();
+    let _retained = r.scene_tiers.display.charge(r.memory.retention_grant());
+    assert!(!grants(&mut r), "it goes when the display is above its grant");
+    drop(other);
+}
+
+#[test]
 fn returning_across_a_level_reuses_the_window_it_left_until_the_artwork_changes() {
     use layer_core::Edit;
     let extent = CROSSING_EXTENT;
@@ -1288,14 +1316,14 @@ fn returning_across_a_level_reuses_the_window_it_left_until_the_artwork_changes(
         assert!(windows[0].0 != windows[1].0 && windows[1].2.is_some(), "the zoom crosses into a level that samples its next mip");
         assert!(windows[2..] == windows[..3], "each return across the level shows the window and mip it left");
         assert_eq!(copies[2..], [0; 3], "a return copies no cells");
-        let parked = r.scale_display.as_ref().unwrap().parked_window_charges();
+        let parked = r.scale_display.as_ref().unwrap().releasable_window_charges();
         assert!(parked > 0, "the level the zoom left stays parked");
         assert_eq!(r.composition_memory(r.scene.as_deref())[1] + parked, r.scene_tiers.windows.used() + r.scale_display.as_ref().unwrap().pinned_page_bytes(), "a parked level is not presented memory");
         r.scene_tiers.display.heap().evict(parked, Class::Visible);
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         r.apply_frame_grants(&mut encoder);
         encoder.submit(&r.queue);
-        assert_eq!([r.scale_display.as_ref().unwrap().parked_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "the victim pass releases an evicted parked level without a frame");
+        assert_eq!([r.scale_display.as_ref().unwrap().releasable_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "the victim pass releases an evicted parked level without a frame");
         settle_at(&mut r, FramePacket { view: crossing_view(0.26), ..packet(doc.scene(), extent) });
         settle_at(&mut r, FramePacket { view: crossing_view(0.2), ..packet(doc.scene(), extent) });
         let paint = primary_paint(&doc);
@@ -1409,7 +1437,7 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
         let parked_window = shown(engine.backend());
         assert!(parked_window.2.is_some(), "{label}: 0.26 samples its next mip");
         set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
-        let parked = engine.backend().scale_display.as_ref().unwrap().parked_window_charges();
+        let parked = engine.backend().scale_display.as_ref().unwrap().releasable_window_charges();
         assert!(parked > 0, "{label}: 0.26 stays parked at 0.2");
         if empty_top {
             assert!(!engine.backend().scene.as_ref().unwrap().scale_sources.entries.contains_key(&target), "{label}: empty working layer is omitted from sources at rest");
@@ -1425,7 +1453,7 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
             engine.render_frame_at(clock).unwrap();
             engine.backend_mut().wait_idle().unwrap();
             let r = engine.backend();
-            assert_eq!(r.scale_display.as_ref().unwrap().parked_window_charges(), parked, "{label} attempt {attempt}: live dab keeps the parked level charged");
+            assert_eq!(r.scale_display.as_ref().unwrap().releasable_window_charges(), parked, "{label} attempt {attempt}: live dab keeps the parked level charged");
             assert_eq!(r.composition_memory(r.scene.as_deref())[1] + parked, r.scene_tiers.windows.used() + r.scale_display.as_ref().unwrap().pinned_page_bytes(), "{label} attempt {attempt}: parked level during live dab stays non-presented memory");
 
             let working = engine.document().working.clone();
@@ -1435,7 +1463,7 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
             assert_ne!(engine.document().revision, doc_rev_before, "{label} attempt {attempt}: withdrawal Edit::Working advances document revision");
             settle_engine(&mut engine, &mut clock);
             assert!(!engine.has_active_stroke() && engine.metrics().committed_strokes == 0, "{label} attempt {attempt}: cancel withdraws the finger dab without committing");
-            assert_eq!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges(), parked, "{label} attempt {attempt}: settled withdrawal keeps the parked level charged");
+            assert_eq!(engine.backend().scale_display.as_ref().unwrap().releasable_window_charges(), parked, "{label} attempt {attempt}: settled withdrawal keeps the parked level charged");
         }
 
         let before = crate::test_support::PassCounts::snapshot();
@@ -1446,7 +1474,7 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
         assert_matches_fresh(&engine, color, &format!("{label} withdrawn dabs"));
 
         set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
-        let parked = engine.backend().scale_display.as_ref().unwrap().parked_window_charges();
+        let parked = engine.backend().scale_display.as_ref().unwrap().releasable_window_charges();
         assert!(parked > 0, "{label}: 0.26 parks again before eviction check");
         let dabs_before = engine.backend().metrics.dabs;
         push_finger(&mut input, &mut sequence, PenPhase::Down, [300., 225.], revision, &mut clock);
@@ -1459,7 +1487,7 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
             let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
             r.apply_frame_grants(&mut encoder);
             encoder.submit(&r.queue);
-            assert_eq!([r.scale_display.as_ref().unwrap().parked_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "{label}: eviction during a live dab releases the parked level without a frame");
+            assert_eq!([r.scale_display.as_ref().unwrap().releasable_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "{label}: eviction during a live dab releases the parked level without a frame");
         }
         push_finger(&mut input, &mut sequence, PenPhase::Cancel, [308., 225.], revision, &mut clock);
         settle_engine(&mut engine, &mut clock);
@@ -1468,13 +1496,13 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
 
         let parked_before_commit = shown(engine.backend());
         set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
-        assert!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges() > 0, "{label}: 0.26 parks again before committed stroke");
+        assert!(engine.backend().scale_display.as_ref().unwrap().releasable_window_charges() > 0, "{label}: 0.26 parks again before committed stroke");
         push_finger(&mut input, &mut sequence, PenPhase::Down, [300., 225.], revision, &mut clock);
         push_finger(&mut input, &mut sequence, PenPhase::Move, [316., 225.], revision, &mut clock);
         push_finger(&mut input, &mut sequence, PenPhase::Up, [316., 225.], revision, &mut clock);
         settle_engine(&mut engine, &mut clock);
         assert_eq!(engine.metrics().committed_strokes, 1, "{label}: pen up commits the stroke");
-        assert_eq!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges(), 0, "{label}: committed stroke drops the parked level");
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().releasable_window_charges(), 0, "{label}: committed stroke drops the parked level");
         set_zoom(&mut engine, 0.26, &mut revision, &mut clock);
         assert_ne!(shown(engine.backend()), parked_before_commit, "{label}: committed stroke does not reuse the pre-stroke parked textures");
         assert_matches_fresh(&engine, color, &format!("{label} committed stroke"));
