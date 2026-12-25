@@ -1089,7 +1089,8 @@ fn prepare_wet_microbatch(
     let mut fresh_paint = [[0.0; 4]; 4];
     for &dab in chunk {
         if !dab_is_fed(rule, &dab) || dab_pixel_bounds(&dab, analytic, extent).is_none() { continue; }
-        let steps = if cursor.exchanged == 0 {
+        let reloads = dab.reloads_paint();
+        let steps = if cursor.exchanged == 0 || reloads {
             f32::INFINITY
         } else {
             (dab.contact[2] - cursor.distance).max(0.0) / WET_STEP_DIAMETERS
@@ -1101,7 +1102,7 @@ fn prepare_wet_microbatch(
         }
         pickup_dabs.push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, 0.0, 0.0],
-            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
+            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, if reloads { -1.0 - factors.kept } else { factors.kept }],
             fg_hold: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.hold],
             tip_fade: [0.0; 4],
         });

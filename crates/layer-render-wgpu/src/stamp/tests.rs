@@ -10902,6 +10902,42 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
 }
 
 #[test]
+fn a_wet_stamp_drops_what_it_picked_up_when_the_pen_turns_as_it_lands() {
+    let brush = wet_test_brush(layer_core::BrushWetMix { dilution: 0.0, pull: 0.9, attack: 0.3, charge: 0.5, ..Default::default() }, BrushAccumulation::Flow);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let blue = make_dab([24.0, 32.0], 24.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
+    let first = wet_test_dab(24.0, 0.0, 0.9, 1.0);
+    let next = wet_test_dab(100.0, 1.5, 0.9, 1.0);
+    let turned = Dab { previous: [-1.0, 0.0, 0.0, 0.0], ..next };
+    let laid = |dabs: &[Dab]| wet_stamp_over_base(blue, style.clone(), dabs)[32 * 128 + 100];
+    let (fresh, carried, reloaded) = (laid(&[next]), laid(&[first, next]), laid(&[first, turned]));
+    let apart = |a: [f32; 4], b: [f32; 4]| (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
+    assert!(apart(carried, fresh) > 0.1, "the crossed blue carries over: {carried:?} beside {fresh:?}");
+    assert!(apart(reloaded, fresh) < 2e-3, "a turned landing starts with clean paint: {reloaded:?} beside {fresh:?}");
+}
+
+#[test]
+fn a_turned_landing_reloads_once_and_lays_every_step_along_the_stroke() {
+    let mut style = DabStyle::for_brush(&default_brush(DefaultBrushPreset::Paintbrush), StrokeTool::Brush);
+    style.wet_mix.pull = 0.5;
+    style.native_grain = true;
+    style.grain = Some(layer_core::BrushGrain {
+        texture: Some("test:grain".into()),
+        placement: layer_core::GrainPlacement::FollowsStroke,
+        ..Default::default()
+    });
+    let first = make_dab([32.0, 32.0], 16.0, [1.0; 4], 1.0, 1.0);
+    let turned = Dab {
+        rotation: [0.0, 1.0], previous: [-1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 1.0, 16.0],
+        ..make_dab([48.0, 32.0], 16.0, [1.0; 4], 1.0, 1.0)
+    };
+    let steps = layer_render::stamp_expand_wet_dabs(&style, &[first, turned], &mut None);
+    assert!(steps.len() > 2, "the gap is filled: {}", steps.len());
+    assert!(steps[1..].iter().all(|dab| dab.rotation == [0.0, 1.0] && dab.previous_contact[2] == 1.0));
+    assert_eq!(steps.iter().map(|dab| dab.reloads_paint()).collect::<Vec<_>>(), (0..steps.len()).map(|i| i == 1).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_paint_mixing_wet_load_of_blue_topped_up_with_yellow_turns_green() {
     use layer_core::{BrushWetMix, ColorMixSpace};
     let [blue, yellow] = [[0x00, 0x21, 0x85], [0xfc, 0xd2, 0x00]].map(|code: [u8; 3]| {

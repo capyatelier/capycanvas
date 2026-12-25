@@ -44,6 +44,9 @@ const HOVER_NOISE_RADIUS_PX: f32 = 3.5;
 const HOVER_HEADING_SMOOTH_PX: f32 = 8.0;
 const HOVER_HEADING_JUMP_PX: f32 = 160.0;
 const MIN_DAB_DISTANCE: f32 = 0.25;
+const REST_DISTANCE_PX: f32 = 3.;
+const LANDING_TIP_FRACTION: f32 = 0.125;
+const LANDING_TURN_COS: f32 = 0.94;
 const TAP_DISTANCE_PX: f32 = 1.;
 const REST_WINDOW_MICROS: u32 = 100_000;
 const REST_PRESSURE_STEP: f32 = 0.05;
@@ -308,6 +311,8 @@ pub struct DabGenerator {
     dab_index: u32,
     initial_direction: Option<f32>,
     held_imprint: Option<DynamicPoint>,
+    landing: Option<[f32; 2]>,
+    turned_landing: bool,
     second_until_next: f32,
     second_index: u32,
     second_hits: Vec<Dab>,
@@ -422,6 +427,8 @@ impl Default for DabGenerator {
             dab_index: 0,
             initial_direction: None,
             held_imprint: None,
+            landing: None,
+            turned_landing: false,
             second_until_next: 0.,
             second_index: 0,
             second_hits: Vec::new(),
@@ -1301,7 +1308,7 @@ impl DabGenerator {
 
     fn track_spray_rest(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         if !supports_timed_emission(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return Rect::EMPTY; }
-        let epsilon = 3. / brush.stabilization.input_scale;
+        let epsilon = rest_radius(brush);
         match &mut self.spray_rest {
             Some(rest) if (point.position.x - rest.anchor.x).hypot(point.position.y - rest.anchor.y) < epsilon => rest.latest = point,
             slot => {
@@ -1414,13 +1421,35 @@ impl DabGenerator {
         self.append_modeled_lanes(point, [point.pressure; 5], brush, output)
     }
 
+    fn landed(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) -> StrokePoint {
+        let (Some(mark), Some(last)) = (self.landing, self.last) else { return point };
+        let at = last.position();
+        let [dx, dy] = [point.position.x - at.x, point.position.y - at.y];
+        let travel = dx.hypot(dy);
+        if travel <= f32::EPSILON { return point; }
+        if travel >= rest_radius(brush).min(contact_diameter(brush, self.diameter_scale) * LANDING_TIP_FRACTION) {
+            self.turned_landing = self.held_imprint.is_none() && mark[0] * dx + mark[1] * dy < LANDING_TURN_COS * travel;
+            self.landing = None;
+            return point;
+        }
+        if self.held_imprint.is_some() {
+            self.landing = Some([dx / travel, dy / travel]);
+            let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
+            let seconds = point.elapsed_micros.saturating_sub(last.point.elapsed_micros).max(1) as f32 * 1e-6;
+            self.release_imprint(Some(DynamicPoint { direction_turns: turns, direction_unwrapped: turns, speed: travel / seconds, ..last }), brush, output, damage);
+        }
+        StrokePoint { position: at, elapsed_micros: last.point.elapsed_micros, ..point }
+    }
+
     fn append_modeled_lanes(
         &mut self, point: StrokePoint, lanes: [f32; 5], brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
         if !has_completions(brush) {
-            return self.feed_point_lanes(point, lanes, brush, output);
+            let mut damage = Rect::EMPTY;
+            let point = self.landed(point, brush, output, &mut damage);
+            return damage.union(self.feed_point_lanes(point, lanes, brush, output));
         }
-        let epsilon = 3. / brush.stabilization.input_scale;
+        let epsilon = rest_radius(brush);
         let history = Arc::make_mut(&mut self.rest_history);
         history.push_back(point);
         while history.len() > 1
@@ -1561,6 +1590,7 @@ impl DabGenerator {
             self.last = Some(current);
             if brush.is_stamp() && holds_first_imprint(brush) {
                 self.held_imprint = Some(current);
+                self.landing = Some([0.; 2]);
                 return damage;
             }
             self.open_second(current, brush);
@@ -2096,7 +2126,7 @@ impl DabGenerator {
         {
             let center = rest.pose.position();
             if (point.position.x - center.x).hypot(point.position.y - center.y)
-                < 3. / brush.stabilization.input_scale
+                < rest_radius(brush)
             {
                 if point.pressure - peak > REST_PRESSURE_STEP {
                     rest.tap_pressure = Some(point.pressure);
@@ -2624,6 +2654,7 @@ impl DabGenerator {
             let (mut dab, size_s, spread, unthinned_center) = self.copy_contact(evaluated, brush, variant);
             if stamp {
                 pack_native_stamp_grain(brush, evaluated, u32::from(particle), variant, brush.diameter, &mut dab);
+                if self.turned_landing && evaluated.index == 1 && particle == 0 { dab.previous[0] = -1.; }
                 if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
                     if let Some(t) = evaluated.taper { dab.previous_contact[1] = 1.0 + t.s; }
                     self.apply_ordered_grain(evaluated, brush, variant, size_s, spread, unthinned_center, &mut dab);
@@ -3616,6 +3647,8 @@ fn tilt_gate(brush: &BrushSnapshot, has_tilt: bool, lean: f32, ch: layer_core::T
     let Some(o) = brush.options.as_deref().filter(|o| has_tilt && o.tilt_enabled(ch)) else { return 1.0; };
     layer_core::tilt_reach(lean, o.effective_tilt_angle(ch))
 }
+
+fn rest_radius(brush: &BrushSnapshot) -> f32 { REST_DISTANCE_PX / brush.stabilization.input_scale }
 
 fn holds_first_imprint(brush: &BrushSnapshot) -> bool {
     brush.shape.angle_law != layer_core::AngleLaw::Simultaneous
@@ -5252,6 +5285,41 @@ mod tests {
 
     fn rotation_degrees(dab: &Dab) -> f32 {
         dab.rotation[1].atan2(dab.rotation[0]).to_degrees()
+    }
+
+    #[test]
+    fn a_wobble_as_the_pen_lands_marks_at_once_and_turns_no_later_dab() {
+        let stroke = |brush: &BrushSnapshot, wobble: &[[f32; 2]]| {
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(94), brush);
+            let (mut dabs, mut first) = (Vec::new(), None);
+            let path = wobble.iter().copied().chain((0..=40).map(|i| [6.0 * i as f32, 0.0]));
+            for (i, [x, y]) in path.enumerate() {
+                generator.append(crate::test_support::point(200.0 + x, 200.0 + y, 0.8, i as u32 * 4_000), brush, &mut dabs);
+                if !dabs.is_empty() { first = first.or(Some(i)); }
+            }
+            (dabs, first.unwrap())
+        };
+        let apart = |a: &Dab, b: &Dab| (rotation_degrees(a) - rotation_degrees(b) + 540.0).rem_euclid(360.0) - 180.0;
+        let mut turning = 0;
+        for preset in layer_core::DefaultBrushPreset::ALL {
+            let brush = layer_core::default_brush(preset);
+            if !brush.is_stamp() || !holds_first_imprint(&brush) || brush.shape.follow_direction != 1.0 { continue; }
+            turning += 1;
+            let (steady, on_time) = stroke(&brush, &[[0.0, 0.0]]);
+            assert!(steady.iter().all(|dab| !dab.reloads_paint()), "{preset:?}: a clean start keeps its paint");
+            for wobble in [[[0.0, 0.0], [-1.0, 0.0], [-2.0, 0.0]], [[0.0, 0.0], [0.0, 1.0], [0.0, 2.0]]] {
+                let (dabs, first) = stroke(&brush, &wobble);
+                assert!(first <= on_time, "{preset:?}: the first mark waits for sample {first} after {wobble:?}, not {on_time}");
+                let copies = dabs.iter().take_while(|dab| !dab.reloads_paint()).count();
+                assert_eq!(dabs.iter().filter(|dab| dab.reloads_paint()).count(), 1, "{preset:?} after {wobble:?}");
+                for (dab, steady) in dabs.iter().zip(&steady).skip(copies) {
+                    let turn = apart(dab, steady);
+                    assert!(turn.abs() < 15.0, "{preset:?} is turned {turn} degrees after {wobble:?}");
+                }
+            }
+        }
+        assert!(turning > 0);
     }
 
     #[test]

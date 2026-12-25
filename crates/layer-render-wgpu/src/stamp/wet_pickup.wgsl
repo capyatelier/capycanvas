@@ -115,7 +115,10 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa); }
         let under = donor.paint;
         let supply = dab.rot_fresh_kept.z;
-        let kept = dab.rot_fresh_kept.w;
+        let reloads = dab.rot_fresh_kept.w < 0.0;
+        let kept = select(dab.rot_fresh_kept.w, -1.0 - dab.rot_fresh_kept.w, reloads);
+        held = held && !reloads;
+        res = select(res, vec4<f32>(0.0), reloads);
         let hold = dab.fg_hold.w;
         let displaced = supply * contact * under.a * hold;
         let fresh = supply - displaced;

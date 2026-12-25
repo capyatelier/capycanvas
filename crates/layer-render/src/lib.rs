@@ -190,7 +190,8 @@ pub struct Dab {
     /// imprint, at the start and end poses.
     pub material: [f32; 4],
     /// Previous contact's radii and rotation for the continuous GPU footprint.
-    /// Zero radii select the legacy isolated-dab behavior.
+    /// Zero radii select the legacy isolated-dab behavior. A stamp that takes
+    /// fresh paint after the pen turned while landing carries -1.
     pub previous: [f32; 4],
     /// Pressure, tilt amount, distance in nominal diameters, and stroke seed.
     /// Analytic dry media carry Strength-scaled material pressure and relief.
@@ -227,6 +228,8 @@ impl Dab {
         }
         self
     }
+
+    pub fn reloads_paint(self) -> bool { self.previous[0] < 0. }
 
     pub fn is_completion(self) -> bool { self.texture_sign[0] == 2. }
 
@@ -671,6 +674,11 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                         f
                     }
                 };
+                let mut prev = prev;
+                if dab.reloads_paint() {
+                    prev.rotation = dab.rotation;
+                    prev.previous_contact[2] = dab.previous_contact[2];
+                }
                 for step in 1..=n {
                     let t = step as f32 / n as f32;
                     let lerp = |a: f32, b: f32| a + (b - a) * t;
@@ -678,6 +686,7 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                     let ry = lerp(prev.rotation[1], dab.rotation[1]);
                     let rl = rx.hypot(ry).max(1e-6);
                     let mut interp = dab;
+                    if step > 1 && dab.reloads_paint() { interp.previous[0] = 0.; }
                     interp.center = Point {
                         x: lerp(prev.center.x, dab.center.x),
                         y: lerp(prev.center.y, dab.center.y),
