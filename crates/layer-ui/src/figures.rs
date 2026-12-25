@@ -219,7 +219,11 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn paint_path(&mut self, path: layer_core::authored::vector::PathItem) -> Result<(), String> {
         let document = self.engine.document();
         let target = document.drawing_content().ok_or("Select a drawing layer")?;
-        let (edits, operation) = document.paint_path_plan(target, path).map_err(|refusal| super::layer_conversions::conversion_refusal_text(refusal, self.localization()).to_string())?;
+        let selection = document.working.selection.clone();
+        let (edits, mut operation) = document.paint_path_plan(target, path).map_err(|refusal| super::layer_conversions::conversion_refusal_text(refusal, self.localization()).to_string())?;
+        operation.coverage = self.selection_coverage(target, selection)?;
+        operation.coverage.target = self.engine.allocate_coverage_handle();
+        operation.coverage.use_.source = operation.coverage.target;
         self.engine.insert_with_operations(edits, vec![(target, operation)], None).map_err(|e| e.to_string())
     }
     fn commit_vector_figure(&mut self, layer: layer_core::authored::OccurrenceHandle, figure: &Figure) -> Result<(), String> {

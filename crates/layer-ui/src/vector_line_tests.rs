@@ -1424,6 +1424,50 @@ fn figure_options_shape_rectangles_polygons_and_stars_on_both_layer_kinds() {
 }
 
 #[test]
+fn painted_path_shapes_and_path_tool_carry_the_translated_selection() {
+    let mut s = session(Platform::Gtk);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let offset = [24i64, -16];
+    let mut moved = s.engine.document().scene().occurrence(layer).unwrap().clone();
+    moved.offset = offset;
+    let edit = layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&s.engine.document().artwork.occurrences, layer, Some(moved)).unwrap());
+    s.engine.apply_edit(edit).unwrap();
+    let selection = layer_core::Selection::polygon(vec![
+        Point { x: 0., y: 0. },
+        Point { x: 200., y: 0. },
+        Point { x: 200., y: 300. },
+        Point { x: 0., y: 300. },
+    ]).unwrap();
+    let mut working = s.engine.document().working.clone();
+    working.selection = Some(selection.clone());
+    s.engine.apply_edit(layer_core::Edit::Working(working)).unwrap();
+    let expected = selection.translated(Point { x: -offset[0] as f32, y: -offset[1] as f32 });
+    let paint = s.engine.document().drawing_content().unwrap();
+    for (shape, seq) in [(FigureShape::Polygon, 10u64), (FigureShape::Star, 20), (FigureShape::Rectangle, 30)] {
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape, paint: FigurePaint::Fill } } }).unwrap();
+        if shape == FigureShape::Rectangle {
+            s.dispatch(UiAction::SetToolSetting { id: "figure_corner_radius".into(), value: 16. }).unwrap();
+        }
+        let (a, b) = (surface_at(&s, [80., 80.]), surface_at(&s, [280., 240.]));
+        press(&mut s, seq, &[a, b]);
+        let (_, op) = s.engine.backend().pending_operations.last().unwrap();
+        assert!(matches!(op.kind, layer_core::RasterOperationKind::Bake { .. }), "{shape:?} paints via bake");
+        assert_eq!(op.coverage.selection.as_ref(), Some(&expected), "{shape:?} carries the translated selection");
+        assert_eq!(op.coverage.source.default_coverage, 0., "{shape:?} keeps non-inverted default coverage");
+    }
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Fill } } }).unwrap();
+    for (i, at) in [[80., 80.], [280., 160.], [80., 240.]].into_iter().enumerate() {
+        let p = surface_at(&s, at);
+        press(&mut s, 50 + i as u64 * 4, &[p, p]);
+    }
+    invoke(&mut s, CommandId::FinishPath);
+    let op = s.engine.document().target_operations(paint).unwrap().last().unwrap();
+    assert!(matches!(op.kind, layer_core::RasterOperationKind::Bake { .. }), "Path tool paints via bake");
+    assert_eq!(op.coverage.selection.as_ref(), Some(&expected), "Path tool carries the translated selection");
+    assert_eq!(op.coverage.source.default_coverage, 0., "Path tool keeps non-inverted default coverage");
+}
+
+#[test]
 fn erasing_up_to_intersection_stops_at_crossing_lines() {
     let (mut s, handle) = vector_session();
     let line = |s: &mut UiSession<Recorder>, first: u64, from: [f64; 2], to: [f64; 2]| {

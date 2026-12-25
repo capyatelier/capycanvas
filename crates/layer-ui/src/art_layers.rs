@@ -2464,9 +2464,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             edges.position=self.fill_seed_point(id,edges.position);
         }
         let placement = if matches!(kind,layer_core::RasterOperationKind::Gradient {..}) { layer_core::Affine::translation(to_local) } else { layer_core::Affine::IDENTITY };
-        let domain = self.engine.document().target_extent(id);
-        let mut coverage = CoverageSnapshot::reveal_all(self.engine.document().artwork.coverage.next_handle(), domain, [0; 2]);
+        let coverage = self.selection_coverage(id, selection)?;
+        Ok((id,layer_core::RasterOperation {placement,coverage,kind}))
+    }
+    pub(super) fn selection_coverage(&self, id: SourceTarget, selection: Option<Selection>) -> Result<CoverageSnapshot, String> {
         let doc = self.engine.document();
+        let mut coverage = CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(), doc.target_extent(id), [0; 2]);
         let [w, h] = doc.composition().size.map(|v| v as f32);
         let hidden = doc.target_extent(id) != doc.composition().size || doc.target_offset(id) != [0; 2];
         let selection = match selection {
@@ -2477,10 +2480,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             selection => selection,
         };
         if let Some(selection) = selection {
+            let to_local = layer_core::offsets::point(doc.target_offset(id).map(|v| -v));
             coverage.source.default_coverage = f32::from(selection.inverted);
             coverage.selection = Some(selection.translated(to_local));
         }
-        Ok((id,layer_core::RasterOperation {placement,coverage,kind}))
+        Ok(coverage)
     }
 
     pub(super) fn paint_operation(

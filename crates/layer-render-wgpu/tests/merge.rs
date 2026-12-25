@@ -339,3 +339,167 @@ fn bakes_of_blurs_save_and_reopen() {
         }
     }
 }
+
+#[test]
+fn star_and_path_respect_selection() {
+    use layer_ui::{CommandId, FigurePaint, FigureShape, LayerAction, LayerCanvasTool, Platform, UiAction, UiSession};
+    let size = [320u32, 240];
+    let make_session = |selection: Selection| {
+        let mut doc = named_document(&["Paint"], size, BlendSpace::Linear);
+        let paint_layer = named_occurrence(&doc, "Paint");
+        paint_mut(&mut doc, paint_layer).base = Some(layer_core::authored::PaintBase::new(
+            color::source::rgba8_source(size, |_, _| [20, 80, 180, 255]).into(),
+        ));
+        doc.working.selection = Some(selection);
+        let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless(doc.composition().color)
+            .expect("physical GPU required");
+        UiSession::new(gpu, doc, size, Platform::Gtk).unwrap()
+    };
+    let settle_ui = |s: &mut UiSession<layer_render_wgpu::WgpuRasterizer>, t: &mut u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            *t += 16_000_000;
+            let _ = s.frame(*t, *t).unwrap();
+            if !s.engine().has_pending_document_edits() && !s.engine().raster_backing_pending() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "session edits did not settle");
+            std::thread::yield_now();
+        }
+    };
+    let to_surface = |s: &UiSession<layer_render_wgpu::WgpuRasterizer>, [x, y]: [f32; 2]| {
+        let [a, b, c, d, tx, ty] = s.state().camera.document_to_surface();
+        Point { x: a * x + c * y + tx, y: b * x + d * y + ty }
+    };
+    let pen = |s: &UiSession<layer_render_wgpu::WgpuRasterizer>, seq: u64, phase: layer_engine::PenPhase, at: [f32; 2], ts: u64| layer_engine::PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: s.state().camera.revision,
+        surface_position: to_surface(s, at),
+        pressure: 1.,
+        tilt_radians: [0.; 2],
+        twist_radians: 0.,
+        distance: 0.,
+        phase,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    };
+    let half = || Selection::polygon(vec![
+        Point { x: 0., y: 0. },
+        Point { x: 160., y: 0. },
+        Point { x: 160., y: 240. },
+        Point { x: 0., y: 240. },
+    ]).unwrap();
+    let draw_star = |s: &mut UiSession<layer_render_wgpu::WgpuRasterizer>, t: &mut u64| {
+        let _ = s.dispatch(UiAction::SetColor { rgba: [0.95, 0.05, 0.05, 1.] }).unwrap();
+        let _ = s.dispatch(UiAction::Layer {
+            action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Star, paint: FigurePaint::Fill } },
+        }).unwrap();
+        s.pen(pen(s, 1, layer_engine::PenPhase::Down, [40., 20.], *t + 1_000_000));
+        s.pen(pen(s, 2, layer_engine::PenPhase::Move, [300., 220.], *t + 2_000_000));
+        s.pen(pen(s, 3, layer_engine::PenPhase::Up, [300., 220.], *t + 3_000_000));
+        settle_ui(s, t);
+    };
+    let pixel_diff = |a: &[u8], b: &[u8], x: u32, y: u32| -> u8 {
+        let i = ((y * size[0] + x) * 4) as usize;
+        (0..4).map(|c| a[i + c].abs_diff(b[i + c])).max().unwrap()
+    };
+
+    for inverted in [false, true] {
+        let mut selection = half();
+        selection.inverted = inverted;
+        let mut s = make_session(selection);
+        let mut t = 0u64;
+        settle_ui(&mut s, &mut t);
+        let before = s.renderer_mut().readback_srgb_rgba8().unwrap();
+        draw_star(&mut s, &mut t);
+        let after = s.renderer_mut().readback_srgb_rgba8().unwrap();
+        let (mut painted_inside, mut painted_far_tile, mut changed_outside) = (0usize, 0usize, 0usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let i = ((y * size[0] + x) * 4) as usize;
+                let inside = if inverted { x >= 160 } else { x < 160 };
+                if inside {
+                    if after[i] > 180 && after[i + 2] < 80 {
+                        painted_inside += 1;
+                        if x >= 256 { painted_far_tile += 1; }
+                    }
+                } else if pixel_diff(&before, &after, x, y) > 1 {
+                    changed_outside += 1;
+                }
+            }
+        }
+        assert!(painted_inside > 1000, "star inverted={inverted}: must paint inside selection, got {painted_inside}");
+        if inverted {
+            assert!(painted_far_tile > 20, "star inverted: must paint on tiles outside selection bounds, got {painted_far_tile}");
+        }
+        assert_eq!(changed_outside, 0, "star inverted={inverted}: nothing may change outside selection, got {changed_outside}");
+    }
+
+    let stride = (size[0] / 4) as usize;
+    let mut words = vec![0u32; stride * size[1] as usize];
+    for y in 0..size[1] as usize {
+        for x in 0..size[0] as usize {
+            let cov: u8 = if x < 144 { 255 } else if x >= 176 { 0 } else { ((176 - x) * 255 / 32) as u8 };
+            words[y * stride + x / 4] |= u32::from(cov) << ((x % 4) * 8);
+        }
+    }
+    let feathered = Selection::pixels(std::sync::Arc::new(
+        layer_core::SelectionPixels::bytes(size, [0, 0, size[0], size[1]], words).unwrap(),
+    ));
+    let mut s = make_session(feathered);
+    let mut t = 0u64;
+    settle_ui(&mut s, &mut t);
+    let before = s.renderer_mut().readback_srgb_rgba8().unwrap();
+    draw_star(&mut s, &mut t);
+    let after = s.renderer_mut().readback_srgb_rgba8().unwrap();
+    let (mut full_inside, mut blended_band, mut changed_outside) = (0usize, 0usize, 0usize);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let i = ((y * size[0] + x) * 4) as usize;
+            if x < 144 {
+                if after[i] > 180 && after[i + 2] < 80 { full_inside += 1; }
+            } else if x < 176 {
+                if after[i] > 60 && after[i] < 190 && after[i + 2] > 60 && after[i + 2] < 160 { blended_band += 1; }
+            } else if pixel_diff(&before, &after, x, y) > 1 {
+                changed_outside += 1;
+            }
+        }
+    }
+    assert!(full_inside > 1000, "feathered star must paint solid inside, got {full_inside}");
+    assert!(blended_band > 100, "feathered star must blend across feather band, got {blended_band}");
+    assert_eq!(changed_outside, 0, "feathered star must not change outside, got {changed_outside}");
+
+    let mut s = make_session(half());
+    let mut t = 0u64;
+    settle_ui(&mut s, &mut t);
+    let before = s.renderer_mut().readback_srgb_rgba8().unwrap();
+    let _ = s.dispatch(UiAction::SetColor { rgba: [0.95, 0.05, 0.05, 1.] }).unwrap();
+    let _ = s.dispatch(UiAction::Layer {
+        action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Fill } },
+    }).unwrap();
+    for (i, at) in [[60., 40.], [280., 120.], [60., 200.]].into_iter().enumerate() {
+        let seq = 10 + i as u64 * 2;
+        s.pen(pen(&s, seq, layer_engine::PenPhase::Down, at, t + 1_000_000));
+        s.pen(pen(&s, seq + 1, layer_engine::PenPhase::Up, at, t + 2_000_000));
+        t += 16_000_000;
+        let _ = s.frame(t, t).unwrap();
+    }
+    let _ = s.dispatch(UiAction::Invoke { command: CommandId::FinishPath }).unwrap();
+    settle_ui(&mut s, &mut t);
+    let after = s.renderer_mut().readback_srgb_rgba8().unwrap();
+    let (mut painted_inside, mut changed_outside) = (0usize, 0usize);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let i = ((y * size[0] + x) * 4) as usize;
+            if x < 160 {
+                if after[i] > 180 && after[i + 2] < 80 { painted_inside += 1; }
+            } else if pixel_diff(&before, &after, x, y) > 1 {
+                changed_outside += 1;
+            }
+        }
+    }
+    assert!(painted_inside > 1000, "path tool must paint inside selection, got {painted_inside}");
+    assert_eq!(changed_outside, 0, "path tool must not change outside selection, got {changed_outside}");
+}

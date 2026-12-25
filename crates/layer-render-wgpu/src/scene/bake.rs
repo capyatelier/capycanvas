@@ -136,7 +136,7 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bake_output(&mut self,r:&WgpuRasterizer,source:FramePacket<'_>,coordinate:[u32;2],coverage:&layer_core::CoverageSnapshot,command:layer_masks::CommandCoverage,low:Option<SourceTarget>,accepted:&mut sources::AcceptedInputs)->Result<usize,GpuRasterError> {
+    fn bake_output(&mut self,r:&WgpuRasterizer,source:FramePacket<'_>,coordinate:[u32;2],coverage:&layer_core::CoverageSnapshot,command:layer_masks::CommandCoverage,low:Option<SourceTarget>,accepted:&mut sources::AcceptedInputs)->Result<(usize,Option<ColorInput>),GpuRasterError> {
                 #[cfg(test)]
                 let _record=sources::record_reads(accepted);
                 let mut output=if let Some(view)=r.prepared_bake(command.0,command.1,coordinate) {
@@ -154,17 +154,15 @@ impl Scene {
                     output = detail;
                     held=self.own(output);
                 }
-                if coverage.source.default_coverage != 1. || coverage.use_.inverted || coverage.selection.is_some()
+                let output = self.keep(held);
+                let output = self.converted(r, output, Convert::stored(source))?;
+                let held = self.own(output);
+                let mask = if coverage.source.default_coverage != 1. || coverage.use_.inverted || coverage.selection.is_some()
                     || !coverage.source.raster.is_empty() || !coverage.source.operations.is_empty() {
-                    let mask = self.command_mask_at(r, coverage, coordinate, command, accepted)?;
-                    let clipped = self.alloc(r, wgpu::Color::TRANSPARENT)?;
-                    self.draw(r, clipped, self.pool[output].view.clone(), Some(mask.view.clone()),
-                        [0., 0., PAGE_SIZE as f32, PAGE_SIZE as f32], [3., 2., 0., 0.], false, Convert::None);
-                    self.free(output); output = clipped;
-                    held=self.own(output);
-                }
-                let output=self.keep(held);
-                self.converted(r, output, Convert::stored(source))
+                    Some(self.command_mask_at(r, coverage, coordinate, command, accepted)?)
+                } else { None };
+                let output = self.keep(held);
+                Ok((output, mask))
     }
 
     /// Composite `pages`, keeping each to the part inside `extent`; the rest
@@ -197,14 +195,30 @@ impl Scene {
         let coordinate=page.coordinate;let destination=&page.image;
         let mut accepted=self.accept_capture(r,source,Some(Output::Artwork(None)),declaration,|this,r,accepted|
             this.bake_output(r,source,coordinate,coverage,command,low,accepted).map(drop))?;
-        let (output,complete)=self.certified(|this|this.bake_output(r,source,coordinate,coverage,command,low,&mut accepted))?;
-        let _output=self.own(output);
-        let output=if command.0.is_coverage() {
+        let ((output,mask),complete)=self.certified(|this|this.bake_output(r,source,coordinate,coverage,command,low,&mut accepted))?;
+        let mut held=self.own(output);
+        if let Some(mask) = mask {
+            let clipped = self.alloc(r, wgpu::Color::TRANSPARENT)?;
+            self.draw(r, clipped, self.pool[held.index].view.clone(), Some(mask.view.clone()),
+                [0., 0., PAGE_SIZE as f32, PAGE_SIZE as f32], [3., 2., 0., 0.], false, Convert::None);
+            held = self.own(clipped);
+            if !command.0.is_coverage() {
+                let kept = self.alloc(r, wgpu::Color::TRANSPARENT)?;
+                self.draw(r, kept, destination.view.clone(), Some(mask.view.clone()),
+                    [0., 0., PAGE_SIZE as f32, PAGE_SIZE as f32], [3., 2., 1., 0.], false, Convert::None);
+                let kept = self.own(kept);
+                let merged = self.alloc(r, wgpu::Color::TRANSPARENT)?;
+                self.draw(r, merged, self.pool[held.index].view.clone(), Some(self.pool[kept.index].view.clone()),
+                    [0., 0., PAGE_SIZE as f32, PAGE_SIZE as f32], [16., 1., 1., 0.], false, Convert::None);
+                held = self.own(merged);
+            }
+        }
+        if command.0.is_coverage() {
             let scalar=self.reserve_format(r,true)?;
-            self.draw(r,scalar,self.pool[output].view.clone(),Some(destination.view.clone()),[0.,0.,PAGE_SIZE as f32,PAGE_SIZE as f32],[21.,1.,0.,0.],false,Convert::None);
-            self.free(output);scalar
-        }else {output};
-        self.copy_window_tile(output,destination,coordinate);
+            self.draw(r,scalar,self.pool[held.index].view.clone(),Some(destination.view.clone()),[0.,0.,PAGE_SIZE as f32,PAGE_SIZE as f32],[21.,1.,0.,0.],false,Convert::None);
+            held = self.own(scalar);
+        }
+        self.copy_window_tile(held.index,destination,coordinate);
         page.publish(self,r,command.0,complete,encoder)?;accepted.track(encoder);Ok(())
     }
 }
