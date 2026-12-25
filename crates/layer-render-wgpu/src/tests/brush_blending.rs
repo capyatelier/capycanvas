@@ -336,7 +336,8 @@ fn a_brush_blend_mode_equals_the_layer_blend_mode_when_predicted_or_committed_an
             let mut layered = Canvas::at(color, space, Some(LayerBlend::from(mode)), extent);
             for (contact, accumulation) in [None, Some(custom)].into_iter()
                 .flat_map(|contact| [BrushAccumulation::Flow, BrushAccumulation::Uniform].map(|accumulation| (contact, accumulation))) {
-                let mut stroke = [soft([226., 64.], [0.85, 0.7, 0.15, 0.75], 40., 0.2), soft([320., 70.], [0.2, 0.6, 0.9, 0.9], 30., 0.5)];
+                let (second, pigment) = if contact.is_some() && accumulation == BrushAccumulation::Uniform { (262., [0.85, 0.7, 0.15, 0.9]) } else { (320., [0.2, 0.6, 0.9, 0.9]) };
+                let mut stroke = [soft([226., 64.], [0.85, 0.7, 0.15, 0.75], 40., 0.2), soft([second, 70.], pigment, 30., 0.5)];
                 if contact.is_some() {
                     for dab in &mut stroke {
                         dab.previous = [dab.radii[0], dab.radii[1], 1., 0.];
@@ -789,7 +790,10 @@ fn engine_generated_uniform_contacts_lay_one_even_coat_however_the_sweep_is_divi
     let glaze=layer_core::default_brush(P::TransparentGlaze);
     let mut opaque_glaze=glaze.clone();opaque_glaze.opacity=1.;
     let mut weak_pen=layer_core::default_brush(P::GPen);weak_pen.flow=0.3;
-    for (name,mut brush) in [("Transparent Glaze",glaze),("opaque Transparent Glaze",opaque_glaze),
+    let mut darkening=layer_core::default_brush(P::Monoline);darkening.rendering.blend_mode=BrushBlendMode::Multiply;
+    let mut screened=darkening.clone();(screened.rendering.blend_mode,screened.opacity)=(BrushBlendMode::Screen,0.6);
+    for (name,mut brush) in [("Multiply Monoline",darkening),("translucent Screen Monoline",screened),
+        ("Transparent Glaze",glaze),("opaque Transparent Glaze",opaque_glaze),
         ("Monoline",layer_core::default_brush(P::Monoline)),
         ("Marker",layer_core::default_brush(P::Marker)),("weak G-Pen",weak_pen)] {
         brush.diameter=42.;brush.color_rgba_linear=[0.1,0.2,0.6,1.];brush.stabilization.strength=0.;
@@ -811,6 +815,7 @@ fn engine_generated_uniform_contacts_lay_one_even_coat_however_the_sweep_is_divi
             let (depth,tolerance)=if space==BlendSpace::Linear {(SampleDepth::F32,2e-4)} else {(SampleDepth::U8,1.2/255.)};
             let draw=|dabs:&[Dab]| {
                 let mut canvas=Canvas::new(DocumentColor {depth,..Default::default()},space,None);
+                if brush.rendering.blend_mode!=BrushBlendMode::Normal {canvas.fill(canvas.base,[0.8,0.7,0.5,1.]);}
                 canvas.stroke(7,&brush,dabs,dabs.len(),false);canvas.composite()
             };
             let (once,coat)=(draw(&swept),draw(&divided));

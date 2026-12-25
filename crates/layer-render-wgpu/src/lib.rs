@@ -649,6 +649,14 @@ fn pointwise(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry || style.execution.retouches()
 }
 
+fn lies_over_stroke_start(style: &layer_render::DabStyle) -> bool {
+    pointwise(style)
+        && (style.opacity < 1.
+            || style.mode == DabMode::Paint
+                && style.rendering.accumulation == BrushAccumulation::Uniform
+                && style.rendering.blend_mode != BrushBlendMode::Normal)
+}
+
 fn ordered_dither(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Smudge && style.blender.kind == layer_core::BlenderKind::Dither
 }
@@ -2786,7 +2794,7 @@ impl WgpuRasterizer {
 
     fn tracks_stroke_start(batch: &DabBatch) -> bool {
         if batch.style.is_stamp() { return false; }
-        pointwise(&batch.style) && batch.style.opacity < 1. || stable_blender(&batch.style)
+        lies_over_stroke_start(&batch.style) || stable_blender(&batch.style)
     }
 
     fn brush_work_planned(batch: &DabBatch, tiles: &[BrushTile], extent: [u32; 2]) -> bool {
@@ -3023,7 +3031,7 @@ impl WgpuRasterizer {
             } else if retained {
                 current
             } else if pointwise(&batch.style) {
-                if batch.style.opacity<1. {
+                if lies_over_stroke_start(&batch.style) {
                     if let Some((start,predicted))=self.stroke_start_at(batch,coordinate,intent,reads_preview,declaration.as_ref()) {
                         let (tile,witness)=neighborhood.brush_state(batch.target,coordinate,scene::sources::BrushState::Start(batch.stroke_id),predicted,&start.state.version,&receipt)?;
                         let tile=tile.take(&mut complete);

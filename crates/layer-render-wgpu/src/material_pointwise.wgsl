@@ -16,7 +16,8 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
     let aggregate=pointwise_aggregate();
     var dose=0.0;
     var background = vec4<f32>(0.0);
-    if grouped { background = deposit_paint(dry_stroke_start(state_coordinate)); }
+    let over_start = lies_over_stroke_start();
+    if over_start { background = deposit_paint(dry_stroke_start(state_coordinate)); }
     let grip=contact_feature(64u,style.contact_a.z>0.5) && !contact_uniform() && style.operation.w==0u;
     if grip {
         if style.canvas_opacity.z<=0.0 {
@@ -133,7 +134,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         if source_alpha > 0.0 {
             if !deposited { deposited = true; result = deposit_paint(result); }
             let color = select(pigment, clone_source.rgb, MATERIAL_OPERATION == OP_CLONE);
-            if grouped { result = grouped_deposit(result, background, color, source_alpha); }
+            if over_start { result = grouped_deposit(result, background, color, source_alpha); }
             else { result = source_over(result, color, source_alpha); }
         }
         result = select(result, erased, erasing);

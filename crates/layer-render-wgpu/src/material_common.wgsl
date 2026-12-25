@@ -131,6 +131,10 @@ fn grouped_opacity() -> bool {
         && (MATERIAL_OPERATION == OP_DEPOSIT || MATERIAL_OPERATION == OP_COVERAGE || MATERIAL_OPERATION == OP_CLONE);
 }
 
+fn lies_over_stroke_start() -> bool {
+    return grouped_opacity() || (!MATERIAL_NORMAL_BLEND && contact_uniform() && style.operation.w == 0u);
+}
+
 fn deposit_unchanged(paint: vec4<f32>, background: vec4<f32>, pigment: vec3<f32>) -> bool {
     if grouped_opacity() {
         let source = select(vec4<f32>(pigment,1.0),vec4<f32>(0.0),style.operation.w!=0u);
@@ -151,6 +155,9 @@ fn grouped_deposit(result: vec4<f32>, background: vec4<f32>, pigment: vec3<f32>,
     if MATERIAL_NORMAL_BLEND {
         let source = select(vec4<f32>(pigment,1.0),vec4<f32>(pigment*background.a,background.a),style.color.a>0.5);
         return mix(result,background*(1.0-opacity)+source*opacity,alpha);
+    }
+    if contact_uniform() {
+        return mix(result,mix(background,source_over(background,pigment,1.0),opacity),alpha);
     }
     let full = (result-background*(1.0-opacity))/opacity;
     return mix(background,source_over(full,pigment,alpha),opacity);
