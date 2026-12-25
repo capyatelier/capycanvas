@@ -1,7 +1,7 @@
 use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, box_resize_gray, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
-    largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
+    largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base, start_from_flattest_tip, FLATTEST_TIP,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -675,6 +675,10 @@ pub fn read_sut(
             Some(3) => BrushTipOrder::Random,
             _ => BrushTipOrder::Repeat,
         };
+        let thickness = num("brushthickness").filter(|v| (1.0..=2000.0).contains(v)).map_or(1.0, |v| v as f32 / 100.0);
+        let flat = thickness != 1.0 || effector("brushthicknesseffector").is_some_and(|e| e.drivers != 0);
+        let vertical = (thickness > 1.0) != num("brushverticalthicknes").is_some_and(|v| v != 0.0);
+        let turned = if flat && !vertical { FRAC_PI_2 } else { 0.0 };
         let mut ribbon = None;
         if num("brushribbon").is_some_and(|v| v != 0.0) && num("brushusespray").is_none_or(|v| v == 0.0) && let Some(mats) = materials.as_ref() {
             let turn = num("brushrotation").map_or(0.0, |v| (v as f32).to_radians()) - FRAC_PI_2;
@@ -701,11 +705,12 @@ pub fn read_sut(
         } else {
             let mut tip_assets = Vec::new();
             for key in &keys {
-                let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, BrushImportRefusal> {
+                let hit = lookup_cached(&mut tip_cache, &format!("{turned} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
                     let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
                     check_cancelled(cancelled)?;
                     let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
+                    let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
                     let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
                     any_downsampled |= ds;
                     Ok(Some((asset, is_thumb)))
@@ -726,12 +731,7 @@ pub fn read_sut(
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
             settings.insert("hardness".into(), hardness);
         }
-        let mut vert = num("brushverticalthicknes").is_some_and(|v| v != 0.0);
-        if let Some(t) = num("brushthickness").filter(|v| *v >= 1.0 && *v <= 2000.0) {
-            let roundness = if t > 100.0 { vert = !vert; (100.0 / t) as f32 } else { (t / 100.0) as f32 };
-            settings.insert("roundness".into(), roundness.clamp(0.02, 1.0));
-            settings.insert("squash_direction".into(), if vert { 0.0 } else { 1.0 });
-        }
+        settings.insert("roundness".into(), if thickness > 1.0 { 1.0 / thickness } else { thickness.max(FLATTEST_TIP) });
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
         if Dynamic::Motion.drives(turns) {
             settings.insert("angle_follow".into(), 1.0);
@@ -751,7 +751,7 @@ pub fn read_sut(
             .or(particle_angle)
             .or_else(|| num("brushrotation"))
             .map_or(0.0, |v| (v as f32).to_radians());
-        settings.insert("angle".into(), normalize_angle_radians(raw_angle));
+        settings.insert("angle".into(), normalize_angle_radians(raw_angle - turned));
         if let Some((_, share)) = random_particles {
             settings.insert("rotation_jitter".into(), (share / 200.0) as f32);
         } else if Dynamic::Random.drives(turns) {
@@ -801,17 +801,6 @@ pub fn read_sut(
             if let Some(eff) = effector(col) {
                 apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
             }
-        }
-        let thinnest = (num("brushthickness") == Some(100.0) && num("brushverticalthicknes") == Some(1.0) && num("brushribbon").is_none_or(|v| v == 0.0)
-            && num("brushusespray").is_some_and(|v| v == 0.0 || v == 1.0))
-            .then(|| effector("brushthicknesseffector").and_then(|e| e.random_floor_alone()))
-            .flatten()
-            .filter(|least| (2..=99).contains(least))
-            .map(|least| least as f32 / 100.0);
-        if let Some(least) = thinnest {
-            settings.insert("roundness".into(), least);
-            let even_heights = (0..16).map(|i| i as f32 / 15.0).map(|u| [u, least * u / ((1.0 - u) + least * u)]).collect();
-            responses.push((3, PenInput::Random, "roundness@random", even_heights));
         }
         let of_stroke = num("brushinouttype").is_some_and(|v| v == 1.0);
         let taper_start = if num("brushusein").is_some_and(|v| v != 0.0) {
@@ -958,12 +947,13 @@ pub fn read_sut(
             }
         }
         responses.sort_by_key(|response| response.0);
-        let curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed, PenInput::Random].into_iter()
+        let mut curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed, PenInput::Random].into_iter()
             .flat_map(|input| {
                 let shared = (input == PenInput::Random).then_some(LINEAR_CURVE.as_slice());
                 input_curves(input, shared, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice())))
             })
             .collect();
+        start_from_flattest_tip(&mut settings, &mut curves);
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;
         manifest.brushes.push(PackBrush {

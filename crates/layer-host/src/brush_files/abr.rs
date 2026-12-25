@@ -1,5 +1,5 @@
 use super::{
-    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
+    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves, start_from_flattest_tip,
     largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -27,6 +27,7 @@ use std::sync::atomic::AtomicBool;
 
 const FULL_SCATTER_DIAMETERS: f32 = 0.5;
 const MAX_ABR_SCATTER: f32 = 10.0;
+const JITTER_ALONE_REACH: f32 = 0.75;
 
 fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
     match d.get(key)? {
@@ -439,7 +440,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let min_rnd = desc_pct(preset, "minimumRoundness").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (rc, rj, _, rf) = dynamic_spec(desc_obj(preset, "roundnessDynamics"));
                 apply_control(&mut settings, &mut fades, "roundness", rc, 1.0 - min_rnd, rf, &mut notes);
-                if rj > 0.0 { settings.insert("roundness@random".into(), rj); }
+                if rj > 0.0 {
+                    let reach = if rc == 0 { JITTER_ALONE_REACH } else { 1.0 };
+                    settings.insert("roundness@random".into(), (rj * reach).min(1.0 - min_rnd));
+                }
                 if desc_bool(preset, "flipX") == Some(true) { settings.insert("flip_x".into(), 0.5); }
                 if desc_bool(preset, "flipY") == Some(true) { settings.insert("flip_y".into(), 0.5); }
             }
@@ -610,7 +614,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if longest > 0.0 { settings.insert("fade_steps".into(), longest); }
             let shared = if longest > 0.0 { &FALLING_CURVE } else { &LINEAR_CURVE };
             let falls: Vec<_> = fades.iter().map(|(key, steps)| (key.as_str(), falling_curve(*steps as f32 / longest))).collect();
-            let curves = input_curves(PenInput::Fade, Some(shared), falls.iter().map(|(key, points)| (*key, points.as_slice())));
+            let mut curves = input_curves(PenInput::Fade, Some(shared), falls.iter().map(|(key, points)| (*key, points.as_slice())));
+            start_from_flattest_tip(&mut settings, &mut curves);
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves,

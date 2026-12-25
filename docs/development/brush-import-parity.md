@@ -62,7 +62,7 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | Colour tips and main and sub colour channels | **Silent.** Collapsed to darkness times alpha, or alpha | Coloured tips and both colour channels |
 | Tilt range | **Silent.** Tilt can't raise a setting above its full value | Tilt gain above full value |
-| Random thickness | **Silent.** On full vertical thickness outside ribbons, a random minimum from 2% to 99% with no other effect varies the tip's height from full down to that minimum. Other random thickness settings don't follow Clip Studio's range | Random thickness on every brush |
+| Thickness and roundness that vary | **Silent.** Photoshop roundness and Clip Studio thickness flatten the tip inside its size, down to 2%, with every pen input they follow. Several inputs together multiply, and can't go below 2% in total | How several inputs combine in each app |
 | Auto spacing | **Silent.** The three automatic gaps become 25%, 10% or 5% of tip size. A fixed gap keeps its pressure, tilt, speed and random variation outside spray strokes | Clip Studio's spacing law |
 | Speed | **Silent.** Faster strokes lower a setting toward its minimum, but Capy decides how fast counts as fast | Clip Studio's speed scale |
 | Random angle | **Silent.** Outside spray, 50% random rotation turns the tip up to a quarter turn either way. A spray that turns at random with the stroke and has no fixed tip or particle angle keeps that range, though each particle turns on its own. Other spray rotation still differs | Separate tip and particle angles |

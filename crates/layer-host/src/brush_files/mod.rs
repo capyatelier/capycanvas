@@ -171,6 +171,7 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
 
 pub(super) const LINEAR_CURVE: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
 pub(super) const FALLING_CURVE: [[f32; 2]; 2] = [[0.0, 1.0], [1.0, 0.0]];
+const FLATTEST_TIP: f32 = 0.02;
 
 pub(super) fn largest_brush_size() -> f32 {
     layer_ui::NumericControl::brush_size().max as f32
@@ -195,6 +196,25 @@ pub(super) fn input_curves<'a>(
         }
     }
     curves
+}
+
+pub(super) fn start_from_flattest_tip(settings: &mut BTreeMap<String, f32>, curves: &mut CurveOverrides) {
+    for input in PenInput::ALL {
+        let key = format!("roundness@{}", input.key());
+        let Some(BrushCurveKey::Setting(id)) = BrushCurveKey::parse(&key) else { continue };
+        let Some(amount) = settings.get_mut(id).filter(|amount| **amount > 0.0) else { continue };
+        let least = (1.0 - *amount).max(FLATTEST_TIP);
+        *amount = 1.0 - least;
+        let rise = [BrushCurveKey::Setting(id), BrushCurveKey::Input(input)].iter()
+            .find_map(|key| curves.get(key)?.points()).unwrap_or(&LINEAR_CURVE);
+        let fall = (0..16).map(|step| step as f32 / 15.0).map(|at| {
+            let roundness = least + (1.0 - least) * layer_core::curve_value(rise, at).clamp(0.0, 1.0);
+            [at, (least * (1.0 - roundness) / (roundness * (1.0 - least))).clamp(0.0, 1.0)]
+        }).collect();
+        curves.insert(BrushCurveKey::Setting(id), CurveChoice::Points(fall));
+        let roundness = settings.entry("roundness".into()).or_insert(1.0);
+        *roundness = (*roundness * least).max(FLATTEST_TIP);
+    }
 }
 
 pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {

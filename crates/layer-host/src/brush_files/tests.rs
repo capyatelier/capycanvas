@@ -348,6 +348,60 @@ fn photoshop_scatter_reaches_half_a_tip_width_per_hundred_percent_up_to_its_thou
 }
 
 #[test]
+fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
+    let shaped = |control, jitter, least| photoshop_round("Flat")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumRoundness", unit_f(b"#Prc", least))
+        .with("roundnessDynamics", brvr(control, jitter, least));
+    let read = read_photoshop(&[shaped(2, 0.0, 25.0), shaped(0, 40.0, 25.0), shaped(0, 100.0, 60.0)]);
+    let roundness = |index: usize, sensor| {
+        let brush = read.manifest.brushes[index].to_snapshot().unwrap();
+        let mapping = brush.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Aspect && m.sensor == sensor).unwrap();
+        [0.0, 0.2, 1.0].map(|at| 1.0 / (brush.aspect * (mapping.output_bias + mapping.output_scale * mapping.curve.sample(at))))
+    };
+    for (index, sensor, expected) in [
+        (0, layer_core::BrushSensor::Pressure, [0.25, 0.4, 1.0]),
+        (1, layer_core::BrushSensor::Random, [0.7, 0.76, 1.0]),
+        (2, layer_core::BrushSensor::Random, [0.6, 0.68, 1.0]),
+    ] {
+        for (found, expected) in roundness(index, sensor).into_iter().zip(expected) {
+            assert!((found - expected).abs() < 1e-3, "{index}: {found} for {expected}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_studio_tip_squashed_sideways_keeps_its_size_as_the_long_side() {
+    let picture = [[200u8, 0], [90, 0]].concat();
+    let material = make_tar(&[("thumbnail/thumbnail.png", &layer_core::tip_masks::encode_tip_png(2, 2, &picture).unwrap())]);
+    let path = utf16le("0:data:tip");
+    let slot = [&((8 + path.len()) as i32).to_be_bytes()[..], &(path.len() as i32).to_be_bytes(), &path].concat();
+    let keys = [&8i32.to_be_bytes()[..], &1i32.to_be_bytes(), &slot].concat();
+    let read = |vertical, thickness| {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Flat".into()), SqlValue::Int(1)]]),
+            (
+                "Variant",
+                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushRotation REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+                vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(thickness), SqlValue::Int(vertical), SqlValue::Real(30.0), SqlValue::Int(1), SqlValue::Blob(keys.clone())]],
+            ),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tip".into()), SqlValue::Blob(material.clone())]]),
+        ]);
+        let read = read_sut(&db, "flat.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let brush = read.manifest.brushes[0].to_snapshot().unwrap();
+        let SavedBrushTip::Image { asset } = read.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let (_, _, pixels) = decode_tip_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
+        (brush.diameter, 1.0 / brush.aspect, read.manifest.brushes[0].settings["angle"].to_degrees().round(), pixels)
+    };
+    let [upright, sideways] = [read(1, 25.0), read(0, 25.0)];
+    assert_eq!((upright.0, upright.1, upright.2), (40.0, 0.25, 30.0));
+    assert_eq!((sideways.0, sideways.1, sideways.2), (40.0, 0.25, -60.0));
+    let clockwise = |p: &[u8]| vec![p[2], p[0], p[3], p[1]];
+    assert_eq!(sideways.3, clockwise(&upright.3));
+    assert_eq!(read(0, 100.0).3, upright.3);
+}
+
+#[test]
 fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_trip() {
     let set_uid = PortableId::random();
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
@@ -828,7 +882,7 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
     assert_eq!(saved.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
     for half in [&manifest.brushes[0], &saved.brushes[0]] {
         let heights = random_factors(half, layer_core::BrushTarget::Aspect).map(|aspect| 100.0 / aspect);
-        for (height, expected) in heights.into_iter().zip([100.0, 74.96, 50.0]) {
+        for (height, expected) in heights.into_iter().zip([50.0, 75.0, 100.0]) {
             assert!((height - expected).abs() < 0.1, "{height} {expected}");
         }
         for (size, expected) in random_factors(half, layer_core::BrushTarget::Diameter).into_iter().zip([0.78, 0.89, 1.0]) {
@@ -837,11 +891,9 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
         assert_eq!(curve_keys(half), ["roundness@random"]);
         assert!(!half.settings.contains_key("size_jitter"));
     }
-    for brush in &manifest.brushes[1..] {
-        assert_eq!(brush.settings.get("roundness"), Some(&1.0), "{}", brush.name);
-        assert!(curve_keys(brush).is_empty(), "{}", brush.name);
-    }
-    assert_eq!(read(&rows[1..2]).version, 1);
+    let shape = |brush: &PackBrush| (brush.settings["roundness"], (brush.settings["angle"].to_degrees() * 10.0).round() / 10.0);
+    assert_eq!(manifest.brushes.iter().map(shape).collect::<Vec<_>>(), [(0.5, 0.0), (0.5, -90.0), (0.5, 0.0), (0.02, 0.0), (0.02, 0.0)]);
+    assert_eq!(random_factors(&manifest.brushes[1], layer_core::BrushTarget::Aspect), random_factors(&manifest.brushes[0], layer_core::BrushTarget::Aspect));
 }
 
 #[test]
