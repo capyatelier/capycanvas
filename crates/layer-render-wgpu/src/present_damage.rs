@@ -60,7 +60,7 @@ pub(super) struct Retained {
     pub hdr: [f32; 8],
     pub proof: [u32; 4],
     pub screen: [f32; 16],
-    pub cursor: PixelRect,
+    pub cursor: Vec<layer_render::CursorSegment>,
     pub picker: Option<[f32; 4]>,
     pub overviews: Vec<[f32; 21]>,
 }
@@ -76,7 +76,7 @@ impl Default for Retained {
             hdr: [f32::NAN; 8],
             proof: [u32::MAX; 4],
             screen: [f32::NAN; 16],
-            cursor: PixelRect::EMPTY,
+            cursor: Vec::new(),
             picker: None,
             overviews: Vec::new(),
         }
@@ -125,7 +125,7 @@ pub(super) fn cursor_bounds(
     turns: u32,
 ) -> PixelRect {
     segments.iter().fold(PixelRect::EMPTY, |area, s| {
-        let margin = 3.5 * s.scale.max(1.);
+        let margin = 3.5f32.max(2.5 - s.marker) * s.scale.max(1.);
         let left = s.from[0].min(s.to[0]) - margin;
         let top = s.from[1].min(s.to[1]) - margin;
         let right = s.from[0].max(s.to[0]) + margin;
@@ -136,6 +136,18 @@ pub(super) fn cursor_bounds(
             turns,
         ))
     })
+}
+
+pub(super) fn cursor_damage(
+    old: &[layer_render::CursorSegment],
+    new: &[layer_render::CursorSegment],
+    view: ViewState,
+    turns: u32,
+) -> [PixelRect; 2] {
+    let same = |(a, b): &(&layer_render::CursorSegment, &layer_render::CursorSegment)| a == b;
+    let start = old.iter().zip(new).take_while(same).count();
+    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(same).count();
+    [old, new].map(|list| cursor_bounds(&list[start..list.len() - end], view, turns))
 }
 
 /// Merge intersecting regions, retaining distant canvas/overlay damage as

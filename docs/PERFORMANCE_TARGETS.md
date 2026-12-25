@@ -198,6 +198,10 @@ measured on low and mid tiers:
 - Blenders on mixing stamps (2026-12-25, `a69ff71e91` → `b283c4e150`; TB336FU
   standing in for the TCL, 300 px fresh/s): Wet Blender 31.1 → 70.6, Color Mixer
   38.1 → 70.7, Split Pickup 51.2 → 73.7. Worst median gap p99 86.8 → 27.2 ms.
+- Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
+  TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
+  G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the
+  same as without a guide.
 - Wet stamp mixing (2026-12-21, `5451060b4f` → `945b4a13cc`, landed
   `89aa3af62f`, TCL): Oil Paint 110/512 px held 16.7/3.8 fresh/s and Bristle Dab
   82/512 px held 6.2/1.0 on bare paint and wet crossings, all shared misses. Wet

@@ -3540,8 +3540,11 @@ impl ViewportPresenter {
                 || (previous.selection_revision != renderer.selection_paint_revision
                     && previous.selection_revision.wrapping_add(1) != renderer.selection_paint_revision);
             let full = content || (self.fill_reveal!=renderer.fill_reveal && reveal_damage.is_none()) || bindings_changed || camera_changed || (selection_changed && outline.is_none()) || self.presented_variant != Some((stand_in, lit));
-            let cursor =
-                crate::present_damage::cursor_bounds(&self.cursor_vertices, view, self.quarter_turns);
+            let cursor = if full {
+                [crate::pixel_rect::PixelRect::EMPTY; 2]
+            } else {
+                crate::present_damage::cursor_damage(&previous.cursor, &self.cursor_vertices, view, self.quarter_turns)
+            };
             let repaint = if full {
                 crate::pixel_rect::PixelRect::full(extent)
             } else {
@@ -3551,7 +3554,7 @@ impl ViewportPresenter {
                 crate::performance_trace::counter(c"Capy viewport full redraw", u64::from(full));
                 crate::performance_trace::counter(c"Capy viewport bindings changed", u64::from(bindings_changed));
                 crate::performance_trace::counter(c"Capy viewport artwork pixels", repaint.area());
-                crate::performance_trace::counter(c"Capy viewport cursor pixels", cursor.area());
+                crate::performance_trace::counter(c"Capy viewport cursor pixels", cursor[0].area() + cursor[1].area());
             }
             let mut regions = Vec::with_capacity(5 + 2 * self.overviews.len());
             for bounds in previous.picker.into_iter().chain(self.picker.bounds()) {
@@ -3575,8 +3578,9 @@ impl ViewportPresenter {
             if let Some(area) = outline {
                 crate::present_damage::add_region(&mut regions, area);
             }
-            crate::present_damage::add_region(&mut regions, previous.cursor);
-            crate::present_damage::add_region(&mut regions, cursor);
+            for area in cursor {
+                crate::present_damage::add_region(&mut regions, area);
+            }
             let content_damage = (!full).then(|| {
                 let selection = (previous.selection_revision != renderer.selection_paint_revision)
                     .then(|| crate::present_damage::damage(renderer.selection_paint_damage, view, self.quarter_turns));
@@ -3614,7 +3618,8 @@ impl ViewportPresenter {
             previous.hdr = self.hdr_options;
             previous.proof = self.proof_options;
             previous.screen = self.screen_options;
-            previous.cursor = cursor;
+            previous.cursor.clear();
+            previous.cursor.extend_from_slice(&self.cursor_vertices);
             previous.picker = self.picker.bounds();
             previous.overviews.clear();
             if overview_ready {
@@ -4247,6 +4252,158 @@ mod tests {
         assert_eq!(presenter.damage_area_pixels(),64*64,"the next partial frame repaints the stale retained image");
         assert_eq!(present(&mut presenter,moved,&cursor(28.)),reference(moved,&cursor(28.)));
         assert!(presenter.damage_area_pixels()<64*64);
+    }
+
+    #[test]
+    fn unchanged_overlay_segments_add_no_partial_frame_damage() {
+        use crate::layer_tests::{page_bytes, placement::{paint_document, set_source}};
+        use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+
+        let extent = [512u32, 256];
+        let full_area = u64::from(extent[0]) * u64::from(extent[1]);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let surround = [0.2, 0.2, 0.2, 1.];
+        let view = crate::test_support::view(extent);
+        let box_cursor = |x: f32, y: f32| {
+            let r = 6.;
+            [
+                CursorSegment { from: [x - r, y - r], to: [x + r, y - r], distance: 0., marker: 0., scale: 1. },
+                CursorSegment { from: [x + r, y - r], to: [x + r, y + r], distance: 12., marker: 0., scale: 1. },
+                CursorSegment { from: [x + r, y + r], to: [x - r, y + r], distance: 24., marker: 0., scale: 1. },
+                CursorSegment { from: [x - r, y + r], to: [x - r, y - r], distance: 36., marker: 0., scale: 1. },
+            ]
+        };
+
+        for (retention, turns, scale) in [
+            (TargetRetention::Kept, 0u32, 1.0f64),
+            (TargetRetention::Copied, 0, 1.0),
+            (TargetRetention::Kept, 1, 1.0),
+            (TargetRetention::Copied, 0, 2.0),
+        ] {
+            let s = scale as f32;
+            let target_extent = if turns.is_multiple_of(2) { extent } else { [extent[1], extent[0]] };
+            let diag = CursorSegment::guide([8. / s, 8. / s], [504. / s, 248. / s], [28, 113, 216], 1., 1.);
+            let short = |y: f32, color: [u8; 3], thickness: f32| {
+                CursorSegment::guide([20. / s, y / s], [96. / s, y / s], color, 1., thickness)
+            };
+            let cursor_at = |x: f32, y: f32| box_cursor(x / s, y / s);
+            let output_scale = crate::OutputScale::new(scale);
+            let tag = format!("{retention:?} turns={turns} scale={scale}");
+
+            let mut document = paint_document(extent, "Overlay damage");
+            set_source(&mut document, layer_core::color::source::rgba8_source(extent, |x, y| {
+                if (x + y) % 16 < 8 { [235, 235, 240, 255] } else { [210, 215, 225, 255] }
+            }));
+            let renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+            let (mut input, rx) = input_queue(8);
+            let mut engine = CanvasEngine::new(renderer, document, rx, view, ViewTransform::IDENTITY).unwrap();
+            engine.set_active_layer(crate::layer_tests::placement::occurrence_id(engine.document())).unwrap();
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+            brush.diameter = 14.;
+            brush.color_rgba_linear = [0.9, 0.1, 0.1, 1.];
+            engine.set_brush(brush).unwrap();
+            let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    *ts += 16_000_000;
+                    engine.render_frame_at(*ts).unwrap();
+                    if !engine.has_pending_document_edits() && !engine.raster_backing_pending()
+                        && !engine.has_pending_input() && engine.backend().next_frame() != layer_render::FrameDemand::Work
+                    {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "{tag}: engine did not settle");
+                    std::thread::yield_now();
+                }
+            };
+            let pen_ev = |seq, phase, x, y, ts| PenEvent {
+                device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0,
+                surface_position: layer_core::Point { x, y }, pressure: 1., tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+            };
+            let mut ts = 0u64;
+            settle(&mut engine, &mut ts);
+            ts += 16_000_000;
+            input.push(pen_ev(1, PenPhase::Down, 20., 230., ts)).unwrap();
+            ts += 8_000_000;
+            input.push(pen_ev(2, PenPhase::Up, 20., 230., ts)).unwrap();
+            settle(&mut engine, &mut ts);
+
+            let mut presenter = ViewportPresenter::for_surface(engine.backend(), format, SdrSurfaceColor::Srgb).unwrap();
+            presenter.set_target_retention(retention);
+            presenter.set_surface_rotation(turns);
+            let (kept_tex, kept_view) = crate::create_target(engine.backend().device(), target_extent, format, "kept overlay target");
+
+            let check = |presenter: &mut ViewportPresenter, engine: &CanvasEngine<WgpuRasterizer>, segs: &[CursorSegment], what: &str| {
+                presenter.set_cursor(engine.backend().device(), segs, output_scale);
+                pollster::block_on(presenter.prepare(engine.backend())).unwrap();
+                let actual = if retention == TargetRetention::Kept {
+                    presenter.present(engine.backend(), &kept_view, view, surround).unwrap();
+                    page_bytes(engine.backend(), &kept_tex)
+                } else {
+                    let (tex, tv) = crate::create_target(engine.backend().device(), target_extent, format, "copied overlay target");
+                    presenter.present(engine.backend(), &tv, view, surround).unwrap();
+                    page_bytes(engine.backend(), &tex)
+                };
+                let mut fresh = ViewportPresenter::for_surface(engine.backend(), format, SdrSurfaceColor::Srgb).unwrap();
+                fresh.set_surface_rotation(turns);
+                fresh.set_cursor(engine.backend().device(), segs, output_scale);
+                pollster::block_on(fresh.prepare(engine.backend())).unwrap();
+                let (tex, tv) = crate::create_target(engine.backend().device(), target_extent, format, "fresh overlay target");
+                fresh.present(engine.backend(), &tv, view, surround).unwrap();
+                assert_eq!(actual, page_bytes(engine.backend(), &tex), "{tag}: {what}");
+                actual
+            };
+
+            let mut frame0 = Vec::from(cursor_at(40., 200.));
+            frame0.push(diag);
+            check(&mut presenter, &engine, &frame0, "initial full frame");
+            if retention == TargetRetention::Copied {
+                let mut warm = Vec::from(cursor_at(44., 200.));
+                warm.push(diag);
+                check(&mut presenter, &engine, &warm, "copied warm-up");
+            }
+
+            let mut moved = Vec::from(cursor_at(60., 200.));
+            moved.push(diag);
+            check(&mut presenter, &engine, &moved, "cursor over still diagonal");
+            assert!(presenter.damage_area_pixels() < full_area / 16, "{tag}: cursor damaged {}", presenter.damage_area_pixels());
+
+            let still_only = vec![diag];
+            let before_ink = check(&mut presenter, &engine, &still_only, "still line alone");
+            check(&mut presenter, &engine, &still_only, "unchanged still line");
+            assert_eq!(presenter.damage_area_pixels(), 0, "{tag}: unchanged overlay adds no damage");
+
+            let rev_before = engine.backend().composite_revision;
+            ts += 16_000_000;
+            input.push(pen_ev(3, PenPhase::Down, 128., 66., ts)).unwrap();
+            ts += 8_000_000;
+            input.push(pen_ev(4, PenPhase::Move, 136., 70., ts)).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while engine.backend().composite_revision == rev_before || engine.has_pending_input() {
+                assert!(std::time::Instant::now() < deadline, "{tag}: dab did not composite");
+                ts += 8_000_000;
+                engine.render_frame_at(ts).unwrap();
+                std::thread::yield_now();
+            }
+            assert_ne!(check(&mut presenter, &engine, &still_only, "ink under still line"), before_ink);
+            assert!(presenter.damage_area_pixels() > 0 && presenter.damage_area_pixels() < full_area * 3 / 4);
+            ts += 8_000_000;
+            input.push(pen_ev(5, PenPhase::Up, 136., 70., ts)).unwrap();
+            settle(&mut engine, &mut ts);
+            check(&mut presenter, &engine, &still_only, "settled ink");
+
+            for (what, segs) in [
+                ("line added", vec![diag, short(120., [28, 113, 216], 1.)]),
+                ("line moved", vec![diag, short(132., [28, 113, 216], 1.)]),
+                ("line recolored", vec![diag, short(132., [224, 27, 36], 6.)]),
+                ("thick guide moved", vec![diag, short(156., [224, 27, 36], 6.)]),
+                ("line removed", still_only),
+            ] {
+                check(&mut presenter, &engine, &segs, what);
+                assert!(presenter.damage_area_pixels() < full_area / 8, "{tag}: {what} damaged {}", presenter.damage_area_pixels());
+            }
+        }
     }
 
     #[test]
