@@ -1300,72 +1300,6 @@ fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
 }
 
 #[test]
-fn ink_breakup_held_previews_match_released_dabs_across_72_cases() {
-    let mut compared = 0usize;
-    let steady = |index: u32| index * 4_000;
-    let slow_then_fast = |index: u32| if index < 200 { index * 40_000 } else { 200 * 40_000 + (index - 200) * 2_000 };
-    for (preset, breakup, elapsed) in [
-        (DefaultBrushPreset::Fude, 0.6, &steady as &dyn Fn(u32) -> u32),
-        (DefaultBrushPreset::BrushedInk, 0.6, &steady),
-        (DefaultBrushPreset::WetInk, 0.6, &slow_then_fast),
-    ] {
-        for taper_cfg in [
-            BrushTaper { mode: TaperMode::Fixed, fixed_widths: [6.0, 6.0], ..BrushTaper::default() },
-            BrushTaper { mode: TaperMode::Proportional, proportional_shares: [0.25, 0.25], ..BrushTaper::default() },
-        ] {
-            for size_jitter in [0.0, 0.15] {
-                let mut brush = layer_core::default_brush(preset);
-                brush.diameter = 72.0;
-                brush.stabilization.strength = 0.0;
-                brush.shape.size_jitter = size_jitter;
-                brush.taper = taper_cfg;
-                brush.contact.as_mut().unwrap().breakup = breakup;
-                brush.contact.as_mut().unwrap().breakup_speed = 8.0;
-
-                let (generator, held, count) = held_preview(&brush, 250.0, elapsed);
-                let length = 25.0 * brush.diameter;
-                let radius = length / std::f32::consts::PI;
-
-                for extra_tail in [0u32, 6u32] {
-                    for scale in [0.1_f32, 1.0, 10.0] {
-                        let mut tip = generator.preview();
-                        let mut output = Vec::new();
-                        for extra in 1..=extra_tail {
-                            let idx = count + extra;
-                            let d = 2.0 * idx as f32;
-                            let pressure = 0.7 + 0.3 * (d / 250.0 * std::f32::consts::TAU).sin();
-                            let pt = crate::test_support::point(
-                                50.0 + radius * (d / radius).sin(),
-                                50.0 + radius * (1.0 - (d / radius).cos()),
-                                pressure,
-                                elapsed(idx),
-                            );
-                            tip.append(pt, &brush, &mut output);
-                        }
-                        tip.flush_contact(&brush, &mut output);
-                        let mut last = tip.clone();
-                        let mut release = held.clone();
-                        let mut released = Vec::new();
-                        release.stage(&mut last, output.iter().copied(), count + extra_tail + 2);
-                        release.seal();
-                        release.release(&last, &brush, Release::All, |slice| released.extend_from_slice(slice));
-
-                        held.present(&mut tip, &brush, scale, None, 0, &mut output);
-                        assert!(!released.is_empty(), "{preset:?} {taper_cfg:?} jitter={size_jitter} tail={extra_tail} scale={scale}");
-                        assert_eq!(
-                            output, released,
-                            "held preview mismatch for {preset:?} {taper_cfg:?} jitter={size_jitter} tail={extra_tail} scale={scale}"
-                        );
-                        compared += 1;
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(compared, 72);
-}
-
-#[test]
 fn auto_taper_end_length_scales_with_lift_speed() {
     use layer_core::{BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushTarget};
 
@@ -2017,46 +1951,6 @@ fn thinned_preview_preserves_extra_diameter_scaling_and_random_diameter_skips_th
 }
 
 #[test]
-fn a_held_press_keeps_pressure_out_of_ink_breakup() {
-    let mut wet = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    wet.diameter = 38.;
-    wet.stabilization.strength = 0.;
-    wet.stabilization.pressure_smoothing = 0.;
-    let contact = wet.contact.as_mut().unwrap();
-    (contact.breakup, contact.breakup_speed) = (0.2, 8.);
-    let mut flow_only = wet.clone();
-    flow_only.mappings = vec![layer_core::BrushMapping { target: layer_core::BrushTarget::Flow, ..layer_core::BrushMapping::pressure_size() }].into();
-    let auto = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
-    for (label, brush) in [("off", wet.clone()), ("auto", BrushSnapshot { taper: auto, ..wet.clone() }), ("flow only", flow_only)] {
-        let at = |x: f32, pressure: f32, t: u32| crate::test_support::point(x, 64.5, pressure, t);
-        let rest = draw(&brush, vec![at(64.5, 0.5, 0), at(64.5, 1., 300_000), at(68.5, 1., 304_000)]);
-        let held = rest.iter().filter(|dab| dab.center.x == 64.5).count();
-        assert!(held >= 2, "{label}: the press adds a dab ({held})");
-        for dab in &rest {
-            assert!(dab.material[1] < 0.05 && dab.material[2] < 0.05, "{label}: no breakup at rest: {:?}", dab.material);
-        }
-
-        let mut travel: Vec<_> = (0..=40u32).map(|i| at(20. + 8. * i as f32, 0.5, i * 4_000)).collect();
-        let mut probe = DabGenerator::new(RgbSpace::Srgb);
-        probe.reset_for_stroke(StrokeId(31), &brush);
-        probe.begin_taper(&brush);
-        let mut sink = Vec::new();
-        for &point in &travel {
-            probe.append(point, &brush, &mut sink);
-        }
-        let level = probe.breakup.as_ref().unwrap().response.level;
-        assert!(level > 0.1, "{label}: fast travel breaks up ({level})");
-        travel.push(at(340., 1., 460_000));
-        travel.push(at(344., 1., 464_000));
-        let dabs = draw(&brush, travel);
-        let index = dabs.iter().rposition(|dab| dab.center.x == 340.).unwrap();
-        let expected = level * (-0.3f32 / 0.12).exp();
-        assert!((dabs[index].material[1] - expected).abs() < 1e-3, "{label}: held breakup {} refills to {expected}", dabs[index].material[1]);
-        assert_eq!(dabs[index + 1].material[2], dabs[index].material[1], "{label}: the next span starts from the held breakup");
-    }
-}
-
-#[test]
 fn a_preview_link_after_a_held_press_keeps_the_heading_and_drawn_distance() {
     let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
     brush.diameter = 38.;
@@ -2065,7 +1959,7 @@ fn a_preview_link_after_a_held_press_keeps_the_heading_and_drawn_distance() {
     brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
     brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
     let contact = brush.contact.as_mut().unwrap();
-    (contact.breakup, contact.breakup_speed) = (0.2, 8.);
+    (contact.fibers, contact.fiber_strength) = (12., 0.5);
     let ctx = layer_core::OrderedStrokeContext::for_view(true, 4., 1.);
     let drawn = layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), ctx.diameter_scale(&brush));
     assert_eq!(drawn, brush.resolved_diameter() / 4.);
@@ -2112,33 +2006,4 @@ fn preview_and_staged(brush: &BrushSnapshot, generator: &DabGenerator, held: &He
     staged.release(&last, brush, Release::All, |slice| released.extend_from_slice(slice));
     held.present(&mut tip, brush, 1., None, 0, &mut output);
     (output, released)
-}
-
-#[test]
-fn ink_breakup_redraws_a_bounded_held_area_each_frame() {
-    let area = |dab: &Dab| {
-        let bounds = dab.bounds();
-        (bounds.max.x - bounds.min.x) * (bounds.max.y - bounds.min.y)
-    };
-    let mut brush = pen(taper(TaperMode::Fixed, [5., 5.]));
-    brush.contact.as_mut().unwrap().breakup = 0.6;
-    brush.diameter = 1_024.;
-    let mut generator = DabGenerator::new(RgbSpace::Srgb);
-    generator.reset_for_stroke(StrokeId(65), &brush);
-    assert!(generator.begin_taper(&brush));
-    let (mut held, mut fed, mut worst) = (HeldStroke::default(), Vec::new(), 0f32);
-    for i in 0..1_440u32 {
-        let angle = i.min(1_200) as f32 / 1_200.;
-        let point = crate::test_support::point(2_000. + 1_500. * angle.cos(), 1_400. + 900. * angle.sin(), 1., i * 4_167);
-        generator.append(point, &brush, &mut fed);
-        held.stage(&mut generator, fed.drain(..), i + 1);
-        if i % 4 == 3 {
-            held.seal();
-            held.release(&generator, &brush, Release::Settled, |_| {});
-            let (mut tip, mut preview) = (generator.preview(), Vec::new());
-            held.present(&mut tip, &brush, 1., None, 0, &mut preview);
-            worst = worst.max(preview.iter().map(area).sum());
-        }
-    }
-    assert!(worst <= 4_194_304., "one frame redraws {worst} px² of held contacts");
 }

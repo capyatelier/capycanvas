@@ -863,10 +863,6 @@ brush-settings-tip-cloth-pad = 布墊
 brush-settings-tip-dry-bristles = 乾鬃毛
 brush-settings-tip-loaded-bristles = 飽蘸顏料的鬃毛
 brush-settings-tip-smear-comb = 塗抹梳
-tool-setting-breakup = 飛白
-tool-setting-breakup-speed = 飛白速度
-tool-setting-about-breakup = 快速運筆時筆觸會斷開成乾澀絲紋與留白。
-tool-setting-about-breakup-speed = 運筆達到多快時開始出現飛白。
 brush-settings-tip-two-color-streaks = 雙色條紋
 brush-settings-tip-numbered = { $name } { $number }
 

@@ -98,7 +98,7 @@ impl BrushSettingsSection {
             | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" => return Self::Tip,
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission"
-            | "breakup" | "breakup_speed" | "fade_steps" | "falloff_distance" | "flow@random" => return Self::Stroke,
+            | "fade_steps" | "falloff_distance" | "flow@random" => return Self::Stroke,
             tool_settings::SECOND_COLOR_SOURCE | "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"
             | "stamp_secondary_jitter" | "stroke_hue_jitter" | "stroke_saturation_jitter"
             | "stroke_lightness_jitter" | "stroke_secondary_jitter" => return Self::Color,
@@ -2979,8 +2979,6 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "scatter_radial" => &["scatter", "spray", "circle", "round"],
         "scatter_bias" => &["scatter", "spray", "distribution", "center", "edge", "particle bias"],
         "timed_emission" => &["airbrush", "build up", "build-up", "buildup", "timed emission", "continuous", "spray", "rate", "flow"],
-        "breakup" => &["dry", "dry brush", "skip", "flying white", "streaks", "ink", "speed"],
-        "breakup_speed" => &["breakup", "dry", "skip", "speed", "threshold", "ink"],
         "fade_steps" => &["fade", "fall off", "falloff", "dabs"],
         "falloff_distance" => &["fall off", "falloff", "fade out", "run out", "distance"],
         "flow@random" => &["jitter", "flow jitter", "strength jitter", "random flow", "transfer"],

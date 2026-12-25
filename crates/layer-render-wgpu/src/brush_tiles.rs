@@ -123,7 +123,7 @@ impl LaidByStartPose {
 
     fn new(dab: Dab, style: &layer_render::DabStyle) -> Option<Self> {
         let contact = style.contact.filter(|c| c.dry.is_none() && c.bristles.is_none())?;
-        let unstreaked = contact.fiber_strength == 0. && contact.breakup == 0.;
+        let unstreaked = contact.fiber_strength == 0.;
         let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.depletion == 0.;
         let full = dab.flow * dab.color_rgba_linear[3] >= 1.;
         if style.execution != BrushExecution::Dry || style.rendering.accumulation != BrushAccumulation::Uniform

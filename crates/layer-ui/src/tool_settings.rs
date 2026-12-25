@@ -1232,8 +1232,6 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "second_scatter_along"
             | "second_count"
             | "second_rotation_jitter"
-            | "breakup"
-            | "breakup_speed"
             | "count"
             | "scatter_along"
             | "scatter_across"
@@ -1375,8 +1373,6 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "scatter_across" => MessageId::TOOL_SETTING_ABOUT_SCATTER_ACROSS,
         "scatter_bias" => MessageId::TOOL_SETTING_ABOUT_SCATTER_BIAS,
         "timed_emission" => MessageId::TOOL_SETTING_ABOUT_TIMED_EMISSION,
-        "breakup" => MessageId::TOOL_SETTING_ABOUT_BREAKUP,
-        "breakup_speed" => MessageId::TOOL_SETTING_ABOUT_BREAKUP_SPEED,
         "angle" => MessageId::TOOL_SETTING_ABOUT_ANGLE,
         "taper_start" => MessageId::TOOL_SETTING_ABOUT_TAPER_START,
         "taper_end" => MessageId::TOOL_SETTING_ABOUT_TAPER_END,
@@ -1970,29 +1966,6 @@ const DEFINITIONS: &[Definition] = &[
         || NumericControl { soft_max: 20.0, ..NumericControl::number(0.0, 200.0, 0.1, 1).unit("×") },
         |b| (b.is_stamp() && b.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided).then_some(&mut b.path.falloff_distance),
     ).editor().neutral(0.0),
-    Definition::field(
-        "breakup",
-        MessageId::TOOL_SETTING_BREAKUP,
-        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
-        NumericControl::percent,
-        |b| b.supports_contact_breakup().then(|| &mut b.contact.as_mut().unwrap().breakup),
-    ).editor().neutral(0.0),
-    Definition::field(
-        "breakup_speed",
-        MessageId::TOOL_SETTING_BREAKUP_SPEED,
-        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
-        || NumericControl {
-            soft_min: 1.0,
-            soft_max: 32.0,
-            ..NumericControl::number(
-                f64::from(layer_core::MIN_BREAKUP_SPEED),
-                f64::from(layer_core::MAX_BREAKUP_SPEED),
-                0.5,
-                1,
-            ).unit("×/s")
-        },
-        |b| b.supports_contact_breakup().then(|| &mut b.contact.as_mut().unwrap().breakup_speed),
-    ).editor().neutral(layer_core::DEFAULT_BREAKUP_SPEED),
     Definition::field(
         "angle",
         MessageId::TOOL_SETTING_ANGLE,
@@ -2864,182 +2837,6 @@ mod tests {
             None,
         )
         .is_err());
-    }
-
-    #[test]
-    fn ink_breakup_controls_round_trip_through_editor_packs_and_lenient_recovery() {
-        let english = Localizer::shared(UiLanguage::English);
-        for preset in [
-            DefaultBrushPreset::Fude,
-            DefaultBrushPreset::RoughGPen,
-            DefaultBrushPreset::GPen,
-        ] {
-            let brush = default_brush(preset);
-            let shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|c| c.id).collect();
-            assert!(shown.contains(&"breakup"), "{preset:?}");
-            assert!(shown.contains(&"breakup_speed"), "{preset:?}");
-            let edited = edit(&brush, "breakup", 0.6, &english).unwrap();
-            let edited = edit(&edited, "breakup_speed", 12.5, &english).unwrap();
-            assert_eq!(edited.contact.unwrap().breakup, 0.6);
-            assert_eq!(edited.contact.unwrap().breakup_speed, 12.5);
-            assert_eq!(value(&edited, "breakup"), Some(0.6));
-            assert_eq!(value(&edited, "breakup_speed"), Some(12.5));
-        }
-
-        for preset in [
-            DefaultBrushPreset::Paintbrush,
-            DefaultBrushPreset::Pencil,
-            DefaultBrushPreset::BristlePaintbrush,
-            DefaultBrushPreset::WetRound,
-            DefaultBrushPreset::WatercolorWash,
-            DefaultBrushPreset::Smudge,
-            DefaultBrushPreset::LiquifyPush,
-        ] {
-            let brush = default_brush(preset);
-            let shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|c| c.id).collect();
-            assert!(!shown.contains(&"breakup"), "{preset:?}");
-            assert!(!shown.contains(&"breakup_speed"), "{preset:?}");
-            assert!(edit(&brush, "breakup", 0.5, &english).is_err(), "{preset:?}");
-            assert!(edit(&brush, "breakup_speed", 10.0, &english).is_err(), "{preset:?}");
-        }
-
-        let mut memory = crate::tools::ToolMemory::default();
-        let id = DefaultBrushPreset::Fude as u32;
-        memory.set_override(id, "breakup", 0.6, &english).unwrap();
-        memory.set_override(id, "breakup_speed", 14.0, &english).unwrap();
-        let pack = memory
-            .capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &english)
-            .unwrap();
-        assert_eq!(pack.brushes.len(), 1);
-        assert_eq!(pack.brushes[0].settings.get("breakup"), Some(&0.6));
-        assert_eq!(pack.brushes[0].settings.get("breakup_speed"), Some(&14.0));
-        let bytes = serde_json::to_vec(&pack).unwrap();
-        let parsed = crate::brush_pack::parse_manifest_strict(&bytes).unwrap();
-        let snapshot = parsed.brushes[0].to_snapshot().unwrap();
-        assert_eq!(snapshot.contact.unwrap().breakup, 0.6);
-        assert_eq!(snapshot.contact.unwrap().breakup_speed, 14.0);
-
-        let mut bad_pack = parsed.clone();
-        bad_pack.brushes[0].settings.insert("breakup".into(), 1.5);
-        assert!(bad_pack.validate().is_err());
-
-        let mut bad_speed_pack = parsed.clone();
-        bad_speed_pack.brushes[0].settings.insert("breakup_speed".into(), 0.1);
-        assert!(bad_speed_pack.validate().is_err());
-
-        let mut recovering = memory.clone();
-        recovering.overrides.entry(id).or_default().insert("breakup".into(), 2.5);
-        recovering.overrides.entry(id).or_default().insert("breakup_speed".into(), 999.0);
-        recovering.drop_unreadable();
-        let recovered = recovering.brush(id).unwrap();
-        assert_eq!(recovered.contact.unwrap().breakup, 0.0);
-        assert_eq!(recovered.contact.unwrap().breakup_speed, layer_core::DEFAULT_BREAKUP_SPEED);
-
-        let mut state = crate::EditingState::default();
-        state.tools.set_override(id, "size", 42.0, &english).unwrap();
-        state.tools.set_override(id, "breakup", 0.6, &english).unwrap();
-        state.tools.set_override(id, "breakup_speed", 14.0, &english).unwrap();
-        let mut saved = serde_json::to_value(&state).unwrap();
-        saved["tools"]["overrides"][id.to_string()]["breakup"] = serde_json::json!(2.5);
-        let restored = crate::EditingState::restore(&saved.to_string(), &english);
-        let restored_brush = restored.tools.brush(id).unwrap();
-        assert_eq!(restored_brush.diameter, 42.0);
-        assert_eq!(restored_brush.contact.unwrap().breakup, 0.0);
-        assert_eq!(restored_brush.contact.unwrap().breakup_speed, 14.0);
-
-        let mut saved_bad_speed = serde_json::to_value(&state).unwrap();
-        saved_bad_speed["tools"]["overrides"][id.to_string()]["breakup_speed"] = serde_json::json!(0.1);
-        let restored_bad_speed = crate::EditingState::restore(&saved_bad_speed.to_string(), &english);
-        let restored_bad_speed_brush = restored_bad_speed.tools.brush(id).unwrap();
-        assert_eq!(restored_bad_speed_brush.diameter, 42.0);
-        assert_eq!(restored_bad_speed_brush.contact.unwrap().breakup, 0.6);
-        assert_eq!(restored_bad_speed_brush.contact.unwrap().breakup_speed, layer_core::DEFAULT_BREAKUP_SPEED);
-
-        let mut copy_state = crate::EditingState::default();
-        let copy_id = copy_state.tools.duplicate(id, &english).unwrap();
-        copy_state.tools.set_override(copy_id, "size", 38.0, &english).unwrap();
-        copy_state.tools.set_override(copy_id, "breakup", 0.55, &english).unwrap();
-        copy_state.tools.set_override(copy_id, "breakup_speed", 16.0, &english).unwrap();
-        copy_state.tools.update_default(copy_id).unwrap();
-        let mut copy_saved = serde_json::to_value(&copy_state).unwrap();
-        copy_saved["tools"]["brushes"][copy_id.to_string()]["settings"]["breakup"] = serde_json::json!(-0.4);
-        let copy_restored = crate::EditingState::restore(&copy_saved.to_string(), &english);
-        let copy_brush = copy_restored.tools.brush(copy_id).unwrap();
-        assert_eq!(copy_brush.diameter, 38.0);
-        assert_eq!(copy_brush.contact.unwrap().breakup, 0.0);
-        assert_eq!(copy_brush.contact.unwrap().breakup_speed, 16.0);
-
-        let mut copy_saved_bad_speed = serde_json::to_value(&copy_state).unwrap();
-        copy_saved_bad_speed["tools"]["brushes"][copy_id.to_string()]["settings"]["breakup_speed"] = serde_json::json!("bad");
-        let copy_restored_bad_speed = crate::EditingState::restore(&copy_saved_bad_speed.to_string(), &english);
-        let copy_bad_speed_brush = copy_restored_bad_speed.tools.brush(copy_id).unwrap();
-        assert_eq!(copy_bad_speed_brush.diameter, 38.0);
-        assert_eq!(copy_bad_speed_brush.contact.unwrap().breakup, 0.55);
-        assert_eq!(copy_bad_speed_brush.contact.unwrap().breakup_speed, layer_core::DEFAULT_BREAKUP_SPEED);
-
-        let mut speed_only_state = crate::EditingState::default();
-        speed_only_state.tools.set_override(id, "breakup_speed", 18.0, &english).unwrap();
-        let speed_only_json = serde_json::to_string(&speed_only_state).unwrap();
-        let mut speed_only_reloaded = crate::EditingState::restore(&speed_only_json, &english);
-        let before_enable = speed_only_reloaded.tools.brush(id).unwrap();
-        assert_eq!(before_enable.contact.unwrap().breakup, 0.0);
-        assert_eq!(before_enable.contact.unwrap().breakup_speed, 18.0);
-        speed_only_reloaded.tools.set_override(id, "breakup", 0.6, &english).unwrap();
-        let after_enable = speed_only_reloaded.tools.brush(id).unwrap();
-        assert_eq!(after_enable.contact.unwrap().breakup, 0.6);
-        assert_eq!(after_enable.contact.unwrap().breakup_speed, 18.0);
-
-        for (label, configure) in [
-            ("one_sided", (|b: &mut BrushSnapshot| b.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided) as fn(&mut BrushSnapshot)),
-            ("ordered", (|b: &mut BrushSnapshot| b.stabilization.filter = layer_core::InputFilter::Ordered) as fn(&mut BrushSnapshot)),
-        ] {
-            let mut brush = default_brush(DefaultBrushPreset::Fude);
-            brush.contact.as_mut().unwrap().breakup_speed = 18.0;
-            configure(&mut brush);
-            assert!(!brush.supports_contact_breakup(), "{label}");
-            let shown: Vec<_> = controls(id, &brush, &english).into_iter().map(|c| c.id).collect();
-            assert!(!shown.contains(&"breakup"), "{label}");
-            assert!(!shown.contains(&"breakup_speed"), "{label}");
-            assert!(edit(&brush, "breakup", 0.6, &english).is_err(), "{label}");
-            assert!(edit(&brush, "breakup_speed", 12.0, &english).is_err(), "{label}");
-            assert_eq!(brush.contact.unwrap().breakup_speed, 18.0, "{label}");
-        }
-
-        let mut ordered_state = crate::EditingState::default();
-        ordered_state.tools.set_override(id, "breakup", 0.6, &english).unwrap();
-        ordered_state.tools.set_override(id, "breakup_speed", 18.0, &english).unwrap();
-        let mut ordered_saved = serde_json::to_value(&ordered_state).unwrap();
-        ordered_saved["tools"]["overrides"][id.to_string()]["input_filter"] = serde_json::json!(1.0);
-        let mut ordered_restored = crate::EditingState::restore(&ordered_saved.to_string(), &english);
-        let ordered_brush = ordered_restored.tools.brush(id).unwrap();
-        assert_eq!(ordered_brush.stabilization.filter, layer_core::InputFilter::Ordered);
-        assert!(!ordered_brush.supports_contact_breakup());
-        assert!(!ordered_brush.contact_breakup_active());
-        assert_eq!(ordered_brush.contact.unwrap().breakup, 0.0);
-        let stored_overrides = ordered_restored.tools.overrides.get(&id).unwrap();
-        assert_eq!(stored_overrides.get("breakup"), Some(&0.6));
-        assert_eq!(stored_overrides.get("breakup_speed"), Some(&18.0));
-        ordered_restored.tools.overrides.get_mut(&id).unwrap().insert("input_filter".into(), 0.0);
-        let causal_brush = ordered_restored.tools.brush(id).unwrap();
-        assert!(causal_brush.contact_breakup_active());
-        assert_eq!(causal_brush.contact.unwrap().breakup, 0.6);
-        assert_eq!(causal_brush.contact.unwrap().breakup_speed, 18.0);
-
-        let gpen_id = DefaultBrushPreset::GPen as u32;
-        let mut gpen_state = crate::EditingState::default();
-        gpen_state.tools.set_override(gpen_id, "breakup", 0.5, &english).unwrap();
-        assert!(!gpen_state.tools.brush(gpen_id).unwrap().draws_vector_lines());
-        let mut gpen_saved = serde_json::to_value(&gpen_state).unwrap();
-        gpen_saved["tools"]["overrides"][gpen_id.to_string()]["input_filter"] = serde_json::json!(1.0);
-        let mut gpen_restored = crate::EditingState::restore(&gpen_saved.to_string(), &english);
-        let dormant_gpen = gpen_restored.tools.brush(gpen_id).unwrap();
-        assert!(!dormant_gpen.contact_breakup_active());
-        assert!(dormant_gpen.draws_vector_lines());
-        assert_eq!(gpen_restored.tools.overrides.get(&gpen_id).unwrap().get("breakup"), Some(&0.5));
-        gpen_restored.tools.overrides.get_mut(&gpen_id).unwrap().insert("input_filter".into(), 0.0);
-        let reactivated_gpen = gpen_restored.tools.brush(gpen_id).unwrap();
-        assert!(reactivated_gpen.contact_breakup_active());
-        assert!(!reactivated_gpen.draws_vector_lines());
     }
 
     #[test]

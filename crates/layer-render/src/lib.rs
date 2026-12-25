@@ -403,15 +403,6 @@ impl DabStyle {
         eg
     }
 
-    pub fn contact_breakup_active(&self) -> bool {
-        self.contact
-            .is_some_and(|contact| contact.breakup > 0.0 && contact.dry.is_none() && contact.bristles.is_none())
-            && self.execution == BrushExecution::Dry
-            && self.tip == BrushTip::AnalyticEllipse
-            && self.transport.is_none()
-            && !self.ordered_stamp
-    }
-
     pub fn stamp_wet_mix(&self) -> bool {
         self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
     }
@@ -471,16 +462,12 @@ impl DabStyle {
             brush.execution_class()
         };
         let diameter = brush.resolved_diameter();
-        let breakup_active = brush.contact_breakup_active();
         let contact = if watercolor_erase {
             None
         } else {
             brush.contact.map(|mut material| {
                 if execution != BrushExecution::Watercolor {
                     material.fibers *= (diameter / 128.).max(1.);
-                }
-                if !breakup_active {
-                    material.breakup = 0.0;
                 }
                 material
             })

@@ -890,10 +890,6 @@ brush-settings-tip-cloth-pad = Muñeca de tela
 brush-settings-tip-dry-bristles = Cerdas secas
 brush-settings-tip-loaded-bristles = Cerdas cargadas
 brush-settings-tip-smear-comb = Peine para difuminar
-tool-setting-breakup = Corte seco
-tool-setting-breakup-speed = Velocidad de corte seco
-tool-setting-about-breakup = Abre los trazos rápidos en vetas secas y huecos.
-tool-setting-about-breakup-speed = Qué tan rápido mueves el lápiz antes de abrirse el trazo.
 brush-settings-tip-two-color-streaks = Vetas de dos colores
 brush-settings-tip-numbered = { $name } { $number }
 

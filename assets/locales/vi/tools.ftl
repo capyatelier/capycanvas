@@ -863,10 +863,6 @@ brush-settings-tip-cloth-pad = Miếng vải
 brush-settings-tip-dry-bristles = Lông cọ khô
 brush-settings-tip-loaded-bristles = Lông cọ đẫm màu
 brush-settings-tip-smear-comb = Lược kéo màu
-tool-setting-breakup = Đứt nét khô
-tool-setting-breakup-speed = Tốc độ đứt nét
-tool-setting-about-breakup = Tách nét vẽ nhanh thành các vệt khô và khoảng hở.
-tool-setting-about-breakup-speed = Tốc độ di bút để nét bắt đầu đứt khô.
 brush-settings-tip-two-color-streaks = Vệt hai màu
 brush-settings-tip-numbered = { $name } { $number }
 

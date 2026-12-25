@@ -1327,12 +1327,6 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     setup.taper.mode = layer_core::TaperMode::Fixed;
                     setup.taper.fixed_widths = [8.0, 8.0];
                 }
-                "breakup_speed" => {
-                    setup.diameter = setup.diameter.max(120.0);
-                    if let Some(contact) = &mut setup.contact {
-                        contact.breakup = 0.6;
-                    }
-                }
                 "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth" => {
                     if let Some(grain) = &mut setup.grain {
                         grain.mode = layer_core::GrainBlendMode::Contact;
@@ -1354,7 +1348,6 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 "timed_emission" => if current > 0.0 { 0.0 } else { 60.0 },
                 "distortion" if preset == DefaultBrushPreset::LiquifyCrystals => 0.95,
                 "count" => if current <= 1.0 { 4.0 } else { 1.0 },
-                "breakup_speed" => 64.0,
                 _ => pick_distinct_numeric(current, &row.setting.numeric),
             };
             let edited = tool_settings::edit(&setup, id, target, &english)

@@ -891,10 +891,6 @@ brush-settings-tip-cloth-pad = Cloth pad
 brush-settings-tip-dry-bristles = Dry bristles
 brush-settings-tip-loaded-bristles = Loaded bristles
 brush-settings-tip-smear-comb = Smear comb
-tool-setting-breakup = Breakup
-tool-setting-breakup-speed = Breakup speed
-tool-setting-about-breakup = Opens fast strokes into dry streaks and gaps.
-tool-setting-about-breakup-speed = How fast you move before the stroke breaks up.
 brush-settings-tip-two-color-streaks = Two-color streaks
 brush-settings-tip-numbered = { $name } { $number }
 

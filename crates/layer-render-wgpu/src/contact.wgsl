@@ -134,7 +134,7 @@ fn evolving_contact_prepared(
     world: vec2<f32>, center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>,
     motion: vec2<f32>, previous: vec4<f32>, sensors: vec4<f32>,
     previous_sensors: vec4<f32>, hardness: f32, field: vec2<f32>,
-    metric: vec4<f32>, invariants: vec2<f32>, breakup_material: vec4<f32>, texture_sign: vec2<f32>,
+    metric: vec4<f32>, invariants: vec2<f32>,
 ) -> vec2<f32> {
     let distance2 = dot(motion, motion);
     let start = center - motion;
@@ -242,14 +242,7 @@ fn evolving_contact_prepared(
     var start_load = load;
     if contact_uniform() { start_load = ink_load(previous_sensors.z); }
     coverage *= mix(vec2<f32>(1.0), vec2<f32>(load, start_load), 0.85 * (1.0 - style.contact_b.z));
-    if contact_feature(131072u, style.contact_d.w > 0.0) {
-        coverage = apply_ink_breakup(
-            coverage, world, start, center, motion, distance2, invariants.x, progress,
-            axes, orientation, start_axes, start_orientation, rotation,
-            sensors, previous_sensors, pressure, start_pressure, load, start_load,
-            breakup_material, texture_sign, edge.y, boundaries.y,
-        );
-    } else if contact_feature(8u, style.contact_b.z > 0.0) && sensors.z > 0.0 {
+    if contact_feature(8u, style.contact_b.z > 0.0) && sensors.z > 0.0 {
         let size = max(style.contact_c.z, 0.01);
         let incoming = dot(previous_sensors.yw, previous_sensors.yw) > 0.5;
         let end_heading = select(select(rotation, previous_sensors.yw, incoming), motion / invariants.x, invariants.x > 0.000001);

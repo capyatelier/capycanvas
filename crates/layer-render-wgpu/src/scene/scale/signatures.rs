@@ -816,7 +816,6 @@ impl Recipe {
         let b=style.blender;self.tag(&b.kind);self.floats([b.reach,b.rate,b.character,b.scale,b.cell_size,b.pressure_gain,b.engagement,b.recess,b.lift]);
         self.add(&style.contact.is_some());if let Some(c)=style.contact {
             self.floats([c.paper,c.pressure_gain,c.edge_roughness,c.edge_scale,c.edge_relative,c.fibers,c.fiber_strength,c.depletion,c.ridge,c.hair_drag]);self.add(&c.linear_edge);
-            if style.contact_breakup_active() { self.add(&true); self.floats([c.breakup, c.breakup_speed]); }
             self.add(&c.bristles.is_some());if let Some(b)=c.bristles {self.floats([b.texture_scale,b.splay,b.load]);self.floats(b.streak_rgba_linear);self.add(&b.groups);self.floats([b.gap,b.stagger]);}
             self.add(&c.dry.is_some());if let Some(d)=c.dry {for pose in d.poses {self.floats(pose.radii);self.floats(pose.relief);}self.floats([d.softness,d.loading,d.corner,d.relief_offset]);}
         }

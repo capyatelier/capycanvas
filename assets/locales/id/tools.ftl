@@ -1026,10 +1026,6 @@ brush-settings-tip-cloth-pad = Bantalan kain
 brush-settings-tip-dry-bristles = Bulu kering
 brush-settings-tip-loaded-bristles = Bulu penuh cat
 brush-settings-tip-smear-comb = Sisir baur
-tool-setting-breakup = Putus kering
-tool-setting-breakup-speed = Kecepatan putus
-tool-setting-about-breakup = Membuka goresan cepat menjadi guratan kering dan celah.
-tool-setting-about-breakup-speed = Seberapa cepat gerakan pena sebelum goresan mulai terputus.
 brush-settings-tip-two-color-streaks = Guratan dua warna
 brush-settings-tip-numbered = { $name } { $number }
 

@@ -863,10 +863,6 @@ brush-settings-tip-cloth-pad = 천 패드
 brush-settings-tip-dry-bristles = 마른 붓털
 brush-settings-tip-loaded-bristles = 물감을 머금은 붓털
 brush-settings-tip-smear-comb = 문지르기 빗
-tool-setting-breakup = 갈필
-tool-setting-breakup-speed = 갈필 속도
-tool-setting-about-breakup = 빠른 획이 마른 결로 갈라지고 빈틈이 생깁니다.
-tool-setting-about-breakup-speed = 획이 갈라지기 시작하는 펜 이동 속도입니다.
 brush-settings-tip-two-color-streaks = 2색 줄무늬
 brush-settings-tip-numbered = { $name } { $number }
 

@@ -6628,7 +6628,6 @@ impl StyleGpu {
                 f32::from(contact.linear_edge),
             ];
             result.contact_d[2] = f32::from(contact.rectangular);
-            result.contact_d[3] = if style.contact_breakup_active() { contact.breakup } else { 0.0 };
             if let Some(dry) = contact.dry {
                 let hardness = 1. - (1. - dry.loading).powi(2);
                 result.material_a = [dry.corner, dry.softness.recip(), hardness, 0.];
@@ -7418,7 +7417,6 @@ mod tests {
     mod blend_space;
     mod blenders;
     mod brush_blending;
-    mod ink_breakup;
     mod speed_ends;
     pub(crate) mod image_windows;
     mod pass_through;

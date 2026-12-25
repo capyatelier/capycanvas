@@ -891,10 +891,6 @@ brush-settings-tip-cloth-pad = Boneca de pano
 brush-settings-tip-dry-bristles = Cerdas secas
 brush-settings-tip-loaded-bristles = Cerdas carregadas
 brush-settings-tip-smear-comb = Pente de esfumar
-tool-setting-breakup = Falha seca
-tool-setting-breakup-speed = Velocidade da falha
-tool-setting-about-breakup = Abre traços rápidos em riscos secos e lacunas.
-tool-setting-about-breakup-speed = Rapidez do traço necessária para a tinta falhar.
 brush-settings-tip-two-color-streaks = Riscos de duas cores
 brush-settings-tip-numbered = { $name } { $number }
 
