@@ -425,6 +425,10 @@ impl DabStyle {
             || self.grain_eligibility().per_stroke()
     }
 
+    pub fn stamp_starts_from_canvas(&self, is_mask: bool) -> bool {
+        self.stamp_direct_feedback(is_mask) && !self.stamp_direct_separate()
+    }
+
     pub fn wet_substeps(&self) -> usize {
         if self.spacing > 0.06 && self.spacing <= 0.35 {
             (self.spacing / 0.05).ceil().clamp(1.0, 4.0) as usize

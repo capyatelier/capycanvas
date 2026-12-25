@@ -4279,7 +4279,7 @@ impl WgpuRasterizer {
         let slots_per_dab = ((style.diameter.max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1).pow(2);
         let max_dry_dabs = (MAX_DRY_STAMP_SUBTILES_PER_DISPATCH / slots_per_dab.max(1)).max(1);
         let direct = style.stamp_direct_feedback(is_mask);
-        let needs_seed = direct && !style.stamp_direct_separate();
+        let needs_seed = style.stamp_starts_from_canvas(is_mask);
         let hairlined = hairlines(slice, &style, 0);
         let edit_stream = tile_clip.map(|_| binning::filter_active_dabs(&style, all_dabs, extent));
         let mut damage = PixelRect::EMPTY;

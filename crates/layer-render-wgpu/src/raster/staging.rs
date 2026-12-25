@@ -1249,7 +1249,8 @@ impl WgpuRasterizer {
                     && let Some(dabs)=packet.dabs.get(batch.first_dab as usize..batch.first_dab as usize+batch.dab_count as usize) {
                     crate::destination_material::read_pages(packet.dab_batches,index,dabs,packet.scene.target_extent(batch.target),|page|{coordinates.insert(page);});
                 }
-                if batch.style.stamp_wet_mix() && (batch.kind!=DabBatchKind::Preview || batch.stroke_id.is_transient()) {
+                if batch.style.stamp_starts_from_canvas(false)
+                    || batch.style.stamp_wet_mix() && (batch.kind!=DabBatchKind::Preview || batch.stroke_id.is_transient()) {
                     let extent=packet.scene.target_extent(batch.target);
                     let dabs=packet.dabs.get(batch.first_dab as usize..batch.first_dab as usize+batch.dab_count as usize).unwrap_or_default();
                     coordinates.extend(layer_render::stamp_touched_pages(&batch.style,dabs,extent,0));

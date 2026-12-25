@@ -11547,6 +11547,54 @@ fn wet_stamp_interpolated_dabs_request_evicted_intermediate_page() {
 }
 
 #[test]
+fn direct_feedback_stroke_loads_evicted_pages_before_it_paints() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+
+    let extent = [768u32, 256u32];
+    let mut brush = layer_core::BrushSnapshot {
+        curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+        options: Some(Arc::new(layer_core::BrushOptions { recursive_mixing: true, spacing_caps_size: true, ..Default::default() })),
+        ..Default::default()
+    };
+    brush.stabilization.filter = layer_core::InputFilter::Ordered;
+    brush.rendering.accumulation = BrushAccumulation::Gradual;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    assert!(style.stamp_direct_feedback(false) && !style.stamp_direct_separate());
+    let dab = |x: f32| make_dab([x, 128.5], 40.0, [1.0, 0.0, 0.0, 1.0], 0.5, 1.0);
+    let paint = |evicted: bool| {
+        let mut doc = paint_document(extent, "direct-feedback-evicted-page");
+        paint_mut(&mut doc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [0, 0, 255, 255]).into()));
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+        if evicted { crate::test_support::evict_published_pages(&mut r); }
+        for (committed, predicted, first) in [(128.5, 384.5, true), (384.5, 640.5, false)] {
+            submit_ready(&mut r, FramePacket {
+                dabs: &[dab(committed), dab(predicted)],
+                dab_batches: &[
+                    make_batch(tid, 1, DabBatchKind::Persistent, first, false, 0, 1, style.clone(), extent),
+                    make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, style.clone(), extent),
+                ],
+                ..packet(doc.scene(), extent)
+            }).unwrap();
+        }
+        submit_settled(&mut r, FramePacket {
+            dabs: &[dab(640.5)],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        });
+        canonical_pixels(&mut r)
+    };
+    let loaded = paint(false);
+    for x in [128, 384, 640] {
+        let center = pixel_at(&loaded, extent[0], x, 128);
+        assert!(center[0] > 0.2 && center[2] > 0.2 && center[3] > 0.99, "paint mixes with the canvas at {x}: {center:?}");
+    }
+    assert_eq!(paint(true), loaded);
+}
+
+#[test]
 fn wet_stamp_prepares_f32_pipeline_for_faint_8bit_dab() {
     use layer_core::BrushWetMix;
 
