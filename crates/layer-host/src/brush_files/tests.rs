@@ -461,6 +461,132 @@ fn photoshop_pen_tilt_angle_lies_across_the_lean_and_keeps_upright_angle_and_jit
 }
 
 #[test]
+fn photoshop_brush_pose_holds_overridden_inputs_as_fixed_values_without_rules() {
+    let angle_diff = |a: f32, b: f32| {
+        let d = (a - b + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        d.abs()
+    };
+
+    let wash = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Watercolor Wash"))
+        .with("Brsh", Value::Descriptor(
+            Descriptor::new("computedBrush")
+                .with("Dmtr", unit_f(b"#Pxl", 100.0))
+                .with("Hrdn", unit_f(b"#Prc", 50.0))
+                .with("Rndn", unit_f(b"#Prc", 80.0))
+                .with("Angl", unit_f(b"#Ang", 15.0)),
+        ))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumDiameter", unit_f(b"#Prc", 20.0))
+        .with("szVr", brvr(2, 0.0, 20.0))
+        .with("minimumRoundness", unit_f(b"#Prc", 50.0))
+        .with("roundnessDynamics", brvr(2, 0.0, 50.0))
+        .with("angleDynamics", brvr(2, 0.0, 0.0))
+        .with("usePaintDynamics", Value::Boolean(true))
+        .with("opVr", brvr(2, 0.0, 10.0))
+        .with("prVr", brvr(2, 0.0, 0.0))
+        .with("useScatter", Value::Boolean(true))
+        .with("scatterDynamics", brvr(2, 100.0, 0.0))
+        .with("Cnt ", Value::Double(10.0))
+        .with("countDynamics", brvr(2, 0.0, 0.0))
+        .with("useColorDynamics", Value::Boolean(true))
+        .with("colorDynamicsPerTip", Value::Boolean(true))
+        .with("clVr", brvr(2, 0.0, 0.0))
+        .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("Opct", unit_f(b"#Prc", 80.0)).with("flow", unit_f(b"#Prc", 100.0))))
+        .with("useBrushPose", Value::Boolean(true))
+        .with("overridePosePressure", Value::Boolean(true))
+        .with("brushPosePressure", unit_f(b"#Prc", 9.0));
+
+    let read = read_photoshop(&[wash]);
+    assert!(read.notes.is_empty(), "{:?}", read.notes);
+    let raw_recipe = read.imported.pack.brushes[0].recipe.read("Watercolor Wash").unwrap();
+    let written = layer_core::recipe::write(&raw_recipe);
+    let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+        panic!("pose recipe did not validate: {written}");
+    };
+    assert!(reopened.main.rules.is_empty(), "held pressure must emit no rules: {:?}", reopened.main.rules);
+    let brush = layer_core::recipe::compile(&reopened, &|_, _| None).unwrap().brush;
+    assert!(!brush.mappings.iter().any(|m| m.sensor == layer_core::BrushSensor::Pressure));
+    assert!((brush.diameter - 100.0 * (0.2 + 0.8 * 0.09)).abs() < 1e-3, "diameter {}", brush.diameter);
+    assert!((brush.flow - 0.09).abs() < 1e-4, "flow {}", brush.flow);
+    assert!((brush.opacity - 0.8 * (0.1 + 0.9 * 0.09)).abs() < 1e-4, "opacity {}", brush.opacity);
+    let expected_roundness = 0.8 * (0.5 + 0.5 * 0.09);
+    assert!((1.0 / brush.aspect - expected_roundness).abs() < 1e-3, "roundness {}", 1.0 / brush.aspect);
+    assert!((brush.path.jitter_across - 0.5 * 0.09).abs() < 1e-4, "scatter {}", brush.path.jitter_across);
+    assert_eq!(brush.shape.count, 1);
+    let expected_angle = -(15.0f32 + 360.0 * 0.09).to_radians();
+    assert!(angle_diff(brush.angle_radians, expected_angle) < 1e-4, "angle {}", brush.angle_radians.to_degrees());
+    let Some(&layer_core::recipe::table::Value::Number(mix)) = reopened.main.settings.get("second_color_mix") else {
+        panic!("missing second_color_mix: {:?}", reopened.main.settings);
+    };
+    assert!((mix - 0.09).abs() < 1e-4, "second_color_mix {mix}");
+
+    let barrel = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Held Angle"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 50.0)).with("Angl", unit_f(b"#Ang", 10.0))))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumDiameter", unit_f(b"#Prc", 0.0))
+        .with("szVr", brvr(8, 0.0, 0.0))
+        .with("angleDynamics", brvr(8, 0.0, 0.0))
+        .with("useBrushPose", Value::Boolean(true))
+        .with("overridePoseAngle", Value::Boolean(true))
+        .with("brushPoseAngle", unit_f(b"#Ang", 90.0));
+    let read_barrel = read_photoshop(&[barrel]);
+    assert!(read_barrel.notes.is_empty(), "{:?}", read_barrel.notes);
+    let barrel_recipe = read_barrel.imported.pack.brushes[0].recipe.read("Held Angle").unwrap();
+    assert!(barrel_recipe.main.rules.is_empty(), "{:?}", barrel_recipe.main.rules);
+    let barrel_brush = read_barrel.imported.pack.brushes[0].painted().unwrap();
+    assert_eq!(barrel_brush.shape.follow_twist, 0.0);
+    assert!((barrel_brush.diameter - 50.0 * 0.25).abs() < 1e-3, "diameter {}", barrel_brush.diameter);
+    assert!(angle_diff(barrel_brush.angle_radians, -(10.0f32 + 90.0).to_radians()) < 1e-4);
+
+    let tilted = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Held Tilt"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 60.0)).with("Angl", unit_f(b"#Ang", 20.0))))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumDiameter", unit_f(b"#Prc", 20.0))
+        .with("szVr", brvr(3, 0.0, 20.0))
+        .with("angleDynamics", brvr(3, 0.0, 0.0))
+        .with("useBrushPose", Value::Boolean(true))
+        .with("overridePoseTiltX", Value::Boolean(true))
+        .with("overridePoseTiltY", Value::Boolean(true))
+        .with("brushPoseTiltX", unit_f(b"#Prc", 50.0))
+        .with("brushPoseTiltY", unit_f(b"#Prc", 0.0));
+    let read_tilt = read_photoshop(&[tilted]);
+    assert!(read_tilt.notes.is_empty(), "{:?}", read_tilt.notes);
+    let tilt_recipe = read_tilt.imported.pack.brushes[0].recipe.read("Held Tilt").unwrap();
+    assert!(tilt_recipe.main.rules.is_empty(), "{:?}", tilt_recipe.main.rules);
+    let tilt_brush = read_tilt.imported.pack.brushes[0].painted().unwrap();
+    assert_eq!(tilt_brush.shape.follow_tilt, 0.0);
+    assert!((tilt_brush.diameter - 60.0 * (0.2 + 0.8 * 0.5)).abs() < 1e-3, "diameter {}", tilt_brush.diameter);
+    assert!(angle_diff(tilt_brush.angle_radians, -(20.0f32 + 90.0).to_radians()) < 1e-4);
+
+    let half_tilt = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Half Tilt"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 60.0))))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("angleDynamics", brvr(3, 0.0, 0.0))
+        .with("useBrushPose", Value::Boolean(true))
+        .with("overridePoseTiltX", Value::Boolean(true))
+        .with("brushPoseTiltX", unit_f(b"#Prc", 50.0));
+    let read_half = read_photoshop(&[half_tilt]);
+    assert!(read_half.notes.contains(&BrushImportNote::AbrUnsupportedDynamics));
+
+    let pose_no_override = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Not Held"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 40.0))))
+        .with("usePaintDynamics", Value::Boolean(true))
+        .with("prVr", brvr(2, 0.0, 0.0))
+        .with("useBrushPose", Value::Boolean(true))
+        .with("overridePosePressure", Value::Boolean(false))
+        .with("brushPosePressure", unit_f(b"#Prc", 9.0));
+    let read_open = read_photoshop(&[pose_no_override]);
+    let open_brush = read_open.imported.pack.brushes[0].painted().unwrap();
+    assert!((open_brush.flow - 1.0).abs() < 1e-4);
+    assert!(open_brush.mappings.iter().any(|m| m.sensor == layer_core::BrushSensor::Pressure && m.target == layer_core::BrushTarget::Flow));
+}
+
+#[test]
 fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
     let shaped = |control, jitter, least| photoshop_round("Flat")
         .with("useTipDynamics", Value::Boolean(true))

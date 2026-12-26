@@ -311,6 +311,103 @@ fn apply_control(settings: &mut BTreeMap<String, f32>, fades: &mut Vec<(String, 
     }
 }
 
+fn fold_held_input(settings: &mut BTreeMap<String, f32>, suffix: &str, value: f32, size_limit: f32) -> Option<f32> {
+    let tag = format!("@{suffix}");
+    let keys: Vec<String> = settings.iter().filter(|(k, v)| k.ends_with(&tag) && **v > 0.0).map(|(k, _)| k.clone()).collect();
+    let mut secondary_mix = None;
+    for key in keys {
+        let amt = settings[&key].clamp(0.0, 1.0);
+        if matches!(key.as_str(), "size@pressure" | "flow@pressure") {
+            settings.insert(key.clone(), 0.0);
+        } else {
+            settings.remove(&key);
+        }
+        let base = &key[..key.len() - tag.len()];
+        let factor = (1.0 - amt) + amt * value;
+        match base {
+            "size" => {
+                let s = settings.entry("size".into()).or_insert(24.0);
+                *s = (*s * factor).clamp(0.5, size_limit);
+            }
+            "opacity" | "flow" | "grain_depth" => {
+                let v = settings.entry(base.into()).or_insert(1.0);
+                *v = (*v * factor).clamp(0.0, 1.0);
+            }
+            "roundness" => {
+                let r = settings.entry("roundness".into()).or_insert(1.0);
+                *r = (*r * factor).clamp(0.02, 1.0);
+            }
+            "count" => {
+                let c = settings.entry("count".into()).or_insert(1.0);
+                *c = (*c * factor).round().clamp(1.0, 16.0);
+            }
+            "scatter_across" | "scatter_along" => {
+                let s = settings.entry(base.into()).or_insert(0.0);
+                *s = (*s + amt * SCATTER_DYNAMIC_DIAMETERS * value).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
+            }
+            "angle" => {
+                let a = settings.entry("angle".into()).or_insert(0.0);
+                *a = normalize_angle_radians(*a - amt * std::f32::consts::TAU * value);
+            }
+            "stamp_secondary_jitter" => {
+                secondary_mix = Some((secondary_mix.unwrap_or(0.0) + amt * value).clamp(0.0, 1.0));
+            }
+            _ => {}
+        }
+    }
+    secondary_mix
+}
+
+fn apply_brush_pose(
+    preset: &Json,
+    settings: &mut BTreeMap<String, f32>,
+    tilt_angle: &mut bool,
+    size_limit: f32,
+    notes: &mut Vec<BrushImportNote>,
+) -> Option<f32> {
+    if desc_bool(preset, "useBrushPose") != Some(true) {
+        return None;
+    }
+    let mut secondary_mix: Option<f32> = None;
+    let mut add_mix = |m: Option<f32>| {
+        if let Some(m) = m {
+            secondary_mix = Some((secondary_mix.unwrap_or(0.0) + m).clamp(0.0, 1.0));
+        }
+    };
+    if desc_bool(preset, "overridePosePressure") == Some(true) {
+        let p = desc_pct(preset, "brushPosePressure").unwrap_or(1.0).clamp(0.0, 1.0);
+        add_mix(fold_held_input(settings, "pressure", p, size_limit));
+    }
+    if desc_bool(preset, "overridePoseAngle") == Some(true) {
+        let deg = desc_num(preset, "brushPoseAngle").unwrap_or(0.0).rem_euclid(360.0) as f32;
+        add_mix(fold_held_input(settings, "twist", deg / 360.0, size_limit));
+        if settings.get("angle_follow") == Some(&3.0) {
+            settings.insert("angle_follow".into(), 0.0);
+            let a = settings.entry("angle".into()).or_insert(0.0);
+            *a = normalize_angle_radians(*a - deg.to_radians());
+        }
+    }
+    let ox = desc_bool(preset, "overridePoseTiltX") == Some(true);
+    let oy = desc_bool(preset, "overridePoseTiltY") == Some(true);
+    if ox && oy {
+        let tx = (desc_num(preset, "brushPoseTiltX").unwrap_or(0.0) * 0.9).clamp(-90.0, 90.0) as f32;
+        let ty = (desc_num(preset, "brushPoseTiltY").unwrap_or(0.0) * 0.9).clamp(-90.0, 90.0) as f32;
+        let lean = 1.0 - (tx.hypot(ty) / 90.0).clamp(0.0, 1.0);
+        add_mix(fold_held_input(settings, "tilt", lean, size_limit));
+        if *tilt_angle {
+            settings.insert("angle_follow".into(), 0.0);
+            *tilt_angle = false;
+            if tx != 0.0 || ty != 0.0 {
+                let a = settings.entry("angle".into()).or_insert(0.0);
+                *a = normalize_angle_radians(*a + ty.atan2(tx) - std::f32::consts::FRAC_PI_2);
+            }
+        }
+    } else if (ox || oy) && (*tilt_angle || settings.iter().any(|(k, v)| k.ends_with("@tilt") && *v > 0.0)) {
+        push_note(notes, BrushImportNote::AbrUnsupportedDynamics);
+    }
+    secondary_mix
+}
+
 fn psd_refusal(err: PsdError) -> BrushImportRefusal {
     match err {
         PsdError::UnsupportedVersion(_) => BrushImportRefusal::UnsupportedVersion,
@@ -579,6 +676,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     }
                 }
             }
+            let held_second_color_mix = apply_brush_pose(preset, &mut settings, &mut tilt_angle, pixel_size_limit(brsh), &mut notes);
             let raw_name = desc_text(preset, "Nm  ").unwrap_or_default();
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
@@ -597,6 +695,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             start_from_flattest_tip(&mut settings, &mut curves);
             let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
             let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+            if let Some(mix) = held_second_color_mix.filter(|&m| m > 0.0) {
+                recipe.main.settings.insert("second_color_mix", layer_core::recipe::table::Value::Number(f64::from(mix)));
+            }
             if tilt_angle {
                 recipe.main.rules.push(Rule {
                     id: "pen-tilt-across".into(),
