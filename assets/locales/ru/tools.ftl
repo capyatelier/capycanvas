@@ -822,6 +822,7 @@ brush-library-import-note-procreate-damaged-images = Некоторые изоб
 brush-library-import-note-procreate-materials = Параметры металличности и шероховатости для 3D-рисования не импортированы.
 brush-library-import-note-procreate-wet-mix = Некоторые параметры влажного смешивания, такие как Grade, перенесены приблизительно.
 brush-library-import-note-procreate-edges = У кистей, смешивающих краску, влажные и обожжённые края переданы приблизительно.
+brush-library-import-note-procreate-grains-capped = В этом наборе много больших текстур. Они были сохранены с размером 1024 px.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] В доступную память поместилась и импортирована только { $count } первая кисть.
     [few] В доступную память поместились и импортированы только первые { $count } кисти.

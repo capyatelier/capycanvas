@@ -807,6 +807,7 @@ brush-library-import-note-procreate-damaged-images = Alcune immagini di punta o 
 brush-library-import-note-procreate-materials = Le impostazioni metalliche e di rugosità per la pittura 3D sono state omesse.
 brush-library-import-note-procreate-wet-mix = Alcune impostazioni di miscelazione umida, come Grade, sono approssimate.
 brush-library-import-note-procreate-edges = I bordi bagnati e bruciati sono approssimati nei pennelli che mescolano il colore.
+brush-library-import-note-procreate-grains-capped = Questo set contiene molte texture grandi. Sono state salvate a 1024 px.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Solo il primo pennello rientrava nella memoria disponibile ed è stato importato.
    *[other] Solo i primi { $count } pennelli rientravano nella memoria disponibile e sono stati importati.

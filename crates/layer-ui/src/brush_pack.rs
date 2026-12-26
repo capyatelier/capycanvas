@@ -923,6 +923,7 @@ pub enum BrushImportNote {
     ProcreateMaterialsLeftOut,
     ProcreateWetMixApproximate,
     ProcreateEdgesApproximate,
+    ProcreateGrainsCapped,
     ProcreateMemoryBudgetPartial { count: usize },
 }
 
@@ -989,6 +990,7 @@ impl BrushImportNote {
             Self::ProcreateMaterialsLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MATERIALS).to_string(),
             Self::ProcreateWetMixApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_WET_MIX).to_string(),
             Self::ProcreateEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),
+            Self::ProcreateGrainsCapped => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_GRAINS_CAPPED).to_string(),
             Self::ProcreateMemoryBudgetPartial { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MEMORY_PARTIAL, &count_arg(*count)),
         }
     }

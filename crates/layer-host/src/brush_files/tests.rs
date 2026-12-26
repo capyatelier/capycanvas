@@ -3178,6 +3178,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::ProcreateMaterialsLeftOut,
         BrushImportNote::ProcreateWetMixApproximate,
         BrushImportNote::ProcreateEdgesApproximate,
+        BrushImportNote::ProcreateGrainsCapped,
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 },
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 4 },
     ];
@@ -5595,13 +5596,33 @@ fn shared_one_mib_grain_across_512_brushes_fits() {
     let sut_db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", nodes),
         ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, TextureImage BLOB)", vars),
-        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:shared-1m".into()), SqlValue::Blob(grain_png)]]),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:shared-1m".into()), SqlValue::Blob(grain_png.clone())]]),
     ]);
     let mut sut_budget = BrushJobBudget::for_process().with_max_bytes(64 << 20);
     let sut = read_sut(&sut_db, "shared.sutg", Some(300.0), &mut sut_budget, &cancel).unwrap();
     assert_eq!(sut.manifest.brushes.len(), 512);
     assert_eq!(sut.assets.len(), 1);
     assert!(sut_budget.used_bytes < 16 << 20, "shared grain charged too much: {}", sut_budget.used_bytes);
+
+    use super::plist::Value as PVal;
+    let folders: Vec<PVal> = (0..512).map(|i| PVal::String(format!("f{i}"))).collect();
+    let plist = super::plist::writer::write_plist(&PVal::Dict(std::collections::HashMap::from([
+        ("name".into(), PVal::String("Shared Procreate".into())),
+        ("brushes".into(), PVal::Array(folders)),
+    ])));
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("brushset.plist".into(), plist)];
+    let arch = build_procreate_archive(|b| vec![("name", b.string("Pro")), ("grainDepth", PVal::Real(1.0))], 100_000);
+    for i in 0..512 {
+        entries.push((format!("f{i}/Brush.archive"), arch.clone()));
+        entries.push((format!("f{i}/Grain.png"), grain_png.clone()));
+    }
+    let refs: Vec<(&str, &[u8], u16, u64)> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice(), 0, d.len() as u64)).collect();
+    let pro_zip = build_zip(&refs);
+    let mut pro_budget = BrushJobBudget::for_process().with_max_bytes((pro_zip.len() as u64).max(64 << 20));
+    let pro = read_procreate(&mut Cursor::new(&pro_zip), "shared.brushset", &mut pro_budget, &cancel).unwrap();
+    assert_eq!(pro.manifest.brushes.len(), 512);
+    assert_eq!(pro.assets.len(), 1);
+    assert!(pro_budget.used_bytes < 16 << 20, "shared Procreate grain charged too much: {}", pro_budget.used_bytes);
 }
 
 #[test]
@@ -5725,4 +5746,123 @@ fn sut_headroom_exhausted_stops_set_without_losing_tips_or_textures() {
     assert!(matches!(partial_png.manifest.brushes[0].tip, Some(SavedBrushTip::Image { .. })));
     assert!(partial_png.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 }));
     assert!(!partial_png.notes.contains(&BrushImportNote::SutMissingMaterials));
+}
+
+#[test]
+fn procreate_grains_keep_2048_detail_and_canvas_period() {
+    use super::plist::Value as PVal;
+    let cancel = AtomicBool::new(false);
+    let import = |src: [u32; 2], app: f64, scale: f64| {
+        let archive = build_procreate_archive(|b| vec![
+            ("name", b.string("Grainy")),
+            ("grainDepth", PVal::Real(1.0)),
+            ("textureApplication", PVal::Real(app)),
+            ("textureScale", PVal::Real(scale)),
+        ], 100_000);
+        let png = lossless_png(src, SourceChannels::Gray, SampleDepth::U8, &vec![140u8; (src[0] * src[1]) as usize]).unwrap();
+        let zip = build_zip(&[
+            ("Brush.archive", &archive, 0, archive.len() as u64),
+            ("Grain.png", &png, 0, png.len() as u64),
+        ]);
+        let read = read_procreate(&mut Cursor::new(&zip), "grain.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        assert!(!read.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
+        let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!() };
+        let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+        let extent = stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent;
+        let grain_scale = read.manifest.brushes[0].settings.get("grain_scale").copied().unwrap_or(1.0);
+        (extent, grain_scale)
+    };
+    let per_stroke_k_lod = |extent: [u32; 2], scale: f32| {
+        let (_, f) = layer_core::ordered_grain_base(scale);
+        let k = (extent[0] as f32 * f * std::f32::consts::FRAC_1_SQRT_2).max(1.0);
+        (k, (extent[0] as f32 / k).log2())
+    };
+
+    let (ext_ps_2048, sc_ps_2048) = import([2048, 2048], 1.0, 2.0);
+    let (ext_ps_1024, sc_ps_1024) = import([1024, 1024], 1.0, 2.0);
+    assert_eq!((ext_ps_2048, sc_ps_2048), ([2048, 2048], 1.0));
+    assert_eq!((ext_ps_1024, sc_ps_1024), ([1024, 1024], 2.0));
+    let (k_2048, lod_2048) = per_stroke_k_lod(ext_ps_2048, sc_ps_2048);
+    let (k_1024, lod_1024) = per_stroke_k_lod(ext_ps_1024, sc_ps_1024);
+    assert!((k_2048 - k_1024).abs() < 1e-3, "{k_2048} vs {k_1024}");
+    assert!((lod_2048 - (lod_1024 + 1.0)).abs() < 1e-3, "{lod_2048} vs {lod_1024}");
+
+    let (ext_mv_2048, sc_mv_2048) = import([2048, 2048], 0.0, 1.25);
+    let (ext_mv_1024, sc_mv_1024) = import([1024, 1024], 0.0, 1.25);
+    assert_eq!((ext_mv_2048, sc_mv_2048), ([2048, 2048], 1.25));
+    assert_eq!((ext_mv_1024, sc_mv_1024), ([1024, 1024], 1.25));
+    let (a_2048, _) = layer_core::ordered_grain_base(sc_mv_2048);
+    let (a_1024, _) = layer_core::ordered_grain_base(sc_mv_1024);
+    assert!((a_2048 - a_1024).abs() < 1e-3);
+    let mv_lod_2048 = (ext_mv_2048[0] as f32 / a_2048).log2();
+    let mv_lod_1024 = (ext_mv_1024[0] as f32 / a_1024).log2();
+    assert!((mv_lod_2048 - (mv_lod_1024 + 1.0)).abs() < 1e-3);
+
+    let (ext_ps_1, sc_ps_1) = import([2048, 2048], 1.0, 1.0);
+    assert_eq!((ext_ps_1, sc_ps_1), ([1024, 1024], 1.0));
+
+    let (ext_rect_mv, sc_rect_mv) = import([2048, 1024], 0.0, 1.0);
+    assert_eq!((ext_rect_mv, sc_rect_mv), ([2048, 2048], 1.0));
+    let (ext_rect_ps, sc_rect_ps) = import([2048, 1024], 1.0, 2.0);
+    assert_eq!((ext_rect_ps, sc_rect_ps), ([2048, 2048], 1.0));
+    let (k_rect, _) = per_stroke_k_lod(ext_rect_ps, sc_rect_ps);
+    assert!((k_rect - k_1024).abs() < 1e-3);
+}
+
+#[test]
+fn procreate_64_mib_grain_threshold_caps_at_1024_with_notice() {
+    use super::plist::Value as PVal;
+    let cancel = AtomicBool::new(false);
+    let base_png = lossless_png([2048, 2048], SourceChannels::Gray, SampleDepth::U8, &vec![128u8; 2048 * 2048]).unwrap();
+    let padded_png = |seed: u8, target_len: usize| {
+        let iend = base_png.len() - 12;
+        let pad_data_len = target_len - base_png.len() - 12;
+        let mut body = Vec::with_capacity(4 + pad_data_len);
+        body.extend_from_slice(b"pADd");
+        body.push(seed);
+        body.resize(4 + pad_data_len, 0);
+        let mut out = Vec::with_capacity(target_len);
+        out.extend_from_slice(&base_png[..iend]);
+        out.extend_from_slice(&(pad_data_len as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&layer_core::package::archive::crc32(&body).to_be_bytes());
+        out.extend_from_slice(&base_png[iend..]);
+        assert_eq!(out.len(), target_len);
+        out
+    };
+    let each = 13_421_772usize;
+    let g0 = padded_png(1, each);
+    let g1 = padded_png(2, each);
+    let g2 = padded_png(3, each);
+    let g3 = padded_png(4, each);
+    let exact_last = (64 * 1024 * 1024) - 4 * each;
+    let g4_under = padded_png(5, exact_last);
+    let g4_over = padded_png(6, exact_last + 1);
+    let arch = build_procreate_archive(|b| vec![("name", b.string("B")), ("grainDepth", PVal::Real(1.0))], 100_000);
+    let plist = b"<plist><dict><key>name</key><string>Threshold</string><key>brushes</key><array>\
+        <string>f0</string><string>f1</string><string>f2</string><string>f3</string><string>f4</string><string>dup</string>\
+        </array></dict></plist>";
+    let build_set = |g4: &[u8]| build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("f0/Brush.archive", &arch, 0, arch.len() as u64), ("f0/Grain.png", &g0, 0, g0.len() as u64),
+        ("f1/Brush.archive", &arch, 0, arch.len() as u64), ("f1/Grain.png", &g1, 0, g1.len() as u64),
+        ("f2/Brush.archive", &arch, 0, arch.len() as u64), ("f2/Grain.png", &g2, 0, g2.len() as u64),
+        ("f3/Brush.archive", &arch, 0, arch.len() as u64), ("f3/Grain.png", &g3, 0, g3.len() as u64),
+        ("f4/Brush.archive", &arch, 0, arch.len() as u64), ("f4/Grain.png", g4, 0, g4.len() as u64),
+        ("dup/Brush.archive", &arch, 0, arch.len() as u64), ("dup/Grain.png", &g0, 0, g0.len() as u64),
+    ]);
+
+    let under_zip = build_set(&g4_under);
+    let under = read_procreate(&mut Cursor::new(&under_zip), "under.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert!(!under.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
+    let Some(SavedBrushTexture::Image { asset }) = &under.manifest.brushes[0].texture else { panic!() };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &under.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [2048, 2048]);
+
+    let over_zip = build_set(&g4_over);
+    let over = read_procreate(&mut Cursor::new(&over_zip), "over.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert!(over.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
+    let Some(SavedBrushTexture::Image { asset }) = &over.manifest.brushes[0].texture else { panic!() };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &over.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [1024, 1024]);
 }

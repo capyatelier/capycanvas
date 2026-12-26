@@ -783,6 +783,7 @@ brush-library-import-note-procreate-damaged-images = 一部の先端やテクス
 brush-library-import-note-procreate-materials = 3D ペイント用のメタリックとラフネス設定は省略されました。
 brush-library-import-note-procreate-wet-mix = グラデーションなど一部のウェットミックス設定は近似値になります。
 brush-library-import-note-procreate-edges = 絵の具を混ぜるブラシでは、ウェットエッジとバーントエッジは近似値になります。
+brush-library-import-note-procreate-grains-capped = このセットには大きなテクスチャが多数含まれています。1024 px で保存されました。
 brush-library-import-note-procreate-memory-partial = 利用可能なメモリに収まった先頭 { $count } 件のブラシのみ読み込みました。
 brush-library-import-refusal-cancelled = ブラシの読み込みをキャンセルしました。
 brush-library-import-refusal-memory-budget = このブラシファイルは空きメモリに対して大きすぎます。

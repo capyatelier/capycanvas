@@ -808,6 +808,7 @@ brush-library-import-note-procreate-damaged-images = Não foi possível ler algu
 brush-library-import-note-procreate-materials = As configurações metálicas e de rugosidade para pintura 3D foram omitidas.
 brush-library-import-note-procreate-wet-mix = Algumas configurações de mistura úmida, como Grade, são aproximadas.
 brush-library-import-note-procreate-edges = Bordas úmidas e queimadas são aproximadas em pincéis que misturam tinta.
+brush-library-import-note-procreate-grains-capped = Este conjunto tem muitas texturas grandes. Elas foram salvas em 1024 px.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Apenas o primeiro pincel coube na memória disponível e foi importado.
    *[other] Apenas os primeiros { $count } pincéis couberam na memória disponível e foram importados.

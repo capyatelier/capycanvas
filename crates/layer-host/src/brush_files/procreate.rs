@@ -1,8 +1,8 @@
 use super::plist::{ArchiveError, KeyedArchive, Value, read_plist};
 use super::values::{self, Values};
 use super::{
-    Assets, BrushJobBudget, PictureNames, ReadBrushArchive, ReadBrushes, check_cancelled, finish_import, imported_brush,
-    normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, store_square_tip_asset,
+    Assets, BrushJobBudget, PictureNames, ReadBrushArchive, ReadBrushes, check_cancelled, finish_import,
+    imported_brush, normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, store_square_tip_asset,
     store_texture_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -30,9 +30,10 @@ use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, MAX_BRUSH_JOB_BRUSHES, PackBrush,
     PackSet, PortableSetRef,
 };
+use layer_ui::paper_library::sha256_hex;
 use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, SavedBrushTexture, SavedBrushTip, Tool};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
@@ -42,8 +43,14 @@ const MAX_ZIP_DIR_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SET_PLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GRAIN_SIDE: u32 = 2048;
+const CAPPED_GRAIN_SIDE: u32 = 1024;
+const MAX_LARGE_GRAIN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BRUSH_NAME_LEN: usize = 120;
 const PROCREATE_JITTER_BIAS: f32 = 0.5;
+
+type ImageCache = HashMap<(String, bool, bool, u32), (u32, u32, u32, String)>;
+type EmbeddedMember = (String, String, Option<Vec<u8>>);
 
 fn sat_f32(v: f64) -> f32 {
     v.clamp(0.0, 1.0) as f32
@@ -431,7 +438,7 @@ fn best_stand_in<T: Copy>(stock_path: &str, table: &[(T, &[&str])]) -> Option<T>
     best.1
 }
 
-fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> Option<(u32, u32, u32, Vec<u8>)> {
+fn decode_procreate_gray(bytes: &[u8], invert: bool, max_side: u32, cancelled: &AtomicBool) -> Option<(u32, u32, u32, Vec<u8>)> {
     let limits = DecodeLimits { source_bytes: MAX_IMAGE_BYTES, codec_bytes: 64 << 20, dimension: 8192 };
     let source = read_photo_detailed_with_cancel(Cursor::new(bytes), limits, cancelled).ok()?.source;
     let [w, h] = source.extent;
@@ -479,7 +486,7 @@ fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> 
             lum.push(v);
         }
     }
-    let side = if w.max(h) > 256 { w.max(h).next_power_of_two().min(MAX_STORED_TIP_SIDE) } else { 256 };
+    let side = if w.max(h) > 256 { w.max(h).next_power_of_two().min(max_side) } else { 256 };
     let (n, wu, hu) = (side as usize, w as usize, h as usize);
     let finish = |v: f32| {
         let v = if invert { 255.0 - v } else { v };
@@ -516,6 +523,53 @@ fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> 
         }
     }
     Some((w, h, side, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_embedded_image(
+    bytes: Option<Vec<u8>>,
+    is_grain: bool,
+    invert: bool,
+    max_side: u32,
+    assets: &mut Assets,
+    image_cache: &mut ImageCache,
+    budget: &mut BrushJobBudget,
+    cancelled: &AtomicBool,
+) -> Result<Option<(u32, u32, u32, String)>, BrushImportRefusal> {
+    let Some(bytes) = bytes else { return Ok(None); };
+    let key = (sha256_hex(&bytes), is_grain, invert, max_side);
+    if let Some(hit) = image_cache.get(&key).cloned() {
+        return Ok(Some(hit));
+    }
+    let Some((w, h, side, pixels)) = decode_procreate_gray(&bytes, invert, max_side, cancelled) else {
+        return Ok(None);
+    };
+    let asset = if is_grain {
+        store_texture_asset(side, side, &pixels, assets, budget)?
+    } else {
+        store_square_tip_asset(side, &pixels, assets, budget)?
+    };
+    let entry = (w, h, side, asset);
+    image_cache.insert(key, entry.clone());
+    Ok(Some(entry))
+}
+
+fn grain_side_limit(zip: &LooseZip) -> u32 {
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for entry in zip.entries() {
+        let ignored = entry.name.split('/').any(|seg| seg.eq_ignore_ascii_case("Reset") || seg.eq_ignore_ascii_case("QuickLook"));
+        if !ignored
+            && entry.name.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("Grain.png"))
+            && seen.insert((entry.crc32, entry.length))
+        {
+            total = total.saturating_add(entry.length);
+            if total > MAX_LARGE_GRAIN_BYTES {
+                return CAPPED_GRAIN_SIDE;
+            }
+        }
+    }
+    MAX_GRAIN_SIDE
 }
 
 enum ZipReadError {
@@ -629,6 +683,7 @@ struct ProcreateNotes {
     wet_approx: bool,
     edges_approx: bool,
     downsampled: bool,
+    grains_capped: bool,
     damaged_image: bool,
     damaged_brushes: usize,
     unsupported_versions: usize,
@@ -647,6 +702,7 @@ impl ProcreateNotes {
         self.wet_approx |= other.wet_approx;
         self.edges_approx |= other.edges_approx;
         self.downsampled |= other.downsampled;
+        self.grains_capped |= other.grains_capped;
         self.damaged_image |= other.damaged_image;
     }
 }
@@ -669,7 +725,9 @@ fn read_brush<R: Read + Seek>(
     prefix: &str,
     pack_name: Option<&str>,
     source_name: &str,
+    grain_max_side: u32,
     assets: &mut Assets,
+    image_cache: &mut ImageCache,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
     flags: &mut ProcreateNotes,
@@ -678,7 +736,7 @@ fn read_brush<R: Read + Seek>(
     let switched_on = |key: &str| matches!(number(key), Some(v) if v >= 0.5);
     let text = |key: &str| text_in(&values, key);
     let (mut images, mut missing) = (Vec::new(), Vec::new());
-    let mut embedded = |id: &str, own: &str, bundled: Option<&str>, invert: bool, budget: &mut BrushJobBudget| -> Result<_, BrushEntryError> {
+    let mut embedded = |own: &str, bundled: Option<&str>, missing: &mut Vec<String>, budget: &mut BrushJobBudget| -> Result<Option<EmbeddedMember>, BrushEntryError> {
         let named = bundled.map_or(vec![own], |path| vec![path, path.rsplit('/').next().unwrap_or(path)]);
         let Some(name) = named.into_iter().find(|name| zip.entry_index(&format!("{prefix}{name}")).is_some()) else {
             missing.extend(bundled.map(str::to_owned));
@@ -689,11 +747,7 @@ fn read_brush<R: Read + Seek>(
             Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
             read => read.ok().flatten(),
         };
-        let decoded = bytes.and_then(|bytes| decode_procreate_gray(&bytes, invert, cancelled)).inspect(|_| {
-            images.push([id.to_owned(), path]);
-        });
-        if decoded.is_none() { missing.push(name.to_owned()); }
-        Ok(Some(decoded))
+        Ok(Some((name.to_owned(), path, bytes)))
     };
 
     let raw_name = text("name").unwrap_or_else(|| "Imported Brush".into());
@@ -708,11 +762,13 @@ fn read_brush<R: Read + Seek>(
     let shape_bundled = text("bundledShapePath");
     let mut analytic_round = false;
     let mut tip = SavedBrushTip::Round;
-    if let Some(image) = embedded("shape", "Shape.png", shape_bundled.as_deref(), shape_inverted, budget)? {
-        let asset = if let Some((w, h, side, pixels)) = image {
+    if let Some((name, path, bytes)) = embedded("Shape.png", shape_bundled.as_deref(), &mut missing, budget)? {
+        let asset = if let Some((w, h, side, asset)) = load_embedded_image(bytes, false, shape_inverted, MAX_STORED_TIP_SIDE, assets, image_cache, budget, cancelled)? {
+            images.push(["shape".to_owned(), path]);
             flags.downsampled |= w.max(h) > side;
-            store_square_tip_asset(side, &pixels, assets, budget)?
+            asset
         } else {
+            missing.push(name);
             flags.damaged_image = true;
             ROUGH_BLOB_TIP_ASSET.into()
         };
@@ -920,16 +976,23 @@ fn read_brush<R: Read + Seek>(
     };
     let grain_inverted = grain_orient.honours_inversion && switched_on("textureInverted");
     let grain_bundled = text("bundledGrainPath");
-    let mut blank_grain = |level: u8, budget: &mut BrushJobBudget| store_texture_asset(256, 256, &[level; 256 * 256], assets, budget).map(|asset| Some(SavedBrushTexture::Image { asset }));
-    let (mut texture, mut reduced, mut grain_baked_invert): (Option<SavedBrushTexture>, f32, bool) = (None, 1.0, false);
-    if let Some(image) = embedded("grain", "Grain.png", grain_bundled.as_deref(), grain_inverted, budget)? {
+    let raw_scale = number("textureScale").map(|v| (v as f32).max(0.0));
+    let wants_large_grain = placement == GrainPlacement::Moving || raw_scale.unwrap_or(1.0) > std::f32::consts::SQRT_2;
+    let wanted_grain_side = if wants_large_grain { grain_max_side } else { CAPPED_GRAIN_SIDE };
+    let blank_grain = |level: u8, assets: &mut Assets, budget: &mut BrushJobBudget| store_texture_asset(256, 256, &[level; 256 * 256], assets, budget).map(|asset| Some(SavedBrushTexture::Image { asset }));
+    let (mut texture, mut reduced, mut grain_side, mut grain_baked_invert): (Option<SavedBrushTexture>, f32, u32, bool) = (None, 1.0, CAPPED_GRAIN_SIDE, false);
+    if let Some((name, path, bytes)) = embedded("Grain.png", grain_bundled.as_deref(), &mut missing, budget)? {
         grain_baked_invert = true;
-        if let Some((w, h, side, pixels)) = image {
-            texture = Some(SavedBrushTexture::Image { asset: store_texture_asset(side, side, &pixels, assets, budget)? });
+        if let Some((w, h, side, asset)) = load_embedded_image(bytes, true, grain_inverted, wanted_grain_side, assets, image_cache, budget, cancelled)? {
+            images.push(["grain".to_owned(), path]);
+            flags.grains_capped |= wants_large_grain && grain_max_side == CAPPED_GRAIN_SIDE && w.max(h) > CAPPED_GRAIN_SIDE;
+            texture = Some(SavedBrushTexture::Image { asset });
             reduced = texture_scale_factor((w, h), paper_extent(w, h));
+            grain_side = side;
         } else {
+            missing.push(name);
             flags.damaged_image = true;
-            texture = blank_grain(if grain_inverted { 0 } else { 255 }, budget)?;
+            texture = blank_grain(if grain_inverted { 0 } else { 255 }, assets, budget)?;
         }
     } else if let Some(stock) = &grain_bundled {
         let tone_of_white = number("textureBrightness").unwrap_or(0.0) + 0.5 * number("textureContrast").unwrap_or(0.0);
@@ -937,16 +1000,21 @@ fn read_brush<R: Read + Seek>(
             flags.stand_in_grain = true;
             texture = Some(SavedBrushTexture::Image { asset });
         } else if tone_of_white < 0.0 && !grain_inverted && stock_picture("texture", stock).is_none() {
-            texture = blank_grain(255, budget)?;
+            texture = blank_grain(255, assets, budget)?;
         }
     }
 
     if texture.is_some() {
         let depth = number("grainDepth").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         settings.insert("grain_depth".into(), depth);
-        let scale = number("textureScale").map(|v| (v as f32).max(0.0));
-        if scale.is_some() || reduced != 1.0 {
-            settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(MIN_GRAIN_SCALE, 16.0));
+        let grain_factor = if placement == GrainPlacement::PerStroke && grain_side > CAPPED_GRAIN_SIDE {
+            CAPPED_GRAIN_SIDE as f32 / grain_side as f32
+        } else {
+            1.0
+        };
+        if raw_scale.is_some() || reduced != 1.0 || grain_factor != 1.0 {
+            let clamped = (raw_scale.unwrap_or(1.0) * reduced).clamp(MIN_GRAIN_SCALE, 16.0);
+            settings.insert("grain_scale".into(), (clamped * grain_factor).clamp(MIN_GRAIN_SCALE, 16.0));
         }
         settings.insert("grain_placement".into(), placement as u8 as f32);
         let orientation_angle = orientation_turn(grain_orient.turns, saved_grain_orient);
@@ -1135,7 +1203,9 @@ fn import_brush_in<R: Read + Seek>(
     prefix: &str,
     pack_name: Option<&str>,
     source_name: &str,
+    grain_max_side: u32,
     assets: &mut Assets,
+    image_cache: &mut ImageCache,
     picture_names: &mut PictureNames,
     imported: &mut ReadBrushes,
     budget: &mut BrushJobBudget,
@@ -1144,7 +1214,7 @@ fn import_brush_in<R: Read + Seek>(
 ) -> Result<(PackBrush, Recipe), BrushEntryError> {
     let mut read = |prefix: &str, flags: &mut ProcreateNotes| {
         let values = read_values(zip, input, prefix, budget)?;
-        read_brush(values, zip, input, prefix, pack_name, source_name, assets, budget, cancelled, flags)
+        read_brush(values, zip, input, prefix, pack_name, source_name, grain_max_side, assets, image_cache, budget, cancelled, flags)
     };
     let main = read(prefix, flags)?;
     let second_prefix = format!("{prefix}Sub01/");
@@ -1209,6 +1279,7 @@ pub fn read_procreate<R: Read + Seek>(
         return Err(BrushImportRefusal::MemoryBudget);
     }
     let zip = LooseZip::read(input, MAX_ZIP_ENTRIES, MAX_ZIP_DIR_BYTES).map_err(|_| BrushImportRefusal::DamagedFile)?;
+    let grain_max_side = grain_side_limit(&zip);
 
     let stem = std::path::Path::new(source_name)
         .file_stem()
@@ -1219,6 +1290,7 @@ pub fn read_procreate<R: Read + Seek>(
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
+    let mut image_cache = ImageCache::new();
     let mut picture_names = PictureNames::new();
     let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut flags = ProcreateNotes::default();
@@ -1266,7 +1338,9 @@ pub fn read_procreate<R: Read + Seek>(
                 &prefix,
                 Some(&set_name),
                 source_name,
+                grain_max_side,
                 &mut assets,
+                &mut image_cache,
                 &mut picture_names,
                 &mut imported,
                 budget,
@@ -1299,7 +1373,7 @@ pub fn read_procreate<R: Read + Seek>(
         }
     } else if zip.entry_index("Brush.archive").is_some() {
         manifest.name = Some(stem.chars().take(SET_NAME_LIMIT).collect());
-        let (brush, recipe) = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut picture_names, &mut imported, budget, cancelled, &mut flags)?;
+        let (brush, recipe) = import_brush_in(&zip, input, "", None, source_name, grain_max_side, &mut assets, &mut image_cache, &mut picture_names, &mut imported, budget, cancelled, &mut flags)?;
         budget.charge_brushes(1)?;
         recipes.push(recipe);
         manifest.brushes.push(brush);
@@ -1347,6 +1421,9 @@ pub fn read_procreate<R: Read + Seek>(
     }
     if flags.downsampled {
         push_note(&mut notes, BrushImportNote::TipsScaledDown);
+    }
+    if flags.grains_capped {
+        push_note(&mut notes, BrushImportNote::ProcreateGrainsCapped);
     }
     if flags.budget_truncated {
         push_note(&mut notes, BrushImportNote::ProcreateMemoryBudgetPartial { count: manifest.brushes.len() });

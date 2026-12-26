@@ -783,6 +783,7 @@ brush-library-import-note-procreate-damaged-images = 部分筆尖或紋理影像
 brush-library-import-note-procreate-materials = 已省略用於 3D 繪畫的金屬度與粗糙度設定。
 brush-library-import-note-procreate-wet-mix = 部分濕混色設定（例如漸層）為近似效果。
 brush-library-import-note-procreate-edges = 對於會混合顏料的筆刷，濕邊與焦邊為近似效果。
+brush-library-import-note-procreate-grains-capped = 此筆刷組包含許多大尺寸紋理，已儲存為 1024 px。
 brush-library-import-note-procreate-memory-partial = 僅匯入可用記憶體能容納的前 { $count } 支筆刷。
 brush-library-import-refusal-cancelled = 已取消匯入筆刷。
 brush-library-import-refusal-memory-budget = 此筆刷檔案超出可用記憶體。

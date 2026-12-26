@@ -783,6 +783,7 @@ brush-library-import-note-procreate-damaged-images = 일부 팁이나 텍스처 
 brush-library-import-note-procreate-materials = 3D 페인팅용 메탈릭 및 거칠기 설정은 제외되었습니다.
 brush-library-import-note-procreate-wet-mix = 그레이드 등 일부 습식 혼합 설정은 근사값으로 적용됩니다.
 brush-library-import-note-procreate-edges = 물감을 섞는 브러시에서는 젖은 가장자리와 탄 가장자리가 근사값으로 적용됩니다.
+brush-library-import-note-procreate-grains-capped = 이 세트에는 큰 텍스처가 많이 포함되어 있습니다. 1024 px로 저장되었습니다.
 brush-library-import-note-procreate-memory-partial = 사용 가능한 메모리에 맞는 처음 { $count }개 브러시만 가져왔습니다.
 brush-library-import-refusal-cancelled = 브러시 가져오기를 취소했습니다.
 brush-library-import-refusal-memory-budget = 이 브러시 파일은 사용 가능한 메모리에 비해 너무 큽니다.

@@ -946,6 +946,7 @@ brush-library-import-note-procreate-damaged-images = Beberapa gambar ujung atau 
 brush-library-import-note-procreate-materials = Pengaturan metalik dan kekasaran untuk melukis 3D tidak disertakan.
 brush-library-import-note-procreate-wet-mix = Beberapa pengaturan campuran basah, seperti Grade, bersifat perkiraan.
 brush-library-import-note-procreate-edges = Tepi basah dan terbakar bersifat perkiraan pada kuas yang mencampur cat.
+brush-library-import-note-procreate-grains-capped = Set ini memiliki banyak tekstur besar. Semuanya disimpan pada 1024 px.
 brush-library-import-note-procreate-memory-partial = Hanya { $count } kuas pertama yang muat di memori tersedia dan diimpor.
 brush-library-import-refusal-cancelled = Impor kuas dibatalkan.
 brush-library-import-refusal-memory-budget = File kuas ini terlalu besar untuk memori yang tersedia.

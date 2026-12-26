@@ -783,6 +783,7 @@ brush-library-import-note-procreate-damaged-images = Không thể đọc một s
 brush-library-import-note-procreate-materials = Các thiết lập kim loại và độ nhám cho vẽ 3D đã được bỏ qua.
 brush-library-import-note-procreate-wet-mix = Một số thiết lập hòa màu ướt, như Grade, là giá trị gần đúng.
 brush-library-import-note-procreate-edges = Mép ướt và mép cháy là giá trị gần đúng trên các cọ hòa màu.
+brush-library-import-note-procreate-grains-capped = Bộ này có nhiều kết cấu lớn. Chúng đã được lưu ở kích thước 1024 px.
 brush-library-import-note-procreate-memory-partial = Chỉ { $count } cọ đầu tiên vừa với bộ nhớ khả dụng được nhập.
 brush-library-import-refusal-cancelled = Đã hủy nhập cọ.
 brush-library-import-refusal-memory-budget = Tệp cọ này quá lớn so với bộ nhớ khả dụng.

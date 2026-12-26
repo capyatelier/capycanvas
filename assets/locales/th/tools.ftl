@@ -782,6 +782,7 @@ brush-library-import-note-procreate-damaged-images = อ่านภาพปล
 brush-library-import-note-procreate-materials = เว้นการตั้งค่าเมทัลลิกและความหยาบสำหรับการวาด 3 มิติไว้
 brush-library-import-note-procreate-wet-mix = การตั้งค่าผสมสีเปียกบางอย่าง เช่น Grade เป็นค่าโดยประมาณ
 brush-library-import-note-procreate-edges = ขอบเปียกและขอบไหม้เป็นค่าโดยประมาณสำหรับแปรงที่ผสมสี
+brush-library-import-note-procreate-grains-capped = ชุดนี้มีพื้นผิวขนาดใหญ่จำนวนมาก จึงบันทึกไว้ที่ 1024 px
 brush-library-import-note-procreate-memory-partial = นำเข้าเฉพาะแปรง { $count } อันแรกที่พอดีกับหน่วยความจำที่มีอยู่
 brush-library-import-refusal-cancelled = ยกเลิกการนำเข้าแปรงแล้ว
 brush-library-import-refusal-memory-budget = ไฟล์แปรงนี้ใหญ่เกินไปสำหรับหน่วยความจำที่มีอยู่

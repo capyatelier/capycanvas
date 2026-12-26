@@ -807,6 +807,7 @@ brush-library-import-note-procreate-damaged-images = Bazı uç veya doku görsel
 brush-library-import-note-procreate-materials = 3B boyama için metalik ve pürüzlülük ayarları dışarıda bırakıldı.
 brush-library-import-note-procreate-wet-mix = Grade gibi bazı ıslak karışım ayarları yaklaşık olarak aktarıldı.
 brush-library-import-note-procreate-edges = Boya karıştıran fırçalarda ıslak ve yanık kenarlar yaklaşıktır.
+brush-library-import-note-procreate-grains-capped = Bu sette çok sayıda büyük doku var. 1024 px olarak kaydedildiler.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Yalnızca ilk fırça kullanılabilir belleğe sığdı ve içe aktarıldı.
    *[other] Yalnızca ilk { $count } fırça kullanılabilir belleğe sığdı ve içe aktarıldı.
