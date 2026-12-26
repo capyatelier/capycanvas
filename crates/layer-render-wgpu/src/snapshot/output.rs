@@ -108,9 +108,37 @@ impl OutputSource<'_> {
         options: layer_core::color::OutputEncoding,
         matte: Option<[f32; 3]>,
     ) -> Result<layer_color::OutputStatistics, String> {
+        self.write_png_checked(output, target, options, matte, None)
+    }
+    pub fn write_visible_png(
+        &mut self,
+        output: impl std::io::Write,
+        target: &SourceInterpretation,
+        options: layer_core::color::OutputEncoding,
+        matte: Option<[f32; 3]>,
+    ) -> Result<bool, String> {
+        let mut visible = target.channels != SourceChannels::Rgba
+            || target.depth != layer_core::color::SampleDepth::U8;
+        self.write_png_checked(output, target, options, matte, Some(&mut visible))?;
+        Ok(visible)
+    }
+    fn write_png_checked(
+        &mut self,
+        output: impl std::io::Write,
+        target: &SourceInterpretation,
+        options: layer_core::color::OutputEncoding,
+        matte: Option<[f32; 3]>,
+        mut visible: Option<&mut bool>,
+    ) -> Result<layer_color::OutputStatistics, String> {
         let metadata = self.metadata.clone();
         self.write_rows(target, options, matte, |extent, target, row| {
-            layer_color::photo::write_png_rows(output, extent, target, &metadata, row)
+            layer_color::photo::write_png_rows(output, extent, target, &metadata, |y, buf| {
+                row(y, buf)?;
+                if let Some(has_pixels) = visible.as_deref_mut() && !*has_pixels {
+                    *has_pixels = buf.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+                }
+                Ok(())
+            })
         })
     }
     pub fn write_tiff(
@@ -323,35 +351,8 @@ impl SnapshotRenderer {
     pub fn output_resolution(&self) -> Option<layer_core::ImageResolution> {
         self.output_metadata.resolution
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn render_scoped_png(
-        &self,
-        scene: Arc<SceneSnapshot>,
-        scope: SceneScope,
-        extent: [u32; 2],
-    ) -> Result<Option<Vec<u8>>, String> {
-        let gpu = self.renderer.snapshot_gpu();
-        let mut scoped = gpu.capture_scene(scene, scope, self.control.clone()).map_err(|e| e.to_string())?;
-        scoped.set_output_extent(extent)?;
-        let target = SourceInterpretation {
-            channels: SourceChannels::Rgba,
-            depth: layer_core::color::SampleDepth::U8,
-            profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
-            profile_assumed: false,
-        };
-        let mut has_pixels = false;
-        let mut png = std::io::Cursor::new(Vec::new());
-        let metadata = scoped.output_metadata.clone();
-        scoped.output().write_rows(&target, layer_core::color::OutputEncoding::default(), None, |extent, target, row| {
-            layer_color::photo::write_png_rows(&mut png, extent, target, &metadata, |y, buf| {
-                row(y, buf)?;
-                if !has_pixels && buf.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
-                    has_pixels = true;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(has_pixels.then(|| png.into_inner()))
+    pub fn gpu(&self) -> SnapshotGpu {
+        self.renderer.snapshot_gpu()
     }
     fn scoped_capture(
         &self,

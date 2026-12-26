@@ -1,12 +1,29 @@
+use layer_color::photo::{DeliveryMetadata, ExportMetadata, MetadataKeep};
 use layer_core::authored::vector::{Cap, FillRule, Join, PaintEntry, PathGeometry, PathItem, Stroke, VectorObject};
 use layer_core::authored::{OccurrenceContent, OccurrenceHandle, SceneIndex, SceneScope, SceneSnapshot, SceneView};
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::{BlendSpace, EffectKind, ImageResolution, LayerBlend, ResolutionUnit};
 use layer_render_wgpu::snapshot::SnapshotRenderer;
-use layer_ui::{ExportBackground, ExportRecipe};
+use layer_ui::{ExportBackground, ExportRecipe, ExportResolution};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Arc;
+
+pub(crate) fn embedded_png_recipe() -> ExportRecipe {
+    ExportRecipe {
+        resolution: ExportResolution::Omit,
+        metadata: ExportMetadata { keep: MetadataKeep::None, remove_location: true },
+        ..ExportRecipe::web_share()
+    }
+}
+
+pub(crate) fn embedded_png_metadata() -> DeliveryMetadata {
+    DeliveryMetadata {
+        resolution: None,
+        photo: Default::default(),
+        policy: embedded_png_recipe().metadata,
+    }
+}
 
 const STROKE_OUTLINE_TOLERANCE: f64 = 0.25;
 
@@ -296,9 +313,17 @@ fn emit_raster_image(
     } else {
         base.clone()
     };
-    let Some(png) = renderer.render_scoped_png(scoped_scene, SceneScope::Members(members.into()), out_extent)? else {
+    let mut scoped = renderer
+        .gpu()
+        .capture_scene(scoped_scene, SceneScope::Members(members.into()), renderer.control())
+        .map_err(|e| e.to_string())?;
+    scoped.set_output_extent(out_extent)?;
+    scoped.set_output_metadata(embedded_png_metadata())?;
+    let embed = embedded_png_recipe();
+    let mut png = Vec::new();
+    if !scoped.output().write_visible_png(&mut png, &embed.interpretation(), embed.encoding, embed.background.matte())? {
         return Ok(());
-    };
+    }
     let encoded = crate::base64::encode(&png);
     let _ = write!(out, "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
     if opacity < 0.9999 {
@@ -833,5 +858,93 @@ mod tests {
         let svg = export_svg(&mut host);
         assert!(svg.contains("<path "), "vector path exported:\n{svg}");
         assert!(!svg.contains("<image "), "empty paint layers must not emit embedded PNGs:\n{svg}");
+    }
+
+    fn embedded_pngs(svg: &str) -> Vec<Vec<u8>> {
+        fn collect(group: &resvg::usvg::Group, out: &mut Vec<Vec<u8>>) {
+            for node in group.children() {
+                match node {
+                    resvg::usvg::Node::Image(img) if img.is_visible() => {
+                        if let resvg::usvg::ImageKind::PNG(data) = img.kind() {
+                            out.push(data.as_ref().clone());
+                        }
+                    }
+                    resvg::usvg::Node::Group(sub) => collect(sub, out),
+                    _ => {}
+                }
+            }
+        }
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("SVG parses");
+        let mut out = Vec::new();
+        collect(tree.root(), &mut out);
+        out
+    }
+
+    fn png_chunk_types(png: &[u8]) -> Vec<[u8; 4]> {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let mut rest = &png[8..];
+        let mut types = Vec::new();
+        while rest.len() >= 12 {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = rest[4..8].try_into().unwrap();
+            types.push(kind);
+            rest = &rest[12 + len..];
+        }
+        types
+    }
+
+    fn minimal_artist_exif(artist: &str) -> Vec<u8> {
+        let mut value = artist.as_bytes().to_vec();
+        value.push(0);
+        let mut block = Vec::new();
+        block.extend_from_slice(b"II");
+        block.extend_from_slice(&42u16.to_le_bytes());
+        block.extend_from_slice(&8u32.to_le_bytes());
+        block.extend_from_slice(&1u16.to_le_bytes());
+        block.extend_from_slice(&0x013Bu16.to_le_bytes());
+        block.extend_from_slice(&2u16.to_le_bytes());
+        block.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        block.extend_from_slice(&26u32.to_le_bytes());
+        block.extend_from_slice(&0u32.to_le_bytes());
+        block.extend_from_slice(&value);
+        block
+    }
+
+    #[test]
+    fn svg_embedded_images_omit_photo_metadata_and_print_density() {
+        let mut document = Document::new(
+            layer_core::authored::PortableId::random(),
+            32,
+            32,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut document).resolution = Some(ImageResolution::ppi(300));
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator><rdf:Seq><rdf:li>Private Artist</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"#.to_vec();
+        document.artwork.metadata = Arc::new(layer_core::PhotoMetadata {
+            exif: Some(minimal_artist_exif("Private Artist").into()),
+            xmp: Some(xmp.into()),
+            iptc: None,
+        });
+        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+        *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [32, 32], layer_ui::Platform::Mac).unwrap();
+        host.session.import_layer_source("Painted", banded_source([32, 32], &[[40, 120, 220, 255]])).unwrap();
+
+        let svg = export_svg(&mut host);
+        let pngs = embedded_pngs(&svg);
+        assert!(!pngs.is_empty(), "expected embedded PNG in SVG:\n{svg}");
+        for png in pngs {
+            let chunks = png_chunk_types(&png);
+            for forbidden in [b"eXIf", b"iTXt", b"tEXt", b"zTXt", b"pHYs"] {
+                assert!(
+                    !chunks.contains(forbidden),
+                    "embedded PNG must not contain {:?}, found chunks: {:?}",
+                    std::str::from_utf8(forbidden).unwrap(),
+                    chunks.iter().map(|c| std::str::from_utf8(c).unwrap_or("?")).collect::<Vec<_>>()
+                );
+            }
+            let decoded = layer_color::photo::read_photo(Cursor::new(&png), layer_ui::photo_decode_limits()).unwrap();
+            assert_eq!(decoded.resolution, None);
+        }
     }
 }
