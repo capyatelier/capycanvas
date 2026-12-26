@@ -154,61 +154,73 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
     off_one.set(2, true);
     let mut off_two = PerspectiveOff::EMPTY;
     off_two.set(1, true);
-    let sq_none = Perspective::DEFAULT_SQUARES;
     let cases = [
         (
-            Perspective { place, points: PerspectivePoints::One { depth: 42.5 }, eye: None, off: off_one, grid: None, squares: sq_none },
+            Perspective { off: off_one, ..Perspective::new(place, PerspectivePoints::One { depth: 42.5 }) },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"one","depth":42.5,"off":["depth","upright"]}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::One { depth: 42.5 }, eye: Some(1200.), off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective { eye: Some(1200.), ..Perspective::new(place, PerspectivePoints::One { depth: 42.5 }) },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"one","depth":42.5,"eye":1200.0}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Two { left: Some(-300.), right: None }, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective::new(place, PerspectivePoints::Two { left: Some(-300.), right: None }),
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-300.0}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Two { left: Some(-300.), right: None }, eye: Some(950.), off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective { eye: Some(950.), ..Perspective::new(place, PerspectivePoints::Two { left: Some(-300.), right: None }) },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-300.0,"eye":950.0}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Three { left: None, right: Some(260.), upright: Some(Point { x: 0., y: 640. }) }, eye: Some(800.), off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective { eye: Some(800.), ..Perspective::new(place, PerspectivePoints::Three { left: None, right: Some(260.), upright: Some(Point { x: 0., y: 640. }) }) },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"three","right":260.0,"upright":[0.0,640.0],"eye":800.0}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: Some(Point { x: 0., y: 640. }) }, eye: None, off: off_two, grid: None, squares: sq_none },
+            Perspective { off: off_two, ..Perspective::new(place, PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: Some(Point { x: 0., y: 640. }) }) },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"three","left":-240.0,"right":260.0,"upright":[0.0,640.0],"off":["right"]}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: None }, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective::new(place, PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: None }),
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"three","left":-240.0,"right":260.0}}]),
         ),
         (
-            Perspective { place, points: PerspectivePoints::Isometric, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: sq_none },
+            Perspective::new(place, PerspectivePoints::Isometric),
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"isometric"}}]),
         ),
         (
             Perspective {
-                place,
-                points: PerspectivePoints::Two { left: Some(-240.), right: Some(260.) },
-                eye: None,
-                off: PerspectiveOff::EMPTY,
                 grid: Some(crate::PerspectiveGrid { face: crate::PerspectiveFace::Floor, corner: Point { x: 10., y: 120. }, size: 48., snap: true }),
                 squares: [1.5, 1., 0.75],
+                ..Perspective::new(place, PerspectivePoints::Two { left: Some(-240.), right: Some(260.) })
             },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-240.0,"right":260.0,"grid":{"face":"floor","corner":[10.0,120.0],"size":48.0,"snap":true},"squares":{"floor":1.5,"right":0.75}}}]),
         ),
         (
             Perspective {
-                place,
-                points: PerspectivePoints::Two { left: Some(50.), right: Some(250.) },
-                eye: None,
-                off: PerspectiveOff::EMPTY,
-                grid: None,
                 squares: [1., 1.25, 1.],
+                ..Perspective::new(place, PerspectivePoints::Two { left: Some(50.), right: Some(250.) })
             },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":50.0,"right":250.0,"squares":{"left":1.25}}}]),
+        ),
+        (
+            {
+                let mut off_extra = PerspectiveOff::EMPTY;
+                off_extra.set(5, true);
+                let mut locked = PerspectiveOff::EMPTY;
+                locked.set(0, true);
+                locked.set(3, true);
+                let mut lines = [None; crate::MAX_PERSPECTIVE_LINES];
+                lines[0] = Some(crate::PerspectiveLine { slot: 0, through: Point { x: 10., y: 20. } });
+                lines[1] = Some(crate::PerspectiveLine { slot: 3, through: Point { x: 30., y: -40. } });
+                Perspective {
+                    off: off_extra,
+                    extra: [Some(Point { x: -240., y: -180. }), None, Some(Point { x: 260., y: -120. })],
+                    locked,
+                    lines,
+                    ..Perspective::new(place, PerspectivePoints::Two { left: Some(-240.), right: Some(260.) })
+                }
+            },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-240.0,"right":260.0,"off":["point_6"],"extra":[{"number":4,"point":[-240.0,-180.0]},{"number":6,"point":[260.0,-120.0]}],"locked":["left","point_4"],"lines":[{"point":"left","through":[10.0,20.0]},{"point":"point_4","through":[30.0,-40.0]}]}}]),
         ),
     ];
     for (perspective, expected) in cases {
@@ -229,6 +241,12 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"isometric","eye":1000.0}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two"}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two","left":-10.0,"upright":[0.0,20.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two","left":-10.0,"extra":[{"number":7,"point":[1.0,2.0]}]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"locked":["across"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"locked":["point_4"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"off":["point_5"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"lines":[{"point":"point_4","through":[10.0,20.0]}]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"lines":vec![json!({"point":"depth","through":[10.0,20.0]}); 13]}}]),
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0]}}]),
     ];
     for future in unknown_members {
@@ -247,6 +265,8 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"grid":{"face":"floor","corner":[0.0,10.0],"size":-12.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"squares":{"floor":0.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"squares":{"left":-1.0}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"extra":[{"number":4,"point":[1.0,2.0]},{"number":4,"point":[3.0,4.0]}]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"locked":["depth","depth"]}}]),
     ];
     for bad in invalid {
         let outcome = open(backing(guides(bad.clone())), Default::default(), &AtomicBool::new(false)).unwrap();

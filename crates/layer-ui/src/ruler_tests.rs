@@ -1490,6 +1490,7 @@ fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_se
         ("3 points".into(), Some(false)),
         ("Isometric".into(), Some(false)),
         ("Match picture".into(), None),
+        ("Add point".into(), None),
     ]);
 
     let horizon_y = selected_perspective(&s).origin().y;
@@ -1693,14 +1694,10 @@ fn perspective_direct_manipulation_dragging_edges_rest_and_away_arrows() {
 
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
     let page = s.page_size();
-    let two_in_view = layer_core::Perspective {
-        place: layer_core::Affine::translation(mid),
-        points: layer_core::PerspectivePoints::Two { left: Some(-page.x * 0.25), right: Some(page.x * 0.25) },
-        eye: None,
-        off: Default::default(),
-        grid: None,
-        squares: layer_core::Perspective::DEFAULT_SQUARES,
-    };
+    let two_in_view = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-page.x * 0.25), right: Some(page.x * 0.25) },
+    );
     let id = s.selected_ruler().unwrap().id;
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two_in_view))).unwrap();
     let [layer_core::PerspectiveTarget::Point(left_pt), layer_core::PerspectiveTarget::Point(right_pt), _] = selected_perspective(&s).targets() else { panic!() };
@@ -1735,14 +1732,10 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::ThreePoint } }).unwrap();
     let mid = page_middle(&s);
     let id = s.selected_ruler().unwrap().id;
-    let tilted = layer_core::Perspective {
-        place: layer_core::Affine::around(Point::default(), [1., 1.], 12f32.to_radians(), Point { x: mid.x, y: mid.y - 260. }),
-        points: layer_core::PerspectivePoints::Three { left: Some(-2400.), right: Some(2400.), upright: Some(Point { x: 0., y: 2400. }) },
-        eye: None,
-        off: Default::default(),
-        grid: None,
-        squares: layer_core::Perspective::DEFAULT_SQUARES,
-    };
+    let tilted = layer_core::Perspective::new(
+        layer_core::Affine::around(Point::default(), [1., 1.], 12f32.to_radians(), Point { x: mid.x, y: mid.y - 260. }),
+        layer_core::PerspectivePoints::Three { left: Some(-2400.), right: Some(2400.), upright: Some(Point { x: 0., y: 2400. }) },
+    );
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(tilted))).unwrap();
 
     let view = s.logical_work_area();
@@ -1768,14 +1761,10 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
         }
     }
 
-    let offscreen_horizon = layer_core::Perspective {
-        place: layer_core::Affine::translation(Point { x: mid.x, y: -5000. }),
-        points: layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
-        eye: None,
-        off: Default::default(),
-        grid: None,
-        squares: layer_core::Perspective::DEFAULT_SQUARES,
-    };
+    let offscreen_horizon = layer_core::Perspective::new(
+        layer_core::Affine::translation(Point { x: mid.x, y: -5000. }),
+        layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
+    );
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(offscreen_horizon))).unwrap();
     let fallback_marks = s.perspective_away_marks(offscreen_horizon);
     assert_eq!(fallback_marks.len(), 2, "side arrows still appear via fallback when horizon is out of view");
@@ -3363,14 +3352,10 @@ fn perspective_grid_mark_square_prompt_overlay_face_1_1_reset_and_match_carry() 
     let mut s = page_session();
     setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
     let ruler_id = s.selected_ruler().unwrap().id;
-    let no_cam = layer_core::Perspective {
-        place: layer_core::Affine::translation(page_middle(&s)),
-        points: layer_core::PerspectivePoints::Two { left: Some(50.), right: Some(250.) },
-        eye: None,
-        off: Default::default(),
-        grid: None,
-        squares: layer_core::Perspective::DEFAULT_SQUARES,
-    }.with_grid_face(Some(layer_core::PerspectiveFace::Floor), s.page_size());
+    let no_cam = layer_core::Perspective::new(
+        layer_core::Affine::translation(page_middle(&s)),
+        layer_core::PerspectivePoints::Two { left: Some(50.), right: Some(250.) },
+    ).with_grid_face(Some(layer_core::PerspectiveFace::Floor), s.page_size());
     s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(no_cam))).unwrap();
     s.refresh_tools();
     assert!(s.selected_ruler().unwrap().geometry.perspective().unwrap().camera(s.page_size().x).is_none());
@@ -3635,4 +3620,583 @@ fn perspective_grid_snap_strokes_zero_hook_tap_rechoose_shapes_selections_line_p
         let flat = inv.map(Point { x: anchor.point()[0] as f32, y: anchor.point()[1] as f32 }).unwrap();
         assert!(is_grid_coord(flat.x) && is_grid_coord(flat.y), "straight Path anchors snap to grid crossings: {flat:?}");
     }
+}
+
+#[test]
+fn perspective_extra_points_add_snap_match_delete_and_stroke() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let id = s.selected_ruler().unwrap().id;
+    let mid = page_middle(&s);
+    let two = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-200.), right: Some(200.) },
+    );
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two))).unwrap();
+    s.refresh_tools();
+    let unit = s.ruler_unit();
+
+    let points_menu = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_choice_menu(bar.context, CanvasBarMenu::Perspective.id()).unwrap().sections.concat()
+    };
+    let add_item = points_menu(&s).into_iter().find(|i| i.label == "Add point").unwrap();
+    assert!(add_item.enabled);
+    let undo0 = s.engine.undo_len();
+    s.dispatch(add_item.action.unwrap()).unwrap();
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    assert_eq!(bar.context.kind, CanvasBarKind::Picker);
+    assert_eq!(bar.label.as_deref(), Some("Tap where the point goes"));
+    assert_eq!(bar.completion.len(), 1);
+    assert!(s.state.settings_bar.is_none());
+
+    key(&mut s, "escape", true, false, false);
+    assert!(s.rulers.prompt.is_none() && s.engine.undo_len() == undo0);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).unwrap();
+    invoke(&mut s, CommandId::Brush);
+    assert!(s.rulers.prompt.is_none() && s.engine.undo_len() == undo0, "changing tool cancels Add point without Undo");
+    pick_ruler(&mut s, RulerKind::Perspective);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).unwrap();
+    let layer_core::PerspectiveTarget::Point(left_pt) = selected_perspective(&s).targets()[0] else { panic!() };
+    let near_up = [left_pt.x + 4. * unit, left_pt.y - 180.];
+    guide_pen(&mut s, 1, PenPhase::Down, near_up);
+    guide_pen(&mut s, 2, PenPhase::Move, near_up);
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    assert!(segs.iter().any(|seg| seg.marker == 2.), "preview shows handle under pen");
+    guide_pen(&mut s, 3, PenPhase::Up, near_up);
+    assert!(s.rulers.prompt.is_none());
+    assert_eq!(s.engine.undo_len(), undo0 + 1, "Add point lands in one Undo step");
+    let layer_core::PerspectiveTarget::Point(p4) = selected_perspective(&s).target(3).unwrap() else { panic!() };
+    assert!((p4.x - left_pt.x).abs() < 0.5 && (p4.y - (left_pt.y - 180.)).abs() < 0.5, "extra point catches upright through Left");
+
+    let edge_items = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-edge-sets", .. })).unwrap() {
+        ToolOption::Choice { items, .. } => items.iter().map(|i| (i.label.to_string(), i.selected)).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    let dir_items = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Checklist { id: "perspective-directions", .. })).unwrap() {
+        ToolOption::Checklist { items, .. } => items.iter().map(|i| (i.label.to_string(), i.selected)).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    assert!(edge_items(&s).iter().any(|(l, sel)| l == "Point 4" && *sel), "Point 4 is chosen under Edge sets after adding");
+    assert!(dir_items(&s).iter().any(|(l, sel)| l == "Point 4" && *sel));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    let target_p4 = Point { x: left_pt.x + 120., y: left_pt.y - 160. };
+    guide_drag(&mut s, &[[target_p4.x - 100., target_p4.y + 100.], [target_p4.x - 40., target_p4.y + 40.]]);
+    guide_drag(&mut s, &[[target_p4.x + 100., target_p4.y + 100.], [target_p4.x + 40., target_p4.y + 40.]]);
+    invoke(&mut s, CommandId::ApplyTransform);
+    let layer_core::PerspectiveTarget::Point(matched_p4) = selected_perspective(&s).target(3).unwrap() else { panic!() };
+    assert!(matched_p4.distance(target_p4) < 2., "Match picture sets Point 4 from two edges");
+    assert_eq!(selected_perspective(&s).targets()[0], layer_core::PerspectiveTarget::Point(left_pt), "Left stays untouched");
+
+    for at in [[mid.x + 80., mid.y - 170.], [mid.x + 220., mid.y - 150.]] {
+        s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).unwrap();
+        guide_pen(&mut s, 10, PenPhase::Down, at);
+        guide_pen(&mut s, 11, PenPhase::Up, at);
+    }
+    assert!(!points_menu(&s).into_iter().find(|i| i.label == "Add point").unwrap().enabled, "Add point dims at 3 extra points");
+    assert!(s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).is_err());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 4 } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleLockPoint { slot: 4 } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartAddLine { slot: 4 } }).unwrap();
+    guide_pen(&mut s, 12, PenPhase::Down, [mid.x, mid.y + 80.]);
+    guide_pen(&mut s, 13, PenPhase::Up, [mid.x, mid.y + 80.]);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: 3 } }).unwrap();
+    let after = selected_perspective(&s);
+    assert!(after.extra[0].is_none() && after.extra[1].is_some() && after.extra[2].is_some());
+    assert!(after.off.contains(4) && after.locked.contains(4) && after.line_count() == 1, "deleting Point 4 leaves Point 5 off, lock and line alone");
+    assert_eq!(dir_items(&s).into_iter().map(|(l, _)| l).collect::<Vec<_>>(), ["Left", "Right", "Upright", "Point 5", "Point 6"]);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartAddPoint }).unwrap();
+    let roof = [mid.x, mid.y - 220.];
+    guide_pen(&mut s, 14, PenPhase::Down, roof);
+    guide_pen(&mut s, 15, PenPhase::Up, roof);
+    let p4_pos = match selected_perspective(&s).target(3).unwrap() { layer_core::PerspectiveTarget::Point(p) => p, _ => panic!() };
+    let grid_labels: Vec<_> = match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-grid", .. })).unwrap() {
+        ToolOption::Choice { items, .. } => items.iter().map(|i| i.label.to_string()).collect(),
+        _ => unreachable!(),
+    };
+    assert_eq!(grid_labels, ["Off", "Floor", "Left wall", "Right wall"], "extra points never become a face");
+
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    for step in 0..4 { s.frame(10_000_000 + step * 16_000_000, 10_000_000 + step * 16_000_000).unwrap(); }
+    s.engine.backend_mut().recorded_dabs.clear();
+    let stroke_start = Point { x: mid.x + 140., y: mid.y + 140. };
+    let dir4 = layer_core::Perspective::target_direction(layer_core::PerspectiveTarget::Point(p4_pos), stroke_start).unwrap();
+    let stroke_end = Point { x: stroke_start.x + dir4.x * 120., y: stroke_start.y + dir4.y * 120. };
+    let t0 = 500_000_000u64;
+    let pen_at = |s: &UiSession<Recorder>, seq, phase, pt: Point, t| {
+        let mut e = event(s, seq, phase, 0.7);
+        e.timestamp_ns = t;
+        e.surface_position = on_surface(s, pt);
+        e
+    };
+    s.pen(pen_at(&s, 20, PenPhase::Down, stroke_start, t0));
+    s.pen(pen_at(&s, 21, PenPhase::Move, stroke_end, t0 + 20_000_000));
+    s.pen(pen_at(&s, 22, PenPhase::Up, stroke_end, t0 + 40_000_000));
+    for step in 0..8 { s.frame(t0 + 50_000_000 + step * 16_000_000, t0 + 50_000_000 + step * 16_000_000).unwrap(); }
+    let dabs = &s.engine.backend().recorded_dabs;
+    assert!(!dabs.is_empty());
+    for dab in dabs {
+        let perp = ((dab.center.x - stroke_start.x) * dir4.y - (dab.center.y - stroke_start.y) * dir4.x).abs();
+        assert!(perp < 1.5, "brush stroke follows Point 4 (perp={perp})");
+    }
+
+    layer(&mut s, LayerAction::NewVector);
+    let vlayer = s.engine.document().working.occurrence.unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline } } }).unwrap();
+    guide_drag(&mut s, &[[stroke_start.x, stroke_start.y], [stroke_end.x + 2., stroke_end.y - 2.]]);
+    let line_path = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().last().unwrap().1.clone();
+    let end_a = line_path.geometry.subpaths()[0].anchors().nth(1).unwrap().point();
+    let line_perp = ((end_a[0] as f32 - stroke_start.x) * dir4.y - (end_a[1] as f32 - stroke_start.y) * dir4.x).abs();
+    assert!(line_perp < 1., "Line tool snaps to Point 4 (perp={line_perp})");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+    guide_drag(&mut s, &[[stroke_start.x, stroke_start.y], [stroke_start.x, stroke_start.y]]);
+    guide_drag(&mut s, &[[stroke_end.x + 2., stroke_end.y - 2.], [stroke_end.x + 2., stroke_end.y - 2.]]);
+    invoke(&mut s, CommandId::FinishPath);
+    let path_item = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().last().unwrap().1.clone();
+    let path_end = path_item.geometry.subpaths()[0].anchors().nth(1).unwrap().point();
+    let path_perp = ((path_end[0] as f32 - stroke_start.x) * dir4.y - (path_end[1] as f32 - stroke_start.y) * dir4.x).abs();
+    assert!(path_perp < 1., "Path tool snaps to Point 4 (perp={path_perp})");
+}
+
+#[test]
+fn perspective_point_locks_block_moves_dim_controls_and_follow_horizon() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    let more_items = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_more_raw_sections(bar.context).concat()
+    };
+    let points_menu = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_choice_menu(bar.context, CanvasBarMenu::Perspective.id()).unwrap().sections.concat()
+    };
+
+    let layer_core::PerspectiveTarget::Point(depth_pt) = selected_perspective(&s).targets()[0] else { panic!() };
+    guide_drag(&mut s, &[[depth_pt.x, depth_pt.y], [depth_pt.x, depth_pt.y]]);
+    assert_eq!(s.rulers.edge_target, Some(0), "1-point single point stays chosen on tap");
+    let more1 = more_items(&s);
+    assert!(more1.iter().all(|i| i.label != "Delete point"), "1-point Depth cannot be deleted");
+    let lock1 = more1.iter().find(|i| i.label == "Lock point").unwrap();
+    assert_eq!(lock1.selected, Some(false));
+    assert!(more1.iter().any(|i| i.label == "Add line" && i.enabled));
+
+    let undo0 = s.engine.undo_len();
+    s.dispatch(lock1.action.clone().unwrap()).unwrap();
+    assert_eq!(s.engine.undo_len(), undo0 + 1, "Lock point is one Undo step");
+    assert_eq!(more_items(&s).iter().find(|i| i.label == "Lock point").unwrap().selected, Some(true));
+    assert!(!points_menu(&s).into_iter().find(|i| i.label == "Match picture").unwrap().enabled, "1-point Match picture dims when Depth is locked");
+    assert!(s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).is_err());
+    let before1 = selected_perspective(&s);
+    guide_drag(&mut s, &[[depth_pt.x, depth_pt.y], [depth_pt.x + 100., depth_pt.y + 40.]]);
+    assert_eq!(selected_perspective(&s), before1, "dragging locked 1-point Depth does nothing");
+    assert!(!s.state.tool_settings.iter().find(|c| c.id == "ruler_lens").unwrap().details.disabled, "1-point Lens still works because it does not move Depth");
+    guide_drag(&mut s, &[[depth_pt.x, depth_pt.y], [depth_pt.x, depth_pt.y]]);
+    assert_eq!(s.rulers.edge_target, None, "tapping 1-point Depth again deselects it");
+
+    let mid = page_middle(&s);
+    let id = s.selected_ruler().unwrap().id;
+    let two = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-200.), right: Some(200.) },
+    );
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two))).unwrap();
+    s.refresh_tools();
+    let [layer_core::PerspectiveTarget::Point(left_pt), layer_core::PerspectiveTarget::Point(right_pt), _] = selected_perspective(&s).targets() else { panic!() };
+    guide_drag(&mut s, &[[left_pt.x, left_pt.y], [left_pt.x, left_pt.y]]);
+    let more2 = more_items(&s);
+    assert!(more2.iter().any(|i| i.label == "Delete point") && more2.iter().any(|i| i.label == "Lock point") && more2.iter().any(|i| i.label == "Add line"));
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleLockPoint { slot: 0 } }).unwrap();
+    let locked2 = selected_perspective(&s);
+
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    let map = s.document_to_logical();
+    let left_log = map(left_pt);
+    let left_dot = segs.iter().find(|seg| seg.marker == 2. && ((seg.from[0] + seg.to[0]) * 0.5 - left_log[0]).abs() < 1.).unwrap();
+    assert!(((left_dot.to[0] - left_dot.from[0]) - 4.).abs() < 0.1, "locked point draws as a 4px dot instead of an 8px square");
+
+    assert!(s.state.tool_settings.iter().find(|c| c.id == "ruler_lens").unwrap().details.disabled, "Lens dims when Left is locked");
+    assert!(s.state.tool_settings.iter().find(|c| c.id == "ruler_turn").unwrap().details.disabled, "Turn dims when Left is locked");
+    assert!(s.set_ruler_control("ruler_lens", 35., true).is_err());
+    assert!(s.set_ruler_control("ruler_turn", 0.5, true).is_err());
+    assert!(!more_items(&s).iter().find(|i| i.label == "Station point").unwrap().enabled, "Station point dims when Left is locked");
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleStationPoint }).unwrap();
+    assert!(s.station_mark().is_none(), "station point handle stays hidden when it would move a locked point");
+    assert!(!points_menu(&s).into_iter().find(|i| i.label == "Match picture").unwrap().enabled, "Match picture dims for locked Left");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: None } }).unwrap();
+    assert!(!points_menu(&s).into_iter().find(|i| i.label == "Match picture").unwrap().enabled, "full Match picture dims under Nearest when Left is locked");
+    guide_drag(&mut s, &[[left_pt.x, left_pt.y], [left_pt.x - 80., left_pt.y]]);
+    assert_eq!(selected_perspective(&s), locked2, "dragging locked Left does not move it");
+
+    let edge_start = [mid.x - 100., mid.y + 150.];
+    guide_drag(&mut s, &[edge_start, [edge_start[0] - 80., edge_start[1] - 40.]]);
+    assert_eq!(selected_perspective(&s).targets()[0], layer_core::PerspectiveTarget::Point(left_pt), "Nearest edge drag never moves locked Left");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: Some(1) } }).unwrap();
+    assert!(points_menu(&s).into_iter().find(|i| i.label == "Match picture").unwrap().enabled, "Match picture enables for unlocked Right");
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    let new_r = Point { x: right_pt.x + 120., y: right_pt.y - 40. };
+    guide_drag(&mut s, &[[new_r.x - 140., new_r.y + 80.], [new_r.x - 70., new_r.y + 40.]]);
+    guide_drag(&mut s, &[[new_r.x - 140., new_r.y - 40.], [new_r.x - 70., new_r.y - 20.]]);
+    invoke(&mut s, CommandId::ApplyTransform);
+    let layer_core::PerspectiveTarget::Point(kept_l) = selected_perspective(&s).targets()[0] else { panic!() };
+    assert!(kept_l.distance(left_pt) < 1.5, "matching unlocked Right keeps locked Left in place");
+
+    let mut off_view = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
+    ).toggle_lock(0);
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(off_view))).unwrap();
+    assert!(s.perspective_away_marks(off_view).iter().any(|(slot, _, _)| *slot == 0), "locked off-screen point keeps its away arrow");
+
+    guide_drag(&mut s, &[[mid.x, mid.y], [mid.x, mid.y + 60.]]);
+    assert!((selected_perspective(&s).origin().y - (mid.y + 60.)).abs() < 1., "moving horizon still moves locked points along");
+    s.set_ruler_control("ruler_angle", 0.2, true).unwrap();
+    assert!((selected_perspective(&s).shown_angle() - 0.2).abs() < 1e-2, "Angle still turns locked guide");
+    invoke(&mut s, CommandId::CenterRuler);
+    assert!(selected_perspective(&s).origin().distance(mid) < 1., "Center still moves locked guide");
+
+    off_view = selected_perspective(&s);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    for step in 0..4 { s.frame(10_000_000 + step * 16_000_000, 10_000_000 + step * 16_000_000).unwrap(); }
+    s.engine.backend_mut().recorded_dabs.clear();
+    let start = Point { x: mid.x + 80., y: mid.y + 150. };
+    let dir_l = layer_core::Perspective::target_direction(off_view.targets()[0], start).unwrap();
+    let end = Point { x: start.x + dir_l.x * 120., y: start.y + dir_l.y * 120. };
+    let t0 = 500_000_000u64;
+    let pen_at = |s: &UiSession<Recorder>, seq, phase, pt: Point, t| {
+        let mut e = event(s, seq, phase, 0.7);
+        e.timestamp_ns = t;
+        e.surface_position = on_surface(s, pt);
+        e
+    };
+    s.pen(pen_at(&s, 30, PenPhase::Down, start, t0));
+    s.pen(pen_at(&s, 31, PenPhase::Move, end, t0 + 20_000_000));
+    s.pen(pen_at(&s, 32, PenPhase::Up, end, t0 + 40_000_000));
+    for step in 0..8 { s.frame(t0 + 50_000_000 + step * 16_000_000, t0 + 50_000_000 + step * 16_000_000).unwrap(); }
+    assert!(!s.engine.backend().recorded_dabs.is_empty());
+    for dab in &s.engine.backend().recorded_dabs {
+        let perp = ((dab.center.x - start.x) * dir_l.y - (dab.center.y - start.y) * dir_l.x).abs();
+        assert!(perp < 1.5, "locked Left is still drawn toward (perp={perp})");
+    }
+}
+
+#[test]
+fn perspective_added_lines_prompt_swing_delete_stroke_and_limit() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    let mid = page_middle(&s);
+    let id = s.selected_ruler().unwrap().id;
+    let more_items = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_more_raw_sections(bar.context).concat()
+    };
+
+    guide_drag(&mut s, &[[mid.x, mid.y], [mid.x, mid.y]]);
+    let add_line = more_items(&s).into_iter().find(|i| i.label == "Add line").unwrap();
+    assert!(add_line.enabled);
+    let undo0 = s.engine.undo_len();
+    s.dispatch(add_line.action.unwrap()).unwrap();
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    assert_eq!(bar.context.kind, CanvasBarKind::Picker);
+    assert_eq!(bar.label.as_deref(), Some("Tap where the line goes"));
+    assert!(s.state.settings_bar.is_none());
+
+    key(&mut s, "escape", true, false, false);
+    assert!(s.rulers.prompt.is_none() && s.engine.undo_len() == undo0);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartAddLine { slot: 0 } }).unwrap();
+    let through = [mid.x + 120., mid.y + 120.];
+    guide_pen(&mut s, 1, PenPhase::Down, through);
+    guide_pen(&mut s, 2, PenPhase::Move, through);
+    let mut preview = Vec::new();
+    s.append_prompt_overlay(&mut preview);
+    assert_eq!(preview.len(), 1, "Add line preview draws one full ray across the page");
+    guide_pen(&mut s, 3, PenPhase::Up, through);
+    assert!(s.rulers.prompt.is_none());
+    assert_eq!(s.engine.undo_len(), undo0 + 1, "Add line commits in one Undo step");
+    assert_eq!(selected_perspective(&s).line_count(), 1);
+
+    let swing_to = [mid.x + 120., mid.y + 60.];
+    let undo_swing = s.engine.undo_len();
+    guide_drag(&mut s, &[through, swing_to]);
+    assert_eq!(s.engine.undo_len(), undo_swing + 1, "swinging a line is one Undo step");
+    let (_, dir) = selected_perspective(&s).line_ray(0).unwrap();
+    let expected = layer_core::Perspective::target_direction(layer_core::PerspectiveTarget::Point(mid), Point { x: swing_to[0], y: swing_to[1] }).unwrap();
+    assert!((dir.x * expected.y - dir.y * expected.x).abs() < 1e-3, "line swung to new angle");
+
+    let on_other_side = Point { x: mid.x - dir.x * 160., y: mid.y - dir.y * 160. };
+    let on_pos_side = Point { x: mid.x + dir.x * 160., y: mid.y + dir.y * 160. };
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    for step in 0..4 { s.frame(10_000_000 + step * 16_000_000, 10_000_000 + step * 16_000_000).unwrap(); }
+    let pen_at = |s: &UiSession<Recorder>, seq, phase, pt: Point, t| {
+        let mut e = event(s, seq, phase, 0.7);
+        e.timestamp_ns = t;
+        e.surface_position = on_surface(s, pt);
+        e
+    };
+    for (idx, start) in [on_other_side, on_pos_side].into_iter().enumerate() {
+        s.engine.backend_mut().recorded_dabs.clear();
+        let t0 = 600_000_000u64 + idx as u64 * 400_000_000;
+        let end = Point { x: start.x + dir.x * 80. - dir.y * 35., y: start.y + dir.y * 80. + dir.x * 35. };
+        s.pen(pen_at(&s, 40 + idx as u64 * 3, PenPhase::Down, start, t0));
+        s.pen(pen_at(&s, 41 + idx as u64 * 3, PenPhase::Move, end, t0 + 20_000_000));
+        s.pen(pen_at(&s, 42 + idx as u64 * 3, PenPhase::Up, end, t0 + 40_000_000));
+        for step in 0..8 { s.frame(t0 + 50_000_000 + step * 16_000_000, t0 + 50_000_000 + step * 16_000_000).unwrap(); }
+        let dabs = &s.engine.backend().recorded_dabs;
+        assert!(!dabs.is_empty());
+        for dab in dabs {
+            let perp = ((dab.center.x - mid.x) * dir.y - (dab.center.y - mid.y) * dir.x).abs();
+            assert!(perp < 1.5, "stroke on side {idx} follows added line over grid (perp={perp})");
+        }
+    }
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    guide_drag(&mut s, &[[on_pos_side.x, on_pos_side.y], [on_pos_side.x, on_pos_side.y]]);
+    assert_eq!(s.rulers.selected_line, Some(0), "tapping an added line selects it");
+    let del_line = more_items(&s).into_iter().find(|i| i.label == "Delete line").unwrap();
+    let undo_del = s.engine.undo_len();
+    s.dispatch(del_line.action.unwrap()).unwrap();
+    assert_eq!(s.engine.undo_len(), undo_del + 1);
+    assert_eq!(selected_perspective(&s).line_count(), 0);
+
+    let mut far_two = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
+    );
+    for k in 0..layer_core::MAX_PERSPECTIVE_LINES {
+        far_two = far_two.add_line(usize::from(k >= 6), Point { x: mid.x, y: mid.y + 40. + 15. * k as f32 }).unwrap();
+    }
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(far_two))).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: Some(0) } }).unwrap();
+    assert!(!more_items(&s).iter().find(|i| i.label == "Add line").unwrap().enabled, "Add line dims at 12 lines");
+    assert!(s.dispatch(UiAction::Ruler { action: RulerAction::StartAddLine { slot: 0 } }).is_err());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: 0 } }).unwrap();
+    assert_eq!(selected_perspective(&s).line_count(), 6, "deleting Left removes its 6 lines and keeps Right's 6");
+    assert!(selected_perspective(&s).lines.iter().flatten().all(|l| l.slot == 1));
+}
+
+#[test]
+fn perspective_distort_corners_catch_neighbour_lines_crossings_and_grid() {
+    let mut s = page_session();
+    let page = s.page_size();
+    let mid = page_middle(&s);
+    let mut base = layer_core::Perspective::preset(layer_core::PerspectivePreset::TwoPoint, page, None)
+        .with_grid_face(Some(layer_core::PerspectiveFace::Floor), page)
+        .with_grid_size_px(64., page.x);
+    let ruler_id = layer_core::authored::PortableId::random();
+    s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(base))).unwrap();
+    s.select_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(base)));
+    s.state.camera.zoom_to(2.).unwrap();
+    let unit = s.ruler_unit();
+    assert!((unit - 0.5).abs() < 0.05, "zoomed in so logical px != document px (unit={unit})");
+
+    let poster = [
+        Point { x: mid.x - 160., y: mid.y + 80. },
+        Point { x: mid.x + 60., y: mid.y + 80. },
+        Point { x: mid.x + 60., y: mid.y + 220. },
+        Point { x: mid.x - 160., y: mid.y + 220. },
+    ];
+    let start_distort = |s: &mut UiSession<Recorder>| {
+        let was_snap = s.operation.snapping;
+        s.operation.snapping = false;
+        invoke(s, CommandId::ScaleRotate);
+        invoke(s, CommandId::TransformDistort);
+        for (i, to) in poster.into_iter().enumerate() {
+            let from = s.operation.quad()[i];
+            s.transform_pen(event(s, 1, PenPhase::Down, 1.), from).unwrap();
+            s.transform_pen(event(s, 2, PenPhase::Move, 1.), to).unwrap();
+            s.transform_pen(event(s, 3, PenPhase::Up, 1.), to).unwrap();
+        }
+        s.operation.snapping = was_snap;
+    };
+    let same_others = |q: [Point; 4]| {
+        q[0].distance(poster[0]) < 1e-2 && q[2].distance(poster[2]) < 1e-2 && q[3].distance(poster[3]) < 1e-2
+    };
+
+    start_distort(&mut s);
+    let [n0, c1, n2, _] = poster;
+    let dir_r = layer_core::Perspective::target_direction(base.targets()[1], n0).unwrap();
+    let perp_r = Point { x: -dir_r.y, y: dir_r.x };
+    let on_n0_line = Point { x: n0.x + dir_r.x * 140., y: n0.y + dir_r.y * 140. };
+    let crossing = Point { x: n2.x, y: n0.y + dir_r.y * ((n2.x - n0.x) / dir_r.x) };
+
+    let off_4px = Point { x: crossing.x + 3. * unit, y: crossing.y - 3. * unit };
+    s.transform_pen(event(&s, 1, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 2, PenPhase::Move, 1.), off_4px).unwrap();
+    assert!(s.operation.quad()[1].distance(off_4px) < 1e-2, "TransformSnapping off leaves Distort corner unsnapped");
+    s.transform_pen(event(&s, 3, PenPhase::Up, 1.), c1).unwrap();
+
+    invoke(&mut s, CommandId::TransformSnapping);
+    assert!(s.operation.snapping);
+    let near_line = Point { x: on_n0_line.x + perp_r.x * 4. * unit, y: on_n0_line.y + perp_r.y * 4. * unit };
+    let hold_line = Point { x: on_n0_line.x + perp_r.x * 8. * unit, y: on_n0_line.y + perp_r.y * 8. * unit };
+    let free_line = Point { x: on_n0_line.x + perp_r.x * 12. * unit, y: on_n0_line.y + perp_r.y * 12. * unit };
+    s.transform_pen(event(&s, 10, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 11, PenPhase::Move, 1.), near_line).unwrap();
+    let snapped_line = s.operation.quad()[1];
+    assert!(snapped_line.distance(on_n0_line) < 0.5, "within 6 logical px catches neighbour line: {snapped_line:?} vs {on_n0_line:?}");
+    assert!(same_others(s.operation.quad()), "corners stay independent");
+
+    s.transform_pen(event(&s, 12, PenPhase::Move, 1.), hold_line).unwrap();
+    assert!(s.operation.quad()[1].distance(on_n0_line) < 0.5, "8 logical px stays held inside 10 px hysteresis");
+    s.transform_pen(event(&s, 13, PenPhase::Move, 1.), free_line).unwrap();
+    assert!(s.operation.quad()[1].distance(free_line) < 0.5, "12 logical px releases snap");
+
+    s.transform_pen(event(&s, 14, PenPhase::Move, 1.), near_line).unwrap();
+    let near_cross = Point { x: crossing.x + 3. * unit, y: crossing.y + 3. * unit };
+    s.transform_pen(event(&s, 15, PenPhase::Move, 1.), near_cross).unwrap();
+    assert!(s.operation.quad()[1].distance(crossing) < 0.5, "sliding onto crossing upgrades and snaps to crossing");
+    let hold_cross = Point { x: crossing.x + 8. * unit, y: crossing.y };
+    s.transform_pen(event(&s, 16, PenPhase::Move, 1.), hold_cross).unwrap();
+    assert!(s.operation.quad()[1].distance(crossing) < 0.5, "8 logical px holds crossing");
+    let free_cross = Point { x: crossing.x + 12. * unit, y: crossing.y };
+    s.transform_pen(event(&s, 17, PenPhase::Move, 1.), free_cross).unwrap();
+    assert!(s.operation.quad()[1].distance(free_cross) < 0.5, "12 logical px releases crossing");
+    s.transform_pen(event(&s, 18, PenPhase::Up, 1.), crossing).unwrap();
+    assert!(s.operation.quad()[1].distance(crossing) < 0.5);
+    assert!(same_others(s.operation.quad()));
+    invoke(&mut s, CommandId::CancelTransform);
+
+    base = base.move_grid_corner(Point { x: mid.x + 120., y: mid.y + 135. }, page.x, unit);
+    s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(base))).unwrap();
+    let grid_pt = base.grid_corner().unwrap();
+    let near_grid = Point { x: grid_pt.x + 3. * unit, y: grid_pt.y - 3. * unit };
+    start_distort(&mut s);
+    s.transform_pen(event(&s, 20, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 21, PenPhase::Move, 1.), near_grid).unwrap();
+    assert!(s.operation.quad()[1].distance(near_grid) < 0.5, "grid crossing ignored when Snap to grid is off");
+    s.transform_pen(event(&s, 22, PenPhase::Up, 1.), c1).unwrap();
+    invoke(&mut s, CommandId::CancelTransform);
+
+    base.grid.as_mut().unwrap().snap = true;
+    let (with_extra, _) = base.add_extra_point(Point { x: mid.x + 100., y: mid.y - 180. }).unwrap();
+    s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(with_extra))).unwrap();
+    start_distort(&mut s);
+    s.transform_pen(event(&s, 30, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 31, PenPhase::Move, 1.), near_grid).unwrap();
+    assert!(s.operation.quad()[1].distance(grid_pt) < 0.5, "Snap to grid catches visible grid crossing: {:?} vs {:?}", s.operation.quad()[1], grid_pt);
+
+    let dir4 = layer_core::Perspective::target_direction(with_extra.target(3).unwrap(), n0).unwrap();
+    let perp4 = Point { x: -dir4.y, y: dir4.x };
+    let on_p4 = Point { x: n0.x + dir4.x * 130., y: n0.y + dir4.y * 130. };
+    let near_p4 = Point { x: on_p4.x + perp4.x * 3. * unit, y: on_p4.y + perp4.y * 3. * unit };
+    s.transform_pen(event(&s, 32, PenPhase::Move, 1.), Point { x: mid.x + 250., y: mid.y + 30. }).unwrap();
+    s.transform_pen(event(&s, 33, PenPhase::Move, 1.), near_p4).unwrap();
+    assert!(s.operation.quad()[1].distance(on_p4) < 0.5, "Distort catches lines toward extra Point 4");
+    s.transform_pen(event(&s, 34, PenPhase::Up, 1.), near_p4).unwrap();
+    invoke(&mut s, CommandId::CancelTransform);
+
+    let mut near_cross_grid = with_extra.move_grid_corner(Point { x: crossing.x + 2. * unit, y: crossing.y }, page.x, unit);
+    near_cross_grid.grid.as_mut().unwrap().snap = true;
+    s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(near_cross_grid))).unwrap();
+    start_distort(&mut s);
+    let probe_both = Point { x: crossing.x + 3. * unit, y: crossing.y };
+    s.transform_pen(event(&s, 35, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 36, PenPhase::Move, 1.), probe_both).unwrap();
+    assert!(s.operation.quad()[1].distance(crossing) < 0.5, "neighbour crossing wins before a closer grid crossing");
+    s.transform_pen(event(&s, 37, PenPhase::Up, 1.), probe_both).unwrap();
+    invoke(&mut s, CommandId::CancelTransform);
+
+    let mut paused = layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(with_extra));
+    paused.paused = true;
+    s.put_ruler(paused).unwrap();
+    start_distort(&mut s);
+    s.transform_pen(event(&s, 40, PenPhase::Down, 1.), c1).unwrap();
+    s.transform_pen(event(&s, 41, PenPhase::Move, 1.), near_cross).unwrap();
+    assert!(s.operation.quad()[1].distance(near_cross) < 0.5, "paused perspective guide does not snap Distort corners");
+    s.transform_pen(event(&s, 42, PenPhase::Up, 1.), near_cross).unwrap();
+    invoke(&mut s, CommandId::CancelTransform);
+}
+
+#[test]
+fn perspective_prompt_and_match_picture_show_cross_cursor_for_mouse_and_pen() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    let cursor_for = |s: &mut UiSession<Recorder>, tool: layer_engine::ToolKind, flags: layer_engine::SampleFlags| {
+        let mut e = event(s, 1, PenPhase::Hover, 0.);
+        e.tool = tool;
+        e.flags = flags;
+        s.cursor_input(Some(e));
+        s.canvas_cursor().unwrap()
+    };
+    let pointers = [
+        (layer_engine::ToolKind::Mouse, layer_engine::SampleFlags::PRIMARY),
+        (layer_engine::ToolKind::Pen, layer_engine::SampleFlags::INDIRECT_POINTER),
+    ];
+    for (tool, flags) in pointers {
+        let normal = cursor_for(&mut s, tool, flags);
+        assert_eq!(normal.mode, CursorShape::Tool);
+        assert!(normal.segments.iter().any(|seg| seg.marker >= 7.));
+    }
+    let touch_cross = cursor_for(&mut s, layer_engine::ToolKind::Finger, layer_engine::SampleFlags::PRIMARY);
+    assert_eq!(touch_cross.mode, CursorShape::Cross);
+
+    for action in [
+        RulerAction::StartMatchPicture,
+        RulerAction::StartMarkSquare,
+        RulerAction::StartAddPoint,
+        RulerAction::StartAddLine { slot: 0 },
+    ] {
+        s.dispatch(UiAction::Ruler { action }).unwrap();
+        for (tool, flags) in pointers {
+            let placing = cursor_for(&mut s, tool, flags);
+            assert_eq!(placing.mode, CursorShape::Cross, "{action:?} {tool:?}");
+            assert_eq!(placing.segments, touch_cross.segments, "{action:?} {tool:?} draws the touch cross");
+        }
+        key(&mut s, "escape", true, false, false);
+    }
+
+    for (tool, flags) in pointers {
+        assert_eq!(cursor_for(&mut s, tool, flags).mode, CursorShape::Tool);
+    }
+}
+
+#[test]
+fn perspective_picked_point_and_line_get_their_own_more_menu_section() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let mid = page_middle(&s);
+    let id = s.selected_ruler().unwrap().id;
+    let two = layer_core::Perspective::new(
+        layer_core::Affine::translation(mid),
+        layer_core::PerspectivePoints::Two { left: Some(-200.), right: Some(200.) },
+    ).add_line(0, Point { x: mid.x, y: mid.y + 120. }).unwrap();
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two))).unwrap();
+    s.refresh_tools();
+    let sections = |s: &UiSession<Recorder>| -> Vec<Vec<String>> {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections
+            .into_iter().map(|sec| sec.into_iter().map(|i| i.label).collect()).collect()
+    };
+
+    let base = sections(&s);
+    let new_idx = base.iter().position(|sec| sec.iter().any(|l| l == "New perspective guide")).unwrap();
+    assert!(base[new_idx].iter().all(|l| !["Delete point", "Lock point", "Add line", "Delete line"].contains(&l.as_str())));
+
+    let layer_core::PerspectiveTarget::Point(left_pt) = two.targets()[0] else { panic!() };
+    guide_drag(&mut s, &[[left_pt.x, left_pt.y], [left_pt.x, left_pt.y]]);
+    let with_pt = sections(&s);
+    let pt_new = with_pt.iter().position(|sec| sec.iter().any(|l| l == "New perspective guide")).unwrap();
+    assert!(with_pt[pt_new].iter().all(|l| l != "Delete point" && l != "Lock point" && l != "Add line"));
+    assert_eq!(with_pt[pt_new + 1], ["Delete point", "Lock point", "Add line"]);
+
+    guide_drag(&mut s, &[[mid.x, mid.y + 120.], [mid.x, mid.y + 120.]]);
+    let with_line = sections(&s);
+    let line_new = with_line.iter().position(|sec| sec.iter().any(|l| l == "New perspective guide")).unwrap();
+    assert!(with_line[line_new].iter().all(|l| l != "Delete line"));
+    assert_eq!(with_line[line_new + 1], ["Delete line"]);
 }

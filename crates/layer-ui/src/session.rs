@@ -429,7 +429,7 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_simplify: Option<vector_simplify::SimplifyDraft>,
     content_bounds: image_geometry::ContentBounds,
     conversion: Option<layer_conversions::PendingConversion>,
-    rulers: rulers::RulerInteraction,
+    rulers: Box<rulers::RulerInteraction>,
     retouch: clone_source::RetouchState,
     operation: operation::Operation,
     objects: object_editing::ObjectEditing,
@@ -1311,7 +1311,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             Vec::new()
         };
+        let placing = self.rulers.prompt.is_some() || self.rulers.matching.is_some();
         let marker = match marker {
+            _ if placing => CursorShape::Cross,
             CursorShape::Tool if !painting => CursorShape::Tool,
             _ if !painting => CursorShape::Cross,
             CursorShape::None if dabs.is_empty() && !screen => CursorShape::Sight,

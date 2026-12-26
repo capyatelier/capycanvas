@@ -40,8 +40,22 @@ pub(super) fn perspective_point_reach(reach: f32) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PerspectivePrompt {
-    MarkSquare { guide: PortableId, drag: Option<[Point; 2]> },
+pub(super) enum PromptKind { MarkSquare, AddPoint, AddLine(usize) }
+
+#[derive(Clone, Copy)]
+pub(super) struct PerspectivePrompt {
+    pub(super) guide: PortableId,
+    pub(super) kind: PromptKind,
+    drag: Option<[Point; 2]>,
+}
+impl PerspectivePrompt {
+    pub(super) fn valid(self, p: Perspective) -> bool {
+        match self.kind {
+            PromptKind::MarkSquare => p.grid.is_some(),
+            PromptKind::AddPoint => p.next_extra_slot().is_some(),
+            PromptKind::AddLine(slot) => p.has_point(slot) && p.line_count() < layer_core::MAX_PERSPECTIVE_LINES,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -130,19 +144,27 @@ fn away_mark_on_ray(from: Point, to: Point, view: Rect, covers: &[Bounds]) -> Op
 }
 
 pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
-    let targets = perspective.targets();
     let point_reach = if handles_only { reach } else { perspective_point_reach(reach) };
     let grid_corner = (!handles_only).then(|| perspective.grid_corner()).flatten()
         .filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveGridCorner));
-    let point = perspective.settable().iter().copied().filter_map(|slot| match targets[slot] {
+    let point = perspective.settable_slots().filter_map(|slot| match perspective.target(slot)? {
         PerspectiveTarget::Point(pt) => (pt.distance(p) <= point_reach).then_some((pt, Grab::PerspectivePoint(slot))),
         _ => None,
     }).chain(grid_corner).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
     if point.is_some() || handles_only { return point; }
+    let line_reach = reach * (PERSPECTIVE_HORIZON_REACH / HIT_DISTANCE);
+    if let Some((at, idx)) = perspective.lines.iter().enumerate().filter_map(|(i, _)| {
+        let (pt, dir) = perspective.line_ray(i)?;
+        let perp = ((p.x - pt.x) * dir.y - (p.y - pt.y) * dir.x).abs();
+        let along = (p.x - pt.x) * dir.x + (p.y - pt.y) * dir.y;
+        (perp <= line_reach).then_some((Point { x: pt.x + dir.x * along, y: pt.y + dir.y * along }, i))
+    }).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p))) {
+        return Some((at, Grab::PerspectiveLine(idx)));
+    }
     let (Some(u), false) = (perspective.horizon_axis(), perspective.is_isometric()) else { return None };
     let o = perspective.origin();
     let perp = ((p.x - o.x) * u.y - (p.y - o.y) * u.x).abs();
-    if perp > reach * (PERSPECTIVE_HORIZON_REACH / HIT_DISTANCE) { return None; }
+    if perp > line_reach { return None; }
     let along = (p.x - o.x) * u.x + (p.y - o.y) * u.y;
     Some((Point { x: o.x + u.x * along, y: o.y + u.y * along }, Grab::PerspectiveHorizon))
 }
@@ -155,19 +177,24 @@ pub(super) fn center_perspective(mut p: Perspective, middle: Point, turn: f32) -
 }
 
 impl<B: CanvasRenderer> UiSession<B> {
-    pub(super) fn active_edge_target(&self, p: Perspective) -> Option<usize> {
-        self.rulers.edge_target.filter(|slot| p.settable().len() > 1 && p.settable().contains(slot))
+    pub(super) fn selected_perspective_point(&self, p: Perspective) -> Option<usize> {
+        self.rulers.edge_target.filter(|&slot| p.is_settable(slot))
     }
-    pub(super) fn deletable_perspective_point(&self) -> Option<usize> {
-        let p = self.selected_ruler()?.geometry.perspective()?;
-        self.active_edge_target(p).filter(|&slot| p.can_delete_point(slot))
+    pub(super) fn active_edge_target(&self, p: Perspective) -> Option<usize> {
+        self.selected_perspective_point(p).filter(|_| p.settable_slots().count() > 1)
+    }
+    pub(super) fn selected_perspective_line(&self, p: Perspective) -> Option<usize> {
+        self.rulers.selected_line.filter(|&i| p.lines.get(i).is_some_and(Option::is_some))
     }
     pub(super) fn toggle_edge_target(&mut self, slot: usize) {
-        if !self.selected_ruler().and_then(|r| r.geometry.perspective()).is_some_and(|p| p.settable().len() > 1) {
-            self.rulers.edge_target = None;
-            return;
-        }
-        self.rulers.edge_target = if self.rulers.edge_target == Some(slot) { None } else { Some(slot) };
+        self.rulers.selected_line = None;
+        let ok = self.selected_ruler().and_then(|r| r.geometry.perspective()).is_some_and(|p| p.is_settable(slot));
+        self.rulers.edge_target = (ok && self.rulers.edge_target != Some(slot)).then_some(slot);
+    }
+    pub(super) fn toggle_selected_line(&mut self, index: usize) {
+        self.rulers.edge_target = None;
+        let ok = self.selected_ruler().and_then(|r| r.geometry.perspective()).is_some_and(|p| p.lines.get(index).is_some_and(Option::is_some));
+        self.rulers.selected_line = (ok && self.rulers.selected_line != Some(index)).then_some(index);
     }
     pub(super) fn add_perspective(&mut self, copy: Option<Perspective>) -> Result<(), String> {
         let geometry = copy.map_or_else(
@@ -194,24 +221,34 @@ impl<B: CanvasRenderer> UiSession<B> {
             .into_iter()
             .map(|preset| ContextMenuItem::command(self.perspective_label(preset).as_ref(), UiAction::Ruler { action: RulerAction::PerspectivePreset { preset } }).radio(active == preset))
             .collect();
-        let match_item = ContextMenuItem::command(
-            self.localization().text(MessageId::TOOL_PERSPECTIVE_MATCH_PICTURE).as_ref(),
-            UiAction::Ruler { action: RulerAction::StartMatchPicture },
-        );
-        vec![presets, vec![match_item]]
+        let cmd = |id, action, enabled| ContextMenuItem {
+            enabled,
+            ..ContextMenuItem::command(self.localization().text(id).as_ref(), UiAction::Ruler { action })
+        };
+        vec![presets, vec![
+            cmd(MessageId::TOOL_PERSPECTIVE_MATCH_PICTURE, RulerAction::StartMatchPicture, guide.can_match_picture(self.active_edge_target(guide))),
+            cmd(MessageId::TOOL_PERSPECTIVE_ADD_POINT, RulerAction::StartAddPoint, guide.next_extra_slot().is_some()),
+        ]]
     }
-    fn perspective_direction_labels(&self, p: Perspective) -> [std::sync::Arc<str>; 3] {
+    fn perspective_direction_label(&self, p: Perspective, slot: usize) -> std::sync::Arc<str> {
         let l = self.localization();
-        match p.points {
+        if slot >= 3 {
+            let mut args = localization::FluentArgs::new();
+            args.set("number", (slot + 1) as i64);
+            return l.format(MessageId::TOOL_PERSPECTIVE_EXTRA_POINT, &args).into();
+        }
+        let pos = p.display_slots().iter().position(|&s| s == slot).unwrap_or(slot);
+        let ids = match p.points {
             PerspectivePoints::One { .. } => [MessageId::TOOL_PERSPECTIVE_DEPTH, MessageId::TOOL_PERSPECTIVE_ACROSS, MessageId::TOOL_PERSPECTIVE_UPRIGHT],
             _ => [MessageId::TOOL_PERSPECTIVE_LEFT, MessageId::TOOL_PERSPECTIVE_RIGHT, MessageId::TOOL_PERSPECTIVE_UPRIGHT],
-        }.map(|id| l.text(id))
+        };
+        l.text(ids[pos])
     }
     pub(super) fn perspective_directions(&self) -> Option<ToolOption> {
         let guide = self.selected_ruler()?.geometry.perspective()?;
-        let names = self.perspective_direction_labels(guide);
-        let items = guide.display_slots().into_iter().enumerate().map(|(pos, slot)| ToolSetItem {
-            enabled: true, disabled_reason: None, tooltip: None, label: names[pos].clone(), icon: "",
+        let slots = guide.display_slots().into_iter().chain((3..layer_core::MAX_PERSPECTIVE_SLOTS).filter(|&s| guide.extra[s - 3].is_some()));
+        let items = slots.map(|slot| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: self.perspective_direction_label(guide, slot), icon: "",
             selected: !guide.off.contains(slot), action: UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: slot as u8 } },
             tap_action: None, preview: None, changed: false,
         }).collect();
@@ -219,9 +256,9 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn perspective_edge_sets(&self) -> Option<ToolOption> {
         let guide = self.selected_ruler()?.geometry.perspective()?;
-        let settable = guide.settable();
+        let settable: Vec<_> = guide.display_slots().into_iter().filter(|&s| guide.settable().contains(&s))
+            .chain((3..layer_core::MAX_PERSPECTIVE_SLOTS).filter(|&s| guide.extra[s - 3].is_some())).collect();
         if settable.len() <= 1 { return None; }
-        let names = self.perspective_direction_labels(guide);
         let chosen = self.active_edge_target(guide);
         let item = |label: std::sync::Arc<str>, slot: Option<usize>| ToolSetItem {
             enabled: true, disabled_reason: None, tooltip: None, label, icon: "",
@@ -229,7 +266,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             tap_action: None, preview: None, changed: false,
         };
         let items = std::iter::once(item(self.localization().text(MessageId::TOOL_PERSPECTIVE_NEAREST), None))
-            .chain(guide.display_slots().into_iter().enumerate().filter(|&(_, slot)| settable.contains(&slot)).map(|(pos, slot)| item(names[pos].clone(), Some(slot))))
+            .chain(settable.into_iter().map(|slot| item(self.perspective_direction_label(guide, slot), Some(slot))))
             .collect();
         Some(guide_choice("perspective-edge-sets", self.localization().text(MessageId::TOOL_PERSPECTIVE_EDGE_SETS), None, items))
     }
@@ -443,11 +480,11 @@ impl<B: CanvasRenderer> UiSession<B> {
         true
     }
     pub(super) fn perspective_away_marks(&self, p: Perspective) -> Vec<(usize, Point, [[Point; 2]; 2])> {
-        let (map, view, targets) = (self.document_to_logical(), self.logical_work_area(), p.targets());
+        let (map, view) = (self.document_to_logical(), self.logical_work_area());
         let to_pt = |pt: Point| { let [x, y] = map(pt); Point { x, y } };
         let (o, covers) = (to_pt(p.origin()), self.canvas_covers());
-        p.settable().iter().copied().filter_map(|slot| {
-            let PerspectiveTarget::Point(pt) = targets[slot] else { return None };
+        p.settable_slots().filter_map(|slot| {
+            let PerspectiveTarget::Point(pt) = p.target(slot)? else { return None };
             let at = to_pt(pt);
             if (view.min.x..=view.max.x).contains(&at.x) && (view.min.y..=view.max.y).contains(&at.y) { return None; }
             if slot < 2 && let Some((tip, away)) = away_mark_on_ray(o, at, view, &covers) {
@@ -466,7 +503,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             return None;
         }
         let ruler = self.selected_ruler()?;
-        let guide = ruler.geometry.perspective()?;
+        let guide = ruler.geometry.perspective().filter(|p| p.can_change_lens())?;
         let page_w = self.page_size().x;
         let (cam, sp) = (guide.camera(page_w)?, guide.station_point(page_w)?);
         let (view, map) = (self.logical_work_area(), self.document_to_logical());
@@ -509,7 +546,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             self.rulers.drag.as_ref().and_then(|d| match d.part {
                 Grab::PerspectivePoint(slot) | Grab::PerspectiveEdge { dir: Some(slot), .. } => Some(slot),
                 _ => None,
-            }).or_else(|| self.active_edge_target(p))
+            }).or_else(|| self.selected_perspective_point(p))
         }).flatten()
     }
     fn enter_perspective_mode(&mut self, saved: Ruler) -> Result<(), String> {
@@ -523,8 +560,9 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn start_match_picture(&mut self) -> Result<(), String> {
         let ruler = self.selected_ruler().ok_or("Select a guide first")?;
         let guide = ruler.geometry.perspective().ok_or("Select a guide first")?;
-        let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
         let target = self.active_edge_target(guide);
+        if !guide.can_match_picture(target) { return Err("Unlock locked points first".into()); }
+        let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
         self.enter_perspective_mode(saved)?;
         self.rulers.matching = Some(PerspectiveMatch {
             ruler: saved, target, edges: Vec::new(), history: Vec::new(), active_pair: 0, slots: [None; 3], drag: None,
@@ -547,7 +585,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let base = m.ruler.geometry.perspective();
         let single = base.zip(m.target);
         let solved = Perspective::from_matched(&pairs, page, single).map(|(g, slots)| {
-            let g = if single.is_none() && let Some(prev) = base { g.carry_grid(prev, page) } else { g };
+            let g = if single.is_none() && let Some(prev) = base { g.carry_grid(prev, page).carry_extras(prev, false) } else { g };
             (g, slots)
         });
         let ruler = m.ruler;
@@ -586,11 +624,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.layer_interaction.changed = true;
         true
     }
-    pub(super) fn start_mark_square(&mut self) -> Result<(), String> {
-        let ruler = self.selected_ruler().filter(|r| r.geometry.perspective().is_some_and(|p| p.grid.is_some())).ok_or("Turn the grid on first")?;
+    pub(super) fn start_perspective_prompt(&mut self, kind: PromptKind, err: &str) -> Result<(), String> {
+        let prompt = |guide| PerspectivePrompt { guide, kind, drag: None };
+        let ruler = self.selected_ruler().filter(|r| r.geometry.perspective().is_some_and(|p| prompt(r.id).valid(p))).ok_or(err)?;
         let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
         self.enter_perspective_mode(saved)?;
-        self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide: saved.id, drag: None });
+        self.rulers.prompt = Some(prompt(saved.id));
         Ok(())
     }
     pub(super) fn cancel_perspective_prompt(&mut self) -> bool {
@@ -599,40 +638,70 @@ impl<B: CanvasRenderer> UiSession<B> {
         was
     }
     pub(super) fn perspective_prompt_caption(&self) -> Option<MessageId> {
-        self.rulers.prompt.map(|PerspectivePrompt::MarkSquare { .. }| MessageId::TOOL_PERSPECTIVE_MARK_SQUARE_PROMPT)
+        self.rulers.prompt.map(|prompt| match prompt.kind {
+            PromptKind::MarkSquare => MessageId::TOOL_PERSPECTIVE_MARK_SQUARE_PROMPT,
+            PromptKind::AddPoint => MessageId::TOOL_PERSPECTIVE_ADD_POINT_PROMPT,
+            PromptKind::AddLine(_) => MessageId::TOOL_PERSPECTIVE_ADD_LINE_PROMPT,
+        })
     }
     pub(super) fn prompt_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
+        let Some(mut prompt) = self.rulers.prompt else { return Ok(()) };
+        if event.phase == PenPhase::Hover { return Ok(()); }
         let (unit, page_w) = (self.ruler_unit(), self.page_size().x);
-        let Some(PerspectivePrompt::MarkSquare { guide, drag }) = self.rulers.prompt else { return Ok(()) };
         match event.phase {
-            PenPhase::Down => self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: Some([p, p]) }),
-            PenPhase::Move => if let Some([start, _]) = drag { self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: Some([start, p]) }); },
+            PenPhase::Down => { prompt.drag = Some([p, p]); self.rulers.prompt = Some(prompt); }
+            PenPhase::Move => { if let Some([s, _]) = prompt.drag { prompt.drag = Some([s, p]); self.rulers.prompt = Some(prompt); } }
+            PenPhase::Cancel => { prompt.drag = None; self.rulers.prompt = Some(prompt); }
             PenPhase::Up => {
-                let saved = self.engine.document().rulers().find(|r| r.id == guide);
-                if let Some([start, _]) = drag && start.distance(p) >= MATCH_MIN_EDGE_PX * unit
-                    && let Some(saved) = saved && let Some(updated) = saved.geometry.perspective().and_then(|g| g.mark_square(start, p, page_w, unit))
-                {
+                let landed = prompt.drag.and_then(|[start, _]| {
+                    let saved = self.engine.document().rulers().find(|r| r.id == prompt.guide)?;
+                    let g = saved.geometry.perspective()?;
+                    match prompt.kind {
+                        PromptKind::MarkSquare if start.distance(p) >= MATCH_MIN_EDGE_PX * unit => g.mark_square(start, p, page_w, unit).map(|u| (saved, u, None)),
+                        PromptKind::AddPoint => g.add_extra_point(g.snap_extra_point(p, PERSPECTIVE_CATCH_PX * unit)).map(|(u, s)| (saved, u, Some(s))),
+                        PromptKind::AddLine(slot) => g.add_line(slot, p).map(|u| (saved, u, None)),
+                        _ => None,
+                    }
+                });
+                if let Some((saved, updated, pick)) = landed {
                     self.rulers.prompt = None;
                     let next = Ruler { geometry: RulerGeometry::Perspective(updated), ..saved };
                     self.put_ruler(next)?;
                     self.select_ruler(next);
+                    if let Some(slot) = pick { (self.rulers.edge_target, self.rulers.selected_line) = (Some(slot), None); }
                     self.refresh_tools();
                 } else {
-                    self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: None });
+                    prompt.drag = None;
+                    self.rulers.prompt = Some(prompt);
                 }
             }
-            PenPhase::Cancel => self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: None }),
             PenPhase::Hover => return Ok(()),
         }
         self.layer_interaction.changed = true;
         Ok(())
     }
     pub(super) fn append_prompt_overlay(&self, segments: &mut Vec<CursorSegment>) {
-        let Some(PerspectivePrompt::MarkSquare { guide, drag: Some([start, end]) }) = self.rulers.prompt else { return };
-        let Some(p) = self.engine.document().rulers().find(|r| r.id == guide).and_then(|r| r.geometry.perspective()) else { return };
-        let Some(quad) = p.mark_square_quad(start, end, self.page_size().x, self.ruler_unit()) else { return };
-        let (map, look) = (self.document_to_logical(), self.state.settings.guide_look);
-        for i in 0..4 { segments.push(CursorSegment::guide(map(quad[i]), map(quad[(i + 1) % 4]), look.color.0, look.opacity, look.thickness * 1.5)); }
+        let Some(prompt) = self.rulers.prompt else { return };
+        let Some(p) = self.engine.document().rulers().find(|r| r.id == prompt.guide).and_then(|r| r.geometry.perspective()) else { return };
+        let (map, bounds, look, unit) = (self.document_to_logical(), self.page_bounds(), self.state.settings.guide_look, self.ruler_unit());
+        let at = prompt.drag.map(|[_, b]| b).or_else(|| self.cursor.event.filter(|e| e.phase == PenPhase::Hover).map(|e| self.state.camera.input_transform().map(e.surface_position)));
+        match prompt.kind {
+            PromptKind::MarkSquare => if let Some([start, end]) = prompt.drag && let Some(quad) = p.mark_square_quad(start, end, self.page_size().x, unit) {
+                for i in 0..4 { segments.push(CursorSegment::guide(map(quad[i]), map(quad[(i + 1) % 4]), look.color.0, look.opacity, look.thickness * 1.5)); }
+            },
+            PromptKind::AddPoint => if let Some(pos) = at {
+                let snapped = p.snap_extra_point(pos, PERSPECTIVE_CATCH_PX * unit);
+                if snapped.distance(pos) > 1e-3 && let Some(d) = Perspective::target_direction(p.targets()[2], snapped) && let Some([a, b]) = RulerConstraint::single(snapped, Some(d)).clipped(bounds) {
+                    segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity * 0.6, look.thickness));
+                }
+                super::filter_handles::append_square_handle(segments, map(snapped), super::operation::HANDLE_HALF_SIZE, true);
+            },
+            PromptKind::AddLine(slot) => if let Some(pos) = at && let Some(PerspectiveTarget::Point(vp)) = p.target(slot) && vp.distance(pos) >= 1. {
+                let mut ray = RulerConstraint::single(vp, None);
+                ray.resolve(pos);
+                if let Some([a, b]) = ray.clipped(bounds) { segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity, look.thickness * 1.5)); }
+            },
+        }
     }
     pub(super) fn match_picture_key(&mut self, key: &str) -> Result<bool, String> {
         if self.rulers.prompt.is_some() {
@@ -652,11 +721,10 @@ impl<B: CanvasRenderer> UiSession<B> {
         let m = self.rulers.matching.as_ref()?;
         if let Some(slot) = m.target {
             let base = m.ruler.geometry.perspective()?;
-            let names = self.perspective_direction_labels(base);
-            let pos = base.display_slots().iter().position(|&s| s == slot)?;
+            let name = self.perspective_direction_label(base, slot);
             return Some(match m.edges.len() {
-                0 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST, Some(names[pos].clone())),
-                1 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_SECOND, Some(names[pos].clone())),
+                0 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST, Some(name)),
+                1 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_SECOND, Some(name)),
                 _ => (MessageId::TOOL_PERSPECTIVE_MATCH_DONE, None),
             });
         }
@@ -809,12 +877,21 @@ impl<B: CanvasRenderer> UiSession<B> {
                 }
             }
         } else {
-            for &slot in p.fan_slots() {
+            let fan_slots = p.fan_slots().iter().copied().chain((3..layer_core::MAX_PERSPECTIVE_SLOTS).filter(|&s| p.extra[s - 3].is_some()));
+            for slot in fan_slots {
                 let alpha = look.opacity * if picked == Some(slot) { 0.55 } else { 0.25 };
                 for [from, to] in p.fan_lines(slot, bounds, look.lines) {
                     segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, (look.thickness * 0.85).max(0.75)));
                 }
             }
+        }
+        for (i, line) in p.lines.iter().enumerate() {
+            let Some(line) = line else { continue };
+            let Some([from, to]) = p.line_segment(i, bounds) else { continue };
+            let active = editing && self.rulers.selected == Some(ruler.id)
+                && (self.rulers.selected_line == Some(i) || self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveLine(i)));
+            let alpha = if p.off.contains(usize::from(line.slot)) { look.opacity * 0.3 } else if active { look.opacity } else { look.opacity * 0.85 };
+            segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, look.thickness * if active { 1.5 } else { 1. }));
         }
         if editing && self.rulers.selected == Some(ruler.id) && let Some(horizon) = p.horizon_line(bounds) && let Some(u) = p.horizon_axis() {
             let (o, targets) = (p.origin(), p.targets());
@@ -844,21 +921,28 @@ impl<B: CanvasRenderer> UiSession<B> {
         } else {
             let targets = p.targets();
             for &slot in target.as_ref().map_or(p.settable(), std::slice::from_ref) {
-                dirs.extend(Perspective::target_direction(targets[slot], drag.press).and_then(|d| RulerConstraint::single(drag.press, Some(d)).clipped(bounds)));
+                if slot < 3 && p.can_move_slot(slot) {
+                    dirs.extend(Perspective::target_direction(targets[slot], drag.press).and_then(|d| RulerConstraint::single(drag.press, Some(d)).clipped(bounds)));
+                }
             }
         }
         for [from, to] in dirs { segments.push(CursorSegment::guide(map(from), map(to), look.color.0, look.opacity, look.thickness)); }
     }
     pub(super) fn append_perspective_handles(&self, segments: &mut Vec<CursorSegment>, ruler: &Ruler, p: Perspective, color: HexColor, view: Rect) {
         let (map, look, selected) = (self.document_to_logical(), self.state.settings.guide_look, self.rulers.selected == Some(ruler.id));
-        let (targets, picked) = (p.targets(), self.picked_perspective_slot(ruler, p));
+        let picked = self.picked_perspective_slot(ruler, p);
         let busy = self.rulers.matching.is_some() || self.rulers.prompt.is_some();
-        for &slot in p.settable() {
-            let PerspectiveTarget::Point(pt) = targets[slot] else { continue };
+        for slot in p.settable_slots() {
+            let Some(PerspectiveTarget::Point(pt)) = p.target(slot) else { continue };
             let at = map(pt);
             if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
                 if !selected || busy {
                     super::rulers::append_guide_handle(segments, at, false, false);
+                } else if p.locked.contains(slot) {
+                    super::rulers::append_guide_handle(segments, at, false, false);
+                    if picked == Some(slot) {
+                        super::filter_handles::append_square_handle(segments, at, super::operation::HANDLE_HALF_SIZE + 2., false);
+                    }
                 } else {
                     let is_picked = picked == Some(slot);
                     let half = super::operation::HANDLE_HALF_SIZE;

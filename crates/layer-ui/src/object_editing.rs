@@ -250,7 +250,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let bounds = frame.moved(translation(delta)).unit.bounds([1, 1]);
                     let direction = modifiers.shift.then(|| if delta[0] != 0. { Point { x: 1., y: 0. } } else { Point { x: 0., y: 1. } });
                     let press = Point { x: (gesture.press[0] - origin[0]) as f32, y: (gesture.press[1] - origin[1]) as f32 };
-                    let correction = snapping.correction(rect(bounds, *origin), press, direction, units);
+                    let correction = snapping.correction(rect(bounds, *origin), press, direction, None, units);
                     delta = [delta[0] + f64::from(correction.x), delta[1] + f64::from(correction.y)];
                     snapping.retain_guides(rect(frame.moved(translation(delta)).unit.bounds([1, 1]), *origin), units);
                 }

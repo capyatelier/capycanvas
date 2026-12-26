@@ -174,6 +174,23 @@ const PERSPECTIVE_FACES: [(PerspectiveFace, &str); 3] = [
     (PerspectiveFace::Left, "left"),
     (PerspectiveFace::Right, "right"),
 ];
+const PERSPECTIVE_EXTRA_NAMES: [&str; 3] = ["point_4", "point_5", "point_6"];
+fn perspective_slot_name(points: PerspectivePoints, slot: usize) -> &'static str {
+    if slot < 3 { PERSPECTIVE_DIRECTIONS.iter().find(|(d, _)| *d == points.directions()[slot]).unwrap().1 } else { PERSPECTIVE_EXTRA_NAMES[slot - 3] }
+}
+fn parse_perspective_slot(points: PerspectivePoints, name: &str) -> DecodeResult<usize> {
+    PERSPECTIVE_EXTRA_NAMES.iter().position(|&s| s == name).map(|i| i + 3)
+        .or_else(|| PERSPECTIVE_DIRECTIONS.iter().find(|(_, s)| *s == name).and_then(|(d, _)| points.directions().iter().position(|x| x == d)))
+        .ok_or_else(|| DecodeError::Unsupported(format!("Unknown perspective direction {name}")))
+}
+fn encode_perspective_slots(points: PerspectivePoints, set: PerspectiveOff) -> Vec<Value> {
+    (0..crate::MAX_PERSPECTIVE_SLOTS).filter(|&s| set.contains(s)).map(|s| Value::String(perspective_slot_name(points, s).into())).collect()
+}
+fn decode_perspective_slots(points: PerspectivePoints, value: &Value) -> DecodeResult<PerspectiveOff> {
+    let mut set = PerspectiveOff::EMPTY;
+    for entry in list(value)? { let s = parse_perspective_slot(points, v::string(entry)?)?; if set.contains(s) { return Err("Duplicate perspective direction".into()); } set.set(s, true); }
+    Ok(set)
+}
 fn encode_perspective(p:Perspective)->Result<Value,String> {
     p.validate().map_err(|e|e.to_string())?;
     let mut map=json!({"kind":"perspective","place":p.place.0.map(f64::from)}).as_object().unwrap().clone();
@@ -193,11 +210,7 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
         PerspectivePoints::Isometric=>{map.insert("points".into(),"isometric".into());}
     }
     if let Some(eye)=p.eye {map.insert("eye".into(),f64::from(eye).into());}
-    if !p.off.is_empty() {
-        let dirs=p.points.directions();
-        let off:Vec<_>=(0..3).filter(|&slot|p.off.contains(slot)).map(|slot|Value::String(PERSPECTIVE_DIRECTIONS.iter().find(|(d,_)|*d==dirs[slot]).unwrap().1.into())).collect();
-        map.insert("off".into(),Value::Array(off));
-    }
+    if !p.off.is_empty() {map.insert("off".into(),Value::Array(encode_perspective_slots(p.points,p.off)));}
     if let Some(grid)=p.grid {
         let face=PERSPECTIVE_FACES.iter().find(|(f,_)|*f==grid.face).unwrap().1;
         let mut obj=json!({"face":face,"corner":v::encode_point(grid.corner)?,"size":f64::from(grid.size)}).as_object().unwrap().clone();
@@ -212,32 +225,31 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
         }
         if !obj.is_empty() {map.insert("squares".into(),Value::Object(obj));}
     }
+    if p.extra.iter().any(Option::is_some) {
+        let extra = p.extra.into_iter().enumerate().filter_map(|(i, pt)| pt.map(|pt| Ok::<_, String>(json!({"number": i + 4, "point": v::encode_point(pt)?})))).collect::<Result<Vec<_>, _>>()?;
+        map.insert("extra".into(), Value::Array(extra));
+    }
+    if !p.locked.is_empty() { map.insert("locked".into(), Value::Array(encode_perspective_slots(p.points, p.locked))); }
+    if p.lines.iter().any(Option::is_some) {
+        let lines = p.lines.into_iter().flatten().map(|l| Ok::<_, String>(json!({"point": perspective_slot_name(p.points, usize::from(l.slot)), "through": v::encode_point(l.through)?}))).collect::<Result<Vec<_>, _>>()?;
+        map.insert("lines".into(), Value::Array(lines));
+    }
     Ok(Value::Object(map))
 }
 fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
     let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"points")?)?;
     let (data,points)=match kind {
-        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off","grid","squares"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
-        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off","grid","squares"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
-        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off","grid","squares"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
-        "isometric"=>{let data=fields(geometry,&["kind","place","points","off","grid","squares"])?;(data,PerspectivePoints::Isometric)}
+        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
+        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
+        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
+        "isometric"=>{let data=fields(geometry,&["kind","place","points","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Isometric)}
         name=>return Err(DecodeError::Unsupported(format!("Unknown perspective points {name}"))),
     };
     let values=v::array(v::required(data,"place")?,6)?;let mut place=[0.;6];for (slot,value) in place.iter_mut().zip(values) {*slot=v::finite_f32(value)?;}
     let place=crate::Affine(place);if place.inverse().is_none() {return Err("Singular perspective transform".into());}
     let eye=data.get("eye").map(v::finite_f32).transpose()?;
     if let Some(eye)=eye && (!(eye.is_finite() && eye>0.) || !points.needs_eye()) {return Err("Invalid perspective eye distance".into());}
-    let mut off=PerspectiveOff::EMPTY;
-    if let Some(value)=data.get("off") {
-        let dirs=points.directions();
-        for entry in list(value)? {
-            let name=v::string(entry)?;
-            let slot=PERSPECTIVE_DIRECTIONS.iter().find(|(_,s)|*s==name).and_then(|(d,_)|dirs.iter().position(|x|x==d))
-                .ok_or_else(||DecodeError::Unsupported(format!("Unknown perspective direction {name}")))?;
-            if off.contains(slot) {return Err("Duplicate perspective direction".into());}
-            off.set(slot,true);
-        }
-    }
+    let off=data.get("off").map(|v|decode_perspective_slots(points,v)).transpose()?.unwrap_or(PerspectiveOff::EMPTY);
     let grid=data.get("grid").map(|value|{
         let g=fields(value,&["face","corner","size","snap"])?;
         let face_name=v::string(v::required(g,"face")?)?;
@@ -260,8 +272,23 @@ fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
             }
         }
     }
+    let mut extra=[None;3];
+    if let Some(value)=data.get("extra") {for entry in list(value)? {
+        let e=fields(entry,&["number","point"])?; let num=v::u32_value(v::required(e,"number")?)?;
+        if !(4..=6).contains(&num) {return Err(DecodeError::Unsupported(format!("Unknown perspective extra point {num}")));}
+        if extra[(num-4) as usize].replace(v::parse_point(v::required(e,"point")?)?).is_some() {return Err("Duplicate perspective extra point".into());}
+    }}
+    let locked=data.get("locked").map(|v|decode_perspective_slots(points,v)).transpose()?.unwrap_or(PerspectiveOff::EMPTY);
+    let mut lines=[None;crate::MAX_PERSPECTIVE_LINES];
+    if let Some(value)=data.get("lines") {
+        let entries=list(value)?; if entries.len()>crate::MAX_PERSPECTIVE_LINES {return Err(DecodeError::Unsupported("Too many perspective lines".into()));}
+        for (dst,entry) in lines.iter_mut().zip(entries) {
+            let l=fields(entry,&["point","through"])?;
+            *dst=Some(crate::PerspectiveLine {slot:parse_perspective_slot(points,v::string(v::required(l,"point")?)?)? as u8,through:v::parse_point(v::required(l,"through")?)?});
+        }
+    }
     if let PerspectivePoints::Two {left:Some(l),right:Some(r)}|PerspectivePoints::Three {left:Some(l),right:Some(r),..}=points && l==r {return Err("Ruler endpoints must be distinct".into());}
-    Ok(Perspective {place,points,eye,off,grid,squares})
+    Ok(Perspective {place,points,eye,off,grid,squares,extra,locked,lines})
 }
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}

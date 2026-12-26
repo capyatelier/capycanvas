@@ -1878,7 +1878,14 @@ impl Transaction {
                         }
                         _ => None,
                     }).map(|direction| sub(self.basis.map(direction), self.basis.map(Point::default())));
-                let delta = snapping.correction(bounds, self.basis.map(drag.anchor), direction, units);
+                let neighbours = match drag.handle {
+                    Handle::Corner(i) if direction.is_none() => {
+                        let q = self.quad();
+                        Some([self.basis.map(q[(i + 3) % 4]), self.basis.map(q[(i + 1) % 4])])
+                    }
+                    _ => None,
+                };
+                let delta = snapping.correction(bounds, self.basis.map(drag.anchor), direction, neighbours, units);
                 if delta != Point::default() && let Some(inverse) = self.basis.inverse() {
                     let delta = sub(inverse.map(delta), inverse.map(Point::default()));
                     let pointer = match drag.handle {

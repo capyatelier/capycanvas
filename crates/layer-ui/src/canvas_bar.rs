@@ -541,12 +541,21 @@ pub(super) struct CanvasBarKey {
     guide: Option<layer_core::PortableId>,
     symmetry: Option<(layer_core::SymmetryMode, u8)>,
     perspective: Option<layer_core::PerspectivePreset>,
-    delete_point: Option<usize>,
+    perspective_pick: Option<PerspectivePick>,
     snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
     anchor: Option<[f32; 4]>,
     flags: Vec<(CommandId, bool, bool, Option<std::sync::Arc<str>>)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PerspectivePick {
+    point: Option<usize>,
+    line: Option<usize>,
+    locked: layer_core::PerspectiveOff,
+    lines: usize,
+    room: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1111,7 +1120,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.selected_ruler()
                         .and_then(|r| r.geometry.perspective())
                         .filter(|p| !p.is_isometric())
-                        .map(|_| ContextMenuItem {
+                        .map(|p| ContextMenuItem {
+                            enabled: p.can_change_lens(),
                             selected: Some(self.rulers.station_point),
                             ..ContextMenuItem::command(
                                 self.localization().text(MessageId::TOOL_PERSPECTIVE_STATION_POINT).as_ref(),
@@ -1146,13 +1156,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                     RulerKind::Perspective => Some(item(&CommandId::NewPerspectiveRuler)),
                     _ => None,
                 })).flatten();
-                let delete_point = ruler_tool.then(|| self.deletable_perspective_point()).flatten().map(|slot| {
-                    ContextMenuItem::command(
-                        self.localization().text(MessageId::TOOL_PERSPECTIVE_DELETE_POINT).as_ref(),
-                        UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: slot as u8 } },
-                    )
-                });
-                sections.push([self.guide_layers(), self.saved_guides()].into_iter().flatten().filter_map(submenu).chain(more).chain(delete_point).collect());
+                let mut picked_items = Vec::new();
+                if ruler_tool && let Some(p) = self.selected_ruler().and_then(|r| r.geometry.perspective()) {
+                    let cmd = |id, action| ContextMenuItem::command(self.localization().text(id).as_ref(), UiAction::Ruler { action });
+                    if let Some(slot) = self.selected_perspective_point(p) {
+                        if p.can_delete_point(slot) { picked_items.push(cmd(MessageId::TOOL_PERSPECTIVE_DELETE_POINT, RulerAction::DeletePerspectivePoint { slot: slot as u8 })); }
+                        if p.has_point(slot) {
+                            picked_items.push(ContextMenuItem { selected: Some(p.locked.contains(slot)), ..cmd(MessageId::TOOL_PERSPECTIVE_LOCK_POINT, RulerAction::ToggleLockPoint { slot: slot as u8 }) });
+                            picked_items.push(ContextMenuItem { enabled: p.line_count() < layer_core::MAX_PERSPECTIVE_LINES, ..cmd(MessageId::TOOL_PERSPECTIVE_ADD_LINE, RulerAction::StartAddLine { slot: slot as u8 }) });
+                        }
+                    } else if let Some(index) = self.selected_perspective_line(p) {
+                        picked_items.push(cmd(MessageId::TOOL_PERSPECTIVE_DELETE_LINE, RulerAction::DeletePerspectiveLine { index: index as u8 }));
+                    }
+                }
+                let rest: Vec<_> = [self.guide_layers(), self.saved_guides()].into_iter().flatten().filter_map(submenu).chain(more).collect();
+                if !rest.is_empty() { sections.push(rest); }
+                if !picked_items.is_empty() { sections.push(picked_items); }
                 sections
             }
             CanvasBarKind::CloneSource => {
@@ -1364,7 +1383,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             guide: self.selected_ruler().map(|r| r.id).filter(|_| plan.kind == CanvasBarKind::Guide),
             symmetry: self.selected_ruler().and_then(|r| r.geometry.symmetry()).map(|guide| (guide.mode, guide.sections)),
             perspective: self.selected_ruler().and_then(|r| r.geometry.perspective()).map(|guide| guide.active_preset()),
-            delete_point: self.deletable_perspective_point(),
+            perspective_pick: self.selected_ruler().and_then(|r| r.geometry.perspective()).map(|p| {
+                PerspectivePick {
+                    point: self.selected_perspective_point(p),
+                    line: self.selected_perspective_line(p),
+                    locked: p.locked,
+                    lines: p.line_count(),
+                    room: p.next_extra_slot().is_some(),
+                }
+            }),
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),

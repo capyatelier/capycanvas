@@ -3095,6 +3095,8 @@ mod tests {
             MessageId::TOOL_PERSPECTIVE_MATCH_UPRIGHTS,
             MessageId::TOOL_PERSPECTIVE_MATCH_DONE,
             MessageId::TOOL_PERSPECTIVE_MARK_SQUARE_PROMPT,
+            MessageId::TOOL_PERSPECTIVE_ADD_POINT_PROMPT,
+            MessageId::TOOL_PERSPECTIVE_ADD_LINE_PROMPT,
         ];
         let named = [
             MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST,
