@@ -168,13 +168,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({key: info[key] for key in ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName", "CFBundleExecutable",
                                                      "CFBundleShortVersionString", "CFBundleVersion", "ITSAppUsesNonExemptEncryption",
                                                      "CFBundleSupportedPlatforms", "DTPlatformName", "DTSDKName", "DTXcode", "DTXcodeBuild",
-                                                     "BuildMachineOSBuild", "MinimumOSVersion", "UIDeviceFamily", "FixtureActool")},
+                                                     "BuildMachineOSBuild", "MinimumOSVersion", "UIDeviceFamily", "UIRequiredDeviceCapabilities", "FixtureActool")},
                          {"CFBundleIdentifier": "art.capycanvas.CapyCanvas", "CFBundleName": "Capy Canvas",
                           "CFBundleDisplayName": "Capy Canvas", "CFBundleExecutable": "layer-apple-gpu",
                           "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "10203990",
                           "ITSAppUsesNonExemptEncryption": False, "CFBundleSupportedPlatforms": ["iPhoneOS"],
                           "DTPlatformName": "iphoneos", "DTSDKName": "iphoneos27.2", "DTXcode": "2720", "DTXcodeBuild": "27B52",
-                          "BuildMachineOSBuild": "25G83", "MinimumOSVersion": "17.5", "UIDeviceFamily": [1, 2],
+                          "BuildMachineOSBuild": "25G83", "MinimumOSVersion": "17.5", "UIDeviceFamily": [1, 2], "UIRequiredDeviceCapabilities": ["arm64"],
                           "FixtureActool": ["iphoneos", "17.5", 1]})
         self.assertEqual(info["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconName"], "AppIcon")
         self.assertNotIn("LSApplicationCategoryType", info)
