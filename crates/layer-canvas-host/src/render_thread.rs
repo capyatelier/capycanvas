@@ -2142,8 +2142,11 @@ impl RenderWorker {
     pub fn compiling_shaders(&self) -> bool {
         self.report.compiling_shaders.load(Ordering::Acquire)
     }
+    pub fn undrawn_frames(&self) -> u64 {
+        self.in_flight.load(Ordering::Acquire) as u64
+    }
     pub fn frames_drawn(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) == 0
+        self.undrawn_frames() == 0
     }
     pub fn drawing_presented(&self) -> bool {
         self.report.presented_drawing.load(Ordering::Acquire)

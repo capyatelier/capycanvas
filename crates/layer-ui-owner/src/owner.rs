@@ -1886,9 +1886,9 @@ impl OwnerRuntime {
         };
         let engine = self.session.engine();
         let backend = engine.backend();
-        if engine.metrics().frames <= baseline
+        let submitted = engine.metrics().frames.saturating_sub(baseline);
+        if submitted <= backend.undrawn_frames()
             || !backend.startup.canvas_ready
-            || !backend.frames_drawn()
             || !backend.drawing_presented()
         {
             return;
@@ -15533,6 +15533,24 @@ mod tests {
         assert!(!shows_opened(&owner), "commands reach the opened drawing only once its canvas can serve them");
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none() && shows_opened(owner)));
+    }
+
+    #[test]
+    fn an_opened_drawing_whose_filter_keeps_playing_is_published_after_its_first_frame() {
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none() && owner.runtime().shared.model.snapshot.load().is_some()));
+        owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "vhs".into() } });
+        assert!(settle_until(&mut owner, |owner| owner.session().engine().document().has_animated_effects()));
+        let playing = owner.session().engine().document().clone();
+        owner.hold_newest_frame();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenProject(Box::new(playing), reply_tx));
+        owner.deliver();
+        assert!(reply_rx.recv().unwrap().is_ok());
+        assert!(owner.runtime().awaiting_document_frame.is_some());
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none()), "a playing filter always has another frame waiting");
+        assert!(!owner.session().engine().backend().frames_drawn(), "the filter was still playing");
     }
 
     #[test]

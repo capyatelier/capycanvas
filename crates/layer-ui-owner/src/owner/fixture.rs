@@ -33,6 +33,7 @@ pub(super) struct DetachedWorkerPool {
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
     hold_glass: AtomicBool,
+    hold_newest_frame: AtomicBool,
     presents_launches: AtomicBool,
     disconnect_next_before_startup: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
@@ -46,6 +47,7 @@ impl DetachedWorkerPool {
             hold_presented: AtomicBool::new(false),
             hold_whole: AtomicBool::new(false),
             hold_glass: AtomicBool::new(false),
+            hold_newest_frame: AtomicBool::new(false),
             presents_launches: AtomicBool::new(false),
             disconnect_next_before_startup: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
@@ -89,6 +91,13 @@ impl DetachedWorkerPool {
         }
     }
 
+    pub(super) fn hold_newest_frame(&self) {
+        self.hold_newest_frame.store(true, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter_mut() {
+            worker.hold_frames(true);
+        }
+    }
+
     pub(super) fn spawn(
         &self,
         color: layer_core::color::DocumentColor,
@@ -116,6 +125,7 @@ impl DetachedWorkerPool {
         if self.hold_glass.load(Ordering::Acquire) {
             worker.set_glass_ready(false);
         }
+        worker.hold_frames(self.hold_newest_frame.load(Ordering::Acquire));
         worker.set_artwork_capture_texture(self.artwork_capture_texture.lock().unwrap().clone());
         if self.presents_launches.load(Ordering::Acquire) {
             worker.present_launches();
@@ -133,6 +143,7 @@ impl DetachedWorkerPool {
         let mut workers = self.workers.lock().unwrap();
         for worker in workers.iter_mut() {
             worker.handle_commands();
+            worker.release_held(worker.held().len().saturating_sub(1));
             worker.release_contexts(Default::default());
             worker.hold_contexts();
             worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
@@ -617,6 +628,10 @@ impl OwnerFixture {
         if let Some(pool) = &self.detached_pool {
             pool.set_hold_presented(held);
         }
+    }
+
+    pub(super) fn hold_newest_frame(&self) {
+        self.detached_pool.as_ref().expect("only spawned workers hold frames").hold_newest_frame();
     }
 
     pub(super) fn set_hold_whole(&self, held: bool) {
