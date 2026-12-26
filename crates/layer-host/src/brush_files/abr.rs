@@ -7,7 +7,7 @@ use super::{
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::paper::paper_id_from_asset;
-use layer_core::recipe::{Join, Recipe, beside};
+use layer_core::recipe::{Effect, How, Input, Join, Recipe, Rule, When, beside};
 use layer_core::tip_masks::{decode_tip_png, encode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
@@ -410,6 +410,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 tip_settings(&mut settings, brsh, None);
                 SavedBrushTip::Round
             };
+            let mut tilt_angle = false;
             if desc_bool(preset, "useTipDynamics") == Some(true) {
                 let min_diam = desc_pct(preset, "minimumDiameter").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (sc, sj, _, sf) = dynamic_spec(desc_obj(preset, "szVr"));
@@ -418,6 +419,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let (ac, aj, _, af) = dynamic_spec(desc_obj(preset, "angleDynamics"));
                 match ac {
                     0 => {}
+                    3 => {
+                        settings.insert("angle_follow".into(), 2.0);
+                        tilt_angle = true;
+                    }
                     5 => { settings.insert("angle_follow".into(), 4.0); }
                     6 => { settings.insert("angle_follow".into(), 1.0); }
                     8 => { settings.insert("angle_follow".into(), 3.0); }
@@ -583,7 +588,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let shared = if longest > 0.0 { &FALLING_CURVE } else { &LINEAR_CURVE };
             let falls: Vec<_> = fades.iter().map(|(key, steps)| (key.as_str(), falling_curve(*steps as f32 / longest))).collect();
             let mut curves = input_curves(PenInput::Fade, Some(shared), falls.iter().map(|(key, points)| (*key, points.as_slice())));
-            if settings.keys().any(|key| key.ends_with("@tilt") && key != "angle@tilt") {
+            if settings.keys().any(|key| key.ends_with("@tilt")) {
                 curves.insert(BrushCurveKey::Input(PenInput::Tilt), CurveChoice::Points(vec![[0.0, 1.0], [1.0, 1.0 - FULL_LEAN_OF_PEN_LYING_DOWN]]));
             }
             if settings.contains_key("angle@pressure") {
@@ -592,6 +597,16 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             start_from_flattest_tip(&mut settings, &mut curves);
             let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
             let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+            if tilt_angle {
+                recipe.main.rules.push(Rule {
+                    id: "pen-tilt-across".into(),
+                    target: "angle",
+                    how: How::Add,
+                    effect: Effect::Value(-90.0),
+                    when: When::from([(Input::Tilt, [Some(0.001), None])]),
+                    scale: None,
+                });
+            }
             if let Some(dual) = desc_obj(preset, "dualBrush").filter(|dual| desc_bool(dual, "useDualBrush") == Some(true)) {
                 let second = desc_obj(dual, "Brsh");
                 let sample_id = second.and_then(|second| desc_text(second, "sampledData"));

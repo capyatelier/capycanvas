@@ -188,6 +188,7 @@ fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export
         .with("scatterDynamics", brvr(control, 40.0, 0.0));
     let unsupported = [BrushImportNote::AbrUnsupportedDynamics];
     for (control, follow, twist, notes) in [
+        (3, 2.0, false, &[][..]),
         (4, 0.0, false, &unsupported[..]),
         (5, 4.0, false, &unsupported),
         (6, 1.0, false, &unsupported),
@@ -373,6 +374,90 @@ fn photoshop_pressure_and_fade_turn_the_tip_counterclockwise() {
             assert!((ahead - ahead.round()).abs() < 1e-4, "{sensor:?} at {quarter}: {angle}");
         }
     }
+}
+
+#[test]
+fn photoshop_pen_tilt_angle_lies_across_the_lean_and_keeps_upright_angle_and_jitter() {
+    let preset = |angle_deg: f64, jitter_pct: f64| Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Tilted"))
+        .with("Brsh", Value::Descriptor(
+            Descriptor::new("computedBrush")
+                .with("Dmtr", unit_f(b"#Pxl", 40.0))
+                .with("Hrdn", unit_f(b"#Prc", 100.0))
+                .with("Rndn", unit_f(b"#Prc", 25.0))
+                .with("Angl", unit_f(b"#Ang", angle_deg))
+                .with("Spcn", unit_f(b"#Prc", 25.0)),
+        ))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("angleDynamics", brvr(3, jitter_pct, 0.0));
+    let dab_angles = |brush: &layer_core::BrushSnapshot, tilt_deg: [f32; 2], points: usize| -> Vec<f32> {
+        let tilt = tilt_deg.map(f32::to_radians);
+        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        generator.reset_for_stroke(layer_core::StrokeId(1), brush);
+        let mut dabs = Vec::new();
+        for i in 0..points {
+            let pt = layer_core::StrokePoint {
+                position: layer_core::Point { x: 40.0 + i as f32 * 25.0, y: 64.0 },
+                pressure: 1.0,
+                tilt,
+                twist: 0.0,
+                elapsed_micros: i as u32 * 10_000,
+            };
+            generator.append(pt, brush, &mut dabs);
+        }
+        dabs.into_iter().map(|d| d.rotation[1].atan2(d.rotation[0])).collect()
+    };
+    let angle_diff = |a: f32, b: f32| {
+        let d = (a - b + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        d.abs()
+    };
+
+    for tip_deg in [0.0f64, 23.0, -37.0] {
+        let read = read_photoshop(&[preset(tip_deg, 0.0)]);
+        let raw_recipe = read.imported.pack.brushes[0].recipe.read("Tilted").unwrap();
+        let written = layer_core::recipe::write(&raw_recipe);
+        let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("pen-tilt recipe did not validate: {written}");
+        };
+        let brush = layer_core::recipe::compile(&reopened, &|_, _| None).unwrap().brush;
+        assert_eq!(brush.shape.follow_tilt, 1.0);
+
+        let upright = dab_angles(&brush, [0.0, 0.0], 2);
+        let expected_upright = -(tip_deg as f32).to_radians();
+        assert!(!upright.is_empty());
+        assert!(angle_diff(upright[0], expected_upright) < 1e-4, "tip {tip_deg}: upright got {}", upright[0].to_degrees());
+
+        for (tilt_deg, photocraft_ccw) in [
+            ([45.0, 0.0], 90.0f32),
+            ([0.0, 45.0], 0.0),
+            ([-45.0, 0.0], -90.0),
+            ([0.0, -45.0], 180.0),
+            ([45.0, 45.0], 45.0),
+            ([-45.0, 45.0], -45.0),
+        ] {
+            let angles = dab_angles(&brush, tilt_deg, 2);
+            let expected_cw = -((tip_deg as f32 + photocraft_ccw).to_radians());
+            assert!(
+                angle_diff(angles[0], expected_cw) < 1e-4,
+                "tip {tip_deg}, tilt {tilt_deg:?}: got {}°, expected {}°",
+                angles[0].to_degrees(),
+                expected_cw.to_degrees(),
+            );
+        }
+
+        let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let again_brush = again.imported.pack.brushes[0].painted().unwrap();
+        assert!(angle_diff(dab_angles(&again_brush, [45.0, 0.0], 2)[0], -((tip_deg as f32 + 90.0).to_radians())) < 1e-4);
+    }
+
+    let read_jit = read_photoshop(&[preset(23.0, 50.0)]);
+    let jit_brush = read_jit.imported.pack.brushes[0].painted().unwrap();
+    assert!((jit_brush.shape.rotation_jitter - 0.25).abs() < 1e-6);
+    let center = -(23.0f32 + 90.0).to_radians();
+    let leaned = dab_angles(&jit_brush, [45.0, 0.0], 30);
+    assert!(leaned.iter().any(|&a| angle_diff(a, center) > 0.1));
+    assert!(leaned.iter().all(|&a| angle_diff(a, center) <= std::f32::consts::FRAC_PI_2 + 1e-4));
 }
 
 #[test]
