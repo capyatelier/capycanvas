@@ -336,6 +336,7 @@ fn orientation_turn(turns: [f32; 4], saved: Option<f64>) -> f32 {
 
 const WETTEST_PAINT: f32 = 0.8;
 const ATTACK_HOLD: f32 = 2.5;
+const FAINTEST_PAINT: f32 = 1.0 / 255.0;
 
 fn decode_transfer(number: &impl Fn(&str) -> Option<f64>) -> (BrushAccumulation, bool, bool) {
     use BrushAccumulation::*;
@@ -923,7 +924,7 @@ fn read_brush<R: Read + Seek>(
     let sharp_grain = number("textureFilter").is_some_and(|v| v < 0.5);
 
     if switched_on("alphaThreshold") {
-        let amt = number("alphaThresholdAmount").map_or(0.0, sat_f32);
+        let amt = number("alphaThresholdAmount").map_or(0.0, sat_f32).max(FAINTEST_PAINT);
         settings.insert("alpha_threshold".into(), amt);
         settings.insert("alpha_cutoff_mode".into(), f32::from(AlphaCutoffMode::Hard as u8));
     }

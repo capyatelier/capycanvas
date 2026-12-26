@@ -4121,11 +4121,11 @@ fn procreate_independent_filters_and_alpha_cutoff() {
 
     let s_sharp = procreate_brush(vec![("shapeFilter", 0.0), ("shapeFilterMode", 1.0), ("textureFilter", 0.0), ("alphaThreshold", 1.0), ("alphaThresholdAmount", 0.0)]).to_snapshot().unwrap();
     let e_sharp = s_sharp.options.as_ref().unwrap();
-    assert_eq!((s_sharp.rendering.anti_aliasing, e_sharp.classic_tip_lod, e_sharp.sharp_grain, s_sharp.rendering.alpha_cutoff()), (false, false, true, AlphaCutoff::Hard(0.0)));
+    assert_eq!((s_sharp.rendering.anti_aliasing, e_sharp.classic_tip_lod, e_sharp.sharp_grain, s_sharp.rendering.alpha_cutoff()), (false, false, true, AlphaCutoff::Hard(1.0 / 255.0)));
 
     let s_classic = procreate_brush(vec![("shapeFilter", 1.0), ("shapeFilterMode", 1.0), ("textureFilter", 1.0), ("textureFilterMode", 0.0), ("alphaThreshold", 1.0)]).to_snapshot().unwrap();
     let e_classic = s_classic.options.as_ref().unwrap();
-    assert_eq!((s_classic.rendering.anti_aliasing, e_classic.classic_tip_lod, e_classic.sharp_grain, s_classic.rendering.alpha_cutoff()), (true, true, false, AlphaCutoff::Hard(0.0)));
+    assert_eq!((s_classic.rendering.anti_aliasing, e_classic.classic_tip_lod, e_classic.sharp_grain, s_classic.rendering.alpha_cutoff()), (true, true, false, AlphaCutoff::Hard(1.0 / 255.0)));
     assert_eq!(e_classic.shape_lod_ceiling(), 4);
 }
 
@@ -4193,7 +4193,7 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     assert!((snap.bounds.maximum_size - unit).abs() < 1e-3);
     assert!((snap.resolved_size_bounds().1 - unit).abs() < 1e-3);
     assert_eq!(snap.rendering.accumulation, BrushAccumulation::Capped);
-    assert_eq!(snap.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.0));
+    assert_eq!(snap.rendering.alpha_cutoff(), AlphaCutoff::Hard(1.0 / 255.0));
     assert_eq!([snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], [0.8, 0.5]);
     let compiled = snap.natural_curves.as_ref().unwrap();
     assert_eq!(distinct_tables(compiled), 2);
