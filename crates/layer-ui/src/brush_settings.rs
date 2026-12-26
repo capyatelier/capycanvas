@@ -1186,6 +1186,7 @@ pub enum SavedBrushTexture {
 impl SavedBrushTexture {
     pub(crate) fn valid_asset(asset: &str) -> bool {
         layer_core::paper::is_builtin_paper_asset(asset)
+            || layer_core::tip_masks::is_builtin_stroke_texture(asset)
             || layer_core::paper::paper_id_from_asset(asset)
                 .is_some_and(crate::paper_library::valid_paper_id)
     }

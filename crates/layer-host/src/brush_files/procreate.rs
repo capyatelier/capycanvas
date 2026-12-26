@@ -396,6 +396,30 @@ const GRAIN_STAND_INS: &[(Option<&str>, &[&str])] = &[
     (Some("weathered_wood"), &["bark", "wood"]),
 ];
 
+pub(super) const STOCK_PICTURES: &str = include_str!("procreate_pictures.tsv");
+
+fn stock_picture(kind: &str, stock_path: &str) -> Option<&'static str> {
+    let name = stock_path.rsplit('/').next()?;
+    STOCK_PICTURES.lines().find_map(|line| {
+        let (listed_kind, rest) = line.split_once('\t')?;
+        let (listed, picture) = rest.split_once('\t')?;
+        (listed_kind == kind && listed == name).then_some(picture)
+    })
+}
+
+fn tip_stand_in(stock_path: &str) -> TipStandIn {
+    stock_picture("tip", stock_path).map(TipStandIn::Image)
+        .or_else(|| best_stand_in(stock_path, TIP_STAND_INS))
+        .unwrap_or(TipStandIn::Image(ROUGH_BLOB_TIP_ASSET))
+}
+
+fn grain_stand_in(stock_path: &str) -> Option<String> {
+    match stock_picture("texture", stock_path) {
+        Some(picture) => (picture != "none").then(|| picture.to_owned()),
+        None => best_stand_in(stock_path, GRAIN_STAND_INS).unwrap_or(Some(DEFAULT_PAPER)).map(paper_asset_id),
+    }
+}
+
 fn best_stand_in<T: Copy>(stock_path: &str, table: &[(T, &[&str])]) -> Option<T> {
     let words: HashSet<String> = stock_path
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -675,7 +699,7 @@ fn read_brush<R: Read + Seek>(
         tip = SavedBrushTip::Image { asset };
     } else if let Some(stock) = &shape_bundled {
         flags.stand_in_tip = true;
-        match best_stand_in(stock, TIP_STAND_INS).unwrap_or(TipStandIn::Image(ROUGH_BLOB_TIP_ASSET)) {
+        match tip_stand_in(stock) {
             TipStandIn::Round { hardness } => {
                 analytic_round = true;
                 settings.insert("hardness".into(), hardness);
@@ -889,10 +913,10 @@ fn read_brush<R: Read + Seek>(
         }
     } else if let Some(stock) = &grain_bundled {
         let tone_of_white = number("textureBrightness").unwrap_or(0.0) + 0.5 * number("textureContrast").unwrap_or(0.0);
-        if let Some(paper_id) = best_stand_in(stock, GRAIN_STAND_INS).unwrap_or(Some(DEFAULT_PAPER)) {
+        if let Some(asset) = grain_stand_in(stock) {
             flags.stand_in_grain = true;
-            texture = Some(SavedBrushTexture::Image { asset: paper_asset_id(paper_id) });
-        } else if tone_of_white < 0.0 && !grain_inverted {
+            texture = Some(SavedBrushTexture::Image { asset });
+        } else if tone_of_white < 0.0 && !grain_inverted && stock_picture("texture", stock).is_none() {
             texture = blank_grain(255, budget)?;
         }
     }

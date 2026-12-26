@@ -101,7 +101,7 @@ rendering modes; bleed, falloff and alpha threshold.
 | Brush size | **Silent.** Estimated in pixels from where the paint slider sits between the smallest and largest size, with its own scale for round tips | A check of the size scale |
 | Wet and burnt edges | Both import, with the burnt edge's blend mode. They are approximate on brushes that mix paint; reported. A brush that only moves paint has none | Both edges on brushes that mix paint |
 | Metallic and roughness | Left out; reported for material images, bundled paths or metallic above 1%. A roughness amount alone isn't reported | Materials for 3D painting |
-| Procreate's built-in tips and textures | Similar Capy images; reported. A named blank grain gets a plain white grain if its brightness and contrast weaken the paint, and none otherwise | — |
+| Procreate's built-in tips and textures | Similar Capy images; reported. `procreate_pictures.tsv` picks them by file name, and other names go by their words. A named blank grain gets a plain white grain if its brightness and contrast weaken the paint, and none otherwise | — |
 | Brush previews | **Silent.** The preview's size, pressure, tilt, single stamp and wet mix switch import, and Brushes draws Procreate's sample stroke with them. The extra size Procreate gives fast brushes in its preview is left out | That extra size |
 
 ## Losses shared by all three

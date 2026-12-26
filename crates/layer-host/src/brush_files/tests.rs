@@ -1574,7 +1574,8 @@ fn procreate_grain_height_modes_import_from_both_numberings() {
 
 #[test]
 fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
-    use layer_core::paper::paper_asset_id;
+    use layer_core::paper::{is_builtin_paper_asset, paper_asset_id};
+    use layer_core::tip_masks::{is_builtin_stroke_texture, is_builtin_tip};
     use layer_core::{ROUGH_BLOB_TIP_ASSET, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET, WATERCOLOR_TIP_TEXTURE_ASSET};
     let stock = |key: &'static str, path: &str| {
         let archive = build_procreate_archive(|b| vec![("name", b.string("Stock")), (key, b.string(path))], 100_000);
@@ -1595,20 +1596,33 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
     assert_eq!(stock("bundledShapePath", "Brush-Preset-Blank.png").tip, Some(SavedBrushTip::Image { asset: full_square }));
     let image = |path: &str| stock("bundledShapePath", path).tip;
     let builtin = |asset: &str| Some(SavedBrushTip::Image { asset: asset.into() });
-    assert_eq!(image("Brush-Artery-Burst.jpg"), builtin(SPLATTER_TIP_ASSET));
-    assert_eq!(image("Brush-Preset-Halftone.png"), builtin(SCATTERED_DOTS_TIP_ASSET));
-    assert_eq!(image("Brush-Artery-Water-Bleed.jpg"), builtin(WATERCOLOR_TIP_TEXTURE_ASSET));
-    assert_eq!(image("Procreate_Library/Shearwater_Shape.png"), builtin(ROUGH_BLOB_TIP_ASSET));
+    assert_eq!(image("My-Burst.jpg"), builtin(SPLATTER_TIP_ASSET));
+    assert_eq!(image("My-Halftone.png"), builtin(SCATTERED_DOTS_TIP_ASSET));
+    assert_eq!(image("My-Water-Bleed.jpg"), builtin(WATERCOLOR_TIP_TEXTURE_ASSET));
+    assert_eq!(image("Procreate_Library/Unknown_Shape.png"), builtin(ROUGH_BLOB_TIP_ASSET));
 
     let paper = |path: &str| stock("bundledGrainPath", path).texture;
     let builtin_paper = |id: &str| Some(SavedBrushTexture::Image { asset: paper_asset_id(id) });
-    assert_eq!(paper("Pastel-Board-Coarse.jpg"), builtin_paper("coarse_sanded"));
-    assert_eq!(paper("Pastel-Board-Wash.jpg"), builtin_paper("cold_press"));
-    assert_eq!(paper("Brush-Artery-Charcoal-Rough.jpg"), builtin_paper("sanded_pastel"));
-    assert_eq!(paper("Brush-Preset-Square-Dots.jpg"), builtin_paper("pastel_paper"));
-    assert_eq!(paper("Brush-Artery-Worn-Dots.jpg"), builtin_paper("sand"));
-    assert_eq!(paper("Procreate_Library/Sandpiper_Grain.png"), builtin_paper(layer_core::paper::DEFAULT_PAPER));
+    assert_eq!(paper("My-Board-Coarse.jpg"), builtin_paper("coarse_sanded"));
+    assert_eq!(paper("My-Board-Wash.jpg"), builtin_paper("cold_press"));
+    assert_eq!(paper("My-Charcoal-Rough.jpg"), builtin_paper("sanded_pastel"));
+    assert_eq!(paper("My-Square-Dots.jpg"), builtin_paper("pastel_paper"));
+    assert_eq!(paper("My-Worn-Dots.jpg"), builtin_paper("sand"));
+    assert_eq!(paper("Procreate_Library/Unknown_Grain.png"), builtin_paper(layer_core::paper::DEFAULT_PAPER));
     assert_eq!(paper("Brush-Preset-Blank.png"), None);
+
+    let mut listed = std::collections::BTreeSet::new();
+    for line in super::procreate::STOCK_PICTURES.lines() {
+        let [kind, name, picture] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        assert!(listed.insert((kind, name)), "{line}");
+        let path = format!("Procreate_Library/{name}");
+        let known = is_builtin_tip(picture) || is_builtin_stroke_texture(picture) || is_builtin_paper_asset(picture);
+        match (kind, picture) {
+            ("texture", "none") => assert_eq!(paper(&path), None, "{line}"),
+            ("texture", _) => assert_eq!((known, paper(&path)), (true, Some(SavedBrushTexture::Image { asset: picture.into() })), "{line}"),
+            _ => assert_eq!((known, image(&path)), (true, builtin(picture)), "{line}"),
+        }
+    }
 }
 
 #[test]
