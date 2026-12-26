@@ -508,10 +508,13 @@ Play open-testing option, and dispatches `release.yml` on that tag with
   uploads run in the same wave; a release asks for two, builds first and then
   all-or-nothing store uploads), builds only the selected platforms, and never
   creates a GitHub Release.
-- Android uploads to Play internal testing (and promotes to Play open testing
-  when ticked, or later via **Actions → Promote Android testing release** on
-  the beta tag) and publishes the Play-signed APK under
-  `downloads.capycanvas.art/beta-downloads/android/index.html`.
+- Android uploads to Play internal testing, promotes to Play open testing by
+  default (untick `play_open_testing` to keep the beta on internal testing only;
+  promote later via **Actions → Promote Android testing release** on the beta
+  tag), and publishes the Play-signed APK under
+  `downloads.capycanvas.art/beta-downloads/android/index.html`. A Play upload
+  fails while Google is still reviewing an earlier change, because commits use
+  `ERROR_IF_IN_REVIEW`, so wait for the review and push the beta again.
 - iPad and Mac upload to TestFlight and run `apps/layer-apple-gpu/testflight.py`
   to wait for processing, set `en-US` What's New notes, attach beta groups, and
   submit for external beta review when needed.

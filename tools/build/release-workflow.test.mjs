@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { tmpdir } from "node:os";
@@ -217,17 +217,122 @@ test("betas skip the saved-data fixture gate while releases enforce it", () => {
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
 
-test("Push beta validates before tagging, serializes tag creation, and dispatches with publish=true", () => {
+test("Push beta validates before tagging, serializes tag creation, and dispatches with publish=true", (t) => {
   assert.match(beta, /^concurrency:\n  group: push-beta\n  cancel-in-progress: false$/m);
   assert.match(beta, /^permissions:\n  contents: write\n  actions: write$/m);
+  const openTestingInput = beta.match(/^      play_open_testing:\n((?:        .*\n)+)/m)?.[1];
+  assert.ok(openTestingInput, "play_open_testing input exists");
+  const openTestingDefault = openTestingInput.match(/^        default: (\S+)$/m)?.[1];
+  assert.equal(openTestingDefault, "true");
+  assert.match(openTestingInput, /internal testing/i);
   const push = job(beta, "push");
   const prepareIndex = push.indexOf("- id: prepare");
   const tagIndex = push.indexOf("- name: Create and push annotated beta tag");
   const dispatchIndex = push.indexOf("- name: Dispatch release workflow");
   assert.ok(prepareIndex >= 0 && prepareIndex < tagIndex && tagIndex < dispatchIndex);
+  assert.doesNotMatch(push, /Play open testing requires Android/);
   assert.match(push, /git ls-remote --tags origin "refs\/tags\/v\$version-beta\.\*" \| python3 tools\/build\/build_number\.py next-beta "\$version"/);
   assert.doesNotMatch(push, /git ls-remote.*<<['"]?PY/);
   assert.match(push, /gh workflow run release\.yml --ref "\$TAG" -f publish=true -f platforms="\$PLATFORMS"/);
+  assert.equal((push.match(/PLAY_OPEN_TESTING: \$\{\{ steps\.prepare\.outputs\.play_open_testing \}\}/g) ?? []).length, 2);
+
+  const stepScript = (step) => step.split("        run: |\n")[1]
+    .split("\n")
+    .filter(line => line.startsWith("          ") || !line.trim())
+    .map(line => line.slice(10))
+    .join("\n");
+  const prepareScript = stepScript(push.slice(prepareIndex, tagIndex));
+  const tagScript = stepScript(push.slice(tagIndex, dispatchIndex));
+
+  const dir = mkdtempSync(join(tmpdir(), "capy-push-beta-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = join(dir, "origin.git");
+  const work = join(dir, "work");
+  const bin = join(dir, "bin");
+  mkdirSync(origin, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  const git = (cwd, ...args) => {
+    const res = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, `${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  git(origin, "init", "--bare", "-q");
+  git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true");
+  git(work, "init", "-q", "-b", "main");
+  writeFileSync(join(work, "Cargo.toml"), '[workspace.package]\nversion = "1.2.0"\n');
+  git(work, "add", "Cargo.toml");
+  git(work, "commit", "-qm", "init");
+  const sha = git(work, "rev-parse", "HEAD");
+  git(work, "remote", "add", "origin", `file://${origin}`);
+  git(work, "push", "-q", "origin", "main");
+  symlinkSync(join(root, "tools"), join(work, "tools"));
+
+  const cargoB64 = Buffer.from('[workspace.package]\nversion = "1.2.0"\n').toString("base64");
+  const ghPath = join(bin, "gh");
+  writeFileSync(ghPath, [
+    "#!/bin/bash",
+    'case "$2" in',
+    `  */commits/*) echo "${sha}" ;;`,
+    `  */contents/Cargo.toml*) echo "${cargoB64}" ;;`,
+    '  */compare/*) echo "identical" ;;',
+    '  *) exit 1 ;;',
+    "esac",
+  ].join("\n") + "\n");
+  chmodSync(ghPath, 0o755);
+
+  let runIndex = 0;
+  const runPush = (inputs) => {
+    const outFile = join(dir, `out-${++runIndex}`);
+    writeFileSync(outFile, "");
+    const baseEnv = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      GITHUB_REPOSITORY: "capyatelier/capycanvas",
+      GITHUB_OUTPUT: outFile,
+      TARGET_REF: "main",
+      ANDROID: "false",
+      IPAD: "false",
+      MAC: "false",
+      LINUX: "false",
+      WINDOWS: "false",
+      PLAY_OPEN_TESTING: openTestingDefault,
+      NOTES: "",
+      ...inputs,
+    };
+    const prep = spawnSync("bash", ["-e", "-c", prepareScript], { cwd: work, env: baseEnv, encoding: "utf8" });
+    assert.equal(prep.status, 0, prep.stdout + prep.stderr);
+    const outputs = Object.fromEntries(readFileSync(outFile, "utf8").trim().split("\n").map(line => line.split("=")));
+    const tagRes = spawnSync("bash", ["-e", "-c", tagScript], {
+      cwd: work,
+      env: {
+        ...baseEnv,
+        SHA: outputs.sha,
+        TAG: outputs.tag,
+        LABEL: outputs.label,
+        PLATFORMS: outputs.platforms,
+        PLAY_OPEN_TESTING: outputs.play_open_testing,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(tagRes.status, 0, tagRes.stdout + tagRes.stderr);
+    return { outputs, message: git(origin, "tag", "-l", "--format=%(contents)", outputs.tag) };
+  };
+
+  const linuxOnly = runPush({ LINUX: "true" });
+  assert.equal(linuxOnly.outputs.play_open_testing, "false");
+  assert.match(linuxOnly.message, /^Platforms: linux$/m);
+  assert.match(linuxOnly.message, /^Play-Open-Testing: false$/m);
+
+  const androidDefault = runPush({ ANDROID: "true" });
+  assert.equal(androidDefault.outputs.play_open_testing, "true");
+  assert.match(androidDefault.message, /^Platforms: android$/m);
+  assert.match(androidDefault.message, /^Play-Open-Testing: true$/m);
+
+  const androidInternal = runPush({ ANDROID: "true", PLAY_OPEN_TESTING: "false" });
+  assert.equal(androidInternal.outputs.play_open_testing, "false");
+  assert.match(androidInternal.message, /^Platforms: android$/m);
+  assert.match(androidInternal.message, /^Play-Open-Testing: false$/m);
 });
 
 test("private archives and reports never enter GitHub Release assets", () => {

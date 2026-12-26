@@ -28,8 +28,8 @@ on:
         default: false
         type: boolean
       play_open_testing:
-        description: Also promote the Android beta to Google Play open testing
-        default: false
+        description: Promote the Android beta to Google Play open testing (untick for internal testing only)
+        default: true
         type: boolean
       notes:
         description: Optional short beta notes (max 500 chars)
@@ -69,10 +69,8 @@ jobs:
             echo "::error::Select at least one platform."
             exit 1
           fi
-          if [[ "$PLAY_OPEN_TESTING" == "true" && "$ANDROID" != "true" ]]; then
-            echo "::error::Play open testing requires Android to be selected."
-            exit 1
-          fi
+          play_open_testing=false
+          [[ "$ANDROID" == "true" && "$PLAY_OPEN_TESTING" == "true" ]] && play_open_testing=true
           if [[ -n "$NOTES" ]]; then
             python3 - <<'PY'
           import os, sys
@@ -110,13 +108,14 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "platforms=$platform_list" >> "$GITHUB_OUTPUT"
+          echo "play_open_testing=$play_open_testing" >> "$GITHUB_OUTPUT"
       - name: Create and push annotated beta tag
         env:
           SHA: ${{ steps.prepare.outputs.sha }}
           TAG: ${{ steps.prepare.outputs.tag }}
           LABEL: ${{ steps.prepare.outputs.label }}
           PLATFORMS: ${{ steps.prepare.outputs.platforms }}
-          PLAY_OPEN_TESTING: ${{ inputs.play_open_testing }}
+          PLAY_OPEN_TESTING: ${{ steps.prepare.outputs.play_open_testing }}
           NOTES: ${{ inputs.notes }}
         run: |
           git fetch --depth=1 origin "$SHA"
@@ -134,7 +133,7 @@ jobs:
           SHA: ${{ steps.prepare.outputs.sha }}
           TAG: ${{ steps.prepare.outputs.tag }}
           PLATFORMS: ${{ steps.prepare.outputs.platforms }}
-          PLAY_OPEN_TESTING: ${{ inputs.play_open_testing }}
+          PLAY_OPEN_TESTING: ${{ steps.prepare.outputs.play_open_testing }}
         run: |
           gh workflow run release.yml --ref "$TAG" -f publish=true -f platforms="$PLATFORMS"
           run_url=""
