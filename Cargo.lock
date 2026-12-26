@@ -877,6 +877,7 @@ dependencies = [
  "ctk",
  "ctk-runtime",
  "ctk-scene",
+ "png 0.17.16",
  "pollster",
  "wgpu",
 ]
@@ -1862,6 +1863,7 @@ dependencies = [
 name = "layer-bench"
 version = "1.2.0"
 dependencies = [
+ "ctk-headless",
  "layer-core",
  "layer-engine",
  "layer-render",

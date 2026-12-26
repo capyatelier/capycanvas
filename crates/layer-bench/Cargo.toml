@@ -7,6 +7,7 @@ description = "Completed-work wgpu canvas benchmark and brush-preview generator"
 license.workspace = true
 
 [dependencies]
+ctk-headless = { path = "../ctk-headless" }
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }
 layer-render = { path = "../layer-render" }

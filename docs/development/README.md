@@ -19,7 +19,7 @@ and follow the rules in [`AGENTS.md`](../../AGENTS.md) and the
 | [Publication](publication.md) | Licensing, dependencies and distribution checks. |
 | [Releasing](releasing.md) | Versions, signing, store submissions, website deployment and handling private publishing information. |
 | [GPU benchmark workloads](gpu-raster-benchmarks.md) | Offscreen GPU workloads for comparing revisions. |
-| [Stroke recording](stroke-recording.md) | Recording tablet input and replaying it for predictor comparisons. |
+| [Stroke recording](stroke-recording.md) | Recording tablet input, replaying it for predictor comparisons, and filming strokes or the whole app. |
 
 ## Build a client
 

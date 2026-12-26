@@ -363,8 +363,12 @@ impl HeadlessShellController {
         self.driver.mode() == PresentationMode::Auto && self.advance_to_next_deadline()
     }
 
+    pub fn settle(&self) -> Option<u64> {
+        self.stepped.as_ref().and_then(|stepped| stepped.settle())
+    }
+
     pub fn advance_to_next_deadline(&self) -> bool {
-        let Some(deadline) = self.stepped.as_ref().and_then(|stepped| stepped.settle()) else { return false };
+        let Some(deadline) = self.settle() else { return false };
         self.clock.advance_to(deadline);
         self.wake_wakers();
         true

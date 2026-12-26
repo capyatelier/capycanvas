@@ -139,7 +139,8 @@ cargo run --locked --release -p layer-bench -- --replay scene.json out
 
 `lead_s` is how long the picture shows before the first contact. The other
 fields keep their meaning: `frames_per_second`, `capture_fps` for the frames
-written to `out/frames/`, `until_s` and `snapshots_s`. Input plays in delivery
+written to `out/frames/`, `until_s` and `snapshots_s`. `capture_from_s` skips the
+frames before a time, except the first. Input plays in delivery
 order at its recorded times after the lead, with timestamps moved onto the
 replay clock, and each contact first gets its recorded settings, layer and view.
 Hover and input that never became an engine contact are skipped. Contacts on a
@@ -163,6 +164,34 @@ Times are in video seconds, the clock of `lead_s` and the frames. `tool` is
 the artist's own brushes. `bounds_px` is `[left, top, right, bottom]` in canvas
 pixels: the contact's input points widened by half the brush diameter and
 clipped to the canvas.
+
+## Filming the whole app
+
+`capy-film` runs the app without a window on a stepped clock and writes what it
+shows as numbered PNG frames, so a video of any tool, panel or filter needs no
+display and never drops a frame:
+
+```sh
+cargo run --locked --release -p layer-ui-driver --bin capy-film -- 972 594 2 < requests.jsonl
+```
+
+The arguments are the logical window size, the scale and an optional refresh
+rate. Each input line is one JSON request, and each gets one JSON line back, with
+an `error` when the app refuses it:
+
+| `do` | What it does |
+|---|---|
+| `canvas`, `open`, `choose` | Start a drawing of `width` × `height`, open `files`, or answer the next file dialog with `files` |
+| `act`, `press` | Send a `UiAction`; `press` sends it through the control on screen that offers it |
+| `settings` | Replace the app settings |
+| `state`, `tree` | Report the camera, layers, tool settings and layout, or every control's role, label, value and place |
+| `shot` | Save one picture to `file`, cut to `crop` |
+| `play` | Play `cues` until `until_s` and write `frames` at `fps` |
+
+A cue has a time `at` and one input: `act`, `press`, `pen`, `pen_leave`,
+`touch`, `mouse`, `mouse_leave` or `key`. Positions are logical window points.
+`hold` makes `play` wait for each frame to finish drawing before it moves on; use
+it for heavy filters.
 
 ## Evaluating visible stability and tracking
 

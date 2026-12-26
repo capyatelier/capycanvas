@@ -1,0 +1,63 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+struct Film { child: Child, replies: BufReader<ChildStdout> }
+
+impl Film {
+    fn launch() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_capy-film")).args(["480", "360", "1"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let replies = BufReader::new(child.stdout.take().unwrap());
+        let mut film = Self { child, replies };
+        assert_eq!(film.reply(), json!({"ready": true}));
+        film
+    }
+
+    fn reply(&mut self) -> Value {
+        let mut line = String::new();
+        self.replies.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ask(&mut self, request: Value) -> Value {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
+        self.reply()
+    }
+
+    fn close(mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+fn picture(path: &Path) -> Vec<u8> {
+    let mut reader = png::Decoder::new(std::fs::File::open(path).unwrap()).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    pixels
+}
+
+#[test]
+fn a_filmed_pen_stroke_paints_the_canvas_frame_by_frame() {
+    let directory = std::env::temp_dir().join(format!("capy-film-{}", std::process::id()));
+    let mut film = Film::launch();
+    assert_eq!(film.ask(json!({"do": "canvas", "width": 400, "height": 300})), json!({"ok": true}));
+    let work_area = film.ask(json!({"do": "state"}))["work_area"].clone();
+    let [left, top, width, height] = [0, 1, 2, 3].map(|side| work_area[side].as_f64().unwrap());
+    let at = |share: f64| [left + width * (0.3 + 0.4 * share), top + height * 0.5];
+    let cues: Vec<_> = (0..=30).map(|step| {
+        let phase = match step { 0 => "down", 30 => "up", _ => "move" };
+        json!({"at": f64::from(step) / 60.0, "pen": {"phase": phase, "at": at(f64::from(step) / 30.0), "pressure": 0.8, "tilt": [0.0, 0.0]}})
+    }).collect();
+    let filmed = film.ask(json!({"do": "play", "cues": cues, "until_s": 1.0, "fps": 30, "frames": directory}));
+    assert_eq!(filmed["frames"], 30, "{filmed}");
+    let refused = film.ask(json!({"do": "act", "action": {"type": "set_zoom"}}));
+    assert!(refused["error"].is_string(), "{refused}");
+    film.close();
+    let frames = [0, 10, 29].map(|frame| picture(&directory.join(format!("{frame:05}.png"))));
+    let changed = |a: usize, b: usize| frames[a].iter().zip(&frames[b]).filter(|(x, y)| x.abs_diff(**y) > 24).count();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(changed(0, 1) > 200 && changed(0, 2) > changed(0, 1) * 3 / 2, "{} then {}", changed(0, 1), changed(0, 2));
+}

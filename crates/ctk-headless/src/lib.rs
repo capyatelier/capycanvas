@@ -1,5 +1,6 @@
 pub mod a11y;
 pub mod clock;
+pub mod frames;
 pub mod input;
 pub mod platform;
 pub mod services;
@@ -10,6 +11,7 @@ pub use a11y::HeadlessAccessibilityHandle;
 pub(crate) use a11y::HeadlessAccessibility;
 pub use clock::SyntheticClock;
 pub use ctk_scene::CursorIcon;
+pub use frames::{Channels, Picture, PngFrames};
 pub use input::{
     HeadlessEvent, ImeEvent, ImeState, InputPhase, KEYSYM_ESCAPE, KEYSYM_RETURN, KeyEvent,
     KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,

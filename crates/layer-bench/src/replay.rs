@@ -1,5 +1,6 @@
 use super::*;
 use blend_study::write_rgba;
+use ctk_headless::{Channels, Picture, PngFrames};
 use layer_core::{BrushSnapshot, EffectValue, TextureSource, WorkingState};
 use layer_engine::recording::{self, Policy, Record};
 use layer_render_wgpu::{SdrSurfaceColor, ViewportPresenter};
@@ -18,6 +19,8 @@ struct Scene {
     #[serde(default = "sixty")]
     frames_per_second: u32,
     capture_fps: Option<u32>,
+    #[serde(default)]
+    capture_from_s: f64,
     #[serde(default)]
     until_s: f64,
     #[serde(default)]
@@ -130,7 +133,7 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
     let end = [Duration::try_from_secs_f64(scene.until_s)?, cues.last().map_or(Duration::ZERO, |cue| cue.at)]
         .into_iter().chain(snapshots.last().map(|&(_, at)| at)).max().unwrap_or_default();
 
-    let extent = canvas.engine.document().composition().size;
+    let (extent, rolls) = (canvas.engine.document().composition().size, Duration::try_from_secs_f64(scene.capture_from_s)?);
     canvas.engine.set_display_period(Some(period.as_nanos() as u64));
     canvas.settled_rgba()?;
     let mut presenter = ViewportPresenter::for_surface(canvas.engine.backend(), wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb)
@@ -139,7 +142,7 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
     let frames = directory.join("frames");
     fs::create_dir_all(if every.is_some() { &frames } else { directory })?;
 
-    let clock = Instant::now();
+    let (clock, pictures) = (Instant::now(), PngFrames::default());
     let (mut next, mut written, mut pending) = (0, 0, snapshots.into_iter().peekable());
     for frame in 0.. {
         let at = period * frame;
@@ -157,8 +160,8 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
         canvas.clock_ns = Some((START + at).as_nanos() as u64);
         canvas.draw()?;
         canvas.drain_submitted()?;
-        if every.is_some_and(|every| frame.is_multiple_of(every)) {
-            write_rgba(&frames.join(format!("{written:05}.png")), extent[0], extent[1], &presented(&mut canvas, &mut presenter, extent)?)?;
+        if every.is_some_and(|every| frame.is_multiple_of(every)) && (frame == 0 || at >= rolls) {
+            pictures.push(frames.join(format!("{written:05}.png")), presented(&mut canvas, &mut presenter, extent)?)?;
             written += 1;
         }
         while let Some((seconds, _)) = pending.next_if(|&(_, due)| due <= at) {
@@ -168,6 +171,7 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
         }
         if at >= end { break; }
     }
+    pictures.finish()?;
     if scene.recording.is_some() {
         fs::write(directory.join("recording.json"), serde_json::to_string_pretty(&summary(extent, &contacts))?)?;
     }
@@ -406,11 +410,11 @@ fn shown(canvas: &mut Canvas, presenter: &mut ViewportPresenter) -> Result<(), S
     Ok(())
 }
 
-fn presented(canvas: &mut Canvas, presenter: &mut ViewportPresenter, [width, height]: [u32; 2]) -> Result<Vec<u8>, String> {
+fn presented(canvas: &mut Canvas, presenter: &mut ViewportPresenter, [width, height]: [u32; 2]) -> Result<Picture, String> {
     canvas.wait_idle()?;
     let view = ViewState { width_px: width, height_px: height, document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
     let image = pollster::block_on(presenter.readback_rgba8(canvas.engine.backend(), view, [0.0, 0.0, 0.0, 1.0])).map_err(|error| error.to_string())?;
-    Ok(image.bytes.chunks(image.stride as usize).flat_map(|row| &row[..width as usize * 4]).copied().collect())
+    Ok(Picture { pixels: image.bytes, stride: image.stride as usize, channels: Channels::Rgba, crop: [0, 0, width, height] })
 }
 
 fn paint(canvas: &mut Canvas) -> Result<Vec<u8>, String> {
@@ -449,6 +453,22 @@ mod tests {
     fn rgb(pixels: &[u8], [x, y]: [usize; 2]) -> [i32; 3] {
         let at = (y * 256 + x) * 4;
         [0, 1, 2].map(|channel| i32::from(pixels[at + channel]))
+    }
+
+    #[test]
+    fn a_later_capture_start_keeps_the_first_frame_and_skips_to_its_time() {
+        let scene = |from: Option<f64>| {
+            let mut scene = json!({"canvas": {"width_px": 256, "height_px": 256, "paper_seed": 7}, "capture_fps": 10, "until_s": 1.0,
+                "strokes": [stroke(0.0, 128.0, [0.1, 0.2, 0.5], 0.8)]});
+            if let Some(seconds) = from { scene["capture_from_s"] = json!(seconds); }
+            scene
+        };
+        let files: Vec<_> = (0..=10).map(|frame| format!("frames/{frame:05}.png")).collect();
+        let every = replayed("capture-all", scene(None), &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let late = replayed("capture-late", scene(Some(0.55)), &["frames/00000.png", "frames/00001.png"]);
+        let distance = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+        let nearest = |picture: &[u8]| every.iter().enumerate().min_by_key(|(_, other)| distance(picture, other)).unwrap().0;
+        assert_eq!([nearest(&late[0]), nearest(&late[1])], [0, 6]);
     }
 
     #[test]

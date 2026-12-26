@@ -450,6 +450,10 @@ impl HeadlessController {
         self.shell.step_idle()
     }
 
+    pub fn settle(&self) -> Option<u64> {
+        self.shell.settle()
+    }
+
     pub fn advance_to_next_deadline(&self) -> bool {
         self.shell.advance_to_next_deadline()
     }
