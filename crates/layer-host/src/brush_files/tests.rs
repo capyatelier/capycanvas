@@ -186,6 +186,12 @@ fn a_photoshop_brush_that_names_no_opacity_paints_at_full_opacity() {
 }
 
 #[test]
+fn a_photoshop_build_up_stroke_stays_within_the_opacity_of_its_stamps() {
+    let brush = read_photoshop(&[photoshop_round("Airbrush").with("Rpt ", Value::Boolean(true))]).imported.pack.brushes[0].painted().unwrap();
+    assert_eq!(brush.rendering.accumulation, layer_core::BrushAccumulation::Uniform);
+}
+
+#[test]
 fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export() {
     let preset = |control| photoshop_round("Controlled")
         .with("useTipDynamics", Value::Boolean(true))

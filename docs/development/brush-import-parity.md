@@ -41,7 +41,7 @@ the minimum in the file, and the tip turns up to half a turn either way.
 | Texture jitter | **Silent.** With Texture Each Tip on, depth jitter and depth controls import; off drops both. Height and Linear Height stay at the middle of the depth's range, so light pressure can paint too much. Without the switch they're still read for a texture applied once to the stroke | Depth that follows the pen in Height and Linear Height. Match the depth controls when the switch is missing |
 | Colour jitter | **Silent.** Colour can vary per dab or per stroke; only per-dab variation keeps the control for mixing in the background colour | Keep colour controls on each stroke |
 | Color purity | Left off; reported when colour dynamics are on and purity changes by more than 1% | Purity in colour dynamics |
-| Build-up | **Silent.** Becomes flow with timed painting left off, so holding the pen still adds no paint | Map the rate and check the mark at rest |
+| Build-up | **Silent.** Left off, so holding the pen still adds no paint; a moving stroke paints the same with and without it | Map the rate and check the mark at rest |
 | Spacing switched off | **Silent.** The spacing value is read even when spacing is off | Photoshop's spacing when it's off |
 | Wet edges | A 20% wet edge at 60% of the brush's opacity, so the middle is thinner than the rim; reported | Photoshop's wider rim on image tips |
 | Tip noise | Left off; reported | Tip noise |

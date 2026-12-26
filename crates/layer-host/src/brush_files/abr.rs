@@ -688,9 +688,6 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if desc_bool(preset, "Nose") == Some(true) {
                 push_note(&mut notes, BrushImportNote::AbrTipNoiseLeftOff);
             }
-            if desc_bool(preset, "Rpt ") == Some(true) {
-                settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
-            }
             if let Some(to) = desc_obj(preset, "toolOptions") {
                 if let Some(op) = desc_pct(to, "Opct") { settings.insert("opacity".into(), op.clamp(0.0, 1.0)); }
                 if let Some(fl) = desc_pct(to, "flow") { settings.insert("flow".into(), fl.clamp(0.0, 1.0)); }
