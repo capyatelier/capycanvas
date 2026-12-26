@@ -697,7 +697,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (edit, targets)
                 } else {
                     let members = candidate.layer_move_targets(&roots).map_err(error)?;
-                    let edit = candidate.move_layers_edit(&roots, delta).map_err(error)?;
+                    let moves: Vec<_> = roots.iter().map(|&h| (h, delta)).collect();
+                    let edit = candidate.move_layers_edit(&moves).map_err(error)?;
                     candidate.apply(edit.clone()).map_err(error)?;
                     let sources: Vec<_> = members.iter().flat_map(|h| [
                         candidate.scene().source_target(*h),
@@ -1103,7 +1104,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(offset) = delta.as_affine().filter(|a| a.0[..4] == Affine::IDENTITY.0[..4]).and_then(|a| layer_core::offsets::rounded(Point { x: a.0[4], y: a.0[5] })) {
             let mut candidate = doc.clone();
             let targets = candidate.layer_move_targets(&roots).map_err(error)?;
-            let edit = candidate.move_layers_edit(&roots, offset).map_err(error)?;
+            let moves: Vec<_> = roots.iter().map(|&h| (h, offset)).collect();
+            let edit = candidate.move_layers_edit(&moves).map_err(error)?;
             candidate.apply(edit.clone()).map_err(error)?;
             let mut edits = vec![edit];
             let sources: Vec<_> = targets.iter().flat_map(|h| [candidate.scene().source_target(*h), candidate.scene().occurrence(*h).and_then(|o| o.mask.as_ref()).map(|m| SourceTarget::Coverage(m.source))]).flatten().collect();

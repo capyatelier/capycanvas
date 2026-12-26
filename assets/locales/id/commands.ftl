@@ -250,6 +250,20 @@ commands-select-an-anchor-inside-a-path-to-split = Pilih titik di dalam jalur un
 commands-select-paths-to-make-a-compound-path = Pilih dua jalur atau lebih untuk membuat jalur gabungan
 commands-select-a-compound-path-to-release = Pilih jalur gabungan untuk dilepas
 menu-arrange = Atur
+menu-align = Ratakan
+command-align-left = Rata kiri
+command-align-center = Rata tengah horizontal
+command-align-right = Rata kanan
+command-align-top = Rata atas
+command-align-middle = Rata tengah vertikal
+command-align-bottom = Rata bawah
+command-space-evenly-across = Sebar rata horizontal
+command-space-evenly-down = Sebar rata vertikal
+command-align-to-canvas = Ratakan ke kanvas
+commands-align-select-items = Pilih lapisan yang terlihat atau bentuk untuk diratakan
+commands-align-nothing-to-move = Tidak ada yang terlihat untuk diratakan
+commands-space-evenly-needs-three = Pilih setidaknya tiga lapisan atau bentuk untuk disebar rata
+commands-space-evenly-overlap-reverses = Elemen ini tidak muat tanpa mengubah urutannya
 
 command-lower-layer = Turunkan lapisan
 

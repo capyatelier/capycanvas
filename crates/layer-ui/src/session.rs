@@ -118,6 +118,8 @@ mod vector_moves;
 mod vector_paths;
 #[path = "vector_points.rs"]
 mod vector_points;
+#[path = "align.rs"]
+mod align;
 #[path = "vector_properties.rs"]
 mod vector_properties;
 #[path = "color_reduction.rs"]
@@ -401,6 +403,7 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_paths: vector_paths::VectorPaths,
     vector_points: vector_points::VectorPoints,
     vector_taps: vector_moves::VectorTaps,
+    align: align::AlignState,
     mouse_double_click_ns: Option<u64>,
     figure_options: figures::FigureOptions,
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
@@ -739,6 +742,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_paths: Default::default(),
             vector_points: Default::default(),
             vector_taps: Default::default(),
+            align: Default::default(),
             mouse_double_click_ns: None,
             figure_options: Default::default(),
             brush_settings: None,
@@ -3232,10 +3236,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             phone || !self.state.workspace.layout.header.entries().any(|e| matches!(e.item, HeaderItem::Workspaces))]
     }
     fn command_flags(&self, id: CommandId) -> (bool, bool) {
-        self.command_flags_with_tool(id, self.layer_interaction.tool)
+        self.command_flags_with(id, self.layer_interaction.tool, None)
     }
 
     fn command_flags_with_tool(&self, id: CommandId, tool: LayerCanvasTool) -> (bool, bool) {
+        self.command_flags_with(id, tool, None)
+    }
+
+    fn command_flags_with(&self, id: CommandId, tool: LayerCanvasTool, align: Option<align::AlignAvailability>) -> (bool, bool) {
         if id == CommandId::CustomizeWorkspaceUi && self.phone_layout().is_some() { return (false, false); }
         if self.workspace_read_only()
             && !matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform)
@@ -3559,6 +3567,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::DeleteLayer => idle && self.can_delete_layer_rows(self.selected_layers()),
             CommandId::RaiseLayer | CommandId::LowerLayer => idle && self.can_step_layer(id == CommandId::RaiseLayer),
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => idle && self.vector_paths_editable(),
+            CommandId::AlignLeft | CommandId::AlignCenter | CommandId::AlignRight
+            | CommandId::AlignTop | CommandId::AlignMiddle | CommandId::AlignBottom
+            | CommandId::SpaceEvenlyAcross | CommandId::SpaceEvenlyDown => {
+                idle && align::align_op(id).is_some_and(|op| {
+                    align.unwrap_or_else(|| self.align_availability()).refusal(op).is_none()
+                })
+            }
+            CommandId::AlignToCanvas => true,
             CommandId::EncloseFill | CommandId::PaintUnfilled => idle && !matches!(document.working.target, Some(SourceTarget::Coverage(_))),
             CommandId::LassoFill
             | CommandId::Hand | CommandId::Zoom | CommandId::RotateView
@@ -3680,6 +3696,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::LayerMaskEnabled
                 && scene.occurrence(active.unwrap_or_default()).and_then(|l| l.mask.as_ref()).is_some_and(|m| m.enabled))
             || (id == CommandId::TransformSnapping && self.operation.snapping)
+            || (id == CommandId::AlignToCanvas && self.align.to_canvas)
             || (id == CommandId::TransformPerspective && self.transform_mode().is_some_and(|(_, perspective)| perspective))
             || (id == CommandId::TransformUniform && self.transform_mode().is_some() && self.operation.aspect)
             || transform_choice(id).is_some_and(|choice| match choice {
@@ -7631,6 +7648,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.arrange_vector_items(match command { CommandId::BringToFront => Arrange::Front, CommandId::BringForward => Arrange::Forward, CommandId::SendBackward => Arrange::Backward, _ => Arrange::Back })?;
                 Ok((0, true))
             }
+            CommandId::AlignLeft | CommandId::AlignCenter | CommandId::AlignRight
+            | CommandId::AlignTop | CommandId::AlignMiddle | CommandId::AlignBottom
+            | CommandId::SpaceEvenlyAcross | CommandId::SpaceEvenlyDown => {
+                self.invoke_align(align::align_op(command).unwrap())?;
+                Ok((DOCUMENT | COMMANDS, true))
+            }
+            CommandId::AlignToCanvas => {
+                self.align.to_canvas = !self.align.to_canvas;
+                Ok((COMMANDS, false))
+            }
             CommandId::FitCanvas | CommandId::FitWidth | CommandId::FillView | CommandId::ZoomSelection
             | CommandId::ActualPixels | CommandId::ZoomIn | CommandId::ZoomOut
             | CommandId::RotateLeft | CommandId::RotateRight | CommandId::ResetRotation | CommandId::ResetView
@@ -9304,8 +9331,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canvas_idle = self.canvas_idle();
         if canvas_idle { self.published_idle = self.idle_gates(); }
         let mut changed = false;
+        let mut align = None;
         for (index, id) in CommandId::ALL.into_iter().enumerate() {
-            let (enabled, selected) = self.command_flags(id);
+            let align_state = align::align_op(id).map(|_| *align.get_or_insert_with(|| self.align_availability()));
+            let (enabled, selected) = self.command_flags_with(id, self.layer_interaction.tool, align_state);
             let icon = self.command_icon(id);
             let label = self.command_label(id);
             if let Some(previous) = self.state.commands.get(index) {
@@ -9323,7 +9352,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     enabled
                 };
                 let steady_reason = steady && !previous.enabled;
-                let reason = (!enabled && !steady_reason).then(|| self.disabled_reason_unchecked(id));
+                let reason = (!enabled && !steady_reason).then(|| self.disabled_reason_unchecked_with(id, align_state));
                 let tooltip = (previous.label != label || previous.icon != icon).then(|| self.command_tooltip(id, &label));
                 let previous = &mut self.state.commands[index];
                 if !steady_reason && previous.disabled_reason != reason {
@@ -10549,6 +10578,7 @@ mod tests {
     include!("crop_tests.rs");
     include!("image_size_tests.rs");
     include!("image_geometry_tests.rs");
+    include!("align_tests.rs");
     include!("curve_session_tests.rs");
     include!("paper_session_tests.rs");
     include!("clipboard_tests.rs");
@@ -16616,6 +16646,9 @@ mod tests {
         let mut row = app.layer_menu(occurrence_token(doc.working.occurrence.unwrap()), matches!(doc.working.target,Some(SourceTarget::Coverage(_)))).unwrap();
         let filter = row.sections[0].remove(1);
         assert_eq!(filter.label, app.localization().text(MessageId::RESOURCES_LAYER_ADD_FILTER).as_ref());
+        let align_label = app.localization().text(MessageId::MENU_ALIGN);
+        let align = row.sections[2].pop().unwrap();
+        assert_eq!(align.label, align_label.as_ref());
         let clear_label = CommandId::ClearLayer.localized_label(app.localization());
         let row_clear = row.sections.iter_mut().flatten().find(|item| item.label == clear_label.as_ref()).unwrap();
         let target = app.layer_working_target();

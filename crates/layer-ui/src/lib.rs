@@ -729,6 +729,15 @@ command_ids! {
     BringForward,
     SendBackward,
     SendToBack,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    AlignTop,
+    AlignMiddle,
+    AlignBottom,
+    SpaceEvenlyAcross,
+    SpaceEvenlyDown,
+    AlignToCanvas,
     LowerLayer,
     ResetLayout,
     PutBackBubbles,
@@ -898,7 +907,7 @@ impl CommandId {
                 | Self::CropRatioTwoThree | Self::CropRatioFiveSeven | Self::CropRatioSixteenNine
                 | Self::CropOverlayThirds | Self::CropOverlayGrid | Self::CropOverlayDiagonal | Self::CropOverlayGolden
                 | Self::CropStraighten | Self::CropDeleteCroppedPixels
-                | Self::TransformSnapping | Self::TransformFree | Self::TransformUniform | Self::TransformDistort | Self::TransformPerspective
+                | Self::TransformSnapping | Self::AlignToCanvas | Self::TransformFree | Self::TransformUniform | Self::TransformDistort | Self::TransformPerspective
                 | Self::TransformNearest | Self::TransformBilinear | Self::TransformBicubic | Self::TransformLanczos
                 | Self::ColorMixOklab | Self::ColorMixLinear | Self::ColorMixClassic | Self::ColorMixPaint
                 | Self::TaperAuto | Self::TaperOff | Self::TaperFixed | Self::TaperProportional
@@ -1084,6 +1093,15 @@ impl CommandId {
             Self::CancelPath => "close",
             Self::SendBackward => "down",
             Self::SendToBack => "send-to-back",
+            Self::AlignLeft => "align-left",
+            Self::AlignCenter => "align-center",
+            Self::AlignRight => "align-right",
+            Self::AlignTop => "align-top",
+            Self::AlignMiddle => "align-middle",
+            Self::AlignBottom => "align-bottom",
+            Self::SpaceEvenlyAcross => "space-across",
+            Self::SpaceEvenlyDown => "space-down",
+            Self::AlignToCanvas => "align-canvas",
             Self::LowerLayer => "down",
             Self::ResetLayout => "reset-layout",
             Self::PutBackBubbles => "toolbar",
@@ -1411,6 +1429,15 @@ impl CommandId {
             Self::BringForward => MessageId::COMMAND_BRING_FORWARD,
             Self::SendBackward => MessageId::COMMAND_SEND_BACKWARD,
             Self::SendToBack => MessageId::COMMAND_SEND_TO_BACK,
+            Self::AlignLeft => MessageId::COMMAND_ALIGN_LEFT,
+            Self::AlignCenter => MessageId::COMMAND_ALIGN_CENTER,
+            Self::AlignRight => MessageId::COMMAND_ALIGN_RIGHT,
+            Self::AlignTop => MessageId::COMMAND_ALIGN_TOP,
+            Self::AlignMiddle => MessageId::COMMAND_ALIGN_MIDDLE,
+            Self::AlignBottom => MessageId::COMMAND_ALIGN_BOTTOM,
+            Self::SpaceEvenlyAcross => MessageId::COMMAND_SPACE_EVENLY_ACROSS,
+            Self::SpaceEvenlyDown => MessageId::COMMAND_SPACE_EVENLY_DOWN,
+            Self::AlignToCanvas => MessageId::COMMAND_ALIGN_TO_CANVAS,
             Self::LowerLayer => MessageId::COMMAND_LOWER_LAYER,
             Self::ResetLayout => MessageId::COMMAND_RESET_LAYOUT,
             Self::PutBackBubbles => MessageId::COMMAND_PUT_BACK_BUBBLES,

@@ -837,7 +837,9 @@ fn command_section(command: CommandId) -> ShortcutSection {
         | C::PasteAsNewImage | C::PasteInPlace | C::PasteAtView | C::PasteAtCursor | C::PasteInto | C::ClearLayer | C::FillSelection | C::FlatAllAreas
         | C::ClearSelected | C::ClearOutside | C::CanvasSize | C::CropCanvasToSelection | C::ImageSize
         | C::RotateImageLeft | C::RotateImageRight | C::RotateImage180 | C::FlipImageHorizontal
-        | C::FlipImageVertical | C::Trim | C::RevealAll => ShortcutSection::Edit,
+        | C::FlipImageVertical | C::Trim | C::RevealAll
+        | C::AlignLeft | C::AlignCenter | C::AlignRight | C::AlignTop | C::AlignMiddle | C::AlignBottom
+        | C::SpaceEvenlyAcross | C::SpaceEvenlyDown | C::AlignToCanvas => ShortcutSection::Edit,
         C::CropRatioFree | C::CropRatioOriginal | C::CropRatioSquare | C::CropRatioFourFive | C::CropRatioTwoThree
         | C::CropRatioFiveSeven | C::CropRatioSixteenNine | C::CropSwapOrientation | C::CropOverlayThirds
         | C::CropOverlayGrid | C::CropOverlayDiagonal | C::CropOverlayGolden | C::CropCycleOverlay | C::CropStraighten

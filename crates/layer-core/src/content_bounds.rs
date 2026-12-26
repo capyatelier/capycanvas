@@ -2,7 +2,7 @@ use crate::{Document,Rect,Selection,authored::*};
 use std::sync::Arc;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-pub enum ContentScope {Canvas,Visible,All,Target(SourceTarget),PlacedTarget(OccurrenceHandle)}
+pub enum ContentScope {Canvas,Visible,All,Target(SourceTarget),PlacedTarget(OccurrenceHandle),AlignTarget(OccurrenceHandle)}
 #[derive(Clone,Debug,PartialEq)]
 pub struct ContentBoundsRequest {pub snapshot:Arc<SceneSnapshot>,pub scope:ContentScope,pub selection:Option<Selection>}
 impl ContentBoundsRequest {

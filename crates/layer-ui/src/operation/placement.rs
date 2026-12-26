@@ -33,7 +33,8 @@ impl Placement {
             .ok_or_else(|| moves_only.to_string())?;
         let mut candidate = doc.clone();
         candidate.apply(Edit::Batch(replacement_edits(&candidate, &self.members)?)).map_err(error)?;
-        let edit = candidate.move_layers_edit(&self.roots, delta).map_err(error)?;
+        let moves: Vec<_> = self.roots.iter().map(|&h| (h, delta)).collect();
+        let edit = candidate.move_layers_edit(&moves).map_err(error)?;
         candidate.apply(edit).map_err(error)?;
         self.members.iter().map(|(handle, _)| {
             let occurrence = candidate.scene().occurrence(*handle).cloned().ok_or("The transformed layer was removed")?;

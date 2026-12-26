@@ -656,6 +656,15 @@ workspace-tool-description-bring-to-front = Pindahkan jalur terpilih ke depan ja
 workspace-tool-description-bring-forward = Majukan jalur terpilih satu langkah
 workspace-tool-description-send-backward = Mundurkan jalur terpilih satu langkah
 workspace-tool-description-send-to-back = Pindahkan jalur terpilih ke belakang jalur lain di lapisannya
+workspace-tool-description-align-left = Sejajarkan tepi kiri lapisan atau bentuk yang dipilih
+workspace-tool-description-align-center = Sejajarkan titik tengah horizontal lapisan atau bentuk yang dipilih
+workspace-tool-description-align-right = Sejajarkan tepi kanan lapisan atau bentuk yang dipilih
+workspace-tool-description-align-top = Sejajarkan tepi atas lapisan atau bentuk yang dipilih
+workspace-tool-description-align-middle = Sejajarkan titik tengah vertikal lapisan atau bentuk yang dipilih
+workspace-tool-description-align-bottom = Sejajarkan tepi bawah lapisan atau bentuk yang dipilih
+workspace-tool-description-space-evenly-across = Samakan jarak horizontal antara lapisan atau bentuk yang dipilih
+workspace-tool-description-space-evenly-down = Samakan jarak vertikal antara lapisan atau bentuk yang dipilih
+workspace-tool-description-align-to-canvas = Selalu ratakan ke kanvas, bukan ke seleksi
 
 workspace-tool-description-lower-layer = Pindahkan lapisan aktif ke bawah
 

@@ -234,3 +234,100 @@ fn snapshot_bounds_measure_vector_layers_with_offsets_strokes_and_groups() {
     refresh(&mut document);
     assert!(bounds(&document, layer_core::ContentScope::PlacedTarget(vec_occ)).is_empty());
 }
+
+#[test]
+fn snapshot_bounds_align_target_measures_visible_linked_mask_and_ignores_shadow_selection_unlinked_and_folder_masks() {
+    use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+    let mut document = Document::new(PortableId::random(), 128, 128,
+        layer_core::DocumentNames { paint: "Sticker".into(), paper: "Paper".into() });
+    hide_paper(&mut document);
+    let sticker = paint_occurrence(&document);
+    let sticker_paint = paint_id(&document);
+
+    let interp = SourceInterpretation {
+        channels: SourceChannels::Rgba,
+        depth: SampleDepth::U8,
+        profile: ColorProfile::Builtin(RgbSpace::Srgb),
+        profile_assumed: false,
+    };
+    let mut img = SourceBuilder::new([44, 40], interp, 1 << 20).unwrap();
+    for _ in 0..40 {
+        let mut row = Vec::with_capacity(44 * 4);
+        for x in 0..44 {
+            if x < 40 { row.extend_from_slice(&[200, 40, 40, 255]); }
+            else { row.extend_from_slice(&[200, 40, 40, 1]); }
+        }
+        img.push_row(&row).unwrap();
+    }
+    document.artwork.paint.get_mut(sticker_paint).unwrap().base = Some(layer_core::authored::PaintBase {
+        image: Arc::new(img.finish().unwrap()).into(),
+        offset: [20, 20],
+        policy: layer_core::authored::PaintBasePolicy::SourceProfile,
+    });
+
+    let mask_pixels = |doc: &Document, x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut tile = vec![0u8; (PAGE_SIZE * PAGE_SIZE) as usize];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                tile[(y * PAGE_SIZE + x) as usize] = 255;
+            }
+        }
+        let mut raster = RasterData::default();
+        raster.tiles.insert(
+            TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] },
+            RasterTile::backed(TileBlob::encode(doc.composition().color.coverage_descriptor(), &tile).unwrap()),
+        );
+        let mut mask = CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(), [128, 128], [0, 0]);
+        mask.source.default_coverage = 0.;
+        mask.source.raster = RasterRevision::backed(raster);
+        mask
+    };
+
+    let sticker_mask = mask_pixels(&document, 28, 24, 52, 56);
+    document.artwork.coverage.insert(PortableId::random(), sticker_mask.source).unwrap();
+    document.artwork.occurrences.get_mut(sticker).unwrap().mask = Some(sticker_mask.use_);
+
+    let mut blur = layer_core::EffectInstance::new(layer_core::bundled_effect_catalog().get("gaussian_blur").unwrap().program());
+    blur.set("sigma", layer_core::EffectValue::Number(12.)).unwrap();
+    let blur_occ = insert_effect(&mut document, blur, 0);
+    document.artwork.occurrences.get_mut(blur_occ).unwrap().attachment = layer_core::Attachment::Effect;
+
+    document.working.selection = Some(Selection::polygon(vec![
+        Point { x: 96., y: 96. }, Point { x: 120., y: 96. }, Point { x: 120., y: 120. }, Point { x: 96., y: 120. },
+    ]).unwrap());
+    refresh(&mut document);
+
+    let bounds = |doc: &Document, scope| pollster::block_on(gpu().content_bounds(
+        layer_core::ContentBoundsRequest::new(doc, scope), Default::default())).unwrap();
+
+    let placed = bounds(&document, layer_core::ContentScope::PlacedTarget(sticker));
+    let aligned = bounds(&document, layer_core::ContentScope::AlignTarget(sticker));
+    assert_eq!(aligned, layer_core::Rect { min: Point { x: 28., y: 24. }, max: Point { x: 52., y: 56. } });
+    assert!(placed.min.x < aligned.min.x && placed.max.x > aligned.max.x, "PlacedTarget includes blur halo: placed={placed:?} aligned={aligned:?}");
+    let target_scope = document.scene().source_target(sticker).unwrap();
+    assert!(bounds(&document, layer_core::ContentScope::Target(target_scope)).is_empty(), "Target is cropped by the distant pixel selection");
+
+    let folder = add_group(&mut document, vec![blur_occ, sticker], 0);
+    document.artwork.occurrences.get_mut(folder).unwrap().offset = [10, -4];
+    let folder_mask = mask_pixels(&document, 0, 0, 42, 42);
+    document.artwork.coverage.insert(PortableId::random(), folder_mask.source).unwrap();
+    document.artwork.occurrences.get_mut(folder).unwrap().mask = Some(folder_mask.use_);
+    refresh(&mut document);
+
+    assert_eq!(
+        bounds(&document, layer_core::ContentScope::AlignTarget(sticker)),
+        layer_core::Rect { min: Point { x: 38., y: 20. }, max: Point { x: 62., y: 52. } }
+    );
+    assert_eq!(
+        bounds(&document, layer_core::ContentScope::AlignTarget(folder)),
+        layer_core::Rect { min: Point { x: 38., y: 20. }, max: Point { x: 52., y: 38. } }
+    );
+
+    document.artwork.occurrences.get_mut(sticker).unwrap().mask.as_mut().unwrap().linked = false;
+    document.artwork.occurrences.get_mut(sticker).unwrap().offset = [-35, 0];
+    refresh(&mut document);
+    assert_eq!(
+        bounds(&document, layer_core::ContentScope::AlignTarget(sticker)),
+        layer_core::Rect { min: Point { x: -5., y: 16. }, max: Point { x: 39., y: 56. } }
+    );
+}

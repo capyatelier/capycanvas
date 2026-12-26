@@ -1184,7 +1184,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .iter().map(item).collect();
                 let mut sections = vec![
                     TURNS.iter().map(item).collect(),
-                    vec![ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange])],
+                    vec![
+                        ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange]),
+                        self.align_submenu(false),
+                    ],
                     [CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
                     [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].iter().map(item).collect(),
                     vec![item(&CommandId::SimplifyPaths)],

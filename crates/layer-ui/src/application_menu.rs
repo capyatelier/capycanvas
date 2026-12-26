@@ -219,6 +219,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
                             [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
                         ]),
+                        self.align_submenu(false),
                     ]);
                     transform_section
                 },
@@ -434,7 +435,7 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Ios, Platform::Mac, Platform::Windows] {
             let session = session(platform);
             let edit = session.application_menu(ApplicationMenu::Edit);
-            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 19);
+            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 20);
             assert_eq!(edit.sections[0].iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
                 [CommandId::Undo, CommandId::Redo].map(|command| Some(UiAction::Invoke { command })));
             let mut commands = Vec::new();
@@ -446,7 +447,7 @@ mod tests {
             }
             assert!(commands.contains(&CommandId::SimplifyPaths));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            assert_eq!(commands.len(), 48, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            assert_eq!(commands.len(), 57, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

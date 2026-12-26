@@ -2155,16 +2155,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_BLEND_MODE).as_ref(), self.blend_sections(handle, l)),
                     ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_LAYER_SETTINGS).as_ref(), vec![protection]),
                 ],
-                vec![
-                    ContextMenuItem::submenu(self.localization().text(MessageId::TOOLBAR_MASK).as_ref(), mask_menu),
-                    ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_PIXEL_SELECTION).as_ref(), selection),
-                    ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_LAYER_ROW_SELECTION).as_ref(), rows),
-                    ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(), visibility),
-                    item(
+                [
+                    Some(ContextMenuItem::submenu(self.localization().text(MessageId::TOOLBAR_MASK).as_ref(), mask_menu)),
+                    Some(ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_PIXEL_SELECTION).as_ref(), selection)),
+                    Some(ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_LAYER_ROW_SELECTION).as_ref(), rows)),
+                    Some(ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(), visibility)),
+                    Some(item(
                         self.localization().text(MessageId::RESOURCES_LAYER_MENU_MOVE_LAYER_MASK).as_ref(),
                         A::MoveLayer { id },
-                    ),
-                ],
+                    )),
+                    (!application && (multiple || l.positioned())).then(|| self.align_submenu(true)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
                 self.merge_menu_items(handle).into_iter().chain(self.conversion_menu_items(handle)).collect(),
                 destructive,
             ]

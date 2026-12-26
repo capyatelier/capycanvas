@@ -891,13 +891,14 @@ impl Document {
         }
         Ok(scene.order().iter().copied().filter(|h| members.contains(h)).collect())
     }
-    pub fn move_layers_edit(&self, roots: &[OccurrenceHandle], delta: [i64; 2]) -> Result<Edit, DocumentError> {
-        self.layer_move_targets(roots)?;
-        if delta == [0; 2] {
-            return Ok(Edit::Batch(Vec::new()));
-        }
+    pub fn move_layers_edit(&self, moves: &[(OccurrenceHandle, [i64; 2])]) -> Result<Edit, DocumentError> {
+        let roots: Vec<_> = moves.iter().map(|&(h, _)| h).collect();
+        self.layer_move_targets(&roots)?;
+        let deltas: std::collections::BTreeMap<OccurrenceHandle, [i64; 2]> = moves.iter().copied().collect();
         let mut edits = Vec::new();
         for h in self.layer_roots(&roots.iter().copied().collect()) {
+            let delta = deltas[&h];
+            if delta == [0; 2] { continue; }
             let mut o = self.scene().occurrence(h).ok_or(DocumentError::MissingOccurrence(h))?.clone();
             o.offset = crate::offsets::checked_add(o.offset, delta).ok_or(DocumentError::InvalidLayerOperation("A layer offset exceeds the editor's range"))?;
             edits.push(Edit::Occurrence(RecordChange::replace(&self.artwork.occurrences, h, Some(o))?));

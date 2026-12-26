@@ -950,7 +950,7 @@ mod tests {
         assert!(engine.undo().unwrap());settle_freshness_engine(&mut engine);check("undo stroke",&engine,&mut failures);
         assert!(engine.redo().unwrap());settle_freshness_engine(&mut engine);check("redo stroke",&engine,&mut failures);
         let owner=engine.document().working.occurrence.unwrap();
-        let edit=engine.document().move_layers_edit(&[owner],[128,64]).unwrap();
+        let edit=engine.document().move_layers_edit(&[(owner,[128,64])]).unwrap();
         engine.apply_edit(edit).unwrap();settle_freshness_engine(&mut engine);check("move layer",&engine,&mut failures);
         assert!(engine.undo().unwrap());settle_freshness_engine(&mut engine);check("undo layer move",&engine,&mut failures);
         assert_eq!(engine.document().composition().size,extent);

@@ -19,11 +19,13 @@ pub(super) enum ContentUse {
     Move,
     PrepareMove,
     PrepareSnap(OccurrenceHandle),
+    Align(OccurrenceHandle),
 }
 impl ContentUse {
     fn scope(self, target: Option<SourceTarget>) -> Result<ContentScope, String> {
         Ok(match self {
             Self::PrepareSnap(id) => ContentScope::PlacedTarget(id),
+            Self::Align(id) => ContentScope::AlignTarget(id),
             Self::Trim => ContentScope::Canvas,
             Self::FitContent => ContentScope::Visible,
             Self::RevealAll => ContentScope::All,
@@ -79,6 +81,9 @@ pub(super) struct ContentBounds {
 }
 impl ContentBounds {
     pub(super) fn busy(&self) -> bool { self.job.is_some() || self.wet.is_some() || self.baking() }
+    pub(super) fn wet_align_pending(&self) -> bool {
+        self.wet.as_ref().is_some_and(|(purpose, ..)| matches!(purpose, ContentUse::Align(_)))
+    }
     pub(super) fn baking(&self) -> bool { self.bake.is_some() || self.remap.is_some() }
     pub(super) fn opening_transform(&self) -> bool {
         self.wet.as_ref().is_some_and(|(purpose, ..)| *purpose == ContentUse::Transform)
@@ -244,7 +249,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn content_bounds_refusal(&self, purpose: ContentUse) -> Option<std::sync::Arc<str>> {
         let l = self.localization();
         match purpose {
-            ContentUse::PrepareSnap(_) => None,
+            ContentUse::PrepareSnap(_) | ContentUse::Align(_) => None,
             ContentUse::FitContent => (!self.cropping()).then_some(l.text(MessageId::COMMANDS_CHOOSE_THE_CROP_TOOL_FIRST)),
             ContentUse::Trim | ContentUse::RevealAll => self.canvas_geometry_refusal(),
             ContentUse::Move | ContentUse::PrepareMove if self.layer_transforming() =>
@@ -258,7 +263,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match purpose {
             ContentUse::Move => Ok(()),
             ContentUse::FitContent | ContentUse::Transform | ContentUse::PrepareMove | ContentUse::PrepareSnap(_) => self.require_idle(),
-            ContentUse::Trim | ContentUse::RevealAll => self.require_document_idle(),
+            ContentUse::Trim | ContentUse::RevealAll | ContentUse::Align(_) => self.require_document_idle(),
         }
     }
 
@@ -293,6 +298,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.engine.backend_mut().cancel_content_bounds();
         self.content_bounds.job = Some(ContentJob { purpose, revision, target, roots, request, submitted: false, captured: self.wet_waits.captured });
+        self.submit_content_bounds()
+    }
+
+    pub(super) fn start_align_wet(&mut self, primary: OccurrenceHandle, capture: layer_engine::WetCapture, writes: Vec<SourceTarget>) {
+        self.cancel_auto_levels();
+        self.yield_histogram();
+        self.engine.backend_mut().cancel_content_bounds();
+        self.content_bounds.job = None;
+        self.content_bounds.wet = Some((ContentUse::Align(primary), capture, writes));
+    }
+
+    pub(super) fn start_align_scan(&mut self, handle: OccurrenceHandle) -> Result<(), String> {
+        self.cancel_auto_levels();
+        self.yield_histogram();
+        let doc = self.engine.document();
+        let request = self.content_request(ContentScope::AlignTarget(handle));
+        let revision = doc.revision;
+        let target = doc.active_target();
+        let roots = doc.selected_roots();
+        self.engine.backend_mut().cancel_content_bounds();
+        self.content_bounds.job = Some(ContentJob {
+            purpose: ContentUse::Align(handle),
+            revision,
+            target,
+            roots,
+            request,
+            submitted: false,
+            captured: self.wet_waits.captured,
+        });
         self.submit_content_bounds()
     }
 
@@ -441,9 +475,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn cancel_content_bounds(&mut self) -> bool {
         self.pending_tool_drawer = None;
         self.content_bounds.moving = None;
+        let align_queue = self.align.clear_queue();
         let job = self.content_bounds.job.take();
         let wet = self.content_bounds.wet.take().map(|(_, capture, _)| self.engine.cancel_wet_capture(capture)).is_some();
-        let bake = self.content_bounds.bake.take().is_some() | self.content_bounds.remap.take().is_some() | wet;
+        let bake = self.content_bounds.bake.take().is_some() | self.content_bounds.remap.take().is_some() | wet | align_queue;
         if job.is_none() && !bake { return false; }
         self.engine.backend_mut().cancel_content_bounds();
         bake || job.is_some_and(|job| !matches!(job.purpose, ContentUse::PrepareSnap(_)))
@@ -513,7 +548,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.content_bounds.wet = Some((purpose, capture, targets));
                 return 0;
             }
-            if self.transform_targets().unwrap_or_default() != targets {
+            if matches!(purpose, ContentUse::Align(_)) {
+                if !self.align_queue_matches(true) {
+                    self.engine.cancel_wet_capture(capture);
+                    self.align.clear_queue();
+                } else if let Err(message) = self.with_wet_capture(capture, |session| session.continue_align_after_wet()) {
+                    self.align.clear_queue();
+                    self.notify(message);
+                }
+            } else if self.transform_targets().unwrap_or_default() != targets {
                 self.engine.cancel_wet_capture(capture);
                 self.content_bounds.moving = None;
             } else if let Err(message) = self.with_wet_capture(capture, |session| session.request_content_bounds(purpose)) {
@@ -524,6 +567,41 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.content_bounds.cache.discard_changed(self.engine.document());
         let Some(job) = &self.content_bounds.job else { return 0 };
+        if let ContentUse::Align(handle) = job.purpose {
+            if !self.align_queue_matches(false) {
+                self.engine.backend_mut().cancel_content_bounds();
+                self.content_bounds.job = None;
+                self.align.clear_queue();
+                self.refresh_tools();
+                return regions::COMMANDS | regions::HOST;
+            }
+            let submitted = job.submitted;
+            let result = if !submitted {
+                if let Err(message) = self.submit_content_bounds() {
+                    self.align.clear_queue();
+                    self.notify(message);
+                }
+                return regions::HOST;
+            } else if !self.canvas_idle() {
+                return 0;
+            } else {
+                match self.engine.backend_mut().take_content_bounds() {
+                    None => return 0,
+                    Some(result) => result.map_err(error),
+                }
+            };
+            let job = self.content_bounds.job.take().unwrap();
+            let captured = std::mem::replace(&mut self.wet_waits.captured, job.captured);
+            let outcome = result.and_then(|bounds| self.finish_align_measurement(handle, bounds));
+            self.wet_waits.captured = captured;
+            if let Err(message) = outcome {
+                self.align.clear_queue();
+                self.notify(message);
+            }
+            self.refresh_tools();
+            self.refresh_commands();
+            return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::HOST;
+        }
         let doc = self.engine.document();
         let roots = if job.roots.is_empty() { Vec::new() } else { doc.selected_roots() };
         let changed = doc.revision != job.revision || doc.owner != job.request.snapshot.owner
@@ -576,7 +654,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canvas = Rect { min: Point::default(), max: Point { x: doc.composition().size[0] as f32, y: doc.composition().size[1] as f32 } };
         let whole = CanvasRect { origin: [0; 2], size: doc.composition().size };
         match purpose {
-            ContentUse::PrepareMove => Ok(()),
+            ContentUse::PrepareMove | ContentUse::Align(_) => Ok(()),
             ContentUse::PrepareSnap(_) => self.prepare_transform_snapping(),
             ContentUse::Move => {
                 let Some(moving) = self.content_bounds.moving.take() else { return Ok(()); };

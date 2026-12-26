@@ -98,6 +98,8 @@ pub mod sample_remap;
 pub use canvas_geometry::{CanvasGeometry, CanvasGeometryError, CanvasGeometryPlan, CanvasRect, ImageOrientation, BaseRemap, RemapPlan, RemapResult, RemapSpec};
 mod content_bounds;
 pub use content_bounds::{ContentBoundsCache, ContentBoundsRequest, ContentScope};
+mod align;
+pub use align::{AlignError, AlignOp, AlignRounding, align_boxes};
 mod artwork_query;
 pub use artwork_query::{ARTWORK_SAMPLE_WIDTHS, ArtworkSample, ArtworkSampleRequest, ArtworkQuery, ArtworkStatisticsRequest, ArtworkSource, SnapshotSource, EffectInputKey, white_balance_neutral};
 #[cfg(test)]

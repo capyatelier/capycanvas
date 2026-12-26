@@ -13,6 +13,35 @@ impl SnapshotGpu {
                 while let Some(handle)=parent {members.push(handle);parent=view.parent(handle);}
                 scene.scope=SceneScope::Members(members.into());
             }
+            ContentScope::AlignTarget(handle) => {
+                let view = scene.view();
+                view.occurrence(handle).ok_or("The bounds target was removed")?;
+                let mut members: Vec<_> = view.order().iter().copied().filter(|&h| {
+                    h == handle
+                        || (layer_core::descends_from(view, h, Some(handle))
+                            && view.occurrence(h).is_some_and(|o| o.attachment != layer_core::Attachment::Effect)
+                            && !view.effect(h).is_some_and(|e| e.program.kind != layer_core::EffectKind::Generator))
+                }).collect();
+                let mut ancestors = Vec::new();
+                let mut parent = view.parent(handle);
+                while let Some(ancestor) = parent {
+                    members.push(ancestor);
+                    ancestors.push(ancestor);
+                    parent = view.parent(ancestor);
+                }
+                for ancestor in ancestors {
+                    let occurrence = scene.artwork.occurrences.get_mut(ancestor).unwrap();
+                    occurrence.mask = None;
+                    occurrence.opacity = 1.;
+                    occurrence.blend = layer_core::LayerBlend::Normal;
+                }
+                let target = scene.artwork.occurrences.get_mut(handle).unwrap();
+                target.attachment = layer_core::Attachment::None;
+                if target.mask.as_ref().is_some_and(|mask| !mask.linked) {
+                    target.mask = None;
+                }
+                scene.scope = SceneScope::Members(members.into());
+            }
             ContentScope::All=>{
                 let handles=scene.view().order().to_vec();
                 for handle in handles {

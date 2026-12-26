@@ -105,7 +105,8 @@ fn group_and_multi_layer_moves_change_root_offsets_atomically_and_keep_unlinked_
         fixture::occurrence_mut(&mut doc,"Ink").mask.as_mut().unwrap().linked=linked;fixture::occurrence_mut(&mut doc,"Group").mask.as_mut().unwrap().linked=linked;
         let original=doc.clone();
         for roots in [vec![paint],vec![paint,other],vec![group]] {
-            let edit=original.move_layers_edit(&roots,[-300,45]).unwrap();let mut editor=Editor::new(original.clone());editor.perform(edit).unwrap();let moved=editor.document();
+            let moves:Vec<_>=roots.iter().map(|&h|(h,[-300,45])).collect();
+            let edit=original.move_layers_edit(&moves).unwrap();let mut editor=Editor::new(original.clone());editor.perform(edit).unwrap();let moved=editor.document();
             let paint_moved=roots.contains(&paint)||roots.contains(&group);
             assert_eq!(moved.scene().target_origin(fixture::target(moved,"Ink")),offsets::checked_add(original.scene().target_origin(fixture::target(&original,"Ink")),if paint_moved {[-300,45]} else {[0,0]}).unwrap());
             let follows=paint_moved&&(linked||roots.contains(&group));
@@ -116,23 +117,45 @@ fn group_and_multi_layer_moves_change_root_offsets_atomically_and_keep_unlinked_
             assert_eq!(fixture::paint(moved,"Ink").raster,fixture::paint(&original,"Ink").raster);
             editor.undo().unwrap();let mut restored=editor.document().clone();restored.revision=original.revision;assert_eq!(restored,original);
         }
-        let mut locked=original.clone();fixture::occurrence_mut(&mut locked,"Ink").locked=true;let before=locked.clone();assert!(locked.move_layers_edit(&[group],[1,1]).is_err());assert_eq!(locked,before);
-        let mut overflow=original.clone();fixture::occurrence_mut(&mut overflow,"Group").offset=[i64::MAX,0];assert!(overflow.move_layers_edit(&[group],[1,0]).is_err());
+        let mut locked=original.clone();fixture::occurrence_mut(&mut locked,"Ink").locked=true;let before=locked.clone();assert!(locked.move_layers_edit(&[(group,[1,1])]).is_err());assert_eq!(locked,before);
+        let mut overflow=original.clone();fixture::occurrence_mut(&mut overflow,"Group").offset=[i64::MAX,0];assert!(overflow.move_layers_edit(&[(group,[1,0])]).is_err());
     }
 }
 
 #[test]
 fn layer_move_admission_refuses_adjustment_roots_empty_groups_and_pending_descendants() {
     let mut doc=fixture::document([128,96],&["Ink","Group"]);let paint=fixture::id(&doc,"Ink");let group=fixture::nest(&mut doc,"Group",&[]);assert!(doc.layer_move_targets(&[group]).is_err());let adjustment=fixture::insert_paint(&mut doc,"Adjustment",0,Some(group));fixture::effect(&mut doc,"Adjustment","gaussian_blur");assert!(doc.layer_move_targets(&[adjustment]).is_err());assert!(doc.layer_move_targets(&[group]).is_err());fixture::nest(&mut doc,"Group",&["Ink","Adjustment"]);assert_eq!(doc.layer_move_targets(&[group,paint]).unwrap(),vec![group,paint,adjustment]);
-    let coverage=CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(),[128,96],[0;2]);Arc::make_mut(&mut fixture::paint_mut(&mut doc,"Ink").operations).push(RasterOperation{placement:Affine::IDENTITY,coverage,kind:RasterOperationKind::Erase{alpha_locked:false}});let before=doc.clone();assert!(doc.move_layers_edit(&[group],[4,0]).is_err());assert_eq!(doc,before);
+    let coverage=CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(),[128,96],[0;2]);Arc::make_mut(&mut fixture::paint_mut(&mut doc,"Ink").operations).push(RasterOperation{placement:Affine::IDENTITY,coverage,kind:RasterOperationKind::Erase{alpha_locked:false}});let before=doc.clone();assert!(doc.move_layers_edit(&[(group,[4,0])]).is_err());assert_eq!(doc,before);
 }
 
 #[test]
 fn identity_moves_add_no_history_and_keep_redo() {
     let mut doc=fixture::document([128,96],&["Group","Ink"]);let paint=fixture::id(&doc,"Ink");let group=fixture::nest(&mut doc,"Group",&["Ink"]);fixture::occurrence_mut(&mut doc,"Group").offset=[8192,-4096];
     let mut editor=Editor::new(doc.clone());let mut changed=fixture::occurrence(&doc,"Ink").clone();changed.opacity=0.5;editor.perform(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences,paint,Some(changed)).unwrap())).unwrap();assert!(editor.undo().unwrap());
-    let before=editor.document().clone();let redo=editor.next_history_edit(true).cloned();let edit=editor.document().move_layers_edit(&[group,paint],[0,0]).unwrap();assert_eq!(edit,Edit::Batch(Vec::new()));
+    let before=editor.document().clone();let redo=editor.next_history_edit(true).cloned();let edit=editor.document().move_layers_edit(&[(group,[0,0]),(paint,[0,0])]).unwrap();assert_eq!(edit,Edit::Batch(Vec::new()));
     editor.perform(edit).unwrap();assert_eq!(editor.document(),&before);assert_eq!(editor.next_history_edit(true).cloned(),redo);
+}
+
+#[test]
+fn per_root_layer_moves_apply_distinct_deltas_in_one_undo_step_and_skip_zeroes() {
+    let mut doc=fixture::document([128,96],&["Group","Ink","Other","Still"]);
+    let paint=fixture::id(&doc,"Ink");let other=fixture::id(&doc,"Other");let still=fixture::id(&doc,"Still");
+    let group=fixture::nest(&mut doc,"Group",&["Ink"]);
+    let original=doc.clone();
+    let edit=doc.move_layers_edit(&[(group,[12,-5]),(paint,[99,99]),(other,[-8,14]),(still,[0,0])]).unwrap();
+    let Edit::Batch(ref steps)=edit else {panic!("expected batch")};
+    assert_eq!(steps.len(),2);
+    let mut editor=Editor::new(doc);
+    editor.perform(edit).unwrap();
+    assert_eq!(fixture::occurrence(editor.document(),"Group").offset,[12,-5]);
+    assert_eq!(fixture::occurrence(editor.document(),"Ink").offset,[0,0]);
+    assert_eq!(fixture::occurrence(editor.document(),"Other").offset,[-8,14]);
+    assert_eq!(fixture::occurrence(editor.document(),"Still").offset,[0,0]);
+    editor.undo().unwrap();
+    let mut restored=editor.document().clone();restored.revision=original.revision;assert_eq!(restored,original);
+
+    let mut locked=original.clone();fixture::occurrence_mut(&mut locked,"Still").locked=true;
+    assert!(locked.move_layers_edit(&[(group,[12,-5]),(still,[0,0])]).is_err());
 }
 
 #[test]

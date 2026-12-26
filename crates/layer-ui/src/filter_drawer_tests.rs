@@ -774,5 +774,7 @@ fn row_context_menu_offers_what_the_clicked_row_allows() {
         let menu = &s.layer_context_receipt.as_ref().unwrap().menu;
         let cut = CommandId::CutSelectionToLayer.localized_label(s.localization());
         assert_eq!(find(&menu.sections, &cut).unwrap().enabled, allowed, "request {request}");
+        let align = CommandId::AlignLeft.localized_label(s.localization());
+        assert_eq!(find(&menu.sections, &align).unwrap().enabled, allowed, "request {request}");
     }
 }

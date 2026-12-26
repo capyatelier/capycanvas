@@ -1096,6 +1096,14 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// The reason for a command that `command_flags` reports disabled.
     pub(super) fn disabled_reason_unchecked(&self, command: CommandId) -> Arc<str> {
+        self.disabled_reason_unchecked_with(command, None)
+    }
+
+    pub(super) fn disabled_reason_unchecked_with(
+        &self,
+        command: CommandId,
+        align: Option<super::align::AlignAvailability>,
+    ) -> Arc<str> {
         let l = self.localization();
         use CommandId as C;
         if command == C::CustomizeWorkspaceUi && self.phone_layout().is_some() {
@@ -1334,6 +1342,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::EditLastStroke => l.text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH),
             _ if self.operation.active() => self.operation_refusal(),
             _ if self.state.document_file.busy => l.text(MessageId::COMMANDS_WAIT_FOR_THE_CURRENT_FILE_OPERATION),
+            C::AlignLeft | C::AlignCenter | C::AlignRight | C::AlignTop | C::AlignMiddle | C::AlignBottom
+            | C::SpaceEvenlyAcross | C::SpaceEvenlyDown => {
+                self.align_disabled_reason(command, align).unwrap_or_else(|| l.text(MessageId::COMMANDS_ALIGN_SELECT_ITEMS))
+            }
             _ if locked => l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),
             C::TransformAgain => self.transform_again_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST)),
             C::TransformSnapping => l.text(MessageId::COMMANDS_START_A_TRANSFORM_FIRST),
