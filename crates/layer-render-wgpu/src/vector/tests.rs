@@ -358,6 +358,7 @@ fn gpu_kernel_matches_its_emulation() {
         let max = gpu.iter().zip(&expected).flat_map(|(a, b)| (0..4).map(move |k| (f64::from(a[k]) - b[k]).abs())).fold(0., f64::max);
         eprintln!("{name}: gpu vs emulation max {max:.6}");
         assert!(max < 2e-3, "{name}: {max}");
+        assert!(gpu.iter().zip(&expected).all(|(a, b)| b[3] > 1e-6 || a[3] == 0.), "{name} leaves paint where the shape has none");
     }
 }
 

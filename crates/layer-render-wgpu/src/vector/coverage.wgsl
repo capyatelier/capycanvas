@@ -10,6 +10,7 @@ struct Command { header: u32, start: u32, backdrop: i32, color: u32 }
 @group(0) @binding(5) var output: texture_storage_2d<rgba32float, write>;
 
 const UNIT: f32 = 1.0 / 2048.0;
+const GRID_STEP: f32 = 2.0 * UNIT;
 const LANES: vec4<f32> = vec4<f32>(0.0, 1.0, 2.0, 3.0);
 
 fn area(command: Command, count: u32, even_odd: bool, xy: vec2<f32>) -> vec4<f32> {
@@ -117,6 +118,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
         } else {
             coverage = area(command, count, kind == 2u, xy);
         }
+        coverage *= step(vec4<f32>(GRID_STEP), coverage);
         let paint = colors[command.color];
         c0 = over(c0, paint, coverage.x);
         c1 = over(c1, paint, coverage.y);

@@ -220,7 +220,7 @@ fn snapshot_bounds_measure_vector_layers_with_offsets_strokes_and_groups() {
     document.artwork.occurrences.get_mut(group).unwrap().offset = [5, -4];
     refresh(&mut document);
 
-    let expected = layer_core::Rect { min: Point { x: -3., y: 25. }, max: Point { x: 24., y: 48. } };
+    let expected = layer_core::Rect { min: Point { x: -3., y: 25. }, max: Point { x: 23., y: 47. } };
     let bounds = |doc: &Document, scope| pollster::block_on(gpu().content_bounds(
         layer_core::ContentBoundsRequest::new(doc, scope), Default::default())).unwrap();
     assert_eq!(bounds(&document, layer_core::ContentScope::Visible), expected);
