@@ -737,6 +737,8 @@ resources-layer-menu-layer-title = Lapisan { $name }
 resources-layer-menu-link-mask-to-layer = Tautkan mask ke lapisan
 
 resources-layer-menu-lock-editing = Kunci pengeditan
+resources-layer-menu-lock-pixels = Kunci piksel
+resources-layer-menu-lock-position = Kunci posisi
 
 resources-layer-menu-mask-hide-selection = Mask: sembunyikan seleksi
 

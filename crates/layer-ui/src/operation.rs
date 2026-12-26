@@ -375,7 +375,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | LayerAction::GroupSelected | LayerAction::Ungroup { .. } | LayerAction::Flatten | LayerAction::DeleteSelected | LayerAction::DuplicateSelected
                 | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::Solo { .. } | LayerAction::Clear { .. } | LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. }
                 | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::Duplicate { .. } | LayerAction::Delete { .. }
-                | LayerAction::Lock { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::ApplyMask { .. }
+                | LayerAction::Lock { .. } | LayerAction::PositionLock { .. } | LayerAction::PixelsLock { .. }
+                | LayerAction::ToggleActivePositionLock | LayerAction::ToggleActivePixelsLock
+                | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::ApplyMask { .. }
                 | LayerAction::FillSelection | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. } | LayerAction::MoveLayer { .. }
                 | LayerAction::Deselect | LayerAction::InvertSelection | LayerAction::Reparent { .. } | LayerAction::Drop { .. }),
             UiAction::Effect { action } => self.operation.placing() || self.objects.placing() || (self.operation.transforming()
@@ -408,30 +410,47 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) && doc.working.selection.is_none()
     }
-    fn resolve_transform(&self) -> Result<ResolvedTransform, MessageId> {
+    fn resolve_transform(&self) -> Result<ResolvedTransform, Arc<str>> {
         let doc = self.engine.document();
+        let l = self.localization();
         let scene = doc.scene();
         let roots = doc.selected_roots();
         if roots.len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
             let target = doc.working.target.unwrap();
-            let owner = doc.target_owner(target).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
-            if doc.is_locked(owner) { return Err(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED); }
-            let o = scene.occurrence(owner).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
-            let mask = o.mask.as_ref().ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            let owner = doc.target_owner(target).ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK))?;
+            let o = scene.occurrence(owner).ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK))?;
+            let mask = o.mask.as_ref().ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK))?;
+            let blocker = if mask.linked {
+                doc.position_lock_holder(owner)
+            } else {
+                doc.edit_lock_holder(owner).map(|h| (layer_core::LayerLock::Editing, h))
+            };
+            if let Some((lock, holder)) = blocker {
+                return Err(super::notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l));
+            }
             let mut preview_targets = vec![target];
             if mask.linked && let Some(paint @ SourceTarget::Paint(_)) = scene.source_target(owner) { preview_targets.push(paint); }
             return Ok(ResolvedTransform { preview_targets, bake_targets: vec![target], roots, has_pixels: true });
         }
         let leaves = doc.paint_leaves(&roots).map_err(|reason| match reason {
-            layer_core::DrawingRefusal::Locked | layer_core::DrawingRefusal::BaseLocked => super::notices::locked_layer_message(doc),
-            layer_core::DrawingRefusal::NoLayer | layer_core::DrawingRefusal::Group => MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK,
-            _ => MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY,
+            layer_core::DrawingRefusal::Locked | layer_core::DrawingRefusal::BaseLocked => {
+                let fallback = super::notices::locked_layer_message(doc);
+                match doc.first_lock_holder(&roots, layer_core::Document::pixels_lock_holder) {
+                    Some((lock, holder)) => super::notices::lock_holder_text(doc, lock, holder, fallback, l),
+                    None => l.text(fallback),
+                }
+            }
+            layer_core::DrawingRefusal::NoLayer | layer_core::DrawingRefusal::Group => l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK),
+            _ => l.text(MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY),
         })?;
+        if let Some((lock, holder)) = doc.first_lock_holder(&roots, layer_core::Document::position_lock_holder) {
+            return Err(super::notices::lock_holder_text(doc, lock, holder, super::notices::locked_layer_message(doc), l));
+        }
         let mut preview_targets = Vec::with_capacity(leaves.len());
         let mut bake_targets = Vec::with_capacity(leaves.len());
         let mut has_pixels = false;
         for &h in &leaves {
-            let paint = scene.source_target(h).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            let paint = scene.source_target(h).ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK))?;
             preview_targets.push(paint);
             bake_targets.push(paint);
             if let Some(mask) = scene.occurrence(h).and_then(|o| o.mask.as_ref()).filter(|m| m.linked) {
@@ -448,7 +467,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         bake_targets.extend(group_masks);
         Ok(ResolvedTransform { preview_targets, bake_targets, roots, has_pixels })
     }
-    pub(super) fn transform_targets(&self) -> Result<Vec<SourceTarget>, MessageId> {
+    pub(super) fn transform_targets(&self) -> Result<Vec<SourceTarget>, Arc<str>> {
         self.resolve_transform().map(|resolved| resolved.preview_targets)
     }
     fn transform_writes_wet(&self) -> bool {
@@ -465,7 +484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match self.resolve_transform() {
             Ok(resolved) if self.layer_transforming() || resolved.has_pixels => None,
             Ok(_) => Some(l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
-            Err(message) => Some(l.text(message)),
+            Err(reason) => Some(reason),
         }
     }
     pub(super) fn begin_transform(&mut self) -> Result<(), String> {
@@ -504,24 +523,34 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     /// Why a Move drag cannot move the active layer, or with a selection its
     /// selected pixels.
-    pub(super) fn move_refusal(&self) -> Option<MessageId> {
+    pub(super) fn move_refusal(&self) -> Option<Arc<str>> {
         let doc = self.engine.document();
+        let l = self.localization();
         if self.layer_transforming() {
             return doc.layer_move_targets(&doc.selected_roots()).err().map(|reason| match reason {
-                layer_core::DocumentError::ProtectedOccurrence(h) if Some(h) == doc.working.occurrence => MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED,
-                layer_core::DocumentError::ProtectedOccurrence(_) => MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED,
-                _ => MessageId::COMMANDS_MOVE_LAYERS_NOT_TOGETHER,
+                layer_core::DocumentError::ProtectedOccurrence(h) => super::notices::protected_position_text(doc, h, l),
+                _ => l.text(MessageId::COMMANDS_MOVE_LAYERS_NOT_TOGETHER),
             });
         }
         if !self.moves_selected_pixels() {
             let handle = doc.working.occurrence?;
-            return doc.is_locked(handle).then_some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+            let linked = doc.scene().occurrence(handle).and_then(|o| o.mask.as_ref()).is_some_and(|m| m.linked);
+            let blocker = if linked {
+                doc.position_lock_holder(handle)
+            } else {
+                doc.edit_lock_holder(handle).map(|h| (layer_core::LayerLock::Editing, h))
+            };
+            return blocker.map(|(lock, holder)| {
+                super::notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l)
+            });
         }
         match self.resolve_transform() {
             Ok(resolved) if resolved.has_pixels => None,
-            Ok(_) => Some(MessageId::COMMANDS_MOVE_NO_PIXELS),
-            Err(message @ (MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED | MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED)) => Some(message),
-            Err(_) => Some(MessageId::COMMANDS_MOVE_PIXELS_NEEDS_PAINT),
+            Ok(_) => Some(l.text(MessageId::COMMANDS_MOVE_NO_PIXELS)),
+            Err(reason) => {
+                let locked = doc.first_lock_holder(&doc.selected_roots(), layer_core::Document::transform_lock_holder).is_some();
+                Some(if locked { reason } else { l.text(MessageId::COMMANDS_MOVE_PIXELS_NEEDS_PAINT) })
+            }
         }
     }
     /// Start dragging the selected pixels with Move from `p`, in document
@@ -556,7 +585,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// A transform of the active target's pixels, bounded by the selection.
     fn pixel_transaction(&self) -> Result<Transaction, String> {
         let doc = self.engine.document();
-        let resolved = self.resolve_transform().map_err(|msg| self.localization().text(msg).to_string())?;
+        let resolved = self.resolve_transform().map_err(|reason| reason.to_string())?;
         let primary = resolved.preview_targets[0];
         let basis = Affine::translation(layer_core::offsets::point(doc.target_offset(primary)));
         let inverse = basis.inverse().ok_or("Invalid layer placement")?;
@@ -815,7 +844,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if let Some(placement) = &t.placement {
             let mut edits = Vec::new();
             for (handle, occurrence) in placement.preview_occurrences(self.engine.document(), &t.transform.placement, &moves_only)? {
-                if self.engine.document().is_locked(handle) {
+                if self.engine.document().is_position_locked(handle) {
                     return Err("The destination layer is locked".into());
                 }
                 if self.engine.document().scene().occurrence(handle) != Some(&occurrence) {
@@ -1074,7 +1103,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.require_idle()?;
         if self.operation.nudging.as_deref().is_some_and(|held| held != key) { self.finish_transform_nudge(true)?; }
-        if self.operation.current.is_none() { self.begin_layer_move()?; }
+        if self.operation.current.is_none() {
+            if let Some(reason) = self.move_refusal() {
+                self.notify(reason.to_string());
+                return Ok(true);
+            }
+            self.begin_layer_move()?;
+        }
         let t = self.operation.current.as_mut().unwrap();
         let inverse = t.basis.inverse().ok_or("Invalid transform basis")?;
         let delta = sub(inverse.map(delta), inverse.map(Point::default()));
@@ -1091,9 +1126,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let roots = doc.selected_roots();
         let translation = delta.as_affine().filter(|a| a.0[..4] == Affine::IDENTITY.0[..4]).is_some();
         if translation {
-            return doc.layer_move_targets(&roots).err().map(|reason| reason.to_string().into());
+            return doc.layer_move_targets(&roots).err().map(|reason| match reason {
+                layer_core::DocumentError::ProtectedOccurrence(h) => super::notices::protected_position_text(doc, h, l),
+                other => other.to_string().into(),
+            });
         }
-        self.resolve_transform().err().map(|msg| l.text(msg))
+        self.resolve_transform().err()
     }
     pub(super) fn transform_again(&mut self) -> Result<(), String> {
         self.require_document_idle()?;
@@ -1112,7 +1150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             edits.extend(candidate.paint_extent_plan(&sources, layer_core::ProjectLimits::default()).map_err(error)?);
             return self.layer_edit(layer_core::Edit::Batch(edits));
         }
-        let resolved = self.resolve_transform().map_err(|msg| self.localization().text(msg).to_string())?;
+        let resolved = self.resolve_transform().map_err(|reason| reason.to_string())?;
         let primary = resolved.bake_targets[0];
         let basis = Projective::from_affine(Affine::translation(layer_core::offsets::point(doc.target_offset(primary))));
         let local = basis.then(delta).and_then(|map| map.then(basis.inverse()?)).ok_or("Invalid transform")?;

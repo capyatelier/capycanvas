@@ -1653,6 +1653,8 @@ pub struct LayerState {
     pub mask_linked: bool,
     pub alpha_locked: bool,
     pub locked: bool,
+    pub position_locked: bool,
+    pub pixels_locked: bool,
     pub relationship: Option<LayerRelation>,
     pub right_swipe: Option<LayerAction>,
     pub pass_through: bool,

@@ -126,6 +126,8 @@ native-layers-link-mask-to-layer = Liên kết mặt nạ với lớp
 native-layers-locked = Đã khóa chỉnh sửa
 
 native-layers-alpha-locked = Đã khóa alpha
+native-layers-position-locked = Đã khóa vị trí
+native-layers-pixels-locked = Đã khóa điểm ảnh
 
 native-layers-unselected = Chưa chọn
 

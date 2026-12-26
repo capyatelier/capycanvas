@@ -288,6 +288,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
                 if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap) {
+                    if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
+                        self.engine.backend_mut().set_vector_motion(None);
+                        return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+                    }
                     if mouse_transform_tap.is_none() { self.vector_taps.clear_sequence(); }
                     self.vector_moves.gesture = Some(gesture);
                     return Ok(true);
@@ -307,8 +311,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 let items = self.select_vector_items(layer, items)?;
                 if items.contains(&id) {
-                    let (items, original) = if alt { self.preview_vector_copies(layer, &items)? } else { (items, None) };
-                    self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
+                    let pos_locked = self.engine.document().is_position_locked(layer);
+                    let (items, original) = if alt && !pos_locked { self.preview_vector_copies(layer, &items)? } else { (items, None) };
+                    if !pos_locked {
+                        self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
+                    }
                     let tap_item = (!adding && !alt).then_some(id);
                     self.vector_moves.gesture = Some(Gesture::Drag { layer, items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap_item, narrowed_from });
                 }
@@ -324,14 +331,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut motion = None;
                 let mut clear_click = false;
                 let mut apply_transform = false;
+                let mut refused_drag = None;
                 match gesture {
                     Gesture::Drag { layer, items, start, offset, moved, .. } => {
                         *offset = [point[0] - start[0], point[1] - start[1]];
                         if offset[0].hypot(offset[1]) > drag_threshold {
                             *moved = true;
                             clear_click = true;
+                            if self.engine.document().is_position_locked(*layer) {
+                                refused_drag = Some(*layer);
+                            }
                         }
-                        motion = Some(layer_render::VectorMotion { owner: *layer, items: items.clone(), transform: translation(*offset) });
+                        if refused_drag.is_none() && !self.engine.document().is_position_locked(*layer) {
+                            motion = Some(layer_render::VectorMotion { owner: *layer, items: items.clone(), transform: translation(*offset) });
+                        }
                     }
                     Gesture::Marquee { end, .. } => *end = point,
                     Gesture::Transform { press, latest, delta, tap_item, strayed, .. } => {
@@ -346,6 +359,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if active {
                             if event.phase == PenPhase::Move { *latest = Some((point, modifiers)); } else { apply_transform = true; }
                         }
+                    }
+                }
+                if let Some(layer) = refused_drag {
+                    self.cancel_vector_move();
+                    if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
+                        return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
                     }
                 }
                 if clear_click { self.vector_taps.clear_sequence(); }
@@ -393,6 +412,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !allowed || modifiers.command || modifiers.alt || (self.vector_moves.gesture.is_some() && held.is_none()) || self.vector_move_layer().is_none() || !self.vector_paths_editable() { return Ok(false); }
         if held.as_deref().is_some_and(|held| held != key) { self.finish_vector_move(None)?; }
         let selection = self.selected_vector_items().cloned().ok_or("Select paths first")?;
+        if let Some((lock, holder)) = self.engine.document().position_lock_holder(selection.layer) {
+            self.notify_lock_refusal(lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+            return Ok(true);
+        }
         let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap_item: None, narrowed_from: None });
         let Gesture::Drag { layer, items, offset, nudge, .. } = gesture else { return Ok(false) };
         *nudge = Some(key.into());
@@ -441,6 +464,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             })(),
             Gesture::Drag { layer, items, offset, original, .. } if offset != [0.; 2] => (|| {
                 self.vector_taps.clear_sequence();
+                if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
+                    self.restore_vector_original(layer, original)?;
+                    return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+                }
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let moved = object.transform_items(&items, Affine64([1., 0., 0., 1., offset[0], offset[1]]), true).map_err(str::to_string)?;
                 let copied = original.is_some();
@@ -562,10 +589,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::SelectAll if self.engine.document().scene().vector_layer(layer).is_some_and(|object| object.paths().any(|(_, path)| path.pickable())) => idle,
             CommandId::Deselect if selected => idle,
             CommandId::ClearSelected if selected => idle && self.vector_paths_editable(),
-            CommandId::ScaleRotate => idle && !self.engine.document().is_locked(layer),
+            CommandId::ScaleRotate => idle && !self.engine.document().is_position_locked(layer),
             CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical
-            | CommandId::TransformRotateLeft | CommandId::TransformRotateRight | CommandId::ReversePath
-            | CommandId::DuplicateVectorPaths | CommandId::SimplifyPaths => idle && self.vector_paths_editable(),
+            | CommandId::TransformRotateLeft | CommandId::TransformRotateRight => idle && self.vector_paths_editable() && !self.engine.document().is_position_locked(layer),
+            CommandId::ReversePath | CommandId::DuplicateVectorPaths | CommandId::SimplifyPaths => idle && self.vector_paths_editable(),
             CommandId::SmoothPoints | CommandId::CornerPoints => {
                 idle && self.vector_paths_editable() && self.vector_point_anchor_kinds().is_some()
             }
@@ -602,8 +629,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_disabled_reason(&self, id: CommandId) -> Option<Arc<str>> {
         let layer = self.single_vector_layer()?;
         if self.vector_command_enabled(id)? || self.require_document_idle().is_err() { return None; }
+        let doc = self.engine.document();
         let l = self.localization();
-        Some(l.text(if self.engine.document().is_locked(layer) { MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED }
+        if matches!(id, CommandId::ScaleRotate | CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical | CommandId::TransformRotateLeft | CommandId::TransformRotateRight)
+            && let Some((lock, holder)) = doc.position_lock_holder(layer)
+        {
+            return Some(super::notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l));
+        }
+        Some(l.text(if doc.is_locked(layer) { MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED }
             else if self.selected_vector_items().is_none() { MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER }
             else {
                 match id {

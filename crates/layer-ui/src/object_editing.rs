@@ -191,6 +191,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         Ok(true)
     }
+    fn selected_object_position_lock(&self) -> Option<(layer_core::LayerLock, OccurrenceHandle)> {
+        let doc = self.engine.document();
+        doc.selected_objects().into_iter().filter_map(|h| doc.scene().object_owner(h)).find_map(|owner| doc.position_lock_holder(owner))
+    }
     fn begin_object_gesture(&mut self, point: [f64; 2]) -> Result<(), String> {
         self.require_document_idle_except_placement()?;
         let modifiers = self.interaction.modifiers;
@@ -298,8 +302,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             if gesture.pivot { self.objects.gesture.as_mut().unwrap().frame.pivot = point; }
             return Ok(());
         }
+        let moved = gesture.moved;
+        let past_threshold = (point[0] - gesture.press[0]).hypot(point[1] - gesture.press[1]) > self.vector_drag_threshold();
+        if !moved && !self.objects.placing() && let Some((lock, holder)) = self.selected_object_position_lock() {
+            if !past_threshold { return Ok(()); }
+            self.finish_object_gesture(false)?;
+            return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+        }
         let Some(delta) = self.gesture_delta(point) else { return Ok(()); };
-        if !self.objects.gesture.as_ref().unwrap().moved && delta == Affine64::default() { return Ok(()); }
+        if !moved && delta == Affine64::default() { return Ok(()); }
         self.move_objects(delta)
     }
     pub(super) fn finish_object_gesture(&mut self, apply: bool) -> Result<bool, String> {
@@ -373,6 +384,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let step = if modifiers.shift { 10. } else { 1. };
         let offset = match key { "arrowleft" => [-step, 0.], "arrowright" => [step, 0.], "arrowup" => [0., -step], "arrowdown" => [0., step], _ => return Ok(false) };
         if !allowed || modifiers.command || modifiers.alt || self.objects.dragging() || self.object_target().is_none() || self.selected_objects().is_empty() { return Ok(false); }
+        if !self.objects.placing() && let Some((lock, holder)) = self.selected_object_position_lock() {
+            self.notify_lock_refusal(lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+            return Ok(true);
+        }
         if held.as_deref().is_some_and(|held| held != key) { self.finish_object_gesture(true)?; }
         if self.objects.gesture.is_none() {
             self.require_document_idle_except_placement()?;
@@ -432,13 +447,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let idle = self.require_document_idle_except_placement().is_ok();
         let selected = !doc.selected_objects().is_empty();
         let editable = doc.selected_objects().iter().all(|h| doc.scene().object_owner(*h).is_some_and(|owner| doc.objects_editable(owner)));
+        let movable = doc.selected_objects().iter().all(|h| doc.scene().object_owner(*h).is_some_and(|owner| doc.objects_movable(owner)));
         Some(match id {
             CommandId::TransformBicubic | CommandId::TransformLanczos
             | CommandId::TransformDistort | CommandId::TransformWarp | CommandId::TransformPerspective => false,
-            CommandId::TransformAgain => idle && selected && editable && self.last_transform().is_some(),
+            CommandId::TransformAgain => idle && selected && movable && self.last_transform().is_some(),
             CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical | CommandId::TransformRotateLeft | CommandId::TransformRotateRight
-            | CommandId::PlacementOriginalSize | CommandId::TransformNearest | CommandId::TransformBilinear => idle && selected && editable,
-            CommandId::ScaleRotate => idle && selected && editable,
+            | CommandId::PlacementOriginalSize | CommandId::ScaleRotate => idle && selected && movable,
+            CommandId::TransformNearest | CommandId::TransformBilinear => idle && selected && editable,
             CommandId::ResetTransform => self.objects.placing() || !self.session_changes().is_empty(),
             CommandId::ApplyTransform | CommandId::CancelTransform if self.objects.placing() => !self.objects.dragging(),
             _ => return None,
@@ -473,6 +489,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::TransformBicubic | CommandId::TransformLanczos => l.text(MessageId::OBJECTS_INTERPOLATION_UNAVAILABLE),
             CommandId::TransformDistort | CommandId::TransformWarp | CommandId::TransformPerspective => l.text(MessageId::OBJECTS_DISTORTION_UNAVAILABLE),
             CommandId::TransformAgain if self.last_transform().is_none() => l.text(MessageId::COMMANDS_TRANSFORM_AGAIN_EMPTY),
+            CommandId::TransformNearest | CommandId::TransformBilinear if !doc.objects_editable(layer) => l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),
+            CommandId::TransformAgain | CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical
+            | CommandId::TransformRotateLeft | CommandId::TransformRotateRight | CommandId::PlacementOriginalSize
+            | CommandId::ScaleRotate => {
+                if let Some((lock, holder)) = self.selected_object_position_lock().or_else(|| doc.position_lock_holder(layer)) {
+                    super::notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l)
+                } else if doc.selected_objects().is_empty() {
+                    l.text(MessageId::OBJECTS_SELECT_IMAGES_FIRST)
+                } else {
+                    return None;
+                }
+            }
             _ if !doc.objects_editable(layer) && doc.scene().object_layer(layer).is_some() => l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),
             _ if doc.selected_objects().is_empty() => l.text(MessageId::OBJECTS_SELECT_IMAGES_FIRST),
             _ => return None,

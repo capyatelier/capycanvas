@@ -287,6 +287,8 @@ fn layer_doc_msg(document: u64, action: LayerAction) -> AppIntent {
 fn layer_target_for(snapshot: Option<&UiSnapshot>, document: u64, action: &LayerAction) -> LayerEditTarget {
     match action {
         LayerAction::Lock { .. }
+        | LayerAction::PositionLock { .. }
+        | LayerAction::PixelsLock { .. }
         | LayerAction::Delete { id: 0 }
         | LayerAction::DeleteSelected
         | LayerAction::ReferenceSelection => snapshot.map_or_else(

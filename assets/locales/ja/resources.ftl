@@ -425,6 +425,8 @@ resources-layer-menu-layer-title = レイヤー：{ $name }
 resources-layer-menu-link-mask-to-layer = マスクをレイヤーにリンク
 
 resources-layer-menu-lock-editing = 編集をロック
+resources-layer-menu-lock-pixels = ピクセルをロック
+resources-layer-menu-lock-position = 位置をロック
 
 resources-layer-menu-mask-hide-selection = マスク：選択範囲を隠す
 

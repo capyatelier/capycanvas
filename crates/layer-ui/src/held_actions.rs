@@ -341,6 +341,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::StepToolSetting { id, .. } | UiAction::SetToolSetting { id, .. } => self.step_tool_setting_target(id).is_some(),
                 UiAction::PreviousTool => self.previous_tool_restore().is_some(),
                 UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock } => self.active_alpha_lock_layer().is_some(),
+                UiAction::Layer { action: LayerAction::ToggleActivePositionLock } => self.active_partial_lock_layer(layer_core::LayerLock::Position).is_some(),
+                UiAction::Layer { action: LayerAction::ToggleActivePixelsLock } => self.active_partial_lock_layer(layer_core::LayerLock::Pixels).is_some(),
                 UiAction::Layer { action: LayerAction::ToggleActiveClip } => self.active_clip_action().is_some(),
                 UiAction::Layer { action: LayerAction::SelectAdjacent { above } } => self.adjacent_layer_row(*above).is_some(),
                 _ => true,

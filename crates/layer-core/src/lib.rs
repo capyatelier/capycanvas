@@ -2914,6 +2914,12 @@ impl Document {
         if o.alpha_locked && !matches!(o.content, OccurrenceContent::Paint(_)) {
             return Err(invalid("Only paint layers lock transparency"));
         }
+        if o.pixels_locked && !matches!(o.content, OccurrenceContent::Paint(_)) {
+            return Err(invalid("Only paint layers lock pixels"));
+        }
+        if o.position_locked && !o.positioned() {
+            return Err(invalid("Only positioned layers lock position"));
+        }
         if let Some(reduction) = o.color_reduction {
             if !matches!(o.content, OccurrenceContent::Paint(_)) { return Err(invalid("Only paint layers have a color mode")); }
             reduction.validate().map_err(invalid)?;

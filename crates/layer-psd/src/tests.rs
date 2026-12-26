@@ -2209,22 +2209,32 @@ fn guides_resolution_metadata_locks_alpha_selections_and_all_extras_counts_work(
     layer.blocks.push(TaggedBlock::protection(0x8000_0001));
     layer.blocks.push(TaggedBlock::sheet_color(2));
 
-    let mut pos_locked = LayerRecord {
-        name: b"PosLocked".to_vec(),
-        rect: Rect::from_xywh(0, 0, 2, 2),
+    let mut group_pix_locked = LayerRecord {
+        name: b"GroupPixLocked".to_vec(),
         blocks: vec![
-            TaggedBlock::unicode_name("PosLocked"),
-            TaggedBlock::protection(0x0000_0004),
+            TaggedBlock::unicode_name("GroupPixLocked"),
+            TaggedBlock::new(*b"lsct", 1u32.to_be_bytes().to_vec()),
+            TaggedBlock::protection(0x0000_0002),
         ],
         ..LayerRecord::default()
     };
-    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
-        pos_locked.channels.push(
-            ChannelData::encode(id, Compression::Raw, &[100u8; 4], 2, 2, 8, Version::Psd)
-                .unwrap(),
-        );
+    let group_end = LayerRecord {
+        name: b"</Layer group>".to_vec(),
+        blocks: vec![
+            TaggedBlock::unicode_name("</Layer group>"),
+            TaggedBlock::new(*b"lsct", 3u32.to_be_bytes().to_vec()),
+        ],
+        ..LayerRecord::default()
+    };
+    for rec in [&mut group_pix_locked] {
+        for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+            rec.channels.push(
+                ChannelData::encode(id, Compression::Raw, &[], 0, 0, 8, Version::Psd).unwrap(),
+            );
+        }
     }
-    file.layer_info.as_mut().unwrap().layers.push(pos_locked);
+    file.layer_info.as_mut().unwrap().layers.push(group_end);
+    file.layer_info.as_mut().unwrap().layers.push(group_pix_locked);
 
     let mut guide_bytes = guides::header_v1(576, 576, 2).to_vec();
     guide_bytes.extend_from_slice(&guides::GuideV1 { location: 256, direction: 0 }.to_bytes());
@@ -6722,4 +6732,183 @@ fn photoshop_automatic_slices_stay_clean_while_real_slices_report() {
     let tiff_outcome = default_import(&tiff);
     assert_eq!(tiff_outcome.report.extras.slices, 0);
     assert!(tiff_outcome.report.is_clean());
+}
+
+#[test]
+fn lspf_position_and_pixel_locks_round_trip_on_layers_groups_and_isolation_wrappers() {
+    use crate::export_tests::PsdBakedAssets;
+    use layer_color::photo::{ExportMetadata, MetadataKeep};
+    use psd_format::tagged::BlockData;
+    use std::collections::BTreeMap;
+
+    let lspf_of = |file: &PsdFile, name: &str| -> u32 {
+        file.layers()
+            .iter()
+            .find(|rec| rec.name() == name)
+            .and_then(|rec| rec.block(b"lspf"))
+            .and_then(|b| b.parsed())
+            .and_then(Result::ok)
+            .map(|d| match d {
+                BlockData::Protection(bits) => bits,
+                _ => 0,
+            })
+            .unwrap_or(0)
+    };
+    let make_channels = |w: usize, h: usize| -> Vec<ChannelData> {
+        let px = vec![120u8; w * h];
+        [0i16, 1, 2, CHANNEL_TRANSPARENCY]
+            .into_iter()
+            .map(|id| ChannelData::encode(id, Compression::Raw, &px, w, h, 8, Version::Psd).unwrap())
+            .collect()
+    };
+
+    let cases: &[u32] = &[
+        0x0000_0000,
+        0x0000_0001,
+        0x0000_0002,
+        0x0000_0004,
+        0x0000_0006,
+        0x0000_0007,
+        0x0000_0008,
+        0x8000_0000,
+        0x8000_0001,
+        0x8000_0002,
+        0x8000_0004,
+        0x8000_0006,
+        0x8000_0007,
+    ];
+
+    let solid_composite = || {
+        use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+        let mut b = SourceBuilder::new([8, 8], SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: SampleDepth::U8,
+            profile: ColorProfile::Builtin(RgbSpace::Srgb),
+            profile_assumed: false,
+        }, 4096).unwrap();
+        for _ in 0..8 { b.push_row(&[0, 0, 0, 255].repeat(8)).unwrap(); }
+        std::sync::Arc::new(b.finish().unwrap())
+    };
+
+    for &bits in cases {
+        let mut b = PsdBuilder::new(8, 8);
+        b.push_layer(LayerSpec::new("Paint", 0, 0, 4, 4, PixelData::Rgba8(vec![200; 64])));
+        let mut file = b.build().unwrap();
+        file.layer_info.as_mut().unwrap().layers[0]
+            .blocks
+            .push(TaggedBlock::protection(bits));
+        let outcome = default_import(&file.to_bytes().unwrap());
+        assert_eq!(outcome.report.extras.pixel_and_position_locks, 0, "paint bits={bits:#x}");
+        let occ = single_root_occurrence(&outcome);
+        assert_eq!(occ.alpha_locked, bits & 0x1 != 0, "paint alpha bits={bits:#x}");
+        assert_eq!(occ.pixels_locked, bits & 0x2 != 0, "paint pixels bits={bits:#x}");
+        assert_eq!(occ.position_locked, bits & 0x4 != 0, "paint position bits={bits:#x}");
+        assert_eq!(occ.locked, bits & 0x8000_0000 != 0, "paint full bits={bits:#x}");
+
+        let analysis = analyze_psd_export(&outcome.document.artwork).unwrap();
+        let composite = solid_composite();
+        let mut bakes = PsdBakedAssets { composite, layers: BTreeMap::new() };
+        let (exported, _) = export_psd_bytes(
+            &outcome.document.artwork,
+            &analysis,
+            &mut bakes,
+            &PsdExportOptions {
+                metadata_policy: ExportMetadata { keep: MetadataKeep::All, remove_location: false },
+                force_psb: false,
+                memory_budget: None,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let reparsed = PsdFile::from_bytes(&exported).unwrap();
+        assert_eq!(lspf_of(&reparsed, "Paint"), bits & 0x8000_0007, "paint export bits={bits:#x}");
+    }
+
+    for &bits in cases {
+        let mut b = PsdBuilder::new(8, 8);
+        b.push_layer(LayerSpec::new("Inner", 0, 0, 4, 4, PixelData::Rgba8(vec![180; 64])));
+        let mut file = b.build().unwrap();
+        let inner = file.layer_info.as_mut().unwrap().layers.pop().unwrap();
+        let group_end = LayerRecord {
+            name: b"</Layer group>".to_vec(),
+            blocks: vec![
+                TaggedBlock::unicode_name("</Layer group>"),
+                TaggedBlock::new(*b"lsct", 3u32.to_be_bytes().to_vec()),
+            ],
+            ..LayerRecord::default()
+        };
+        let group_start = LayerRecord {
+            name: b"Folder".to_vec(),
+            channels: make_channels(0, 0),
+            blocks: vec![
+                TaggedBlock::unicode_name("Folder"),
+                TaggedBlock::new(*b"lsct", 1u32.to_be_bytes().to_vec()),
+                TaggedBlock::protection(bits),
+            ],
+            ..LayerRecord::default()
+        };
+        file.layer_info.as_mut().unwrap().layers = vec![group_end, inner, group_start];
+
+        let outcome = default_import(&file.to_bytes().unwrap());
+        let expected_reported = u32::from(bits & 0x2 != 0 && bits & 0x8000_0000 == 0);
+        assert_eq!(outcome.report.extras.pixel_and_position_locks, expected_reported, "group bits={bits:#x}");
+        let occ = single_root_occurrence(&outcome);
+        assert_eq!(occ.position_locked, bits & 0x4 != 0, "group position bits={bits:#x}");
+        assert!(!occ.pixels_locked, "group never stores pixels_locked bits={bits:#x}");
+        assert_eq!(occ.locked, bits & 0x8000_0000 != 0, "group full bits={bits:#x}");
+
+        let analysis = analyze_psd_export(&outcome.document.artwork).unwrap();
+        let composite = solid_composite();
+        let mut bakes = PsdBakedAssets { composite, layers: BTreeMap::new() };
+        let (exported, _) = export_psd_bytes(
+            &outcome.document.artwork,
+            &analysis,
+            &mut bakes,
+            &PsdExportOptions {
+                metadata_policy: ExportMetadata { keep: MetadataKeep::All, remove_location: false },
+                force_psb: false,
+                memory_budget: None,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let reparsed = PsdFile::from_bytes(&exported).unwrap();
+        assert_eq!(lspf_of(&reparsed, "Folder"), bits & 0x8000_0004, "group export bits={bits:#x}");
+    }
+
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new("Base", 0, 0, 4, 4, PixelData::Rgba8(vec![200; 64])));
+    let mut file = b.build().unwrap();
+    let base = &mut file.layer_info.as_mut().unwrap().layers[0];
+    base.blend_mode = BlendMode::Multiply;
+    base.blocks.push(TaggedBlock::protection(0x0000_0006));
+    let mut adj = LayerRecord {
+        name: b"InvertClip".to_vec(),
+        clipping: 1,
+        channels: make_channels(0, 0),
+        blocks: vec![
+            TaggedBlock::unicode_name("InvertClip"),
+            TaggedBlock::new(*b"nvrt", Vec::new()),
+        ],
+        ..LayerRecord::default()
+    };
+    adj.blend_mode = BlendMode::Normal;
+    file.layer_info.as_mut().unwrap().layers.push(adj);
+
+    let wrapped = default_import(&file.to_bytes().unwrap());
+    assert_eq!(wrapped.report.extras.pixel_and_position_locks, 0);
+    let root = wrapped.document.artwork.stacks.get(wrapped.document.composition().result).unwrap();
+    let wrapper_h = root.entries[0];
+    let wrapper = wrapped.document.scene().occurrence(wrapper_h).unwrap();
+    assert!(matches!(wrapper.content, OccurrenceContent::Stack(_)));
+    assert!(wrapper.position_locked);
+    assert!(!wrapper.pixels_locked);
+    let inner_paint_h = wrapped.document.scene().children(Some(wrapper_h)).iter().copied()
+        .find(|h| wrapped.document.scene().occurrence(*h).is_some_and(|o| matches!(o.content, OccurrenceContent::Paint(_))))
+        .unwrap();
+    let inner_paint = wrapped.document.scene().occurrence(inner_paint_h).unwrap();
+    assert!(!inner_paint.position_locked);
+    assert!(inner_paint.pixels_locked);
+    assert!(wrapped.document.is_position_locked(inner_paint_h));
+    assert!(wrapped.document.is_pixels_locked(inner_paint_h));
 }

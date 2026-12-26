@@ -708,7 +708,7 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
     let Some(owner) = doc.artwork.occurrences.get(owner_handle) else {
         return false;
     };
-    if !owner.visible || owner.locked {
+    if !owner.visible || doc.validate_content_write(editable.target).is_err() {
         return false;
     }
     let alpha_locked = !editable.target.is_coverage() && owner.alpha_locked;

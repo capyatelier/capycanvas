@@ -98,7 +98,7 @@ as unsupported and is preserved; there is no conversion reader.
 | --- | --- |
 | `capy.composition/2` | Required pixel `size:[width,height]` and `result` endpoint; optional `resolution`, `color`, `blend`. The frame has no saved origin. |
 | `capy.stack/1` | `entries`, an ordered array of occurrence references, front to back. |
-| `capy.occurrence/3` | Required `content`; `name`, `visible`, `opacity`, `blend`, `locked`, `alpha_locked`, `reference`, `attachment`, a signed decimal-string integer `offset` for paint, object and stack content, and an optional `mask` with its own integer `offset`, relative to its owner when linked, and an optional `color_reduction` for paint content. |
+| `capy.occurrence/3` | Required `content`; `name`, `visible`, `opacity`, `blend`, `locked`, `position_locked`, `pixels_locked`, `alpha_locked`, `reference`, `attachment`, a signed decimal-string integer `offset` for paint, object and stack content, and an optional `mask` with its own integer `offset`, relative to its owner when linked, and an optional `color_reduction` for paint content. |
 | `capy.paint-source/2` | Required pixel `domain`; optional `base` image binding, sparse `tiles`, `material`. The binding owns its base offset and color policy. |
 | `capy.image/1` | Immutable sample `extent`, `interpretation`, complete `tiles`; optional physical `resolution`. |
 | `capy.image-object/1` | Required immutable `image` reference; optional F64 `affine`, `interpolation`. |
@@ -121,7 +121,8 @@ Paper alternative fail admission. A mask is inline
 schema, and optional `enabled`, `linked`, `inverted` and `offset` values.
 A linked mask's document origin is the parent offset plus the owner offset plus
 the mask offset; an unlinked mask omits the owner offset. Effect and selection
-occurrences carry no `offset`, and `alpha_locked` applies only to paint.
+occurrences carry no `offset` or `position_locked`; `pixels_locked` and
+`alpha_locked` apply only to paint.
 The coverage source has its own paint-target identity.
 
 Color paint tiles use four channels at the composition's depth and transfer.
@@ -153,7 +154,7 @@ The common frozen defaults are:
 | `visible`, mask `enabled`, mask `linked` | True. |
 | `opacity` | One. |
 | Stack `entries` | Empty array. |
-| `locked`, `alpha_locked`, `reference`, `inverted` | False. |
+| `locked`, `position_locked`, `pixels_locked`, `alpha_locked`, `reference`, `inverted` | False. |
 | Occurrence `blend` | `normal`; group pass-through is explicitly `pass_through`. |
 | Occurrence `attachment` | `none`; alternatives are `clip` and `effect`. |
 | Occurrence `color_reduction` | Full color. |

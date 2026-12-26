@@ -113,7 +113,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.document().scene().occurrence(*handle).cloned().map(|o| (*handle, o)).ok_or("The placed layer was removed")
         ).collect::<Result<_, _>>()?;
         if apply && (t.revision != self.engine.document().revision
-            || current.iter().any(|(handle, _)| self.engine.document().is_locked(*handle))) {
+            || current.iter().any(|(handle, _)| self.engine.document().is_position_locked(*handle))) {
             return Err("The destination changed; cancel this placement".into());
         }
         let selected = placement.selected.clone();

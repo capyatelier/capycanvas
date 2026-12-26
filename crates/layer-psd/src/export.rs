@@ -1178,6 +1178,8 @@ impl ExportCtx<'_> {
         let mut flags = LayerFlags(0);
         let alpha_locked = !isolated_inner && occ.alpha_locked;
         let fully_locked = !isolated_inner && occ.locked;
+        let position_locked = !isolated_inner && occ.position_locked;
+        let pixels_locked = !is_group && occ.pixels_locked;
         if alpha_locked {
             flags.0 |= 0x01;
         }
@@ -1187,6 +1189,12 @@ impl ExportCtx<'_> {
         let mut protection = 0u32;
         if alpha_locked {
             protection |= 0x0000_0001;
+        }
+        if pixels_locked {
+            protection |= 0x0000_0002;
+        }
+        if position_locked {
+            protection |= 0x0000_0004;
         }
         if fully_locked {
             protection |= 0x8000_0000;

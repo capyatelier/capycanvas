@@ -46,7 +46,7 @@ fn merge_range_refuses_locked_hidden_selection_and_partial_clipping_roots() {
         let mut doc = document(&["Top", "Middle", "Bottom"]);
         let kind = MergeKind::Range { first: id(&doc, "Top"), last: id(&doc, "Middle") };
         let expected = match case {
-            0 => { occurrence_mut(&mut doc, "Middle").locked = true; MergeRefusal::Locked }
+            0 => { occurrence_mut(&mut doc, "Middle").locked = true; MergeRefusal::Locked(LayerLock::Editing, id(&doc, "Middle")) }
             1 => { occurrence_mut(&mut doc, "Middle").visible = false; MergeRefusal::Hidden }
             2 => { saved(&mut doc, "Middle", Selection::empty()); MergeRefusal::SelectionLayersInside }
             _ => { occurrence_mut(&mut doc, "Middle").attachment = Attachment::Clip; refresh(&mut doc); MergeRefusal::BelowClipped }
@@ -128,9 +128,9 @@ fn merge_down_refuses_with_a_reason() {
     assert_eq!(refusal(&|d| d.working.occurrence = Some(OccurrenceHandle::INVALID)), Some(R::NoLayer));
     assert_eq!(refusal(&|d| occurrence_mut(d, "Upper").visible = false), Some(R::Hidden));
     assert_eq!(refusal(&|d| occurrence_mut(d, "Upper").blend = LayerBlend::Multiply), Some(R::NotNormal));
-    assert_eq!(refusal(&|d| occurrence_mut(d, "Upper").locked = true), Some(R::Locked));
+    assert!(matches!(refusal(&|d| occurrence_mut(d, "Upper").locked = true), Some(R::Locked(LayerLock::Editing, _))));
     assert_eq!(refusal(&|d| occurrence_mut(d, "Lower").visible = false), Some(R::BelowHidden));
-    assert_eq!(refusal(&|d| occurrence_mut(d, "Lower").locked = true), Some(R::BelowLocked));
+    assert!(matches!(refusal(&|d| occurrence_mut(d, "Lower").locked = true), Some(R::BelowLocked(LayerLock::Editing, _))));
     assert_eq!(refusal(&|d| occurrence_mut(d, "Lower").blend = LayerBlend::Screen), Some(R::BelowNotNormal));
     assert_eq!(refusal(&|d| effect(d, "Lower", "levels")), Some(R::BelowEffect));
     assert_eq!(refusal(&|d| saved(d, "Upper", Selection::empty())), Some(R::SelectionLayer));
@@ -139,7 +139,7 @@ fn merge_down_refuses_with_a_reason() {
     nest(&mut doc, "Group", &["Upper"]);
     assert_eq!(doc.merge_refusal(MergeKind::Down), Some(R::NoLayerBelow));
     occurrence_mut(&mut doc, "Group").locked = true;
-    assert_eq!(doc.merge_refusal(MergeKind::Down), Some(R::Locked));
+    assert_eq!(doc.merge_refusal(MergeKind::Down), Some(R::Locked(LayerLock::Editing, id(&doc, "Group"))));
 }
 #[test]
 fn clipping_bases_bake_their_visible_stack_and_keep_hidden_clips() {
@@ -279,7 +279,7 @@ fn merge_visible_keeps_hidden_layers_and_releases_their_clipping() {
     assert_eq!(doc.merge_refusal(MergeKind::Visible), Some(MergeRefusal::NothingVisible), "a hidden base hides its clips");
     occurrence_mut(&mut doc, "Base").visible = true;
     occurrence_mut(&mut doc, "Clip").locked = true;
-    assert_eq!(doc.merge_refusal(MergeKind::Visible), Some(MergeRefusal::Locked));
+    assert_eq!(doc.merge_refusal(MergeKind::Visible), Some(MergeRefusal::Locked(LayerLock::Editing, id(&doc, "Clip"))));
     assert_eq!(doc.merge_refusal(MergeKind::Stamp), None);
 }
 #[test]
@@ -298,7 +298,7 @@ fn flatten_bakes_fill_layers_and_keeps_selection_layers() {
     doc.apply(undo).unwrap();
     restored(&before, &doc);
     occurrence_mut(&mut doc, "Hidden").locked = true;
-    assert_eq!(doc.merge_refusal(MergeKind::Flatten), Some(MergeRefusal::Locked));
+    assert_eq!(doc.merge_refusal(MergeKind::Flatten), Some(MergeRefusal::Locked(LayerLock::Editing, id(&doc, "Hidden"))));
     let mut empty = document(&["Hidden"]);
     occurrence_mut(&mut empty, "Hidden").visible = false;
     occurrence_mut(&mut empty, "Paper").visible = false;
@@ -559,7 +559,7 @@ fn merge_selected_refuses_single_hidden_locked_selection_and_split_clipping_memb
         doc.working.layer_selection = BTreeSet::from([top, bottom]);
         let expected = match case {
             0 => { occurrence_mut(&mut doc, "Bottom").visible = false; MergeRefusal::Hidden }
-            1 => { occurrence_mut(&mut doc, "Top").locked = true; MergeRefusal::Locked }
+            1 => { occurrence_mut(&mut doc, "Top").locked = true; MergeRefusal::Locked(LayerLock::Editing, top) }
             2 => { saved(&mut doc, "Bottom", Selection::empty()); MergeRefusal::SelectionLayersInside }
             3 => {
                 occurrence_mut(&mut doc, "Clip").attachment = Attachment::Clip;

@@ -5,17 +5,23 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
+pub(super) enum AlignRefusal {
+    Message(MessageId),
+    Locked(OccurrenceHandle),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum AlignAvailability {
     Ready(usize),
-    Refused(MessageId),
+    Refused(AlignRefusal),
 }
 
 impl AlignAvailability {
-    pub(super) fn refusal(self, op: AlignOp) -> Option<MessageId> {
+    pub(super) fn refusal(self, op: AlignOp) -> Option<AlignRefusal> {
         match self {
             Self::Refused(reason) => Some(reason),
             Self::Ready(count) if op.is_distribute() && count < 3 => {
-                Some(MessageId::COMMANDS_SPACE_EVENLY_NEEDS_THREE)
+                Some(AlignRefusal::Message(MessageId::COMMANDS_SPACE_EVENLY_NEEDS_THREE))
             }
             Self::Ready(_) => None,
         }
@@ -161,7 +167,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(groups)
     }
 
-    fn check_align_groups_writable(&self, groups: &[AlignGroup]) -> Result<Vec<OccurrenceHandle>, MessageId> {
+    fn check_align_groups_writable(&self, groups: &[AlignGroup]) -> Result<Vec<OccurrenceHandle>, AlignRefusal> {
         let doc = self.engine.document();
         let all_roots: Vec<OccurrenceHandle> = groups
             .iter()
@@ -170,14 +176,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         doc.layer_move_targets(&all_roots).map_err(|err| self.align_doc_refusal(err))
     }
 
-    fn align_doc_refusal(&self, err: DocumentError) -> MessageId {
+    fn align_doc_refusal(&self, err: DocumentError) -> AlignRefusal {
         match err {
-            DocumentError::ProtectedOccurrence(h) if Some(h) == self.engine.document().working.occurrence => {
-                MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED
-            }
-            DocumentError::ProtectedOccurrence(_) => MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED,
-            DocumentError::InvalidLayerOperation("Wait for the current edit") => MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT,
-            _ => MessageId::COMMANDS_ALIGN_SELECT_ITEMS,
+            DocumentError::ProtectedOccurrence(h) => AlignRefusal::Locked(h),
+            DocumentError::InvalidLayerOperation("Wait for the current edit") => AlignRefusal::Message(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT),
+            _ => AlignRefusal::Message(MessageId::COMMANDS_ALIGN_SELECT_ITEMS),
+        }
+    }
+
+    fn align_refusal_text(&self, refusal: AlignRefusal) -> Arc<str> {
+        let l = self.localization();
+        match refusal {
+            AlignRefusal::Message(id) => l.text(id),
+            AlignRefusal::Locked(h) => super::notices::protected_position_text(self.engine.document(), h, l),
         }
     }
 
@@ -208,19 +219,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn align_availability(&self) -> AlignAvailability {
         let doc = self.engine.document();
         if let Some(layer) = self.align_shape_layer() {
-            if doc.is_locked(layer) {
-                return AlignAvailability::Refused(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+            if doc.is_position_locked(layer) {
+                return AlignAvailability::Refused(AlignRefusal::Locked(layer));
             }
             let count = self.selected_visible_shapes(layer).len();
             return if count == 0 {
-                AlignAvailability::Refused(MessageId::COMMANDS_ALIGN_NOTHING_TO_MOVE)
+                AlignAvailability::Refused(AlignRefusal::Message(MessageId::COMMANDS_ALIGN_NOTHING_TO_MOVE))
             } else {
                 AlignAvailability::Ready(count)
             };
         }
         let groups = match self.align_layer_groups() {
             Ok(groups) => groups,
-            Err(reason) => return AlignAvailability::Refused(reason),
+            Err(reason) => return AlignAvailability::Refused(AlignRefusal::Message(reason)),
         };
         if let Err(reason) = self.check_align_groups_writable(&groups) {
             return AlignAvailability::Refused(reason);
@@ -228,14 +239,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         AlignAvailability::Ready(groups.len())
     }
 
-    pub(super) fn align_refusal(&self, op: AlignOp) -> Option<MessageId> {
+    pub(super) fn align_refusal(&self, op: AlignOp) -> Option<AlignRefusal> {
         self.align_availability().refusal(op)
     }
 
     pub(super) fn align_disabled_reason(&self, command: CommandId, availability: Option<AlignAvailability>) -> Option<Arc<str>> {
         let op = align_op(command)?;
         let availability = availability.unwrap_or_else(|| self.align_availability());
-        availability.refusal(op).map(|id| self.localization().text(id))
+        availability.refusal(op).map(|refusal| self.align_refusal_text(refusal))
     }
 
     pub(super) fn align_submenu(&self, layer_scoped: bool) -> ContextMenuItem {
@@ -281,7 +292,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn invoke_align(&mut self, op: AlignOp) -> Result<(), String> {
         self.require_document_idle()?;
         if let Some(reason) = self.align_refusal(op) {
-            return Err(self.localization().text(reason).to_string());
+            return Err(self.align_refusal_text(reason).to_string());
         }
         if let Some(layer) = self.align_shape_layer() {
             return self.align_shapes(layer, op);
@@ -298,7 +309,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.align.clear_queue();
         let groups = self.align_layer_groups().map_err(|id| self.localization().text(id).to_string())?;
-        let members = self.check_align_groups_writable(&groups).map_err(|id| self.localization().text(id).to_string())?;
+        let members = self.check_align_groups_writable(&groups).map_err(|r| self.align_refusal_text(r).to_string())?;
         let doc = self.engine.document();
         let writes: Vec<SourceTarget> = members
             .iter()
@@ -412,10 +423,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let all_roots: Vec<_> = moves.iter().map(|&(h, _)| h).collect();
         let members = candidate
             .layer_move_targets(&all_roots)
-            .map_err(|err| self.localization().text(self.align_doc_refusal(err)).to_string())?;
+            .map_err(|err| self.align_refusal_text(self.align_doc_refusal(err)).to_string())?;
         let move_edit = candidate
             .move_layers_edit(&moves)
-            .map_err(|err| self.localization().text(self.align_doc_refusal(err)).to_string())?;
+            .map_err(|err| self.align_refusal_text(self.align_doc_refusal(err)).to_string())?;
         candidate.apply(move_edit.clone()).map_err(error)?;
         let sources: Vec<SourceTarget> = members
             .iter()

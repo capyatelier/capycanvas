@@ -3295,9 +3295,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ScaleRotate | CommandId::Figure | CommandId::Move | CommandId::EditPoints | CommandId::LassoFill | CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::Crop
                 if self.selection_masks.target().is_some() => idle,
             CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask => {
+                let handle = active.unwrap_or_default();
                 self.require_action_idle().is_ok()
-                    && !document.is_locked(active.unwrap_or_default())
-                    && scene.occurrence(active.unwrap_or_default()).is_some_and(|l| {
+                    && !document.is_locked(handle)
+                    && (id != CommandId::ApplyLayerMask || !document.is_pixels_locked(handle))
+                    && scene.occurrence(handle).is_some_and(|l| {
                         l.mask.as_ref().is_some_and(|m| {
                             id != CommandId::ApplyLayerMask || (m.enabled && art_layers::apply_mask_refusal(l.kind(), self.localization()).is_none())
                         })
@@ -3361,7 +3363,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     idle && !self.content_bounds.baking()
                         && (self.can_transform()
                             || self.object_target_for(LayerCanvasTool::Transform)
-                                .is_some_and(|layer| document.objects_editable(layer)))
+                                .is_some_and(|layer| document.objects_movable(layer)))
                 }
             }
             CommandId::TransformAgain => self.require_document_idle().is_ok() && self.transform_again_refusal().is_none(),
@@ -3551,7 +3553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.require_action_idle().is_ok()
                     && (editable || self.object_content())
                     && !matches!(document.working.target, Some(SourceTarget::Coverage(_)))
-                    && !document.is_locked(active.unwrap_or_default())
+                    && !document.is_pixels_locked(active.unwrap_or_default())
                     && document.working.selection.is_some()
                     && !vector
             }
@@ -9579,6 +9581,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             mask_linked: l.mask.as_ref().is_some_and(|m| m.linked),
             alpha_locked: l.alpha_locked,
             locked,
+            position_locked: doc.own_position_lock_holder(id).is_some(),
+            pixels_locked: l.pixels_locked,
             relationship: crate::layer_relationships::relation(doc, id),
             right_swipe: crate::layer_relationships::right_swipe(doc, id),
             pass_through: l.passes_through(),
@@ -9810,7 +9814,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 opacity: 1., selected: true, mask_selected: false, content_selected: true, selection_icon: "layer-brush-symbolic",
                 load_selection_tooltip: "Finish Quick Mask and use it as the current selection",
                 editing: true, drawing: true, has_mask: false, mask_enabled: false, mask_linked: false,
-                alpha_locked: false, locked: false, relationship: None, right_swipe: None, pass_through: false, reference: false, group: false, object: false,
+                alpha_locked: false, locked: false, position_locked: false, pixels_locked: false, relationship: None, right_swipe: None, pass_through: false, reference: false, group: false, object: false,
                 can_drop_below: false, bottom_paper: false, drag_from_handle: false, drag_from_body: &[], depth: 0, collapsed: false, blend: layer_core::LayerBlend::Normal.code(),
                 blend_label: effects::blend_label(layer_core::LayerBlend::Normal, &self.state.localization).to_string(),
                 paint_revision: self.selection_masks.preview_revision(None), mask_revision: 0, mask_id: None, fill_color: None, paper: None, import_note_label: None,
@@ -10618,6 +10622,7 @@ mod tests {
     include!("image_size_tests.rs");
     include!("image_geometry_tests.rs");
     include!("align_tests.rs");
+    include!("layer_lock_tests.rs");
     include!("curve_session_tests.rs");
     include!("paper_session_tests.rs");
     include!("clipboard_tests.rs");

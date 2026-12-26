@@ -24,7 +24,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let leaves=match self.clear_targets() {
             Ok(leaves)=>leaves,
             Err(layer_core::DrawingRefusal::Object|layer_core::DrawingRefusal::Vector) if single_object=>return None,
-            Err(reason)=>return Some(notices::drawing_refusal_text(reason,l)),
+            Err(reason)=>return Some(notices::drawing_refusal_for(doc,Some(&doc.selected_roots()),reason,l)),
         };
         leaves.iter().any(|h|doc.scene().occurrence(*h).is_some_and(|o|o.alpha_locked))
             .then_some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST))
@@ -40,22 +40,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         if doc.active_alone().is_some() && self.object_content() {return None;}
         let leaves=match self.clear_targets() {
             Ok(leaves)=>leaves,
-            Err(reason)=>return Some(notices::drawing_refusal_text(reason,l)),
+            Err(reason)=>return Some(notices::drawing_refusal_for(doc,Some(&doc.selected_roots()),reason,l)),
         };
         leaves.iter().any(|h|doc.scene().occurrence(*h).is_some_and(|o|o.alpha_locked))
             .then_some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST))
     }
     /// Why the active content can't take a pixel write, other than holding images.
     fn pixel_write_refusal(&self)->Option<Arc<str>> {
-        match self.engine.document().try_drawing_content() {
+        let doc = self.engine.document();
+        match doc.try_drawing_content() {
             Ok(_)|Err(layer_core::DrawingRefusal::Object|layer_core::DrawingRefusal::Vector)=>None,
-            Err(reason)=>Some(notices::drawing_refusal_text(reason,self.localization())),
+            Err(reason)=>Some(notices::drawing_refusal_for(doc,None,reason,self.localization())),
         }
     }
     pub(super) fn clear_selection(&mut self, outside: bool) -> Result<(),String> {
         refused(self.clear_refusal())?;
         if self.engine.document().active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
-        let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_text(reason,self.localization()).to_string())?;
+        let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_for(self.engine.document(),Some(&self.engine.document().selected_roots()),reason,self.localization()).to_string())?;
         let mut selection=self.engine.document().working.selection.clone().ok_or_else(||self.localization().text(NO_SELECTION).to_string())?;
         selection.inverted^=outside;
         let targets:Vec<_>=leaves.iter().map(|h|self.engine.document().scene().source_target(*h).ok_or_else(||"Select a drawing layer".to_string())).collect::<Result<_,_>>()?;
@@ -80,7 +81,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?));
         }
         if self.engine.document().active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
-        let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_text(reason,self.localization()).to_string())?;
+        let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_for(self.engine.document(),Some(&self.engine.document().selected_roots()),reason,self.localization()).to_string())?;
         self.clear_paint_layers(&leaves)
     }
     pub(super) fn erase_operation(&mut self,target:SourceTarget,selection:&Selection,alpha_locked:bool)->Result<RasterOperation,String> {

@@ -425,6 +425,8 @@ resources-layer-menu-layer-title = 图层：{ $name }
 resources-layer-menu-link-mask-to-layer = 将蒙版链接到图层
 
 resources-layer-menu-lock-editing = 锁定编辑
+resources-layer-menu-lock-pixels = 锁定像素
+resources-layer-menu-lock-position = 锁定位置
 
 resources-layer-menu-mask-hide-selection = 蒙版：隐藏选区
 

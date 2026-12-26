@@ -1418,10 +1418,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 ));
             }
             self.require_handed_off(preview.targets.iter().map(|entry| entry.target))?;
+            let mask_only = preview.targets.first().is_some_and(|entry| matches!(entry.target, SourceTarget::Coverage(_)));
             for entry in &preview.targets {
                 let doc = self.document();
+                let locked = doc.target_owner(entry.target).is_some_and(|owner| match entry.target {
+                    SourceTarget::Paint(_) if mask_only => doc.is_position_locked(owner),
+                    SourceTarget::Paint(_) => doc.is_pixels_locked(owner) || doc.is_position_locked(owner),
+                    SourceTarget::Coverage(_) => doc.is_locked(owner) || (doc.scene().occurrence(owner).and_then(|o| o.mask.as_ref()).is_some_and(|m| m.linked) && doc.is_position_locked(owner)),
+                    SourceTarget::Selection(_) => true,
+                });
                 if self.has_active_stroke()
-                    || doc.target_owner(entry.target).is_some_and(|owner| doc.is_locked(owner))
+                    || locked
                     || doc.target_raster(entry.target).is_none()
                     || entry.transform.validate().is_err()
                     || entry.selection.as_ref().is_some_and(|s| {
@@ -1615,7 +1622,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         for (target, operation) in operations {
             let pixels = document.target_raster(target)
                 .ok_or(DocumentError::InvalidLayerOperation("Missing paint source"))?.clone();
-            if matches!(target, SourceTarget::Selection(_)) || (document.target_owner(target).is_some_and(|owner| document.is_locked(owner)) && !reaches_locked_sources) {
+            let blocked = !reaches_locked_sources && document.target_owner(target).is_some_and(|owner| match target {
+                SourceTarget::Paint(_) => document.is_pixels_locked(owner) || (matches!(operation.kind, layer_core::RasterOperationKind::Transform(_)) && document.is_position_locked(owner)),
+                SourceTarget::Coverage(_) => document.is_locked(owner) || (matches!(operation.kind, layer_core::RasterOperationKind::Transform(_)) && document.scene().occurrence(owner).and_then(|o| o.mask.as_ref()).is_some_and(|m| m.linked) && document.is_position_locked(owner)),
+                SourceTarget::Selection(_) => true,
+            });
+            if matches!(target, SourceTarget::Selection(_)) || blocked {
                 return Err(DocumentError::InvalidLayerOperation("Select an unlocked paint layer"));
             }
             if operation.kind == layer_core::RasterOperationKind::Coverage && !target.is_coverage() {
@@ -2596,7 +2608,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let owner = document.scene().source_owner(target).ok_or("Missing Liquify target")?;
         let mut current = document.scene().paint(handle).ok_or("Missing Liquify target")?.clone();
         if !allowed.iter().any(|member| member.target == target && member.alpha_locked == alpha_locked)
-            || document.is_locked(owner)
+            || document.is_pixels_locked(owner)
             || document.scene().occurrence(owner).is_none_or(|o| o.alpha_locked != alpha_locked)
             || current.raster.identity() != expected.identity() { return Err("Liquify target changed".into()); }
         current.raster = context.current.raster.clone();

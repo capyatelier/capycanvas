@@ -51,7 +51,7 @@ fn mask_use(value:&MaskUse,spares:&Spares)->Changes<MaskUse> {
 }
 
 fn occurrence(value:&Occurrence,spares:&Spares)->Changes<Occurrence> {
-    let Occurrence {content,name:_,visible,opacity,blend,locked:_,alpha_locked:_,reference:_,color_reduction,attachment,offset,mask}=value;
+    let Occurrence {content,name:_,visible,opacity,blend,locked:_,position_locked:_,pixels_locked:_,alpha_locked:_,reference:_,color_reduction,attachment,offset,mask}=value;
     let mut attached=value.clone();set_attachment(&mut attached,*attachment==Attachment::None);
     let masked=MaskUse {source:spares.coverage,enabled:true,linked:true,inverted:false,offset:[0;2]};
     let mut changes=vec![

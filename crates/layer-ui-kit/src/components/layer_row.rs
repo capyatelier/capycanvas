@@ -414,9 +414,9 @@ impl<'a> LayerRowView<'a> {
             }
         }
         let lock = self.slots.lock;
-        if (layer.locked || layer.alpha_locked) && !visible(lock).is_empty() {
+        if let Some(label) = layer_lock_a11y_label(layer, loc) && !visible(lock).is_empty() {
             ctx.a11y_owned_scrolled(Some(ids.row), child("lock"), owner.clone(), lock, clip, || labeled_node(
-                Role::Image, author("lock"), loc.text(if layer.locked { MessageId::NATIVE_LAYERS_LOCKED } else { MessageId::NATIVE_LAYERS_ALPHA_LOCKED }).as_ref(), Some(visible(lock))));
+                Role::Image, author("lock"), &label, Some(visible(lock))));
         }
         if let Some(label) = layer.import_note_label.as_deref() {
             let badge = layer_import_note_badge_rect_sized(self.slots.thumb, self.import_note_badge_size);
@@ -487,9 +487,8 @@ impl<'a> LayerRowView<'a> {
             let ink = theme.palette.view_foreground;
             ctx.declare(r).icon("layer-grip-symbolic", ink.with_alpha(ink.0[3] * grip_alpha), Some(ic.md)).finish();
         }
-        if layer.locked || layer.alpha_locked {
-            ctx.declare(slots.lock).icon(if layer.locked { "layer-lock-symbolic" } else { "layer-alpha-lock-symbolic" },
-                theme.palette.secondary_text, Some(ic.chevron)).finish();
+        if let Some(icon) = layer_lock_icon(layer) {
+            ctx.declare(slots.lock).icon(icon, theme.palette.secondary_text, Some(ic.chevron)).finish();
         }
         if let (Some(field), Some(r)) = (self.rename, self.rename_box) {
             TextFieldView { class: CapyTextInput::Field, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
@@ -501,6 +500,22 @@ impl<'a> LayerRowView<'a> {
             if let Some(sub) = self.subtitle_rect { element(E::TextRun, sub, self.subtitle.as_deref()); }
         }
     }
+}
+
+pub fn layer_lock_icon(layer: &LayerState) -> Option<&'static str> {
+    if layer.locked { Some("layer-lock-symbolic") }
+    else if layer.position_locked || layer.pixels_locked { Some("layer-partial-lock-symbolic") }
+    else if layer.alpha_locked { Some("layer-alpha-lock-symbolic") }
+    else { None }
+}
+
+pub fn layer_lock_a11y_label(layer: &LayerState, loc: &Localizer) -> Option<String> {
+    let mut parts = Vec::new();
+    if layer.locked { parts.push(loc.text(MessageId::NATIVE_LAYERS_LOCKED)); }
+    if layer.position_locked { parts.push(loc.text(MessageId::NATIVE_LAYERS_POSITION_LOCKED)); }
+    if layer.pixels_locked { parts.push(loc.text(MessageId::NATIVE_LAYERS_PIXELS_LOCKED)); }
+    if layer.alpha_locked { parts.push(loc.text(MessageId::NATIVE_LAYERS_ALPHA_LOCKED)); }
+    (!parts.is_empty()).then(|| parts.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", "))
 }
 
 pub fn paint_layer_connections<T, O>(
@@ -1117,11 +1132,40 @@ mod tests {
             visible: true, visibility_blocked: false, adjustment_effect: false, opacity: 1.0, selected: false,
             mask_selected: false, content_selected: false, selection_icon: "layer-selection-symbolic",
             load_selection_tooltip: "", editing: false, drawing: false, has_mask: false, mask_enabled: false,
-            mask_linked: false, alpha_locked: false, locked: false, relationship: None, right_swipe: None,
+            mask_linked: false, alpha_locked: false, locked: false, position_locked: false, pixels_locked: false, relationship: None, right_swipe: None,
             pass_through: false, reference: false, group: true, object: false, can_drop_below: true, bottom_paper: false,
             drag_from_handle: true, drag_from_body: &[], depth: 0, collapsed: false, blend: 0,
             blend_label: String::new(), paint_revision: 0, mask_revision: 0, mask_id: None, fill_color: None, paper: None,
             import_note_label: None,
+        }
+    }
+
+    #[test]
+    fn row_lock_icon_and_a11y_label_cover_solid_hollow_alpha_and_combinations() {
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let cases = [
+            ((false, false, false, false), None, None),
+            ((true, false, false, false), Some("layer-lock-symbolic"), Some("Editing locked")),
+            ((false, true, false, false), Some("layer-partial-lock-symbolic"), Some("Position locked")),
+            ((false, false, true, false), Some("layer-partial-lock-symbolic"), Some("Pixels locked")),
+            ((false, true, true, false), Some("layer-partial-lock-symbolic"), Some("Position locked, Pixels locked")),
+            ((false, true, false, true), Some("layer-partial-lock-symbolic"), Some("Position locked, Alpha locked")),
+            ((false, false, false, true), Some("layer-alpha-lock-symbolic"), Some("Alpha locked")),
+            ((true, true, true, true), Some("layer-lock-symbolic"), Some("Editing locked, Position locked, Pixels locked, Alpha locked")),
+        ];
+        for ((locked, position_locked, pixels_locked, alpha_locked), icon, a11y) in cases {
+            let layer = LayerState { locked, position_locked, pixels_locked, alpha_locked, ..group_row(1) };
+            assert_eq!(layer_lock_icon(&layer), icon);
+            assert_eq!(layer_lock_a11y_label(&layer, &loc).as_deref(), a11y);
+            let commands = paint_with(|ctx, theme| {
+                let view = LayerRowView::new(Rect::new(0.0, 0.0, 280.0, 36.0), &layer, &theme.metrics, None, None);
+                view.paint(ctx, theme, Some(&loc), &LayerRowInteraction::default(), None, None, |_, _, _| {});
+            });
+            let painted = commands.iter().find_map(|c| match c {
+                DrawCmd::Icon { icon, .. } if matches!(icon.as_str(), "layer-lock-symbolic" | "layer-partial-lock-symbolic" | "layer-alpha-lock-symbolic") => Some(icon.as_str()),
+                _ => None,
+            });
+            assert_eq!(painted, icon);
         }
     }
 

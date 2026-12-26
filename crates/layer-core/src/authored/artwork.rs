@@ -66,6 +66,8 @@ pub struct Occurrence {
     pub opacity: f32,
     pub blend: LayerBlend,
     pub locked: bool,
+    pub position_locked: bool,
+    pub pixels_locked: bool,
     pub alpha_locked: bool,
     pub reference: bool,
     pub color_reduction: Option<crate::color::ColorReduction>,
@@ -76,7 +78,7 @@ pub struct Occurrence {
 impl Occurrence {
     pub fn new(content: OccurrenceContent, name: impl Into<Arc<str>>) -> Self {
         Self { content, name: name.into(), visible: true, opacity: 1., blend: LayerBlend::Normal,
-            locked:false, alpha_locked:false, reference:false, color_reduction:None, attachment:Attachment::None,
+            locked:false, position_locked:false, pixels_locked:false, alpha_locked:false, reference:false, color_reduction:None, attachment:Attachment::None,
             offset:[0;2], mask:None }
     }
 }

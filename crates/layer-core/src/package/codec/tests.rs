@@ -503,6 +503,9 @@ fn unsupported_known_fields_future_objects_and_shared_sources_preserve_original_
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(20))).unwrap()["data"]["future_behavior"]=json!(true)),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["type"]=="capy.paint-source/2").unwrap()["data"]["color_mode"]=json!("future_color")),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(20))).unwrap()["data"]["color_reduction"]=json!({"kind":"future_color"})),
+        rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["type"]=="capy.occurrence/3" && record["data"]["content"].get("effect").is_some()).unwrap()["data"]["position_locked"]=json!(true)),
+        rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["type"]=="capy.occurrence/3" && record["data"]["content"].get("effect").is_some()).unwrap()["data"]["pixels_locked"]=json!(true)),
+        rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["type"]=="capy.occurrence/3" && record["data"]["content"].get("selection").is_some()).unwrap()["data"]["pixels_locked"]=json!(true)),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(21))).unwrap()["data"]["content"]["paint"]=resources::reference(identity(10)))];
     for bytes in variants {
         let source=backing(bytes.clone());
@@ -1105,4 +1108,70 @@ fn read_summary_metadata_skips_preview_and_raw_preview_validates_ihdr_without_de
     });
     let raw_mismatched = read_summary_raw_preview(&backing(mismatched), Default::default(), &AtomicBool::new(false)).unwrap();
     assert!(raw_mismatched.preview_png.is_none());
+}
+
+#[test]
+fn partial_layer_locks_omit_defaults_round_trip_and_reject_inapplicable_targets() {
+    let base = fixture(SampleDepth::U8);
+    let prepared_default = prepare(&base, false);
+    let default_manifest: Value = serde_json::from_slice(prepared_default.manifest()).unwrap();
+    for obj in default_manifest["objects"].as_array().unwrap().iter().filter(|r| r["type"] == "capy.occurrence/3") {
+        assert!(obj["data"].get("position_locked").is_none());
+        assert!(obj["data"].get("pixels_locked").is_none());
+    }
+    let default_bytes = serialize(&prepared_default);
+    let OpenOutcome::Candidate { artwork: opened_default, .. } = open(backing(default_bytes.clone()), Default::default(), &AtomicBool::new(false)).unwrap()
+        else { panic!("expected editable default package") };
+    assert_eq!(opened_default.occurrences, base.occurrences);
+    assert_eq!(serialize(&prepare(&opened_default, false)), default_bytes);
+
+    let mut locked = base.clone();
+    let paint_occ = locked.occurrences.iter().find_map(|(h, _, o)| matches!(o.content, OccurrenceContent::Paint(_)).then_some(h)).unwrap();
+    let sub_stack = locked.stacks.insert(PortableId::random(), Stack { entries: Vec::new() }).unwrap();
+    let group_occ = locked.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Stack(sub_stack), "Group")).unwrap();
+    let root_stack = locked.compositions.get(locked.root).unwrap().result;
+    locked.stacks.get_mut(root_stack).unwrap().entries.push(group_occ);
+    {
+        let o = locked.occurrences.get_mut(paint_occ).unwrap();
+        o.position_locked = true;
+        o.pixels_locked = true;
+    }
+    locked.occurrences.get_mut(group_occ).unwrap().position_locked = true;
+    let prepared_locked = prepare(&locked, false);
+    let locked_manifest: Value = serde_json::from_slice(prepared_locked.manifest()).unwrap();
+    let mut saw_position = 0;
+    let mut saw_pixels = 0;
+    for obj in locked_manifest["objects"].as_array().unwrap().iter().filter(|r| r["type"] == "capy.occurrence/3") {
+        if obj["data"].get("position_locked") == Some(&json!(true)) { saw_position += 1; }
+        if obj["data"].get("pixels_locked") == Some(&json!(true)) { saw_pixels += 1; }
+    }
+    assert_eq!((saw_position, saw_pixels), (2, 1));
+    let locked_bytes = serialize(&prepared_locked);
+    let locks = |art: &Artwork| -> BTreeMap<PortableId, (bool, bool, bool, bool)> {
+        art.occurrences.iter().map(|(_, id, o)| (id, (o.locked, o.position_locked, o.pixels_locked, o.alpha_locked))).collect()
+    };
+    let OpenOutcome::Candidate { artwork: reopened, .. } = open(backing(locked_bytes.clone()), Default::default(), &AtomicBool::new(false)).unwrap()
+        else { panic!("expected editable locked package") };
+    assert_eq!(locks(&reopened), locks(&locked));
+
+    let bad_group_bytes = rewrite(&locked_bytes, |manifest| {
+        manifest["objects"].as_array_mut().unwrap().iter_mut()
+            .find(|r| r["type"] == "capy.occurrence/3" && r["data"]["content"].get("stack").is_some())
+            .unwrap()["data"]["pixels_locked"] = json!(true);
+    });
+    assert!(matches!(open(backing(bad_group_bytes), Default::default(), &AtomicBool::new(false)).unwrap(), OpenOutcome::Preserved { .. }));
+
+    let effect_occ = locked.occurrences.iter().find_map(|(h, _, o)| matches!(o.content, OccurrenceContent::Effect(_)).then_some(h)).unwrap();
+    let mut bad_effect_pos = base.clone();
+    bad_effect_pos.occurrences.get_mut(effect_occ).unwrap().position_locked = true;
+    assert!(PreparedPackage::prepare(&capture(&bad_effect_pos), None, &AtomicBool::new(false)).is_err());
+
+    let mut bad_group_pix = locked.clone();
+    bad_group_pix.occurrences.get_mut(group_occ).unwrap().pixels_locked = true;
+    assert!(PreparedPackage::prepare(&capture(&bad_group_pix), None, &AtomicBool::new(false)).is_err());
+
+    let old_fixture = include_bytes!("fixtures/layer-color-modes.capy").to_vec();
+    let OpenOutcome::Candidate { artwork: old_art, .. } = open(backing(old_fixture), Default::default(), &AtomicBool::new(false)).unwrap()
+        else { panic!("old fixture must open editable") };
+    assert!(old_art.occurrences.iter().all(|(_, _, o)| !o.position_locked && !o.pixels_locked));
 }

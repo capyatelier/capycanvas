@@ -36,7 +36,7 @@ fn fixture_with(color_reduction:Option<ColorReduction>)->Editor {
     let coverage=art.coverage.insert(PortableId::random(),CoverageSource {domain:[19,11],raster:raster(RasterPlane::Mask,127,false),
         default_coverage:0.375,operations:Arc::default()}).unwrap();
     *art.occurrences.get_mut(ink).unwrap()=Occurrence {content:OccurrenceContent::Paint(paint),name:"Ink 色".into(),visible:false,
-        opacity:0.625,blend:LayerBlend::Multiply,locked:true,alpha_locked:true,reference:true,color_reduction,attachment:Attachment::None,
+        opacity:0.625,blend:LayerBlend::Multiply,locked:true,position_locked:true,pixels_locked:true,alpha_locked:true,reference:true,color_reduction,attachment:Attachment::None,
         offset:[2,-3],
         mask:Some(MaskUse {source:coverage,enabled:false,linked:false,inverted:true,offset:[3,1]})};
     let saved=art.selections.insert(PortableId::random(),SavedSelection {selection:pixels(),}).unwrap();
@@ -252,6 +252,23 @@ fn color_reductions_survive_private_history() {
     }
     assert!(original.undo().unwrap());let mut restored=reopen(&original);
     for redo in [false,false,true,true,true,false,true] {
+        assert_eq!(if redo {original.redo()}else{original.undo()}.unwrap(),if redo {restored.redo()}else{restored.undo()}.unwrap());
+        assert_editor(&original,&restored);
+    }
+}
+
+#[test]
+fn partial_locks_survive_private_history() {
+    let mut original=Editor::new(Document::new(PortableId::random(),19,11,DocumentNames {paint:"Paint".into(),paper:"Paper".into()}));
+    let handle=original.document().working.occurrence.unwrap();
+    for (position_locked,pixels_locked) in [(true,false),(true,true),(false,true),(false,false)] {
+        let art=&original.document().artwork;
+        let occurrence=crate::Occurrence {position_locked,pixels_locked,..art.occurrences.get(handle).unwrap().clone()};
+        original.perform(Edit::Occurrence(RecordChange::replace(&art.occurrences,handle,Some(occurrence)).unwrap())).unwrap();
+    }
+    assert!(original.undo().unwrap());
+    let mut restored=reopen(&original);
+    for redo in [false,false,false,true,true,true,true,false] {
         assert_eq!(if redo {original.redo()}else{original.undo()}.unwrap(),if redo {restored.redo()}else{restored.undo()}.unwrap());
         assert_editor(&original,&restored);
     }

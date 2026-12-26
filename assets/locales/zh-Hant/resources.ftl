@@ -425,6 +425,8 @@ resources-layer-menu-layer-title = 圖層：{ $name }
 resources-layer-menu-link-mask-to-layer = 將遮罩連結至圖層
 
 resources-layer-menu-lock-editing = 鎖定編輯
+resources-layer-menu-lock-pixels = 鎖定像素
+resources-layer-menu-lock-position = 鎖定位置
 
 resources-layer-menu-mask-hide-selection = 遮罩：隱藏選取範圍
 

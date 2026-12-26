@@ -169,7 +169,9 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::ShowParents { .. }
                 | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::Solo { .. } | LayerAction::CopyMask { .. }
                 | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection | LayerAction::Rename { .. }
-                | LayerAction::ToggleAlphaLock { .. } | LayerAction::ToggleActiveAlphaLock | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
+                | LayerAction::ToggleAlphaLock { .. } | LayerAction::ToggleActiveAlphaLock | LayerAction::AlphaLock { .. }
+                | LayerAction::Lock { .. } | LayerAction::PositionLock { .. } | LayerAction::PixelsLock { .. }
+                | LayerAction::ToggleActivePositionLock | LayerAction::ToggleActivePixelsLock
                 | LayerAction::Clip { .. } | LayerAction::ToggleActiveClip | LayerAction::SelectAdjacent { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
                 | LayerAction::Reference { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::EnableMask { .. }
                 | LayerAction::LinkMask { .. } | LayerAction::ShowMask { .. } | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. }

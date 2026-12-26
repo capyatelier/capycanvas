@@ -126,6 +126,8 @@ native-layers-link-mask-to-layer = Vincular máscara a la capa
 native-layers-locked = Edición bloqueada
 
 native-layers-alpha-locked = Alfa bloqueado
+native-layers-position-locked = Posición bloqueada
+native-layers-pixels-locked = Píxeles bloqueados
 
 native-layers-unselected = Sin seleccionar
 

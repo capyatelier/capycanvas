@@ -30,10 +30,10 @@ pub enum MergeRefusal {
     SelectionLayer,
     Hidden,
     NotNormal,
-    Locked,
+    Locked(LayerLock, OccurrenceHandle),
     NoLayerBelow,
     BelowHidden,
-    BelowLocked,
+    BelowLocked(LayerLock, OccurrenceHandle),
     BelowNotNormal,
     BelowEffect,
     BelowClipped,
@@ -272,12 +272,13 @@ impl Document {
                 + m.discarded.iter().filter(|h| scene.parent(**h).is_none() && scene.occurrence(**h).is_some_and(|o| o.visible)).count()
         })
     }
-    fn checked(&self, members: BTreeSet<OccurrenceHandle>) -> Result<BTreeSet<OccurrenceHandle>, MergeRefusal> {
-        for h in &members {
-            if self.is_locked(*h) {
-                return Err(MergeRefusal::Locked);
+    fn checked_lock(&self, members: BTreeSet<OccurrenceHandle>) -> Result<BTreeSet<OccurrenceHandle>, MergeRefusal> {
+        let scene = self.scene();
+        for h in scene.order().iter().copied().filter(|h| members.contains(h)) {
+            if let Some((lock, holder)) = self.pixels_lock_holder(h) {
+                return Err(MergeRefusal::Locked(lock, holder));
             }
-            if self.scene().occurrence(*h).is_some_and(|o| o.kind() == LayerKind::Selection) {
+            if scene.occurrence(h).is_some_and(|o| o.kind() == LayerKind::Selection) {
                 return Err(MergeRefusal::SelectionLayersInside);
             }
         }
@@ -301,7 +302,7 @@ impl Document {
                 if roots.iter().any(|h| !self.layer_is_visible(*h)) {
                     return Err(MergeRefusal::Hidden);
                 }
-                m.members = self.checked(self.layer_subtrees(&roots))?;
+                m.members = self.checked_lock(self.layer_subtrees(&roots))?;
                 if scene.order().iter().any(|h| {
                     scene.clipping_base(*h).into_iter().chain(scene.effect_owner(*h))
                         .any(|owner| m.members.contains(h) != m.members.contains(&owner))
@@ -331,7 +332,7 @@ impl Document {
                 let b = siblings.iter().position(|h| *h == last).ok_or(MergeRefusal::NoLayer)?;
                 let roots = &siblings[a.min(b)..=a.max(b)];
                 if roots.iter().any(|h| scene.occurrence(*h).is_some_and(|o| !o.visible)) { return Err(MergeRefusal::Hidden); }
-                m.members = self.checked(self.layer_subtrees(roots))?;
+                m.members = self.checked_lock(self.layer_subtrees(roots))?;
                 if scene.order().iter().any(|h| scene.clipping_base(*h).into_iter().chain(scene.effect_owner(*h))
                     .any(|owner| m.members.contains(h) != m.members.contains(&owner))) { return Err(MergeRefusal::BelowClipped); }
                 m.anchor = roots.last().copied();
@@ -346,7 +347,7 @@ impl Document {
                 if !o.visible {
                     return Err(MergeRefusal::Hidden);
                 }
-                m.members = self.checked(self.layer_subtrees(&[h]))?;
+                m.members = self.checked_lock(self.layer_subtrees(&[h]))?;
                 m.anchor = Some(h);
                 m.group = true;
             }
@@ -360,8 +361,8 @@ impl Document {
                 if o.blend != LayerBlend::Normal {
                     return Err(MergeRefusal::NotNormal);
                 }
-                if self.is_locked(h) {
-                    return Err(MergeRefusal::Locked);
+                if let Some((lock, holder)) = self.pixels_lock_holder(h) {
+                    return Err(MergeRefusal::Locked(lock, holder));
                 }
                 if self.merge_down() == MergeDown::ClippingStack {
                     let owner=scene.effect_owner(h).unwrap_or(h);
@@ -378,7 +379,7 @@ impl Document {
                     if stack.len() == 1 {
                         return Err(MergeRefusal::ClipsHidden);
                     }
-                    m.members = self.checked(self.layer_subtrees(&stack))?;
+                    m.members = self.checked_lock(self.layer_subtrees(&stack))?;
                     m.anchor = Some(base);
                 } else {
                     let below=scene.effect_owner(h).or_else(||self.sibling_below(h)).ok_or(MergeRefusal::NoLayerBelow)?;
@@ -395,10 +396,10 @@ impl Document {
                     if b.blend != LayerBlend::Normal {
                         return Err(MergeRefusal::BelowNotNormal);
                     }
-                    if self.layer_subtrees(&[below]).iter().any(|h| self.is_locked(*h)) {
-                        return Err(MergeRefusal::BelowLocked);
+                    if let Some((lock, holder)) = self.first_lock_holder(&[below], Document::pixels_lock_holder) {
+                        return Err(MergeRefusal::BelowLocked(lock, holder));
                     }
-                    m.members = self.checked(self.layer_subtrees(&[h, below]))?;
+                    m.members = self.checked_lock(self.layer_subtrees(&[h, below]))?;
                     m.anchor = Some(below);
                 }
             }
@@ -423,11 +424,11 @@ impl Document {
                 let anchor = *visible.last().ok_or(MergeRefusal::NothingVisible)?;
                 m.members = self.layer_subtrees(&visible);
                 if kind != MergeKind::Stamp {
-                    m.members = self.checked(m.members)?;
+                    m.members = self.checked_lock(m.members)?;
                     m.anchor = Some(anchor);
                     if kind == MergeKind::Flatten {
                         let hidden: Vec<_> = roots.iter().copied().filter(|h| !m.members.contains(h)).collect();
-                        m.discarded = self.checked(self.layer_subtrees(&hidden))?;
+                        m.discarded = self.checked_lock(self.layer_subtrees(&hidden))?;
                     } else {
                         m.released = roots
                             .iter()

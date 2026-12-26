@@ -310,7 +310,7 @@ impl Document {
         Ok(Edit::ImageObject(RecordChange::replace(&self.artwork.objects,object,Some(value))?))
     }
     fn editable_object_layer(&self,layer:OccurrenceHandle)->Result<ImageObjectHandle,DocumentError> {
-        if self.is_locked(layer) {return Err(DocumentError::ProtectedOccurrence(layer));}
+        if self.is_position_locked(layer) {return Err(DocumentError::ProtectedOccurrence(layer));}
         match self.scene().occurrence(layer).map(|o|&o.content) {Some(OccurrenceContent::Objects(h))=>Ok(*h),_=>Err(DocumentError::InvalidLayerOperation("Choose an object layer"))}
     }
 }

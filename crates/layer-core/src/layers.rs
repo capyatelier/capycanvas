@@ -2,6 +2,13 @@ use super::*;
 use crate::authored::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerLock {
+    Editing,
+    Position,
+    Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawingRefusal {
     NoLayer,
     Locked,
@@ -677,55 +684,64 @@ impl Document {
     pub fn drawing_target(&self) -> Option<SourceTarget> {
         self.try_drawing_target().ok()
     }
-    pub fn try_drawing_target(&self) -> Result<SourceTarget, DrawingRefusal> {
+    fn resolve_drawing_target(&self) -> Result<SourceTarget, (DrawingRefusal, Option<(LayerLock, OccurrenceHandle)>)> {
         let scene = self.scene();
-        let mut id = self.working.occurrence.ok_or(DrawingRefusal::NoLayer)?;
-        let mut occurrence = scene.occurrence(id).ok_or(DrawingRefusal::NoLayer)?;
+        let active_id = self.working.occurrence.ok_or((DrawingRefusal::NoLayer, None))?;
+        let mut id = active_id;
+        let mut occurrence = scene.occurrence(id).ok_or((DrawingRefusal::NoLayer, None))?;
         let fill = scene.effect(id).is_some_and(|e| e.program.kind == EffectKind::Generator);
-        if self.is_locked(id) {
-            return Err(DrawingRefusal::Locked);
+        if let Some(holder) = self.edit_lock_holder(id) {
+            return Err((DrawingRefusal::Locked, Some((LayerLock::Editing, holder))));
         }
         if let Some(mask) = &occurrence.mask
             && (self.working.target == Some(SourceTarget::Coverage(mask.source)) || occurrence.kind() == LayerKind::Effect)
         {
             let target = SourceTarget::Coverage(mask.source);
-            self.validate_content_write(target)?;
+            self.validate_content_write(target).map_err(|reason| (reason, None))?;
             return Ok(target);
         }
         if fill {
-            let index = scene.position(id).ok_or(DrawingRefusal::NoLayer)?;
+            let index = scene.position(id).ok_or((DrawingRefusal::NoLayer, None))?;
             id = scene.order()[..index].iter().rev().copied()
-                .find(|h| scene.occurrence(*h).is_some_and(|o| o.is_artwork())).ok_or(DrawingRefusal::NoLayer)?;
-            occurrence = scene.occurrence(id).ok_or(DrawingRefusal::NoLayer)?;
-            if scene.parent(id).is_some() { return Err(DrawingRefusal::Group); }
+                .find(|h| scene.occurrence(*h).is_some_and(|o| o.is_artwork())).ok_or((DrawingRefusal::NoLayer, None))?;
+            occurrence = scene.occurrence(id).ok_or((DrawingRefusal::NoLayer, None))?;
+            if scene.parent(id).is_some() { return Err((DrawingRefusal::Group, None)); }
         }
         while occurrence.kind() == LayerKind::Effect {
             if scene.effect(id).is_some_and(|e| e.program.kind == EffectKind::Generator) {
-                return Err(DrawingRefusal::Fill);
+                return Err((DrawingRefusal::Fill, None));
             }
             id = if occurrence.attachment == crate::Attachment::Effect {
                 scene.effect_owner(id)
             } else {
                 let siblings = scene.children(scene.parent(id));
-                let index = siblings.iter().position(|h| *h == id).ok_or(DrawingRefusal::NoLayer)?;
+                let index = siblings.iter().position(|h| *h == id).ok_or((DrawingRefusal::NoLayer, None))?;
                 siblings[index + 1..].iter().copied().find(|h| scene.occurrence(*h).is_some_and(|o| o.is_artwork()))
             }
-            .ok_or(DrawingRefusal::EffectWithoutBase)?;
-            occurrence = scene.occurrence(id).ok_or(DrawingRefusal::NoLayer)?;
+            .ok_or((DrawingRefusal::EffectWithoutBase, None))?;
+            occurrence = scene.occurrence(id).ok_or((DrawingRefusal::NoLayer, None))?;
         }
         match occurrence.kind() {
-            LayerKind::Paint if self.is_locked(id) => Err(DrawingRefusal::BaseLocked),
             LayerKind::Paint => {
-                let target = scene.source_target(id).ok_or(DrawingRefusal::NoLayer)?;
-                self.validate_content_write(target)?;
+                if let Some(lock) = self.pixels_lock_holder(id) {
+                    return Err((if id == active_id { DrawingRefusal::Locked } else { DrawingRefusal::BaseLocked }, Some(lock)));
+                }
+                let target = scene.source_target(id).ok_or((DrawingRefusal::NoLayer, None))?;
+                self.validate_content_write(target).map_err(|reason| (reason, None))?;
                 Ok(target)
             }
-            LayerKind::Group => Err(DrawingRefusal::Group),
-            LayerKind::Object if matches!(occurrence.content, OccurrenceContent::Vector(_)) => Err(DrawingRefusal::Vector),
-            LayerKind::Object => Err(DrawingRefusal::Object),
-            LayerKind::Selection => Err(DrawingRefusal::SelectionLayer),
-            LayerKind::Effect => Err(DrawingRefusal::EffectWithoutBase),
+            LayerKind::Group => Err((DrawingRefusal::Group, None)),
+            LayerKind::Object if matches!(occurrence.content, OccurrenceContent::Vector(_)) => Err((DrawingRefusal::Vector, None)),
+            LayerKind::Object => Err((DrawingRefusal::Object, None)),
+            LayerKind::Selection => Err((DrawingRefusal::SelectionLayer, None)),
+            LayerKind::Effect => Err((DrawingRefusal::EffectWithoutBase, None)),
         }
+    }
+    pub fn try_drawing_target(&self) -> Result<SourceTarget, DrawingRefusal> {
+        self.resolve_drawing_target().map_err(|(refusal, _)| refusal)
+    }
+    pub fn drawing_lock_holder(&self) -> Option<(LayerLock, OccurrenceHandle)> {
+        self.resolve_drawing_target().err().and_then(|(_, lock)| lock)
     }
     pub fn drawing_content(&self) -> Option<SourceTarget> {
         self.try_drawing_content().ok()
@@ -767,30 +783,59 @@ impl Document {
     pub fn target_extent(&self, target: SourceTarget) -> [u32; 2] {
         self.scene().target_extent(target)
     }
-    pub fn is_locked(&self, id: OccurrenceHandle) -> bool {
+    pub fn edit_lock_holder(&self, id: OccurrenceHandle) -> Option<OccurrenceHandle> {
         let scene = self.scene();
-        if scene.object_layer(id).is_some_and(|object| object.vector.is_some()) { return true; }
+        if scene.object_layer(id).is_some_and(|object| object.vector.is_some()) { return Some(id); }
         let mut current = Some(id);
         while let Some(h) = current {
-            let Some(o) = scene.occurrence(h) else {
-                return false;
-            };
-            if o.locked {
-                return true;
-            }
+            let o = scene.occurrence(h)?;
+            if o.locked { return Some(h); }
             current = scene.parent(h);
         }
-        false
+        None
+    }
+    pub fn own_position_lock_holder(&self, id: OccurrenceHandle) -> Option<OccurrenceHandle> {
+        let scene = self.scene();
+        let mut current = Some(id);
+        while let Some(h) = current {
+            let o = scene.occurrence(h)?;
+            if o.position_locked { return Some(h); }
+            current = scene.parent(h);
+        }
+        None
+    }
+    pub fn position_lock_holder(&self, id: OccurrenceHandle) -> Option<(LayerLock, OccurrenceHandle)> {
+        if let Some(h) = self.edit_lock_holder(id) { return Some((LayerLock::Editing, h)); }
+        self.own_position_lock_holder(id).map(|h| (LayerLock::Position, h))
+    }
+    pub fn pixels_lock_holder(&self, id: OccurrenceHandle) -> Option<(LayerLock, OccurrenceHandle)> {
+        if let Some(h) = self.edit_lock_holder(id) { return Some((LayerLock::Editing, h)); }
+        self.scene().occurrence(id).filter(|o| o.pixels_locked).map(|_| (LayerLock::Pixels, id))
+    }
+    pub fn transform_lock_holder(&self, id: OccurrenceHandle) -> Option<(LayerLock, OccurrenceHandle)> {
+        self.pixels_lock_holder(id).or_else(|| self.position_lock_holder(id))
+    }
+    pub fn first_lock_holder(&self, roots: &[OccurrenceHandle], check: impl Fn(&Self, OccurrenceHandle) -> Option<(LayerLock, OccurrenceHandle)>) -> Option<(LayerLock, OccurrenceHandle)> {
+        let members = self.layer_subtrees(roots);
+        self.scene().order().iter().copied().filter(|h| members.contains(h)).find_map(|h| check(self, h))
+    }
+    pub fn is_locked(&self, id: OccurrenceHandle) -> bool {
+        self.edit_lock_holder(id).is_some()
+    }
+    pub fn is_position_locked(&self, id: OccurrenceHandle) -> bool {
+        self.position_lock_holder(id).is_some()
+    }
+    pub fn is_pixels_locked(&self, id: OccurrenceHandle) -> bool {
+        self.pixels_lock_holder(id).is_some()
     }
     pub fn validate_content_write(&self, target: SourceTarget) -> Result<(), DrawingRefusal> {
         let owner = self.target_owner(target).ok_or(DrawingRefusal::NoLayer)?;
-        if matches!(target, SourceTarget::Selection(_)) {
-            return Err(DrawingRefusal::SelectionLayer);
+        match target {
+            SourceTarget::Selection(_) => Err(DrawingRefusal::SelectionLayer),
+            SourceTarget::Paint(_) if self.is_pixels_locked(owner) => Err(DrawingRefusal::Locked),
+            SourceTarget::Coverage(_) if self.is_locked(owner) => Err(DrawingRefusal::Locked),
+            _ => Ok(()),
         }
-        if self.is_locked(owner) {
-            return Err(DrawingRefusal::Locked);
-        }
-        Ok(())
     }
     pub fn layer_is_visible(&self, id: OccurrenceHandle) -> bool {
         let scene = self.scene();
@@ -846,7 +891,7 @@ impl Document {
                     LayerKind::Effect if scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Generator) => return Err(DrawingRefusal::Fill),
                     LayerKind::Effect => continue,
                 }
-                if self.is_locked(h) {
+                if self.is_pixels_locked(h) {
                     return Err(DrawingRefusal::Locked);
                 }
                 members.insert(h);
@@ -880,7 +925,7 @@ impl Document {
         }
         for h in &members {
             let o = scene.occurrence(*h).unwrap();
-            if self.is_locked(*h) {
+            if self.is_position_locked(*h) {
                 return Err(DocumentError::ProtectedOccurrence(*h));
             }
             if scene.source_target(*h).and_then(|t| self.target_operations(t)).is_some_and(|ops| !ops.is_empty())
@@ -908,14 +953,16 @@ impl Document {
     pub fn move_target_edit(&self, delta: [i64; 2]) -> Result<Edit, DocumentError> {
         let h = self.working.occurrence.ok_or(DocumentError::InvalidLayerOperation("Select artwork to move"))?;
         let mut o = self.scene().occurrence(h).ok_or(DocumentError::MissingOccurrence(h))?.clone();
-        if self.is_locked(h) {
-            return Err(DocumentError::ProtectedOccurrence(h));
-        }
         let mask_target = matches!(self.working.target, Some(SourceTarget::Coverage(_)));
         let invalid = || DocumentError::InvalidLayerOperation("A layer offset exceeds the editor's range");
         let positioned = o.positioned();
+        let mask_only = mask_target && o.mask.as_ref().is_some_and(|mask| !mask.linked || !positioned);
+        let locked = if mask_only { self.is_locked(h) } else { self.is_position_locked(h) };
+        if locked {
+            return Err(DocumentError::ProtectedOccurrence(h));
+        }
         match o.mask.as_mut() {
-            Some(mask) if mask_target && (!mask.linked || !positioned) => mask.offset = crate::offsets::checked_add(mask.offset, delta).ok_or_else(invalid)?,
+            Some(mask) if mask_only => mask.offset = crate::offsets::checked_add(mask.offset, delta).ok_or_else(invalid)?,
             _ if positioned => o.offset = crate::offsets::checked_add(o.offset, delta).ok_or_else(invalid)?,
             _ => return Err(DocumentError::InvalidLayerOperation("Select artwork to move")),
         }
@@ -923,14 +970,16 @@ impl Document {
     }
     pub fn translate_target_edit(&self, target: SourceTarget, delta: [i64; 2]) -> Result<Edit, DocumentError> {
         let h = self.target_owner(target).ok_or(DocumentError::MissingTarget(target))?;
-        if self.is_locked(h) {
-            return Err(DocumentError::ProtectedOccurrence(h));
-        }
         let mut o = self.scene().occurrence(h).ok_or(DocumentError::MissingOccurrence(h))?.clone();
         let invalid = || DocumentError::InvalidLayerOperation("A layer offset exceeds the editor's range");
         let paint = matches!(o.content, OccurrenceContent::Paint(_));
+        let mask_only = matches!(target, SourceTarget::Coverage(_)) && o.mask.as_ref().is_some_and(|mask| !(paint && mask.linked));
+        let locked = if mask_only { self.is_locked(h) } else { self.is_position_locked(h) };
+        if locked {
+            return Err(DocumentError::ProtectedOccurrence(h));
+        }
         match (target, o.mask.as_mut()) {
-            (SourceTarget::Coverage(_), Some(mask)) if !(paint && mask.linked) => mask.offset = crate::offsets::checked_add(mask.offset, delta).ok_or_else(invalid)?,
+            (SourceTarget::Coverage(_), Some(mask)) if mask_only => mask.offset = crate::offsets::checked_add(mask.offset, delta).ok_or_else(invalid)?,
             (SourceTarget::Coverage(_) | SourceTarget::Paint(_), _) if paint => o.offset = crate::offsets::checked_add(o.offset, delta).ok_or_else(invalid)?,
             _ => return Err(DocumentError::MissingTarget(target)),
         }
@@ -1048,7 +1097,7 @@ impl Document {
         let selected: BTreeSet<_> = roots.iter().copied().collect();
         for h in &roots {
             scene.occurrence(*h).ok_or(DocumentError::MissingOccurrence(*h))?;
-            if self.is_locked(*h) {
+            if self.is_position_locked(*h) {
                 return Err(DocumentError::ProtectedOccurrence(*h));
             }
             if scene.parent(*h) != parent {

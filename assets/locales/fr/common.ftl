@@ -126,6 +126,8 @@ native-layers-link-mask-to-layer = Lier le masque au calque
 native-layers-locked = Modification verrouillée
 
 native-layers-alpha-locked = Alpha verrouillé
+native-layers-position-locked = Position verrouillée
+native-layers-pixels-locked = Pixels verrouillés
 
 native-layers-unselected = Non sélectionné
 

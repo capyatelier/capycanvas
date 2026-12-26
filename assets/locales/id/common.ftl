@@ -181,6 +181,8 @@ native-layers-link-mask-to-layer = Tautkan mask ke lapisan
 native-layers-locked = Pengeditan dikunci
 
 native-layers-alpha-locked = Alpha dikunci
+native-layers-position-locked = Posisi dikunci
+native-layers-pixels-locked = Piksel dikunci
 
 native-layers-unselected = Tidak terpilih
 

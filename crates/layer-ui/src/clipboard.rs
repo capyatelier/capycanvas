@@ -343,15 +343,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_AN_EFFECT_LAYER_HAS_NO_PIXELS_OF_ITS_OWN));
                 }
                 if command == CommandId::Cut {
-                    if members.iter().any(|&id| document.is_locked(id)) { return Some(l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED)); }
+                    if let Some((lock, holder)) = document.first_lock_holder(&roots, layer_core::Document::pixels_lock_holder) {
+                        return Some(notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l));
+                    }
                     if members.iter().any(|&id| document.scene().occurrence(id).is_some_and(|o| o.alpha_locked)) {
                         return Some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST));
                     }
                 }
                 return None;
             }
-            return (command == CommandId::Cut && !document.can_delete_layers(&document.layer_subtrees(&roots).into_iter().collect::<Vec<_>>()))
-                .then(|| l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED));
+            if command == CommandId::Cut {
+                if let Some((lock, holder)) = document.first_lock_holder(&roots, layer_core::Document::pixels_lock_holder) {
+                    return Some(notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l));
+                }
+                if !document.can_delete_layers(&document.layer_subtrees(&roots).into_iter().collect::<Vec<_>>()) {
+                    return Some(l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED));
+                }
+            }
+            return None;
         }
         if !self.selection_meets_canvas() {
             return Some(l.text(MessageId::COMMANDS_REFUSAL_CLIPBOARD_THE_SELECTION_DOESN_T_COVER_ANY_OF_THE_CANVAS));

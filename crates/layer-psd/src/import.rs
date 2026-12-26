@@ -1926,7 +1926,7 @@ impl TreeBuildContext<'_> {
         occ.visible = !hidden;
         occ.opacity = opacity;
         occ.blend = blend;
-        occ.locked = is_fully_locked(rec);
+        self.apply_protection_locks(&mut occ, rec, layer_idx);
 
         let vmask = parse_vector_mask(rec);
         let mask_outcome = decode_layer_mask(
@@ -2252,7 +2252,7 @@ impl TreeBuildContext<'_> {
                     occ.visible = !hidden;
                     occ.opacity = opacity;
                     occ.blend = blend;
-                    occ.locked = is_fully_locked(rec);
+                    self.apply_protection_locks(&mut occ, rec, layer_idx);
                     let vmask = parse_vector_mask(rec);
                     let mask_outcome = decode_layer_mask(
                         rec,
@@ -2448,7 +2448,7 @@ impl TreeBuildContext<'_> {
         occ.opacity = opacity;
         occ.blend = blend;
         occ.offset = decoded.offset;
-        occ.locked = is_fully_locked(rec);
+        self.apply_protection_locks(&mut occ, rec, layer_idx);
         occ.alpha_locked = is_alpha_locked(rec, layer_idx);
 
         let vmask = if drop_rendered_vector_mask {
@@ -2696,7 +2696,7 @@ impl TreeBuildContext<'_> {
         occ.visible = !hidden;
         occ.opacity = opacity;
         occ.blend = blend;
-        occ.locked = is_fully_locked(rec);
+        self.apply_protection_locks(&mut occ, rec, layer_idx);
         let mask_outcome = decode_layer_mask(
             rec,
             self.file,
@@ -2983,21 +2983,50 @@ impl TreeBuildContext<'_> {
         Ok(output.into_iter().map(|n| n.handle).collect())
     }
 
+    fn apply_protection_locks(&mut self, occ: &mut Occurrence, rec: &LayerRecord, layer_idx: usize) {
+        let prot = layer_protection_flags(rec);
+        let full = (prot & 0x8000_0000) != 0;
+        occ.locked = full;
+        if is_background_layer(rec, layer_idx) {
+            return;
+        }
+        let mut dropped = false;
+        if (prot & 0x0000_0004) != 0 {
+            if occ.positioned() {
+                occ.position_locked = true;
+            } else {
+                dropped = true;
+            }
+        }
+        if (prot & 0x0000_0002) != 0 {
+            if matches!(occ.content, OccurrenceContent::Paint(_)) {
+                occ.pixels_locked = true;
+            } else {
+                dropped = true;
+            }
+        }
+        if dropped && !full {
+            self.report.extras.pixel_and_position_locks =
+                self.report.extras.pixel_and_position_locks.saturating_add(1);
+        }
+    }
+
     fn wrap_single_base_in_isolated_group(
         &mut self,
         base: BuiltNode,
     ) -> Result<BuiltNode, PsdImportError> {
-        let (blend, opacity, visible, locked) = {
+        let (blend, opacity, visible, locked, position_locked) = {
             let occ = self
                 .artwork
                 .occurrences
                 .get_mut(base.handle)
                 .ok_or_else(|| PsdImportError::DocumentValidation("Missing fill base".into()))?;
-            let saved = (occ.blend, occ.opacity, occ.visible, occ.locked);
+            let saved = (occ.blend, occ.opacity, occ.visible, occ.locked, occ.position_locked);
             occ.blend = LayerBlend::Normal;
             occ.opacity = 1.0;
             occ.visible = true;
             occ.locked = false;
+            occ.position_locked = false;
             occ.attachment = Attachment::None;
             saved
         };
@@ -3026,6 +3055,7 @@ impl TreeBuildContext<'_> {
         wrapper_occ.opacity = opacity;
         wrapper_occ.visible = visible;
         wrapper_occ.locked = locked;
+        wrapper_occ.position_locked = position_locked;
 
         let wrapper_handle = self
             .artwork
@@ -3054,17 +3084,18 @@ impl TreeBuildContext<'_> {
     ) -> Result<BuiltNode, PsdImportError> {
         let base_handle = run_members[0].handle;
         let base_name = run_members[0].name.clone();
-        let (blend, opacity, visible, locked) = {
+        let (blend, opacity, visible, locked, position_locked) = {
             let occ = self
                 .artwork
                 .occurrences
                 .get_mut(base_handle)
                 .ok_or_else(|| PsdImportError::DocumentValidation("Missing clip base".into()))?;
-            let saved = (occ.blend, occ.opacity, occ.visible, occ.locked);
+            let saved = (occ.blend, occ.opacity, occ.visible, occ.locked, occ.position_locked);
             occ.blend = LayerBlend::Normal;
             occ.opacity = 1.0;
             occ.visible = true;
             occ.locked = false;
+            occ.position_locked = false;
             occ.attachment = Attachment::None;
             saved
         };
@@ -3098,6 +3129,7 @@ impl TreeBuildContext<'_> {
         wrapper_occ.opacity = opacity;
         wrapper_occ.visible = visible;
         wrapper_occ.locked = locked;
+        wrapper_occ.position_locked = position_locked;
 
         let wrapper_handle = self
             .artwork
@@ -3159,10 +3191,6 @@ fn layer_protection_flags(rec: &LayerRecord) -> u32 {
             BlockData::Protection(bits) => bits,
             _ => 0,
         })
-}
-
-fn is_fully_locked(rec: &LayerRecord) -> bool {
-    layer_protection_flags(rec) & 0x8000_0000 != 0
 }
 
 fn is_alpha_locked(rec: &LayerRecord, layer_idx: usize) -> bool {
@@ -3315,7 +3343,7 @@ fn collect_document_extras(file: &PsdFile, extras: &mut DocumentExtrasCounts) {
         }
     }
 
-    for (idx, rec) in file.layers().iter().enumerate() {
+    for rec in file.layers() {
         if matches!(
             classify_section_type(rec.section_type()),
             SectionClassification::GroupBoundary
@@ -3327,11 +3355,6 @@ fn collect_document_extras(file: &PsdFile, extras: &mut DocumentExtrasCounts) {
             && color != 0
         {
             extras.labels = extras.labels.saturating_add(1);
-        }
-        let prot = layer_protection_flags(rec);
-        let has_pixel_or_pos_lock = (prot & 0x0000_000e) != 0 && (prot & 0x8000_0000) == 0;
-        if has_pixel_or_pos_lock && !is_background_layer(rec, idx) {
-            extras.pixel_and_position_locks = extras.pixel_and_position_locks.saturating_add(1);
         }
         if rec.block(b"mlst").is_some() {
             extras.timeline = extras.timeline.max(1);

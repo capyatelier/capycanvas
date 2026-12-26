@@ -11626,14 +11626,14 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
         } else {
             assert!(thumb_r.max_x() <= name_r.x + 0.5, "{label}: thumb overlaps name");
         }
-        if layer.locked || layer.alpha_locked {
+        if layer.locked || layer.position_locked || layer.pixels_locked || layer.alpha_locked {
             let lock_r = author_bounds(h, &format!("layer-{}-lock", layer.id));
             assert!(name_r.max_x() <= lock_r.x + 0.5 && lock_r.max_x() <= content.max_x() + 0.5, "{label}: lock badge overlaps or overflows");
             assert!(
                 built.scene.display_list.commands.iter().any(|c| matches!(
                     c,
                     DrawCmd::Icon { icon, rect, .. }
-                    if (icon.as_str() == "layer-lock-symbolic" || icon.as_str() == "layer-alpha-lock-symbolic")
+                    if matches!(icon.as_str(), "layer-lock-symbolic" | "layer-partial-lock-symbolic" | "layer-alpha-lock-symbolic")
                         && (rect.width - expected_fit.icon.chevron).abs() < 0.05
                 )),
                 "{label}: row lock icon must scale to {}",

@@ -92,11 +92,13 @@ impl Document {
             return Some(Target);
         };
         let o = scene.occurrence(owner).unwrap();
-        if self.is_locked(owner) {
+        let locked = match target {
+            SourceTarget::Paint(_) => self.is_pixels_locked(owner) || self.is_position_locked(owner),
+            SourceTarget::Coverage(_) => self.is_locked(owner) || (o.mask.as_ref().is_some_and(|m| m.linked) && self.is_position_locked(owner)),
+            _ => return Some(Target),
+        };
+        if locked {
             return Some(Locked);
-        }
-        if !matches!(target, SourceTarget::Paint(_) | SourceTarget::Coverage(_)) {
-            return Some(Target);
         }
         if scene.source_target(owner).and_then(|t| self.target_operations(t)).is_some_and(|ops| !ops.is_empty())
             || o.mask.as_ref().and_then(|m| self.target_operations(SourceTarget::Coverage(m.source))).is_some_and(|ops| !ops.is_empty())

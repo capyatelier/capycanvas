@@ -417,7 +417,7 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
         if occurrence.blend==LayerBlend::PassThrough && !matches!(occurrence.content,OccurrenceContent::Stack(_)) {return Err("Pass through requires a stack".into());}
         let content=match &occurrence.content {OccurrenceContent::Paint(h)=>json!({"paint":reference(id(&art.paint,*h)?)}),OccurrenceContent::Stack(h)=>json!({"stack":reference(id(&art.stacks,*h)?)}),OccurrenceContent::Effect(h)=>json!({"effect":reference(id(&art.effects,*h)?)}),OccurrenceContent::Selection(h)=>json!({"selection":reference(id(&art.selections,*h)?)}),OccurrenceContent::Objects(h)=>json!({"object":reference(id(&art.objects,*h)?)}),OccurrenceContent::Vector(h)=>json!({"object":reference(id(&art.vectors,*h)?)})};
         let mut data=json!({"content":content}).as_object().unwrap().clone(); set_name(&mut data,&occurrence.name);
-        for (key,value,default) in [("visible",occurrence.visible,true),("locked",occurrence.locked,false),("alpha_locked",occurrence.alpha_locked,false),("reference",occurrence.reference,false)] {set_bool(&mut data,key,value,default);}
+        for (key,value,default) in [("visible",occurrence.visible,true),("locked",occurrence.locked,false),("position_locked",occurrence.position_locked,false),("pixels_locked",occurrence.pixels_locked,false),("alpha_locked",occurrence.alpha_locked,false),("reference",occurrence.reference,false)] {set_bool(&mut data,key,value,default);}
         match occurrence.attachment {Attachment::None=>{},Attachment::Clip=>{data.insert("attachment".into(),json!("clip"));},Attachment::Effect=>{data.insert("attachment".into(),json!("effect"));}}
         set_float(&mut data,"opacity",occurrence.opacity,1.)?;
         if occurrence.blend!=LayerBlend::Normal {data.insert("blend".into(),v::encode_layer_blend(occurrence.blend));}
@@ -426,6 +426,8 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
             reduction.validate()?;data.insert("color_reduction".into(),serde_json::to_value(reduction).map_err(|e|e.to_string())?);
         }
         if !occurrence.positioned() && occurrence.offset!=[0;2] {return Err("Effects and selections have no layer offset".into());}
+        if occurrence.position_locked && !occurrence.positioned() {return Err("Only positioned layers lock position".into());}
+        if occurrence.pixels_locked && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err("Only paint layers lock pixels".into());}
         if occurrence.alpha_locked && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err("Only paint layers lock transparency".into());}
         if occurrence.offset!=[0;2] {data.insert("offset".into(),encode_offset(occurrence.offset));}
         if let Some(mask)=&occurrence.mask {
@@ -657,8 +659,8 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
                 (None,OccurrenceContent::Paint(_))=>legacy_color_mode::reduction(&objects[&reference_id(value)?])?,
                 (Some(_),_)=>return Err(DecodeError::Unsupported("Inapplicable occurrence fields".into())),_=>None,
             };
-            let occurrence=Occurrence {content,name:name(data)?,visible:bool_field(data,"visible",true)?,opacity,blend,color_reduction,locked:bool_field(data,"locked",false)?,alpha_locked:bool_field(data,"alpha_locked",false)?,reference:bool_field(data,"reference",false)?,attachment,offset,mask};
-            if !occurrence.positioned() && data.contains_key("offset") || occurrence.alpha_locked && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err(DecodeError::Unsupported("Inapplicable occurrence fields".into()));}
+            let occurrence=Occurrence {content,name:name(data)?,visible:bool_field(data,"visible",true)?,opacity,blend,color_reduction,locked:bool_field(data,"locked",false)?,position_locked:bool_field(data,"position_locked",false)?,pixels_locked:bool_field(data,"pixels_locked",false)?,alpha_locked:bool_field(data,"alpha_locked",false)?,reference:bool_field(data,"reference",false)?,attachment,offset,mask};
+            if !occurrence.positioned() && (data.contains_key("offset") || data.contains_key("position_locked")) || (occurrence.alpha_locked || data.contains_key("pixels_locked")) && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err(DecodeError::Unsupported("Inapplicable occurrence fields".into()));}
             art.occurrences.install(art.occurrences.allocated(*identity).unwrap(),occurrence)?;
         },_=>{}
     }}

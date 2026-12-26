@@ -53,7 +53,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ApplyLayerMask => document.rasterize_refusal(layer, true),
             _ => None,
         };
-        refusal.map(|refusal| conversion_refusal_text(refusal, l))
+        refusal.map(|refusal| {
+            if refusal == ConversionRefusal::Locked
+                && let Some((lock @ layer_core::LayerLock::Pixels, holder)) = document.pixels_lock_holder(layer)
+            {
+                return notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l);
+            }
+            conversion_refusal_text(refusal, l)
+        })
     }
 
     pub(super) fn rasterize_layer(&mut self, layer: OccurrenceHandle, apply_mask: bool) -> Result<(), String> {

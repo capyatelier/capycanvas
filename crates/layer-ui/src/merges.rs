@@ -15,17 +15,17 @@ pub(super) fn merge_kind(document: &layer_core::Document, command: CommandId) ->
     })
 }
 
-fn refusal_text(refusal: MergeRefusal, l: &Localizer) -> std::sync::Arc<str> {
+fn refusal_text(doc: &layer_core::Document, refusal: MergeRefusal, l: &Localizer) -> std::sync::Arc<str> {
     use MergeRefusal as R;
     match refusal {
         R::NoLayer => l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_SELECT_A_LAYER_FIRST),
         R::SelectionLayer => l.text(MessageId::COMMANDS_REFUSAL_MERGES_A_SELECTION_LAYER_HOLDS_A_SELECTION_NOT_ARTWORK),
         R::Hidden => l.text(MessageId::COMMANDS_REFUSAL_MERGES_SHOW_THE_LAYER_BEFORE_MERGING_IT),
         R::NotNormal => l.text(MessageId::COMMANDS_REFUSAL_MERGES_SET_THE_LAYER_TO_NORMAL_BEFORE_MERGING_IT_DOWN),
-        R::Locked => l.text(MessageId::COMMANDS_REFUSAL_MERGES_UNLOCK_THE_LAYERS_TO_MERGE_FIRST),
+        R::Locked(lock, holder) => notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_REFUSAL_MERGES_UNLOCK_THE_LAYERS_TO_MERGE_FIRST, l),
         R::NoLayerBelow => l.text(MessageId::COMMANDS_REFUSAL_MERGES_THERE_S_NO_LAYER_BELOW_TO_MERGE_INTO),
         R::BelowHidden => l.text(MessageId::COMMANDS_REFUSAL_MERGES_SHOW_THE_LAYER_BELOW_FIRST),
-        R::BelowLocked => l.text(MessageId::COMMANDS_REFUSAL_MERGES_THE_LAYER_BELOW_IS_LOCKED),
+        R::BelowLocked(lock, holder) => notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_REFUSAL_MERGES_THE_LAYER_BELOW_IS_LOCKED, l),
         R::BelowNotNormal => l.text(MessageId::COMMANDS_REFUSAL_MERGES_SET_THE_LAYER_BELOW_TO_NORMAL_BEFORE_MERGING),
         R::BelowEffect => l.text(MessageId::COMMANDS_REFUSAL_MERGES_THE_LAYER_BELOW_IS_AN_EFFECT_LAYER_WITH_NO_PIXELS_TO_MERGE_INTO),
         R::BelowClipped => l.text(MessageId::COMMANDS_REFUSAL_MERGES_THE_LAYER_BELOW_IS_CLIPPED_MERGE_ITS_CLIPPED_LAYERS_FIRST),
@@ -60,7 +60,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.operation.active() {
             return Some(self.operation_refusal());
         }
-        self.engine.document().merge_refusal(kind).map(|refusal| refusal_text(refusal, l))
+        let doc = self.engine.document();
+        doc.merge_refusal(kind).map(|refusal| refusal_text(doc, refusal, l))
     }
 
     /// Flatten Image asks, through the notice, before it discards hidden layers.
@@ -84,7 +85,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn bake(&mut self, kind: MergeKind) -> Result<(), String> {
         refused(self.merge_refusal(kind))?;
-        let plan = self.engine.document().merge_plan(kind).map_err(|refusal| refusal_text(refusal, self.localization()).to_string())?;
+        let doc = self.engine.document();
+        let plan = doc.merge_plan(kind).map_err(|refusal| refusal_text(doc, refusal, self.localization()).to_string())?;
         self.insert_bake(plan, None, None)
     }
 

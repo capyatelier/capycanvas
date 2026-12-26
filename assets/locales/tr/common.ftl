@@ -126,6 +126,8 @@ native-layers-link-mask-to-layer = Maskeyi katmana bağla
 native-layers-locked = Düzenleme kilitli
 
 native-layers-alpha-locked = Alfa kilitli
+native-layers-position-locked = Konum kilitli
+native-layers-pixels-locked = Pikseller kilitli
 
 native-layers-unselected = Seçili değil
 

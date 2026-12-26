@@ -1226,7 +1226,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::GamutWarning => l.text(MessageId::COMMANDS_SET_UP_SOFT_PROOFING_FIRST),
             C::ResetLayout if self.managed_workspace.is_some() => l.text(MessageId::COMMANDS_THE_LAYOUT_ALREADY_MATCHES_ITS_STARTING_STATE),
             C::RepairSourceProfile | C::RasterizeSource if document.working.target.is_some_and(layer_core::SourceTarget::is_coverage) => l.text(MessageId::COMMANDS_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST),
-            C::RepairSourceProfile | C::RasterizeSource => l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_PHOTO_OR_IMAGE),
+            C::RepairSourceProfile | C::RasterizeSource => {
+                let target = if command == C::RepairSourceProfile { self.active_source_use() } else { document.working.occurrence.map(source_edit::SourceUse::Paint) };
+                target.and_then(|t| self.source_lock_refusal(t)).unwrap_or_else(|| l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_PHOTO_OR_IMAGE))
+            }
             C::RasterizeLayer | C::ConvertToObject => self.conversion_refusal(command).unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
             C::ApplyTransform if self.region_tools.applying_transform() || self.content_bounds.baking() => l.text(MessageId::COMMANDS_APPLYING_THE_TRANSFORM),
             C::TransformPerspective if self.operation.transforming() => l.text(MessageId::COMMANDS_CHOOSE_DISTORT_FIRST),
@@ -1354,6 +1357,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::ClearLayer => self.clear_layer_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
             C::FillSelection if !paint => l.text(MessageId::COMMANDS_SELECT_A_PAINT_LAYER),
             C::FillSelection if document.working.target.is_some_and(layer_core::SourceTarget::is_coverage) => l.text(MessageId::COMMANDS_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST),
+            C::FillSelection | C::ApplyLayerMask if document.working.occurrence.is_some_and(|h| document.is_pixels_locked(h)) => {
+                let (lock, holder) = document.pixels_lock_holder(document.working.occurrence.unwrap()).unwrap();
+                super::notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l)
+            }
             C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath
             | C::MakeCompoundPath | C::ReleaseCompoundPath => l.text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER),
             C::FinishPath | C::CancelPath => l.text(MessageId::COMMANDS_DRAW_PATHS_ON_A_VECTOR_LAYER),

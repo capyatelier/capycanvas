@@ -998,6 +998,8 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
         ("layer.duplicate", MessageId::SHORTCUT_DUPLICATE_LAYER, UiAction::Layer { action: LayerAction::DuplicateSelected }, ShortcutSection::Layer),
         ("layer.group", MessageId::SHORTCUT_GROUP_LAYERS, UiAction::Layer { action: LayerAction::GroupSelected }, ShortcutSection::Layer),
         ("layer.alpha_lock", MessageId::RESOURCES_LAYER_MENU_ALPHA_LOCK, UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock }, ShortcutSection::Layer),
+        ("layer.position_lock", MessageId::RESOURCES_LAYER_MENU_LOCK_POSITION, UiAction::Layer { action: LayerAction::ToggleActivePositionLock }, ShortcutSection::Layer),
+        ("layer.pixels_lock", MessageId::RESOURCES_LAYER_MENU_LOCK_PIXELS, UiAction::Layer { action: LayerAction::ToggleActivePixelsLock }, ShortcutSection::Layer),
         ("layer.clip", MessageId::RESOURCES_LAYER_MENU_CLIP_TO_LAYER_BELOW, UiAction::Layer { action: LayerAction::ToggleActiveClip }, ShortcutSection::Layer),
         ("layer.select_above", MessageId::SHORTCUT_SELECT_LAYER_ABOVE, UiAction::Layer { action: LayerAction::SelectAdjacent { above: true } }, ShortcutSection::Layer),
         ("layer.select_below", MessageId::SHORTCUT_SELECT_LAYER_BELOW, UiAction::Layer { action: LayerAction::SelectAdjacent { above: false } }, ShortcutSection::Layer),
@@ -1155,6 +1157,8 @@ impl Settings {
             UiAction::Layer { action: LayerAction::DuplicateSelected } => Some("layer.duplicate".into()),
             UiAction::Layer { action: LayerAction::GroupSelected } => Some("layer.group".into()),
             UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock } => Some("layer.alpha_lock".into()),
+            UiAction::Layer { action: LayerAction::ToggleActivePositionLock | LayerAction::PositionLock { .. } } => Some("layer.position_lock".into()),
+            UiAction::Layer { action: LayerAction::ToggleActivePixelsLock | LayerAction::PixelsLock { .. } } => Some("layer.pixels_lock".into()),
             UiAction::Layer { action: LayerAction::ToggleActiveClip } => Some("layer.clip".into()),
             UiAction::Layer { action: LayerAction::SelectAdjacent { above } } => {
                 Some(if *above { "layer.select_above" } else { "layer.select_below" }.into())

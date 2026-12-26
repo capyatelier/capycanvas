@@ -117,7 +117,10 @@ pub(super) fn generate(directory: &Path) {
     for reduction in reductions() {
         let paint = layers.paint.insert(PortableId::random(), PaintSource {domain:[64;2], raster:Default::default(), base:None, operations:Default::default()}).unwrap();
         let reduced = occurrence(&mut layers, OccurrenceContent::Paint(paint), "Color reduction");
-        layers.occurrences.get_mut(reduced).unwrap().color_reduction = Some(reduction);
+        let occ = layers.occurrences.get_mut(reduced).unwrap();
+        occ.color_reduction = Some(reduction);
+        occ.position_locked = true;
+        occ.pixels_locked = true;
     }
     {
         use crate::authored::vector::*;
@@ -288,6 +291,8 @@ pub(super) fn check(directory: &Path) {
             "capy.occurrence/3" => {
                 add("layer blend", data.get("blend").cloned().unwrap_or_else(|| wire::encode_layer_blend(crate::LayerBlend::Normal)));
                 if let Some(value) = data.get("color_reduction") { add("color reduction", value.clone()); }
+                if let Some(value) = data.get("position_locked") { add("position locked", value.clone()); }
+                if let Some(value) = data.get("pixels_locked") { add("pixels locked", value.clone()); }
                 if let Some(value) = data.get("attachment") { add("attachment", value.clone()); }
             },
             "capy.paint-source/2" => {

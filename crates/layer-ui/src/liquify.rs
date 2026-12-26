@@ -27,7 +27,7 @@ impl Adjustment {
             && self.checkpoint.is_none_or(|c| c == checkpoint)
             && self.members.iter().all(|member| {
                 document.target_raster(member.target).is_some_and(|r| r.identity() == member.revision.identity())
-                    && document.scene().source_owner(member.target).is_some_and(|owner| !document.is_locked(owner)
+                    && document.scene().source_owner(member.target).is_some_and(|owner| !document.is_pixels_locked(owner)
                         && document.scene().occurrence(owner).is_some_and(|o| o.alpha_locked == member.alpha_locked))
             })
     }

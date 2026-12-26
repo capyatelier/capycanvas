@@ -58,6 +58,7 @@ enum BarRestorePath {
 #[derive(Clone)]
 enum NoticeCopy {
     Drawing(DrawingRefusal), Stroke(StrokeRefusal), Message(MessageId), Reference { message: MessageId, name: std::sync::Arc<str> },
+    LayerLock { kind: layer_core::LayerLock, name: std::sync::Arc<str> },
     Object { layer: OccurrenceHandle, name: std::sync::Arc<str> }, Flatten { hidden: usize, names: Vec<std::sync::Arc<str>> },
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
@@ -76,6 +77,7 @@ impl NoticeCopy {
             Self::Drawing(reason) => drawing_refusal_text(*reason, localization),
             Self::Stroke(reason) => stroke_refusal_text(*reason, localization),
             Self::Message(message) | Self::Reference { message, .. } => localization.text(*message),
+            Self::LayerLock { kind, name } => return lock_name_text(*kind, name, localization),
             Self::Object { name, .. } => {
                 let mut args = FluentArgs::new(); args.set("layer", name.as_ref());
                 return localization.format(MessageId::OBJECTS_REFUSAL_PAINT, &args);
@@ -238,6 +240,67 @@ pub(super) fn locked_layer_message(doc: &layer_core::Document) -> MessageId {
     } else {
         MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED
     }
+}
+
+fn lock_name_text(kind: layer_core::LayerLock, name: &str, l: &Localizer) -> String {
+    let mut args = FluentArgs::new();
+    args.set("layer", name);
+    l.format(
+        if kind == layer_core::LayerLock::Position {
+            MessageId::COMMANDS_LAYER_POSITION_LOCKED
+        } else {
+            MessageId::COMMANDS_LAYER_PIXELS_LOCKED
+        },
+        &args,
+    )
+}
+
+pub(super) fn lock_holder_text(
+    doc: &layer_core::Document,
+    lock: layer_core::LayerLock,
+    holder: OccurrenceHandle,
+    editing_fallback: MessageId,
+    l: &Localizer,
+) -> std::sync::Arc<str> {
+    if lock == layer_core::LayerLock::Editing {
+        return l.text(editing_fallback);
+    }
+    let name = doc.scene().occurrence(holder).map_or("", |o| o.name.as_ref());
+    lock_name_text(lock, name, l).into()
+}
+
+pub(super) fn protected_position_text(
+    doc: &layer_core::Document,
+    target: OccurrenceHandle,
+    l: &Localizer,
+) -> std::sync::Arc<str> {
+    let fallback = if Some(target) == doc.working.occurrence {
+        MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED
+    } else {
+        MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED
+    };
+    match doc.position_lock_holder(target) {
+        Some((lock, holder)) => lock_holder_text(doc, lock, holder, fallback, l),
+        None => l.text(fallback),
+    }
+}
+
+pub(super) fn drawing_refusal_for(
+    doc: &layer_core::Document,
+    roots: Option<&[OccurrenceHandle]>,
+    refusal: DrawingRefusal,
+    l: &Localizer,
+) -> std::sync::Arc<str> {
+    if matches!(refusal, DrawingRefusal::Locked | DrawingRefusal::BaseLocked) {
+        let holder = match roots {
+            Some(roots) => doc.first_lock_holder(roots, layer_core::Document::pixels_lock_holder),
+            None => doc.drawing_lock_holder(),
+        };
+        if let Some((lock @ (layer_core::LayerLock::Position | layer_core::LayerLock::Pixels), id)) = holder {
+            return lock_holder_text(doc, lock, id, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l);
+        }
+    }
+    drawing_refusal_text(refusal, l)
 }
 
 pub(super) fn drawing_refusal_text(refusal: DrawingRefusal, l: &Localizer) -> std::sync::Arc<str> {
@@ -710,6 +773,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn notify_lock_refusal(&mut self, lock: layer_core::LayerLock, holder: OccurrenceHandle, editing_fallback: MessageId) {
+        if lock == layer_core::LayerLock::Editing {
+            self.raise_message_notice(editing_fallback);
+            return;
+        }
+        let name = self.engine.document().scene().occurrence(holder).map_or_else(|| "".into(), |o| o.name.clone());
+        let copy = NoticeCopy::LayerLock { kind: lock, name };
+        self.raise_notice(copy.text(self.localization(), &self.tools), Vec::new());
+        self.notices.copy = Some(copy);
+    }
+
     /// At pen-down, explain a brush stroke that will not paint, or will paint
     /// differently than configured.
     pub(super) fn notify_stroke_refusal(&mut self, event: &PenEvent) {
@@ -728,7 +802,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(layer) = self.engine.document().working.occurrence { self.notify_object_refusal(layer, true); }
             }
             Some(StrokeRefusal::Target(DrawingRefusal::Locked)) => {
-                self.raise_message_notice(locked_layer_message(self.engine.document()));
+                let doc = self.engine.document();
+                let fallback = locked_layer_message(doc);
+                if let Some((lock, holder)) = doc.drawing_lock_holder()
+                    .or_else(|| doc.first_lock_holder(&doc.selected_roots(), layer_core::Document::pixels_lock_holder))
+                {
+                    self.notify_lock_refusal(lock, holder, fallback);
+                } else {
+                    self.raise_message_notice(fallback);
+                }
+            }
+            Some(StrokeRefusal::Target(DrawingRefusal::BaseLocked)) => {
+                if let Some((lock, holder)) = self.engine.document().drawing_lock_holder() {
+                    self.notify_lock_refusal(lock, holder, MessageId::COMMANDS_REFUSAL_NOTICES_THE_LAYER_BELOW_THIS_EFFECT_IS_LOCKED);
+                } else {
+                    self.raise_message_notice(MessageId::COMMANDS_REFUSAL_NOTICES_THE_LAYER_BELOW_THIS_EFFECT_IS_LOCKED);
+                }
             }
             Some(refusal) => {
                 let copy = NoticeCopy::Stroke(refusal);
@@ -767,6 +856,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.notify_object_refusal(layer, false);
         }
         if let Some(refusal) = self.engine.document().drawing_refusal() {
+            if matches!(refusal, DrawingRefusal::Locked | DrawingRefusal::BaseLocked)
+                && let Some((lock @ (layer_core::LayerLock::Position | layer_core::LayerLock::Pixels), holder)) = self.engine.document().drawing_lock_holder()
+            {
+                self.notify_lock_refusal(lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+                return;
+            }
             self.notify(drawing_refusal_text(refusal, self.localization()).to_string());
             self.notices.copy = Some(NoticeCopy::Drawing(refusal));
         }

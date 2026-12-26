@@ -26,6 +26,9 @@ impl Document {
     pub fn objects_editable(&self, layer: OccurrenceHandle) -> bool {
         self.scene().object_layer(layer).is_some() && !self.is_locked(layer)
     }
+    pub fn objects_movable(&self, layer: OccurrenceHandle) -> bool {
+        self.scene().object_layer(layer).is_some() && !self.is_position_locked(layer)
+    }
     pub fn pick_image_object(&self, point: [f64; 2]) -> Option<(OccurrenceHandle, ImageObjectHandle)> {
         self.scene().order().iter().copied().find_map(|layer| self.pick_image_object_in(layer, point).map(|h| (layer, h)))
     }
@@ -40,9 +43,10 @@ impl Document {
             (0. ..f64::from(value.image.extent[0])).contains(&x) && (0. ..f64::from(value.image.extent[1])).contains(&y)
         })
     }
-    fn replace_object(&self, object: ImageObjectHandle, change: impl FnOnce(&mut ImageObject), admit: impl FnOnce(&ImageObject) -> Result<(), String>) -> Result<Edit, DocumentError> {
+    fn replace_object(&self, object: ImageObjectHandle, position: bool, change: impl FnOnce(&mut ImageObject), admit: impl FnOnce(&ImageObject) -> Result<(), String>) -> Result<Edit, DocumentError> {
         let owner = self.scene().object_owner(object).ok_or(INVALID("Choose an image object"))?;
-        if self.is_locked(owner) { return Err(DocumentError::ProtectedOccurrence(owner)); }
+        let locked = if position { self.is_position_locked(owner) } else { self.is_locked(owner) };
+        if locked { return Err(DocumentError::ProtectedOccurrence(owner)); }
         let mut value = self.artwork.objects.get(object).ok_or(INVALID("Choose an image object"))?.clone();
         change(&mut value);
         admit(&value).map_err(DocumentError::InvalidArtwork)?;
@@ -50,12 +54,12 @@ impl Document {
     }
     pub fn set_image_object_affines_edit(&self, changes: &[(ImageObjectHandle, Affine64)]) -> Result<Edit, DocumentError> {
         if changes.is_empty() { return Err(INVALID("Select image objects first")); }
-        changes.iter().map(|(object, affine)| self.replace_object(*object, |value| value.affine = *affine, |value| value.admit_affine().map_err(String::from)))
+        changes.iter().map(|(object, affine)| self.replace_object(*object, true, |value| value.affine = *affine, |value| value.admit_affine().map_err(String::from)))
             .collect::<Result<_, _>>().map(Edit::Batch)
     }
     pub fn set_image_objects_interpolation_edit(&self, objects: &BTreeSet<ImageObjectHandle>, interpolation: ImageInterpolation) -> Result<Edit, DocumentError> {
         if objects.is_empty() { return Err(INVALID("Select object layers first")); }
-        objects.iter().map(|object| self.replace_object(*object, |value| value.interpolation = interpolation, ImageObject::validate)).collect::<Result<_, _>>().map(Edit::Batch)
+        objects.iter().map(|object| self.replace_object(*object, false, |value| value.interpolation = interpolation, ImageObject::validate)).collect::<Result<_, _>>().map(Edit::Batch)
     }
 }
 

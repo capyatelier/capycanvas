@@ -271,7 +271,7 @@ impl LayerControls {
             alpha_lock: l.kind() == LayerKind::Paint && unlocked,
             edit_lock: !doc.scene().parent(id).is_some_and(|p| doc.is_locked(p)),
             mask: editable && unlocked && !layer_core::paper::is_paper_layer(doc.scene(), id),
-            fill: l.kind() == LayerKind::Paint && unlocked && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))),
+            fill: l.kind() == LayerKind::Paint && !doc.is_pixels_locked(id) && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))),
         }
     }
 }
@@ -419,6 +419,16 @@ pub enum LayerAction {
         id: u64,
         value: bool,
     },
+    PositionLock {
+        id: u64,
+        value: bool,
+    },
+    PixelsLock {
+        id: u64,
+        value: bool,
+    },
+    ToggleActivePositionLock,
+    ToggleActivePixelsLock,
     Clip {
         id: u64,
         value: bool,
@@ -651,8 +661,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             | LayerAction::NewBelow
             | LayerAction::Clear { .. }
             | LayerAction::Lock { .. }
+            | LayerAction::PositionLock { .. }
+            | LayerAction::PixelsLock { .. }
             | LayerAction::Blend { .. }
             | LayerAction::ToggleActiveAlphaLock
+            | LayerAction::ToggleActivePositionLock
+            | LayerAction::ToggleActivePixelsLock
             | LayerAction::ToggleActiveClip
             | LayerAction::SelectAdjacent { .. } => UiAction::layer_edit(self.layer_working_target(), UiAction::Layer { action }),
             _ => UiAction::layer_edit(self.layer_document_target(), UiAction::Layer { action }),
@@ -706,6 +720,63 @@ impl<R: CanvasRenderer> UiSession<R> {
         let id = doc.working.occurrence?;
         let row = doc.scene().occurrence(id)?;
         (row.kind() == LayerKind::Paint && !doc.is_locked(id)).then(|| occurrence_token(id))
+    }
+    pub(super) fn active_partial_lock_layer(&self, kind: layer_core::LayerLock) -> Option<(u64, bool)> {
+        if self.selection_masks.target().is_some() || self.document_idle_reason().is_some() {
+            return None;
+        }
+        let doc = self.engine.document();
+        let id = doc.working.occurrence?;
+        let row = doc.scene().occurrence(id)?;
+        let applicable = match kind {
+            layer_core::LayerLock::Position => row.positioned(),
+            layer_core::LayerLock::Pixels => row.kind() == LayerKind::Paint,
+            layer_core::LayerLock::Editing => true,
+        };
+        let parent_locked = doc.scene().parent(id).is_some_and(|p| doc.is_locked(p));
+        (applicable && !parent_locked).then(|| (
+            occurrence_token(id),
+            if kind == layer_core::LayerLock::Position { row.position_locked } else { row.pixels_locked },
+        ))
+    }
+    fn set_layer_lock(&mut self, id: u64, kind: layer_core::LayerLock, value: bool) -> Result<(), String> {
+        let doc = self.engine.document();
+        let handle = occurrence_handle(id)?;
+        let targets = self.bulk_row_targets(handle);
+        let applicable = |o: &Occurrence| match kind {
+            layer_core::LayerLock::Editing => true,
+            layer_core::LayerLock::Position => o.positioned(),
+            layer_core::LayerLock::Pixels => o.kind() == LayerKind::Paint,
+        };
+        if targets.len() == 1 && !doc.scene().occurrence(handle).is_some_and(applicable) {
+            return Err(if kind == layer_core::LayerLock::Pixels { "Lock pixels needs a paint layer" } else { "This layer cannot lock position" }.into());
+        }
+        let target_set: BTreeSet<_> = targets.iter().copied().collect();
+        for &target in &targets {
+            let Some(layer) = doc.scene().occurrence(target) else { return Err("Unknown layer".into()); };
+            if !applicable(layer) { continue; }
+            let mut parent = doc.scene().parent(target);
+            while let Some(p) = parent {
+                if doc.scene().occurrence(p).is_some_and(|o| o.locked) && (kind != layer_core::LayerLock::Editing || value || !target_set.contains(&p)) {
+                    return Err("This layer is protected".into());
+                }
+                parent = doc.scene().parent(p);
+            }
+        }
+        let edits: Vec<_> = targets.iter().filter_map(|&target| {
+            let mut layer = match doc.scene().occurrence(target) { Some(l) => l.clone(), None => return Some(Err("Unknown layer".into())) };
+            if !applicable(&layer) { return None; }
+            let field = match kind {
+                layer_core::LayerLock::Editing => &mut layer.locked,
+                layer_core::LayerLock::Position => &mut layer.position_locked,
+                layer_core::LayerLock::Pixels => &mut layer.pixels_locked,
+            };
+            if *field == value { return None; }
+            *field = value;
+            Some(self.occurrence_change(target, layer))
+        }).collect::<Result<_, String>>()?;
+        if !edits.is_empty() { self.layer_edit(Edit::Batch(edits))?; }
+        Ok(())
     }
     pub(super) fn active_clip_action(&self) -> Option<LayerAction> {
         if self.selection_masks.target().is_some() || self.document_idle_reason().is_some() {
@@ -1336,6 +1407,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             LayerAction::FillSelection => {
                 let selection = self.engine.document().working.selection.clone().ok_or("Make a selection first")?;
                 if self.refuse_object_content() { return Ok(()); }
+                if let Some((lock, holder)) = self.engine.document().drawing_lock_holder() {
+                    return Err(notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+                }
                 self.fill_selection(selection)?;
             }
             LayerAction::Drop { id, target, fraction, surface } => {
@@ -1409,6 +1483,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             LayerAction::ToggleActiveAlphaLock => {
                 let id = self.active_alpha_lock_layer().ok_or("Alpha lock needs a paint layer")?;
                 self.layer_action(LayerAction::ToggleAlphaLock { id })?;
+            }
+            LayerAction::ToggleActivePositionLock => {
+                let (id, current) = self.active_partial_lock_layer(layer_core::LayerLock::Position).ok_or("This layer cannot lock position")?;
+                self.set_layer_lock(id, layer_core::LayerLock::Position, !current)?;
+            }
+            LayerAction::ToggleActivePixelsLock => {
+                let (id, current) = self.active_partial_lock_layer(layer_core::LayerLock::Pixels).ok_or("Lock pixels needs a paint layer")?;
+                self.set_layer_lock(id, layer_core::LayerLock::Pixels, !current)?;
             }
             LayerAction::ToggleActiveClip => {
                 let action = self.active_clip_action().ok_or("Cannot clip this layer")?;
@@ -1515,25 +1597,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.layer_edit(Edit::Working(working))?;
                 }
             }
-            LayerAction::Lock { id, value } => {
-                let doc = self.engine.document();
-                let targets = self.bulk_row_targets(occurrence_handle(id)?);
-                let target_set: BTreeSet<_> = targets.iter().copied().collect();
-                for &handle in &targets {
-                    let mut parent = doc.scene().parent(handle);
-                    while let Some(p) = parent {
-                        if doc.scene().occurrence(p).is_some_and(|o| o.locked) && (value || !target_set.contains(&p)) { return Err("This layer is protected".into()); }
-                        parent = doc.scene().parent(p);
-                    }
-                }
-                let edits: Vec<_> = targets.iter().filter_map(|&handle| {
-                    let mut layer = match doc.scene().occurrence(handle) { Some(l) => l.clone(), None => return Some(Err("Unknown layer".into())) };
-                    if layer.locked == value { return None; }
-                    layer.locked = value;
-                    Some(self.occurrence_change(handle, layer))
-                }).collect::<Result<_, String>>()?;
-                if !edits.is_empty() { self.layer_edit(Edit::Batch(edits))?; }
-            }
+            LayerAction::Lock { id, value } => self.set_layer_lock(id, layer_core::LayerLock::Editing, value)?,
+            LayerAction::PositionLock { id, value } => self.set_layer_lock(id, layer_core::LayerLock::Position, value)?,
+            LayerAction::PixelsLock { id, value } => self.set_layer_lock(id, layer_core::LayerLock::Pixels, value)?,
             LayerAction::Reference { id } => {
                 let mut references = self.engine.document().scene().references();
                 let handle = occurrence_handle(id)?;
@@ -1668,7 +1734,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.selected_layers().len() > 1 && self.selected_layers().contains(&handle) {
                     self.clear_selected_layers()?;
                 } else if doc.scene().occurrence(handle).is_some_and(|o| o.kind() == LayerKind::Group) {
-                    let leaves = doc.paint_leaves(&[handle]).map_err(|r| notices::drawing_refusal_text(r, self.localization()).to_string())?;
+                    let leaves = doc.paint_leaves(&[handle]).map_err(|r| notices::drawing_refusal_for(doc, Some(&[handle]), r, self.localization()).to_string())?;
                     if leaves.iter().any(|h| doc.scene().occurrence(*h).is_some_and(|o| o.alpha_locked)) {
                         return Err(self.localization().text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST).to_string());
                     }
@@ -1679,6 +1745,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         OccurrenceContent::Vector(vector) => self.layer_edit(Edit::Vector(RecordChange::replace(
                             &self.engine.document().artwork.vectors, vector, Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?))?,
                         OccurrenceContent::Paint(_) => {
+                            if let Some((lock, holder)) = doc.pixels_lock_holder(handle) {
+                                return Err(notices::lock_holder_text(doc, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
+                            }
                             if layer.alpha_locked { return Err(self.localization().text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST).to_string()); }
                             self.clear_paint_layers(&[handle])?;
                         }
@@ -1740,7 +1809,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let doc = self.engine.document();
                         let target = doc.scene().source_target(id).ok_or("Choose a paint layer")?;
                         let mask_target = SourceTarget::Coverage(mask.source);
-                        for target in [target, mask_target] { doc.validate_content_write(target).map_err(|reason| notices::drawing_refusal_text(reason, self.localization()).to_string())?; }
+                        for target in [target, mask_target] { doc.validate_content_write(target).map_err(|reason| notices::drawing_refusal_for(doc, Some(&[id]), reason, self.localization()).to_string())?; }
                         mask.offset = layer_core::offsets::checked_sub(doc.scene().target_origin(mask_target), doc.scene().target_origin(target)).ok_or("A layer offset exceeds the editor's range")?; mask.linked = false;
                         let coverage = CoverageSnapshot { target: mask.source, source: doc.artwork.coverage.get(mask.source).ok_or("Unknown mask")?.clone(), selection: None, use_: mask };
                         let OccurrenceContent::Paint(handle) = layer.content else { unreachable!() };
@@ -1920,11 +1989,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 A::AddMask { .. } => accepts_mask && !locked,
                 A::Reference { .. } => matches!(l.kind(), LayerKind::Paint | LayerKind::Object | LayerKind::Group),
                 A::ReferenceSelection => !self.reference_selection().is_empty(),
-                A::Lock { .. } => controls.edit_lock,
-                A::AlphaLock { .. } | A::Clear { .. } => controls.alpha_lock,
+                A::Lock { .. } | A::PositionLock { .. } | A::PixelsLock { .. } => controls.edit_lock,
+                A::AlphaLock { .. } => controls.alpha_lock,
+                A::Clear { .. } => paint && !doc.is_pixels_locked(handle),
                 A::MaskSelection { .. } => accepts_mask && !locked && doc.working.selection.is_some(),
                 A::ApplyMask { .. } => {
-                    paint && !locked && l.mask.as_ref().is_some_and(|m| m.enabled)
+                    paint && !doc.is_pixels_locked(handle) && l.mask.as_ref().is_some_and(|m| m.enabled)
                 }
                 A::InvertSelection | A::Deselect => doc.working.selection.is_some(),
                 A::FillSelection => controls.fill && doc.working.selection.is_some(),
@@ -2088,6 +2158,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     l.alpha_locked,
                 ));
             }
+            if l.positioned() {
+                protection.push(check(
+                    self.localization().text(MessageId::RESOURCES_LAYER_MENU_LOCK_POSITION).as_ref(),
+                    A::PositionLock { id, value: !l.position_locked },
+                    l.position_locked,
+                ));
+            }
+            if paint {
+                protection.push(check(
+                    self.localization().text(MessageId::RESOURCES_LAYER_MENU_LOCK_PIXELS).as_ref(),
+                    A::PixelsLock { id, value: !l.pixels_locked },
+                    l.pixels_locked,
+                ));
+            }
             protection.push(check(
                 self.localization().text(MessageId::RESOURCES_LAYER_MENU_LOCK_EDITING).as_ref(),
                 A::Lock { id, value: !l.locked },
@@ -2222,7 +2306,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if event.phase == PenPhase::Down && self.layer_interaction.tool == LayerCanvasTool::Move {
             if let Some(reason) = self.move_refusal() {
-                self.notify(self.localization().text(reason).to_string());
+                self.notify(reason.to_string());
                 return Ok(());
             }
             if self.moves_selected_pixels() || !matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_))) {

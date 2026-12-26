@@ -72,7 +72,7 @@ impl Document {
     pub fn convert_to_object_refusal(&self, h: OccurrenceHandle) -> Option<ConversionRefusal> {
         let occurrence = self.scene().occurrence(h)?;
         if occurrence.kind() != LayerKind::Paint { return Some(ConversionRefusal::NotPaint); }
-        self.is_locked(h).then_some(ConversionRefusal::Locked)
+        self.is_pixels_locked(h).then_some(ConversionRefusal::Locked)
     }
     pub fn convert_to_object(&self, h: OccurrenceHandle) -> Result<ObjectConversion, ConversionRefusal> {
         if let Some(refusal) = self.convert_to_object_refusal(h) { return Err(refusal); }
@@ -121,6 +121,7 @@ impl Document {
         let object = RecordChange::insert(&self.artwork.objects, object);
         occurrence.content = OccurrenceContent::Objects(object.handle);
         occurrence.alpha_locked = false;
+        occurrence.pixels_locked = false;
         occurrence.color_reduction = None;
         edits.push(Edit::ImageObject(object));
         edits.push(Edit::Occurrence(RecordChange::replace(&self.artwork.occurrences, h, Some(occurrence)).map_err(|_| ConversionRefusal::NoLayer)?));
@@ -143,7 +144,7 @@ impl Document {
         let scene = self.scene();
         let owner = scene.source_owner(target).ok_or(ConversionRefusal::NoLayer)?;
         let layer = scene.occurrence(owner).ok_or(ConversionRefusal::NoLayer)?;
-        if self.is_locked(owner) { return Err(ConversionRefusal::Locked); }
+        if self.is_pixels_locked(owner) { return Err(ConversionRefusal::Locked); }
         let stack_handle = match scene.parent(owner).and_then(|p| scene.occurrence(p)).map(|p| &p.content) {
             Some(OccurrenceContent::Stack(h)) => *h,
             _ => self.composition().result,

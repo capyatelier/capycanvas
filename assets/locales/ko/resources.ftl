@@ -425,6 +425,8 @@ resources-layer-menu-layer-title = 레이어: { $name }
 resources-layer-menu-link-mask-to-layer = 레이어에 마스크 연결
 
 resources-layer-menu-lock-editing = 편집 잠금
+resources-layer-menu-lock-pixels = 픽셀 잠금
+resources-layer-menu-lock-position = 위치 잠금
 
 resources-layer-menu-mask-hide-selection = 마스크: 선택 영역 숨기기
 

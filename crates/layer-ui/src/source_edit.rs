@@ -91,10 +91,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn can_repair_source(&self, target: SourceUse) -> bool {
         let document = self.engine.document();
-        target.owner(document).is_some_and(|owner| !document.is_locked(owner)) && match target {
-            SourceUse::Paint(handle) => paint_source(document, handle).is_some_and(|(_, source)| source.base.as_ref().is_some_and(|source| source.is_original())),
-            SourceUse::Object(handle) => document.scene().object(handle).is_some(),
+        match target {
+            SourceUse::Paint(handle) => !document.is_pixels_locked(handle)
+                && paint_source(document, handle).is_some_and(|(_, source)| source.base.as_ref().is_some_and(|source| source.is_original())),
+            SourceUse::Object(handle) => target.owner(document).is_some_and(|owner| !document.is_locked(owner))
+                && document.scene().object(handle).is_some(),
         }
+    }
+    pub(super) fn source_lock_refusal(&self, target: SourceUse) -> Option<std::sync::Arc<str>> {
+        let document = self.engine.document();
+        let (lock, holder) = match target {
+            SourceUse::Paint(handle) => document.pixels_lock_holder(handle)?,
+            SourceUse::Object(_) => (layer_core::LayerLock::Editing, document.edit_lock_holder(target.owner(document)?)?),
+        };
+        Some(notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()))
     }
     pub(super) fn discard_paint_edits_refusal(&self) -> Option<std::sync::Arc<str>> {
         let l = self.localization();
@@ -107,7 +117,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         match &source.base {
             None => Some(l.text(MessageId::COMMANDS_REFUSAL_SOURCE_EDIT_SELECT_A_PHOTO_LAYER)),
             Some(original) if !original.is_original() => Some(l.text(MessageId::COMMANDS_REFUSAL_SOURCE_EDIT_THE_PHOTO_IS_ALREADY_PIXELS)),
-            Some(_) if document.is_locked(handle) => Some(l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED)),
+            Some(_) if document.is_pixels_locked(handle) => {
+                let (lock, holder) = document.pixels_lock_holder(handle).unwrap();
+                Some(notices::lock_holder_text(document, lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, l))
+            }
             Some(_) => (!baked(source)).then_some(l.text(MessageId::COMMANDS_REFUSAL_SOURCE_EDIT_THIS_PHOTO_HAS_NO_EDITS)),
         }
     }
@@ -124,12 +137,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub(super) fn request_source_edit(&mut self, target: SourceUse, request: DocumentRequest) -> Result<(), String> {
-        if !self.can_repair_source(target) { return Err("Select an unlocked photo layer or image".into()); }
+        if !self.can_repair_source(target) {
+            return Err(self.source_lock_refusal(target).map_or_else(|| "Select an unlocked photo layer or image".into(), |r| r.to_string()));
+        }
         self.request_document(request)
     }
     fn validate_source_repair(&self, target: SourceUse, original: &Arc<SourceImage>, corrected: &SourceImage) -> Result<(), String> {
         self.require_document_idle()?;
-        if !self.can_repair_source(target) { return Err("Select an unlocked photo layer or image".into()); }
+        if !self.can_repair_source(target) {
+            return Err(self.source_lock_refusal(target).map_or_else(|| "Select an unlocked photo layer or image".into(), |r| r.to_string()));
+        }
         if !target.original(self.engine.document()).is_some_and(|current| Arc::ptr_eq(current, original)) { return Err("The source changed while choosing its profile; try again".into()); }
         corrected.validate()?;
         if corrected.extent != original.extent || corrected.interpretation.channels != original.interpretation.channels
@@ -180,7 +197,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn rasterized_source(&self, handle: OccurrenceHandle, original: &Arc<SourceImage>, converted: Arc<SourceImage>) -> Result<(PaintHandle, PaintSource), String> {
         self.require_document_idle()?;
-        if !self.can_edit_original(handle) { return Err("Select an unlocked photo layer or image".into()); }
+        if !self.can_edit_original(handle) {
+            return Err(self.source_lock_refusal(SourceUse::Paint(handle)).map_or_else(|| "Select an unlocked photo layer or image".into(), |r| r.to_string()));
+        }
         let document = self.engine.document();
         let (paint, source) = paint_source(document, handle).unwrap();
         if !Arc::ptr_eq(source.base.as_ref().unwrap().image.storage(), original) { return Err("The source changed while rasterizing; try again".into()); }
