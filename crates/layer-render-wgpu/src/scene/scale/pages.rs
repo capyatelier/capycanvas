@@ -53,9 +53,10 @@ impl CommittedImage {
     pub fn image(&self)->&Image {&self.image}
     pub fn view(&self)->&wgpu::TextureView {&self.image.view}
     pub(super) fn whole(&self)->Option<layer_core::BlendSpace> {self.blend.filter(|_|self.complete)}
-    pub(super) fn covers(&self,area:PixelRect)->bool {
+    pub(super) fn covers(&self,area:PixelRect)->bool {self.blend.is_some() && !area.is_empty() && self.draws(area)}
+    pub(super) fn draws(&self,area:PixelRect)->bool {
         let plan=self.image.plan;
-        self.blend.is_some() && !area.is_empty() && plan.bounds.intersect(area)==area && (self.complete || coordinates(area,plan.level).all(|coordinate| {
+        plan.bounds.intersect(area)==area && (self.complete || coordinates(area,plan.level).all(|coordinate| {
             let index=Cells::index(plan,coordinate);
             self.written.get(index/32).is_some_and(|word|word&(1<<(index%32))!=0)
         }))

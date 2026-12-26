@@ -982,7 +982,7 @@ impl Cache {
     fn presentation_over(&self,visible:PixelRect)->Option<PresentedPage<'_>> {
         let root=self.pixels.committed_root()?;
         let next=self.pixels.committed_next().unwrap_or(root);
-        let holes=!root.complete() || self.plan.bounds.intersect(visible)!=visible;
+        let holes=!root.draws(visible);
         Some(PresentedPage {holes,detail:Some([root,next]),stand_in:self.stand_in(visible).filter(|_|holes),geometry:&self.geometry})
     }
     #[cfg(test)]

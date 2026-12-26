@@ -1725,6 +1725,26 @@ fn a_playing_filter_redraws_its_pages_instead_of_adding_new_ones() {
     }
 }
 
+#[test]
+fn an_opened_drawing_shows_while_a_filter_plays_in_a_view_of_its_corner() {
+    let extent = [1536, 768];
+    let mut doc = document_at(extent);
+    paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new((rgba8_source(extent, |x, y| [(x / 8) as u8, (y / 5) as u8, 90, 255])).into()));
+    let current = effect(&mut doc, "vhs"); insert_occurrence(&mut doc, current, 0);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::pace(&mut r);
+    let mut frame = packet(doc.scene(), extent);
+    frame.view.width_px = 700; frame.view.height_px = 700;
+    frame.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
+    let shown = (0..64).any(|step| {
+        frame.time_seconds = step as f32 / 30.;
+        frame.composite_all = step == 0;
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.showing_drawing()
+    });
+    assert!(shown && r.showing_whole_drawing(), "the filter's steps cover the view, but the drawing never counts as shown");
+}
+
 fn walked_scratch(cache: &Cache) -> u64 {
     cache.output.iter().chain(&cache.exact_tile).map(|image| texture_bytes(&image.texture)).sum::<u64>()
         + cache.overview.iter().chain(&cache.previous).map(|cache| walked_scratch(cache)).sum::<u64>()
