@@ -587,3 +587,81 @@ pub(crate) fn check_binding(
     let fence = claim.ok_or_else(StoreError::conflict)?.fence;
     check_claim(claim, owner, fence, now)
 }
+
+pub(crate) fn is_deterministic_refusal(kind: &ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::InvalidData
+            | ErrorKind::Conflict
+            | ErrorKind::NotFound
+            | ErrorKind::NameCollision
+            | ErrorKind::OwnedElsewhere
+    )
+}
+
+pub(crate) fn metadata_has_painter_changes(stored: &Metadata, incoming: &Metadata) -> bool {
+    let Metadata {
+        kind,
+        name,
+        description,
+        builtin,
+        created_at_ms,
+        modified_at_ms: _,
+        last_used_ms: _,
+    } = incoming;
+    (kind, name, description, builtin, created_at_ms)
+        != (&stored.kind, &stored.name, &stored.description, &stored.builtin, &stored.created_at_ms)
+}
+
+pub(crate) fn write_has_painter_work(
+    write: &PreparedWrite,
+    stored_metadata: Option<&Metadata>,
+) -> bool {
+    if write.delete || (write.create && model::is_default_item(&write.id)) {
+        return false;
+    }
+    if write.create
+        || write.content_json.is_some()
+        || write.layout_json.is_some()
+        || write.working_json.is_some()
+    {
+        return true;
+    }
+    match (&write.metadata, stored_metadata) {
+        (Some(incoming), Some(stored)) => metadata_has_painter_changes(stored, incoming),
+        _ => false,
+    }
+}
+
+pub(crate) fn batch_has_non_structural_editing(batch: &CommitBatch) -> bool {
+    batch.editing_json.is_some()
+        && !batch
+            .editing_fields
+            .as_ref()
+            .is_some_and(|fields| fields.iter().all(|path| is_structural_editing_path(path)))
+}
+
+pub(crate) fn batch_is_prunable_pending(
+    batch: &CommitBatch,
+    has_receipt: bool,
+    mut stored_metadata: impl FnMut(&str) -> Option<Metadata>,
+) -> bool {
+    if has_receipt {
+        return true;
+    }
+    if !batch.pin_workspaces.is_empty() || batch_has_non_structural_editing(batch) {
+        return false;
+    }
+    batch.writes.iter().all(|write| {
+        if write.delete || (write.create && model::is_default_item(&write.id)) {
+            return true;
+        }
+        let stored = (!write.create && write.metadata.is_some())
+            .then(|| stored_metadata(&write.id))
+            .flatten();
+        if !write.create && write.metadata.is_some() && stored.is_none() {
+            return false;
+        }
+        !write_has_painter_work(write, stored.as_ref())
+    })
+}

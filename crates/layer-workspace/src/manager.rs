@@ -327,14 +327,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             Ok(StoreResponse::OpApplied(result)) => Ok(*result),
             Ok(_) => Err(StoreError::invalid("Unexpected structural operation reply.")),
             Err(error) => {
-                if matches!(
-                    error.kind,
-                    ErrorKind::InvalidData
-                        | ErrorKind::Conflict
-                        | ErrorKind::NotFound
-                        | ErrorKind::NameCollision
-                        | ErrorKind::OwnedElsewhere
-                ) {
+                if crate::store_rules::is_deterministic_refusal(&error.kind) {
                     let _ = self.execute(StoreRequest::DiscardPendingOp { operation_id }).await;
                 }
                 Err(error)
@@ -458,10 +451,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                     let mut state = self.state.borrow_mut();
                     if matches!(
                         error.kind,
-                        ErrorKind::Unavailable
-                            | ErrorKind::FailedWrite
-                            | ErrorKind::StorageFull
-                            | ErrorKind::Conflict
+                        ErrorKind::Unavailable | ErrorKind::FailedWrite | ErrorKind::StorageFull
                     ) && batch
                         .writes
                         .iter()
@@ -600,13 +590,13 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             if let Some(generation) = receipt.editing_generation { state.editing_generation = state.editing_generation.max(generation); }
         }
     }
+    fn window_binding_keys(&self) -> Vec<String> {
+        vec!["last_workspace".into(), format!("window:{}", self.owner.id)]
+    }
     fn bind_window(&self, batch: &mut CommitBatch, id: &str) {
-        batch
-            .bindings
-            .push(("last_workspace".into(), Some(id.into())));
-        batch
-            .bindings
-            .push((format!("window:{}", self.owner.id), Some(id.into())));
+        for key in self.window_binding_keys() {
+            batch.bindings.push((key, Some(id.into())));
+        }
     }
     pub fn has_failed_operation(&self) -> bool {
         let state = self.state.borrow();
@@ -860,27 +850,35 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 name_policy: NamePolicy::Unique,
             }],
         )?;
-        let operation = batch.operation_id.clone();
         let result = self.publish(batch).await;
         self.refresh().await?;
-        if let Err(error) = result {
-            if error.kind != ErrorKind::Conflict {
-                return Err(error);
-            }
-            let mut cleanup = CommitBatch::prepare(self.owner.clone(), Vec::new())?;
-            cleanup.abandon_operations.push(operation);
-            self.publish(cleanup).await?;
+        if let Err(error) = result
+            && error.kind != ErrorKind::Conflict
+        {
+            return Err(error);
         }
         Ok(())
     }
     /// Local scene/window restoration identity stays outside portable exports.
     pub async fn bind_resume_key(&self, key: &str) -> Result<()> {
-        let id = self
-            .active_id()
-            .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
-        let mut batch = CommitBatch::prepare(self.owner.clone(), Vec::new())?;
-        batch.bindings.push((key.into(), Some(id)));
-        self.publish(batch).await.map(|_| ())
+        let (id, fence) = {
+            let state = self.state.borrow();
+            let saved = state
+                .saved
+                .as_ref()
+                .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
+            let fence = saved.claim.as_ref().ok_or_else(StoreError::conflict)?.fence;
+            (saved.entity.id.clone(), fence)
+        };
+        self.execute(StoreRequest::Select {
+            id,
+            owner: self.owner.clone(),
+            fence: fence.to_string(),
+            last_used_ms: None,
+            keys: vec![key.into()],
+        })
+        .await
+        .map(|_| ())
     }
     pub(crate) async fn create_and_bind(&self, entity: Entity, name_policy: NamePolicy) -> Result<StoredEntity> {
         self.create_and_bind_with(entity, name_policy, Vec::new(), false).await
@@ -912,16 +910,16 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             if resume {
                 return Ok(incoming.clone());
             }
-            let mut metadata = incoming.entity.metadata.clone();
-            metadata.last_used_ms = now;
-            let mut batch = CommitBatch::prepare(
-                self.owner.clone(),
-                vec![update(&incoming, Some(metadata.clone()), None, None, None)?],
-            )?;
-            self.bind_window(&mut batch, id);
-            let receipt = self.publish(batch).await?;
-            incoming.entity.metadata = metadata;
-            incoming.generations = receipt.items[0].1;
+            let fence = incoming.claim.as_ref().ok_or_else(StoreError::conflict)?.fence;
+            self.execute(StoreRequest::Select {
+                id: id.into(),
+                owner: self.owner.clone(),
+                fence: fence.to_string(),
+                last_used_ms: Some(now),
+                keys: self.window_binding_keys(),
+            })
+            .await?;
+            incoming.entity.metadata.last_used_ms = now;
             Ok(incoming.clone())
         }
         .await;

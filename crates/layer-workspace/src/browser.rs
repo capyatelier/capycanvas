@@ -246,22 +246,104 @@ impl BrowserDatabase {
         Ok(())
     }
     pub fn execute(&mut self, request: StoreRequest, now: u64) -> Result<StoreResponse> {
-        let mut transaction = self.clone();
-        let response = transaction.apply(request, now, None)?;
-        *self = transaction;
-        Ok(response)
+        self.execute_with_import(request, now, None).1
     }
-    pub fn execute_owned(self, request: StoreRequest, now: u64) -> Result<(Self, StoreResponse)> {
-        self.execute_owned_with_import(request, now, None)
+    pub fn execute_owned(mut self, request: StoreRequest, now: u64) -> Result<(Self, StoreResponse)> {
+        let response = self.execute(request, now)?;
+        Ok((self, response))
     }
-    pub(crate) fn execute_owned_with_import(
-        mut self,
+    pub(crate) fn execute_with_import(
+        &mut self,
         request: StoreRequest,
         now: u64,
         import_bytes: Option<&[u8]>,
-    ) -> Result<(Self, StoreResponse)> {
-        let response = self.apply(request, now, import_bytes)?;
-        Ok((self, response))
+    ) -> (bool, Result<StoreResponse>) {
+        if request.is_browser_read_only() {
+            return (false, self.apply(request, now, import_bytes));
+        }
+        let refused_batch = match &request {
+            StoreRequest::Commit { batch } => Some(batch.clone()),
+            _ => None,
+        };
+        let mut transaction = self.clone();
+        match transaction.apply(request, now, import_bytes) {
+            Ok(response) => {
+                *self = transaction;
+                (true, Ok(response))
+            }
+            Err(error) => {
+                let cleaned = refused_batch.as_ref().is_some_and(|batch| {
+                    is_deterministic_refusal(&error.kind) && self.clear_refused_pending(batch)
+                });
+                (cleaned, Err(error))
+            }
+        }
+    }
+    fn clear_refused_pending(&mut self, batch: &CommitBatch) -> bool {
+        let matches = self.pending.get(&batch.operation_id).is_some_and(|orig| {
+            serde_json::to_value(batch).is_ok_and(|value| orig == &value)
+        });
+        if matches {
+            self.pending.remove(&batch.operation_id);
+        }
+        matches
+    }
+    fn select(
+        &mut self,
+        id: &str,
+        owner: &Owner,
+        fence: u64,
+        last_used_ms: Option<u64>,
+        keys: Vec<String>,
+        now: u64,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        let mut metadata = record.metadata()?;
+        check_claim(record.claim.as_ref(), owner, fence, now)?;
+        if metadata.kind != ItemKind::Workspace {
+            return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::TheReplacementWorkspaceIsUnavailable));
+        }
+        if let Some(ms) = last_used_ms {
+            metadata.last_used_ms = ms;
+            self.items.get_mut(id).unwrap().entity["metadata"] = serde_json::to_value(metadata)?;
+        }
+        for key in keys {
+            self.bindings.insert(key, id.into());
+        }
+        Ok(())
+    }
+    fn prune_pending(&mut self, owner: Option<&Owner>, now: u64) {
+        let mut prune = Vec::new();
+        for (id, value) in &self.pending {
+            let Ok(batch) = serde_json::from_value::<CommitBatch>(value.clone()) else { continue; };
+            if validate_payload(&batch, |_| Err(missing_resource())).is_err() {
+                continue;
+            }
+            let has_receipt = self.receipts.contains_key(&batch.operation_id);
+            if !has_receipt
+                && owner != Some(&batch.owner)
+                && self.items.values().any(|record| {
+                    record
+                        .claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.owner == batch.owner && claim.expires_at_ms > now)
+                })
+            {
+                continue;
+            }
+            if batch_is_prunable_pending(&batch, has_receipt, |item_id| {
+                self.items.get(item_id).and_then(|record| record.metadata().ok())
+            }) {
+                prune.push((id.clone(), has_receipt));
+            }
+        }
+        for (id, has_receipt) in prune {
+            if has_receipt {
+                self.record_acknowledged(id);
+            } else {
+                self.pending.remove(&id);
+            }
+        }
     }
 
     fn apply(&mut self, request: StoreRequest, now: u64, import_bytes: Option<&[u8]>) -> Result<StoreResponse> {
@@ -329,6 +411,10 @@ impl BrowserDatabase {
                 {
                     s.claim = None;
                 }
+                StoreResponse::Done
+            }
+            Select { id, owner, fence, last_used_ms, keys } => {
+                self.select(&id, &owner, parse_counter(&fence)?, last_used_ms, keys, now)?;
                 StoreResponse::Done
             }
             Commit { batch } => StoreResponse::Committed(self.commit(batch, now)?),
@@ -413,6 +499,7 @@ impl BrowserDatabase {
                     let item = &items[index];
                     self.items.get_mut(&item.id).unwrap().set_workspace(&item.content)?;
                 }
+                self.prune_pending(owner.as_ref(), now);
                 self.prune_op_results(now);
                 StoreResponse::Done
             }

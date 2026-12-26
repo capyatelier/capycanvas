@@ -336,7 +336,8 @@ fn browser_transactions_match_sqlite_contract() {
         },
         1004,
     );
-    execute(StoreRequest::Pending, 1004);
+    let pending = execute(StoreRequest::Pending, 1004);
+    assert!(!pending["ok"]["value"].as_array().unwrap().iter().any(|entry| entry["operation_id"] == batch.operation_id));
     // A live native OS lock never expires. Exercise common release/takeover
     // here; browser-only timeout behavior has its own regression below.
     execute(
@@ -355,7 +356,20 @@ fn browser_transactions_match_sqlite_contract() {
         32000,
     );
     let stale = CommitBatch::prepare(owner.clone(), vec![update(None, Some(working))]).unwrap();
+    let stale_id = stale.operation_id.clone();
     execute(StoreRequest::Commit { batch: stale }, 32000);
+    let pending_after_stale = execute(StoreRequest::Pending, 32000);
+    assert!(!pending_after_stale["ok"]["value"].as_array().unwrap().iter().any(|entry| entry["operation_id"] == stale_id));
+    execute(
+        StoreRequest::Select {
+            id: first.id.clone(),
+            owner: owner.clone(),
+            fence: "1".into(),
+            last_used_ms: Some(32000),
+            keys: vec!["last_workspace".into()],
+        },
+        32000,
+    );
     execute(
         StoreRequest::Release {
             id: first.id.clone(),
@@ -369,6 +383,16 @@ fn browser_transactions_match_sqlite_contract() {
             id: first.id.clone(),
             owner: other.clone(),
             fence: "2".into(),
+        },
+        32001,
+    );
+    execute(
+        StoreRequest::Select {
+            id: first.id.clone(),
+            owner: other.clone(),
+            fence: "2".into(),
+            last_used_ms: Some(32001),
+            keys: vec!["last_workspace".into()],
         },
         32001,
     );

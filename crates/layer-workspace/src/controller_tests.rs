@@ -1021,8 +1021,15 @@ fn restoring_a_bound_window_claims_without_republishing_its_selection() {
     f.backend.now.set(3000);
     let switched = pollster::block_on(f.controller.manager.prepare_switch(&id, 3000)).unwrap();
     assert_eq!(switched.entity.metadata.last_used_ms, 3000);
-    assert!(switched.generations.metadata > before.generations.metadata);
-    assert!(f.backend.deliveries.borrow().len() > deliveries);
+    assert_eq!(
+        pollster::block_on(f.controller.manager.load(&id)).unwrap().entity.metadata.last_used_ms,
+        3000
+    );
+    let binding = f.backend.database.borrow_mut().execute(
+        StoreRequest::Binding { key: "last_workspace".into() }, 3000,
+    ).unwrap();
+    assert!(matches!(binding, StoreResponse::Binding(Some(bound)) if bound == id));
+    assert_eq!(f.backend.deliveries.borrow().len(), deliveries);
 }
 
 #[test]

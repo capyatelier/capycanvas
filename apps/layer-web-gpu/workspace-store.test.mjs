@@ -225,6 +225,8 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
           writes: [], components: {}, bindings: []
         }
       });
+      const pendingKeysAfterRefusals = Object.keys((await readDb()).pending || {});
+      const refusedPendingAbsent = !pendingKeysAfterRefusals.some(k => k.startsWith('bad-leaf-') || k === 'leaf-tomb');
 
       await exec({
         type: 'apply_op', operation_id: 'op-del-set', owner: ownerB, now: now + 60,
@@ -245,7 +247,9 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
 
       now = now + 7 * 24 * 60 * 60 * 1000 + 5000;
       await exec({type: 'maintenance', owner: null, clear_older: false});
-      const afterAgePrune = Object.keys((await readDb()).op_results || {}).length;
+      const afterMaintenanceDb = await readDb();
+      const afterAgePrune = Object.keys(afterMaintenanceDb.op_results || {}).length;
+      const pendingAfterMaintenance = Object.keys(afterMaintenanceDb.pending || {}).length;
 
       await editDb(db => {
         db.op_results = {};
@@ -279,6 +283,8 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
         malformedOpOk: edAfterOp.colors === 'corrupt' && edAfterOp.tools.preview_size === 'corrupt',
         malformedLeafOk: edAfterLeaf.colors === 'corrupt' && edAfterLeaf.tools.preview_size === 'corrupt',
         tombErr,
+        refusedPendingAbsent,
+        pendingAfterMaintenance,
         importedDecodedType: typeof importedDecoded === 'object' ? importedDecoded.type : null,
         toolsDecodedType: typeof toolsDecoded === 'object' ? toolsDecoded.type : null,
         editingDecodedType: typeof editingDecoded === 'object' ? editingDecoded.type : null,
@@ -302,6 +308,8 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
   assert.equal(result.malformedOpOk, true);
   assert.equal(result.malformedLeafOk, true);
   assert.equal(result.tombErr, "conflict");
+  assert.equal(result.refusedPendingAbsent, true);
+  assert.equal(result.pendingAfterMaintenance, 0);
   assert.equal(result.importedDecodedType, "imported_package");
   assert.equal(result.toolsDecodedType, "tools");
   assert.equal(result.editingDecodedType, "editing");

@@ -33,6 +33,7 @@ impl SqliteStore {
                 ],
             )?;
         }
+        prune_pending(&tx, owner, now)?;
         // Once delivery is acknowledged and its owner session has expired,
         // retries can no longer be legitimate fenced writes.
         tx.execute("DELETE FROM receipts WHERE acknowledged=1 AND NOT EXISTS(SELECT 1 FROM pending WHERE pending.id=receipts.id) AND NOT EXISTS(SELECT 1 FROM items WHERE items.owner=receipts.owner AND items.epoch=receipts.epoch AND CAST(items.lease_until AS INTEGER)>?1)",[now as i64])?;
@@ -57,6 +58,42 @@ fn strings(connection: &Connection, sql: &str) -> Result<Vec<String>> {
         .prepare(sql)?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+fn prune_pending(connection: &Connection, owner: Option<&Owner>, now: u64) -> Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut statement = connection.prepare("SELECT id, payload FROM pending")?;
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (id, payload) in rows {
+        let Ok(batch) = serde_json::from_str::<CommitBatch>(&payload) else { continue; };
+        if validate_payload(&batch, |cid| component(connection, cid)).is_err() {
+            continue;
+        }
+        let has_receipt = receipt(connection, &id)?.is_some();
+        if !has_receipt && owner != Some(&batch.owner) {
+            let live: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE owner=?1 AND epoch=?2 AND CAST(lease_until AS INTEGER)>?3)",
+                params![batch.owner.id, batch.owner.epoch, now as i64],
+                |r| r.get(0),
+            )?;
+            if live {
+                continue;
+            }
+        }
+        if batch_is_prunable_pending(&batch, has_receipt, |item_id| {
+            header(connection, item_id)
+                .ok()
+                .and_then(|row| serde_json::from_str(&row.metadata).ok())
+        }) {
+            connection.execute("DELETE FROM pending WHERE id=?1", [&id])?;
+            if has_receipt {
+                connection.execute("UPDATE receipts SET acknowledged=1 WHERE id=?1", [&id])?;
+            }
+        }
+    }
+    Ok(())
 }
 fn collect_components(connection: &Connection) -> Result<()> {
     fn visit(

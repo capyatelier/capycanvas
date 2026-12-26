@@ -44,7 +44,7 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
   async function transaction(request, pending = false, withoutCopies = false, bytes = undefined) {
     const db = await open(), command = JSON.parse(request), [live, liveAt] = await liveOwners();
     return new Promise((resolve, reject) => {
-      let tx, response, failure;
+      let tx, response, refused, failure;
       const protect = !withoutCopies && (!versionChecked || ["reopen","adopted","set_aside"].includes(command.type));
       const readonly = !protect && !pending && readOnly.has(command.type);
       try {
@@ -58,6 +58,7 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
               protect ? {marker:marker.result?.value,unreadable:unreadable.result?.snapshot,copies:copies?.result ?? []} : undefined,
               decode, bytes);
             response = result.response;
+            refused = result.refused;
             if (protect) {
               const plan = result.compatibility;
               if (!plan) throw new Error("Workspace version protection did not complete.");
@@ -70,6 +71,7 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
         };
         tx.oncomplete = () => {
           if (protect || withoutCopies) versionChecked = true;
+          if (refused != null) { reject(refused); return; }
           if (!pending && command.type === "release") signalChannel()?.postMessage({ type: "released", id: command.id, owner: command.owner, fence: Number(command.fence) });
           resolve(response);
         };

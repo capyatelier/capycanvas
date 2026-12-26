@@ -498,3 +498,575 @@ fn starting_three_times_shows_no_repeating_notice() {
         if directory.is_dir() { std::fs::remove_dir_all(&directory).unwrap(); } else { std::fs::remove_file(&directory).unwrap(); }
     }
 }
+
+#[derive(Clone)]
+struct RecordingWebStore {
+    db: Rc<RefCell<BrowserDatabase>>,
+    now: Rc<Cell<u64>>,
+    requests: Rc<RefCell<Vec<String>>>,
+    writes: Rc<Cell<usize>>,
+    fail_commit_after_prepare: Rc<Cell<bool>>,
+}
+impl RecordingWebStore {
+    fn new(db: BrowserDatabase, now: u64) -> Self {
+        Self {
+            db: Rc::new(RefCell::new(db)),
+            now: Rc::new(Cell::new(now)),
+            requests: Rc::new(RefCell::new(Vec::new())),
+            writes: Rc::new(Cell::new(0)),
+            fail_commit_after_prepare: Rc::new(Cell::new(false)),
+        }
+    }
+}
+fn is_read_only_request(request: &StoreRequest) -> bool {
+    matches!(
+        request,
+        StoreRequest::Editing { .. }
+            | StoreRequest::Tools { .. }
+            | StoreRequest::List
+            | StoreRequest::Load { .. }
+            | StoreRequest::Item { .. }
+            | StoreRequest::Revision { .. }
+            | StoreRequest::Versions { .. }
+            | StoreRequest::Receipt { .. }
+            | StoreRequest::Binding { .. }
+            | StoreRequest::Pending
+            | StoreRequest::PendingOps
+            | StoreRequest::Reopen
+            | StoreRequest::Adopted
+            | StoreRequest::Switcher
+            | StoreRequest::WorkspaceOrder
+    )
+}
+impl WorkspaceStore for RecordingWebStore {
+    async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
+        let tag = serde_json::to_value(&request).unwrap()["type"].as_str().unwrap().to_owned();
+        self.requests.borrow_mut().push(tag);
+        if !is_read_only_request(&request) {
+            self.writes.set(self.writes.get() + 1);
+        }
+        if let StoreRequest::Commit { batch } = &request {
+            self.db.borrow_mut().prepare_delivery(batch)?;
+            if self.fail_commit_after_prepare.replace(false) {
+                return Err(StoreError::new(ErrorKind::FailedWrite, "simulated crash between tx1 and tx2"));
+            }
+        }
+        self.db.borrow_mut().execute(request, self.now.get())
+    }
+}
+
+#[derive(Clone)]
+struct RecordingNativeStore {
+    store: Rc<RefCell<SqliteStore>>,
+    requests: Rc<RefCell<Vec<String>>>,
+    writes: Rc<Cell<usize>>,
+}
+impl RecordingNativeStore {
+    fn new(path: &Path, now: u64) -> Self {
+        let clock = Arc::new(crate::test_support::TestClock(std::sync::atomic::AtomicU64::new(now)));
+        Self {
+            store: Rc::new(RefCell::new(SqliteStore::with_clock(path, clock).unwrap())),
+            requests: Rc::new(RefCell::new(Vec::new())),
+            writes: Rc::new(Cell::new(0)),
+        }
+    }
+}
+impl WorkspaceStore for RecordingNativeStore {
+    async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
+        let tag = serde_json::to_value(&request).unwrap()["type"].as_str().unwrap().to_owned();
+        self.requests.borrow_mut().push(tag);
+        if !is_read_only_request(&request) {
+            self.writes.set(self.writes.get() + 1);
+        }
+        self.store.borrow_mut().handle(request)
+    }
+}
+
+fn seeded_browser_and_sqlite(name: &str, now: u64) -> (std::path::PathBuf, BrowserDatabase, SqliteStore, StoredEntity, Owner) {
+    let dir = crate::test_support::temp_dir(name);
+    let clock = Arc::new(crate::test_support::TestClock(std::sync::atomic::AtomicU64::new(now)));
+    let mut sqlite = SqliteStore::with_clock(&dir.join("workspaces.sqlite3"), clock).unwrap();
+    let mut browser = BrowserDatabase::default();
+    let owner = Owner::fresh();
+    let entity = Entity::included_workspace(SKETCH, Platform::Web, now).unwrap();
+    let batch = CommitBatch::prepare(owner.clone(), vec![Mutation::Create { entity, claim: true, name_policy: NamePolicy::Exact }]).unwrap();
+    let op_id = batch.operation_id.clone();
+    browser.prepare_delivery(&batch).unwrap();
+    browser.execute(StoreRequest::Commit { batch: batch.clone() }, now).unwrap();
+    browser.execute(StoreRequest::Acknowledge { operation_id: op_id.clone() }, now).unwrap();
+    sqlite.handle(StoreRequest::Commit { batch }).unwrap();
+    sqlite.handle(StoreRequest::Acknowledge { operation_id: op_id }).unwrap();
+    let StoreResponse::Entity(stored) = browser.execute(StoreRequest::Load { id: SKETCH.into() }, now).unwrap() else { panic!() };
+    (dir, browser, sqlite, *stored, owner)
+}
+
+fn pending_ids_browser(browser: &mut BrowserDatabase, now: u64) -> Vec<String> {
+    let StoreResponse::Pending(list) = browser.execute(StoreRequest::Pending, now).unwrap() else { panic!() };
+    list.into_iter().map(|b| b.operation_id).collect()
+}
+fn pending_ids_sqlite(sqlite: &mut SqliteStore) -> Vec<String> {
+    let StoreResponse::Pending(list) = sqlite.handle(StoreRequest::Pending).unwrap() else { panic!() };
+    list.into_iter().map(|b| b.operation_id).collect()
+}
+
+fn last_used_only_batch(stored: &StoredEntity, owner: &Owner, fence: u64, next_ms: u64) -> CommitBatch {
+    let mut metadata = stored.entity.metadata.clone();
+    metadata.last_used_ms = next_ms;
+    let mut batch = CommitBatch::prepare(owner.clone(), vec![Mutation::Update {
+        id: stored.entity.id.clone(),
+        generations: stored.generations,
+        fence,
+        metadata: Some(metadata),
+        content: None,
+        layout: None,
+        working: None,
+        name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    batch.bindings.push(("last_workspace".into(), Some(stored.entity.id.clone())));
+    batch.bindings.push((format!("window:{}", owner.id), Some(stored.entity.id.clone())));
+    batch
+}
+
+#[test]
+fn refused_commit_clears_pending_in_tx2_on_web_and_native() {
+    let now = 10_000;
+    let (dir, mut browser, mut sqlite, stored, owner_a) = seeded_browser_and_sqlite("refused-clears-pending", now);
+    let owner_b = Owner::fresh();
+
+    let mut working = stored.entity.working.clone().unwrap();
+    working.zen_mode = true;
+    let valid_update = CommitBatch::prepare(owner_a.clone(), vec![Mutation::Update {
+        id: SKETCH.into(), generations: stored.generations, fence: 1, metadata: None, content: None, layout: None, working: Some(working.clone()), name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    browser.prepare_delivery(&valid_update).unwrap();
+    browser.execute(StoreRequest::Commit { batch: valid_update.clone() }, now).unwrap();
+    browser.execute(StoreRequest::Acknowledge { operation_id: valid_update.operation_id.clone() }, now).unwrap();
+    sqlite.handle(StoreRequest::Commit { batch: valid_update.clone() }).unwrap();
+    sqlite.handle(StoreRequest::Acknowledge { operation_id: valid_update.operation_id }).unwrap();
+
+    let stale_gen = CommitBatch::prepare(owner_a.clone(), vec![Mutation::Update {
+        id: SKETCH.into(), generations: stored.generations, fence: 1, metadata: None, content: None, layout: None, working: Some(working.clone()), name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    browser.prepare_delivery(&stale_gen).unwrap();
+    assert_eq!(browser.execute(StoreRequest::Commit { batch: stale_gen.clone() }, now).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(sqlite.handle(StoreRequest::Commit { batch: stale_gen }).unwrap_err().kind, ErrorKind::Conflict);
+    assert!(pending_ids_browser(&mut browser, now).is_empty(), "browser conflict refusal must not leave pending");
+    assert!(pending_ids_sqlite(&mut sqlite).is_empty(), "sqlite conflict refusal must not leave pending");
+
+    let StoreResponse::Entity(current) = browser.execute(StoreRequest::Load { id: SKETCH.into() }, now).unwrap() else { panic!() };
+    let toctou = CommitBatch::prepare(owner_a.clone(), vec![Mutation::Update {
+        id: SKETCH.into(), generations: current.generations, fence: 1, metadata: None, content: None, layout: None, working: Some(working.clone()), name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    browser.prepare_delivery(&toctou).unwrap();
+    browser.execute(StoreRequest::Release { id: SKETCH.into(), owner: owner_a.clone(), fence: "1".into() }, now).unwrap();
+    browser.execute(StoreRequest::Claim { id: SKETCH.into(), owner: owner_b.clone() }, now).unwrap();
+    sqlite.handle(StoreRequest::Release { id: SKETCH.into(), owner: owner_a.clone(), fence: "1".into() }).unwrap();
+    sqlite.handle(StoreRequest::Claim { id: SKETCH.into(), owner: owner_b.clone() }).unwrap();
+    assert_eq!(browser.execute(StoreRequest::Commit { batch: toctou.clone() }, now).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(sqlite.handle(StoreRequest::Commit { batch: toctou }).unwrap_err().kind, ErrorKind::Conflict);
+    assert!(pending_ids_browser(&mut browser, now).is_empty(), "browser TOCTOU takeover refusal must not leave pending");
+    assert!(pending_ids_sqlite(&mut sqlite).is_empty(), "sqlite takeover refusal must not leave pending");
+
+    let owner_b_pending = CommitBatch::prepare(owner_b.clone(), vec![Mutation::Update {
+        id: SKETCH.into(), generations: current.generations, fence: 2, metadata: None, content: None, layout: None, working: Some(working), name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    let encoded_b = owner_b_pending.encoded().unwrap();
+    browser.prepare_delivery(&owner_b_pending).unwrap();
+    let sql = rusqlite::Connection::open(dir.join("workspaces.sqlite3")).unwrap();
+    sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&owner_b_pending.operation_id, content_id(encoded_b.as_bytes()), &encoded_b)).unwrap();
+    drop(sql);
+
+    let mut owned_elsewhere_abandon = CommitBatch::prepare(owner_a.clone(), vec![]).unwrap();
+    owned_elsewhere_abandon.abandon_operations.push(owner_b_pending.operation_id.clone());
+    browser.prepare_delivery(&owned_elsewhere_abandon).unwrap();
+    assert_eq!(browser.execute(StoreRequest::Commit { batch: owned_elsewhere_abandon.clone() }, now).unwrap_err().kind, ErrorKind::OwnedElsewhere);
+    assert_eq!(sqlite.handle(StoreRequest::Commit { batch: owned_elsewhere_abandon }).unwrap_err().kind, ErrorKind::OwnedElsewhere);
+    assert_eq!(pending_ids_browser(&mut browser, now), vec![owner_b_pending.operation_id.clone()]);
+    assert_eq!(pending_ids_sqlite(&mut sqlite), vec![owner_b_pending.operation_id.clone()]);
+
+    let mut mismatched_reuse = CommitBatch::prepare(owner_a, vec![]).unwrap();
+    mismatched_reuse.operation_id = owner_b_pending.operation_id.clone();
+    mismatched_reuse.bindings.push(("last_workspace".into(), None));
+    assert_eq!(browser.execute(StoreRequest::Commit { batch: mismatched_reuse.clone() }, now).unwrap_err().kind, ErrorKind::InvalidData);
+    assert_eq!(sqlite.handle(StoreRequest::Commit { batch: mismatched_reuse }).unwrap_err().kind, ErrorKind::InvalidData);
+    assert_eq!(pending_ids_browser(&mut browser, now), vec![owner_b_pending.operation_id.clone()]);
+    assert_eq!(pending_ids_sqlite(&mut sqlite), vec![owner_b_pending.operation_id]);
+
+    drop(sqlite);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transient_commit_failure_retains_authoring_pending_and_recovers() {
+    let now = 20_000;
+    let (dir, browser, sqlite, stored, owner) = seeded_browser_and_sqlite("transient-keeps-pending", now);
+
+    let mut capture = stored.entity.capture().unwrap();
+    let mut layout = capture.history.layout().clone();
+    layout.canvas_bar = !layout.canvas_bar;
+    capture.history.append(&layout, layer_ui::LayoutChange::CanvasBar);
+    let edit_batch = CommitBatch::prepare(owner, vec![Mutation::Update {
+        id: SKETCH.into(),
+        generations: stored.generations,
+        fence: 1,
+        metadata: None,
+        content: None,
+        layout: Some(Box::new(capture.history)),
+        working: None,
+        name_policy: NamePolicy::Exact,
+    }]).unwrap();
+
+    let web_store = RecordingWebStore::new(browser, now);
+    web_store.fail_commit_after_prepare.set(true);
+    assert_eq!(
+        pollster::block_on(web_store.execute(StoreRequest::Commit { batch: edit_batch.clone() })).unwrap_err().kind,
+        ErrorKind::FailedWrite
+    );
+    assert_eq!(pending_ids_browser(&mut web_store.db.borrow_mut(), now), vec![edit_batch.operation_id.clone()]);
+    web_store.now.set(now + OWNER_LEASE_MS + 2);
+    let web_mgr = WorkspaceManager::new(web_store.clone(), Platform::Web);
+    pollster::block_on(web_mgr.refresh()).unwrap();
+    let web_choices = pollster::block_on(web_mgr.interrupted_changes(now + OWNER_LEASE_MS + 1)).unwrap();
+    assert!(web_choices.iter().any(|(id, _)| id == &edit_batch.operation_id));
+    let recovered_web = pollster::block_on(web_mgr.recover_interrupted(&edit_batch.operation_id, now + OWNER_LEASE_MS + 2)).unwrap().unwrap();
+    assert_eq!(recovered_web.entity.capture().unwrap().history.layout().canvas_bar, layout.canvas_bar);
+
+    let db_path = dir.join("workspaces.sqlite3");
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    sql.execute_batch("CREATE TRIGGER fail_tx2 BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'disk error'); END;").unwrap();
+    drop(sql);
+    let native_live = RecordingNativeStore {
+        store: Rc::new(RefCell::new(sqlite)),
+        requests: Rc::new(RefCell::new(Vec::new())),
+        writes: Rc::new(Cell::new(0)),
+    };
+    assert_eq!(
+        pollster::block_on(native_live.execute(StoreRequest::Commit { batch: edit_batch.clone() })).unwrap_err().kind,
+        ErrorKind::FailedWrite
+    );
+    assert_eq!(pending_ids_sqlite(&mut native_live.store.borrow_mut()), vec![edit_batch.operation_id.clone()]);
+    drop(native_live);
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    sql.execute_batch("DROP TRIGGER fail_tx2; UPDATE items SET owner=NULL,epoch=NULL,lease_until=NULL;").unwrap();
+    drop(sql);
+    let native_store = RecordingNativeStore::new(&db_path, now + OWNER_LEASE_MS + 2);
+    let native_mgr = WorkspaceManager::new(native_store, Platform::Gtk);
+    pollster::block_on(native_mgr.refresh()).unwrap();
+    let native_choices = pollster::block_on(native_mgr.interrupted_changes(now + OWNER_LEASE_MS + 1)).unwrap();
+    assert!(native_choices.iter().any(|(id, _)| id == &edit_batch.operation_id));
+    let recovered_native = pollster::block_on(native_mgr.recover_interrupted(&edit_batch.operation_id, now + OWNER_LEASE_MS + 2)).unwrap().unwrap();
+    assert_eq!(recovered_native.entity.capture().unwrap().history.layout().canvas_bar, layout.canvas_bar);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_selection_and_bind_resume_key_stage_zero_pending_entries() {
+    let now = 30_000;
+    let dir = crate::test_support::temp_dir("select-no-pending");
+    let db_path = dir.join("workspaces.sqlite3");
+
+    let web_store = RecordingWebStore::new(BrowserDatabase::default(), now);
+    web_store.now.set(now + OWNER_LEASE_MS + 2);
+    let web_mgr = WorkspaceManager::new(web_store.clone(), Platform::Web);
+    let initial = pollster::block_on(web_mgr.initialize(now)).unwrap();
+    web_mgr.activate(initial);
+    web_store.requests.borrow_mut().clear();
+
+    let switched = pollster::block_on(web_mgr.prepare_switch(PAINT, now + 500)).unwrap();
+    web_mgr.activate(switched.clone());
+    assert_eq!(switched.entity.metadata.last_used_ms, now + 500);
+    pollster::block_on(web_mgr.bind_resume_key("resume:tab-1")).unwrap();
+    assert!(!web_store.requests.borrow().iter().any(|r| r == "commit"), "web selection/bind must not use Commit: {:?}", web_store.requests.borrow());
+    assert!(pending_ids_browser(&mut web_store.db.borrow_mut(), now + 500).is_empty());
+    assert!(matches!(
+        pollster::block_on(web_store.execute(StoreRequest::Binding { key: "last_workspace".into() })).unwrap(),
+        StoreResponse::Binding(Some(id)) if id == PAINT
+    ));
+    assert!(matches!(
+        pollster::block_on(web_store.execute(StoreRequest::Binding { key: "resume:tab-1".into() })).unwrap(),
+        StoreResponse::Binding(Some(id)) if id == PAINT
+    ));
+    let reloaded = pollster::block_on(web_mgr.load(PAINT)).unwrap();
+    assert_eq!(reloaded.entity.metadata.last_used_ms, now + 500);
+
+    let native_store = RecordingNativeStore::new(&db_path, now);
+    let native_mgr = WorkspaceManager::new(native_store.clone(), Platform::Gtk);
+    let initial = pollster::block_on(native_mgr.initialize(now)).unwrap();
+    native_mgr.activate(initial);
+    native_store.requests.borrow_mut().clear();
+
+    let switched = pollster::block_on(native_mgr.prepare_switch(PAINT, now + 500)).unwrap();
+    native_mgr.activate(switched.clone());
+    assert_eq!(switched.entity.metadata.last_used_ms, now + 500);
+    pollster::block_on(native_mgr.bind_resume_key("resume:win-1")).unwrap();
+    assert!(!native_store.requests.borrow().iter().any(|r| r == "commit"), "native selection/bind must not use Commit: {:?}", native_store.requests.borrow());
+    assert!(pending_ids_sqlite(&mut native_store.store.borrow_mut()).is_empty());
+    assert!(matches!(
+        pollster::block_on(native_store.execute(StoreRequest::Binding { key: "last_workspace".into() })).unwrap(),
+        StoreResponse::Binding(Some(id)) if id == PAINT
+    ));
+    assert!(matches!(
+        pollster::block_on(native_store.execute(StoreRequest::Binding { key: "resume:win-1".into() })).unwrap(),
+        StoreResponse::Binding(Some(id)) if id == PAINT
+    ));
+    let reloaded = pollster::block_on(native_mgr.load(PAINT)).unwrap();
+    assert_eq!(reloaded.entity.metadata.last_used_ms, now + 500);
+
+    drop(native_mgr);
+    drop(native_store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_last_used_ms_only_batches_killed_before_tx2_are_never_offered() {
+    let now = 40_000;
+    let mut database = BrowserDatabase::decode(RELEASE_1_0_15).unwrap();
+    let custom = Entity::workspace("Disposable", layer_ui::LayoutHistory::new(&starting_layout(SKETCH, Platform::Web)), Default::default(), starting_layout(SKETCH, Platform::Web), now);
+    let custom_id = custom.id.clone();
+    let seed_owner = Owner::fresh();
+    let create_batch = CommitBatch::prepare(seed_owner.clone(), vec![Mutation::Create { entity: custom, claim: false, name_policy: NamePolicy::Exact }]).unwrap();
+    let create_op = create_batch.operation_id.clone();
+    database.execute(StoreRequest::Commit { batch: create_batch }, now).unwrap();
+    database.execute(StoreRequest::Acknowledge { operation_id: create_op }, now).unwrap();
+
+    let StoreResponse::Entity(sketch) = database.execute(StoreRequest::Load { id: SKETCH.into() }, now).unwrap() else { panic!() };
+    let StoreResponse::Entity(disp) = database.execute(StoreRequest::Load { id: custom_id.clone() }, now).unwrap() else { panic!() };
+    let dead_owner = Owner::fresh();
+    let legacy_select = last_used_only_batch(&sketch, &dead_owner, 1, now + 100);
+    let mut rep_meta = sketch.entity.metadata.clone();
+    rep_meta.last_used_ms = now + 200;
+    let mut delete_with_replacement = CommitBatch::prepare(dead_owner, vec![
+        Mutation::Delete { id: custom_id, generations: disp.generations, fence: 1 },
+        Mutation::Update {
+            id: SKETCH.into(), generations: sketch.generations, fence: 1, metadata: Some(rep_meta),
+            content: None, layout: None, working: None, name_policy: NamePolicy::Exact,
+        },
+    ]).unwrap();
+    delete_with_replacement.bindings.push(("last_workspace".into(), Some(SKETCH.into())));
+    database.prepare_delivery(&legacy_select).unwrap();
+    database.prepare_delivery(&delete_with_replacement).unwrap();
+
+    let records = Records::new(&database.encoded().unwrap(), &[]);
+    let (controller, _host) = start_web(&records);
+    assert_eq!(controller.view.interrupted, 0);
+    assert!(controller.view.status.is_none());
+    assert!(pollster::block_on(controller.manager.interrupted_changes(WEB_NOW)).unwrap().is_empty());
+
+    let (dir, _) = native_store(false);
+    let native_clock = Arc::new(crate::test_support::TestClock(std::sync::atomic::AtomicU64::new(now)));
+    let mut native_sqlite = SqliteStore::with_clock(&dir.join("workspaces.sqlite3"), native_clock).unwrap();
+    let StoreResponse::Entity(native_sketch) = native_sqlite.handle(StoreRequest::Load { id: SKETCH.into() }).unwrap() else { panic!() };
+    drop(native_sqlite);
+    let native_legacy_select = last_used_only_batch(&native_sketch, &Owner::fresh(), 1, now + 100);
+    let mut native_rep_meta = native_sketch.entity.metadata.clone();
+    native_rep_meta.last_used_ms = now + 200;
+    let native_delete_with_replacement = CommitBatch::prepare(Owner::fresh(), vec![
+        Mutation::Delete { id: "missing-custom".into(), generations: Default::default(), fence: 1 },
+        Mutation::Update {
+            id: SKETCH.into(), generations: native_sketch.generations, fence: 1, metadata: Some(native_rep_meta),
+            content: None, layout: None, working: None, name_policy: NamePolicy::Exact,
+        },
+    ]).unwrap();
+    let sql = rusqlite::Connection::open(dir.join("workspaces.sqlite3")).unwrap();
+    for batch in [&native_legacy_select, &native_delete_with_replacement] {
+        let encoded = batch.encoded().unwrap();
+        sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&batch.operation_id, content_id(encoded.as_bytes()), &encoded)).unwrap();
+    }
+    drop(sql);
+    let (native_controller, mut native_host) = crate::controller_tests::start_native(&dir);
+    assert_eq!(native_controller.view.interrupted, 0);
+    assert!(native_controller.view.status.is_none());
+    assert!(pollster::block_on(native_controller.manager.interrupted_changes(now + OWNER_LEASE_MS + 1)).unwrap().is_empty());
+    crate::controller_tests::close_native(native_controller, &mut native_host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn existing_store_with_leaked_pending_reads_without_writing_and_maintenance_prunes() {
+    let now = 50_000;
+    let (dir, mut browser, mut sqlite, stored, owner) = seeded_browser_and_sqlite("leaked-read-and-prune", now);
+    let dead_owner = Owner::fresh();
+
+    let mut leaked_ids = Vec::new();
+    for i in 0..10u64 {
+        let batch = last_used_only_batch(&stored, &dead_owner, 1, now + 10 + i);
+        leaked_ids.push(batch.operation_id.clone());
+        let encoded = batch.encoded().unwrap();
+        browser.prepare_delivery(&batch).unwrap();
+        let sql = rusqlite::Connection::open(dir.join("workspaces.sqlite3")).unwrap();
+        sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&batch.operation_id, content_id(encoded.as_bytes()), &encoded)).unwrap();
+    }
+
+    let mut working = stored.entity.working.clone().unwrap();
+    working.zen_mode = true;
+    let receipted = CommitBatch::prepare(owner.clone(), vec![Mutation::Update {
+        id: SKETCH.into(), generations: stored.generations, fence: 1, metadata: None, content: None, layout: None, working: Some(working), name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    let receipted_id = receipted.operation_id.clone();
+    browser.prepare_delivery(&receipted).unwrap();
+    browser.execute(StoreRequest::Commit { batch: receipted.clone() }, now).unwrap();
+    sqlite.handle(StoreRequest::Commit { batch: receipted }).unwrap();
+
+    let mut structural = CommitBatch::prepare(dead_owner.clone(), vec![]).unwrap();
+    structural.editing_json = Some(serde_json::to_string(&layer_ui::EditingState::default()).unwrap());
+    structural.editing_fields = Some(vec!["/tools/pins".into()]);
+    let structural_id = structural.operation_id.clone();
+    let structural_encoded = structural.encoded().unwrap();
+    browser.prepare_delivery(&structural).unwrap();
+
+    let mut capture = stored.entity.capture().unwrap();
+    let mut layout = capture.history.layout().clone();
+    layout.canvas_bar = !layout.canvas_bar;
+    capture.history.append(&layout, layer_ui::LayoutChange::CanvasBar);
+    let real_edit = CommitBatch::prepare(dead_owner, vec![Mutation::Update {
+        id: SKETCH.into(), generations: stored.generations, fence: 1, metadata: None, content: None, layout: Some(Box::new(capture.history)), working: None, name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    let real_id = real_edit.operation_id.clone();
+    let real_encoded = real_edit.encoded().unwrap();
+    browser.prepare_delivery(&real_edit).unwrap();
+
+    let mut raw_browser: serde_json::Value = serde_json::from_str(&browser.encoded().unwrap()).unwrap();
+    raw_browser["pending"]["unreadable-future-op"] = serde_json::json!({"future_schema": 99});
+    let browser = BrowserDatabase::decode(&raw_browser.to_string()).unwrap();
+
+    drop(sqlite);
+    let db_path = dir.join("workspaces.sqlite3");
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&structural_id, content_id(structural_encoded.as_bytes()), &structural_encoded)).unwrap();
+    sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&real_id, content_id(real_encoded.as_bytes()), &real_encoded)).unwrap();
+    sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", ("unreadable-future-op", "future-hash", r#"{"future_schema":99}"#)).unwrap();
+    drop(sql);
+
+    let read_now = now + OWNER_LEASE_MS + 100;
+    let web_store = RecordingWebStore::new(browser, read_now);
+    web_store.now.set(now + OWNER_LEASE_MS + 2);
+    let web_mgr = WorkspaceManager::new(web_store.clone(), Platform::Web);
+    pollster::block_on(web_mgr.refresh()).unwrap();
+    let before_web_bytes = web_store.db.borrow().encoded().unwrap();
+    web_store.writes.set(0);
+    let web_offered = pollster::block_on(web_mgr.interrupted_changes(read_now)).unwrap();
+    assert_eq!(web_offered.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), vec![real_id.clone()]);
+    assert_eq!(web_store.writes.get(), 0, "interrupted_changes must not write on web");
+    assert_eq!(web_store.db.borrow().encoded().unwrap(), before_web_bytes);
+
+    pollster::block_on(web_store.execute(StoreRequest::Maintenance { owner: None, clear_older: false })).unwrap();
+    let after_web: serde_json::Value = serde_json::from_str(&web_store.db.borrow().encoded().unwrap()).unwrap();
+    let web_pending_keys: std::collections::BTreeSet<String> = after_web["pending"].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(web_pending_keys, std::collections::BTreeSet::from([real_id.clone(), "unreadable-future-op".into()]));
+
+    let native_store = RecordingNativeStore::new(&db_path, read_now);
+    let native_mgr = WorkspaceManager::new(native_store.clone(), Platform::Gtk);
+    pollster::block_on(native_mgr.refresh()).unwrap();
+    native_store.writes.set(0);
+    let native_offered = pollster::block_on(native_mgr.interrupted_changes(read_now)).unwrap();
+    assert_eq!(native_offered.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), vec![real_id.clone()]);
+    assert_eq!(native_store.writes.get(), 0, "interrupted_changes must not write on native");
+
+    pollster::block_on(native_store.execute(StoreRequest::Maintenance { owner: None, clear_older: false })).unwrap();
+    drop(native_mgr);
+    drop(native_store);
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = sql.prepare("SELECT id FROM pending ORDER BY id").unwrap();
+    let native_pending_keys: std::collections::BTreeSet<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(native_pending_keys, std::collections::BTreeSet::from([real_id, "unreadable-future-op".into()]));
+    let _ = (leaked_ids, receipted_id);
+    drop(stmt);
+    drop(sql);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn user_rename_killed_before_tx2_is_still_offered_and_recovers() {
+    let now = 60_000;
+    let dir = crate::test_support::temp_dir("rename-interrupted");
+    let db_path = dir.join("workspaces.sqlite3");
+    let clock = Arc::new(crate::test_support::TestClock(std::sync::atomic::AtomicU64::new(now)));
+    let mut sqlite = SqliteStore::with_clock(&db_path, clock).unwrap();
+    let mut browser = BrowserDatabase::default();
+    let owner = Owner::fresh();
+    let custom = Entity::workspace("Original", layer_ui::LayoutHistory::new(&starting_layout(SKETCH, Platform::Web)), Default::default(), starting_layout(SKETCH, Platform::Web), now);
+    let id = custom.id.clone();
+    let create_batch = CommitBatch::prepare(owner.clone(), vec![Mutation::Create { entity: custom, claim: true, name_policy: NamePolicy::Exact }]).unwrap();
+    let create_op = create_batch.operation_id.clone();
+    browser.prepare_delivery(&create_batch).unwrap();
+    browser.execute(StoreRequest::Commit { batch: create_batch.clone() }, now).unwrap();
+    browser.execute(StoreRequest::Acknowledge { operation_id: create_op.clone() }, now).unwrap();
+    sqlite.handle(StoreRequest::Commit { batch: create_batch }).unwrap();
+    sqlite.handle(StoreRequest::Acknowledge { operation_id: create_op }).unwrap();
+
+    let StoreResponse::Entity(stored) = browser.execute(StoreRequest::Load { id: id.clone() }, now).unwrap() else { panic!() };
+    let mut renamed = stored.entity.metadata.clone();
+    renamed.rename("Renamed Copy", "New notes", now + 10).unwrap();
+    let rename_batch = CommitBatch::prepare(Owner::fresh(), vec![Mutation::Update {
+        id, generations: stored.generations, fence: 1, metadata: Some(renamed), content: None, layout: None, working: None, name_policy: NamePolicy::Exact,
+    }]).unwrap();
+    let rename_encoded = rename_batch.encoded().unwrap();
+    browser.prepare_delivery(&rename_batch).unwrap();
+    drop(sqlite);
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    sql.execute("INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3)", (&rename_batch.operation_id, content_id(rename_encoded.as_bytes()), &rename_encoded)).unwrap();
+    drop(sql);
+
+    let later = now + OWNER_LEASE_MS + 100;
+    let web_store = RecordingWebStore::new(browser, later);
+    let web_mgr = WorkspaceManager::new(web_store, Platform::Web);
+    pollster::block_on(web_mgr.refresh()).unwrap();
+    let web_choices = pollster::block_on(web_mgr.interrupted_changes(later)).unwrap();
+    assert!(web_choices.iter().any(|(op, _)| op == &rename_batch.operation_id));
+    let web_recovered = pollster::block_on(web_mgr.recover_interrupted(&rename_batch.operation_id, later + 1)).unwrap().unwrap();
+    assert!(web_recovered.entity.metadata.name.contains("Renamed Copy"));
+    assert_eq!(web_recovered.entity.metadata.description, "New notes");
+
+    let native_store = RecordingNativeStore::new(&db_path, later);
+    let native_mgr = WorkspaceManager::new(native_store, Platform::Gtk);
+    pollster::block_on(native_mgr.refresh()).unwrap();
+    let native_choices = pollster::block_on(native_mgr.interrupted_changes(later)).unwrap();
+    assert!(native_choices.iter().any(|(op, _)| op == &rename_batch.operation_id));
+    let native_recovered = pollster::block_on(native_mgr.recover_interrupted(&rename_batch.operation_id, later + 1)).unwrap().unwrap();
+    assert!(native_recovered.entity.metadata.name.contains("Renamed Copy"));
+    assert_eq!(native_recovered.entity.metadata.description, "New notes");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closing_clean_vs_dirty_tab_interrupted_between_tx1_and_tx2() {
+    let now = WEB_NOW;
+    let mut clean_db = BrowserDatabase::decode(RELEASE_1_0_15).unwrap();
+    clean_db.release_unlocked(&[], now);
+    let web_clean = RecordingWebStore::new(clean_db, now);
+    let clean_mgr = WorkspaceManager::new(web_clean.clone(), Platform::Web);
+    let initial = pollster::block_on(clean_mgr.initialize(now)).unwrap();
+    clean_mgr.activate(initial);
+    web_clean.fail_commit_after_prepare.set(true);
+    let switched = pollster::block_on(clean_mgr.prepare_switch(PAINT, now + 10)).unwrap();
+    clean_mgr.activate(switched);
+    pollster::block_on(clean_mgr.close()).unwrap();
+    assert!(pending_ids_browser(&mut web_clean.db.borrow_mut(), now + 20).is_empty());
+    web_clean.now.set(now + OWNER_LEASE_MS + 100);
+    let clean_reopened = WorkspaceManager::new(web_clean, Platform::Web);
+    pollster::block_on(clean_reopened.refresh()).unwrap();
+    assert!(pollster::block_on(clean_reopened.interrupted_changes(now + OWNER_LEASE_MS + 100)).unwrap().is_empty());
+
+    let mut dirty_db = BrowserDatabase::decode(RELEASE_1_0_15).unwrap();
+    dirty_db.release_unlocked(&[], now);
+    let web_dirty = RecordingWebStore::new(dirty_db, now);
+    let dirty_mgr = WorkspaceManager::new(web_dirty.clone(), Platform::Web);
+    let initial = pollster::block_on(dirty_mgr.initialize(now)).unwrap();
+    dirty_mgr.activate(initial);
+    let mut capture = dirty_mgr.current().unwrap().capture().unwrap();
+    let mut layout = capture.history.layout().clone();
+    layout.canvas_bar = !layout.canvas_bar;
+    capture.history.append(&layout, layer_ui::LayoutChange::CanvasBar);
+    dirty_mgr.observe(capture, now + 10);
+    web_dirty.fail_commit_after_prepare.set(true);
+    assert_eq!(pollster::block_on(dirty_mgr.close()).unwrap_err().kind, ErrorKind::FailedWrite);
+    web_dirty.now.set(now + OWNER_LEASE_MS + 101);
+    let dirty_reopened = WorkspaceManager::new(web_dirty, Platform::Web);
+    pollster::block_on(dirty_reopened.refresh()).unwrap();
+    let offered = pollster::block_on(dirty_reopened.interrupted_changes(now + OWNER_LEASE_MS + 100)).unwrap();
+    assert_eq!(offered.len(), 1);
+    let recovered = pollster::block_on(dirty_reopened.recover_interrupted(&offered[0].0, now + OWNER_LEASE_MS + 101)).unwrap().unwrap();
+    assert_eq!(recovered.entity.capture().unwrap().history.layout().canvas_bar, layout.canvas_bar);
+}

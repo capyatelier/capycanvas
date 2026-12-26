@@ -175,6 +175,10 @@ impl SqliteStore {
                 self.release(&id, &owner, parse_counter(&fence)?)?;
                 Ok(StoreResponse::Done)
             }
+            StoreRequest::Select { id, owner, fence, last_used_ms, keys } => {
+                self.select(&id, &owner, parse_counter(&fence)?, last_used_ms, keys)?;
+                Ok(StoreResponse::Done)
+            }
             StoreRequest::Commit { batch } => {
                 let result = self.commit(batch.clone());
                 if result
@@ -417,6 +421,41 @@ impl SqliteStore {
         self.ownership.release(id, owner, fence);
         Ok(())
     }
+    pub fn select(
+        &mut self,
+        id: &str,
+        owner: &Owner,
+        fence: u64,
+        last_used_ms: Option<u64>,
+        keys: Vec<String>,
+    ) -> Result<()> {
+        let now = self.clock.now_ms();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.ownership.reconcile(&tx, now)?;
+        let row = header(&tx, id)?;
+        check_claim(row.claim.as_ref(), owner, fence, now)?;
+        if row.kind != "workspace" {
+            return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::TheReplacementWorkspaceIsUnavailable));
+        }
+        if let Some(ms) = last_used_ms {
+            let mut metadata: Metadata = serde_json::from_str(&row.metadata)?;
+            metadata.last_used_ms = ms;
+            tx.execute(
+                "UPDATE items SET metadata=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&metadata)?],
+            )?;
+        }
+        for key in keys {
+            tx.execute(
+                "INSERT INTO bindings(key,item_id) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET item_id=excluded.item_id",
+                params![key, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub(crate) fn retire_owner(&mut self, owner: &Owner) {
         // The window no longer exists. Even a failed database cleanup must not
         // pin its kernel locks in a worker shared by the surviving windows.
@@ -431,7 +470,7 @@ impl SqliteStore {
     #[allow(clippy::type_complexity)]
     fn apply_batch_in_tx(
         ownership: &ownership::Ownership,
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Connection,
         batch: &CommitBatch,
         hash: &str,
         now: u64,
@@ -503,21 +542,44 @@ impl SqliteStore {
         validate_payload(&batch, |id| component(&self.connection, id))?;
         record_pending(&self.connection, "pending", &batch.operation_id, &hash, &encoded)?;
         let now = self.clock.now_ms();
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.ownership.reconcile(&tx, now)?;
         if is_cancelled(&tx, &batch.operation_id)? {
-            tx.execute("DELETE FROM pending WHERE id=?1", [&batch.operation_id])?;
+            tx.execute("DELETE FROM pending WHERE id=?1 AND hash=?2", params![&batch.operation_id, &hash])?;
             tx.commit()?;
             return Err(recovered_elsewhere());
         }
         if let Some(original) = check_existing_result(receipt(&tx, &batch.operation_id)?, &hash, "Conflicting operation receipt.")? {
             return Ok(original);
         }
-        let (result, guards, released) = Self::apply_batch_in_tx(&self.ownership, &tx, &batch, &hash, now, false)?;
-        tx.commit()?;
-        for (id, guard) in guards { self.ownership.publish(&id, &batch.owner, 1, guard); }
-        for (id, fence) in released { self.ownership.release(&id, &batch.owner, fence); }
-        Ok(result)
+        let outcome = {
+            let mut sp = tx.savepoint()?;
+            match Self::apply_batch_in_tx(&self.ownership, &sp, &batch, &hash, now, false) {
+                Ok(applied) => {
+                    sp.commit()?;
+                    Ok(applied)
+                }
+                Err(error) => {
+                    sp.rollback()?;
+                    Err(error)
+                }
+            }
+        };
+        match outcome {
+            Ok((result, guards, released)) => {
+                tx.commit()?;
+                for (id, guard) in guards { self.ownership.publish(&id, &batch.owner, 1, guard); }
+                for (id, fence) in released { self.ownership.release(&id, &batch.owner, fence); }
+                Ok(result)
+            }
+            Err(error) => {
+                if is_deterministic_refusal(&error.kind) {
+                    tx.execute("DELETE FROM pending WHERE id=?1 AND hash=?2", params![&batch.operation_id, &hash])?;
+                    tx.commit()?;
+                }
+                Err(error)
+            }
+        }
     }
     pub fn apply_op(&mut self, operation_id: String, owner: Owner, op: StructuralOp, now: u64) -> Result<StructuralOpResult> {
         if operation_id.is_empty() || operation_id.len() > 128 { return Err(StoreError::invalid("Invalid operation ID.")); }
@@ -529,9 +591,7 @@ impl SqliteStore {
         let encoded = serde_json::to_string(&PendingStructuralOp { operation_id: operation_id.clone(), owner: owner.clone(), op: op.clone(), now })?;
         record_pending(&self.connection, "pending_ops", &operation_id, &hash, &encoded)?;
         let outcome = self.apply_op_tx(&operation_id, &owner, &op, &hash);
-        if let Err(error) = &outcome
-            && matches!(error.kind, ErrorKind::InvalidData | ErrorKind::Conflict | ErrorKind::NotFound | ErrorKind::NameCollision | ErrorKind::OwnedElsewhere)
-        {
+        if let Err(error) = &outcome && is_deterministic_refusal(&error.kind) {
             let _ = self.connection.execute("DELETE FROM pending_ops WHERE id=?1", [&operation_id]);
         }
         outcome

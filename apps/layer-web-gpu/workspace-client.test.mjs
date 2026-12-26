@@ -239,3 +239,49 @@ test('the reducer sees only exclusive owner locks, held or pending', async () =>
   await Promise.all(locks);
   store.close();
 });
+
+test('createWorkspaceStore commits cleaned snapshot on deterministic refusal and skips Tx 1 for select', async () => {
+  const writes = [], pendingCalls = [];
+  const indexedDB = {
+    open() {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          transaction() {
+            const tx = {
+              objectStore() {
+                return {
+                  get() { const r = {}; queueMicrotask(() => r.onsuccess?.()); return r; },
+                  put(row) { writes.push(row); },
+                  delete() {},
+                };
+              },
+              abort() { queueMicrotask(() => tx.onabort?.()); },
+            };
+            queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()));
+            return tx;
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  const refusedError = JSON.stringify({ kind: 'conflict', message: 'Stale claim' });
+  const store = createWorkspaceStore((_snap, req, pending, _now, _live, _at, compat) => {
+    pendingCalls.push({ type: JSON.parse(req).type, pending });
+    if (pending) return { response: '{"type":"done"}', snapshot: '{"pending":{"op1":{}}}', compatibility: compat ? { copies: [], remove: [], marker: 'v1' } : undefined };
+    if (JSON.parse(req).type === 'commit') return { snapshot: '{"pending":{}}', refused: refusedError };
+    return { response: '{"type":"done"}', snapshot: '{"selected":true}' };
+  }, { indexedDB });
+  await assert.rejects(store.execute('{"type":"commit","batch":{}}'), err => err === refusedError);
+  assert.ok(writes.some(row => row.id === 'database' && row.snapshot === '{"pending":{}}'));
+  await store.execute('{"type":"select","id":"ws-1","owner":{"id":"o","epoch":"1"},"fence":"1","last_used_ms":10,"keys":[]}');
+  assert.deepEqual(pendingCalls, [
+    { type: 'commit', pending: true },
+    { type: 'commit', pending: false },
+    { type: 'select', pending: false },
+  ]);
+  store.close();
+});

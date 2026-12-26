@@ -28,7 +28,7 @@ impl WorkspaceStore for TestStore {
                 "Receipt temporarily unavailable",
             ));
         }
-        let commit = matches!(&request, StoreRequest::Commit { .. } | StoreRequest::ImportPackage { .. });
+        let commit = matches!(&request, StoreRequest::Commit { .. } | StoreRequest::Select { .. } | StoreRequest::ImportPackage { .. });
         if commit && self.fail.get() {
             return Err(StoreError::new(
                 ErrorKind::FailedWrite,
@@ -329,7 +329,7 @@ fn startup_write_failure_does_not_switch_elsewhere_or_create_a_workspace() {
         m.refresh().await.unwrap();
         assert_eq!(m.items().len(), 3);
         assert_eq!(m.active_id().as_deref(), Some(DEFAULT_WORKSPACES[1].0));
-        assert!(m.has_failed_operation());
+        assert!(!m.has_failed_operation());
     });
 }
 

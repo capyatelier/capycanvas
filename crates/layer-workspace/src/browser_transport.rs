@@ -129,7 +129,10 @@ enum ReplyPayload {
 #[derive(Serialize)]
 struct DatabaseReply<'a> {
     snapshot: Option<&'a str>,
-    response: ReplyPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<ReplyPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
     compatibility: Option<snapshots::SnapshotPlan>,
 }
 
@@ -191,51 +194,52 @@ pub fn workspace_database(
         {
             cached.list = None;
         }
-        let read_only = !pending && matches!(&request,
-            StoreRequest::Editing { .. } | StoreRequest::Tools { .. } | StoreRequest::List | StoreRequest::Load { .. }
-            | StoreRequest::Item { .. } | StoreRequest::Revision { .. } | StoreRequest::Versions { .. }
-            | StoreRequest::Receipt { .. } | StoreRequest::Binding { .. }
-            | StoreRequest::Pending | StoreRequest::PendingOps | StoreRequest::Reopen | StoreRequest::Adopted
-            | StoreRequest::Switcher | StoreRequest::WorkspaceOrder);
+        let read_only = !pending && request.is_browser_read_only();
         let listing = !pending && matches!(&request, StoreRequest::List);
+        let mut refused = None;
         let response = if listing && let Some(items) = &cached.list {
-            StoreResponse::List(items.clone())
+            Some(StoreResponse::List(items.clone()))
         } else if pending {
             match request {
                 StoreRequest::Commit { batch } => {
                     cached.database.prepare_delivery(&batch)?;
-                    StoreResponse::Done
+                    Some(StoreResponse::Done)
                 }
                 StoreRequest::ApplyOp { operation_id, owner, op, now } => {
                     cached.database.prepare_op_delivery(&operation_id, &owner, &op, now)?;
-                    StoreResponse::Done
+                    Some(StoreResponse::Done)
                 }
                 _ => return Err(StoreError::invalid("Expected a workspace delivery.")),
             }
         } else if let Some(response) = protected {
-            response
+            Some(response)
         } else {
-            let (database, response) = cached.database.execute_owned_with_import(
+            match cached.database.execute_with_import(
                 request,
                 now.max(0.) as u64,
                 import_slice.as_deref(),
-            )?;
-            cached.database = database;
-            response
+            ) {
+                (_, Ok(response)) => Some(response),
+                (true, Err(error)) => {
+                    refused = Some(serde_json::to_string(&error)?);
+                    None
+                }
+                (false, Err(error)) => return Err(error),
+            }
         };
-        if listing && let StoreResponse::List(items) = &response {
+        if listing && let Some(StoreResponse::List(items)) = &response {
             cached.list = Some(items.clone());
         }
         let encoded = if read_only { None } else {
             cached.list = None;
             Some(cached.database.encoded()?)
         };
-        let payload = if decoded == Some(true) {
-            ReplyPayload::Decoded(response)
-        } else {
-            ReplyPayload::Text(serde_json::to_string(&response)?)
+        let payload = match response {
+            Some(response) if decoded == Some(true) => Some(ReplyPayload::Decoded(response)),
+            Some(response) => Some(ReplyPayload::Text(serde_json::to_string(&response)?)),
+            None => None,
         };
-        let result = serialize(&DatabaseReply { snapshot: encoded.as_deref(), response: payload, compatibility }).map_err(store_error)?;
+        let result = serialize(&DatabaseReply { snapshot: encoded.as_deref(), response: payload, refused, compatibility }).map_err(store_error)?;
         if let Some(encoded) = encoded {
             cached.bytes = encoded.len();
             cached.source = js_sys::Reflect::get(&result, &JsValue::from_str("snapshot")).map_err(store_error)?;

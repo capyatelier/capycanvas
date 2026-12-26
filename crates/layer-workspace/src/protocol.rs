@@ -422,6 +422,15 @@ pub enum StoreRequest {
         owner: Owner,
         fence: String,
     },
+    Select {
+        id: String,
+        owner: Owner,
+        fence: String,
+        #[serde(default)]
+        last_used_ms: Option<u64>,
+        #[serde(default)]
+        keys: Vec<String>,
+    },
     Commit {
         batch: CommitBatch,
     },
@@ -475,6 +484,26 @@ pub enum StoreRequest {
 impl StoreRequest {
     pub fn needs_snapshots(&self) -> bool {
         matches!(self, Self::SetAside)
+    }
+    pub(crate) fn is_browser_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Editing { .. }
+                | Self::Tools { .. }
+                | Self::List
+                | Self::Load { .. }
+                | Self::Item { .. }
+                | Self::Revision { .. }
+                | Self::Versions { .. }
+                | Self::Receipt { .. }
+                | Self::Binding { .. }
+                | Self::Pending
+                | Self::PendingOps
+                | Self::Reopen
+                | Self::Adopted
+                | Self::Switcher
+                | Self::WorkspaceOrder
+        )
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

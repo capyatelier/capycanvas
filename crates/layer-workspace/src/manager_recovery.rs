@@ -65,16 +65,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             {
                 Ok(StoreResponse::OpApplied(_)) => replayed = true,
                 Ok(_) => return Err(StoreError::invalid("Unexpected structural operation reply.")),
-                Err(error)
-                    if matches!(
-                        error.kind,
-                        ErrorKind::InvalidData
-                            | ErrorKind::Conflict
-                            | ErrorKind::NotFound
-                            | ErrorKind::NameCollision
-                            | ErrorKind::OwnedElsewhere
-                    ) =>
-                {
+                Err(error) if crate::store_rules::is_deterministic_refusal(&error.kind) => {
                     let _ = self
                         .execute(StoreRequest::DiscardPendingOp {
                             operation_id: pending.operation_id,
@@ -110,19 +101,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             if pending_save.as_ref() == Some(&batch.operation_id) {
                 continue;
             }
-            if batch.writes.is_empty()
-                && batch.bindings.is_empty()
-                && batch.pin_workspaces.is_empty()
-                && batch.editing_fields.as_ref().is_some_and(|fields| {
-                    fields.iter().all(|path| crate::store_rules::is_structural_editing_path(path))
-                })
-            {
-                if let Ok(mut cleanup) = CommitBatch::prepare(self.owner.clone(), Vec::new()) {
-                    cleanup.abandon_operations.push(batch.operation_id);
-                    let _ = self.publish(cleanup).await;
-                }
-                continue;
-            }
             if batch.owner != self.owner
                 && self.items().iter().any(|i| {
                     i.claim
@@ -139,15 +117,10 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 .await?,
                 StoreResponse::Receipt(Some(_))
             ) {
-                let _ = self
-                    .execute(StoreRequest::Acknowledge {
-                        operation_id: batch.operation_id,
-                    })
-                    .await;
                 continue;
             }
             let names: Vec<_> = self.rebuild(&batch, now).await.into_iter().map(|(source, _)| Some(source)).collect();
-            let names = if names.is_empty() && batch.editing_json.is_some() { vec![None] } else { names };
+            let names = if names.is_empty() && crate::store_rules::batch_has_non_structural_editing(&batch) { vec![None] } else { names };
             if !names.is_empty() {
                 choices.push(InterruptedChange { id: batch.operation_id, names });
             }
@@ -157,12 +130,15 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     async fn rebuild(&self, batch: &CommitBatch, now: u64) -> Vec<((String, Metadata), Entity)> {
         let mut rebuilt = Vec::new();
         for write in batch.writes.iter().filter(|write| !(write.delete || write.create && model::is_default_item(&write.id))) {
-            if let Ok(entity) = self.rebuild_write(batch, write, now).await { rebuilt.push(entity); }
+            if let Ok(Some(entity)) = self.rebuild_write(batch, write, now).await { rebuilt.push(entity); }
         }
         rebuilt
     }
-    async fn rebuild_write(&self, batch: &CommitBatch, write: &PreparedWrite, now: u64) -> Result<((String, Metadata), Entity)> {
+    async fn rebuild_write(&self, batch: &CommitBatch, write: &PreparedWrite, now: u64) -> Result<Option<((String, Metadata), Entity)>> {
         let base = if write.create { None } else { Some(self.load(&write.id).await?.entity) };
+        if !crate::store_rules::write_has_painter_work(write, base.as_ref().map(|entity| &entity.metadata)) {
+            return Ok(None);
+        }
         let stored = if base.is_none() || write.content_json.is_some() { None } else { self.item(&write.id).await.ok() };
         let component = |id: &str| batch.components.get(id).cloned().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::AnInterruptedResourceIsMissing));
         let content = match (&write.content_json, &write.layout_json, stored, &base) {
@@ -191,7 +167,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         entity.metadata.created_at_ms = now;
         entity.metadata.last_used_ms = now;
         entity.validate()?;
-        Ok((source, entity))
+        Ok(Some((source, entity)))
     }
     pub async fn recover_interrupted(
         &self,
