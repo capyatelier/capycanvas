@@ -44,6 +44,7 @@ const PALE_INK_RATIO: u64 = 50;
 const RIBBON_BAR: (u32, u32) = (32, 256);
 const LARGE_TIP_COUNT_LIMIT: usize = 4;
 const RIBBON_SPACING: f32 = 0.02;
+const CONTINUOUS_PLOT_RATE_HZ: f32 = 100.0;
 const SHORTEST_STRIP: f64 = 0.25;
 const STRAIGHT_RESPONSE: [(f32, f32); 2] = [(0.0, 0.0), (1.0, 1.0)];
 
@@ -780,6 +781,9 @@ pub fn read_sut(
         settings.insert("size".into(), brush_size);
         for (column, key) in [("opacity", "opacity"), ("brushflow", "flow")] {
             if let Some(share) = percent(column, 0.0) { settings.insert(key.into(), share); }
+        }
+        if num("brushcontinuousplot") == Some(1.0) {
+            settings.insert("timed_emission".into(), CONTINUOUS_PLOT_RATE_HZ);
         }
         if num("compositemode") == Some(2.0) && num("brushusewatercolor") == Some(0.0) && num("brushusewatercolor2").is_none_or(|v| v == 0.0) {
             settings.insert("blend_mode".into(), BrushBlendMode::Multiply as u8 as f32);

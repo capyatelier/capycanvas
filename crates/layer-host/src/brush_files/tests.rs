@@ -4676,6 +4676,67 @@ fn clip_studio_tilt_runs_over_ninety_degrees_with_maximum_curves_and_targets() {
     assert!(!tex_whole.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainDepth && m.sensor == layer_core::BrushSensor::TiltMagnitude));
 }
 
+#[test]
+fn clip_studio_continuous_plot_emits_at_rest_except_on_tapered_brushes() {
+    let pressure_size = SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]));
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["On", "Off", "Missing", "Tapered"].iter().enumerate().map(|(i, n)| vec![SqlValue::Text((*n).into()), SqlValue::Int(i as i64 + 1)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushContinuousPlot INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushSizeEffector BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(50.0), SqlValue::Int(1), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Real(0.0), SqlValue::Null],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), SqlValue::Real(50.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Real(0.0), SqlValue::Null],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Real(50.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Real(0.0), SqlValue::Null],
+                vec![SqlValue::Int(4), SqlValue::Real(40.0), SqlValue::Real(50.0), SqlValue::Int(1), SqlValue::Int(1), SqlValue::Int(0), SqlValue::Real(20.0), pressure_size],
+            ],
+        ),
+    ]);
+    let read = read_sut(&db, "rest.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let compiled = |idx: usize| -> layer_core::BrushSnapshot {
+        let packed = &read.imported.pack.brushes[idx];
+        let raw = packed.recipe.read(&packed.name).unwrap();
+        let written = layer_core::recipe::write(&raw);
+        let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("continuous plot recipe did not validate: {written}");
+        };
+        layer_core::recipe::compile(&reopened, &|_, _| None).unwrap().brush
+    };
+    let [on, off, missing, tapered] = [0, 1, 2, 3].map(compiled);
+    assert_eq!((on.path.continuous_rate_hz, off.path.continuous_rate_hz, missing.path.continuous_rate_hz, tapered.path.continuous_rate_hz), (100.0, 0.0, 0.0, 100.0));
+    assert_eq!(tapered.taper.mode, TaperMode::Fixed);
+
+    let hold_stamps = |brush: &layer_core::BrushSnapshot, hold_micros: u32| -> usize {
+        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        let points: Vec<layer_core::StrokePoint> = [0, hold_micros].into_iter().map(|elapsed_micros| layer_core::StrokePoint {
+            position: layer_core::Point { x: 64.0, y: 64.0 },
+            pressure: 1.0,
+            tilt: [0.0; 2],
+            twist: 0.0,
+            elapsed_micros,
+        }).collect();
+        let stroke = layer_core::Stroke::new(
+            layer_core::StrokeId(1),
+            layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            points.clone(),
+        ).unwrap();
+        generator.reset_for_replay(&stroke);
+        let mut dabs = Vec::new();
+        for pt in points {
+            generator.append(pt, brush, &mut dabs);
+        }
+        dabs.len()
+    };
+
+    assert_eq!(hold_stamps(&on, 60_000), 1);
+    assert_eq!(hold_stamps(&on, 1_000_000), 91);
+    assert_eq!(hold_stamps(&off, 1_000_000), 1);
+    assert_eq!(hold_stamps(&missing, 1_000_000), 1);
+    assert_eq!(hold_stamps(&tapered, 1_000_000), 1);
+}
+
 fn distinct_tables(set: &layer_core::CompiledCurveSet) -> usize {
     use layer_core::ResponseChannel::*;
     const ALL: [layer_core::ResponseChannel; layer_core::ResponseChannel::COUNT] = [
