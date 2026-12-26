@@ -755,3 +755,24 @@ fn unselected_row_context_menu_targets_only_that_row() {
     s.dispatch(UiAction::LayerContextMenu { request: 8, target: stale }).unwrap();
     assert!(s.layer_context_receipt.is_none());
 }
+
+#[test]
+fn row_context_menu_offers_what_the_clicked_row_allows() {
+    fn find<'a>(sections: &'a [Vec<ContextMenuItem>], label: &str) -> Option<&'a ContextMenuItem> {
+        sections.iter().flatten().find_map(|item| if item.label == label { Some(item) } else { find(&item.sections, label) })
+    }
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::SelectAll);
+    let locked = s.state.layer_tools.editing_layer.as_ref().unwrap().id;
+    let open = s.state.layers.iter().find(|l| l.id != locked && l.can_rename && l.paper.is_none()).unwrap().id;
+    s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: locked, value: true } }).unwrap();
+    let document_epoch = s.state.document_file.epoch;
+    for (request, layer, allowed) in [(1, open, true), (2, locked, false), (3, open, true)] {
+        let change = s.dispatch(UiAction::LayerContextMenu { request, target: crate::LayerContextTarget { document_epoch, layer, mask: false } }).unwrap();
+        assert_ne!(change.regions & regions::COMMANDS, 0);
+        let menu = &s.layer_context_receipt.as_ref().unwrap().menu;
+        let cut = CommandId::CutSelectionToLayer.localized_label(s.localization());
+        assert_eq!(find(&menu.sections, &cut).unwrap().enabled, allowed, "request {request}");
+    }
+}

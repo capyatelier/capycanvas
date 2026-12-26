@@ -4976,9 +4976,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.require_idle()?;
                     self.layer_action(LayerAction::Context { id: target.layer, mask: target.mask })?;
                     self.refresh_document();
+                    let commands = if self.refresh_commands() { COMMANDS } else { 0 };
                     let menu = self.layer_menu(target.layer, target.mask)?;
                     self.layer_context_receipt = Some(std::sync::Arc::new(crate::LayerContextReceipt { request, document_revision: self.engine.document().revision, target, menu }));
-                    (DOCUMENT | BRUSH, true)
+                    (DOCUMENT | BRUSH | commands, true)
                 }
             }
             UiAction::LayerGesture { document_epoch, document_revision, surface, gesture } => {
