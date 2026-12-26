@@ -170,6 +170,13 @@ impl LayerCache {
         self.root = object.clone();
     }
     fn order(&self, item: &Item) -> u64 { u64::from(self.chunks.get(&item.chunk).copied().unwrap_or(0)) << 32 | u64::from(item.index) }
+    fn top_order(&self, items: &VectorItems) -> Option<u64> {
+        let moving = match items { VectorItems::Below(moving) | VectorItems::Above(moving) => moving, _ => return None };
+        moving.0.iter().filter_map(|id| self.ids.get(id)).filter_map(|&slot| {
+            let item = self.items[slot as usize].as_ref().unwrap();
+            (!item.path.hidden).then(|| self.order(item))
+        }).min()
+    }
 }
 
 pub(super) fn coalesce(rects: Vec<PixelRect>) -> Vec<PixelRect> {
@@ -376,6 +383,54 @@ impl Eq for Moving {}
 impl PartialOrd for Moving { fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) } }
 impl Ord for Moving { fn cmp(&self, other: &Self) -> std::cmp::Ordering { Arc::as_ptr(&self.0).cmp(&Arc::as_ptr(&other.0)) } }
 impl std::hash::Hash for Moving { fn hash<H: std::hash::Hasher>(&self, state: &mut H) { Arc::as_ptr(&self.0).hash(state) } }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum VectorItems {
+    All,
+    Without(Moving),
+    Below(Moving),
+    Above(Moving),
+}
+impl VectorItems {
+    pub(crate) fn moving(&self) -> Option<&Moving> {
+        match self { Self::All => None, Self::Without(moving) | Self::Below(moving) | Self::Above(moving) => Some(moving) }
+    }
+    pub(crate) fn tag(&self) -> Option<u8> {
+        match self { Self::Below(_) => Some(1), Self::Above(_) => Some(2), _ => None }
+    }
+    pub(crate) fn top_position(&self, object: &VectorObject) -> Option<layer_core::authored::vector::Position> {
+        match self { Self::Below(moving) | Self::Above(moving) => top_position(object, &moving.0), _ => None }
+    }
+    pub(crate) fn draws<O: Ord>(&self, id: ItemId, order: O, top: Option<O>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Without(moving) => !moving.0.contains(&id),
+            Self::Below(moving) => !moving.0.contains(&id) && top.is_none_or(|top| order >= top),
+            Self::Above(_) => top.is_some_and(|top| order < top),
+        }
+    }
+}
+pub(crate) fn top_position(object: &VectorObject, moving: &BTreeSet<ItemId>) -> Option<layer_core::authored::vector::Position> {
+    if moving.is_empty() { return None; }
+    if moving.len().saturating_mul(object.chunks().len()) <= object.record_count() {
+        moving.iter().filter_map(|&id| {
+            let pos = object.find(id)?;
+            object.record(pos)?.path().filter(|path| !path.hidden).map(|_| pos)
+        }).min()
+    } else {
+        object.chunks().iter().enumerate().find_map(|(chunk, records)| {
+            records.records().iter().enumerate()
+                .find(|(_, record)| record.path().is_some_and(|path| !path.hidden && moving.contains(&path.id)))
+                .map(|(index, _)| layer_core::authored::vector::Position { chunk: chunk as u32, index: index as u32 })
+        })
+    }
+}
+pub(crate) fn has_above(object: &VectorObject, moving: &BTreeSet<ItemId>) -> bool {
+    let Some(top) = top_position(object, moving) else { return false };
+    object.chunks().iter().enumerate().take(top.chunk as usize + 1).any(|(chunk, records)| {
+        let end = if chunk == top.chunk as usize { top.index as usize } else { records.records().len() };
+        records.records()[..end].iter().filter_map(Record::path).any(|path| !path.hidden)
+    })
+}
 /// The paths a motion draws instead of the moving ones, compared by identity.
 #[derive(Clone, Debug)]
 pub(crate) struct Replaced(pub Option<Arc<[PathItem]>>);
@@ -393,7 +448,7 @@ impl Scene {
     pub(super) fn vector_tile(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, owner: OccurrenceHandle, coordinate: [u32; 2]) -> Result<usize, GpuRasterError> {
         let origin = coordinate.map(|v| i64::from(v * PAGE_SIZE));
         let preview = r.vector_preview.as_ref().filter(|p| self.object_display && p.owner == owner).map(|p| p.paths.clone());
-        let batch = self.vectors.batch_with(packet.scene, owner, None, origin, 0, [PAGE_SIZE; 2], packet.document_extent, Self::vector_palette(r, packet), preview.as_ref(), false);
+        let batch = self.vectors.batch_with(packet.scene, owner, &VectorItems::All, origin, 0, [PAGE_SIZE; 2], packet.document_extent, Self::vector_palette(r, packet), preview.as_ref(), false);
         let output = self.alloc(r, wgpu::Color::TRANSPARENT)?;
         if batch.tile_count() > 0 { self.jobs.push(Job::Vector(Box::new(VectorJob { batch, output: self.pool[output].view.clone() }))); }
         Ok(output)
@@ -402,7 +457,7 @@ impl Scene {
         encoder: &mut crate::submission::CommandEncoder) -> Result<(wgpu::Texture, wgpu::TextureView), GpuRasterError> {
         let target = create_color_target(&r.device, [PAGE_SIZE; 2], "vector layer thumbnail");
         r.encode_clear(encoder, &target.1, "vector layer thumbnail");
-        let batch = self.vectors.batch_with(packet.scene, owner, None, [0, 0], grid.level, grid.size, packet.document_extent, (r.device.working_space(), layer_core::BlendSpace::Linear), None, false);
+        let batch = self.vectors.batch_with(packet.scene, owner, &VectorItems::All, [0, 0], grid.level, grid.size, packet.document_extent, (r.device.working_space(), layer_core::BlendSpace::Linear), None, false);
         if batch.tile_count() > 0 { self.vectors.encode(r, encoder, &VectorJob { batch, output: target.1.clone() })?; }
         Ok(target)
     }
@@ -593,7 +648,7 @@ impl Vectors {
                 self.waiting.push(waiting);
                 continue;
             }
-            let Some((handle, slots, offset)) = self.window_slots(scene, waiting, palette, None) else { continue };
+            let Some((handle, slots, offset)) = self.window_slots(scene, waiting, palette, &VectorItems::All) else { continue };
             let window_tiles = window_tile_bounds(waiting.origin, waiting.level, waiting.size, waiting.extent);
             if self.entries(handle, slots, offset, waiting.level, window_tiles, waiting.extent, true).1 {
                 self.deferred = true;
@@ -601,7 +656,7 @@ impl Vectors {
             }
         }
     }
-    fn window_slots(&mut self, scene: SceneView<'_>, at: Waiting, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), excluded: Option<&BTreeSet<ItemId>>) -> Option<(VectorHandle, Vec<u32>, [f64; 2])> {
+    fn window_slots(&mut self, scene: SceneView<'_>, at: Waiting, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), items: &VectorItems) -> Option<(VectorHandle, Vec<u32>, [f64; 2])> {
         let handle = scene.vector_handle(at.owner)?;
         let object = scene.vector(handle)?;
         let offset = scene.occurrence_offset64(at.owner);
@@ -612,6 +667,7 @@ impl Vectors {
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let layer = self.layers.entry(handle).or_default();
         layer.update(object, palette, pool);
+        let top = layer.top_order(items);
         let x0 = (at.origin[0] - offset[0].floor() as i64) as f64;
         let y0 = (at.origin[1] - offset[1].floor() as i64) as f64;
         let window = [x0, y0, x0 + f64::from(at.size[0]) * side, y0 + f64::from(at.size[1]) * side];
@@ -619,19 +675,20 @@ impl Vectors {
         let mut slots = Vec::new();
         for y in cy0..cy1 { for x in cx0..cx1 {
             for slot in layer.grid.get(&[x, y]).into_iter().flatten() {
+                let order = layer.order(layer.items[*slot as usize].as_ref().unwrap());
                 let item = layer.items[*slot as usize].as_mut().unwrap();
                 if item.seen == stamp { continue; }
                 item.seen = stamp;
                 let b = item.bounds;
-                if excluded.is_some_and(|excluded| excluded.contains(&item.path.id)) || b[2] < window[0] - pad || b[0] > window[2] + pad || b[3] < window[1] - pad || b[1] > window[3] + pad { continue; }
+                if !items.draws(item.path.id, order, top) || b[2] < window[0] - pad || b[0] > window[2] + pad || b[3] < window[1] - pad || b[1] > window[3] + pad { continue; }
                 slots.push(*slot);
             }
         }}
         Some((handle, slots, offset))
     }
-    #[expect(clippy::too_many_arguments, reason = "A window names its layer, placement, level, extent and color domain")]
-    pub fn window_ready(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> bool {
-        let Some((handle, slots, offset)) = self.window_slots(scene, Waiting { owner, origin, level, size, extent }, palette, None) else { return true };
+    #[expect(clippy::too_many_arguments, reason = "A window names its layer, items, placement, level, extent and color domain")]
+    pub fn window_ready(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &VectorItems, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> bool {
+        let Some((handle, slots, offset)) = self.window_slots(scene, Waiting { owner, origin, level, size, extent }, palette, items) else { return true };
         let window_tiles = window_tile_bounds(origin, level, size, extent);
         self.derive_within_deadline(handle, slots, offset, level, window_tiles, extent)
     }
@@ -657,18 +714,19 @@ impl Vectors {
             max: [(x1 + offset[0]).ceil() as i64 + 16, (y1 + offset[1]).ceil() as i64 + 16],
         })
     }
-    #[expect(clippy::too_many_arguments, reason = "A window names its layer, the paths it leaves out, placement, level, extent and color domain")]
-    pub fn batch(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, excluded: Option<&BTreeSet<ItemId>>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
-        self.batch_with(scene, owner, excluded, origin, level, size, extent, palette, None, true)
+    #[expect(clippy::too_many_arguments, reason = "A window names its layer, drawn items, placement, level, extent and color domain")]
+    pub fn batch(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &VectorItems, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
+        self.batch_with(scene, owner, items, origin, level, size, extent, palette, None, true)
     }
-    #[expect(clippy::too_many_arguments, reason = "A window names its layer, the paths it leaves out, placement, level, extent and color domain")]
-    pub fn repaint_batch(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, excluded: Option<&BTreeSet<ItemId>>, leaving: Option<&BTreeSet<ItemId>>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Option<Batch> {
+    #[expect(clippy::too_many_arguments, reason = "A window names its layer, drawn items, placement, level, extent and color domain")]
+    pub fn repaint_batch(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &VectorItems, from_all: bool, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Option<Batch> {
         let handle = scene.vector_handle(owner)?;
         let object = scene.vector(handle)?;
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let layer = self.layers.get_mut(&handle)?;
         layer.update(object, palette, pool);
-        if leaving.is_none() { layer.change.damage()?; }
+        if !from_all { layer.change.damage()?; }
+        let top = layer.top_order(items);
         let offset = scene.occurrence_offset64(owner);
         let side = f64::from(display_mips::doc_per_texel(level));
         let scale = display_mips::texels_per_doc(level);
@@ -684,8 +742,28 @@ impl Vectors {
         let mut mask = vec![false; columns * rows];
         let integer_offset = offset.map(|v| v as i64);
         let window = [0, 1].map(|i| (origin[i] as f64 - offset[i], origin[i] as f64 - offset[i] + f64::from(size[i]) * side));
+        let [cx0, cy0, cx1, cy1] = cells([window[0].0 - pad, window[1].0 - pad, window[0].1 + pad, window[1].1 + pad]);
         let inside = |b: [f64; 4]| b[2] >= window[0].0 - pad && b[0] <= window[0].1 + pad && b[3] >= window[1].0 - pad && b[1] <= window[1].1 + pad;
-        let LayerCache { items, ids, change, derived_bytes, derived_paths, .. } = layer;
+        let leaving_slots = if from_all {
+            self.stamp += 1;
+            let stamp = self.stamp;
+            let layer = self.layers.get_mut(&handle)?;
+            let mut leaving = Vec::new();
+            for y in cy0..cy1 { for x in cx0..cx1 {
+                for slot in layer.grid.get(&[x, y]).into_iter().flatten() {
+                    let order = layer.order(layer.items[*slot as usize].as_ref().unwrap());
+                    let item = layer.items[*slot as usize].as_mut().unwrap();
+                    if item.seen == stamp { continue; }
+                    item.seen = stamp;
+                    if !item.path.hidden && !items.draws(item.path.id, order, top) && inside(item.bounds) { leaving.push(*slot); }
+                }
+            }}
+            leaving
+        } else {
+            Vec::new()
+        };
+        let layer = self.layers.get_mut(&handle)?;
+        let LayerCache { items: layer_items, change, derived_bytes, derived_paths, .. } = layer;
         let mut mark = |item: &mut Item| if inside(item.bounds) {
             for_item_chunks(item.bounds, offset, level, scale, window_tiles, doc, |chunk, clip| {
                 let frame = Frame { scale, origin: offset, clip };
@@ -694,12 +772,11 @@ impl Vectors {
                 true
             });
         };
-        match leaving {
-            Some(leaving) => for id in leaving { if let Some(item) = ids.get(id).and_then(|slot| items[*slot as usize].as_mut()) { mark(item); } },
-            None => {
-                for item in change.removed.iter_mut() { mark(item); }
-                for slot in &change.touched { if let Some(item) = items[*slot as usize].as_mut() { mark(item); } }
-            }
+        if from_all {
+            for slot in leaving_slots { if let Some(item) = layer_items[slot as usize].as_mut() { mark(item); } }
+        } else {
+            for item in change.removed.iter_mut() { mark(item); }
+            for slot in &change.touched { if let Some(item) = layer_items[*slot as usize].as_mut() { mark(item); } }
         }
         if mask.iter().filter(|m| **m).count() * 2 > mask.len() { return None; }
         let mut covered = vec![0u32; (columns + 1) * (rows + 1)];
@@ -716,14 +793,14 @@ impl Vectors {
         self.stamp += 1;
         let stamp = self.stamp;
         let layer = self.layers.get_mut(&handle)?;
-        let [cx0, cy0, cx1, cy1] = cells([window[0].0 - pad, window[1].0 - pad, window[0].1 + pad, window[1].1 + pad]);
         let mut slots = Vec::new();
         for y in cy0..cy1 { for x in cx0..cx1 {
             for slot in layer.grid.get(&[x, y]).into_iter().flatten() {
+                let order = layer.order(layer.items[*slot as usize].as_ref().unwrap());
                 let item = layer.items[*slot as usize].as_mut().unwrap();
                 if item.seen == stamp { continue; }
                 item.seen = stamp;
-                if excluded.is_none_or(|excluded| !excluded.contains(&item.path.id)) && masked(item.bounds) { slots.push(*slot); }
+                if items.draws(item.path.id, order, top) && masked(item.bounds) { slots.push(*slot); }
             }
         }}
         let (entries, _) = self.entries(handle, slots, offset, level, window_tiles, extent, false);
@@ -791,11 +868,11 @@ impl Vectors {
         }
         (entries, skipped)
     }
-    #[expect(clippy::too_many_arguments, reason = "A window names its layer, the paths it leaves out, placement, level, extent, color domain and provisional path")]
-    fn batch_with(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, excluded: Option<&BTreeSet<ItemId>>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), preview: Option<&Arc<[PathItem]>>, display: bool) -> Batch {
+    #[expect(clippy::too_many_arguments, reason = "A window names its layer, drawn items, placement, level, extent, color domain and provisional path")]
+    fn batch_with(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &VectorItems, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), preview: Option<&Arc<[PathItem]>>, display: bool) -> Batch {
         let mut batch = Batch::default();
         let at = Waiting { owner, origin, level, size, extent };
-        let Some((handle, slots, offset)) = self.window_slots(scene, at, palette, excluded) else { return batch };
+        let Some((handle, slots, offset)) = self.window_slots(scene, at, palette, items) else { return batch };
         let level_origin = origin.map(|v| display_mips::doc_to_texel_i64(v, level));
         let window_tiles = window_tile_bounds(origin, level, size, extent);
         let (mut entries, skipped) = self.entries(handle, slots, offset, level, window_tiles, extent, display);

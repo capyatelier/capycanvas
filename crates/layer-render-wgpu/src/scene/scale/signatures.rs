@@ -580,15 +580,27 @@ impl Prepared {
                 let keys=if global {content.keys().to_vec()}else {content.query_at(region,input_level)};
                 for key in keys {name.add(&(key.handle,key.affine,key.nearest));inputs.push(scene.object(key.handle).ok_or(GpuRasterError::StaleExpression)?.image.content_version());}
             },
-            E::Vector {owner,offset,moving}=>{
+            E::Vector {owner,offset,items}=>{
                 #[cfg(test)] crate::test_support::PassCounts {vector_names:1,..Default::default()}.record();
-                use layer_core::authored::vector::{Record,overlaps};
+                use crate::scene::vectors::VectorItems;
+                use layer_core::authored::vector::{Position,overlaps};
                 let reach=vector_reach(region,*offset,level,global);
-                let chunks:Vec<_>=scene.vector_layer(*owner).ok_or(GpuRasterError::StaleExpression)?.chunks_reaching(reach).collect();
-                name.add(&(3,owner,offset,scene.visible(*owner)));inputs.extend(chunks.iter().map(|chunk|chunk.content_version()));
-                let excluded:Vec<_>=moving.iter().flat_map(|moving|chunks.iter().flat_map(|chunk|chunk.records()).filter_map(Record::path)
-                    .filter(|path|!path.hidden && moving.0.contains(&path.id) && overlaps(path.bounds(),reach)).map(|path|path.id)).collect();
-                if !excluded.is_empty() {inputs.push(ContentVersion::derive(recipe(&excluded),&[]));}
+                let object=scene.vector_layer(*owner).ok_or(GpuRasterError::StaleExpression)?;
+                let chunks:Vec<_>=object.chunks().iter().enumerate()
+                    .filter(|(_,chunk)|chunk.summary().bounds.is_some_and(|bounds|overlaps(bounds,reach))).collect();
+                name.add(&(3,owner,offset,scene.visible(*owner)));inputs.extend(chunks.iter().map(|(_,chunk)|chunk.content_version()));
+                if !matches!(items,VectorItems::All) {
+                    let top=items.top_position(object);
+                    let excluded:Vec<_>=chunks.iter().flat_map(|&(c,chunk)|chunk.records().iter().enumerate().filter_map(move|(i,r)| {
+                        let path=r.path()?;
+                        let pos=Position {chunk:c as u32,index:i as u32};
+                        (!path.hidden && !items.draws(path.id,pos,top) && overlaps(path.bounds(),reach)).then_some(path.id)
+                    })).collect();
+                    if !excluded.is_empty() {
+                        if let Some(tag)=items.tag() {name.add(&tag);}
+                        inputs.push(ContentVersion::derive(recipe(&excluded),&[]));
+                    }
+                }
             },
             E::VectorPreview {owner}=>{name.add(&(4,owner,scene.visible(*owner)));inputs.push(s.vector_preview.as_ref().filter(|(preview,_)|preview.owner==*owner).map_or_else(||ContentVersion::derive(0,&[]),|(_,version)|version.clone()));},
             E::VectorMotion {owner}=>{name.add(&(5,owner,scene.visible(*owner)));if let Some((_,version))=s.vector_motion.as_ref().filter(|(motion,_)|motion.owner==*owner) {inputs.push(version.clone());inputs.push(scene.vector_layer(*owner).ok_or(GpuRasterError::StaleExpression)?.content_version());}},
@@ -654,6 +666,12 @@ impl Prepared {
             E::Opacity {input,opacity}=>{name.add(&(6,opacity));child(input,&mut inputs)?;},
             E::Combine {blend:0,flags:0,..}=>{
                 let mut operands=Vec::new();over_operands(node,&mut operands);
+                let below:Vec<_>=operands.iter().filter_map(|operand|match operand.as_ref() {
+                    E::Vector {owner,items:crate::scene::vectors::VectorItems::Below(_),..}=>Some(*owner),_=>None,
+                }).collect();
+                if !below.is_empty() {
+                    operands.retain(|operand|!matches!(operand.as_ref(),E::Vector {owner,items:crate::scene::vectors::VectorItems::Above(_),..} if below.contains(owner)));
+                }
                 if let [operand]=operands[..] {let entry=input(operand)?;self.authored.lock().unwrap().insert(key,entry.clone());return Ok(entry);}
                 name.add(&(7,0u32,0u32));for operand in operands {child(operand,&mut inputs)?;}
             },
@@ -1311,9 +1329,9 @@ pub(super) mod tests {
         let (owner,edit)=editor.document().create_vector_layer_edit("Vector",object,None,0).unwrap();
         editor.perform(edit).unwrap();
         let document=editor.document();let items:Arc<std::collections::BTreeSet<ItemId>>=Arc::new([ItemId(1)].into());
-        let node=Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving:Some(crate::scene::vectors::Moving(items.clone()))});
+        let node=Arc::new(graph::Expression::Vector {owner,offset:[0;2],items:crate::scene::vectors::VectorItems::Without(crate::scene::vectors::Moving(items.clone()))});
         let selected=version(&prepared(document),&node);
-        let whole=Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving:None});
+        let whole=Arc::new(graph::Expression::Vector {owner,offset:[0;2],items:crate::scene::vectors::VectorItems::All});
         assert_eq!(selected.matches(&version(&prepared(document),&whole)),Some(false));
         for offset in [5.,-12.] {
             let motion=layer_render::VectorMotion {owner,items:items.clone(),transform:Affine64([1.,0.,0.,1.,offset,0.])};
@@ -1332,11 +1350,11 @@ pub(super) mod tests {
         });
         let items:Arc<std::collections::BTreeSet<ItemId>>=Arc::new([ItemId(1)].into());
         let over=|front:graph::Node,back:graph::Node|->graph::Node {Arc::new(graph::Expression::Combine {front,back,blend:0,flags:0})};
-        let layer=|owner,moving:Option<crate::scene::vectors::Moving>|over(Arc::new(graph::Expression::VectorPreview {owner}),
-            over(Arc::new(graph::Expression::VectorMotion {owner}),Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving})));
+        let layer=|owner,items:crate::scene::vectors::VectorItems|over(Arc::new(graph::Expression::VectorPreview {owner}),
+            over(Arc::new(graph::Expression::VectorMotion {owner}),Arc::new(graph::Expression::Vector {owner,offset:[0;2],items})));
         let clear=||Arc::new(graph::Expression::Color([0;4]));
-        let whole=over(layer(top,None),over(layer(middle,None),layer(bottom,None)));
-        let split=over(over(over(layer(top,None),layer(middle,None)),clear()),over(layer(bottom,Some(crate::scene::vectors::Moving(items.clone()))),clear()));
+        let whole=over(layer(top,crate::scene::vectors::VectorItems::All),over(layer(middle,crate::scene::vectors::VectorItems::All),layer(bottom,crate::scene::vectors::VectorItems::All)));
+        let split=over(over(over(layer(top,crate::scene::vectors::VectorItems::All),layer(middle,crate::scene::vectors::VectorItems::All)),clear()),over(layer(bottom,crate::scene::vectors::VectorItems::Without(crate::scene::vectors::Moving(items.clone()))),clear()));
         let document=editor.document();let still=prepared(document).authored_revision(&whole).unwrap();
         let posed=Prepared::from_scene(packet(document.scene(),document.composition().size),Declared {
             vector_motion:Some(layer_render::VectorMotion {owner:bottom,items,transform:Affine64([1.,0.,0.,1.,12.,-5.])}),
@@ -1357,8 +1375,8 @@ pub(super) mod tests {
         (editor,owner)
     }
     fn vector_node(owner:OccurrenceHandle,moving:Option<u64>)->graph::Node {
-        use crate::scene::vectors::Moving;
-        Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving:moving.map(|id|Moving(Arc::new([layer_core::authored::vector::ItemId(id)].into())))})
+        use crate::scene::vectors::{Moving,VectorItems};
+        Arc::new(graph::Expression::Vector {owner,offset:[0;2],items:moving.map_or(VectorItems::All,|id|VectorItems::Without(Moving(Arc::new([layer_core::authored::vector::ItemId(id)].into()))))})
     }
     fn page_name(document:&Document,node:&graph::Node,region:PixelRect)->ContentVersion {prepared(document).expected(node,region.into(),0,0).unwrap()}
     fn sides()->[PixelRect;2] {[PixelRect::new(0,0,256,256),PixelRect::new(768,0,1024,256)]}
@@ -1396,6 +1414,46 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn overlapping_vector_halves_have_distinct_names_and_versions() {
+        use crate::scene::vectors::{Moving,VectorItems};
+        use layer_core::authored::vector::*;
+        let line=|id:u64,y:f64|Record::Path(PathItem::new(ItemId(id),Arc::new(PathGeometry::new(vec![Subpath::new(&[[20.,y],[80.,y+10.]].map(Anchor::corner),false)]).unwrap()),Arc::new(Style::default())));
+        let mut editor=layer_core::Editor::new(document().0);
+        let (owner,edit)=editor.document().create_vector_layer_edit("Vector",VectorObject::from_records(vec![line(1,10.),line(2,20.),line(3,30.)]),None,0).unwrap();
+        editor.perform(edit).unwrap();
+        let cell=PixelRect::new(0,0,256,256);
+        let moving=|id:u64|Moving(Arc::new([ItemId(id)].into()));
+        let node=|items:VectorItems|Arc::new(graph::Expression::Vector {owner,offset:[0;2],items});
+        let m=moving(2);
+        let [all,without,below,above]=[VectorItems::All,VectorItems::Without(m.clone()),VectorItems::Below(m.clone()),VectorItems::Above(m)].map(&node);
+        let versions=[&all,&without,&below,&above].map(|n|page_name(editor.document(),n,cell));
+        for i in 0..4 {
+            for j in (i+1)..4 {
+                assert!([&all,&without,&below,&above][i] != [&all,&without,&below,&above][j]);
+                assert_eq!(versions[i].matches(&versions[j]),Some(false));
+            }
+        }
+        let over=|front:graph::Node,back:graph::Node|->graph::Node {Arc::new(graph::Expression::Combine {front,back,blend:0,flags:0})};
+        let motion=Arc::new(graph::Expression::VectorMotion {owner});
+        assert_eq!(prepared(editor.document()).authored_revision(&over(above.clone(),over(motion.clone(),below.clone()))).unwrap(),
+            prepared(editor.document()).authored_revision(&over(motion,all)).unwrap());
+        let more_above=node(VectorItems::Above(moving(3)));
+        let fewer_above=node(VectorItems::Above(moving(1)));
+        assert_eq!(versions[3].matches(&page_name(editor.document(),&more_above,cell)),Some(false));
+        assert_eq!(versions[3].matches(&page_name(editor.document(),&fewer_above,cell)),Some(false));
+        let object=editor.document().scene().vector_layer(owner).unwrap().clone();
+        let pos=object.find(ItemId(1)).unwrap();
+        editor.perform(editor.document().vector_object_edit(owner,object.replace([(pos,Some(line(1,15.)))])).unwrap()).unwrap();
+        let after_edit=page_name(editor.document(),&above,cell);
+        assert_eq!(versions[3].matches(&after_edit),Some(false));
+        let object=editor.document().scene().vector_layer(owner).unwrap().clone();
+        let Some(Record::Path(path))=object.record(pos).cloned() else {unreachable!()};
+        editor.perform(editor.document().vector_object_edit(owner,object.replace([(pos,Some(Record::Path(PathItem {hidden:true,..path})))])).unwrap()).unwrap();
+        let after_hide=page_name(editor.document(),&above,cell);
+        assert_eq!(after_edit.matches(&after_hide),Some(false));
+    }
+
+    #[test]
     fn vector_object_parameters_and_visibility_are_authored_inputs() {
         use layer_core::authored::vector::*;
         let (mut document,_)=document();let extent=document.composition().size;let path=path();
@@ -1403,7 +1461,7 @@ pub(super) mod tests {
         let owner=document.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Vector(vector),"Vector")).unwrap();
         document.artwork.stacks.get_mut(document.composition().result).unwrap().entries.push(owner);
         document=Document::from_artwork(document.artwork.clone()).unwrap();
-        let node=Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving:None});let before=version(&prepared(&document),&node);
+        let node=Arc::new(graph::Expression::Vector {owner,offset:[0;2],items:crate::scene::vectors::VectorItems::All});let before=version(&prepared(&document),&node);
         let mut hidden=path.clone();hidden.hidden=true;
         *document.artwork.vectors.get_mut(vector).unwrap()=VectorObject::from_records(vec![Record::Path(hidden)]);
         assert_eq!(before.matches(&version(&prepared(&document),&node)),Some(false));

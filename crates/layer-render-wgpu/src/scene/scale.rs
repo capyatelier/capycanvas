@@ -1145,7 +1145,6 @@ impl Cache {
         })
     }
     fn prepared_regions(&mut self, scene: &Scene, packet: FramePacket<'_>, destination: &Destination<'_>, budget: &WorkBudget) -> (Vec<PixelRect>, bool) {
-        if matches!(destination, Destination::View|Destination::Overview(..)) { self.preparing.clear(); }
         let (Destination::View|Destination::Overview(..), Some(halves), Some((_, _, bounds))) = (destination, &self.graph.prepared, &scene.scale_sources.prepared) else { return (Vec::new(), false) };
         let region = bounds.turning_reach().expand(2).in_frame(packet.document_extent).intersect(self.plan.bounds);
         let [bx,by,bw,bh]=display_mips::texel_rect(region,self.plan.level);
@@ -1157,6 +1156,27 @@ impl Cache {
         let pages=nearest_pages(bounds,view,limit+1,std::iter::empty(),missing);
         let more=pages.len()>limit;
         (pages.into_iter().take(limit).map(|coordinate|pages::bounds(coordinate,self.plan.level,self.plan.extent)).collect(),more)
+    }
+    fn ensure_motion_above(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>,
+        encoder: &mut submission::CommandEncoder, retained: u64, budget: &mut WorkBudget,
+    ) -> Result<(), GpuRasterError> {
+        let Some(above) = self.graph.motion.as_ref().map(|[above, _]| above.clone()).filter(|above| !graph::Expression::is_clear(above)) else { return Ok(()); };
+        let Some(region) = r.vector_motion_region(packet.document_extent)
+            .map(|region| paint_transform::aligned(region, display_mips::doc_align(self.plan.level), self.plan.extent).intersect(self.plan.bounds))
+            .filter(|region| !region.is_empty()) else { return Ok(()); };
+        let missing: Vec<_> = pages::coordinates(region, self.plan.level)
+            .map(|coordinate| pages::bounds(coordinate, self.plan.level, self.plan.extent))
+            .filter(|bounds| !self.branch_ready(&above, *bounds, Class::Visible))
+            .collect();
+        if missing.is_empty() { return Ok(()); }
+        let mut ready = ReadyUnits::default();
+        let built = self.half_units(scene, r, packet, encoder, retained, budget, missing, std::slice::from_ref(&above), Class::Visible, Some(crate::frame_demand::Allowance::Fresh), &mut ready)?;
+        self.encode_ready_units(scene, r, encoder, &mut ready)?;
+        for ReadyUnit { handle, .. } in ready.units { self.pages.lock().unwrap().publish_inputs(&handle); }
+        self.preparing.extend(built.deferred.then(crate::frame_demand::UnitWait::default));
+        self.preparing.extend(built.blocks.into_iter().map(|(_, wait)| wait.unwrap_or_default()));
+        self.preparing.extend(built.refusals.into_iter().map(|(_, refusal, allowance)| crate::frame_demand::UnitWait::parked(refusal, allowance)));
+        Ok(())
     }
 
     pub fn storage_bytes(&self) -> u64 { self.window_bytes()+self.pages.lock().unwrap().bytes() }
@@ -1356,6 +1376,7 @@ impl Cache {
             Destination::Overview(..) => Some(10),
             Destination::Navigator => None,
         };
+        if matches!(destination, Destination::View | Destination::Overview(..)) { self.preparing.clear(); }
         if live {
             let (done,blocked)=self.compose_contact(scene,r,packet,encoder,std::mem::take(&mut composes),*retained,compose_phase)?;
             #[cfg(test)] crate::test_support::PassCounts {destination_units:(done.len()+blocked.len()) as u64,..Default::default()}.record();
@@ -1515,7 +1536,10 @@ impl Cache {
         if view && !live && !stroking {self.pivot_pending=self.pivot_inputs_pending(scene,r,packet);}
         if view && live && self.ends_contact(packet) {self.end_contact(encoder);}
         else if view && holding && !live && stroking {self.begin_contact(scene,r,packet,encoder,*retained,budget)?;}
-        self.project_above(scene,r,packet,encoder,commands)?;
+        if view {
+            if !live { self.ensure_motion_above(scene, r, packet, encoder, *retained, budget)?; }
+            self.project_above(scene, r, packet, encoder, commands)?;
+        }
         for region in &composed {
             let [_, _, width, height] = display_mips::texel_rect(region.window_local(output_bounds), level);
             r.metrics.composited_pixels += u64::from(width) * u64::from(height);
@@ -2215,7 +2239,7 @@ impl Evaluator<'_> {
         let material = Target { view, slot: Some(Slot::Cache(slot)), plan }.value();
         self.draw(material, value, layer_core::LayerBlend::Normal, 128, 0, None)
     }
-    fn vector(&mut self, owner: OccurrenceHandle, moving: Option<&super::vectors::Moving>, output: Option<Target>, append: bool) -> Result<Value, GpuRasterError> {
+    fn vector(&mut self, owner: OccurrenceHandle, items: &super::vectors::VectorItems, output: Option<Target>, append: bool) -> Result<Value, GpuRasterError> {
         let mut target = self.target()?;
         let align = display_mips::doc_align(target.plan.level);
         let bounds = self.region.intersect(target.plan.doc_bounds).aligned(align);
@@ -2227,26 +2251,25 @@ impl Evaluator<'_> {
         let base = output.as_ref().filter(|output| append && output.plan.level == plan.level).map(|output| (output.view.clone(), output.plan));
         if self.accepted.declaring() { return Ok(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false }); }
         let (scene, extent) = (self.packet.scene, self.packet.document_extent);
-        let excluded = moving.map(|moving| &*moving.0);
-        let patched = base.as_ref().and_then(|_| self.scene.vectors.repaint_batch(scene, owner, excluded, None, bounds.min, plan.level, plan.size, extent, palette)).map(|batch| (batch, base.clone()));
+        let patched = base.as_ref().and_then(|_| self.scene.vectors.repaint_batch(scene, owner, items, false, bounds.min, plan.level, plan.size, extent, palette)).map(|batch| (batch, base.clone()));
         let (batch, kept) = match patched {
             Some(patched) => patched,
             None => {
-                if !self.scene.vectors.window_ready(scene,owner,bounds.min,plan.level,plan.size,extent,palette) {
+                if !self.scene.vectors.window_ready(scene,owner,items,bounds.min,plan.level,plan.size,extent,palette) {
                     self.unit.waiting=true;
                     return self.materialize(Value::Color([0.;4]),output);
                 }
-                let unmoved=excluded.and_then(|_| {
-                    let node=Arc::new(graph::Expression::Vector {owner,offset:scene.occurrence_offset64(owner).map(f64::to_bits),moving:None});
+                let unmoved=matches!(items,super::vectors::VectorItems::Without(_)|super::vectors::VectorItems::Below(_)).then(|| {
+                    let node=Arc::new(graph::Expression::Vector {owner,offset:scene.occurrence_offset64(owner).map(f64::to_bits),items:super::vectors::VectorItems::All});
                     let key=self.cache.page_key(node,bounds.in_frame(extent));
                     if key.level!=plan.level {return None;}
                     let image=self.cache.pages.lock().unwrap().get(&key,bounds.in_frame(extent),pages::Accuracy::Display,self.cache.required_input_level(),self.class)?;
                     let source=(image.view.clone(),image.plan);self.unit.reads.push(image);
                     Some(source)
-                });
-                match unmoved.as_ref().and_then(|_| self.scene.vectors.repaint_batch(scene, owner, excluded, excluded, bounds.min, plan.level, plan.size, extent, palette)) {
+                }).flatten();
+                match unmoved.as_ref().and_then(|_| self.scene.vectors.repaint_batch(scene, owner, items, true, bounds.min, plan.level, plan.size, extent, palette)) {
                     Some(batch) => (batch, unmoved),
-                    None => (self.scene.vectors.batch(scene, owner, excluded, bounds.min, plan.level, plan.size, extent, palette), None),
+                    None => (self.scene.vectors.batch(scene, owner, items, bounds.min, plan.level, plan.size, extent, palette), None),
                 }
             },
         };

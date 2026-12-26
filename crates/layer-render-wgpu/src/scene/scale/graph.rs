@@ -1,13 +1,13 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
-use super::super::vectors::Moving;
+use super::super::vectors::{Moving, VectorItems};
 
 pub(super) type Node = Arc<Expression>;
 
 pub(super) enum Expression {
     Color([u32; 4]),
     Objects {content:object_spatial::Content,preview:bool},
-    Vector { owner: OccurrenceHandle, offset: [u64; 2], moving: Option<Moving> },
+    Vector { owner: OccurrenceHandle, offset: [u64; 2], items: VectorItems },
     VectorPreview { owner: OccurrenceHandle },
     VectorMotion { owner: OccurrenceHandle },
     Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32, pigment_only: bool, tone: u32 },
@@ -19,7 +19,7 @@ pub(super) enum Expression {
 enum Fields<'a> {
     Color(&'a [u32; 4]),
     Objects(&'a object_spatial::Content, bool),
-    Vector(OccurrenceHandle, &'a [u64; 2], &'a Option<Moving>),
+    Vector(OccurrenceHandle, &'a [u64; 2], &'a VectorItems),
     VectorPreview(OccurrenceHandle),
     VectorMotion(OccurrenceHandle),
     Source(SourceTarget, SourceFrame, [u32; 2], u32, bool, u32),
@@ -91,7 +91,7 @@ impl Expression {
         match self {
             Self::Color(color) => Fields::Color(color),
             Self::Objects { content, preview } => Fields::Objects(content, *preview),
-            Self::Vector { owner, offset, moving } => Fields::Vector(*owner, offset, moving),
+            Self::Vector { owner, offset, items } => Fields::Vector(*owner, offset, items),
             Self::VectorPreview { owner } => Fields::VectorPreview(*owner),
             Self::VectorMotion { owner } => Fields::VectorMotion(*owner),
             Self::Source { id, frame, extent, outside, pigment_only, tone } => Fields::Source(*id, *frame, *extent, *outside, *pigment_only, *tone),
@@ -243,7 +243,7 @@ impl Expression {
         }).collect()
     }
     pub(super) fn moves_other_than(node: &Node, live: &[Moving]) -> bool {
-        node.descendants().any(|node| matches!(node, Self::Vector { moving: Some(moving), .. } if !live.contains(moving)))
+        node.descendants().any(|node| matches!(node, Self::Vector { items, .. } if items.moving().is_some_and(|moving| !live.contains(moving))))
     }
     fn visit(node: &Node, all: &mut HashSet<Node>) {
         let mut pending = vec![node];
@@ -380,17 +380,31 @@ impl Graph {
             }
         }
         self.motion.take();
-        let mut halves = |split: &super::super::MotionSplit, moving: &(OccurrenceHandle, Moving)| -> Result<[Node; 2], GpuRasterError> {
-            let mut half = |scope| compose(FramePacket { scene: packet.scene.with_scope(scope), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, Some(moving))
-                .map(|node| if Expression::is_clear(&node) { node } else { Arc::new(Expression::Combine { front: node, back: Expression::color([0.; 4]), blend: 0, flags: 0 }) })
-                .map(|node| Expression::intern(&node, &mut self.interned));
-            Ok([half(&split.0)?, half(&split.1)?])
+        let mut halves = |split: &super::super::MotionSplit, moving: &(OccurrenceHandle, Moving)| -> Result<[Node; 3], GpuRasterError> {
+            let (owner, items) = moving;
+            let has_above = packet.scene.visible(*owner)
+                && packet.scene.vector_layer(*owner).is_some_and(|object| super::super::vectors::has_above(object, &items.0));
+            let mut wrap = |node: Node| {
+                let node = if Expression::is_clear(&node) { node } else { Arc::new(Expression::Combine { front: node, back: Expression::color([0.; 4]), blend: 0, flags: 0 }) };
+                Expression::intern(&node, &mut self.interned)
+            };
+            let upper = compose_with(FramePacket { scene: packet.scene.with_scope(&split.0), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, None, false)?;
+            let root_above = wrap(upper.clone());
+            let above = if has_above {
+                let owner_above = Arc::new(Expression::Vector { owner: *owner, offset: packet.scene.occurrence_offset64(*owner).map(f64::to_bits), items: VectorItems::Above(items.clone()) });
+                wrap(Expression::combine(upper, owner_above, layer_core::LayerBlend::Normal, 0))
+            } else {
+                root_above.clone()
+            };
+            let below = wrap(compose_with(FramePacket { scene: packet.scene.with_scope(&split.1), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, Some(moving), false)?);
+            Ok([above, below, root_above])
         };
-        self.motion = sources.motion_split.as_ref().zip(sources.moving.as_ref()).map(|(split, moving)| halves(split, moving)).transpose()?;
-        self.prepared = sources.prepared.as_ref().filter(|_| self.motion.is_none()).map(|(split, moving, _)| halves(split, moving)).transpose()?;
+        let motion = sources.motion_split.as_ref().zip(sources.moving.as_ref()).map(|(split, moving)| halves(split, moving)).transpose()?;
+        self.motion = motion.as_ref().map(|[above, below, _]| [above.clone(), below.clone()]);
+        self.prepared = sources.prepared.as_ref().filter(|_| self.motion.is_none()).map(|(split, moving, _)| halves(split, moving).map(|[above, below, _]| [above, below])).transpose()?;
         self.active = active;
-        let (root, parts) = match &self.motion {
-            Some([above, below]) => (Expression::combine(above.clone(), below.clone(), layer_core::LayerBlend::Normal, 0), None),
+        let (root, parts) = match motion {
+            Some([_, below, root_above]) => (Expression::combine(root_above, below, layer_core::LayerBlend::Normal, 0), None),
             None => split_root(packet, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref(), self.active)?,
         };
         let root = Expression::intern(&root, &mut self.interned);
@@ -401,14 +415,14 @@ impl Graph {
         };
         let mut all = HashSet::new();
         Expression::visit(&root, &mut all);
-        for node in self.prepared.iter().flatten() { Expression::visit(node, &mut all); }
+        for node in self.motion.iter().flatten().chain(self.prepared.iter().flatten()) { Expression::visit(node, &mut all); }
         let unmoved: Vec<Node> = all.iter().filter_map(|node| match node.as_ref() {
-            Expression::Vector { owner, offset, moving: Some(_) } => Some(Expression::intern(&Arc::new(Expression::Vector { owner: *owner, offset: *offset, moving: None }), &mut self.interned)),
+            Expression::Vector { owner, offset, items: VectorItems::Without(_) | VectorItems::Below(_) } => Some(Expression::intern(&Arc::new(Expression::Vector { owner: *owner, offset: *offset, items: VectorItems::All }), &mut self.interned)),
             _ => None,
         }).collect();
         all.extend(unmoved);
         self.interned = all.clone();
-        for node in self.motion.iter().flatten().chain(&content) { Expression::visit(node, &mut self.interned); }
+        if let Some(node) = &content { Expression::visit(node, &mut self.interned); }
         let halves: HashSet<&Node> = parts.iter().flat_map(|parts| [&parts.nodes[0], &parts.nodes[2]]).chain(self.motion.iter().flatten()).chain(self.prepared.iter().flatten()).collect();
         self.cached = all.into_iter().filter(|n| !Arc::ptr_eq(n, &root)
             && (matches!(n.as_ref(), Expression::Objects {..} | Expression::Vector { .. } | Expression::Effect { .. }) || halves.contains(n))
@@ -473,8 +487,17 @@ pub(super) fn compose(
     packet: FramePacket<'_>, sources: Option<&Sources>, effects: Option<&HashMap<OccurrenceHandle, (metadata::Metadata, u64)>>,
     level: u32, space: layer_core::color::RgbSpace, objects:Option<&mut object_spatial::SpatialIndex>, moving: Option<&(OccurrenceHandle, Moving)>,
 ) -> Result<Node, GpuRasterError> {
+    compose_with(packet, sources, effects, level, space, objects, moving, true)
+}
+
+#[expect(clippy::too_many_arguments, reason = "Graph composition binds scene packet, sources, effects, level, color space, objects and motion placement")]
+fn compose_with(
+    packet: FramePacket<'_>, sources: Option<&Sources>, effects: Option<&HashMap<OccurrenceHandle, (metadata::Metadata, u64)>>,
+    level: u32, space: layer_core::color::RgbSpace, objects:Option<&mut object_spatial::SpatialIndex>, moving: Option<&(OccurrenceHandle, Moving)>,
+    inline_above: bool,
+) -> Result<Node, GpuRasterError> {
     let presented = layer_core::paper::separate_paper(packet.scene).map(|(paper, _)| paper);
-    let mut builder = Builder { packet, sources, effects, level, space, objects, presented, moving };
+    let mut builder = Builder { packet, sources, effects, level, space, objects, presented, moving, inline_above };
     let output = stack::compose(&mut builder, packet.scene, None, packet.scene.effect_input())?;
     let mut root = Expression::over(&output);
     if let Some(handle) = packet.inspect_mask
@@ -493,6 +516,7 @@ struct Builder<'a> {
     objects:Option<&'a mut object_spatial::SpatialIndex>,
     presented: Option<OccurrenceHandle>,
     moving: Option<&'a (OccurrenceHandle, Moving)>,
+    inline_above: bool,
 }
 impl Builder<'_> {
     fn source(&self, handle: OccurrenceHandle, mask: bool) -> Node {
@@ -534,11 +558,25 @@ impl stack::Compositor for Builder<'_> {
             let content=if let Some(cache)=&mut self.objects {cache.content(self.packet.scene,index)}
                 else {object_spatial::SpatialIndex::default().content(self.packet.scene,index)}.unwrap();
             vec![Arc::new(Expression::Objects {content,preview:self.sources.is_some_and(|sources|sources.object_moving==Some(index))})]
-        } else if self.packet.scene.vector_layer(index).is_some() {
-            let moving = self.moving.filter(|(owner, _)| *owner == index).map(|(_, items)| items.clone());
-            let vector = Arc::new(Expression::Vector { owner: index, offset: self.packet.scene.occurrence_offset64(index).map(f64::to_bits), moving });
-            let moving = Expression::combine(Arc::new(Expression::VectorMotion { owner: index }), vector, layer_core::LayerBlend::Normal, 0);
-            vec![Expression::combine(Arc::new(Expression::VectorPreview { owner: index }), moving, layer_core::LayerBlend::Normal, 0)]
+        } else if let Some(object) = self.packet.scene.vector_layer(index) {
+            let offset = self.packet.scene.occurrence_offset64(index).map(f64::to_bits);
+            let moving = self.moving.filter(|(owner, _)| *owner == index).map(|(_, items)| items);
+            let has_above = self.inline_above && moving.is_some_and(|items| super::super::vectors::has_above(object, &items.0));
+            let base = Arc::new(Expression::Vector {
+                owner: index,
+                offset,
+                items: match moving {
+                    None => VectorItems::All,
+                    Some(items) if has_above => VectorItems::Below(items.clone()),
+                    Some(items) => VectorItems::Without(items.clone()),
+                },
+            });
+            let mut stacked = Expression::combine(Arc::new(Expression::VectorMotion { owner: index }), base, layer_core::LayerBlend::Normal, 0);
+            if has_above && let Some(items) = moving {
+                let above = Arc::new(Expression::Vector { owner: index, offset, items: VectorItems::Above(items.clone()) });
+                stacked = Expression::combine(above, stacked, layer_core::LayerBlend::Normal, 0);
+            }
+            vec![Expression::combine(Arc::new(Expression::VectorPreview { owner: index }), stacked, layer_core::LayerBlend::Normal, 0)]
         } else { vec![self.source(index, false)] };
         if layer.mask.as_ref().is_some_and(|m| m.enabled) {
             Ok(vec![Expression::combine(Expression::over(&output), self.source(index, true), layer_core::LayerBlend::Normal, 32)])
@@ -694,7 +732,7 @@ impl Evaluator<'_> {
                 match node.as_ref() {
                     Expression::Color(c)=>values.push(Value::Color(c.map(f32::from_bits))),
                     Expression::Objects {content,preview}=>values.push(self.objects(content,*preview,output)?),
-                    Expression::Vector {owner,moving,..}=>{let append=output.as_ref().is_some_and(|output|self.repaints(&node,*owner,output));values.push(self.vector(*owner,moving.as_ref(),output,append)?)},
+                    Expression::Vector {owner,items,..}=>{let append=matches!(items,VectorItems::All) && output.as_ref().is_some_and(|output|self.repaints(&node,*owner,output));values.push(self.vector(*owner,items,output,append)?)},
                     Expression::VectorPreview {owner}=>values.push(self.vector_preview(*owner,output)?),
                     Expression::VectorMotion {owner}=>values.push(self.vector_motion(*owner,output)?),
                     Expression::Source {id,frame,extent,outside,..}=>values.push(self.source(*id,*frame,*extent,f32::from_bits(*outside))?),

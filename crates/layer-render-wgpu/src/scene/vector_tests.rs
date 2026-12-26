@@ -2113,3 +2113,179 @@ fn zooming_past_one_hundred_percent_keeps_finer_stand_in_and_sharp_vector_motion
     submit_ready(&mut fresh, FramePacket { view: v4, ..packet(editor.document().scene(), extent) });
     assert!(max_error(&display(&r), &display(&fresh)) < HALF_FLOAT_ROUNDING);
 }
+
+fn stacked_shapes_fixture(upper_blend: Option<layer_core::LayerBlend>) -> (layer_core::Editor, OccurrenceHandle, Arc<std::collections::BTreeSet<ItemId>>) {
+    let extent = [600u32, 450u32];
+    let records = vec![
+        shape(1, [220., 160., 340., 280.], [0.1, 0.4, 0.95, 1.]),
+        shape(2, [140., 100., 420., 340.], [0.95, 0.2, 0.15, 1.]),
+        shape(3, [80., 60., 500., 390.], [0.15, 0.75, 0.25, 1.]),
+    ];
+    let (mut editor, layer) = document(extent, records);
+    if let Some(blend) = upper_blend {
+        let cover = VectorObject::from_records(vec![shape(10, [100., 80., 480., 360.], [0.85, 0.75, 0.55, 0.6])]);
+        let (upper, edit) = editor.document().create_vector_layer_edit("Upper", cover, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        let mut occurrence = editor.document().scene().occurrence(upper).unwrap().clone();
+        occurrence.blend = blend;
+        editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, upper, Some(occurrence)).unwrap())).unwrap();
+    }
+    (editor, layer, Arc::new(std::collections::BTreeSet::from([ItemId(2)])))
+}
+
+#[test]
+fn moving_shape_keeps_same_layer_shapes_above_and_below_in_stack_order() {
+    let extent = [600u32, 450u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    fn frame(doc: &layer_core::Document, view: layer_render::ViewState, extent: [u32; 2]) -> FramePacket<'_> {
+        FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) }
+    }
+    for (label, upper_blend, split) in [
+        ("presented lone layer", None, true),
+        ("presented under normal layer", Some(layer_core::LayerBlend::Normal), true),
+        ("composed under multiply layer", Some(layer_core::LayerBlend::Multiply), false),
+    ] {
+        let (mut editor, layer, items) = stacked_shapes_fixture(upper_blend);
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        let shown = |r: &WgpuRasterizer| -> Vec<f32> {
+            if split { presented(r, view).into_iter().map(|v| f32::from(v) / 255.).collect() } else { display(r).into_iter().flatten().collect() }
+        };
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
+        let tolerance = if split { 2.5 / 255. } else { HALF_FLOAT_ROUNDING };
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+        submit_ready(&mut r, frame(editor.document(), view, extent));
+        let offset = translation([36., -24.]);
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: offset }));
+        submit_ready(&mut r, frame(editor.document(), view, extent));
+        assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+        let during_drag = shown(&r);
+        let moved = editor.document().scene().vector_layer(layer).unwrap().transform_items(&items, offset, true).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, moved).unwrap()).unwrap();
+        r.set_vector_motion(None);
+        r.set_vector_selection(None);
+        submit_ready(&mut r, FramePacket { view, composite_all: true, ..packet(editor.document().scene(), extent) });
+        let after_release = shown(&r);
+        let error = close(&during_drag, &after_release);
+        assert!(error <= tolerance, "{label}: move drag differs from after release by {error}");
+    }
+}
+
+#[test]
+fn property_edit_keeps_same_layer_shapes_above_and_below_in_stack_order() {
+    let extent = [600u32, 450u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    fn frame(doc: &layer_core::Document, view: layer_render::ViewState, extent: [u32; 2]) -> FramePacket<'_> {
+        FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) }
+    }
+    for (label, upper_blend, split) in [
+        ("presented lone layer", None, true),
+        ("presented under normal layer", Some(layer_core::LayerBlend::Normal), true),
+        ("composed under multiply layer", Some(layer_core::LayerBlend::Multiply), false),
+    ] {
+        let (mut editor, layer, items) = stacked_shapes_fixture(upper_blend);
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        let shown = |r: &WgpuRasterizer| -> Vec<f32> {
+            if split { presented(r, view).into_iter().map(|v| f32::from(v) / 255.).collect() } else { display(r).into_iter().flatten().collect() }
+        };
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
+        let tolerance = if split { 2.5 / 255. } else { HALF_FLOAT_ROUNDING };
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+        submit_ready(&mut r, frame(editor.document(), view, extent));
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0., 0.]) }));
+        let Record::Path(edited_path) = shape(2, [110., 80., 460., 360.], [0.95, 0.2, 0.15, 1.]) else { unreachable!() };
+        let paths: Arc<[PathItem]> = Arc::from([edited_path.clone()]);
+        r.set_vector_motion_paths(Some(paths));
+        submit_ready(&mut r, frame(editor.document(), view, extent));
+        assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+        let during_edit = shown(&r);
+        let object = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let edited = object.with_paths([(object.find(ItemId(2)).unwrap(), edited_path)]).unwrap();
+        editor.perform(editor.document().vector_object_edit(layer, edited).unwrap()).unwrap();
+        r.set_vector_motion_paths(None);
+        r.set_vector_motion(None);
+        r.set_vector_selection(None);
+        submit_ready(&mut r, FramePacket { view, composite_all: true, ..packet(editor.document().scene(), extent) });
+        let after_release = shown(&r);
+        let error = close(&during_edit, &after_release);
+        assert!(error <= tolerance, "{label}: property edit differs from after release by {error}");
+    }
+}
+
+#[test]
+fn fixed_shape_above_topmost_moving_shape_stays_on_top_with_interleaved_selection() {
+    let extent = [600u32, 450u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    for (label, upper_blend, split) in [
+        ("presented", None, true),
+        ("composed", Some(layer_core::LayerBlend::Multiply), false),
+    ] {
+        let records = vec![
+            shape(1, [240., 180., 320., 260.], [0.1, 0.3, 0.95, 1.]),
+            shape(2, [160., 120., 400., 320.], [0.95, 0.2, 0.15, 1.]),
+            shape(3, [140., 100., 420., 340.], [0.9, 0.85, 0.1, 1.]),
+            shape(4, [120., 90., 440., 350.], [0.7, 0.2, 0.8, 1.]),
+            shape(5, [80., 60., 500., 390.], [0.15, 0.75, 0.25, 1.]),
+        ];
+        let (mut editor, layer) = document(extent, records);
+        if let Some(blend) = upper_blend {
+            let cover = VectorObject::from_records(vec![shape(10, [100., 80., 480., 360.], [0.85, 0.75, 0.55, 0.6])]);
+            let (upper, edit) = editor.document().create_vector_layer_edit("Upper", cover, None, 0).unwrap();
+            editor.perform(edit).unwrap();
+            let mut occurrence = editor.document().scene().occurrence(upper).unwrap().clone();
+            occurrence.blend = blend;
+            editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, upper, Some(occurrence)).unwrap())).unwrap();
+        }
+        let items = Arc::new(std::collections::BTreeSet::from([ItemId(2), ItemId(4)]));
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([20., -10.]) }));
+        submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        assert_eq!(r.display_motion().is_some(), split, "{label}: route selection");
+        let center = 220 * 600 + 280;
+        if split {
+            let pixels = presented(&r, view);
+            let p = &pixels[center * 4..center * 4 + 4];
+            assert!(p[2] > 200 && p[0] < 100, "{label}: shape above topmost moving shape must stay visible over moving shapes, got {p:?}");
+        } else {
+            let p = display(&r)[center];
+            assert!(p[2] > p[0] && p[2] > 0.3, "{label}: shape above topmost moving shape must stay visible over moving shapes, got {p:?}");
+        }
+    }
+}
+
+#[test]
+fn moving_shape_across_page_boundary_and_topmost_shape_above_policy() {
+    let extent = [600u32, 300u32];
+    let view = layer_render::ViewState { width_px: 600, height_px: 300, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let records = vec![
+        shape(1, [340., 80., 460., 200.], [0.1, 0.4, 0.95, 1.]),
+        shape(2, [40., 60., 180., 220.], [0.95, 0.2, 0.15, 1.]),
+        shape(3, [300., 40., 520., 240.], [0.15, 0.75, 0.25, 1.]),
+    ];
+    let (mut editor, layer) = document(extent, records);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+    let top_only = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: top_only, transform: translation([-16., 0.]) }));
+    submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    assert!(r.scale_display.as_ref().unwrap().motion_above(PixelRect::full(extent)).is_some_and(|(view, _)| view.is_none()),
+        "moving the topmost shape on a lone layer must not allocate an above image");
+    r.set_vector_motion(None);
+    submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+
+    let lower = Arc::new(std::collections::BTreeSet::from([ItemId(2)]));
+    let shift = translation([300., 0.]);
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: lower.clone(), transform: shift }));
+    submit_ready(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    assert!(r.display_motion().is_some());
+    let during_drag = presented(&r, view);
+    let moved = editor.document().scene().vector_layer(layer).unwrap().transform_items(&lower, shift, true).unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, moved).unwrap()).unwrap();
+    r.set_vector_motion(None);
+    submit_ready(&mut r, FramePacket { view, composite_all: true, ..packet(editor.document().scene(), extent) });
+    let after_release = presented(&r, view);
+    let error = during_drag.iter().zip(&after_release).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(error <= 2, "cross-page move drag differs from after release by {error}");
+}

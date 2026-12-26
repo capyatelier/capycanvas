@@ -2075,8 +2075,7 @@ impl Cache {
             }
         }
         if !missing.is_empty() {
-            let mut cells=self.cells.lock().unwrap();
-            for coordinate in missing {if let Some(cell)=cells.cells.get_mut(Cells::index(self.plan,coordinate)) {cell.shown=None;cell.invalidate();}}
+            if self.preparing.is_empty() {self.preparing.push(crate::frame_demand::UnitWait::default());}
             return Ok(());
         }
         if self.above_revision.as_ref()==Some(&(above.clone(),revision))
@@ -5056,7 +5055,7 @@ mod freshness_tests {
             let mut index=object_spatial::SpatialIndex::default();
             let expression=match kind {
                 "paint"=>key(target).expression,
-                "vector"=>Arc::new(graph::Expression::Vector {owner,offset:[0;2],moving:None}),
+                "vector"=>Arc::new(graph::Expression::Vector {owner,offset:[0;2],items:crate::scene::vectors::VectorItems::All}),
                 _=>Arc::new(graph::Expression::Objects {content:index.content(document.scene(),owner).unwrap(),preview:false}),
             };
             let key=Key {expression,..key(target)};let before=frame(&document);
