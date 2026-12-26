@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
-const PICTURE_BYTES: usize = 32 << 20;
+pub(super) const PICTURE_BYTES: usize = 32 << 20;
 
 fn fits(kind: BrushAssetKind, name: &str, png: &[u8]) -> bool {
     match kind {

@@ -202,7 +202,8 @@ impl Reader {
             for (i, item) in self.list(json, &place, 0, SOURCE_IMAGES).iter().enumerate() {
                 let place = format!("{place}[{i}]");
                 let Some(image) = self.object(item, &place, &["id", "image"], &["id", "image"]) else { continue };
-                images.extend(self.named_image(image, &place));
+                let id = image.get("id").and_then(|v| self.text(v, &format!("{place}.id")));
+                images.extend(id.zip(self.image(image, &place)).map(|(id, name)| [id, name]));
             }
         }
         let missing = source.get("missing").map(|v| self.texts(v, &format!("{place}.missing"), SOURCE_IMAGES)).unwrap_or_default();

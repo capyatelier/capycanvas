@@ -1,12 +1,14 @@
 use super::values::{self, Values};
 use super::{
     Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, check_cancelled, ensure_folder_set, finish_import,
-    imported_brush, input_curves, largest_brush_size, normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, start_from_flattest_tip,
+    imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, start_from_flattest_tip,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
+use layer_core::color::SampleDepth;
+use layer_core::color::source::SourceChannels;
 use layer_core::paper::paper_id_from_asset;
-use layer_core::recipe::{Join, Original, Recipe, beside};
-use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
+use layer_core::recipe::{Join, Recipe, beside};
+use layer_core::tip_masks::{decode_tip_png, encode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
     BrushTip, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
@@ -330,7 +332,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     }
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
-    let mut imported = ReadBrushes::default();
+    let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
     let mut pat_cache: HashMap<String, (String, f32)> = HashMap::new();
@@ -360,13 +362,13 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
                     settings.insert("anti_aliasing".into(), if lb.anti_alias { 1.0 } else { 0.0 });
                     let name = if lb.name.trim().is_empty() { format!("Brush {}", idx + 1) } else { lb.name.trim().to_string() };
-                    told["tip"] = json!({ "width": sample.width, "height": sample.height });
+                    told["tip"] = json!({ "width": sample.width, "height": sample.height, "sampledData": legacy_id(idx) });
                     (name, SavedBrushTip::Image { asset })
                 }
             };
             let mut brush = imported_brush(name, settings, tip);
             let recipe = imported.convert(&mut brush, &assets, budget)?;
-            if !imported.add_brush(&from_photoshop(recipe, told, Vec::new())) { continue; }
+            recipes.push(from_photoshop(recipe, told));
             manifest.brushes.push(brush);
         }
     } else {
@@ -390,7 +392,6 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let mut fades = Vec::new();
             let flip_x_static = desc_bool(brsh, "flipX").unwrap_or(false);
             let flip_y_static = desc_bool(brsh, "flipY").unwrap_or(false);
-            let mut missing = Vec::new();
             let tip = if let Some(sid) = desc_text(brsh, "sampledData") {
                 if let Some((&k, &sample)) = samples_by_id.get_key_value(sid.as_str()) {
                     used_samples.insert(k);
@@ -496,7 +497,6 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         }
                     }
                 } else {
-                    missing.extend(desc_obj(preset, "Txtr").and_then(|texture| desc_text(texture, "Idnt")));
                     missing_patterns += 1;
                 }
             }
@@ -616,11 +616,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         push_note(&mut notes, BrushImportNote::SecondBrushUnknownJoin { brush: brush.name.clone(), join: mode });
                     }
                 } else {
-                    missing.extend(sample_id);
                     push_note(&mut notes, BrushImportNote::SecondBrushMissing { brush: brush.name.clone() });
                 }
             }
-            if !imported.add_brush(&from_photoshop(recipe, preset.clone(), missing)) { continue; }
+            recipes.push(from_photoshop(recipe, preset.clone()));
             manifest.brushes.push(brush);
         }
         for (idx, sample) in abr.samples.iter().enumerate() {
@@ -634,7 +633,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             budget.charge_brushes(1)?;
             let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::Image { asset });
             let recipe = imported.convert(&mut brush, &assets, budget)?;
-            if !imported.add_brush(&from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } }), Vec::new())) { continue; }
+            recipes.push(from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } })));
             manifest.brushes.push(brush);
         }
         if missing_tips > 0 {
@@ -647,15 +646,54 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     if any_downsampled {
         push_note(&mut notes, BrushImportNote::TipsScaledDown);
     }
+    let legacy = abr.legacy.iter().enumerate().filter_map(|(idx, brush)| if let LegacyTip::Sampled(sample) = &brush.tip { Some((legacy_id(idx), sample)) } else { None });
+    let samples: HashMap<_, _> = abr.samples.iter().map(|sample| (sample.id.clone(), sample)).chain(legacy).collect();
+    imported.add_with_originals(recipes, &mut manifest, budget, |id| {
+        let png = samples.get(id).map(|sample| sample_png(sample)).or_else(|| abr.patterns.iter().find(|pattern| pattern.id == id).map(pattern_png))??;
+        Some((png, true))
+    });
+    check_cancelled(cancelled)?;
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
     finish_import(manifest, assets, notes, imported)
 }
 
-fn from_photoshop(recipe: Recipe, told: Json, missing: Vec<String>) -> Recipe {
+fn legacy_id(index: usize) -> String { format!("sample {}", index + 1) }
+
+fn from_photoshop(recipe: Recipe, told: Json) -> Recipe {
+    let ids = ["/Brsh/sampledData", "/tip/sampledData", "/dualBrush/Brsh/sampledData", "/Txtr/Idnt"].map(|place| told.pointer(place)?.as_str().map(str::to_owned));
     let values = if let Json::Object(values) = told { values } else { Values::new() };
-    Recipe { source: source("photoshop", Original { values, images: Vec::new(), missing }, None), ..recipe }
+    Recipe { source: named("photoshop", values, ids.into_iter().flatten()), ..recipe }
+}
+
+fn little_endian(samples: &[u8]) -> Vec<u8> { samples.as_chunks::<2>().0.iter().flat_map(|[high, low]| [*low, *high]).collect() }
+
+fn sample_png(sample: &AbrSample) -> Option<Vec<u8>> {
+    let extent = [sample.width, sample.height];
+    if sample.depth == 16 { return lossless_png(extent, SourceChannels::Gray, SampleDepth::U16, &little_endian(&sample.data)); }
+    encode_tip_png(sample.width, sample.height, &sample.data).ok().or_else(|| lossless_png(extent, SourceChannels::Gray, SampleDepth::U8, &sample.data))
+}
+
+fn pattern_png(pattern: &PsdPattern) -> Option<Vec<u8>> {
+    let (width, pixels) = (pattern.width as usize, pattern.width as usize * pattern.height as usize);
+    let first = pattern.channels.first()?;
+    let indexed = |c: usize| first.iter().map(|&k| pattern.palette.as_ref()?.get(usize::from(k) * 3 + c).copied()).collect::<Option<Vec<_>>>();
+    let bit = |i: usize| first.get(i / width * width.div_ceil(8) + i % width / 8).map(|byte| 255 * (byte >> (7 - i % width % 8) & 1));
+    let mut planes = match (pattern.mode, pattern.depth) {
+        (2, 8) => vec![indexed(0)?, indexed(1)?, indexed(2)?],
+        (0 | 1 | 8, 1) => vec![(0..pixels).map(bit).collect::<Option<_>>()?],
+        (0 | 1 | 8, 8 | 16) => vec![first.clone()],
+        (3, 8 | 16) => pattern.channels.get(..3)?.to_vec(),
+        _ => return None,
+    };
+    let color = planes.len() == 3;
+    planes.extend(pattern.alpha.clone().filter(|_| pattern.depth > 1));
+    let (depth, size) = if pattern.depth == 16 { (SampleDepth::U16, 2) } else { (SampleDepth::U8, 1) };
+    if planes.iter().any(|plane| plane.len() < pixels * size) { return None; }
+    let samples: Vec<_> = (0..pixels).flat_map(|i| planes.iter().flat_map(move |plane| plane[i * size..(i + 1) * size].iter().rev().copied())).collect();
+    let channels = match (color, planes.len()) { (true, 3) => SourceChannels::Rgb, (true, _) => SourceChannels::Rgba, (_, 1) => SourceChannels::Gray, _ => SourceChannels::GrayAlpha };
+    lossless_png([pattern.width, pattern.height], channels, depth, &samples)
 }
 
 fn abr_pct(v: f32) -> Value { Value::UnitFloat { unit: *b"#Prc", value: f64::from(v * 100.0) } }

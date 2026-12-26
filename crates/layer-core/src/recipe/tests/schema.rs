@@ -265,7 +265,7 @@ fn schema() -> Json {
     rules.extend(main.clauses().into_iter().chain(second.clauses()));
 
     let original = || [
-        ("values", json!({"type": "object"})), ("images", list(0, SOURCE_IMAGES, object(named_image(), &["id", "image"]))),
+        ("values", json!({"type": "object"})), ("images", list(0, SOURCE_IMAGES, object([("id", text()), ("image", defined("sha256"))], &["id", "image"]))),
         ("missing", list(0, SOURCE_IMAGES, text())),
     ];
     let source = [("app", text()), ("importer", text()), ("second", object(original(), &["values"]))].into_iter().chain(original());

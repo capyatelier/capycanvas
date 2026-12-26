@@ -9,11 +9,12 @@ mod values;
 #[cfg(test)]
 mod tests;
 
+use layer_color::photo::{DeliveryMetadata, write_png_rows};
 use layer_core::authored::PortableId;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
 use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
-use layer_core::recipe::{self, Original, Recipe, Source, built_in_picture_name};
+use layer_core::recipe::{self, Original, Recipe, Source, built_in_picture_name, table::SOURCE_IMAGES};
 use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
 use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
@@ -32,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use abr::{export_abr, read_abr};
 pub use layer_ui::brush_pack::abr_export_loss_notes;
 pub use capybrushes::{read_capybrushes, write_capybrushes};
+use capybrushes::PICTURE_BYTES;
 pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format, sqlite_schema_prefix_len};
 pub use procreate::{is_procreate_zip, read_procreate};
 pub use sut::read_sut;
@@ -70,8 +72,9 @@ impl BrushJobBudget {
     pub fn charge_assets(&mut self, count: usize, total_png_bytes: u64) -> Result<(), BrushImportRefusal> {
         let next = self.used_assets.saturating_add(count);
         if next > self.max_assets || total_png_bytes > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
+        self.charge_bytes(total_png_bytes)?;
         self.used_assets = next;
-        self.charge_bytes(total_png_bytes)
+        Ok(())
     }
 }
 
@@ -106,6 +109,27 @@ impl ReadBrushes {
         };
         self.pack.brushes.push(brush);
         true
+    }
+
+    fn add_with_originals(
+        &mut self, recipes: Vec<Recipe>, manifest: &mut BrushArchiveManifest, budget: &mut BrushJobBudget, mut original: impl FnMut(&str) -> Option<(Vec<u8>, bool)>,
+    ) {
+        let mut known = HashMap::new();
+        for (mut recipe, brush) in recipes.into_iter().zip(std::mem::take(&mut manifest.brushes)) {
+            if let Some(Source { original: told, .. }) = &mut recipe.source {
+                for [id, _] in std::mem::take(&mut told.images) {
+                    let (kept, whole) = known.entry(id.clone()).or_insert_with(|| {
+                        let found = original(&id).filter(|(png, _)| png.len() <= PICTURE_BYTES && budget.charge_assets(1, png.len() as u64).is_ok());
+                        found.map_or((None, false), |(png, whole)| (Some(self.add_picture(png)), whole))
+                    });
+                    let kept = kept.clone().filter(|_| told.images.len() < SOURCE_IMAGES);
+                    if kept.is_none() || !*whole { told.missing.push(id.clone()); }
+                    told.images.extend(kept.map(|name| [id, name]));
+                }
+                told.missing.truncate(SOURCE_IMAGES);
+            }
+            if self.add_brush(&recipe) { manifest.brushes.push(brush); }
+        }
     }
 
     pub fn add_picture(&mut self, png: Vec<u8>) -> String {
@@ -404,6 +428,23 @@ impl ReadBrushes {
         }
         Ok(recipe::from_snapshot(&snapshot, &brush.uid.to_string(), &brush.name, recipe::Tool::Brush, &|asset| names[asset].clone()).recipe)
     }
+}
+
+fn named(app: &str, values: values::Values, ids: impl IntoIterator<Item = String>) -> Option<Source> {
+    let mut seen = BTreeSet::new();
+    let images = ids.into_iter().filter(|id| seen.insert(id.clone())).map(|id| [id, String::new()]).collect();
+    source(app, Original { values, images, missing: Vec::new() }, None)
+}
+
+fn lossless_png(extent: [u32; 2], channels: SourceChannels, depth: SampleDepth, pixels: &[u8]) -> Option<Vec<u8>> {
+    let interpretation = SourceInterpretation { channels, depth, profile: Default::default(), profile_assumed: true };
+    let mut png = Vec::new();
+    write_png_rows(&mut png, extent, &interpretation, &DeliveryMetadata::default(), |y, row| {
+        let start = y as usize * row.len();
+        row.copy_from_slice(pixels.get(start..start + row.len()).ok_or("The picture is too short")?);
+        Ok(())
+    }).ok()?;
+    Some(png)
 }
 
 fn source(app: &str, original: Original, second: Option<Original>) -> Option<Source> {

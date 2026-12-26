@@ -302,7 +302,7 @@ Rules of one kind count in the byte order of their IDs. The product stays within
 ## Pictures and limits
 
 - An image of a tip has a `weight` from 0.01 to 100. `order` is one of `repeat`, `back_and_forth`, `random`, `once`.
-- `source` keeps at most 32 pictures of the imported file.
+- `source.images` keeps at most 32 pictures of the imported file under the IDs that they have there. `source.missing` names those that the file lacks or that are not kept whole.
 - A recipe has at most 1 MiB, an imported Procreate brush 16 MiB.
 - A texture is an `image` or one of these papers: `document`, `hot_press`, `cold_press`, `rough`, `torchon`, `drawing_paper`, `bristol`, `newsprint`, `ingres`, `pastel_paper`, `sanded_pastel`, `coarse_sanded`, `washi`, `unryu`, `handmade_paper`, `canvas`, `linen`, `canvas_paper`, `rough_linen`, `burlap`, `gesso_panel`, `gesso_across`, `gesso_down`, `brushed_gesso`, `rough_gesso_across`, `rough_gesso_down`, `drafting_film`, `chalkboard`, `concrete`, `sand`, `asphalt`, `weathered_wood`, `cracked_earth`, `crumpled_paper`, `papyrus`, `reeds_across`, `reeds_down`, `leaf`, `toilet`.
 

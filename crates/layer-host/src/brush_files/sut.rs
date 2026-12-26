@@ -1,7 +1,7 @@
 use super::sqlite::{self, Table, Value};
 use super::{
     Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
-    finish_import, imported_brush, input_curves, largest_brush_size, normalize_angle_radians, normalize_capy_curve, push_note, source, stamp_brush_base,
+    finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     start_from_flattest_tip, FLATTEST_TIP,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
 };
@@ -9,7 +9,6 @@ use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
-use layer_core::recipe::Original;
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode, WetTransparency,
@@ -253,6 +252,7 @@ impl<'a> Iterator for EmbeddedPngs<'a> {
 
 type InkImage = (u32, u32, Vec<u8>);
 type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
+type LayerPixels<P> = (u32, u32, Vec<P>);
 type TexCacheEntry = (String, f32, bool);
 
 fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
@@ -267,30 +267,51 @@ fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
     table.rows.iter().filter(mentions_key).flat_map(|row| row.iter().filter_map(Value::as_blob)).collect()
 }
 
-fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
-    let blobs = material_blobs(table, key);
-    let entries: Vec<(&[u8], &[u8])> = blobs.iter()
-        .filter_map(|blob| TarEntries::new(blob))
-        .flat_map(|archive| archive.take(TAR_ENTRIES_PER_ARCHIVE))
-        .collect();
-    let mut layer_size = None;
-    for &(_, layer) in entries.iter().filter(|(name, _)| name.ends_with(b".layer")) {
-        match layer_ink(layer, headroom, cancelled) {
-            (_, Some((w, h, pixels))) => return Some((w, h, pixels, Some((w, h)), false)),
-            (extent, None) => layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer)),
-        }
+struct Material<'t> { blobs: Vec<&'t [u8]>, files: Vec<(&'t [u8], &'t [u8])> }
+
+impl<'t> Material<'t> {
+    fn find(table: &'t Table, key: &str) -> Self {
+        let blobs = material_blobs(table, key);
+        let files = blobs.iter().filter_map(|blob| TarEntries::new(blob)).flat_map(|archive| archive.take(TAR_ENTRIES_PER_ARCHIVE)).collect();
+        Self { blobs, files }
     }
-    let preview = entries.iter().find(|(name, file)| name.ends_with(b".png") && file.starts_with(PNG_SIGNATURE));
-    let (png, is_thumb) = match preview {
-        Some(&(_, png)) => (png, layer_size.is_some() || first_png_extent(png).is_some_and(|(w, h)| w.max(h) <= 300)),
-        None => {
-            let candidates = blobs.iter().flat_map(|blob| EmbeddedPngs { rest: blob }).take(PNG_CANDIDATES);
-            (candidates.min_by_key(|&(area, _)| std::cmp::Reverse(area))?.1, false)
+
+    fn layers(&self) -> impl Iterator<Item = &'t [u8]> { self.files.iter().filter(|(name, _)| name.ends_with(b".layer")).map(|(_, layer)| *layer) }
+
+    fn png(&self, layer_size: Option<(u32, u32)>) -> Option<(&'t [u8], bool)> {
+        let preview = self.files.iter().find(|(name, file)| name.ends_with(b".png") && file.starts_with(PNG_SIGNATURE));
+        if let Some(&(_, png)) = preview { return Some((png, layer_size.is_some() || first_png_extent(png).is_some_and(|(w, h)| w.max(h) <= 300))); }
+        let candidates = self.blobs.iter().flat_map(|blob| EmbeddedPngs { rest: blob }).take(PNG_CANDIDATES);
+        Some((candidates.min_by_key(|&(area, _)| std::cmp::Reverse(area))?.1, false))
+    }
+
+    fn ink(&self, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
+        let mut layer_size = None;
+        for layer in self.layers() {
+            let (extent, ink) = layer_pixels(layer, headroom, cancelled, |[alpha, red, green, blue]| [luma(red.into(), green.into(), blue.into()) as u8, alpha]);
+            if let Some((w, h, pixels)) = ink.and_then(|(w, h, pixels)| Ink(pixels).finish(w, h)) { return Some((w, h, pixels, Some((w, h)), false)); }
+            layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer));
         }
-    };
-    let (w, h, pixels) = decode_csp_ink(png, cancelled)?;
-    Some((w, h, pixels, layer_size, is_thumb))
+        let (png, is_thumb) = self.png(layer_size)?;
+        let (w, h, pixels) = decode_csp_ink(png, cancelled)?;
+        Some((w, h, pixels, layer_size, is_thumb))
+    }
+
+    fn original(&self, headroom: u64, cancelled: &AtomicBool) -> Option<(Vec<u8>, bool)> {
+        let layer = self.layers().find_map(|layer| {
+            let (w, h, pixels) = layer_pixels(layer, headroom, cancelled, |[alpha, red, green, blue]| [red, green, blue, alpha]).1?;
+            if pixels.iter().all(|[.., alpha]| *alpha == 0) { return None; }
+            if pixels.iter().any(|[red, green, blue, _]| red != green || green != blue) {
+                return lossless_png([w, h], SourceChannels::Rgba, SampleDepth::U8, pixels.as_flattened());
+            }
+            let gray: Vec<_> = pixels.iter().flat_map(|[gray, .., alpha]| [*gray, *alpha]).collect();
+            lossless_png([w, h], SourceChannels::GrayAlpha, SampleDepth::U8, &gray)
+        });
+        layer.map(|png| (png, true)).or_else(|| Some((self.png(None)?.0.to_vec(), self.layers().next().is_none())))
+    }
 }
+
+fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> { Material::find(table, key).ink(headroom, cancelled) }
 
 fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<InkImage> {
     let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes: 64 << 20, dimension: 4096 };
@@ -301,7 +322,7 @@ fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<InkImage> {
     let depth = source.interpretation.depth;
     let mut rows = source.rows();
     let mut buf = vec![0u8; source.row_bytes()];
-    let mut ink = Ink::filled((w as usize).saturating_mul(h as usize), 255, 0);
+    let mut ink = Ink(vec![[255, 0]; (w as usize).saturating_mul(h as usize)]);
     for y in 0..h {
         rows.read(y, &mut buf).ok()?;
         let samples: Vec<u32> = match depth {
@@ -328,24 +349,17 @@ fn luma(red: u32, green: u32, blue: u32) -> u32 { (299 * red + 587 * green + 114
 
 fn darkness(grey: u8, alpha: u8) -> u8 { ((255 - u32::from(grey)) * u32::from(alpha) / 255) as u8 }
 
-struct Ink { grey: Vec<u8>, alpha: Vec<u8> }
+struct Ink(Vec<[u8; 2]>);
 
 impl Ink {
-    fn filled(len: usize, grey: u8, alpha: u8) -> Self { Self { grey: vec![grey; len], alpha: vec![alpha; len] } }
-
-    fn set(&mut self, at: usize, grey: u32, alpha: u32) {
-        self.grey[at] = grey.min(255) as u8;
-        self.alpha[at] = alpha.min(255) as u8;
-    }
+    fn set(&mut self, at: usize, grey: u32, alpha: u32) { self.0[at] = [grey, alpha].map(|v| v.min(255) as u8); }
 
     fn finish(self, w: u32, h: u32) -> Option<InkImage> {
-        let Self { mut grey, alpha } = self;
-        let (dark, covered) = grey.iter().zip(&alpha)
-            .fold((0u64, 0u64), |(dark, covered), (&g, &a)| (dark + u64::from(darkness(g, a)), covered + u64::from(a)));
+        let (dark, covered) = self.0.iter()
+            .fold((0u64, 0u64), |(dark, covered), &[g, a]| (dark + u64::from(darkness(g, a)), covered + u64::from(a)));
         if covered == 0 { return None; }
-        if dark * PALE_INK_RATIO < covered { return Some((w, h, alpha)); }
-        grey.iter_mut().zip(&alpha).for_each(|(g, &a)| *g = darkness(*g, a));
-        Some((w, h, grey))
+        let pale = dark * PALE_INK_RATIO < covered;
+        Some((w, h, self.0.iter().map(|&[g, a]| if pale { a } else { darkness(g, a) }).collect()))
     }
 }
 
@@ -376,7 +390,7 @@ fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenA
     Some((attr, blocks))
 }
 
-fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<(u32, u32)>, Option<InkImage>) {
+fn layer_pixels<P: Copy>(layer: &[u8], headroom: u64, cancelled: &AtomicBool, pixel: impl Fn([u8; 4]) -> P) -> (Option<(u32, u32)>, Option<LayerPixels<P>>) {
     let working = (layer.len() as u64).saturating_mul(3).saturating_add(MATERIAL_SCRATCH);
     let Some(bytes) = (working <= headroom).then(|| c2f_database(layer)).flatten() else { return (None, None) };
     let Some(db) = sqlite::open_without_header(&bytes) else { return (None, None) };
@@ -388,18 +402,19 @@ fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<(u3
     let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return (None, None) };
     let pixels = u64::from(attr.width) * u64::from(attr.height);
     let fits = usize::try_from(pixels).is_ok()
-        && pixels.checked_mul(3).and_then(|n| working.checked_add(n)).is_some_and(|n| n <= headroom);
+        && pixels.checked_mul(size_of::<P>() as u64 + 1).and_then(|n| working.checked_add(n)).is_some_and(|n| n <= headroom);
     let Some(packing) = packing(&attr, false, true).filter(|_| fits) else { return (Some((attr.width, attr.height)), None) };
-    let mut ink = Ink::filled(pixels as usize, if packing == Packing::Ink { 0 } else { attr.default_fill }, attr.default_fill);
+    let blank = if packing == Packing::Ink { 0 } else { attr.default_fill };
+    let mut image = vec![pixel([attr.default_fill, blank, blank, blank]); pixels as usize];
     let stride = attr.width as usize;
     let decoded = decode_clip_tiles(&attr, &blocks, packing, cancelled, |x, y, cols, rows, planes| {
         let [alpha, red, green, blue] = planes else { return };
         for (row, col) in (0..rows).flat_map(|row| (0..cols).map(move |col| (row, col))) {
             let at = row * TILE_SIDE + col;
-            ink.set((y + row) * stride + x + col, luma(red[at].into(), green[at].into(), blue[at].into()), alpha[at].into());
+            image[(y + row) * stride + x + col] = pixel([alpha[at], red[at], green[at], blue[at]]);
         }
     });
-    (Some((attr.width, attr.height)), decoded.ok().and_then(|()| ink.finish(attr.width, attr.height)))
+    (Some((attr.width, attr.height)), decoded.ok().map(|()| (attr.width, attr.height, image)))
 }
 
 const GRAIN_MODE_CODES: [(i64, GrainBlendMode); 8] = [
@@ -612,7 +627,7 @@ pub fn read_sut(
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
-    let mut imported = ReadBrushes::default();
+    let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<String, Option<(String, bool, f32)>> = HashMap::new();
@@ -658,7 +673,6 @@ pub fn read_sut(
         }
         let mut settings = stamp_brush_base();
         let mut responses = Responses::new();
-        let mut missing = Vec::new();
         let mut length = |k: &str, unit_k: &str| -> Option<f32> {
             let unit = num(unit_k).unwrap_or(0.0);
             let val = num(k)?;
@@ -731,7 +745,7 @@ pub fn read_sut(
                     any_thumb_tip |= is_thumb;
                     tips.push(turned_ink(&(w, h, ink), turn));
                 } else {
-                    missing.push(key.clone());
+                    missing_materials = true;
                 }
             }
             if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
@@ -761,7 +775,7 @@ pub fn read_sut(
                     tip_assets.push(asset.clone());
                     ink_sum += ink;
                 } else {
-                    missing.push(key.clone());
+                    missing_materials = true;
                 }
             }
             if !tip_assets.is_empty() {
@@ -999,7 +1013,7 @@ pub fn read_sut(
                     apply_effector(&mut settings, &mut responses, "grain_depth", &eff, 5);
                 }
             } else {
-                missing.push(tex_key);
+                missing_materials = true;
             }
         }
         responses.sort_by_key(|response| response.0);
@@ -1014,9 +1028,9 @@ pub fn read_sut(
         budget.charge_brushes(1)?;
         let mut brush = PackBrush { set, curves, texture, ..imported_brush(name.to_string(), settings, tip) };
         let mut recipe = imported.convert(&mut brush, &assets, budget)?;
-        missing_materials |= !missing.is_empty();
-        recipe.source = source("clip_studio", Original { values: values::of_row(vt, vr), images: Vec::new(), missing }, None);
-        if !imported.add_brush(&recipe) { continue; }
+        let pictures = ["brushpatternimagearray", "textureimage", "dualpatternimagearray", "dualtextureimage"].into_iter().filter_map(blob).flat_map(pattern_keys);
+        recipe.source = named("clip_studio", values::of_row(vt, vr), pictures);
+        recipes.push(recipe);
         manifest.brushes.push(brush);
     }
 
@@ -1038,6 +1052,9 @@ pub fn read_sut(
     if truncated {
         push_note(&mut notes, BrushImportNote::SutBrushLimit { limit: BRUSHES_PER_FILE });
     }
+    let headroom = budget.max_bytes.saturating_sub(budget.used_bytes);
+    imported.add_with_originals(recipes, &mut manifest, budget, |id| Material::find(materials.as_ref()?, id).original(headroom, cancelled));
+    check_cancelled(cancelled)?;
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
