@@ -237,9 +237,9 @@ Android and Linux no longer reload their already embedded filter package during
 startup. Android also stops packaging that redundant asset copy. Prepared
 pipeline recipes remain in process for reuse. On adapters with pipeline-cache support (not Metal), the
 native process GPU loads and saves its pipeline cache in `shaders/`, one checked file per backend, GPU and driver, kept across app updates
-and rewritten when compilation drains, including when no frame follows; native
-startup requests a cache save as it becomes complete, and later compiler drains
-can still save new pipelines. Entries are reused for unchanged shaders and compilers;
+and rewritten when nothing in the queue may compile at that moment, including
+when no frame follows and while a playing filter holds back optional work.
+Entries are reused for unchanged shaders and compilers;
 unreadable or foreign data is discarded. Web relies on the browser's caches.
 Native startup completes after required
 dependencies and host catalog admission, without a disk-cache finalization job.

@@ -248,10 +248,6 @@ impl Scope {
     pub fn blocking<T>(&self, work: impl FnOnce() -> T) -> T {
         self.0.coordinator.blocking(work)
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn save(&self) {
-        self.0.coordinator.save();
-    }
     #[cfg(target_arch = "wasm32")]
     pub fn has_work(&self, allow_optional: bool) -> bool {
         self.with_queue(|q| {
@@ -727,14 +723,14 @@ impl<W> Queue<W> {
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn drained(&self) -> bool {
+    fn drained(&self, now: Instant) -> bool {
         self.required == 0
             && self.optional == 0
             && self.blocking == 0
             && !self
                 .entries
                 .values()
-                .any(|e| e.work.is_some() && e.demands.iter().any(|d| self.live(d)))
+                .any(|e| e.work.is_some() && self.allows(e.class, now) && e.demands.iter().any(|d| self.live(d)))
     }
     fn delay(&self, now: Instant) -> Duration {
         self.entries

@@ -159,7 +159,7 @@ impl Coordinator {
     }
     pub(super) fn drain(&self) {
         let mut queue = self.shared.queue.lock().unwrap();
-        if queue.drained() {
+        if queue.drained(Instant::now()) {
             schedule_save(&self.shared, &mut queue);
         }
         drop(queue);
@@ -169,12 +169,6 @@ impl Coordinator {
         self.shared.queue.lock().unwrap().blocking += 1;
         let _blocking = Blocking(&self.shared);
         execute(work)
-    }
-    pub(super) fn save(&self) {
-        let mut queue = self.shared.queue.lock().unwrap();
-        schedule_save(&self.shared, &mut queue);
-        drop(queue);
-        self.notify_one();
     }
 }
 pub(super) const COMPILE_ATTEMPTS: u32 = 4;
@@ -201,7 +195,7 @@ impl Drop for Blocking<'_> {
     fn drop(&mut self) {
         let mut queue = self.0.queue.lock().unwrap();
         queue.blocking -= 1;
-        if queue.drained() {
+        if queue.drained(Instant::now()) {
             schedule_save(self.0, &mut queue);
         }
         drop(queue);
@@ -220,7 +214,7 @@ fn schedule_save(shared: &Shared, queue: &mut Queue<Work>) {
             Demand {
                 owner: 0,
                 generation: None,
-                class: Class::Background,
+                class: Class::Visible,
             },
             false,
             || Work(Box::new(move || {
@@ -252,7 +246,7 @@ fn compile(shared: Arc<Shared>) {
         let wakes = {
             let mut queue = shared.queue.lock().unwrap();
             let wakes = queue.finish(job.key, job.class, job.independent, result);
-            if queue.drained() {
+            if queue.drained(Instant::now()) {
                 schedule_save(&shared, &mut queue);
             }
             wakes

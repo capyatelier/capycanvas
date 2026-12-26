@@ -181,14 +181,47 @@ fn identical_cache_bytes_are_not_rewritten_but_changed_bytes_are() {
     assert_eq!(read_file(&directory.0, &directory.info()).unwrap(), b"cache B");
 }
 
+fn adapter() -> wgpu::Adapter {
+    let instance = crate::WgpuRasterizer::headless_instance();
+    let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)).unwrap();
+    assert!(adapter.get_info().device_type != wgpu::DeviceType::Cpu || crate::software_adapter_tests(), "saved pipeline test requires a hardware GPU");
+    adapter
+}
+
+#[test]
+fn pipelines_are_saved_while_a_playing_filter_holds_back_background_compiles() {
+    let directory = Directory::new();
+    let adapter = adapter();
+    if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) { return; }
+    let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::PIPELINE_CACHE, ..Default::default()
+    })).unwrap();
+    let store = SavedPipelines::open_at(&directory.0, &device, &adapter.get_info(), None).unwrap();
+    let device = crate::PipelineDevice::from(device).with_saved_pipelines(Some(store.clone()));
+    let scope = device.compilation().unwrap();
+    scope.idle(true, false);
+    let background = crate::Deferred::new(|| ());
+    scope.warm(&background, crate::compile::Class::Background, scope.generation());
+    let shader = crate::Deferred::wgsl(&device, "saved while playing", "@compute @workgroup_size(1) fn main() {}");
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label: None, bind_group_layouts: &[], immediate_size: 0});
+    let required = crate::Deferred::compute(&device, "saved while playing", &layout, &shader, "main");
+    scope.require([&required], crate::compile::Class::Required);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !store.path.exists() {
+        assert!(std::time::Instant::now() < deadline, "the next start has to compile everything again");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(required.ready() && !background.ready());
+    drop(scope);
+    crate::finish_shader_compiler_shutdown();
+}
+
 #[test]
 fn background_compilation_saves_without_frames_and_loads_on_a_second_device() {
-    use crate::{PipelineDevice, WgpuRasterizer};
+    use crate::PipelineDevice;
     let directory = Directory::new();
-    let instance = WgpuRasterizer::headless_instance();
-    let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)).unwrap();
+    let adapter = adapter();
     let info = adapter.get_info();
-    assert_ne!(info.device_type, wgpu::DeviceType::Cpu, "saved pipeline test requires a hardware GPU");
     if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
         let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         assert!(SavedPipelines::open_at(&directory.0, &device, &info, None).is_none());

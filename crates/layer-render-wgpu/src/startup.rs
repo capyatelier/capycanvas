@@ -919,15 +919,9 @@ impl WgpuRasterizer {
             && startup.papers.iter().all(|(_,id)| self.papers.view(id).is_some());
         startup.brush_ready = brush_ready;
         startup.brush_unavailable = !brush_ready && (startup.current.failed() || startup.strokes.failed());
-        #[cfg(not(target_arch = "wasm32"))]
-        let was_finished = startup.finished;
         startup.finished = brush_ready
             && !startup.host_catalog_pending
             && startup.compiler.pending() == 0;
-        #[cfg(not(target_arch = "wasm32"))]
-        if startup.finished && !was_finished {
-            startup.compiler.save();
-        }
         let pending = startup.compiler.pending();
         startup.shader_peak = startup.shader_peak.max(pending);
         if startup.shader_peak > 0 {
