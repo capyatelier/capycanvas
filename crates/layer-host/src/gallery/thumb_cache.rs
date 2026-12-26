@@ -21,6 +21,9 @@ pub const MAX_THUMBNAIL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const THUMB_HEADER_BYTES: usize = 13;
 pub(crate) const MAX_CACHE_FILE_BYTES: u64 = (THUMB_HEADER_BYTES + MAX_PREVIEW_BYTES) as u64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbCacheWrite { Stored, Full, Failed }
+
 const PNG_MAGIC: &[u8; 4] = b"CTH2";
 const JPEG_MAGIC: &[u8; 4] = b"CTJ1";
 const THUMB_FLAG_IMPORT_REPORT: u8 = 1 << 0;
@@ -147,26 +150,21 @@ impl Index {
         self.entries.range(EntryKey::versions(id)).map(|(key, _)| *key).collect()
     }
 
-    fn record_put(
-        &mut self,
-        key: EntryKey,
-        len: u64,
-        meta: ThumbMeta,
-        saved_use_ms: u64,
-        max_bytes: u64,
-    ) -> Vec<EntryKey> {
+    fn fits_without_eviction(&self, key: EntryKey, len: u64, max_bytes: u64) -> bool {
+        let replaced: u64 = self.entries.range(EntryKey::versions(key.id)).map(|(_, e)| e.len).sum();
+        self.bytes.saturating_sub(replaced).saturating_add(len) <= max_bytes
+    }
+
+    fn record_put(&mut self, key: EntryKey, len: u64, meta: ThumbMeta, saved_use_ms: u64, max_bytes: u64, evict: bool) -> Option<Vec<EntryKey>> {
+        if !evict && !self.fits_without_eviction(key, len, max_bytes) { return None; }
         let mut removed: Vec<EntryKey> = self.versions(key.id).into_iter().filter(|other| *other != key).collect();
-        for other in &removed {
-            self.remove(other);
-        }
+        for other in &removed { self.remove(other); }
         self.insert(key, len, meta, saved_use_ms);
-        while self.bytes > max_bytes
-            && let Some(&victim) = self.by_use.values().find(|&&victim| victim != key)
-        {
+        while evict && self.bytes > max_bytes && let Some(&victim) = self.by_use.values().find(|&&victim| victim != key) {
             self.remove(&victim);
             removed.push(victim);
         }
-        removed
+        Some(removed)
     }
 }
 
@@ -372,6 +370,13 @@ impl ThumbnailCache {
         self.index.lock().unwrap().as_ref()?.entries.get(&key).map(|entry| entry.meta)
     }
 
+    pub fn has_exact(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> bool {
+        self.meta_exact(id, modified_ms, bytes).is_some()
+    }
+    pub fn usage_bytes(&self) -> (u64, u64) {
+        (self.index.lock().unwrap().as_ref().map_or(0, |index| index.bytes), self.max_bytes)
+    }
+
     pub fn meta_latest(&self, id: &GalleryRef) -> Option<ThumbMeta> {
         let guard = self.index.lock().unwrap();
         let index = guard.as_ref()?;
@@ -429,28 +434,29 @@ impl ThumbnailCache {
         cached
     }
 
-    pub async fn put(
-        &self,
-        id: &GalleryRef,
-        modified_ms: u64,
-        bytes: u64,
-        meta: ThumbMeta,
-        image: Option<&ThumbImage>,
-    ) -> Result<(), String> {
-        let Some(payload) = encode_payload(meta, image) else {
-            return Ok(());
-        };
+    async fn put_with(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<&ThumbImage>, evict: bool) -> Result<ThumbCacheWrite, String> {
+        let Some(payload) = encode_payload(meta, image) else { return Ok(ThumbCacheWrite::Stored); };
         self.ensure_loaded().await;
-        let key = EntryKey::new(id, modified_ms, bytes);
-        let saved_use_ms = self.store.write(&key.file_name(), &payload).await?;
-        let removed = {
-            let mut guard = self.index.lock().unwrap();
-            guard
-                .get_or_insert_with(Index::default)
-                .record_put(key, payload.len() as u64, meta, saved_use_ms, self.max_bytes)
-        };
-        self.remove_files(removed).await;
-        Ok(())
+        let (key, len) = (EntryKey::new(id, modified_ms, bytes), payload.len() as u64);
+        if !evict && self.index.lock().unwrap().as_ref().is_some_and(|i| !i.fits_without_eviction(key, len, self.max_bytes)) {
+            return Ok(ThumbCacheWrite::Full);
+        }
+        let name = key.file_name();
+        let saved_use_ms = self.store.write(&name, &payload).await?;
+        let removed = self.index.lock().unwrap().get_or_insert_with(Index::default)
+            .record_put(key, len, meta, saved_use_ms, self.max_bytes, evict);
+        match removed {
+            Some(removed) => { self.remove_files(removed).await; Ok(ThumbCacheWrite::Stored) }
+            None => { let _ = self.store.remove(&name).await; Ok(ThumbCacheWrite::Full) }
+        }
+    }
+
+    pub async fn put(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<&ThumbImage>) -> Result<(), String> {
+        self.put_with(id, modified_ms, bytes, meta, image, true).await.map(drop)
+    }
+
+    pub async fn put_if_fits(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<&ThumbImage>) -> ThumbCacheWrite {
+        self.put_with(id, modified_ms, bytes, meta, image, false).await.unwrap_or(ThumbCacheWrite::Failed)
     }
 
     pub async fn carry(&self, from: &GalleryRef, to: &GalleryRef, keep_source: bool) {

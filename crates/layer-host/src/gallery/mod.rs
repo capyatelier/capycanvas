@@ -23,7 +23,8 @@ pub use native::{
 #[cfg(target_arch = "wasm32")]
 pub use opfs::{OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
 pub use thumb_cache::{
-    MAX_THUMBNAIL_CACHE_BYTES, MemoryThumbStore, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
+    MAX_THUMBNAIL_CACHE_BYTES, MemoryThumbStore, StoredThumbEntry, ThumbCacheStore,
+    ThumbCacheWrite, ThumbnailCache,
 };
 
 use layer_core::package::ImmutableBacking;
@@ -73,7 +74,11 @@ pub type StagedStreamWriter = Arc<dyn Fn(&mut dyn Write) -> Result<(), String> +
 #[cfg(target_arch = "wasm32")]
 pub type StagedStreamWriter = Arc<dyn Fn(&mut dyn Write) -> Result<(), String>>;
 
-pub type ThumbnailRead = Result<Option<(ThumbMeta, Option<GalleryDecodedThumb>)>, GalleryBackendError>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbRead { pub decode: bool, pub write_disk: bool, pub evict: bool }
+impl ThumbRead { pub const WANTED: Self = Self { decode: true, write_disk: true, evict: true }; }
+
+pub type ThumbnailRead = Result<Option<(ThumbMeta, Option<GalleryDecodedThumb>, Option<ThumbCacheWrite>)>, GalleryBackendError>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type NativeFileOpener = Arc<dyn Fn() -> std::io::Result<std::fs::File> + Send + Sync>;
@@ -636,13 +641,15 @@ pub trait GalleryBackend: GalleryThread {
     fn list(&self, now_ms: u64) -> GalleryFuture<'_, Result<GalleryListing, GalleryBackendError>>;
     fn directory_stamp(&self) -> GalleryFuture<'_, u64>;
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>>;
-    fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, ThumbnailRead>;
+    fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, opts: ThumbRead) -> GalleryFuture<'a, ThumbnailRead>;
     fn read_image_source<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         ready(Ok(ImageThumbSource::Unavailable))
     }
-    fn put_thumbnail<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64, _meta: ThumbMeta, _image: Option<ThumbImage>) -> GalleryFuture<'a, ()> {
-        ready(())
+    fn put_thumbnail<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64, _meta: ThumbMeta, _image: Option<ThumbImage>, _evict: bool) -> GalleryFuture<'a, ThumbCacheWrite> {
+        ready(ThumbCacheWrite::Stored)
     }
+    fn thumbnail_cache_has(&self, _id: &GalleryRef, _modified_ms: u64, _bytes: u64) -> bool { false }
+    fn thumbnail_cache_bytes(&self) -> Option<(u64, u64)> { None }
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;

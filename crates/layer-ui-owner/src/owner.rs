@@ -2718,6 +2718,7 @@ impl OwnerRuntime {
                     self.checkpoint_recovery_soon();
                 } else {
                     self.on_gallery_watched();
+                    self.fill_gallery_thumbs();
                 }
                 self.workspace_input(if background { WorkspaceInput::Suspend } else { WorkspaceInput::Resume }, wall_now_ms());
             }

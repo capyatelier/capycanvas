@@ -949,7 +949,7 @@ pub(super) mod tests {
             let listing = pollster::block_on(backend.list(1_000)).unwrap();
             let drawing = &listing.entries.iter().find(|e| e.drawing.id.folder == FolderId::primary()).unwrap().drawing;
             let image = listing.importables.iter().find(|f| f.id.folder == FolderId::primary()).unwrap();
-            let _ = pollster::block_on(backend.read_thumbnail(&drawing.id, drawing.modified_ms, drawing.bytes));
+            let _ = pollster::block_on(backend.read_thumbnail(&drawing.id, drawing.modified_ms, drawing.bytes, crate::gallery::ThumbRead::WANTED));
             let source = pollster::block_on(backend.read_image_source(&image.id, image.modified_ms, image.bytes)).unwrap();
             (bridge.opens.swap(0, Ordering::Relaxed), matches!(source, ImageThumbSource::Encoded(_)))
         };

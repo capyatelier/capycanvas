@@ -333,17 +333,20 @@ impl Grid {
         viewport_height: f32,
         extra_screens: f32,
     ) -> Range<usize> {
+        let visible = self.visible_cells(total, scroll_y, viewport_height);
         let stride = self.row_stride();
         let total_rows = self.rows(total);
         if total_rows == 0 || stride <= 0.0 || viewport_height <= 0.0 {
-            return 0..0;
+            return visible;
         }
         let pad = (viewport_height * extra_screens.max(0.0)).max(0.0);
         let start_y = (scroll_y - pad).max(0.0);
         let end_y = (scroll_y + viewport_height + pad).max(start_y);
         let start_row = (start_y / stride).floor() as usize;
         let end_row = ((end_y / stride).ceil() as usize + 1).min(total_rows);
-        (start_row * self.cols).min(total)..(end_row * self.cols).min(total)
+        let start = (start_row * self.cols).min(total).min(visible.start);
+        let end = (end_row * self.cols).min(total).max(visible.end);
+        start..end
     }
 
     pub fn slot_at(&self, width: f32, point: [f32; 2], total: usize) -> Option<usize> {

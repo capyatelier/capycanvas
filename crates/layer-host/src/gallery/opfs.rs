@@ -1153,7 +1153,7 @@ mod tests {
             .iter()
             .find(|e| e.drawing.id == saved.id)
             .expect("published OPFS drawing listed");
-        let (meta, _) = pollster::block_on(backend.read_thumbnail(&saved.id, published.drawing.modified_ms, published.drawing.bytes)).unwrap().unwrap();
+        let (meta, _, _) = pollster::block_on(backend.read_thumbnail(&saved.id, published.drawing.modified_ms, published.drawing.bytes, crate::gallery::ThumbRead::WANTED)).unwrap().unwrap();
         assert_eq!((meta.canvas_size, meta.has_import_report, meta.has_import_notes), (Some([320, 240]), true, true));
 
         let mut cancelled_staged = StagedGalleryFile::from_bytes(FolderId::primary(), None, payload);

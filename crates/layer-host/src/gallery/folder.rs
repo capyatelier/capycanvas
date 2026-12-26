@@ -1,9 +1,9 @@
-use super::thumb_cache::{MemoryThumbStore, ThumbnailCache};
+use super::thumb_cache::{MemoryThumbStore, ThumbCacheWrite, ThumbnailCache};
 use super::{
     BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
     ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
-    ThumbImage, ThumbMeta, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
+    ThumbImage, ThumbMeta, ThumbRead, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
 use layer_core::package::codec::{PackageSummary, read_summary};
@@ -228,10 +228,14 @@ impl<S: GalleryStore> FolderGallery<S> {
         summary_of(self.store.open_read(folder, rel_path).await?)
     }
 
-    async fn cache_summary(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, summary: &PackageSummary) -> ThumbMeta {
+    fn summary_meta(summary: &PackageSummary) -> ThumbMeta {
         let has_import_report = summary.import_report.is_some();
         let has_import_notes = summary.import_report.as_ref().is_some_and(|r| r.active_note_count > 0);
-        let meta = ThumbMeta { canvas_size: summary.canvas_size, has_import_report, has_import_notes };
+        ThumbMeta { canvas_size: summary.canvas_size, has_import_report, has_import_notes }
+    }
+
+    async fn cache_summary(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, summary: &PackageSummary) -> ThumbMeta {
+        let meta = Self::summary_meta(summary);
         self.put_thumb(id, modified_ms, bytes, meta, summary.preview.as_ref().map(|preview| ThumbImage::png(preview.encoded().clone()))).await;
         meta
     }
@@ -635,35 +639,43 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, ThumbnailRead> {
+    fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, opts: ThumbRead) -> GalleryFuture<'a, ThumbnailRead> {
         Box::pin(async move {
             if let Some(CachedThumbnail { meta, image }) = self.thumbs.get_exact(id, modified_ms, bytes).await {
+                if !opts.decode { return Ok(Some((meta, None, None))); }
                 match image.map(|image| image.decode()) {
-                    None => return Ok(Some((meta, None))),
-                    Some(Ok(decoded)) => return Ok(Some((meta, Some(decoded)))),
+                    None => return Ok(Some((meta, None, None))),
+                    Some(Ok(decoded)) => return Ok(Some((meta, Some(decoded), None))),
                     Some(Err(_)) => {}
                 }
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
+            let fallback = |c: CachedThumbnail| (c.meta, c.image.and_then(|image| image.decode().ok()), None);
             if self.store.fetches_whole_file_on_open(&id.folder) {
-                return Ok(self.thumbs.get_any(id).await.map(|c| (c.meta, c.image.and_then(|image| image.decode().ok()))));
+                return Ok(if opts.evict { self.thumbs.get_any(id).await.map(fallback) } else { None });
             }
             self.ensure_readable(&id.folder).await?;
             if !self.reads_for_thumbnail(&id.folder, self.store.probe_cloud(&id.folder, &id.entry.0).await) {
-                return Ok(self.thumbs.get_any(id).await.map(|c| (c.meta, c.image.and_then(|image| image.decode().ok()))));
+                return Ok(if opts.evict { self.thumbs.get_any(id).await.map(fallback) } else { None });
             }
-            let summary = match self.read_entry_summary(&id.folder, &id.entry.0).await {
-                Ok(summary) => summary,
-                Err(GalleryBackendError::NotFound(_)) => {
-                    return Ok(self.thumbs.get_any(id).await.map(|c| (c.meta, c.image.and_then(|image| image.decode().ok()))));
-                }
+            let read = match self.store.open_read(&id.folder, &id.entry.0).await {
+                Ok(read) => read,
+                Err(GalleryBackendError::NotFound(_)) if opts.evict => return Ok(self.thumbs.get_any(id).await.map(fallback)),
                 Err(_) => return Ok(None),
             };
-            let meta = self.cache_summary(id, modified_ms, bytes, &summary).await;
-            Ok(Some((meta, summary.preview.map(|preview| {
+            if !opts.evict && read.len() != bytes { return Ok(None); }
+            let Ok(summary) = summary_of(read) else { return Ok(None) };
+            let meta = Self::summary_meta(&summary);
+            let write = if opts.write_disk {
+                let image = summary.preview.as_ref().map(|p| ThumbImage::png(p.encoded().clone()));
+                if opts.evict { self.put_thumb(id, modified_ms, bytes, meta, image).await; None }
+                else { Some(self.thumbs.put_if_fits(id, modified_ms, bytes, meta, image.as_ref()).await) }
+            } else { None };
+            let decoded = opts.decode.then_some(summary.preview).flatten().map(|preview| {
                 let [width, height] = preview.size();
                 GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }
-            }))))
+            });
+            Ok(Some((meta, decoded, write)))
         })
     }
 
@@ -690,11 +702,14 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn put_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) -> GalleryFuture<'a, ()> {
+    fn put_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>, evict: bool) -> GalleryFuture<'a, ThumbCacheWrite> {
         Box::pin(async move {
-            self.put_thumb(id, modified_ms, bytes, meta, image).await;
+            if evict { self.put_thumb(id, modified_ms, bytes, meta, image).await; ThumbCacheWrite::Stored }
+            else { self.thumbs.put_if_fits(id, modified_ms, bytes, meta, image.as_ref()).await }
         })
     }
+    fn thumbnail_cache_has(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> bool { self.thumbs.has_exact(id, modified_ms, bytes) }
+    fn thumbnail_cache_bytes(&self) -> Option<(u64, u64)> { Some(self.thumbs.usage_bytes()) }
 
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
         id.validate().ok()?;

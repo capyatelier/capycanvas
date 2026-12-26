@@ -121,6 +121,8 @@ mod tests {
         assert_eq!(rtl.slot_at(640.0, [r0.x + 5.0, r0.y + 5.0], 10), Some(0));
 
         assert_eq!(grid.visible_cells(300, 0.0, 260.0), 0..27);
+        let top_prefetch = grid.prefetch_cells(300, 0.0, 260.0, 1.0);
+        assert!(top_prefetch.start == 0 && top_prefetch.end >= 27);
         let prefetch = grid.prefetch_cells(300, 1000.0, 260.0, 1.0);
         assert!(prefetch.start < 18 && prefetch.end > 30);
 
