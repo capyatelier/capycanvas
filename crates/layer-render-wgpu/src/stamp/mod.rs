@@ -142,6 +142,10 @@ pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
     .sum()
 }
 
+pub(crate) fn draws_half_pages(depth: layer_core::color::SampleDepth, is_mask: bool) -> bool {
+    !is_mask && !depth.is_float()
+}
+
 pub(crate) fn wet_resolve_edged(style: &DabStyle) -> bool {
     wet_edge(style, false) || (style.ordered_stamp && pools_wet_paint(style))
 }
@@ -1554,6 +1558,7 @@ fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
 
 #[derive(Default)]
 pub(crate) struct StampPacketRequirements {
+    pub half: bool,
     pub modes: [bool; StorageMode::COUNT],
     pub paper_modes: [bool; StorageMode::COUNT],
     pub resolve_mask_modes: [[bool; 2]; StorageMode::COUNT],
@@ -2293,6 +2298,7 @@ impl StampEngine {
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
             let edged = wet_edge(&stroke.style, stroke.is_mask);
             reqs.edge_depth |= edged;
+            reqs.half |= draws_half_pages(depth, stroke.is_mask);
             if let Some(second) = second_field(&stroke.style, stroke.is_mask)
                 && !stroke.storage.is_reduced()
             {
@@ -2345,6 +2351,7 @@ impl StampEngine {
             let wet_mix = !is_mask && batch.style.stamp_wet_mix();
             let edged = wet_edge(&batch.style, is_mask);
             reqs.edge_depth |= edged;
+            reqs.half |= draws_half_pages(depth, is_mask);
             if !wet_mix {
                 reqs.accum_variants |= variants_of(&batch.style, is_mask);
             }
@@ -3937,6 +3944,7 @@ impl WgpuRasterizer {
         }
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
+        let half = draws_half_pages(doc_depth, is_mask);
         let space = self.device.working_space();
         let grain_depth = batch
             .style
@@ -3961,9 +3969,9 @@ impl WgpuRasterizer {
         if wet_mix {
             let (variant, spread) = wet_requirements(planned_storage, &batch.style);
             let wet_edged = wet_resolve_edged(&batch.style);
-            if !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper, wet_edged) {
+            if !self.pipelines.stamp.wet_stroke_ready(variant, spread, half, paper, wet_edged) {
                 self.compilation.require(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, spread, !is_float, paper, wet_edged),
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, spread, half, paper, wet_edged),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -3971,10 +3979,10 @@ impl WgpuRasterizer {
             if wet_second_view(self, &batch.style).is_err() {
                 return StampPreviewPreflight::Deferred;
             }
-        } else if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask, paper) {
+        } else if !self.pipelines.stamp.preview_ready(planned_storage, variants, half, is_mask, paper) {
             self.compilation.require(
                 std::iter::once(&self.pipelines.stamp.copy_slots)
-                    .chain(self.pipelines.stamp.mode_pipelines_for(planned_storage, variants, !is_float, is_mask, paper)),
+                    .chain(self.pipelines.stamp.mode_pipelines_for(planned_storage, variants, half, is_mask, paper)),
                 crate::startup::BRUSH,
             );
             return StampPreviewPreflight::Deferred;
@@ -3994,9 +4002,9 @@ impl WgpuRasterizer {
             let second_paper = second_style.grain_eligibility().paper_tooth;
             let needs_finish = second_may_need_finish(&second_style);
             let second_variants = 1 << accum_variant(&second_style, false);
-            if !self.pipelines.stamp.second_ready(planned_storage, second_variants, !is_float, route, second_paper, needs_finish) {
+            if !self.pipelines.stamp.second_ready(planned_storage, second_variants, half, route, second_paper, needs_finish) {
                 self.compilation.require(
-                    self.pipelines.stamp.second_pipelines(planned_storage, second_variants, !is_float, route, second_paper, needs_finish),
+                    self.pipelines.stamp.second_pipelines(planned_storage, second_variants, half, route, second_paper, needs_finish),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -4228,6 +4236,7 @@ impl WgpuRasterizer {
 
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
+        let half = draws_half_pages(doc_depth, is_mask);
         if preview && !transient_preview && style.stamp_wet_mix() {
             return Ok(PixelRect::EMPTY);
         }
@@ -4332,9 +4341,9 @@ impl WgpuRasterizer {
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
                 || if wet_mix {
                     let (variant, spread) = wet_requirements(planned_storage, &style);
-                    !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper, wet_resolve_edged(&style))
+                    !self.pipelines.stamp.wet_stroke_ready(variant, spread, half, paper, wet_resolve_edged(&style))
                 } else {
-                    !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask, paper)
+                    !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), half, is_mask, paper)
                 }
                 || (planned_storage != StorageMode::Scalar && !transient_preview
                     && (wet_edge(&style, is_mask) || second_field(&style, is_mask).is_some()))
@@ -4344,7 +4353,7 @@ impl WgpuRasterizer {
                     !self.pipelines.stamp.second_ready(
                         planned_storage,
                         1 << accum_variant(&st, false),
-                        !is_float,
+                        half,
                         style_resolve_route(&style, is_mask),
                         st.grain_eligibility().paper_tooth,
                         second_may_need_finish(&st),
@@ -4711,7 +4720,7 @@ impl WgpuRasterizer {
         if preview
             && ((!transient_preview && active.storage != StorageMode::Scalar)
                 || !self.pipelines.stamp.second_ready(
-                    active.storage, second_variants, !self.document_color.depth.is_float(), route, second_paper, second_may_need_finish(&style),
+                    active.storage, second_variants, draws_half_pages(self.document_color.depth, active.is_mask), route, second_paper, second_may_need_finish(&style),
                 ))
         {
             return Ok(PixelRect::EMPTY);

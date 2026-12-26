@@ -303,8 +303,7 @@ impl Needs {
     ) {
         if style.is_stamp() {
             let variants = r.dispatched_accum_variants(style, mask);
-            let is_float = r.document_color.depth.is_float();
-            let include_half = !mask && !is_float;
+            let include_half = crate::stamp::draws_half_pages(r.document_color.depth, mask);
             let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.depth);
             let paper = style.grain_eligibility().paper_tooth;
             if crate::stamp::wet_edge(style, mask) {
@@ -2502,6 +2501,37 @@ mod gpu_tests {
             st.grain_eligibility().paper_tooth,
             crate::stamp::second_may_need_finish(&st),
         ), "the second tip's passes are ready before the first preview");
+    }
+
+    #[test]
+    fn a_mask_brush_has_nothing_left_to_prepare_at_its_first_stroke() {
+        use layer_core::DefaultBrushPreset::*;
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let layer = document.scene().children(None)[0];
+        let coverage = document.artwork.coverage.next_handle();
+        let mask = layer_core::CoverageSnapshot::reveal_all(coverage, [128; 2], [0; 2]);
+        document.artwork.coverage.insert(layer_core::authored::PortableId::random(), mask.source).unwrap();
+        document.artwork.occurrences.get_mut(layer).unwrap().mask = Some(mask.use_);
+        crate::artwork_sample_tests::refresh(&mut document);
+        document.working.target = Some(SourceTarget::Coverage(coverage));
+        let dab = crate::tests::test_dab([64.; 2], [1.; 4], 1.);
+        for preset in [WatercolorWash, GPen, Pencil] {
+            let brush = layer_core::default_brush(preset);
+            let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+            renderer.prepare_startup(&document, &brush, false).unwrap();
+            crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
+                |progress| progress.brush_ready, format_args!("{preset:?} preparation timed out"));
+            let style = brush_style(&document, &brush, StrokeTool::Brush);
+            let mut batch = crate::test_support::dab_batch(SourceTarget::Coverage(coverage), style, layer_core::Rect::from_extent([128; 2]));
+            for kind in [DabBatchKind::Persistent, DabBatchKind::Preview] {
+                batch.kind = kind;
+                let packet = FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch),
+                    ..crate::test_support::packet(document.scene(), [128; 2]) };
+                assert!(renderer.brush_batches_wait(packet).is_none(), "{preset:?} {kind:?} waits for shaders at pen down");
+            }
+        }
     }
 
     #[test]

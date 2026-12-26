@@ -2517,7 +2517,7 @@ impl WgpuRasterizer {
             self.live_edit_frame.is_some(),
             |style, mask| self.dispatched_accum_variants(style, mask),
         );
-        let include_half = !self.document_color.depth.is_float();
+        let include_half = stamp_reqs.half;
         for mode in stamp::pool::StorageMode::ALL {
             let i = mode.index();
             for (used, paper) in [(stamp_reqs.modes[i], false), (stamp_reqs.paper_modes[i], true)] {
