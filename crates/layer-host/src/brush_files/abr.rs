@@ -32,6 +32,19 @@ const MAX_ABR_SCATTER: f32 = 10.0;
 const JITTER_ALONE_REACH: f32 = 0.75;
 const FULL_LEAN_OF_PEN_LYING_DOWN: f32 = std::f32::consts::FRAC_2_PI;
 const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
+const PHOTOSHOP_SOFT_ROUND_CORE: f32 = 0.13;
+const PHOTOSHOP_ROUND_HARDNESS_BEND: f32 = 0.52;
+
+fn photoshop_hardness(hardness: f32) -> f32 {
+    let h = hardness.clamp(0.0, 1.0);
+    let curve = h / (PHOTOSHOP_ROUND_HARDNESS_BEND + (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * h);
+    (PHOTOSHOP_SOFT_ROUND_CORE + (1.0 - PHOTOSHOP_SOFT_ROUND_CORE) * curve).clamp(0.0, 1.0)
+}
+
+fn capy_hardness_to_abr(hardness: f32) -> f32 {
+    let t = ((hardness.clamp(0.0, 1.0) - PHOTOSHOP_SOFT_ROUND_CORE) / (1.0 - PHOTOSHOP_SOFT_ROUND_CORE)).clamp(0.0, 1.0);
+    (PHOTOSHOP_ROUND_HARDNESS_BEND * t / (1.0 - (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * t)).clamp(0.0, 1.0)
+}
 
 fn desc_obj<'a>(d: &'a Json, key: &str) -> Option<&'a Json> { d.get(key).filter(|inner| inner.get("_class").is_some()) }
 
@@ -267,7 +280,7 @@ fn dual_join(code: &str) -> Option<Join> {
 fn tip_settings(settings: &mut BTreeMap<String, f32>, brsh: &Json, sample: Option<&AbrSample>) {
     let diameter = desc_num(brsh, "Dmtr").map_or_else(|| sample.map_or(24.0, |sample| sample.width.max(sample.height) as f32), |v| v as f32);
     settings.insert("size".into(), diameter.clamp(0.5, pixel_size_limit(brsh)));
-    let hardness = desc_pct(brsh, "Hrdn").filter(|_| sample.is_none()).map(|v| v.clamp(0.0, 1.0));
+    let hardness = desc_pct(brsh, "Hrdn").filter(|_| sample.is_none()).map(photoshop_hardness);
     let spacing = desc_pct(brsh, "Spcn").map(|v| v.clamp(0.005, 10.0));
     let roundness = desc_pct(brsh, "Rndn").map(|v| v.clamp(0.02, 1.0));
     let angle = desc_num(brsh, "Angl").map(|v| normalize_angle_radians(-(v as f32).to_radians()));
@@ -446,7 +459,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let (name, tip) = match &lb.tip {
                 LegacyTip::Computed { diameter, hardness, angle, roundness } => {
                     settings.insert("size".into(), f32::from((*diameter).max(1)).clamp(0.5, largest_brush_size()));
-                    settings.insert("hardness".into(), (f32::from(*hardness) / 100.0).clamp(0.0, 1.0));
+                    settings.insert("hardness".into(), photoshop_hardness(f32::from(*hardness) / 100.0));
                     settings.insert("roundness".into(), (f32::from(*roundness).max(2.0) / 100.0).clamp(0.02, 1.0));
                     settings.insert("angle".into(), normalize_angle_radians(-f32::from(*angle).to_radians()));
                     told["tip"] = json!({ "diameter": diameter, "hardness": hardness, "angle": angle, "roundness": roundness });
@@ -913,7 +926,7 @@ pub fn export_abr(
         } else {
             Descriptor::new("computedBrush")
                 .with("Dmtr", abr_px(snap.diameter))
-                .with("Hrdn", abr_pct(snap.hardness.clamp(0.0, 1.0)))
+                .with("Hrdn", abr_pct(capy_hardness_to_abr(snap.hardness)))
                 .with("Angl", abr_ang(angle_deg))
                 .with("Rndn", abr_pct(roundness))
                 .with("Spcn", abr_pct(snap.spacing.clamp(0.01, 10.0)))

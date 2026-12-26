@@ -587,6 +587,68 @@ fn photoshop_brush_pose_holds_overridden_inputs_as_fixed_values_without_rules() 
 }
 
 #[test]
+fn photoshop_round_hardness_matches_gaussian_profile_and_round_trips() {
+    const PHOTOSHOP_PROFILE: [(f32, f32, f32); 5] = [
+        (0.00, 0.00, 0.664),
+        (0.25, 0.34, 0.470),
+        (0.50, 0.63, 0.290),
+        (0.75, 0.81, 0.170),
+        (1.00, 1.00, 0.000),
+    ];
+    let rmse = |core: f32, shoulder: f32, capy_h: f32| {
+        let radius = 50.0f32;
+        let edge_px = 1.2f32;
+        let pc_core = (core * radius).min(radius - edge_px).max(0.0);
+        let pc_shoulder = (shoulder * radius).max(edge_px);
+        let capy_edge = (1.0 - capy_h).max(1.0 / radius);
+        let capy_solid = (1.0 - capy_edge).max(0.0);
+        let samples = 180usize;
+        let sum_sq: f32 = (0..=samples).map(|i| {
+            let d = (i as f32 / samples as f32) * 1.8 * radius;
+            let pc = if d <= pc_core { 1.0 } else { (-((d - pc_core) / pc_shoulder).powi(2)).exp() };
+            let r = d / radius;
+            let capy = if r >= 1.0 { 0.0 } else if r <= capy_solid { 1.0 } else { ((1.0 - r) / capy_edge).clamp(0.0, 1.0) };
+            (pc - capy).powi(2)
+        }).sum();
+        (sum_sq / (samples + 1) as f32).sqrt()
+    };
+
+    let presets: Vec<Descriptor> = PHOTOSHOP_PROFILE.iter().map(|&(h, _, _)| {
+        Descriptor::new("brushPreset")
+            .with("Nm  ", txt(&format!("Round {}", (h * 100.0) as u32)))
+            .with("Brsh", Value::Descriptor(
+                Descriptor::new("computedBrush")
+                    .with("Dmtr", unit_f(b"#Pxl", 100.0))
+                    .with("Hrdn", unit_f(b"#Prc", f64::from(h * 100.0))),
+            ))
+    }).collect();
+    let read = read_photoshop(&presets);
+    let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+
+    for (i, &(h, core, shoulder)) in PHOTOSHOP_PROFILE.iter().enumerate() {
+        let imported_h = read.imported.pack.brushes[i].painted().unwrap().hardness;
+        let round_tripped_h = again.imported.pack.brushes[i].painted().unwrap().hardness;
+        assert!((imported_h - round_tripped_h).abs() < 1e-4, "h={h}: {imported_h} vs {round_tripped_h}");
+        let err_raw = rmse(core, shoulder, h);
+        let err_mapped = rmse(core, shoulder, imported_h);
+        if h < 1.0 {
+            assert!(err_mapped < err_raw * 0.6, "h={h}: mapped {err_mapped} not much closer than raw {err_raw}");
+        } else {
+            assert!((imported_h - 1.0).abs() < 1e-5);
+        }
+    }
+
+    let legacy = write_v12(2, &[
+        LegacyBrush { name: "Soft".into(), spacing: 25, anti_alias: true, tip: LegacyTip::Computed { diameter: 100, hardness: 0, angle: 0, roundness: 100 } },
+        LegacyBrush { name: "Mid".into(), spacing: 25, anti_alias: true, tip: LegacyTip::Computed { diameter: 100, hardness: 50, angle: 0, roundness: 100 } },
+    ], true).unwrap();
+    let leg = read_abr(&legacy, "legacy.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((leg.imported.pack.brushes[0].painted().unwrap().hardness - read.imported.pack.brushes[0].painted().unwrap().hardness).abs() < 1e-5);
+    assert!((leg.imported.pack.brushes[1].painted().unwrap().hardness - read.imported.pack.brushes[2].painted().unwrap().hardness).abs() < 1e-5);
+}
+
+#[test]
 fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
     let shaped = |control, jitter, least| photoshop_round("Flat")
         .with("useTipDynamics", Value::Boolean(true))
