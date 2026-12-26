@@ -52,6 +52,8 @@ struct GalleryTexture {
     stamp: u64,
     texture_id: u64,
     edge: u32,
+    bytes: usize,
+    last_used: u64,
 }
 
 fn thumb_bound(count: usize) -> u32 {
@@ -713,6 +715,7 @@ pub(super) struct OwnerGallery {
     pending_thumbs: VecDeque<GalleryThumb>,
     in_flight_thumbs: HashSet<(u64, u64, u32)>,
     uploaded_thumbs: HashMap<u64, GalleryTexture>,
+    thumb_use_clock: u64,
     next_thumb_texture: u64,
     listing_in_flight: bool,
     listing_queued: bool,
@@ -739,6 +742,33 @@ impl OwnerGallery {
     fn import_chosen(&self, failure: MessageId) -> ctk_runtime::services::Completion<FileChoice> {
         let owner = self.owner.clone();
         Box::new(move |result| owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImportChosen(result, failure)))))
+    }
+
+    fn next_thumb_use(&mut self) -> u64 {
+        self.thumb_use_clock = self.thumb_use_clock.wrapping_add(1);
+        self.thumb_use_clock
+    }
+
+    fn touch_uploaded_thumb(&mut self, key: u64, stamp: u64) {
+        if self.uploaded_thumbs.get(&key).is_some_and(|texture| texture.stamp == stamp) {
+            let used = self.next_thumb_use();
+            if let Some(texture) = self.uploaded_thumbs.get_mut(&key) {
+                texture.last_used = used;
+            }
+        }
+    }
+
+    fn wanted_thumb_bytes(&self, bound: u32) -> usize {
+        let mut resident_wanted = 0usize;
+        let mut bytes = 0usize;
+        for (&key, texture) in &self.uploaded_thumbs {
+            if texture.edge <= bound && self.wanted_thumbs.get(&key) == Some(&texture.stamp) {
+                resident_wanted += 1;
+                bytes = bytes.saturating_add(texture.bytes);
+            }
+        }
+        let missing = self.wanted_thumbs.len().saturating_sub(resident_wanted);
+        bytes.saturating_add(missing.saturating_mul((bound as usize) * (bound as usize) * 4))
     }
 
     pub(super) fn new(
@@ -792,6 +822,7 @@ impl OwnerGallery {
             pending_thumbs: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
             uploaded_thumbs: HashMap::new(),
+            thumb_use_clock: 0,
             next_thumb_texture: 0,
             listing_in_flight: false,
             listing_queued: false,
@@ -3184,6 +3215,39 @@ impl OwnerRuntime {
         keep_recovery
     }
 
+    fn trim_gallery_thumbs(&mut self, keep_offscreen: bool) {
+        let gallery = &mut self.gallery;
+        let bound = thumb_bound(gallery.wanted_thumbs.len());
+        let mut stale = Vec::new();
+        let mut offscreen = Vec::new();
+        for (&key, texture) in &gallery.uploaded_thumbs {
+            if texture.edge > bound {
+                stale.push(key);
+                continue;
+            }
+            match gallery.wanted_thumbs.get(&key) {
+                Some(&stamp) if stamp == texture.stamp => {}
+                Some(_) => stale.push(key),
+                None if !keep_offscreen => stale.push(key),
+                None => offscreen.push((texture.last_used, key, texture.bytes)),
+            }
+        }
+        let mut used_bytes = gallery.wanted_thumb_bytes(bound);
+        offscreen.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, key, bytes) in offscreen {
+            if used_bytes.saturating_add(bytes) <= THUMB_TEXTURE_BYTES {
+                used_bytes = used_bytes.saturating_add(bytes);
+            } else {
+                stale.push(key);
+            }
+        }
+        for key in stale {
+            if let Some(texture) = gallery.uploaded_thumbs.remove(&key) {
+                let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: texture.texture_id });
+            }
+        }
+    }
+
     pub(super) fn request_gallery_thumbs(&mut self, requests: Arc<[GalleryThumb]>) {
         let gallery = &mut self.gallery;
         gallery.wanted_thumbs.clear();
@@ -3192,42 +3256,15 @@ impl OwnerRuntime {
             let (key, stamp) = thumb_key(thumb);
             if gallery.wanted_thumbs.insert(key, stamp).is_none() {
                 gallery.pending_thumbs.push_back(thumb.clone());
+                gallery.touch_uploaded_thumb(key, stamp);
             }
         }
-        let bound = thumb_bound(gallery.wanted_thumbs.len());
-        let covered = !gallery.is_gallery_screen();
-        let mut retained_bytes = gallery.wanted_thumbs.len() * (bound as usize) * (bound as usize) * 4;
-        gallery.uploaded_thumbs.retain(|key, texture| {
-            let wanted = gallery.wanted_thumbs.get(key);
-            let fits = wanted.is_some_and(|&stamp| stamp == texture.stamp)
-                || (covered && wanted.is_none() && {
-                    let bytes = (texture.edge as usize) * (texture.edge as usize) * 4;
-                    retained_bytes.saturating_add(bytes) <= THUMB_TEXTURE_BYTES && {
-                        retained_bytes += bytes;
-                        true
-                    }
-                });
-            let keep = texture.edge <= bound && fits;
-            if !keep {
-                let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: texture.texture_id });
-            }
-            keep
-        });
+        self.trim_gallery_thumbs(true);
         self.fill_gallery_thumbs();
     }
 
     pub(super) fn release_hidden_gallery_thumbs(&mut self) {
-        if self.gallery.is_gallery_screen() {
-            return;
-        }
-        let gallery = &mut self.gallery;
-        gallery.uploaded_thumbs.retain(|key, texture| {
-            let keep = gallery.wanted_thumbs.get(key) == Some(&texture.stamp);
-            if !keep {
-                let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: texture.texture_id });
-            }
-            keep
-        });
+        self.trim_gallery_thumbs(false);
     }
 
     fn fill_gallery_thumbs(&mut self) {
@@ -3462,17 +3499,28 @@ impl OwnerRuntime {
     ) {
         let key = layer_ui_app::gallery_thumb_key(id);
         let stamp = ctk::hash_key((modified_ms, bytes));
-        let gallery = &mut self.gallery;
-        let bound = thumb_bound(gallery.wanted_thumbs.len());
+        let bound = thumb_bound(self.gallery.wanted_thumbs.len());
         let edge = thumb.width.max(thumb.height);
-        let spare = gallery.uploaded_thumbs.len() + gallery.wanted_thumbs.len() < layer_ui::gallery::THUMB_PREFETCH_LIMIT;
-        if edge > bound || !gallery.wanted_thumbs.get(&key).map_or(spare, |&wanted| wanted == stamp) {
+        let thumb_bytes = thumb.rgba.len();
+        if edge > bound {
             return;
         }
-        gallery.state.unavailable_thumbs.remove(id);
-        let texture_id = TextureNamespace::GalleryThumb.texture(gallery.next_thumb_texture);
-        gallery.next_thumb_texture = (gallery.next_thumb_texture + 1) % (1 << 24);
-        if let Some(previous) = gallery.uploaded_thumbs.insert(key, GalleryTexture { stamp, texture_id, edge }) {
+        match self.gallery.wanted_thumbs.get(&key) {
+            Some(&wanted) if wanted != stamp => return,
+            Some(_) => {}
+            None if self.gallery.wanted_thumb_bytes(bound).saturating_add(thumb_bytes) > THUMB_TEXTURE_BYTES => {
+                return;
+            }
+            None => {}
+        }
+        self.gallery.state.unavailable_thumbs.remove(id);
+        let texture_id = TextureNamespace::GalleryThumb.texture(self.gallery.next_thumb_texture);
+        self.gallery.next_thumb_texture = (self.gallery.next_thumb_texture + 1) % (1 << 24);
+        let last_used = self.gallery.next_thumb_use();
+        if let Some(previous) = self.gallery.uploaded_thumbs.insert(
+            key,
+            GalleryTexture { stamp, texture_id, edge, bytes: thumb_bytes, last_used },
+        ) {
             let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: previous.texture_id });
         }
         let _ = self.comp_tx.send(CompMsg::UploadTexture {
@@ -3487,6 +3535,7 @@ impl OwnerRuntime {
             height: thumb.height,
             rgba: thumb.rgba,
         });
+        self.trim_gallery_thumbs(true);
     }
 
     fn upsert_gallery_drawing(&mut self, mut drawing: GalleryDrawing) {
@@ -4664,6 +4713,28 @@ impl OwnerRuntime {
                     }
                 }
                 self.gallery.state.importables = listing.importables;
+                let live_thumbs: HashMap<u64, u64> = self
+                    .gallery
+                    .state
+                    .drawings
+                    .iter()
+                    .map(|d| (layer_ui_app::gallery_thumb_key(&d.id), ctk::hash_key((d.modified_ms, d.bytes))))
+                    .chain(
+                        self.gallery
+                            .state
+                            .importables
+                            .iter()
+                            .map(|f| (layer_ui_app::gallery_thumb_key(&f.id), ctk::hash_key((f.modified_ms, f.bytes)))),
+                    )
+                    .collect();
+                self.gallery.uploaded_thumbs.retain(|key, texture| {
+                    let keep = self.gallery.wanted_thumbs.get(key) == Some(&texture.stamp)
+                        || live_thumbs.get(key) == Some(&texture.stamp);
+                    if !keep {
+                        let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: texture.texture_id });
+                    }
+                    keep
+                });
                 self.gallery.sync_ref_keys();
                 for d in &self.gallery.state.drawings {
                     if known.get(&d.id).is_some_and(|s| (s.modified_ms, s.bytes) != (d.modified_ms, d.bytes))
@@ -13614,11 +13685,14 @@ mod tests {
         assert!(window.settle(&mut owner), "the subfolder must stop uploading");
         let gallery = &owner.runtime().gallery;
         assert!(gallery.wanted_thumbs.len() > THUMB_JOBS);
-        assert_eq!(window.textures.len(), gallery.wanted_thumbs.len());
+        assert!(gallery.wanted_thumbs.iter().all(|(key, stamp)| {
+            gallery.uploaded_thumbs.get(key).is_some_and(|texture| texture.stamp == *stamp)
+        }));
+        assert!(gallery.uploaded_thumbs.values().map(|texture| texture.bytes).sum::<usize>() <= THUMB_TEXTURE_BYTES);
         assert!(window.painted.iter().filter(|tex| window.textures.contains_key(tex)).count() >= 40);
         owner.dispatch(UiAction::Gallery { action: GalleryAction::LeaveStack });
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Root));
-        assert!(window.settle(&mut owner), "the folder grid must stop uploading after going back");
+        assert_eq!(window.frame(&mut owner), 0, "returning to root must keep folder covers resident without re-uploading");
         assert_eq!(window.blank_covers(&owner), (0, 21), "(blank covers, folders) after going back");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13847,18 +13921,505 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.route == GalleryRoute::Trash));
-        let mut empty_released = 0usize;
-        for _ in 0..16 {
-            let (_, _, _, released) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
-            empty_released += released.len();
-            if owner.runtime().gallery.uploaded_thumbs.is_empty() { break; }
+        for _ in 0..4 {
+            let _ = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
         }
+        assert_eq!(
+            owner.runtime().gallery.uploaded_thumbs.len(),
+            3,
+            "an empty Gallery route keeps prior thumbnails within the byte budget"
+        );
+        owner.send(OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)));
+        let (_, _, _, trash_pressure_released) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
         assert!(
-            owner.runtime().gallery.uploaded_thumbs.is_empty() && empty_released >= 3,
-            "an empty Gallery route must still release prior thumbnails immediately"
+            owner.runtime().gallery.uploaded_thumbs.is_empty() && trash_pressure_released.len() == 3,
+            "critical memory pressure on an empty Gallery route must release all retained thumbnails"
         );
 
         drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrolling_to_bottom_and_back_keeps_top_gallery_thumbnails_without_reload_or_placeholders() {
+        use ctk_runtime::lifecycle::{MemoryPressure, PlatformEvent};
+        use ctk_runtime::state::ActionSink;
+        use ctk_runtime::ui::{AppEvent, CtkApp};
+
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let sample = include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy");
+        let total_drawings = 60usize;
+        let scroll_key = layer_ui_kit::components::gallery::gallery_scroll_key();
+
+        for (label, viewport) in [("desktop", [1400u32, 900u32]), ("phone", [390u32, 844u32])] {
+            let (dir, roots) = temp_roots(&format!("scroll-back-thumbs-{label}"));
+            let primary = dir.join("documents");
+            std::fs::create_dir_all(primary.join("Studies")).unwrap();
+            let older = std::time::SystemTime::now() - Duration::from_secs(60);
+            for i in 1..=total_drawings {
+                let path = primary.join(format!("Drawing {i:02}.capy"));
+                std::fs::write(&path, sample).unwrap();
+                let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(older));
+            }
+            for i in 1..=3 {
+                std::fs::write(primary.join("Studies").join(format!("Study {i:02}.capy")), sample).unwrap();
+            }
+            let inner = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+            let controlled = ControlledGalleryBackend::new(inner);
+            let mut owner = OwnerFixture::with_gallery(viewport, roots, controlled.clone());
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+            assert!(settle_until(&mut owner, |o| {
+                o.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && o.runtime().gallery.state.drawings.len() == total_drawings + 3
+            }));
+
+            let mut app = crate::capy_app::CapyCtkApp::new(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                owner.sender(),
+                Arc::new(crate::capy_app::CapyChrome::default()),
+            );
+            let mut sink = crate::capy_app::CapyActionSink::new(owner.sender());
+            let mut textures: HashMap<u64, TextureKey> = HashMap::new();
+            let mut now_ns = 1_000_000_000u64;
+
+            let step = |owner: &mut OwnerFixture,
+                        app: &mut crate::capy_app::CapyCtkApp,
+                        sink: &mut crate::capy_app::CapyActionSink,
+                        textures: &mut HashMap<u64, TextureKey>,
+                        now_ns: &mut u64|
+             -> (HashSet<u64>, usize, Vec<u64>, f32) {
+                *now_ns += 16_000_000;
+                for message in owner.ui_messages() {
+                    if let UiMsg::Snapshot(snapshot) = message {
+                        let mut snap = (*snapshot).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: *now_ns });
+                    }
+                }
+                let built = app.build_scene([viewport[0] as f32, viewport[1] as f32], 1.0, *now_ns);
+                let max_scroll_y = built.scene.scrolls.nodes().iter()
+                    .map(|n| (n.content_size.height - n.viewport_size.height).max(0.0))
+                    .fold(0.0f32, f32::max);
+                let painted: HashSet<u64> = built
+                    .scene
+                    .display_list
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        ctk_scene::DrawCmd::Image { texture_id, .. } => Some(*texture_id),
+                        _ => None,
+                    })
+                    .collect();
+                for action in built.actions {
+                    sink.send_action(action);
+                }
+                owner.turn();
+                let mut uploads = 0usize;
+                let mut released = Vec::new();
+                for message in owner.compositor_messages() {
+                    match message {
+                        CompMsg::ReleaseTexture { texture_id } => {
+                            textures.remove(&texture_id);
+                            released.push(texture_id);
+                            let _ = app.notify(AppEvent::TextureReleased { texture_id });
+                        }
+                        CompMsg::UploadTexture { key, pool: TexturePoolSpec::Direct { texture_id }, .. }
+                            if key.namespace == TextureNamespace::GalleryThumb.id() =>
+                        {
+                            uploads += 1;
+                            textures.insert(texture_id, key);
+                            let _ = app.notify(AppEvent::TextureReady { key, texture_id });
+                        }
+                        _ => {}
+                    }
+                }
+                (painted, uploads, released, max_scroll_y)
+            };
+
+            let mut max_scroll = 0.0f32;
+            let mut top_painted = HashSet::new();
+            for _ in 0..160 {
+                let (painted, uploads, _, ms) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                max_scroll = ms;
+                top_painted = painted;
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_thumbs.is_empty()));
+                if uploads == 0 && owner.runtime().gallery.pending_thumbs.is_empty() && !top_painted.is_empty() {
+                    let (p2, u2, _, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                    top_painted = p2;
+                    if u2 == 0 && owner.runtime().gallery.in_flight_thumbs.is_empty() {
+                        break;
+                    }
+                }
+            }
+            assert!(max_scroll > 1000.0, "{label}: 60 drawings must overflow vertically, got max_scroll={max_scroll}");
+            let top_keys: HashSet<(u64, u64)> = top_painted.iter()
+                .filter_map(|tex| textures.get(tex).map(|k| (k.id, k.revision)))
+                .collect();
+            let top_tex_ids: HashSet<u64> = top_painted.iter().copied().filter(|id| textures.contains_key(id)).collect();
+            assert!(top_keys.len() >= 4, "{label}: expected painted top cards, got {}", top_keys.len());
+
+            let mut top_released_during_scroll_down = 0usize;
+            for step_idx in 1..=10 {
+                let y = max_scroll * (step_idx as f32 / 10.0);
+                let _ = app.notify(AppEvent::ScrollOffsetSync { key: scroll_key, offset_y: y });
+                let (_, _, released, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                top_released_during_scroll_down += released.iter().filter(|id| top_tex_ids.contains(id)).count();
+            }
+            for _ in 0..160 {
+                let (_, uploads, released, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                top_released_during_scroll_down += released.iter().filter(|id| top_tex_ids.contains(id)).count();
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_thumbs.is_empty()));
+                if uploads == 0 && owner.runtime().gallery.pending_thumbs.is_empty() {
+                    let (_, u2, r2, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                    top_released_during_scroll_down += r2.iter().filter(|id| top_tex_ids.contains(id)).count();
+                    if u2 == 0 && owner.runtime().gallery.in_flight_thumbs.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            let reads_before_scroll_back = controlled.thumbnail_reads.load(Ordering::Relaxed);
+            let _ = app.notify(AppEvent::ScrollOffsetSync { key: scroll_key, offset_y: 0.0 });
+            let (back_painted_first_frame, back_uploads_first, _, _) =
+                step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+            let back_keys_first_frame: HashSet<(u64, u64)> = back_painted_first_frame.iter()
+                .filter_map(|tex| textures.get(tex).map(|k| (k.id, k.revision)))
+                .collect();
+            let missing_first_frame = top_keys.difference(&back_keys_first_frame).count();
+            let mut back_uploads_total = back_uploads_first;
+            for _ in 0..80 {
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_thumbs.is_empty()));
+                let (_, u, _, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                back_uploads_total += u;
+                if u == 0 && owner.runtime().gallery.pending_thumbs.is_empty() && owner.runtime().gallery.in_flight_thumbs.is_empty() {
+                    break;
+                }
+            }
+            let reads_during_scroll_back = controlled.thumbnail_reads.load(Ordering::Relaxed) - reads_before_scroll_back;
+
+            assert_eq!(
+                (top_released_during_scroll_down, missing_first_frame, reads_during_scroll_back, back_uploads_total),
+                (0, 0, 0, 0),
+                "{label}: scrolling down 60 drawings and back up must keep top cards resident (top_cards={}, released_down={top_released_during_scroll_down}, missing_first_frame={missing_first_frame}, reads_back={reads_during_scroll_back}, uploads_back={back_uploads_total})",
+                top_keys.len(),
+            );
+            assert!(
+                owner.runtime().gallery.uploaded_thumbs.len() > owner.runtime().gallery.wanted_thumbs.len(),
+                "{label}: bottom cards should remain retained off-screen within the byte budget"
+            );
+
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterStack { name: "Studies".into() } });
+            assert!(settle_until(&mut owner, |o| {
+                matches!(&o.runtime().gallery.state.route, GalleryRoute::Stack { name } if name == "Studies")
+            }));
+            let mut top_released_in_stack = 0usize;
+            for _ in 0..80 {
+                let (_, u, released, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                top_released_in_stack += released.iter().filter(|id| top_tex_ids.contains(id)).count();
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_thumbs.is_empty()));
+                if u == 0 && owner.runtime().gallery.pending_thumbs.is_empty() {
+                    let (_, u2, r2, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+                    top_released_in_stack += r2.iter().filter(|id| top_tex_ids.contains(id)).count();
+                    if u2 == 0 && owner.runtime().gallery.in_flight_thumbs.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let reads_before_leave_stack = controlled.thumbnail_reads.load(Ordering::Relaxed);
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::LeaveStack });
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.route == GalleryRoute::Root));
+            let (after_stack_painted, after_stack_uploads, _, _) =
+                step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+            let after_stack_keys: HashSet<(u64, u64)> = after_stack_painted.iter()
+                .filter_map(|tex| textures.get(tex).map(|k| (k.id, k.revision)))
+                .collect();
+            let missing_after_stack = top_keys.difference(&after_stack_keys).count();
+            let reads_after_leave_stack = controlled.thumbnail_reads.load(Ordering::Relaxed) - reads_before_leave_stack;
+            assert_eq!(
+                (top_released_in_stack, missing_after_stack, reads_after_leave_stack, after_stack_uploads),
+                (0, 0, 0, 0),
+                "{label}: opening a stack and going back must keep top cards resident without eviction, placeholders or reloads"
+            );
+
+            owner.send(OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)));
+            let (after_pressure_painted, _, pressure_released, _) =
+                step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+            assert!(
+                !pressure_released.is_empty(),
+                "{label}: critical memory pressure on the Gallery screen must release off-screen retained thumbnails"
+            );
+            assert_eq!(
+                owner.runtime().gallery.uploaded_thumbs.len(),
+                owner.runtime().gallery.wanted_thumbs.len(),
+                "{label}: critical memory pressure must keep only wanted thumbnails"
+            );
+            let after_pressure_keys: HashSet<(u64, u64)> = after_pressure_painted.iter()
+                .filter_map(|tex| textures.get(tex).map(|k| (k.id, k.revision)))
+                .collect();
+            assert_eq!(
+                top_keys.difference(&after_pressure_keys).count(),
+                0,
+                "{label}: visible top thumbnails must stay painted during critical memory pressure"
+            );
+
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn gallery_gpu_thumbnail_budget_evicts_oldest_lru_and_reloads_from_disk_cache_without_reopening_drawings() {
+        use ctk_runtime::state::ActionSink;
+        use ctk_runtime::ui::{AppEvent, CtkApp};
+        use layer_host::gallery::{
+            FolderGallery, FsStore, GalleryFolderRoot, GalleryFuture, GalleryStore, StoreEntry,
+            StoreFolder, StoreRead, StoreWriteMeta, ThumbnailCache, WriteFn,
+        };
+        use layer_ui::gallery::{FolderRole, GalleryAccessState, GalleryFolderKind};
+
+        struct CountingFsStore {
+            inner: FsStore,
+            open_reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl GalleryStore for CountingFsStore {
+            fn folders(&self) -> Vec<StoreFolder> { self.inner.folders() }
+            fn case_insensitive(&self) -> bool { self.inner.case_insensitive() }
+            fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
+                self.inner.probe_access(folder)
+            }
+            fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+                self.inner.list(folder, rel_dir)
+            }
+            fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
+                self.open_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.open_read(folder, rel_path)
+            }
+            fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+                self.inner.open_gallery_file(folder, rel_path)
+            }
+            fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+                self.inner.write_new(folder, rel_path, write)
+            }
+            fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+                self.inner.replace_checked(folder, rel_path, expected, write)
+            }
+            fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+                self.inner.rename_no_replace(folder, from_rel, to_rel)
+            }
+            fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+                self.inner.remove(folder, rel_path, recursive)
+            }
+            fn mkdir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+                self.inner.mkdir(folder, rel_dir)
+            }
+        }
+
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("gpu-thumb-budget-lru");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            512,
+            512,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let preview = Preview::from_rgba([512, 512], [60, 120, 200, 255].repeat(512 * 512).into()).unwrap();
+        let mut raw = Vec::new();
+        PreparedPackage::prepare(
+            &capture,
+            Some(CapturedPreview {
+                checkpoint: capture.checkpoint,
+                context: Default::default(),
+                preview,
+            }),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .write(&mut raw, &AtomicBool::new(false))
+        .unwrap();
+
+        let total_drawings = 130usize;
+        for i in 1..=total_drawings {
+            std::fs::write(primary.join(format!("Canvas {i:03}.capy")), &raw).unwrap();
+        }
+
+        let open_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_backend = |open_reads: &Arc<std::sync::atomic::AtomicUsize>| -> Arc<dyn GalleryBackend> {
+            let fs_store = FsStore::new(vec![GalleryFolderRoot {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::default(),
+                path: primary.clone(),
+                access_override: None,
+            }]);
+            Arc::new(FolderGallery::with_disk_cache(
+                CountingFsStore { inner: fs_store, open_reads: Arc::clone(open_reads) },
+                ThumbnailCache::new(roots.thumbnails()),
+            ))
+        };
+
+        let viewport = [1400u32, 900u32];
+        let scroll_key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let mut owner = OwnerFixture::with_gallery(viewport, roots.clone(), make_backend(&open_reads));
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.state.drawings.len() == total_drawings
+        }));
+
+        let mut app = crate::capy_app::CapyCtkApp::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            owner.sender(),
+            Arc::new(crate::capy_app::CapyChrome::default()),
+        );
+        let mut sink = crate::capy_app::CapyActionSink::new(owner.sender());
+        let mut textures: HashMap<u64, TextureKey> = HashMap::new();
+        let mut now_ns = 1_000_000_000u64;
+
+        let step = |owner: &mut OwnerFixture,
+                    app: &mut crate::capy_app::CapyCtkApp,
+                    sink: &mut crate::capy_app::CapyActionSink,
+                    textures: &mut HashMap<u64, TextureKey>,
+                    now_ns: &mut u64|
+         -> (HashSet<u64>, usize, f32) {
+            *now_ns += 16_000_000;
+            for message in owner.ui_messages() {
+                if let UiMsg::Snapshot(snapshot) = message {
+                    let mut snap = (*snapshot).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: *now_ns });
+                }
+            }
+            let built = app.build_scene([viewport[0] as f32, viewport[1] as f32], 1.0, *now_ns);
+            let max_scroll_y = built.scene.scrolls.nodes().iter()
+                .map(|n| (n.content_size.height - n.viewport_size.height).max(0.0))
+                .fold(0.0f32, f32::max);
+            let painted: HashSet<u64> = built
+                .scene
+                .display_list
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::Image { texture_id, .. } => Some(*texture_id),
+                    _ => None,
+                })
+                .collect();
+            for action in built.actions {
+                sink.send_action(action);
+            }
+            owner.turn();
+            let mut uploads = 0usize;
+            for message in owner.compositor_messages() {
+                match message {
+                    CompMsg::ReleaseTexture { texture_id } => {
+                        textures.remove(&texture_id);
+                        let _ = app.notify(AppEvent::TextureReleased { texture_id });
+                    }
+                    CompMsg::UploadTexture { key, pool: TexturePoolSpec::Direct { texture_id }, .. }
+                        if key.namespace == TextureNamespace::GalleryThumb.id() =>
+                    {
+                        uploads += 1;
+                        textures.insert(texture_id, key);
+                        let _ = app.notify(AppEvent::TextureReady { key, texture_id });
+                    }
+                    _ => {}
+                }
+            }
+            let resident_bytes: usize = owner.runtime().gallery.uploaded_thumbs.values().map(|t| t.bytes).sum();
+            assert!(
+                resident_bytes <= THUMB_TEXTURE_BYTES,
+                "resident GPU thumbnail bytes {resident_bytes} exceeded budget {THUMB_TEXTURE_BYTES}"
+            );
+            (painted, uploads, max_scroll_y)
+        };
+
+        let settle_view = |owner: &mut OwnerFixture,
+                           app: &mut crate::capy_app::CapyCtkApp,
+                           sink: &mut crate::capy_app::CapyActionSink,
+                           textures: &mut HashMap<u64, TextureKey>,
+                           now_ns: &mut u64|
+         -> (HashSet<u64>, f32) {
+            let mut painted = HashSet::new();
+            let mut max_scroll = 0.0f32;
+            for _ in 0..240 {
+                let (p, u, ms) = step(owner, app, sink, textures, now_ns);
+                painted = p;
+                max_scroll = ms;
+                assert!(settle_until(owner, |o| o.runtime().gallery.in_flight_thumbs.is_empty()));
+                if u == 0 && owner.runtime().gallery.pending_thumbs.is_empty() && !painted.is_empty() {
+                    let (p2, u2, _) = step(owner, app, sink, textures, now_ns);
+                    painted = p2;
+                    if u2 == 0 && owner.runtime().gallery.in_flight_thumbs.is_empty() {
+                        break;
+                    }
+                }
+            }
+            (painted, max_scroll)
+        };
+
+        let (top_painted, max_scroll) = settle_view(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+        let top_keys: HashSet<u64> = top_painted.iter().filter_map(|tex| textures.get(tex).map(|k| k.id)).collect();
+        assert!(!top_keys.is_empty());
+
+        for stop in 1..=8 {
+            let y = max_scroll * (stop as f32 / 8.0);
+            let _ = app.notify(AppEvent::ScrollOffsetSync { key: scroll_key, offset_y: y });
+            let _ = settle_view(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+            if stop == 1 {
+                assert!(
+                    top_keys.iter().all(|key| owner.runtime().gallery.uploaded_thumbs.contains_key(key)),
+                    "top cards must stay resident while total thumbnails remain below the 96 MiB GPU budget"
+                );
+            }
+        }
+        assert!(
+            top_keys.iter().any(|key| !owner.runtime().gallery.uploaded_thumbs.contains_key(key)),
+            "scrolling past 96 MiB of 512x512 thumbnails must evict the oldest LRU top cards"
+        );
+        let opens_before_scroll_back = open_reads.load(Ordering::Relaxed);
+        let _ = app.notify(AppEvent::ScrollOffsetSync { key: scroll_key, offset_y: 0.0 });
+        let (back_painted, _) = settle_view(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
+        let back_keys: HashSet<u64> = back_painted.iter().filter_map(|tex| textures.get(tex).map(|k| k.id)).collect();
+        assert_eq!(top_keys.difference(&back_keys).count(), 0, "all top cards must paint again after scroll-back");
+        assert_eq!(
+            open_reads.load(Ordering::Relaxed) - opens_before_scroll_back,
+            0,
+            "evicted cards must reload from the disk thumbnail cache without reopening .capy files"
+        );
+
+        drop(owner);
+        let opens_before_reopen = open_reads.load(Ordering::Relaxed);
+        let reopened_backend = make_backend(&open_reads);
+        let mut reopened = OwnerFixture::with_gallery(viewport, roots, reopened_backend);
+        assert!(settle_until(&mut reopened, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        reopened.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut reopened, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.state.drawings.len() == total_drawings
+        }));
+        let mut app2 = crate::capy_app::CapyCtkApp::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reopened.sender(),
+            Arc::new(crate::capy_app::CapyChrome::default()),
+        );
+        let mut sink2 = crate::capy_app::CapyActionSink::new(reopened.sender());
+        let mut textures2: HashMap<u64, TextureKey> = HashMap::new();
+        let (reopened_painted, _) = settle_view(&mut reopened, &mut app2, &mut sink2, &mut textures2, &mut now_ns);
+        let reopened_keys: HashSet<u64> = reopened_painted.iter().filter_map(|tex| textures2.get(tex).map(|k| k.id)).collect();
+        assert_eq!(top_keys.difference(&reopened_keys).count(), 0, "reopened gallery must paint every top card");
+        assert_eq!(
+            open_reads.load(Ordering::Relaxed) - opens_before_reopen,
+            0,
+            "reopened gallery must serve cached thumbnails without reopening .capy files"
+        );
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
