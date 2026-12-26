@@ -230,6 +230,37 @@ fn a_landing_follows_its_fade_length_as_the_beta_painted_it() {
 }
 
 #[test]
+fn a_landing_of_any_length_opens_again_and_stamps_the_same() {
+    let lands = |base: &DefaultBrushPreset| defaults(*base).mappings.iter().any(|rule| rule.when().iter().any(|when| when.sensor == BrushSensor::FadeSteps));
+    let inks: Vec<_> = DefaultBrushPreset::ALL.into_iter().filter(lands).collect();
+    let reopened = |brush: &BrushSnapshot, base: DefaultBrushPreset| {
+        let text = write(&from_snapshot(brush, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).recipe);
+        match layer_core::recipe::read(text.as_bytes()) {
+            Reading::Recipe(recipe) => compile(&recipe, &picture_asset).map(|compiled| compiled.brush).map_err(|why| format!("{why:?}")),
+            other => Err(format!("{other:?}")),
+        }
+    };
+    let mut wrong = Vec::new();
+    for base in &inks {
+        let of_the_beta = settled(*base as u32, defaults(*base));
+        let of_a_recipe = reopened(&of_the_beta, *base).unwrap();
+        for (kept, brush) in [("beta", &of_the_beta), ("recipe", &of_a_recipe)] {
+            for length in 1..=40 {
+                let mut brush = brush.clone();
+                assert!(crate::tool_settings::set_fade_steps(&mut brush, length as f32));
+                match reopened(&brush, *base) {
+                    Ok(now) if stamps(&now) == stamps(&brush) => {}
+                    Ok(_) => wrong.push(format!("{base:?} {kept} {length} stamps differently")),
+                    Err(why) => wrong.push(format!("{base:?} {kept} {length} {}", why.chars().take(200).collect::<String>())),
+                }
+            }
+        }
+    }
+    assert!(inks.len() >= 3, "{inks:?}");
+    assert!(wrong.is_empty(), "{inks:?} {wrong:#?}");
+}
+
+#[test]
 fn a_size_above_the_limit_of_an_old_import_stays_the_size_it_painted() {
     let imported = json!({"settings": {"curve_evaluator": 1.0, "input_filter": 1.0, "max_size": 256.0, "size": 100.0}, "options": {"spacing_caps_size": true}});
     let mut tools = unsaved(own_brush(DefaultBrushPreset::Paintbrush, imported), &[("size", 1000.0), ("flow", 0.7)]);

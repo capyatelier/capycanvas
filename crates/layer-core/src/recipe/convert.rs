@@ -8,7 +8,7 @@ use super::{
 };
 use crate::paper::paper_id_from_asset;
 use crate::{
-    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecondTip, BrushSensor, BrushSnapshot,
+    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecondTip, BrushSensor, BrushSnapshot,
     BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine, curve_value,
 };
 use std::f32::consts::TAU;
@@ -186,7 +186,7 @@ fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<R
     let mut added = Vec::new();
     for (i, mapping) in b.mappings.iter().enumerate() {
         let still = if b.path.fade_steps == 0 { on_a_still_count(mapping) } else { Some(mapping.clone()) };
-        let Some(mapping) = &still else { continue };
+        let Some(mapping) = still.as_ref().filter(|mapping| mapping.when().iter().all(|when| ever_holds(when, b.path.fade_steps))) else { continue };
         let name = format!("{:?} by {:?}", mapping.target, mapping.sensor);
         let setting = table::settings().filter_map(|s| s.on(engine)).find(|s| s.target == Some(mapping.target));
         let is_amount = |s: &&Setting| matches!(s.field, Field::Amount(target, sensor) if (target, sensor) == (mapping.target, mapping.sensor));
@@ -214,6 +214,28 @@ fn on_a_still_count(mapping: &BrushMapping) -> Option<BrushMapping> {
     Some(mapping)
 }
 
+fn stamps_within(range: [Option<f32>; 2], fade_steps: u32) -> [Option<u32>; 2] {
+    let holds = |range, stamp: u32| BrushCondition { sensor: BrushSensor::FadeSteps, range }.holds(stamp as f32 / fade_steps as f32);
+    let first = |reached: &dyn Fn(u32) -> bool| {
+        let (mut from, mut to) = (0, u32::MAX);
+        while from < to { let middle = from + (to - from) / 2; if reached(middle) { to = middle } else { from = middle + 1 } }
+        from
+    };
+    [range[0].map(|from| first(&|stamp| holds([Some(from), None], stamp))), range[1].map(|to| first(&|stamp| !holds([None, Some(to)], stamp)))]
+}
+
+fn ever_holds(when: &BrushCondition, fade_steps: u32) -> bool {
+    if when.sensor != BrushSensor::FadeSteps { return true; }
+    let [first, end] = stamps_within(when.range, fade_steps);
+    first.unwrap_or(0) < end.unwrap_or(u32::MAX)
+}
+
+fn condition(when: &BrushCondition, fade_steps: u32) -> Option<(Input, [Option<f64>; 2])> {
+    if when.sensor != BrushSensor::FadeSteps { return sensed(when.sensor, when.range, fade_steps); }
+    let [first, end] = stamps_within(when.range, fade_steps).map(|stamp| stamp.map(f64::from));
+    Some((Input::Stamp, [first.map(|first| first + 1.0), end]))
+}
+
 fn sensed<const N: usize>(sensor: BrushSensor, ends: [Option<f32>; N], fade_steps: u32) -> Option<(Input, [Option<f64>; N])> {
     let by = *Input::ALL.iter().find(|input| input.sensor() == sensor)?;
     let steps = f64::from(fade_steps);
@@ -233,7 +255,7 @@ fn rule(m: &BrushMapping, target: &'static str, i: usize, fade_steps: u32) -> Op
         Some(Response { by, range: range.map(Option::unwrap_or_default), curve })
     };
     let exact = |curve: &RuleCurve| Some(Curve { points: curve.straight_points()?.into_iter().map(|point| point.map(shortest)).collect(), straight: true });
-    let when: When = m.when().iter().map(|when| sensed(when.sensor, when.range, fade_steps)).collect::<Option<_>>()?;
+    let when: When = m.when().iter().map(|when| condition(when, fade_steps)).collect::<Option<_>>()?;
     let scale = match m.scale() {
         Some(scale) => Some(response(scale.sensor, [scale.input_min, scale.input_max], match &scale.curve { Some(curve) => Some(exact(curve)?), None => None })?),
         None => None,

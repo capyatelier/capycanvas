@@ -1008,7 +1008,7 @@ pub(crate) fn fade_steps(brush: &BrushSnapshot) -> f32 {
     last.filter(|(sensor, _)| *sensor == BrushSensor::FadeSteps).filter_map(|(_, end)| end).fold(0.0, f32::max)
 }
 
-fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
+pub(crate) fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
     if value.fract() != 0.0 || !(0.0..=100_000.0).contains(&value) {
         return false;
     }
