@@ -7,13 +7,13 @@ description = "Completed-work wgpu canvas benchmark and brush-preview generator"
 license.workspace = true
 
 [dependencies]
-ctk-headless = { path = "../ctk-headless" }
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }
 layer-render = { path = "../layer-render" }
 layer-render-wgpu = { path = "../layer-render-wgpu", features = ["bake"] }
 layer-ui = { path = "../layer-ui" }
 png = "0.17.16"
+png-frames = { path = "../png-frames" }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

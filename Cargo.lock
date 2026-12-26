@@ -877,7 +877,6 @@ dependencies = [
  "ctk",
  "ctk-runtime",
  "ctk-scene",
- "png 0.17.16",
  "pollster",
  "wgpu",
 ]
@@ -1863,7 +1862,6 @@ dependencies = [
 name = "layer-bench"
 version = "1.2.0"
 dependencies = [
- "ctk-headless",
  "layer-core",
  "layer-engine",
  "layer-render",
@@ -1872,6 +1870,7 @@ dependencies = [
  "layer-ui-driver",
  "layer-ui-owner",
  "png 0.17.16",
+ "png-frames",
  "pollster",
  "serde",
  "serde_json",
@@ -2151,6 +2150,7 @@ dependencies = [
  "layer-ui-owner",
  "libc",
  "png 0.17.16",
+ "png-frames",
  "pollster",
  "psd-format",
  "serde",
@@ -3208,6 +3208,13 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "png-frames"
+version = "1.2.0"
+dependencies = [
+ "png 0.17.16",
 ]
 
 [[package]]
