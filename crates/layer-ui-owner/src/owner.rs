@@ -2559,14 +2559,9 @@ impl OwnerRuntime {
             self.request_window_close();
             return;
         }
-        match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
-            Ok(doc) => match self.adopt_project(doc, None, true, SwapPublish::Canvas) {
-                Ok(_) => self.take_recovered_tab(closing, false),
-                Err(error) => {
-                    self.publish_document_close_reset();
-                    self.surface_host_error(error);
-                }
-            },
+        let blank = layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone());
+        match self.adopt_project(blank, None, true, SwapPublish::Canvas) {
+            Ok(_) => self.take_recovered_tab(closing, false),
             Err(error) => {
                 self.publish_document_close_reset();
                 self.surface_host_error(error);
@@ -3690,7 +3685,7 @@ impl OwnerRuntime {
         comp_tx: CompSender,
     ) -> Result<Box<Self>, String> {
         let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
-        let startup_doc = layer_ui::startup_drawing(init.screen, &localization, init.memory_budget.clone())?;
+        let startup_doc = layer_ui::startup_drawing(init.screen, &localization, init.memory_budget.clone());
         #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ComposedUi uses Arc across native threads while Wasm chrome handles are single-threaded"))]
         let composed_ui = Arc::new(ComposedUi::new(Arc::clone(&shared.composed_chrome)));
         let renderer = RenderWorker::new_with_host(
@@ -10530,7 +10525,7 @@ mod tests {
         let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
         let _ = active.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
         assert!(active.state().document_file.close_ready);
-        let fresh_doc = layer_ui::startup_drawing(None, &localization, crate::test_memory_budget()).unwrap();
+        let fresh_doc = layer_ui::startup_drawing(None, &localization, crate::test_memory_budget());
         let mut fresh_session = UiSession::from_project_localized_boxed(
             DummyRenderer,
             fresh_doc,
@@ -17844,7 +17839,7 @@ mod tests {
             h.set_finger_drawing(1);
             {
                 let session = &mut h.owner.app_mut().rt.session;
-                let _ = session.discard_closed_document(doc).unwrap();
+                session.discard_closed_document(doc);
             }
             let expected_y = if non_dismissing {
                 let sheet = h.open_brush_settings();

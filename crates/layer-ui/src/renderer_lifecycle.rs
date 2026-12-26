@@ -1464,7 +1464,7 @@ mod tests {
         s.request_document_close().unwrap();
         assert!(s.state().document_file.close_ready);
 
-        s.discard_closed_document(make_doc()).unwrap();
+        s.discard_closed_document(make_doc());
         assert!(!s.rendering_suspended());
         assert!(!s.drawing_switch_pending);
         s.dispatch(UiAction::GallerySidebar { open: false }).unwrap();
@@ -1475,7 +1475,7 @@ mod tests {
 
         s.suspend_renderer().unwrap();
         assert!(s.rendering_suspended());
-        s.discard_closed_document(make_doc()).unwrap();
+        s.discard_closed_document(make_doc());
         assert!(s.rendering_suspended());
         assert!(!s.drawing_switch_pending);
     }

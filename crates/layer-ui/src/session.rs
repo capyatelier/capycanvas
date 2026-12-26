@@ -545,7 +545,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn blank_on_screen(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>, screen: Option<ScreenInfo>, budget: layer_core::MemoryBudget) -> Result<Self, String> {
-        let mut session = Self::new_localized(renderer, crate::startup_drawing(screen, &localization, budget)?, viewport, platform, localization)?;
+        let mut session = Self::new_localized(renderer, crate::startup_drawing(screen, &localization, budget), viewport, platform, localization)?;
         session.mark_startup_drawing();
         Ok(session)
     }

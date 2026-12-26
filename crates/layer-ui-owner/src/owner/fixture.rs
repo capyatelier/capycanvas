@@ -699,7 +699,7 @@ impl OwnerFixture {
             lanes.gate(name).set(true);
         }
         let memory_budget = crate::test_memory_budget();
-        let startup_doc = layer_ui::startup_drawing(None, &localization, memory_budget.clone()).unwrap();
+        let startup_doc = layer_ui::startup_drawing(None, &localization, memory_budget.clone());
         let (renderer, mut worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));

@@ -1675,7 +1675,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
     }
 
-    pub fn discard_closed_document(&mut self, document: Document) -> Result<UiChange, String> {
+    pub fn discard_closed_document(&mut self, document: Document) -> UiChange {
         self.clear_trial_effect_gesture();
         if let Ok(abandoned) = self.abandon_touch_contacts() {
             self.defer_publication(abandoned.change);
@@ -1701,7 +1701,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_file_state();
         self.refresh_document();
         self.refresh_commands();
-        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
+        self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false)
     }
 
     pub fn request_document_close(&mut self) -> Result<UiChange, String> {

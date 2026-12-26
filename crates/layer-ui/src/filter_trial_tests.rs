@@ -575,7 +575,7 @@ fn m42_trial_exit_table_matches_baseline_without_trial() {
                 64,
                 layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
             );
-            s.discard_closed_document(fresh).unwrap();
+            s.discard_closed_document(fresh);
         }),
         ("hold_document_switch", |s| { let _ = s.hold_document_switch().unwrap(); }),
         ("park_document", |s| { let _ = s.park_document().unwrap(); }),

@@ -3296,42 +3296,22 @@ impl OwnerRuntime {
     }
 
     fn retire_last_gallery_tab_to_idle(&mut self, closing_tab: u64, keep_recovery: bool) {
-        match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
-            Ok(doc) => {
-                match self.session.discard_closed_document(doc) {
-                    Ok(change) => self.batch_regions |= change.regions,
-                    Err(error) => {
-                        if let Some(flight) = self.gallery.flight.as_mut() {
-                            flight.capture_pending = false;
-                        }
-                        self.publish_document_close_reset();
-                        self.surface_host_error(error);
-                        return;
-                    }
-                }
-                self.refresh_gallery_snapshot_gpu();
-                self.drawing_tabs.startup_replaceable = true;
-                self.gallery.canvas_idle = true;
-                self.set_awaiting_document_frame(None);
-                self.reset_navigator_host(true);
-                let _ = self.session.renderer_mut().set_navigator(None);
-                self.show_screen(ScreenMode::Gallery);
-                if !keep_recovery {
-                    self.take_recovered_tab(closing_tab, false);
-                }
-                self.gallery.refresh_list();
-                self.publish_gallery_snapshot();
-                if self.deferred_ui_snapshot { self.publish_gallery_transition_now(); }
-                self.checkpoint_recovery_soon();
-            }
-            Err(error) => {
-                if let Some(flight) = self.gallery.flight.as_mut() {
-                    flight.capture_pending = false;
-                }
-                self.publish_document_close_reset();
-                self.surface_host_error(error);
-            }
+        let blank = layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone());
+        self.batch_regions |= self.session.discard_closed_document(blank).regions;
+        self.refresh_gallery_snapshot_gpu();
+        self.drawing_tabs.startup_replaceable = true;
+        self.gallery.canvas_idle = true;
+        self.set_awaiting_document_frame(None);
+        self.reset_navigator_host(true);
+        let _ = self.session.renderer_mut().set_navigator(None);
+        self.show_screen(ScreenMode::Gallery);
+        if !keep_recovery {
+            self.take_recovered_tab(closing_tab, false);
         }
+        self.gallery.refresh_list();
+        self.publish_gallery_snapshot();
+        if self.deferred_ui_snapshot { self.publish_gallery_transition_now(); }
+        self.checkpoint_recovery_soon();
     }
 
     pub(super) fn flush_closing_gallery_tab_before_drop(&mut self, closing_tab: u64) -> bool {
@@ -8528,6 +8508,17 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.is_canvas_idle()));
         assert!(gallery_presents_through_a_running_canvas_worker(&owner));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_drawing_closes_while_memory_is_full() {
+        let (dir, mut owner) = only_saved_drawing_on_screen("close-last-memory-full");
+        let budget = owner.runtime().memory_budget.clone();
+        let _full = budget.admit_import(budget.import_headroom_bytes()).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.is_canvas_idle()));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

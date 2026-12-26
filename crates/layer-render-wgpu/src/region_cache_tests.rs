@@ -1015,7 +1015,7 @@ fn startup_ring_session()->layer_ui::UiSession<WgpuRasterizer> {
 
 fn startup_session(extent:[u32;2],pixel:impl Fn(u32,u32)->[u8;4]+Sync)->layer_ui::UiSession<WgpuRasterizer> {
     use layer_ui::{Localizer,UiLanguage,ScreenInfo,UiSession,Platform};
-    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English),layer_core::MemoryBudget::process()).unwrap();
+    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English),layer_core::MemoryBudget::process());
     let SourceTarget::Paint(handle)=doc.drawing_content().unwrap() else {unreachable!()};
     let image=layer_core::color::source::rgba8_source(extent,pixel);
     let paint=doc.artwork.paint.get_mut(handle).unwrap();

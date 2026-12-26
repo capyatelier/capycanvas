@@ -105,11 +105,15 @@ impl DrawingSetup {
         if limits.memory.is_some_and(|memory|memory==0 || limits.working_bytes.is_some_and(|working|working>memory)) { return Err(SetupProblem::Memory); }
         Ok(())
     }
-    pub fn project(&self, id: PortableId, paper: Option<TextureSource>, limits: CanvasLimits, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
-        self.validate(limits).map_err(|problem| problem.error(l))?;
+    fn document(&self, id: PortableId, paper: Option<TextureSource>, l: &Localizer) -> Document {
         let mut document = self.options().document_on(id, paper, l);
         document.set_paper_color(self.paper.color);
         document.set_paper_relief(self.paper.relief as f32);
+        document
+    }
+    pub fn project(&self, id: PortableId, paper: Option<TextureSource>, limits: CanvasLimits, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
+        self.validate(limits).map_err(|problem| problem.error(l))?;
+        let document = self.document(id, paper, l);
         let mut document = if self.paper.texture.is_some() { document } else { document.without_paper().map_err(|error| error.to_string())? };
         let reservation = match limits.working_bytes {
             Some(working) => Some(budget.admit_import(working).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?),
@@ -435,8 +439,8 @@ pub struct ScreenInfo {
 pub fn built_in(id: &str, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
     let mut setup = built_in_presets().iter().find(|preset| preset.id == id)?.setup.clone();
     if matches!(id, THIS_SCREEN | SCREEN_PAD) && let Some(screen) = screen {
-        setup.width = Measure::new(f64::from(screen.extent[0].max(1)));
-        setup.height = Measure::new(f64::from(screen.extent[1].max(1)));
+        setup.width = Measure::new(f64::from(screen.extent[0].clamp(1, layer_core::MAX_EXTENT)));
+        setup.height = Measure::new(f64::from(screen.extent[1].clamp(1, layer_core::MAX_EXTENT)));
         setup.resolution = screen.ppi.unwrap_or(SCREEN_PPI).clamp(1, MAX_NEW_DOCUMENT_RESOLUTION);
     }
     Some(setup)
@@ -450,10 +454,10 @@ pub fn startup_setup(screen: Option<ScreenInfo>) -> DrawingSetup {
     setup
 }
 
-pub fn startup_drawing(screen: Option<ScreenInfo>, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
+pub fn startup_drawing(screen: Option<ScreenInfo>, l: &Localizer, budget: layer_core::MemoryBudget) -> Document {
     let setup = startup_setup(screen);
     let paper = setup.paper.texture.as_deref().and_then(layer_core::paper::built_in_paper).expect("startup paper").texture.clone();
-    setup.project(PortableId::random(), paper, CanvasLimits::default(), l, budget)
+    setup.document(PortableId::random(), paper, l).with_memory(layer_core::DocumentMemory::new(budget, None))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1167,7 +1171,7 @@ mod tests {
             (Some(ScreenInfo { extent: [1206, 2622], ppi: Some(460) }), [1206, 2622], 460),
             (Some(ScreenInfo { extent: [2048, 2732], ppi: Some(264) }), [2048, 2732], 264),
         ] {
-            let opened = startup_drawing(screen, &english(), layer_core::MemoryBudget::process()).unwrap();
+            let opened = startup_drawing(screen, &english(), layer_core::MemoryBudget::process());
             assert_eq!((opened.composition().size, opened.composition().resolution), (extent, Some(layer_core::ImageResolution::ppi(ppi))));
             assert_eq!(opened.composition().color, DocumentColor::default());
             let paper = opened.bottom_paper().unwrap();
@@ -1215,18 +1219,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_drawing_uses_supplied_budget() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let l = english();
-        let facts = || layer_core::MemoryFacts { total_bytes: Some(16 * GIB), available_bytes: Some(12 * GIB), ..Default::default() };
-        let tight = layer_core::MemoryBudget::with_facts(facts());
-        let _hold = tight.admit_import(tight.import_headroom_bytes()).unwrap();
-        assert_eq!(startup_drawing(None, &l, tight).unwrap_err(), layer_core::MEMORY_BUDGET_EXCEEDED);
-
-        let roomy = layer_core::MemoryBudget::with_facts(facts());
-        let before = roomy.import_headroom_bytes();
-        let doc = startup_drawing(None, &l, roomy.clone()).unwrap();
-        assert!(roomy.import_headroom_bytes() < before);
-        drop(doc);
+    fn a_startup_drawing_counts_in_its_budget_without_waiting_for_room() {
+        let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { total_bytes: Some(16 << 30), available_bytes: Some(12 << 30), ..Default::default() });
+        let _full = budget.admit_import(budget.import_headroom_bytes()).unwrap();
+        let before = budget.snapshot().ram_physical_bytes;
+        let _editor = layer_core::Editor::new(startup_drawing(None, &english(), budget.clone()));
+        budget.flush_reports();
+        assert!(budget.snapshot().ram_physical_bytes > before);
     }
 }
