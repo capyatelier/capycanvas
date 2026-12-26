@@ -126,50 +126,32 @@ pub(super) struct TransformStep {
     pub rotation: f64,
 }
 
-pub(super) fn reduce_transform<I>(pairs: I) -> Option<TransformStep>
-where
-    I: Iterator<Item = (Point, Point)> + Clone,
-{
-    let mut count = 0usize;
-    let (mut px, mut py, mut qx, mut qy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for (a, b) in pairs.clone() {
-        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
-            return None;
-        }
-        px += f64::from(a[0]);
-        py += f64::from(a[1]);
-        qx += f64::from(b[0]);
-        qy += f64::from(b[1]);
-        count += 1;
+pub(super) fn opposing_motion(a0: Point, a1: Point, b0: Point, b1: Point, slop: f32) -> bool {
+    let da = delta(a1, a0);
+    let db = delta(b1, b0);
+    length(da) >= slop && length(db) >= slop && dot(da, db) < 0.0
+}
+
+pub(super) fn reduce_transform([(a0, b0), (a1, b1)]: [(Point, Point); 2]) -> Option<TransformStep> {
+    if ![a0[0], a0[1], b0[0], b0[1], a1[0], a1[1], b1[0], b1[1]].into_iter().all(f32::is_finite) {
+        return None;
     }
-    if count < 2 { return None; }
-    let n = count as f64;
-    let (px, py) = (px / n, py / n);
-    let (qx, qy) = (qx / n, qy / n);
-    let (mut prev_dist, mut curr_dist) = (0.0f64, 0.0f64);
-    let (mut rot_sum, mut rot_weight) = (0.0f64, 0.0f64);
-    for (a, b) in pairs {
-        let (ux, uy) = (f64::from(a[0]) - px, f64::from(a[1]) - py);
-        let (vx, vy) = (f64::from(b[0]) - qx, f64::from(b[1]) - qy);
-        prev_dist += ux.hypot(uy);
-        curr_dist += vx.hypot(vy);
-        let weight = 0.5 * (ux + vx).hypot(uy + vy);
-        if weight > 0.0 {
-            let cross = ux * vy - uy * vx;
-            let dot = ux * vx + uy * vy;
-            rot_sum += cross.atan2(dot) * weight;
-            rot_weight += weight;
-        }
-    }
-    let prev_radius = prev_dist / n;
-    let curr_radius = curr_dist / n;
+    let (px, py) = (0.5 * (f64::from(a0[0]) + f64::from(a1[0])), 0.5 * (f64::from(a0[1]) + f64::from(a1[1])));
+    let (qx, qy) = (0.5 * (f64::from(b0[0]) + f64::from(b1[0])), 0.5 * (f64::from(b0[1]) + f64::from(b1[1])));
+    let (ux, uy) = (f64::from(a1[0]) - px, f64::from(a1[1]) - py);
+    let (vx, vy) = (f64::from(b1[0]) - qx, f64::from(b1[1]) - qy);
+    let (prev_radius, curr_radius) = (ux.hypot(uy), vx.hypot(vy));
     let scale = if prev_radius > 0.0 && curr_radius > 0.0 {
         let ratio = curr_radius / prev_radius;
         if ratio.is_finite() && (ratio as f32).is_finite() && (ratio as f32) > 0.0 { ratio } else { 1.0 }
     } else {
         1.0
     };
-    let rotation = if rot_weight > 0.0 { rot_sum / rot_weight } else { 0.0 };
+    let rotation = if prev_radius > 0.0 && curr_radius > 0.0 && (ux + vx).hypot(uy + vy) > 0.0 {
+        (ux * vy - uy * vx).atan2(ux * vx + uy * vy)
+    } else {
+        0.0
+    };
     let pan = [qx - px, qy - py];
     if !pan[0].is_finite() || !pan[1].is_finite() || !rotation.is_finite() || !prev_radius.is_finite() {
         return None;

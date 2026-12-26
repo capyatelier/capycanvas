@@ -757,13 +757,13 @@ fn scrub_transverse_allowance_sticky_rejection_and_guard_cases() {
         let camera = s.state.camera.view();
         scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
         scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
-        assert_ne!(s.state.camera.view(), camera, "provisional view moves while scrubbing");
+        assert_eq!(s.state.camera.view(), camera, "view stays still while scrubbing");
         finger(&mut s, 10, ContactPhase::Move, [330., 400. + dy], 150);
         scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
         scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
         assert_eq!(is_cleared(&s, painted_cp), expect_clear, "horizontal dy={dy}");
         if expect_clear {
-            assert_eq!(s.state.camera.view(), camera, "completed scrub restores starting camera");
+            assert_eq!(s.state.camera.view(), camera, "completed scrub leaves starting camera intact");
             let cp = s.engine.checkpoint();
             scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 350, 3);
             scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 400, 3);
@@ -775,7 +775,7 @@ fn scrub_transverse_allowance_sticky_rejection_and_guard_cases() {
         } else {
             scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 450, 3);
             assert_live_artwork_eq(s.engine.document(), &painted);
-            assert_ne!(s.state.camera.view(), camera, "rejected scrub keeps provisional navigation");
+            assert_eq!(s.state.camera.view(), camera, "rejected scrub leaves view unchanged");
         }
     }
 
@@ -898,16 +898,16 @@ fn scrub_transverse_allowance_sticky_rejection_and_guard_cases() {
     finger(&mut active_pair, 11, ContactPhase::Down, [380., 400.], 10);
     finger(&mut active_pair, 10, ContactPhase::Move, [330., 400.], 50);
     finger(&mut active_pair, 11, ContactPhase::Move, [410., 400.], 50);
-    finger(&mut active_pair, 12, ContactPhase::Down, [460., 400.], 80);
+    finger(&mut active_pair, 12, ContactPhase::Down, [460., 400.], 250);
     for (step, dx) in [60., 0., 60.].into_iter().enumerate() {
-        let t = 150 + step as u64 * 100;
+        let t = 300 + step as u64 * 100;
         finger(&mut active_pair, 10, ContactPhase::Move, [330. + dx, 400.], t);
         finger(&mut active_pair, 11, ContactPhase::Move, [410. + dx, 400.], t);
         finger(&mut active_pair, 12, ContactPhase::Move, [460. + dx, 400.], t);
     }
-    finger(&mut active_pair, 10, ContactPhase::Up, [390., 400.], 450);
-    finger(&mut active_pair, 11, ContactPhase::Up, [470., 400.], 450);
-    finger(&mut active_pair, 12, ContactPhase::Up, [520., 400.], 450);
+    finger(&mut active_pair, 10, ContactPhase::Up, [390., 400.], 600);
+    finger(&mut active_pair, 11, ContactPhase::Up, [470., 400.], 600);
+    finger(&mut active_pair, 12, ContactPhase::Up, [520., 400.], 600);
     assert_live_artwork_eq(active_pair.engine.document(), &painted);
 }
 
@@ -1723,7 +1723,7 @@ fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
 }
 
 #[test]
-fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continuation() {
+fn continuous_canvas_navigation_ignores_late_extra_fingers_and_continues_through_lifts() {
     for lift_first_oldest in [false, true] {
         let mut s = painted_session();
         s.state.settings.finger_drawing = FingerDrawing::Off;
@@ -1735,34 +1735,32 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
         finger(&mut s, 1, ContactPhase::Move, [330., 400.], 30);
         finger(&mut s, 2, ContactPhase::Move, [530., 400.], 40);
         let after_pair = s.state.camera.clone();
-        finger(&mut s, 3, ContactPhase::Down, [430., 500.], 50);
-        assert_eq!(s.state.camera, after_pair, "adding a third finger must not jump");
-        finger(&mut s, 3, ContactPhase::Move, [460., 500.], 60);
-        assert_ne!(s.state.camera, after_pair, "moving a third finger continues the transform");
-        let after_trio = s.state.camera.clone();
-        finger(&mut s, 4, ContactPhase::Down, [430., 300.], 65);
-        assert_eq!(s.state.camera, after_trio, "adding a fourth finger must not jump");
-        finger(&mut s, 4, ContactPhase::Move, [460., 300.], 70);
-        assert_ne!(s.state.camera, after_trio, "moving a fourth finger continues the transform");
-        let after_quad = s.state.camera.clone();
-        finger(&mut s, 4, ContactPhase::Cancel, [460., 300.], 72);
-        assert_eq!(s.state.camera, after_quad, "cancelling a member rebases without jumping");
-        finger(&mut s, 3, ContactPhase::Up, [460., 500.], 75);
+        finger(&mut s, 3, ContactPhase::Down, [430., 500.], 250);
+        assert_eq!(s.state.camera, after_pair, "adding a late third finger must not jump");
+        finger(&mut s, 3, ContactPhase::Move, [460., 500.], 260);
+        assert_eq!(s.state.camera, after_pair, "moving a late third finger must not steer");
+        finger(&mut s, 4, ContactPhase::Down, [430., 300.], 265);
+        assert_eq!(s.state.camera, after_pair, "adding a late fourth finger must not jump");
+        finger(&mut s, 4, ContactPhase::Move, [460., 300.], 270);
+        assert_eq!(s.state.camera, after_pair, "moving a late fourth finger must not steer");
+        finger(&mut s, 4, ContactPhase::Cancel, [460., 300.], 272);
+        assert_eq!(s.state.camera, after_pair, "cancelling an ignored finger must not jump");
+        finger(&mut s, 3, ContactPhase::Up, [460., 500.], 275);
         let (lifted, survivor, pos) = if lift_first_oldest { (1, 2, [530., 400.]) } else { (2, 1, [330., 400.]) };
-        finger(&mut s, lifted, ContactPhase::Up, [0., 0.], 80);
-        assert_eq!(s.state.camera, after_quad, "lifting down to one finger must not jump");
+        finger(&mut s, lifted, ContactPhase::Up, [0., 0.], 280);
+        assert_eq!(s.state.camera, after_pair, "lifting down to one finger must not jump");
         let anchor = s.state.camera.input_transform().map(Point { x: pos[0], y: pos[1] });
-        finger(&mut s, survivor, ContactPhase::Move, [pos[0] + 1., pos[1]], 90);
+        finger(&mut s, survivor, ContactPhase::Move, [pos[0] + 1., pos[1]], 290);
         let moved = s.state.camera.input_transform().map(Point { x: pos[0] + 1., y: pos[1] });
         assert!((moved.x - anchor.x).hypot(moved.y - anchor.y) < 0.01, "1 pt surviving pan keeps anchor");
-        assert!((s.state.camera.translation[0] - after_quad.translation[0] - 1.0).abs() < 0.01);
+        assert!((s.state.camera.translation[0] - after_pair.translation[0] - 1.0).abs() < 0.01);
         let before_readd = s.state.camera.clone();
-        finger(&mut s, 5, ContactPhase::Down, [pos[0] + 101., pos[1]], 100);
+        finger(&mut s, 5, ContactPhase::Down, [pos[0] + 101., pos[1]], 300);
         assert_eq!(s.state.camera, before_readd, "re-adding a second finger must not jump");
-        finger(&mut s, 5, ContactPhase::Move, [pos[0] + 131., pos[1]], 110);
+        finger(&mut s, 5, ContactPhase::Move, [pos[0] + 131., pos[1]], 310);
         assert_ne!(s.state.camera, before_readd);
-        finger(&mut s, 5, ContactPhase::Up, [pos[0] + 131., pos[1]], 120);
-        finger(&mut s, survivor, ContactPhase::Up, [pos[0] + 1., pos[1]], 130);
+        finger(&mut s, 5, ContactPhase::Up, [pos[0] + 131., pos[1]], 320);
+        finger(&mut s, survivor, ContactPhase::Up, [pos[0] + 1., pos[1]], 330);
         assert_eq!(s.state.layers.len(), layers, "rebound tap must not leak");
         assert_eq!(s.engine.checkpoint(), checkpoint, "history must not leak");
         assert!(!s.animating_view(), "quick fit must not leak");
@@ -1785,10 +1783,10 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
     let painted = s.engine.document().clone();
     scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
     scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
-    assert_ne!(s.state.camera.view(), start_cam.view(), "provisional navigation runs during scrub leg 1");
+    assert_eq!(s.state.camera.view(), start_cam.view(), "view stays still during scrub leg 1");
     scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
     scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
-    assert_eq!(s.state.camera.view(), start_cam.view(), "completed scrub restores starting view");
+    assert_eq!(s.state.camera.view(), start_cam.view(), "completed scrub keeps starting view");
     assert!(s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty());
     scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 350, 3);
     invoke(&mut s, CommandId::Undo);
@@ -1799,10 +1797,9 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
     let painted = incomplete.engine.document().clone();
     scrub_contacts(&mut incomplete, ContactPhase::Down, [0.; 2], 0, 3);
     scrub_contacts(&mut incomplete, ContactPhase::Move, [60., 0.], 100, 3);
-    let moved_cam = incomplete.state.camera.view();
-    assert_ne!(moved_cam, start_cam.view());
+    assert_eq!(incomplete.state.camera.view(), start_cam.view(), "incomplete scrub never moves the view");
     scrub_contacts(&mut incomplete, ContactPhase::Up, [60., 0.], 200, 3);
-    assert_eq!(incomplete.state.camera.view(), moved_cam, "incomplete scrub retains its navigation");
+    assert_eq!(incomplete.state.camera.view(), start_cam.view(), "incomplete scrub leaves view unchanged");
     assert_live_artwork_eq(incomplete.engine.document(), &painted);
 }
 
@@ -1857,7 +1854,7 @@ fn a_two_finger_pan_moves_the_canvas_as_far_as_the_fingers() {
 }
 
 #[test]
-fn a_finger_joining_a_pending_pinch_moves_the_canvas_only_from_the_join() {
+fn a_third_finger_joining_a_pending_pair_never_moves_the_canvas() {
     for platform in Platform::ALL {
         let mut s = session(platform);
         let start = s.state.camera.clone();
@@ -1866,8 +1863,6 @@ fn a_finger_joining_a_pending_pinch_moves_the_canvas_only_from_the_join() {
         finger(&mut s, 10, ContactPhase::Move, [406., 400.], 20);
         finger(&mut s, 12, ContactPhase::Down, [500., 600.], 30);
         assert_eq!(s.state.camera, start, "{platform:?}: joining a pending pair stays still");
-        let centroid = [(406. + 600. + 500.) / 3., (400. + 400. + 600.) / 3.];
-        let anchor = s.state.camera.input_transform().map(Point { x: centroid[0], y: centroid[1] });
         for i in 1..=10u64 {
             let dy = 2. * i as f32;
             for (id, [x, y]) in [(10, [406., 400.]), (11, [600., 400.]), (12, [500., 600.])] {
@@ -1875,12 +1870,11 @@ fn a_finger_joining_a_pending_pinch_moves_the_canvas_only_from_the_join() {
             }
             pinch_frame(&mut s, 34 + i * 8);
         }
-        let shift = [0, 1].map(|axis| s.state.camera.translation[axis] - start.translation[axis]);
-        assert!(shift[0].abs() < 1e-3 && (shift[1] - 20.).abs() < 1e-3, "{platform:?}: the canvas moved {shift:?} pt");
-        assert_under(&s, anchor, [centroid[0], centroid[1] + 20.], &format!("{platform:?}"));
-        let joined = s.state.camera.clone();
+        assert_eq!(s.state.camera, start, "{platform:?}: three fingers never navigate");
         finger(&mut s, 12, ContactPhase::Up, [500., 620.], 200);
-        assert_eq!(s.state.camera, joined, "{platform:?}: a lift stays still");
+        finger(&mut s, 10, ContactPhase::Move, [440., 440.], 220);
+        finger(&mut s, 11, ContactPhase::Move, [640., 440.], 225);
+        assert_eq!(s.state.camera, start, "{platform:?}: lifting back to two still never navigates");
     }
 }
 
@@ -2949,4 +2943,212 @@ fn indirect_scale_quick_pinch_fits_restores_and_keeps_ambiguous_or_cancelled_ges
     s.state.settings.quick_pinch_restore = false;
     assert!(run_pinch(&mut s, &[0.55], 80, 10, true, false, 3500).0.is_some());
     assert!(run_pinch(&mut s, &[1.55], 80, 10, true, false, 4000).0.is_none());
+}
+
+#[test]
+fn three_finger_gestures_never_move_the_canvas_and_rule_three_handles_withdrawal_and_grazing() {
+    let is_cleared = |s: &UiSession<Recorder>, painted_cp: u64| {
+        s.engine.checkpoint() != painted_cp
+            && s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty()
+    };
+
+    for (name, end_pos) in [
+        ("drag", [[390., 400.], [470., 400.], [550., 400.]]),
+        ("pinch", [[240., 400.], [380., 400.], [520., 400.]]),
+        ("rotate", [[300., 340.], [380., 400.], [460., 460.]]),
+    ] {
+        let mut s = painted_session();
+        let cam0 = s.state.camera.view();
+        let starts = [[300., 400.], [380., 400.], [460., 400.]];
+        for (i, pos) in starts.into_iter().enumerate() {
+            finger(&mut s, 10 + i as u64, ContactPhase::Down, pos, i as u64 * 10);
+        }
+        for (i, pos) in end_pos.into_iter().enumerate() {
+            finger(&mut s, 10 + i as u64, ContactPhase::Move, pos, 60 + i as u64 * 5);
+        }
+        assert_eq!(s.state.camera.view(), cam0, "three-finger {name} must leave view unchanged");
+        finger(&mut s, 12, ContactPhase::Up, end_pos[2], 120);
+        finger(&mut s, 10, ContactPhase::Move, [end_pos[0][0] + 60., end_pos[0][1]], 150);
+        finger(&mut s, 11, ContactPhase::Move, [end_pos[1][0] + 60., end_pos[1][1]], 155);
+        assert_eq!(s.state.camera.view(), cam0, "three-finger {name} lifted to two must leave view unchanged");
+        finger(&mut s, 11, ContactPhase::Up, [end_pos[1][0] + 60., end_pos[1][1]], 180);
+        finger(&mut s, 10, ContactPhase::Move, [end_pos[0][0] + 120., end_pos[0][1]], 210);
+        assert_eq!(s.state.camera.view(), cam0, "three-finger {name} lifted to one must leave view unchanged");
+        finger(&mut s, 10, ContactPhase::Up, [end_pos[0][0] + 120., end_pos[0][1]], 240);
+    }
+
+    let mut failed_scrub = painted_session();
+    let cam0 = failed_scrub.state.camera.view();
+    let painted = failed_scrub.engine.document().clone();
+    scrub_contacts(&mut failed_scrub, ContactPhase::Down, [0.; 2], 0, 3);
+    scrub_contacts(&mut failed_scrub, ContactPhase::Move, [60., 0.], 80, 3);
+    finger(&mut failed_scrub, 10, ContactPhase::Move, [330., 460.], 120);
+    scrub_contacts(&mut failed_scrub, ContactPhase::Move, [0., 0.], 180, 3);
+    scrub_contacts(&mut failed_scrub, ContactPhase::Move, [60., 0.], 240, 3);
+    assert_eq!(failed_scrub.state.camera.view(), cam0, "failed scrub must leave view unchanged");
+    finger(&mut failed_scrub, 12, ContactPhase::Up, [520., 400.], 270);
+    finger(&mut failed_scrub, 10, ContactPhase::Move, [420., 400.], 300);
+    finger(&mut failed_scrub, 11, ContactPhase::Move, [500., 400.], 305);
+    assert_eq!(failed_scrub.state.camera.view(), cam0, "failed scrub lifted to two must leave view unchanged");
+    finger(&mut failed_scrub, 11, ContactPhase::Up, [500., 400.], 330);
+    finger(&mut failed_scrub, 10, ContactPhase::Move, [480., 400.], 360);
+    assert_eq!(failed_scrub.state.camera.view(), cam0, "failed scrub lifted to one must leave view unchanged");
+    finger(&mut failed_scrub, 10, ContactPhase::Up, [480., 400.], 390);
+    assert_live_artwork_eq(failed_scrub.engine.document(), &painted);
+
+    let mut late_scrub = painted_session();
+    let cam0 = late_scrub.state.camera.view();
+    let painted_cp = late_scrub.engine.checkpoint();
+    finger(&mut late_scrub, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut late_scrub, 11, ContactPhase::Down, [380., 400.], 20);
+    finger(&mut late_scrub, 10, ContactPhase::Move, [380., 400.], 105);
+    finger(&mut late_scrub, 11, ContactPhase::Move, [460., 400.], 110);
+    assert_ne!(late_scrub.state.camera.view(), cam0, "pair moves before third lands");
+    finger(&mut late_scrub, 12, ContactPhase::Down, [540., 400.], 120);
+    assert_eq!(late_scrub.state.camera.view(), cam0, "third finger at 120 ms withdraws transform and returns view");
+    for (step, dx) in [-40., 0., -40.].into_iter().enumerate() {
+        let t = 220 + step as u64 * 100;
+        finger(&mut late_scrub, 10, ContactPhase::Move, [380. + dx, 400.], t);
+        finger(&mut late_scrub, 11, ContactPhase::Move, [460. + dx, 400.], t + 5);
+        finger(&mut late_scrub, 12, ContactPhase::Move, [540. + dx, 400.], t + 10);
+    }
+    assert!(is_cleared(&late_scrub, painted_cp), "scrub armed at 120 ms clears the layer");
+    assert_eq!(late_scrub.state.camera.view(), cam0, "view stays at start after scrub");
+    finger(&mut late_scrub, 10, ContactPhase::Up, [340., 400.], 460);
+    finger(&mut late_scrub, 11, ContactPhase::Up, [420., 400.], 465);
+    finger(&mut late_scrub, 12, ContactPhase::Up, [500., 400.], 470);
+
+    let mut staggered_pan = painted_session();
+    let cam0 = staggered_pan.state.camera.view();
+    finger(&mut staggered_pan, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut staggered_pan, 11, ContactPhase::Down, [380., 400.], 165);
+    finger(&mut staggered_pan, 10, ContactPhase::Move, [360., 400.], 200);
+    finger(&mut staggered_pan, 11, ContactPhase::Move, [440., 400.], 205);
+    assert_ne!(staggered_pan.state.camera.view(), cam0, "staggered pair pans before third lands");
+    finger(&mut staggered_pan, 12, ContactPhase::Down, [520., 400.], 225);
+    assert_eq!(staggered_pan.state.camera.view(), cam0, "third finger within 200 ms of second returns the view");
+    finger(&mut staggered_pan, 10, ContactPhase::Move, [400., 400.], 260);
+    finger(&mut staggered_pan, 11, ContactPhase::Move, [480., 400.], 265);
+    finger(&mut staggered_pan, 12, ContactPhase::Move, [560., 400.], 270);
+    assert_eq!(staggered_pan.state.camera.view(), cam0, "view stays fixed after withdrawal");
+    finger(&mut staggered_pan, 10, ContactPhase::Up, [400., 400.], 300);
+    finger(&mut staggered_pan, 11, ContactPhase::Up, [480., 400.], 305);
+    finger(&mut staggered_pan, 12, ContactPhase::Up, [560., 400.], 310);
+
+    let mut grazing = painted_session();
+    let cam0 = grazing.state.camera.view();
+    finger(&mut grazing, 10, ContactPhase::Down, [400., 400.], 0);
+    finger(&mut grazing, 11, ContactPhase::Down, [600., 400.], 20);
+    finger(&mut grazing, 10, ContactPhase::Move, [350., 400.], 125);
+    finger(&mut grazing, 11, ContactPhase::Move, [650., 400.], 130);
+    let after_spread = grazing.state.camera.clone();
+    assert!(after_spread.zoom > cam0.document_to_surface[0] * 1.4 || (after_spread.zoom / painted_session().state.camera.zoom - 1.5).abs() < 0.05);
+    finger(&mut grazing, 12, ContactPhase::Down, [500., 550.], 165);
+    assert_eq!(grazing.state.camera, after_spread, "grazing third finger during pinch does not jump or return view");
+    finger(&mut grazing, 12, ContactPhase::Move, [580., 620.], 180);
+    assert_eq!(grazing.state.camera, after_spread, "grazing third finger does not steer the pinch");
+    finger(&mut grazing, 10, ContactPhase::Move, [300., 400.], 200);
+    finger(&mut grazing, 11, ContactPhase::Move, [700., 400.], 205);
+    assert!(grazing.state.camera.zoom > after_spread.zoom, "pinch continues with the original pair");
+    finger(&mut grazing, 10, ContactPhase::Up, [300., 400.], 240);
+    finger(&mut grazing, 11, ContactPhase::Up, [700., 400.], 245);
+    finger(&mut grazing, 12, ContactPhase::Up, [580., 620.], 250);
+
+    let mut late_third = painted_session();
+    finger(&mut late_third, 10, ContactPhase::Down, [350., 400.], 0);
+    finger(&mut late_third, 11, ContactPhase::Down, [550., 400.], 20);
+    finger(&mut late_third, 10, ContactPhase::Move, [400., 400.], 100);
+    finger(&mut late_third, 11, ContactPhase::Move, [600., 400.], 110);
+    let before_third = late_third.state.camera.clone();
+    finger(&mut late_third, 12, ContactPhase::Down, [500., 550.], 300);
+    assert_eq!(late_third.state.camera, before_third, "third finger at 300 ms does not withdraw or jump");
+    finger(&mut late_third, 12, ContactPhase::Move, [600., 650.], 320);
+    assert_eq!(late_third.state.camera, before_third, "third finger at 300 ms does not steer");
+    finger(&mut late_third, 10, ContactPhase::Move, [350., 400.], 340);
+    finger(&mut late_third, 11, ContactPhase::Move, [650., 400.], 345);
+    assert!(late_third.state.camera.zoom > before_third.zoom, "pair keeps pinching after 300 ms third finger");
+    let before_handoff = late_third.state.camera.clone();
+    finger(&mut late_third, 10, ContactPhase::Up, [350., 400.], 360);
+    assert_eq!(late_third.state.camera, before_handoff, "lifting one driver hands off without a jump");
+    finger(&mut late_third, 12, ContactPhase::Move, [650., 650.], 380);
+    assert_ne!(late_third.state.camera, before_handoff, "third finger takes over once a driver lifts");
+    finger(&mut late_third, 11, ContactPhase::Up, [650., 400.], 400);
+    let one_left = late_third.state.camera.clone();
+    finger(&mut late_third, 12, ContactPhase::Move, [690., 650.], 420);
+    assert_ne!(late_third.state.camera, one_left, "one finger left keeps panning");
+    finger(&mut late_third, 12, ContactPhase::Up, [690., 650.], 440);
+
+    let mut move_canvas = painted_session();
+    move_canvas.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let cam0 = move_canvas.state.camera.view();
+    finger(&mut move_canvas, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut move_canvas, 10, ContactPhase::Move, [370., 400.], 60);
+    assert_ne!(move_canvas.state.camera.view(), cam0, "Move Canvas single finger pans by 60 ms");
+    finger(&mut move_canvas, 11, ContactPhase::Down, [450., 400.], 85);
+    finger(&mut move_canvas, 12, ContactPhase::Down, [530., 400.], 105);
+    assert_eq!(move_canvas.state.camera.view(), cam0, "Move Canvas single-finger drag withdrawn by fingers 2 and 3");
+    finger(&mut move_canvas, 10, ContactPhase::Move, [420., 400.], 140);
+    finger(&mut move_canvas, 11, ContactPhase::Move, [500., 400.], 145);
+    finger(&mut move_canvas, 12, ContactPhase::Move, [580., 400.], 150);
+    assert_eq!(move_canvas.state.camera.view(), cam0, "three fingers cannot move view after Move Canvas withdrawal");
+    finger(&mut move_canvas, 12, ContactPhase::Up, [580., 400.], 180);
+    finger(&mut move_canvas, 11, ContactPhase::Up, [500., 400.], 190);
+    finger(&mut move_canvas, 10, ContactPhase::Move, [480., 400.], 220);
+    assert_eq!(move_canvas.state.camera.view(), cam0, "last remaining finger cannot move view until all lift");
+    finger(&mut move_canvas, 10, ContactPhase::Up, [480., 400.], 250);
+
+    for tool in [CommandId::Zoom, CommandId::RotateView] {
+        let mut three = painted_session();
+        three.state.settings.finger_drawing = FingerDrawing::Off;
+        invoke(&mut three, tool);
+        let cam0 = three.state.camera.view();
+        finger(&mut three, 10, ContactPhase::Down, [300., 400.], 0);
+        finger(&mut three, 11, ContactPhase::Down, [420., 400.], 25);
+        finger(&mut three, 12, ContactPhase::Down, [540., 400.], 55);
+        finger(&mut three, 12, ContactPhase::Move, [660., 520.], 90);
+        assert_eq!(three.state.camera.view(), cam0, "{tool:?}: third finger drag with three down must not move view");
+        finger(&mut three, 10, ContactPhase::Up, [300., 400.], 120);
+        finger(&mut three, 11, ContactPhase::Up, [420., 400.], 125);
+        finger(&mut three, 12, ContactPhase::Up, [660., 520.], 130);
+
+        let mut two = painted_session();
+        two.state.settings.finger_drawing = FingerDrawing::Off;
+        invoke(&mut two, tool);
+        let zoom0 = two.state.camera.zoom;
+        finger(&mut two, 10, ContactPhase::Down, [400., 400.], 0);
+        finger(&mut two, 11, ContactPhase::Down, [600., 400.], 25);
+        finger(&mut two, 10, ContactPhase::Move, [300., 400.], 70);
+        finger(&mut two, 11, ContactPhase::Move, [700., 400.], 75);
+        assert!((two.state.camera.zoom / zoom0 - 2.0).abs() < 0.05, "{tool:?}: two fingers pinch as usual");
+        finger(&mut two, 10, ContactPhase::Up, [300., 400.], 120);
+        finger(&mut two, 11, ContactPhase::Up, [700., 400.], 125);
+    }
+
+    let mut mac = painted_session();
+    mac.state.platform = Platform::Mac;
+    let tp = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
+        s.input(UiInput::TrackpadTouch { id, phase, position: pos, time_ns: 1_000_000_000 + ms * 1_000_000 }).unwrap()
+    };
+    let cam0 = mac.state.camera.view();
+    tp(&mut mac, 1, ContactPhase::Down, [100., 100.], 0);
+    tp(&mut mac, 2, ContactPhase::Down, [140., 100.], 10);
+    tp(&mut mac, 3, ContactPhase::Down, [180., 100.], 20);
+    tp(&mut mac, 3, ContactPhase::Up, [180., 100.], 60);
+    mac.multi_touch_gesture([400., 400.], [400., 400.], 1.25, 0.1).unwrap();
+    assert_eq!(mac.state.camera.view(), cam0, "three-finger trackpad gesture still suspends navigation after lifting to two");
+    tp(&mut mac, 2, ContactPhase::Up, [140., 100.], 80);
+    mac.multi_touch_gesture([400., 400.], [400., 400.], 1.25, 0.1).unwrap();
+    assert_eq!(mac.state.camera.view(), cam0, "three-finger trackpad gesture still suspends navigation after lifting to one");
+    tp(&mut mac, 1, ContactPhase::Up, [100., 100.], 100);
+
+    tp(&mut mac, 4, ContactPhase::Down, [100., 100.], 500);
+    tp(&mut mac, 5, ContactPhase::Down, [160., 100.], 510);
+    tp(&mut mac, 4, ContactPhase::Move, [140., 100.], 600);
+    tp(&mut mac, 5, ContactPhase::Move, [200., 100.], 605);
+    tp(&mut mac, 6, ContactPhase::Down, [260., 100.], 800);
+    mac.multi_touch_gesture([400., 400.], [400., 400.], 1.25, 0.1).unwrap();
+    assert_ne!(mac.state.camera.view(), cam0, "late third finger on trackpad does not suspend native navigation");
+    tp(&mut mac, 4, ContactPhase::Up, [140., 100.], 850);
+    tp(&mut mac, 5, ContactPhase::Up, [200., 100.], 855);
+    tp(&mut mac, 6, ContactPhase::Up, [260., 100.], 860);
 }

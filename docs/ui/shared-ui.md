@@ -589,9 +589,9 @@ Ordinary pen motion does not produce UI snapshots.
 The host calls `frame(now_ns, presentation_ns)` at display time and presents the
 renderer-owned composite through the GPU viewport presenter. Only explicit
 exports and visual tests read pixels back. Camera movement uses the same
-forward/inverse transform for drawing and display. Shared `TouchGesture` interprets two or more fingers as anchored
-pan/zoom/rotation and keeps panning seamlessly if fingers join or lift until
-the last finger leaves the canvas. In Off, including Auto when
+forward/inverse transform for drawing and display. Shared `TouchGesture` navigates with two fingers (anchored pan/zoom/rotation),
+ignores late extra fingers and pans until the last lifts; three or more fingers
+never navigate. In Off, including Auto when
 it resolves to Off, one finger drags what Move or Edit Points would take under a
 pen: images, paths, transform handles and anchors; a segment tap adds an anchor. Draw admits
 full-pressure finger contacts through the drawing tools. A second finger within

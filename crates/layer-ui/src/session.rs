@@ -1492,6 +1492,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if !silent_touch && self.finger_input(&input, &mut reply)? { return Ok(reply); }
+        if !silent_touch && !self.workspace_transition && !self.workspace_read_only()
+            && let UiInput::Pointer { id, phase: ContactPhase::Down, kind: PointerKind::Touch, .. } = &input
+            && self.navigation_idle()
+            && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.id != *id && p.navigation.is_some())
+        {
+            let change = self.cancel_navigation_contact()?;
+            reply.change = reply.change.merged(change);
+        }
         reply.change = reply.change.merged(self.release_held_picker(&input));
         let touch_end = match &input {
             UiInput::Pointer { id, phase: phase @ (ContactPhase::Up | ContactPhase::Cancel), kind: PointerKind::Touch, .. } => {
@@ -1500,6 +1508,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         };
         let gesture = self.recognize_touch_gesture(&input);
+        let withdraw_view = self.touch.contacts.motion_withdrawn()
+            || (matches!(input, UiInput::Pointer { phase: ContactPhase::Down, kind: PointerKind::Touch, .. })
+                && self.touch.contacts.suspends_navigation()
+                && self.interaction.gesture_camera.as_ref().is_some_and(|g| g.moved));
+        if withdraw_view
+            && let Some(snapshot) = self.interaction.gesture_camera.take()
+            && let Some(change) = self.restore_gesture_camera(snapshot)
+        {
+            reply.change = reply.change.merged(change);
+        }
         let mut settled = false;
         let mut reply = self.route_recognized_input(input, silent_touch, gesture, touch_end, &mut settled, reply)?;
         self.complete_recognized_touch(touch_end, &mut settled, &mut reply);
@@ -2060,16 +2078,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 {
                     spring.used = true;
                 }
-                if kind == PointerKind::Touch && phase == ContactPhase::Down
-                    && self.navigation_idle()
-                    && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.id != id && p.navigation.is_some())
-                {
-                    let change = self.cancel_navigation_contact()?;
-                    reply.change = reply.change.merged(change);
-                }
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
                 let navigation_contact = !silent_touch && kind == PointerKind::Touch && !finger_pan
-                    && phase == ContactPhase::Down && self.interaction.pointer.is_none() && !self.touch.is_active()
+                    && phase == ContactPhase::Down && self.interaction.pointer.is_none()
+                    && !self.touch.is_active() && (!self.touch.contacts.active() || self.touch.contacts.only(id))
                     && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate | NavigationMode::PickLayer))
                         || (self.finger_drawing() && self.navigation_mode().is_some()));
                 let transform_contact = !silent_touch && kind == PointerKind::Touch
@@ -2105,14 +2117,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                     {
                         let camera_nav = !paint && !trial_swallows
                             && matches!(self.navigation_mode(), Some(NavigationMode::Pan | NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate));
+                        let navigation = (!paint && !trial_swallows).then(|| self.begin_navigation(button, position));
+                        let keep_touch = finger_contact || (kind == PointerKind::Touch && navigation.is_some());
                         if kind == PointerKind::Touch && camera_nav {
                             self.capture_gesture_camera(true);
                             self.add_gesture_camera_member(id, position);
-                        } else if !finger_contact {
+                        } else if !keep_touch {
                             self.interaction.gesture_camera = None;
                         }
-                        if !finger_contact { self.touch.clear(); }
-                        let navigation = (!paint && !trial_swallows).then(|| self.begin_navigation(button, position));
+                        if !keep_touch {
+                            self.touch.clear();
+                        } else if !finger_contact {
+                            self.touch.contacts.decline_single_hold(id);
+                        }
                         self.interaction.pointer = Some(PointerContact {
                             id,
                             kind,

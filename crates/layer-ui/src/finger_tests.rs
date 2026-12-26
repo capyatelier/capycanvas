@@ -794,28 +794,28 @@ fn continuous_navigation_preserves_off_draw_and_move_canvas_through_lift_and_new
         finger_sample(&mut s, 2, ContactPhase::Down, [500., 400.], 20);
         finger_sample(&mut s, 1, ContactPhase::Move, [330., 400.], 30);
         finger_sample(&mut s, 2, ContactPhase::Move, [530., 400.], 40);
-        finger_sample(&mut s, 3, ContactPhase::Down, [430., 500.], 50);
-        finger_sample(&mut s, 3, ContactPhase::Move, [460., 500.], 60);
-        finger_sample(&mut s, 3, ContactPhase::Up, [460., 500.], 70);
-        finger_sample(&mut s, 2, ContactPhase::Up, [530., 400.], 80);
+        finger_sample(&mut s, 3, ContactPhase::Down, [430., 500.], 250);
+        finger_sample(&mut s, 3, ContactPhase::Move, [460., 500.], 260);
+        finger_sample(&mut s, 3, ContactPhase::Up, [460., 500.], 270);
+        finger_sample(&mut s, 2, ContactPhase::Up, [530., 400.], 280);
         let before_one = s.state.camera.clone();
-        finger_sample(&mut s, 1, ContactPhase::Move, [331., 400.], 90);
+        finger_sample(&mut s, 1, ContactPhase::Move, [331., 400.], 290);
         assert!((s.state.camera.translation[0] - before_one.translation[0] - 1.0).abs() < 0.01, "{mode:?}");
-        let readd = finger_sample(&mut s, 4, ContactPhase::Down, [531., 400.], 100);
+        let readd = finger_sample(&mut s, 4, ContactPhase::Down, [531., 400.], 300);
         assert!(!readd.paint, "{mode:?}: re-adding a finger during transform must not paint");
-        finger_sample(&mut s, 4, ContactPhase::Move, [561., 400.], 110);
-        finger_sample(&mut s, 4, ContactPhase::Up, [561., 400.], 120);
-        finger_sample(&mut s, 1, ContactPhase::Up, [331., 400.], 130);
-        finger_frames(&mut s, 132);
+        finger_sample(&mut s, 4, ContactPhase::Move, [561., 400.], 310);
+        finger_sample(&mut s, 4, ContactPhase::Up, [561., 400.], 320);
+        finger_sample(&mut s, 1, ContactPhase::Up, [331., 400.], 330);
+        finger_frames(&mut s, 332);
         assert_eq!(s.engine.checkpoint(), checkpoint, "{mode:?}: navigation leaves artwork unchanged");
         assert_eq!(s.engine.metrics().committed_strokes, 0, "{mode:?}");
 
         let cam_before = s.state.camera.clone();
-        let fresh = finger_sample(&mut s, 5, ContactPhase::Down, [250., 300.], 300);
+        let fresh = finger_sample(&mut s, 5, ContactPhase::Down, [250., 300.], 500);
         assert_eq!(fresh.paint, mode == FingerDrawing::On, "{mode:?}: fresh finger restores mode");
-        finger_sample(&mut s, 5, ContactPhase::Move, [350., 300.], 320);
-        finger_sample(&mut s, 5, ContactPhase::Up, [350., 300.], 340);
-        finger_frames(&mut s, 342);
+        finger_sample(&mut s, 5, ContactPhase::Move, [350., 300.], 520);
+        finger_sample(&mut s, 5, ContactPhase::Up, [350., 300.], 540);
+        finger_frames(&mut s, 542);
         assert_eq!(s.engine.metrics().committed_strokes, u64::from(mode == FingerDrawing::On), "{mode:?}");
         assert_eq!(s.state.camera != cam_before, mode == FingerDrawing::MoveCanvas, "{mode:?}");
     }
@@ -877,4 +877,39 @@ fn painting_finger_across_queued_up_stays_in_three_finger_tap_pinch_and_hold() {
     finger_sample(&mut hold, 2, ContactPhase::Up, [400., 400.], 520);
     finger_frames(&mut hold, 525);
     assert_eq!(hold.engine.metrics().committed_strokes, 1, "B hold must not commit a second stroke");
+}
+
+#[test]
+fn painting_finger_withdrawn_by_pair_then_third_finger_restores_view_and_scrubs() {
+    let mut s = finger_session();
+    assert!(finger_sample(&mut s, 1, ContactPhase::Down, [260., 300.], 0).paint);
+    finger_sample(&mut s, 1, ContactPhase::Move, [340., 300.], 15);
+    finger_sample(&mut s, 1, ContactPhase::Up, [340., 300.], 30);
+    finger_frames(&mut s, 100);
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+
+    let cam0 = s.state.camera.view();
+    let cp = s.engine.checkpoint();
+    assert!(finger_sample(&mut s, 2, ContactPhase::Down, [300., 400.], 200).paint);
+    finger_sample(&mut s, 2, ContactPhase::Move, [325., 400.], 215);
+    let r2 = finger_sample(&mut s, 3, ContactPhase::Down, [380., 400.], 225);
+    assert!(r2.cancel_paint, "second finger withdraws provisional paint");
+    finger_sample(&mut s, 2, ContactPhase::Move, [380., 400.], 290);
+    finger_sample(&mut s, 3, ContactPhase::Move, [460., 400.], 295);
+    assert_ne!(s.state.camera.view(), cam0, "pair moves before third finger lands");
+    finger_sample(&mut s, 4, ContactPhase::Down, [540., 400.], 315);
+    assert_eq!(s.state.camera.view(), cam0, "third finger withdraws transform and restores view");
+    for (step, dx) in [-40., 0., -40.].into_iter().enumerate() {
+        let t = 400 + step as u64 * 80;
+        finger_sample(&mut s, 2, ContactPhase::Move, [380. + dx, 400.], t);
+        finger_sample(&mut s, 3, ContactPhase::Move, [460. + dx, 400.], t + 5);
+        finger_sample(&mut s, 4, ContactPhase::Move, [540. + dx, 400.], t + 10);
+    }
+    finger_sample(&mut s, 2, ContactPhase::Up, [340., 400.], 640);
+    finger_sample(&mut s, 3, ContactPhase::Up, [420., 400.], 645);
+    finger_sample(&mut s, 4, ContactPhase::Up, [500., 400.], 650);
+    finger_frames(&mut s, 660);
+    assert_eq!(s.state.camera.view(), cam0);
+    assert_ne!(s.engine.checkpoint(), cp, "scrub after painting withdrawal clears the layer");
+    assert!(s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty());
 }

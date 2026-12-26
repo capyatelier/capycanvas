@@ -1745,6 +1745,7 @@ struct ShellState {
     touch: Option<WlTouch>,
     keyboard: Option<WlKeyboard>,
     pinch: Option<ZwpPointerGesturePinchV1>,
+    pinch_active: bool,
     tablet_manager: Option<ZwpTabletManagerV2>,
     tablet_seat: Option<ZwpTabletSeatV2>,
     pointer_gestures: Option<ZwpPointerGesturesV1>,
@@ -2536,6 +2537,7 @@ fn run_shell(
         touch: None,
         keyboard: None,
         pinch: None,
+        pinch_active: false,
         tablet_manager,
         tablet_seat,
         pointer_gestures,
@@ -3132,6 +3134,7 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 if let Some(pinch) = state.pinch.take() {
                     pinch.destroy();
                 }
+                state.pinch_active = false;
                 if let Some(shape) = state.cursor_shape_device.take() { shape.destroy(); }
                 if let Some(surface) = state.pointer_cursor_surface.take() { surface.destroy(); }
                 state.pointer_cursor.on_leave();
@@ -3659,20 +3662,27 @@ enum WaylandPinch {
 
 fn wayland_pinch_input(
     event: WaylandPinch,
+    active: &mut bool,
     scale_factor: f32,
     clock: &mut WaylandEventClock,
     now_ns: u64,
-) -> RouterInput {
-    let (phase, delta_logical, gesture_scale, rotation_radians, time, explicit_end) = match event {
-        WaylandPinch::Begin { time, fingers } => (GesturePhase::Begin, [0.0, 0.0], Some(1.0), 0.0, time, fingers == 2),
+) -> Option<RouterInput> {
+    let (phase, delta_logical, gesture_scale, rotation_radians, time) = match event {
+        WaylandPinch::Begin { time, fingers } => {
+            *active = fingers == 2;
+            if !*active { return None; }
+            (GesturePhase::Begin, [0.0, 0.0], Some(1.0), 0.0, time)
+        }
         WaylandPinch::Update { time, dx, dy, scale, rotation } => {
-            (GesturePhase::Update, [dx as f32, dy as f32], Some(scale as f32), (rotation as f32).to_radians(), time, true)
+            if !*active { return None; }
+            (GesturePhase::Update, [dx as f32, dy as f32], Some(scale as f32), (rotation as f32).to_radians(), time)
         }
         WaylandPinch::End { time, cancelled } => {
-            (if cancelled { GesturePhase::Cancel } else { GesturePhase::End }, [0.0, 0.0], None, 0.0, time, true)
+            if !std::mem::take(active) { return None; }
+            (if cancelled { GesturePhase::Cancel } else { GesturePhase::End }, [0.0, 0.0], None, 0.0, time)
         }
     };
-    RouterInput::Pinch {
+    Some(RouterInput::Pinch {
         phase,
         origin_logical: None,
         delta_logical,
@@ -3680,8 +3690,8 @@ fn wayland_pinch_input(
         gesture_scale,
         rotation_radians,
         time_ns: clock.timestamp_ns(time, now_ns),
-        explicit_end,
-    }
+        explicit_end: true,
+    })
 }
 
 impl Dispatch<ZwpPointerGesturePinchV1, ()> for ShellState {
@@ -3705,8 +3715,9 @@ impl Dispatch<ZwpPointerGesturePinchV1, ()> for ShellState {
             _ => return,
         };
         let scale_factor = state.scale as f32;
-        let input = wayland_pinch_input(pinch, scale_factor, &mut state.pointer_clock, monotonic_ns());
-        state.route_input(input, conn);
+        if let Some(input) = wayland_pinch_input(pinch, &mut state.pinch_active, scale_factor, &mut state.pointer_clock, monotonic_ns()) {
+            state.route_input(input, conn);
+        }
     }
 }
 
@@ -4810,18 +4821,25 @@ mod tests {
     }
 
     #[test]
-    fn wayland_pinch_forwards_finger_count_clock_and_cancel() {
+    fn wayland_pinch_ignores_non_two_finger_pinches_and_forwards_two_finger_pinches() {
         let mut clock = WaylandEventClock::default();
-        let begin2 = wayland_pinch_input(WaylandPinch::Begin { time: 500, fingers: 2 }, 2.0, &mut clock, 500_000_000);
-        let begin3 = wayland_pinch_input(WaylandPinch::Begin { time: 510, fingers: 3 }, 2.0, &mut clock, 510_000_000);
+        let mut active = false;
+        assert!(wayland_pinch_input(WaylandPinch::Begin { time: 400, fingers: 3 }, &mut active, 2.0, &mut clock, 400_000_000).is_none());
+        assert!(wayland_pinch_input(WaylandPinch::Update { time: 420, dx: 4.0, dy: -2.0, scale: 0.65, rotation: 15.0 }, &mut active, 2.0, &mut clock, 420_000_000).is_none());
+        assert!(wayland_pinch_input(WaylandPinch::End { time: 440, cancelled: false }, &mut active, 2.0, &mut clock, 440_000_000).is_none());
+        assert!(wayland_pinch_input(WaylandPinch::Begin { time: 460, fingers: 4 }, &mut active, 2.0, &mut clock, 460_000_000).is_none());
+        assert!(wayland_pinch_input(WaylandPinch::End { time: 480, cancelled: true }, &mut active, 2.0, &mut clock, 480_000_000).is_none());
+
+        let begin2 = wayland_pinch_input(WaylandPinch::Begin { time: 500, fingers: 2 }, &mut active, 2.0, &mut clock, 500_000_000).unwrap();
         let update = wayland_pinch_input(
             WaylandPinch::Update { time: 560, dx: 4.0, dy: -2.0, scale: 0.65, rotation: 15.0 },
-            2.0, &mut clock, 560_000_000,
-        );
-        let end = wayland_pinch_input(WaylandPinch::End { time: 600, cancelled: false }, 2.0, &mut clock, 600_000_000);
-        let cancel = wayland_pinch_input(WaylandPinch::End { time: 620, cancelled: true }, 2.0, &mut clock, 620_000_000);
+            &mut active, 2.0, &mut clock, 560_000_000,
+        ).unwrap();
+        let end = wayland_pinch_input(WaylandPinch::End { time: 600, cancelled: false }, &mut active, 2.0, &mut clock, 600_000_000).unwrap();
+        assert!(wayland_pinch_input(WaylandPinch::Update { time: 605, dx: 1.0, dy: 0.0, scale: 0.9, rotation: 0.0 }, &mut active, 2.0, &mut clock, 605_000_000).is_none());
+        let _ = wayland_pinch_input(WaylandPinch::Begin { time: 610, fingers: 2 }, &mut active, 2.0, &mut clock, 610_000_000).unwrap();
+        let cancel = wayland_pinch_input(WaylandPinch::End { time: 620, cancelled: true }, &mut active, 2.0, &mut clock, 620_000_000).unwrap();
         assert!(matches!(begin2, RouterInput::Pinch { phase: GesturePhase::Begin, explicit_end: true, time_ns: 500_000_000, .. }));
-        assert!(matches!(begin3, RouterInput::Pinch { phase: GesturePhase::Begin, explicit_end: false, time_ns: 510_000_000, .. }));
         assert!(matches!(update, RouterInput::Pinch {
             phase: GesturePhase::Update, delta_logical: [4.0, -2.0], gesture_scale: Some(s), rotation_radians: r, time_ns: 560_000_000, ..
         } if (s - 0.65).abs() < 1e-6 && (r - 15.0f32.to_radians()).abs() < 1e-6));

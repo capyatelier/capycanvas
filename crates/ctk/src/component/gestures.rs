@@ -1125,7 +1125,10 @@ impl<C: Component> Components<C> {
             return (Update::ignored(), CaptureTransition::Unchanged);
         }
         if phase == Phase::Down {
-            if g.winner.is_some() || g.down.is_some() && !event.source.is_touch() {
+            let transform_winner = matches!(g.winner, Some((_, Intent::Transform)));
+            if (g.winner.is_some() && !(transform_winner && event.source.is_touch()))
+                || (g.down.is_some() && !event.source.is_touch())
+            {
                 self.gestures[lane.index()] = Some(g);
                 return (Update::consumed(), CaptureTransition::Unchanged);
             }
@@ -1134,11 +1137,16 @@ impl<C: Component> Components<C> {
             if g.directional.is_some() && matches!(g.recognizer.decided(), Some(Intent::Drag(_))) {
                 g.suppressed = true;
             }
-            let eligible = !g.suppressed && !g.recognizer.lifting();
+            let eligible = !g.suppressed && (transform_winner || !g.recognizer.lifting());
             g.recognizer.contact(id, phase, Some(event.pos), event.device_ns, g.policy, eligible);
+            let mut out = Update::consumed();
+            if transform_winner && g.recognizer.motion_withdrawn() {
+                out.merge(g.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
+                g.winner = None;
+            }
             g.add(event, path);
             self.gestures[lane.index()] = Some(g);
-            return (Update::consumed(), CaptureTransition::Unchanged);
+            return (out, CaptureTransition::Unchanged);
         }
         if g.recognizer.contact_position(id).is_none() {
             self.gestures[lane.index()] = Some(g);

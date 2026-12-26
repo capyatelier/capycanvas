@@ -333,16 +333,6 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     let tc = coincident.transform().unwrap();
     assert!((tc.scale - 1.0).abs() < 1e-6 && tc.rotation.abs() < 1e-6 && (tc.to[0] - tc.from[0] - 10.0).abs() < 1e-4, "{tc:?}");
 
-    let mut unequal = Contacts::default();
-    unequal.contact(1, Phase::Down, Some([100.0, 0.0]), 10 * ms, policy, true);
-    unequal.contact(2, Phase::Down, Some([-90.0, 0.0]), 11 * ms, policy, true);
-    unequal.contact(3, Phase::Down, Some([-10.0, 0.0]), 12 * ms, policy, true);
-    unequal.contact(1, Phase::Move, Some([130.0, 0.0]), 15 * ms, policy, true);
-    unequal.contact(1, Phase::Move, Some([100.0, 0.0]), 16 * ms, policy, true);
-    unequal.contact(3, Phase::Move, Some([-10.0, 10.0]), 20 * ms, policy, true);
-    let tu = unequal.transform().unwrap();
-    assert!(tu.rotation.is_finite() && tu.rotation.abs() < 0.25, "inner finger angle is downweighted: {}", tu.rotation);
-
     let mut small = Contacts::default();
     small.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
     small.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
@@ -399,7 +389,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
             }
         }
     }
-    assert!(saw_transform && saw_scrub && scrub.decided() == Some(Intent::Scrub));
+    assert!(!saw_transform && saw_scrub && scrub.decided() == Some(Intent::Scrub));
 }
 
 #[test]
@@ -512,10 +502,10 @@ fn canvas_chords_scale_tap_slop_by_peak_count_while_hold_and_transform_start_at_
     for id in 0..4u64 {
         claimed |= drifting_quad.contact(id, Phase::Move, Some([100.0 * id as f32 + 9.0, 0.0]), (30 + id) * ms, policy, true) == Some(Intent::Transform);
     }
-    assert!(claimed, "coherent 9 pt pan must claim transform even on 4 fingers");
+    assert!(!claimed, "4 fingers drifting 9 pt must not claim transform");
     let mut tap = None;
     for id in 0..4u64 { tap = tap.or(drifting_quad.contact(id, Phase::Up, Some([100.0 * id as f32 + 9.0, 0.0]), (60 + id) * ms, policy, true)); }
-    assert_eq!(tap, Some(Intent::Tap(4)), "a started pan inside the tap allowance is still a tap");
+    assert_eq!(tap, Some(Intent::Tap(4)), "four-finger drift inside the tap allowance is still a tap");
 }
 
 #[test]
@@ -547,7 +537,7 @@ fn three_finger_scrub_limits_sideways_drift_by_slop_and_travel_and_fails_stickil
 
     assert_eq!(run(8.0, 48.0, 20.0, 400), (true, Some(Intent::Scrub)), "20 pt transverse inside 3*s must clear");
     assert_eq!(run(8.0, 48.0, 24.0, 400), (true, Some(Intent::Scrub)), "exact 24 pt = 3*s transverse must clear");
-    assert_eq!(run(8.0, 48.0, 24.05, 400), (false, Some(Intent::Transform)), "24+eps transverse fails stickily even on return");
+    assert_eq!(run(8.0, 48.0, 24.05, 400), (false, None), "24+eps transverse fails stickily without becoming a transform");
     assert!(run(8.0, 120.0, 60.0, 400).0, "half of a 120 pt leg may drift sideways");
     assert!(!run(8.0, 120.0, 60.1, 400).0, "past half of the leg fails stickily");
     assert!(!run(8.0, 15.0, 0.0, 400).0, "15 pt < 2*s leg must not clear");
@@ -563,15 +553,15 @@ fn three_finger_scrub_limits_sideways_drift_by_slop_and_travel_and_fails_stickil
     active_pair.contact(0, Phase::Move, Some([330.0, 400.0]), 40 * ms, policy, true);
     active_pair.contact(1, Phase::Move, Some([410.0, 400.0]), 41 * ms, policy, true);
     assert_eq!(active_pair.decided(), Some(Intent::Transform));
-    active_pair.contact(2, Phase::Down, Some([460.0, 400.0]), 60 * ms, policy, true);
+    active_pair.contact(2, Phase::Down, Some([460.0, 400.0]), 300 * ms, policy, true);
     let mut joined_scrub = false;
     for (step, dx) in [60.0, 0.0, 60.0].into_iter().enumerate() {
         for id in 0..3u64 {
             let base_x = if id < 2 { 330.0 + 80.0 * id as f32 } else { 460.0 };
-            joined_scrub |= active_pair.contact(id, Phase::Move, Some([base_x + dx, 400.0]), (100 + step as u64 * 100 + id) * ms, policy, true) == Some(Intent::Scrub);
+            joined_scrub |= active_pair.contact(id, Phase::Move, Some([base_x + dx, 400.0]), (340 + step as u64 * 100 + id) * ms, policy, true) == Some(Intent::Scrub);
         }
     }
-    assert!(!joined_scrub, "third finger joining committed pair transform must never scrub");
+    assert!(!joined_scrub, "late third finger joining committed pair transform must never scrub");
 }
 
 #[test]
@@ -688,7 +678,11 @@ fn a_multi_finger_tap_survives_whole_hand_drift_up_to_its_allowance_in_every_dir
                     let intents = play(fingers, 160, slop, path);
                     let tapped = intents.last() == Some(&Intent::Tap(fingers as u8));
                     assert_eq!(tapped, taps, "{fingers} fingers {name}, {share} of the allowance, slop {slop}: {intents:?}");
-                    assert!(intents.contains(&Intent::Transform) || share < 0.97, "{fingers} fingers {name}: navigation keeps starting at one slop");
+                    if fingers == 2 {
+                        assert!(intents.contains(&Intent::Transform) || share < 0.97, "2 fingers {name}: navigation keeps starting at one slop");
+                    } else {
+                        assert!(!intents.contains(&Intent::Transform), "{fingers} fingers {name}: three or four fingers never navigate");
+                    }
                 }
             }
         }
@@ -823,4 +817,245 @@ fn scale_quick_pinch_shares_time_scale_turn_drift_reversal_and_cancel_rules() {
     assert_eq!(run(&[(0.60, [25., 0.], 0., 80)], 100, false), None);
     assert_eq!(run(&[(0.60, [0., 0.], 0., 100), (0.55, [0., 0.], 0., 90)], 120, false), None);
     assert_eq!(run(&[], 50, false), None);
+}
+
+#[test]
+fn finger_count_motion_landing_and_lift_order_table() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Motion { Still, Pan, Pinch, Rotate, Scrub, FailedScrub }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Landing { Together, Staggered30ms, ThirdAt120ms, ThirdAt300ms }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LiftOrder { OldestFirst, NewestFirst }
+
+    let ms = 1_000_000u64;
+    let base_ns = 1_000 * ms;
+    let policy = Policy::logical(1.0);
+    let home = |i: usize| [300.0 + 100.0 * i as f32, 400.0];
+
+    for fingers in 1..=5usize {
+        for motion in [Motion::Still, Motion::Pan, Motion::Pinch, Motion::Rotate, Motion::Scrub, Motion::FailedScrub] {
+            let landings: &[Landing] = if fingers >= 3 {
+                &[Landing::Together, Landing::Staggered30ms, Landing::ThirdAt120ms, Landing::ThirdAt300ms]
+            } else {
+                &[Landing::Together, Landing::Staggered30ms]
+            };
+            for &landing in landings {
+                for lift_order in [LiftOrder::OldestFirst, LiftOrder::NewestFirst] {
+                    let case = format!("fingers={fingers} motion={motion:?} landing={landing:?} lift={lift_order:?}");
+                    let mut c = Contacts::default();
+                    let mut pos: Vec<[f32; 2]> = (0..fingers).map(home).collect();
+                    let mut intents = Vec::new();
+                    let mut motion_before_join = false;
+                    let mut motion_after_join = false;
+                    let mut ignored_finger_moved_view = false;
+                    let mut motion_after_lift = false;
+                    let mut suspends_after_first_lift = false;
+
+                    let send = |c: &mut Contacts, intents: &mut Vec<Intent>, id: usize, phase: Phase, p: [f32; 2], t_ms: u64| {
+                        if let Some(intent) = c.contact(id as u64 + 1, phase, Some(p), base_ns + t_ms * ms, policy, true) {
+                            intents.push(intent);
+                        }
+                        c.transform().is_some()
+                    };
+
+                    let mut t_ms = 0u64;
+                    match landing {
+                        Landing::Together => {
+                            for (i, &p) in pos.iter().enumerate() {
+                                send(&mut c, &mut intents, i, Phase::Down, p, t_ms);
+                            }
+                        }
+                        Landing::Staggered30ms => {
+                            for (i, &p) in pos.iter().enumerate() {
+                                t_ms = i as u64 * 30;
+                                send(&mut c, &mut intents, i, Phase::Down, p, t_ms);
+                            }
+                        }
+                        Landing::ThirdAt120ms | Landing::ThirdAt300ms => {
+                            send(&mut c, &mut intents, 0, Phase::Down, pos[0], 0);
+                            send(&mut c, &mut intents, 1, Phase::Down, pos[1], 20);
+                            if motion != Motion::Still {
+                                for step in 1..=4u64 {
+                                    let f = step as f32 / 4.0;
+                                    match motion {
+                                        Motion::Pan | Motion::Scrub | Motion::FailedScrub => {
+                                            pos[0] = [home(0)[0] + 80.0 * f, home(0)[1]];
+                                            pos[1] = [home(1)[0] + 80.0 * f, home(1)[1]];
+                                        }
+                                        Motion::Pinch => {
+                                            pos[0] = [home(0)[0] - 40.0 * f, home(0)[1]];
+                                            pos[1] = [home(1)[0] + 40.0 * f, home(1)[1]];
+                                        }
+                                        Motion::Rotate => {
+                                            pos[0] = [home(0)[0], home(0)[1] - 40.0 * f];
+                                            pos[1] = [home(1)[0], home(1)[1] + 40.0 * f];
+                                        }
+                                        Motion::Still => {}
+                                    }
+                                    t_ms = 20 + step * 20;
+                                    motion_before_join |= send(&mut c, &mut intents, 0, Phase::Move, pos[0], t_ms);
+                                    motion_before_join |= send(&mut c, &mut intents, 1, Phase::Move, pos[1], t_ms + 2);
+                                }
+                            }
+                            let join_ms = if landing == Landing::ThirdAt120ms { 120 } else { 300 };
+                            for (i, &p) in pos.iter().enumerate().skip(2) {
+                                t_ms = join_ms + (i as u64 - 2) * 10;
+                                send(&mut c, &mut intents, i, Phase::Down, p, t_ms);
+                            }
+                        }
+                    }
+
+                    let suspends_after_join = c.suspends_navigation();
+                    let armed = pos.clone();
+                    let delta_at = |i: usize, dx: f32, dy: f32| [armed[i][0] + dx, armed[i][1] + dy];
+
+                    match motion {
+                        Motion::Still => {}
+                        Motion::Pan => {
+                            if fingers >= 3 {
+                                t_ms += 20;
+                                pos[2] = delta_at(2, 0.0, 25.0);
+                                ignored_finger_moved_view |= send(&mut c, &mut intents, 2, Phase::Move, pos[2], t_ms);
+                            }
+                            t_ms += 20;
+                            for (i, p) in pos.iter_mut().enumerate() {
+                                *p = [p[0] + 40.0, p[1]];
+                                motion_after_join |= send(&mut c, &mut intents, i, Phase::Move, *p, t_ms);
+                            }
+                        }
+                        Motion::Pinch => {
+                            if fingers >= 3 {
+                                t_ms += 20;
+                                pos[2] = delta_at(2, 0.0, 25.0);
+                                ignored_finger_moved_view |= send(&mut c, &mut intents, 2, Phase::Move, pos[2], t_ms);
+                            }
+                            t_ms += 20;
+                            pos[0] = [pos[0][0] - 30.0, pos[0][1]];
+                            motion_after_join |= send(&mut c, &mut intents, 0, Phase::Move, pos[0], t_ms);
+                            if fingers >= 2 {
+                                pos[1] = [pos[1][0] + 30.0, pos[1][1]];
+                                motion_after_join |= send(&mut c, &mut intents, 1, Phase::Move, pos[1], t_ms + 2);
+                            }
+                            for (i, p) in pos.iter_mut().enumerate().skip(2) {
+                                *p = [p[0] + 30.0, p[1]];
+                                motion_after_join |= send(&mut c, &mut intents, i, Phase::Move, *p, t_ms + 4);
+                            }
+                        }
+                        Motion::Rotate => {
+                            if fingers >= 3 {
+                                t_ms += 20;
+                                pos[2] = delta_at(2, 25.0, 0.0);
+                                ignored_finger_moved_view |= send(&mut c, &mut intents, 2, Phase::Move, pos[2], t_ms);
+                            }
+                            t_ms += 20;
+                            pos[0] = [pos[0][0], pos[0][1] - 30.0];
+                            motion_after_join |= send(&mut c, &mut intents, 0, Phase::Move, pos[0], t_ms);
+                            if fingers >= 2 {
+                                pos[1] = [pos[1][0], pos[1][1] + 30.0];
+                                motion_after_join |= send(&mut c, &mut intents, 1, Phase::Move, pos[1], t_ms + 2);
+                            }
+                            for (i, p) in pos.iter_mut().enumerate().skip(2) {
+                                *p = [p[0], p[1] + 30.0];
+                                motion_after_join |= send(&mut c, &mut intents, i, Phase::Move, *p, t_ms + 4);
+                            }
+                        }
+                        Motion::Scrub | Motion::FailedScrub => {
+                            let legs: &[(f32, f32)] = &[(-40.0, 0.0), (0.0, 0.0), (-40.0, 0.0)];
+                            for (step, &(dx, _)) in legs.iter().enumerate() {
+                                t_ms += 40;
+                                for (i, p) in pos.iter_mut().enumerate() {
+                                    *p = delta_at(i, dx, 0.0);
+                                    motion_after_join |= send(&mut c, &mut intents, i, Phase::Move, *p, t_ms + i as u64);
+                                }
+                                if step == 0 && motion == Motion::FailedScrub {
+                                    t_ms += 10;
+                                    pos[0] = delta_at(0, -20.0, 60.0);
+                                    motion_after_join |= send(&mut c, &mut intents, 0, Phase::Move, pos[0], t_ms);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut alive: Vec<usize> = (0..fingers).collect();
+                    let order: Vec<usize> = match lift_order {
+                        LiftOrder::OldestFirst => (0..fingers).collect(),
+                        LiftOrder::NewestFirst => (0..fingers).rev().collect(),
+                    };
+                    t_ms = if motion == Motion::Still { t_ms + 40 } else { t_ms.max(460) + 20 };
+                    for (step, id) in order.into_iter().enumerate() {
+                        t_ms += 10;
+                        send(&mut c, &mut intents, id, Phase::Up, pos[id], t_ms);
+                        alive.retain(|&other| other != id);
+                        if step == 0 && !alive.is_empty() {
+                            suspends_after_first_lift = c.suspends_navigation();
+                        }
+                        if motion != Motion::Still && !alive.is_empty() {
+                            t_ms += 10;
+                            for &rem in &alive {
+                                pos[rem][0] += 25.0;
+                                motion_after_lift |= send(&mut c, &mut intents, rem, Phase::Move, pos[rem], t_ms);
+                            }
+                        }
+                    }
+                    assert!(!c.active() && !c.suspends_navigation(), "{case}: released chord must be idle");
+
+                    let pair_kept_canvas = fingers >= 3 && match landing {
+                        Landing::Together | Landing::Staggered30ms => false,
+                        Landing::ThirdAt120ms => matches!(motion, Motion::Pinch | Motion::Rotate),
+                        Landing::ThirdAt300ms => motion != Motion::Still,
+                    };
+                    let three_finger = fingers >= 3 && !pair_kept_canvas;
+                    let expect_motion_after_join = match fingers {
+                        1 => motion != Motion::Still,
+                        2 => motion != Motion::Still,
+                        _ => pair_kept_canvas,
+                    };
+                    let expect_motion_after_lift = match fingers {
+                        1 => false,
+                        2 => motion != Motion::Still,
+                        _ => pair_kept_canvas,
+                    };
+                    let expect_intents: Vec<Intent> = if fingers == 1 {
+                        match motion {
+                            Motion::Still => vec![Intent::Tap(1)],
+                            Motion::Rotate => vec![Intent::Drag(Axis::Vertical)],
+                            _ => vec![Intent::Drag(Axis::Horizontal)],
+                        }
+                    } else if fingers == 2 {
+                        match motion {
+                            Motion::Still => vec![Intent::Tap(2)],
+                            _ => vec![Intent::Transform],
+                        }
+                    } else if pair_kept_canvas {
+                        vec![Intent::Transform]
+                    } else {
+                        let withdrawn_prior = matches!(landing, Landing::ThirdAt120ms) && motion != Motion::Still;
+                        let mut expected = Vec::new();
+                        if withdrawn_prior {
+                            expected.push(Intent::Transform);
+                        }
+                        match motion {
+                            Motion::Still if fingers <= 4 => expected.push(Intent::Tap(fingers as u8)),
+                            Motion::Scrub if fingers <= 4 => expected.push(Intent::Scrub),
+                            _ => {}
+                        }
+                        expected
+                    };
+
+                    assert_eq!(intents, expect_intents, "{case}: intents");
+                    assert_eq!(motion_after_join, expect_motion_after_join, "{case}: motion after join");
+                    assert_eq!(motion_after_lift, expect_motion_after_lift, "{case}: motion after lift");
+                    assert!(!ignored_finger_moved_view, "{case}: third finger alone must never steer");
+                    assert_eq!(suspends_after_join, three_finger, "{case}: suspends_navigation after join");
+                    if fingers >= 2 {
+                        assert_eq!(suspends_after_first_lift, three_finger, "{case}: suspends_navigation after lift");
+                    }
+                    if matches!(landing, Landing::ThirdAt120ms | Landing::ThirdAt300ms) {
+                        assert_eq!(motion_before_join, motion != Motion::Still, "{case}: pair motion before join");
+                    }
+                }
+            }
+        }
+    }
 }

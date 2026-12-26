@@ -8042,3 +8042,80 @@ fn plain_tap_child_under_multi_tap_only_parent_in_fitting_viewport_keeps_up_to_d
     );
     assert!(send(t2, PointerPhase::Up, [60.0, 35.0], 1_100 * ms).is_empty());
 }
+
+#[test]
+fn gesture_group_rule_three_withdraws_transform_for_third_finger_and_keeps_opposing_pinch() {
+    use crate::*;
+    use contact_gestures::Intent;
+    struct GroupRig;
+    impl Component for GroupRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (Intent, PointerPhase, bool);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::gestures(GestureOffers::TRANSFORM | GestureOffers::MULTI_TAP | GestureOffers::SCRUB)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 600.0, 600.0), None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            match input {
+                ComponentInput::ContactGesture(g) => Update::intent((g.intent, g.phase, g.first)),
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [600.0, 600.0];
+    let ms = 1_000_000u64;
+    let run = || {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_gesture_policy(contact_gestures::Policy::logical(1.0));
+        comps.push(GroupRig);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        (comps, assembly.hits, shell)
+    };
+    let step = |comps: &mut Components<GroupRig>, hits: &OwnedHits<u8, u8>, shell: &mut WindowShell<(), (), u8, u8>, id, phase, pos, t| {
+        let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(comps, hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+
+    let (mut comps, hits, mut shell) = run();
+    assert!(step(&mut comps, &hits, &mut shell, 1, PointerPhase::Down, [100.0, 200.0], 1_000 * ms).is_empty());
+    assert!(step(&mut comps, &hits, &mut shell, 2, PointerPhase::Down, [200.0, 200.0], 1_020 * ms).is_empty());
+    assert_eq!(step(&mut comps, &hits, &mut shell, 1, PointerPhase::Move, [180.0, 200.0], 1_100 * ms), vec![(Intent::Transform, PointerPhase::Move, true)]);
+    assert_eq!(step(&mut comps, &hits, &mut shell, 2, PointerPhase::Move, [280.0, 200.0], 1_110 * ms), vec![(Intent::Transform, PointerPhase::Move, false)]);
+    assert_eq!(
+        step(&mut comps, &hits, &mut shell, 3, PointerPhase::Down, [360.0, 200.0], 1_120 * ms),
+        vec![(Intent::Transform, PointerPhase::Cancel, false)],
+        "third finger within 200 ms cancels Transform winner on Down",
+    );
+    let mut scrubbed = false;
+    for (s, dx) in [-40.0, 0.0, -40.0].into_iter().enumerate() {
+        let t = (1_200 + s as u64 * 80) * ms;
+        for (id, x) in [(1, 180.0), (2, 280.0), (3, 360.0)] {
+            let out = step(&mut comps, &hits, &mut shell, id, PointerPhase::Move, [x + dx, 200.0], t + id * ms);
+            assert!(!out.iter().any(|(i, _, _)| *i == Intent::Transform), "no Transform after withdrawal: {out:?}");
+            scrubbed |= out.iter().any(|(i, _, _)| *i == Intent::Scrub);
+        }
+    }
+    assert!(scrubbed, "Scrub must win after Transform withdrawal");
+
+    let (mut comps, hits, mut shell) = run();
+    step(&mut comps, &hits, &mut shell, 1, PointerPhase::Down, [200.0, 200.0], 1_000 * ms);
+    step(&mut comps, &hits, &mut shell, 2, PointerPhase::Down, [400.0, 200.0], 1_020 * ms);
+    step(&mut comps, &hits, &mut shell, 1, PointerPhase::Move, [150.0, 200.0], 1_120 * ms);
+    step(&mut comps, &hits, &mut shell, 2, PointerPhase::Move, [450.0, 200.0], 1_130 * ms);
+    assert!(
+        step(&mut comps, &hits, &mut shell, 3, PointerPhase::Down, [300.0, 350.0], 1_165 * ms).is_empty(),
+        "grazing third finger during opposing pinch must not cancel Transform winner",
+    );
+    assert_eq!(
+        step(&mut comps, &hits, &mut shell, 1, PointerPhase::Move, [120.0, 200.0], 1_200 * ms),
+        vec![(Intent::Transform, PointerPhase::Move, false)],
+    );
+}

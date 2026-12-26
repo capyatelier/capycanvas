@@ -24,6 +24,8 @@ pub const MIN_DOUBLE_TAP_NS: u64 = MIN_DOUBLE_TAP_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_TAP_NS: u64 = DEFAULT_DOUBLE_TAP_MS as u64 * 1_000_000;
 pub const CHORD_MS: u32 = 500;
 pub const CHORD_NS: u64 = CHORD_MS as u64 * 1_000_000;
+pub const THIRD_FINGER_WITHDRAW_MS: u32 = 200;
+pub const THIRD_FINGER_WITHDRAW_NS: u64 = THIRD_FINGER_WITHDRAW_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
 const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
@@ -286,9 +288,12 @@ impl Chord {
     fn open(&self) -> bool {
         self.timely() && match self.disposition {
             Disposition::Pending => true,
-            Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => self.peak > 1,
+            Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => self.peak == 2,
             _ => false,
         }
+    }
+    fn three_finger_gesture(&self) -> bool {
+        self.peak >= 3 && !matches!(self.disposition, Disposition::Accepted(Intent::Transform | Intent::Drag(_)))
     }
     fn within_tap_travel(&self, slop: f32) -> bool { self.tap_travel < self.peak as f32 * slop }
     fn leaving_tap(&self, time_ns: u64, slop: f32) -> Option<LeavingTap> {
@@ -299,7 +304,9 @@ impl Chord {
         let pending = self.disposition == Disposition::Pending && !self.moved && self.timely();
         self.hold_ns = (pending && (1..=3).contains(&fingers)).then(|| self.last_down_ns.saturating_add(policy.hold_ns()));
     }
-    fn joins_in_time(&self, down_ns: u64) -> bool { self.first_ns != 0 && down_ns.saturating_sub(self.first_ns) <= CHORD_NS }
+    fn joins_in_time(&self, down_ns: u64) -> bool {
+        self.first_ns != 0 && down_ns != 0 && down_ns.saturating_sub(self.first_ns) <= CHORD_NS
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -307,11 +314,6 @@ struct Track { id: u64, origin: [f32; 2], position: [f32; 2], time_ns: u64, leav
 
 #[derive(Clone, Copy, Debug)]
 struct LeavingTap { first_ns: u64, fingers: usize, travel: f32 }
-
-fn positions<const N: usize>(tracks: &[Track]) -> Option<[[f32; 2]; N]> {
-    let group: &[Track; N] = tracks.try_into().ok()?;
-    Some(group.map(|track| track.position))
-}
 
 #[derive(Clone, Debug)]
 pub struct Contacts {
@@ -321,16 +323,23 @@ pub struct Contacts {
     leaving: Option<LeavingTap>,
     transform: Option<Transform>,
     completed_pair: Option<PairMotion>,
+    withdrawn: bool,
 }
 impl Default for Contacts {
     fn default() -> Self {
-        Self { scope: 0, points: Vec::with_capacity(10), chord: Chord::default(), leaving: None, transform: None, completed_pair: None }
+        Self { scope: 0, points: Vec::with_capacity(10), chord: Chord::default(), leaving: None, transform: None, completed_pair: None, withdrawn: false }
     }
 }
 impl Contacts {
     pub fn transform(&self) -> Option<Transform> { self.transform }
+    pub fn motion_withdrawn(&self) -> bool { self.withdrawn }
+    fn driving_indices(&self) -> Option<[usize; 2]> {
+        let mut drivers = self.points.iter().enumerate().filter_map(|(i, p)| (!p.leaving).then_some(i));
+        Some([drivers.next()?, drivers.next()?])
+    }
     pub fn pair_motion(&self) -> Option<PairMotion> {
-        Some(PairMotion { origins: self.chord.pair_origin?, current: positions(&self.points)? })
+        let [a, b] = self.driving_indices()?;
+        Some(PairMotion { origins: self.chord.pair_origin?, current: [self.points[a].position, self.points[b].position] })
     }
     pub fn clear(&mut self) {
         self.points.clear();
@@ -338,6 +347,7 @@ impl Contacts {
         self.leaving = None;
         self.transform = None;
         self.completed_pair = None;
+        self.withdrawn = false;
     }
     pub fn scope(&self) -> u64 { self.scope }
     pub fn in_scope(&mut self, scope: u64, phase: Phase) -> bool {
@@ -373,6 +383,7 @@ impl Contacts {
         self.chord.pair_broken = true;
         self.chord.accum = TransformAccum::default();
         self.completed_pair = None;
+        self.withdrawn = false;
     }
     pub fn stationary(&self) -> bool {
         self.chord.peak != 0 && !self.chord.moved && self.chord.disposition != Disposition::Rejected
@@ -381,7 +392,7 @@ impl Contacts {
         if let Disposition::Accepted(intent) = self.chord.disposition { Some(intent) } else { None }
     }
     pub fn suspends_navigation(&self) -> bool {
-        self.repeat_fingers() >= 3 || (self.active() && matches!(self.decided(), Some(Intent::Hold | Intent::Scrub)))
+        self.active() && (self.chord.three_finger_gesture() || matches!(self.decided(), Some(Intent::Hold | Intent::Scrub)))
     }
     pub fn single_hold_contact(&self) -> Option<(u64, [f32; 2])> {
         let [track] = self.points.as_slice() else { return None };
@@ -426,6 +437,7 @@ impl Contacts {
         };
         self.transform = None;
         self.completed_pair = None;
+        self.withdrawn = false;
         let pos = pos.filter(|p| p.iter().all(|v| v.is_finite()));
         if phase == Phase::Down {
             self.down(id, pos?, time_ns, policy, eligible);
@@ -476,6 +488,20 @@ impl Contacts {
         };
         if self.chord.moved { self.chord.hold_ns = None; }
         if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
+        if let Some(tap) = self.leaving
+            && (tap.travel >= tap.fingers as f32 * policy.slop
+                || !self.chord.within_tap_travel(policy.slop)
+                || time_ns.saturating_sub(tap.first_ns) > CHORD_NS)
+        {
+            self.leaving = None;
+            for point in &mut self.points { point.leaving = false; }
+            self.chord.peak = self.chord.peak.max(self.points.len());
+            self.chord.tap_travel = f32::INFINITY;
+            self.chord.pair_broken = true;
+            self.chord.pair_origin = None;
+            self.chord.scrub = None;
+            self.chord.hold_ns = None;
+        }
         if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
         if let Some(scrub) = &mut self.chord.scrub {
             if self.chord.last_ns.saturating_sub(self.chord.first_ns) > SCRUB_WINDOW_NS {
@@ -489,9 +515,12 @@ impl Contacts {
                 return Some(Intent::Scrub);
             }
         }
-        if self.points.len() >= 2 {
-            let pairs = self.points.iter().enumerate().map(|(i, t)| (if i == index { previous } else { t.position }, t.position));
-            let step = motion::reduce_transform(pairs)?;
+        if let Some([a, b]) = self.driving_indices() {
+            if self.chord.three_finger_gesture() || (index != a && index != b) { return None; }
+            let step = motion::reduce_transform([
+                (if a == index { previous } else { self.points[a].position }, self.points[a].position),
+                (if b == index { previous } else { self.points[b].position }, self.points[b].position),
+            ])?;
             if self.chord.disposition == Disposition::Accepted(Intent::Transform) {
                 if step.transform.is_non_identity() { self.transform = Some(step.transform); }
                 return None;
@@ -512,6 +541,7 @@ impl Contacts {
             }
             return None;
         }
+        if self.points[index].leaving { return None; }
         match self.chord.disposition {
             Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => {
                 if control.is_some() && axis.is_none() { return None; }
@@ -529,6 +559,20 @@ impl Contacts {
             _ => None,
         }
     }
+    fn withdraws_for_third_finger(&self, time_ns: u64, policy: Policy) -> bool {
+        if self.chord.peak >= 3
+            || !matches!(self.chord.disposition, Disposition::Accepted(Intent::Transform | Intent::Drag(_)))
+            || self.chord.first_up_ns.is_some()
+            || self.leaving.is_some()
+            || !self.chord.joins_in_time(time_ns)
+            || time_ns.saturating_sub(self.chord.last_down_ns) > THIRD_FINGER_WITHDRAW_NS
+        {
+            return false;
+        }
+        let Some([a, b]) = self.driving_indices() else { return false };
+        let (a, b) = (self.points[a], self.points[b]);
+        !motion::opposing_motion(a.origin, a.position, b.origin, b.position, policy.slop)
+    }
     fn down(&mut self, id: u64, pos: [f32; 2], time_ns: u64, policy: Policy, eligible: bool) {
         let existing = self.points.iter().position(|p| p.id == id);
         if !self.active() {
@@ -537,9 +581,14 @@ impl Contacts {
             (self.chord, self.leaving) = (Chord { first_ns: time_ns, ..Chord::default() }, Some(tap));
             for point in &mut self.points { point.leaving = true; }
         }
+        let withdraw = eligible && existing.is_none() && self.withdraws_for_third_finger(time_ns, policy);
         let track = Track { id, origin: pos, position: pos, time_ns, leaving: false };
         match existing { Some(index) => self.points[index] = track, None => self.points.push(track) }
         let count = self.points.iter().filter(|point| !point.leaving).count();
+        if withdraw {
+            self.withdrawn = true;
+            self.chord.disposition = Disposition::Pending;
+        }
         let chord = &mut self.chord;
         chord.peak = chord.peak.max(count);
         chord.first_ns = chord.first_ns.min(time_ns);
@@ -554,9 +603,16 @@ impl Contacts {
             chord.disposition = Disposition::Rejected;
         }
         if self.leaving.is_none() { chord.arm_hold(count, policy); }
-        chord.pair_origin = (!chord.pair_broken && chord.peak <= 2 && self.leaving.is_none()).then(|| positions(&self.points)).flatten();
-        chord.scrub = (chord.open() && chord.within_tap_travel(policy.slop) && (3..=4).contains(&count) && chord.first_up_ns.is_none() && self.leaving.is_none())
-            .then(TouchScrub::default);
+        let pair = (!chord.pair_broken && chord.peak <= 2 && self.leaving.is_none())
+            .then(|| self.driving_indices().map(|[a, b]| [self.points[a].position, self.points[b].position]))
+            .flatten();
+        if let Some(pair) = pair {
+            self.chord.pair_origin = Some(pair);
+        } else if self.chord.disposition != Disposition::Accepted(Intent::Transform) {
+            self.chord.pair_origin = None;
+        }
+        let arm_scrub = self.chord.open() && (3..=4).contains(&count) && self.chord.first_up_ns.is_none() && self.leaving.is_none();
+        self.chord.scrub = arm_scrub.then(|| TouchScrub::armed(&self.points));
     }
     fn leave(&mut self, index: usize, time_ns: u64, policy: Policy) -> Option<Intent> {
         self.points.remove(index);
@@ -597,6 +653,7 @@ impl Contacts {
 
 #[derive(Clone, Debug, Default)]
 struct TouchScrub {
+    origins: [[f32; 2]; 4],
     axis: Option<[f32; 2]>,
     extremes: [f32; 4],
     reach: f32,
@@ -604,10 +661,17 @@ struct TouchScrub {
     failed: bool,
 }
 impl TouchScrub {
+    fn armed(fingers: &[Track]) -> Self {
+        let mut origins = [[0.0; 2]; 4];
+        for (origin, track) in origins.iter_mut().zip(fingers) {
+            *origin = track.position;
+        }
+        Self { origins, ..Self::default() }
+    }
     fn update(&mut self, fingers: &[Track], slop: f32) -> bool {
         if self.failed { return false; }
         let leg = slop * SCRUB_LEG_SLOP_SCALE;
-        let offsets = fingers.iter().map(|t| [t.position[0] - t.origin[0], t.position[1] - t.origin[1]]);
+        let offsets = fingers.iter().zip(self.origins).map(|(t, origin)| [t.position[0] - origin[0], t.position[1] - origin[1]]);
         let axis = if let Some(axis) = self.axis { axis } else {
             let sum = offsets.clone().fold([0.; 2], |sum, p| [sum[0] + p[0], sum[1] + p[1]]);
             let length = sum[0].hypot(sum[1]);

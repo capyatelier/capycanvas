@@ -53,12 +53,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 {
                     *fit = self.state.camera.view();
                 }
+                let nav_pointer = !indirect && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.navigation.is_some());
                 let eligible = !self.workspace_transition
                     && !self.workspace_read_only()
                     && !self.state.settings_open
                     && !self.interaction.facts.popup_open
                     && self.state.command_search.is_none()
-                    && (self.interaction.pointer.is_none() || self.finger.recognizing())
+                    && (self.interaction.pointer.is_none() || self.finger.recognizing() || nav_pointer)
                     && (self.eyedropper.picking.previous.is_none() || (calibration
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing())
@@ -73,7 +74,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let policy = self.interaction.touch_policy;
                 self.touch.sample(id, phase, position, time_ns, policy, eligible)
-                    .filter(|gesture| !indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
+                    .filter(|gesture| (!indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
+                        && !(nav_pointer && *gesture == TouchGesture::Tap(1)))
                     .map(|gesture| (gesture, time_ns))
             }
             UiInput::Pointer { phase: ContactPhase::Down, .. } => {

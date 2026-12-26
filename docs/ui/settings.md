@@ -384,16 +384,15 @@ Each leg travels at least twice the host's touch slop (16 pt at the default
 8 pt slop), and the gesture finishes within two seconds. So that a hand can swing
 in its natural curve, each finger may drift sideways from its starting line by
 three times touch slop (24 pt at 8 pt slop) or half the longest leg, whichever is
-more. Fingers may slide within the tap allowance while they land.
-The canvas may move provisionally while you scrub; once the scrub completes, it
-clears once per contact group, restores the starting view and keeps the
-remaining contacts from moving it (an incomplete or cancelled scrub keeps the
-view where you moved it). The shared recognizer follows the initial direction,
-rejecting sideways drift past the limit even if a finger returns inside, as well
-as pinches, circles, incomplete scrubs, a third finger joining active two-finger
-navigation, and extra or replaced fingers. Layer locks and Clear Layer's
-other availability rules still apply. Pen input, a picker, an open popup or an
-active canvas edit cancels recognition. Every client except macOS
+more. Three or four fingers never move the canvas, including during or after a failed
+scrub. If a third finger lands within 200 ms of the second after a non-pinching
+move starts, the view returns to where the first finger landed and the scrub
+measures from there. Once complete, the scrub clears once per contact group.
+The recognizer rejects sideways drift past the limit even on return, pinches,
+circles, incomplete scrubs, a late or grazing third finger on a two-finger
+transform, and extra or replaced fingers. Layer locks and Clear Layer's other
+availability rules still apply; pen input, a picker, an open popup or an active
+canvas edit cancels recognition. Every client except macOS
 forwards touchscreen contacts; macOS forwards indirect trackpad contacts to the
 same recognizer while retaining native two-finger navigation.
 
