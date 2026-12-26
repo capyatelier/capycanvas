@@ -87,18 +87,26 @@ fn make_clip_file(sqli: &[u8], extas: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
 
 
 
-fn compress_rgba_tile(rgba: [u8; 4]) -> Vec<u8> {
+fn compress_rgba_tile_fn(mut f: impl FnMut(usize, usize) -> [u8; 4]) -> Vec<u8> {
     const N: usize = 256 * 256;
     let mut raw = vec![0u8; 5 * N];
-    raw[..N].fill(rgba[3]);
-    for i in 0..N {
-        let b = N + i * 4;
-        raw[b] = rgba[2];
-        raw[b + 1] = rgba[1];
-        raw[b + 2] = rgba[0];
-        raw[b + 3] = 255;
+    for y in 0..256 {
+        for x in 0..256 {
+            let i = y * 256 + x;
+            let rgba = f(x, y);
+            raw[i] = rgba[3];
+            let b = N + i * 4;
+            raw[b] = rgba[2];
+            raw[b + 1] = rgba[1];
+            raw[b + 2] = rgba[0];
+            raw[b + 3] = 255;
+        }
     }
     zip_compress(&raw)
+}
+
+fn compress_rgba_tile(rgba: [u8; 4]) -> Vec<u8> {
+    compress_rgba_tile_fn(|_, _| rgba)
 }
 
 fn compress_mask_tile(val: u8) -> Vec<u8> {
@@ -2200,23 +2208,36 @@ fn a_missing_render_uses_the_original_raster_in_place_and_lists_transformed_ones
     assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Moved")), (ReportKind::TransformedWithoutPixels, Some("Heart"))]);
 }
 
-fn resizable_image_info(size: (u32, u32), scale: f64, angle: f64, origin: (f64, f64), repeat: bool) -> Vec<u8> {
-    let tile = u32::from(repeat);
-    let (w, h) = (f64::from(size.0) * scale, f64::from(size.1) * scale);
+fn resizable_image_info_quad(size: (u32, u32), quad: [f64; 8], repeat: (u32, u32, u32)) -> Vec<u8> {
     let mut out = Vec::new();
-    for v in [120, 16, 4, 0, tile, 3 * tile, 2, 2, size.0, size.1] {
+    for v in [120, 16, 4, 0, repeat.0, repeat.1, 2, 2, size.0, size.1] {
         out.extend_from_slice(&v.to_be_bytes());
     }
-    for v in [scale, scale, angle, origin.0 + w / 2.0, origin.1 + h / 2.0, f64::from(size.0) / 2.0, f64::from(size.1) / 2.0] {
+    for v in [1.0f64, 1.0, 0.0, 0.0, 0.0, f64::from(size.0) / 2.0, f64::from(size.1) / 2.0] {
         out.extend_from_slice(&v.to_be_bytes());
     }
-    for v in [3u32, 1, 0, 1, 0, tile] {
+    for v in [3u32, 1, 0, 1, 0, repeat.2] {
         out.extend_from_slice(&v.to_be_bytes());
     }
-    for v in [origin.0, origin.1, origin.0 + w, origin.1, origin.0, origin.1 + h, origin.0 + w, origin.1 + h] {
+    for v in quad {
         out.extend_from_slice(&v.to_be_bytes());
     }
     out
+}
+
+fn resizable_image_info(size: (u32, u32), scale: f64, origin: (f64, f64), repeat: bool) -> Vec<u8> {
+    let tile = u32::from(repeat);
+    let (w, h) = (f64::from(size.0) * scale, f64::from(size.1) * scale);
+    resizable_image_info_quad(
+        size,
+        [origin.0, origin.1, origin.0 + w, origin.1, origin.0, origin.1 + h, origin.0 + w, origin.1 + h],
+        (tile, 3 * tile, tile),
+    )
+}
+
+fn resizable_image_info_perspective(size: (u32, u32)) -> Vec<u8> {
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    resizable_image_info_quad(size, [0.0, 0.0, w, 0.0, 0.0, h, w + 12.0, h - 4.0], (0, 0, 0))
 }
 
 #[test]
@@ -2233,23 +2254,23 @@ fn resizable_originals_are_placed_with_their_saved_offset_scale_and_repeat() {
     let mut placed = TestLayer::base(2, "Placed");
     placed.render_mipmap = 30;
     placed.resizable_mipmap = 32;
-    placed.resizable_info = Some(resizable_image_info((300, 300), 1.0, 0.0, (8.0, 4.0), false));
+    placed.resizable_info = Some(resizable_image_info((300, 300), 1.0, (8.0, 4.0), false));
     placed.next = 3;
     let mut tiled = TestLayer::base(3, "Tiled");
     tiled.render_mipmap = 30;
     tiled.resizable_mipmap = 32;
-    tiled.resizable_info = Some(resizable_image_info((300, 300), 0.25, 0.0, (0.0, 0.0), true));
+    tiled.resizable_info = Some(resizable_image_info((300, 300), 0.25, (0.0, 0.0), true));
     tiled.next = 4;
     let mut scaled = TestLayer::base(4, "Scaled");
     scaled.render_mipmap = 30;
     scaled.resizable_mipmap = 32;
-    scaled.resizable_info = Some(resizable_image_info((300, 300), 0.5, 0.0, (20.0, 30.0), false));
+    scaled.resizable_info = Some(resizable_image_info((300, 300), 0.5, (20.0, 30.0), false));
     scaled.next = 5;
-    let mut rotated = TestLayer::base(5, "Rotated");
-    rotated.render_mipmap = 30;
-    rotated.resizable_mipmap = 32;
-    rotated.resizable_info = Some(resizable_image_info((300, 300), 0.25, 30.0, (0.0, 0.0), true));
-    b.layers = vec![root, placed, tiled, scaled, rotated];
+    let mut perspective = TestLayer::base(5, "Perspective");
+    perspective.render_mipmap = 30;
+    perspective.resizable_mipmap = 32;
+    perspective.resizable_info = Some(resizable_image_info_perspective((300, 300)));
+    b.layers = vec![root, placed, tiled, scaled, perspective];
 
     let outcome = import_psd_bytes(&b.build(), "placed.clip", &PsdImportLimits::default(), &cancel).unwrap();
     let doc = &outcome.document;
@@ -2259,7 +2280,7 @@ fn resizable_originals_are_placed_with_their_saved_offset_scale_and_repeat() {
     assert_eq!([(10, 10), (70, 10), (80, 10), (10, 70), (10, 80), (120, 120)].map(|(x, y)| sample_paint_rgba(doc, layer("Tiled"), x, y)), [color, clear, color, clear, color, color]);
     assert_eq!([(19, 31), (20, 30), (20, 29), (147, 157), (148, 157)].map(|(x, y)| sample_paint_rgba(doc, layer("Scaled"), x, y)), [clear, color, clear, color, clear]);
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
-    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Rotated"))]);
+    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Perspective"))]);
 }
 
 #[test]
@@ -2279,12 +2300,12 @@ fn a_render_with_only_empty_tiles_draws_the_painted_original() {
     let mut figure = TestLayer::base(3, "Figure");
     figure.render_mipmap = 30;
     figure.resizable_mipmap = 32;
-    figure.resizable_info = Some(resizable_image_info((32, 32), 1.0, 0.0, (8.0, 4.0), false));
+    figure.resizable_info = Some(resizable_image_info((32, 32), 1.0, (8.0, 4.0), false));
     figure.next = 4;
     let mut rug = TestLayer::base(4, "Rug");
     rug.render_mipmap = 30;
     rug.resizable_mipmap = 32;
-    rug.resizable_info = Some(resizable_image_info((32, 32), 1.0, 180.0, (0.0, 0.0), false));
+    rug.resizable_info = Some(resizable_image_info_perspective((32, 32)));
     b.layers = vec![root, floor, figure, rug];
 
     let outcome = import_psd_bytes(&b.build(), "empty_render.clip", &PsdImportLimits::default(), &cancel).unwrap();
@@ -2314,7 +2335,7 @@ fn a_layer_with_an_empty_render_and_no_painted_original_stays_empty_and_unlisted
     let mut blank_placed = TestLayer::base(3, "Blank Placed");
     blank_placed.render_mipmap = 30;
     blank_placed.resizable_mipmap = 32;
-    blank_placed.resizable_info = Some(resizable_image_info((32, 32), 1.0, 0.0, (8.0, 4.0), false));
+    blank_placed.resizable_info = Some(resizable_image_info((32, 32), 1.0, (8.0, 4.0), false));
     blank_placed.next = 4;
     let mut bare = TestLayer::base(4, "Bare");
     bare.render_mipmap = 30;
@@ -2340,7 +2361,7 @@ fn a_transformed_layer_without_pixels_keeps_its_mask_and_is_listed_and_one_witho
     let mut rug = TestLayer::base(2, "Rug");
     rug.render_mipmap = 30;
     rug.resizable_mipmap = 32;
-    rug.resizable_info = Some(resizable_image_info((32, 32), 1.0, 180.0, (0.0, 0.0), false));
+    rug.resizable_info = Some(resizable_image_info_perspective((32, 32)));
     rug.next = 3;
     let mut swirl = TestLayer::base(3, "Swirl");
     swirl.render_mipmap = 30;
@@ -2729,4 +2750,238 @@ fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
     ]);
     assert_eq!([sample_mask_u8(&outcome.document, occurrence("Tone fill"), 10, 10), sample_mask_u8(&outcome.document, occurrence("Tone fill"), 200, 10)], [0, 255]);
     assert_eq!(ReportKind::ToneAsPixels.group(), ReportGroup::Converted);
+}
+
+#[test]
+fn resizable_affine_rotation_flip_skew_repeat_and_antialiased_edges() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(128, 128, 72.0);
+    b.add_raster(30, 128, 128, &[None], false, false);
+    let quad_tile = compress_rgba_tile_fn(|x, y| {
+        if x >= 32 || y >= 32 {
+            return [0, 0, 0, 0];
+        }
+        match (x < 16, y < 16) {
+            (true, true) => [240, 20, 20, 255],
+            (false, true) => [20, 240, 20, 255],
+            (true, false) => [20, 20, 240, 255],
+            (false, false) => [240, 240, 20, 255],
+        }
+    });
+    let red_tile = compress_rgba_tile_fn(|x, y| if x < 32 && y < 32 { [255, 0, 0, 255] } else { [0, 0, 0, 0] });
+    b.add_raster(32, 32, 32, &[Some(quad_tile)], false, false);
+    b.add_raster(33, 32, 32, &[Some(red_tile)], false, false);
+
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+
+    let mut rot90 = TestLayer::base(2, "Rot90");
+    rot90.render_mipmap = 30;
+    rot90.resizable_mipmap = 32;
+    rot90.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [42.0, 10.0, 42.0, 42.0, 10.0, 10.0, 10.0, 42.0],
+        (0, 0, 0),
+    ));
+    rot90.next = 3;
+
+    let mut flipped = TestLayer::base(3, "Flipped");
+    flipped.render_mipmap = 30;
+    flipped.resizable_mipmap = 32;
+    flipped.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [42.0, 10.0, 10.0, 10.0, 42.0, 42.0, 10.0, 42.0],
+        (0, 0, 0),
+    ));
+    flipped.next = 4;
+
+    let mut skewed = TestLayer::base(4, "Skewed");
+    skewed.render_mipmap = 30;
+    skewed.resizable_mipmap = 32;
+    skewed.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [10.0, 10.0, 42.0, 10.0, 26.0, 42.0, 58.0, 42.0],
+        (0, 0, 0),
+    ));
+    skewed.next = 5;
+
+    let mut rep0 = TestLayer::base(5, "Repeat130");
+    rep0.render_mipmap = 30;
+    rep0.resizable_mipmap = 32;
+    rep0.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [0.0, 0.0, 32.0, 0.0, 0.0, 32.0, 32.0, 32.0],
+        (1, 3, 0),
+    ));
+    rep0.next = 6;
+
+    let mut rep1 = TestLayer::base(6, "Repeat131");
+    rep1.render_mipmap = 30;
+    rep1.resizable_mipmap = 32;
+    rep1.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [0.0, 0.0, 32.0, 0.0, 0.0, 32.0, 32.0, 32.0],
+        (1, 3, 1),
+    ));
+    rep1.next = 7;
+
+    let angle = 30.0f64.to_radians();
+    let (ca, sa) = (angle.cos() * 32.0, angle.sin() * 32.0);
+    let mut aa_rot = TestLayer::base(7, "AaRot");
+    aa_rot.render_mipmap = 30;
+    aa_rot.resizable_mipmap = 33;
+    aa_rot.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [40.0, 20.0, 40.0 + ca, 20.0 + sa, 40.0 - sa, 20.0 + ca, 40.0 + ca - sa, 20.0 + sa + ca],
+        (0, 0, 0),
+    ));
+    aa_rot.next = 8;
+
+    let mut old112 = TestLayer::base(8, "Header112");
+    old112.render_mipmap = 30;
+    old112.resizable_mipmap = 32;
+    let mut blob112 = vec![0u8; 176];
+    blob112[..4].copy_from_slice(&112u32.to_be_bytes());
+    old112.resizable_info = Some(blob112);
+    old112.next = 9;
+
+    let mut collinear = TestLayer::base(9, "Collinear");
+    collinear.render_mipmap = 30;
+    collinear.resizable_mipmap = 32;
+    collinear.resizable_info = Some(resizable_image_info_quad(
+        (32, 32),
+        [0.0, 0.0, 32.0, 0.0, 32.0, 0.0, 64.0, 0.0],
+        (0, 0, 0),
+    ));
+
+    b.layers = vec![root, rot90, flipped, skewed, rep0, rep1, aa_rot, old112, collinear];
+    let outcome = import_psd_bytes(&b.build(), "affine.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+
+    let (red, green, blue, yellow) = ([240, 20, 20, 255], [20, 240, 20, 255], [20, 20, 240, 255], [240, 240, 20, 255]);
+    assert_eq!(
+        [(34, 18), (34, 34), (18, 18), (18, 34)].map(|(x, y)| sample_paint_rgba(doc, layer("Rot90"), x, y)),
+        [red, green, blue, yellow]
+    );
+    assert_eq!(
+        [(34, 18), (18, 18), (34, 34), (18, 34)].map(|(x, y)| sample_paint_rgba(doc, layer("Flipped"), x, y)),
+        [red, green, blue, yellow]
+    );
+    assert_eq!(sample_paint_rgba(doc, layer("Skewed"), 22, 18), red);
+    assert_eq!(sample_paint_rgba(doc, layer("Skewed"), 48, 34), yellow);
+    assert_eq!(sample_paint_rgba(doc, layer("Skewed"), 12, 38), [0, 0, 0, 0]);
+
+    for (x, y) in [(8, 8), (40, 8), (8, 40), (72, 72), (104, 104)] {
+        assert_eq!(sample_paint_rgba(doc, layer("Repeat130"), x, y), red, "rep0 ({x},{y})");
+        assert_eq!(sample_paint_rgba(doc, layer("Repeat131"), x, y), red, "rep1 ({x},{y})");
+    }
+    for (x, y) in [(24, 8), (56, 40), (88, 72)] {
+        assert_eq!(sample_paint_rgba(doc, layer("Repeat130"), x, y), green, "rep0 green ({x},{y})");
+        assert_eq!(sample_paint_rgba(doc, layer("Repeat131"), x, y), green, "rep1 green ({x},{y})");
+    }
+
+    let mut partial_edges = 0usize;
+    let mut solid_interior = 0usize;
+    for y in 15..75 {
+        for x in 15..75 {
+            let px = sample_paint_rgba(doc, layer("AaRot"), x, y);
+            if px[3] == 255 {
+                assert_eq!(px, [255, 0, 0, 255]);
+                solid_interior += 1;
+            } else if px[3] > 0 {
+                assert_eq!([px[0], px[1], px[2]], [255, 0, 0], "premultiplied edge halo at ({x},{y}): {px:?}");
+                partial_edges += 1;
+            }
+        }
+    }
+    assert!(solid_interior > 700 && partial_edges > 40, "interior={solid_interior} edges={partial_edges}");
+
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [
+        (ReportKind::TransformedWithoutPixels, Some("Header112")),
+        (ReportKind::TransformedWithoutPixels, Some("Collinear")),
+    ]);
+}
+
+#[test]
+fn resizable_extreme_shrink_repeat_has_no_shimmer_or_seams_and_honors_limits() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.add_raster(30, 64, 64, &[None], false, false);
+
+    let stripe_tile = compress_rgba_tile_fn(|x, _| if (x / 4) % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] });
+    b.add_raster(32, 1024, 1024, &vec![Some(stripe_tile); 16], false, false);
+
+    let red_tile = compress_rgba_tile([240, 20, 20, 255]);
+    let blue_tile = compress_rgba_tile([20, 20, 240, 255]);
+    let half_tiles: Vec<Option<Vec<u8>>> = (0..16)
+        .map(|i| Some(if i % 4 < 2 { red_tile.clone() } else { blue_tile.clone() }))
+        .collect();
+    b.add_raster(33, 1024, 1024, &half_tiles, false, false);
+
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+
+    let ang = 90.46f64.to_radians();
+    let (u_dx, u_dy) = (ang.cos() * 3.85, ang.sin() * 3.85);
+    let (v_dx, v_dy) = (-ang.sin() * 4.56, ang.cos() * 4.56);
+    let mut stripe = TestLayer::base(2, "MicroStripe");
+    stripe.render_mipmap = 30;
+    stripe.resizable_mipmap = 32;
+    stripe.resizable_info = Some(resizable_image_info_quad(
+        (1024, 1024),
+        [10.0, 10.0, 10.0 + u_dx, 10.0 + u_dy, 10.0 + v_dx, 10.0 + v_dy, 10.0 + u_dx + v_dx, 10.0 + u_dy + v_dy],
+        (1, 3, 0),
+    ));
+    stripe.next = 3;
+
+    let mut bands = TestLayer::base(3, "RepeatBands");
+    bands.render_mipmap = 30;
+    bands.resizable_mipmap = 33;
+    bands.resizable_info = Some(resizable_image_info_quad(
+        (1024, 1024),
+        [0.0, 0.0, 8.0, 0.0, 0.0, 8.0, 8.0, 8.0],
+        (1, 3, 0),
+    ));
+
+    b.layers = vec![root, stripe, bands];
+    let bytes = b.build();
+
+    let outcome = import_psd_bytes(&bytes, "micro.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+
+    for y in 0..64 {
+        for x in 0..64 {
+            let px = sample_paint_rgba(doc, layer("MicroStripe"), x, y);
+            assert_eq!(px[3], 255);
+            assert!((120..=136).contains(&px[0]) && px[0] == px[1] && px[1] == px[2], "shimmer at ({x},{y}): {px:?}");
+        }
+    }
+
+    for y in 0..56 {
+        for x in 0..56 {
+            let p0 = sample_paint_rgba(doc, layer("RepeatBands"), x, y);
+            let px = sample_paint_rgba(doc, layer("RepeatBands"), x + 8, y);
+            let py = sample_paint_rgba(doc, layer("RepeatBands"), x, y + 8);
+            assert_eq!(p0, px, "horizontal repeat seam at ({x},{y}): {p0:?} vs {px:?}");
+            assert_eq!(p0, py, "vertical repeat seam at ({x},{y}): {p0:?} vs {py:?}");
+        }
+    }
+    assert_eq!(sample_paint_rgba(doc, layer("RepeatBands"), 1, 1), [240, 20, 20, 255]);
+    assert_eq!(sample_paint_rgba(doc, layer("RepeatBands"), 5, 1), [20, 20, 240, 255]);
+
+    assert!(matches!(
+        import_psd_bytes(&bytes, "micro.clip", &PsdImportLimits::default(), &AtomicBool::new(true)),
+        Err(PsdImportError::Cancelled)
+    ));
+    let tight = PsdImportLimits { max_file_bytes: 2 * 1024 * 1024, ..PsdImportLimits::default() };
+    assert!(matches!(
+        import_psd_bytes(&bytes, "micro.clip", &tight, &cancel),
+        Err(PsdImportError::MemoryLimitExceeded { .. })
+    ));
 }

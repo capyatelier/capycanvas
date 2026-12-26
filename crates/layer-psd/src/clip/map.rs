@@ -1089,29 +1089,46 @@ fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {
     Rect::from_xywh(place(bmp.offset_x, dx), place(bmp.offset_y, dy), bmp.width, bmp.height)
 }
 
-struct Placement { x: f64, y: f64, scale_x: f64, scale_y: f64, repeat: bool }
+struct Placement {
+    origin: [f64; 2],
+    u_vec: [f64; 2],
+    v_vec: [f64; 2],
+    repeat: bool,
+}
 
 enum StoredOriginal { InPlace, Placed(Placement), Transformed }
 
 fn resizable_placement(info: &[u8], (width, height): (u32, u32)) -> Option<Placement> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let mut r = BinReader::new(info);
     let header: Vec<u32> = (0..8).map(|_| r.u32()).collect::<Option<_>>()?;
     let size = (r.u32()?, r.u32()?);
-    let (sx, sy, angle) = (r.f64()?, r.f64()?, r.f64()?);
-    r.slice(32)?;
+    r.slice(56)?;
     let flags: Vec<u32> = (0..6).map(|_| r.u32()).collect::<Option<_>>()?;
     let quad: Vec<f64> = (0..8).map(|_| r.f64()).collect::<Option<_>>()?;
-    let &[left, top, right, top_right, bottom_left, bottom, bottom_right_x, bottom_right_y] = quad.as_slice() else { return None };
+    let &[tl_x, tl_y, tr_x, tr_y, bl_x, bl_y, br_x, br_y] = quad.as_slice() else { return None };
+    if header[0] != 120 || size != (width, height) || !quad.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let repeat = match (header[4], header[5], flags[5]) {
         (0, 0, 0) => false,
-        (1, 3, 1) => true,
+        (1, 3, 0 | 1) => true,
         _ => return None,
     };
-    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
-    let (scale_x, scale_y) = ((right - left) / f64::from(width), (bottom - top) / f64::from(height));
-    let axis_aligned = angle == 0.0 && same(top, top_right) && same(left, bottom_left) && same(right, bottom_right_x) && same(bottom, bottom_right_y);
-    (header[0] == 120 && width > 0 && height > 0 && size == (width, height) && axis_aligned && scale_x > 0.0 && scale_y > 0.0 && same(scale_x, sx) && same(scale_y, sy))
-        .then_some(Placement { x: left, y: top, scale_x, scale_y, repeat })
+    let (du, dv) = ([tr_x - tl_x, tr_y - tl_y], [bl_x - tl_x, bl_y - tl_y]);
+    let span = du[0].hypot(du[1]) + dv[0].hypot(dv[1]);
+    let tol = 1e-4 * span.max(1.0);
+    if (tl_x + du[0] + dv[0] - br_x).abs() > tol || (tl_y + du[1] + dv[1] - br_y).abs() > tol {
+        return None;
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let (u_vec, v_vec) = ([du[0] / w, du[1] / w], [dv[0] / h, dv[1] / h]);
+    let (u_len, v_len) = (u_vec[0].hypot(u_vec[1]), v_vec[0].hypot(v_vec[1]));
+    let det = u_vec[0] * v_vec[1] - u_vec[1] * v_vec[0];
+    (u_len > 1e-6 && v_len > 1e-6 && det.abs() > 1e-6 * u_len * v_len)
+        .then_some(Placement { origin: [tl_x, tl_y], u_vec, v_vec, repeat })
 }
 
 fn stored_original(layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex) -> Option<StoredOriginal> {
@@ -1125,62 +1142,250 @@ fn stored_original(layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex) ->
     }
 }
 
+enum ResampleGrid {
+    Direct {
+        planes: Vec<Vec<u8>>,
+        offset_x: i64,
+        offset_y: i64,
+        src_w: usize,
+        src_h: usize,
+        grid_w: usize,
+        grid_h: usize,
+    },
+    Mip {
+        texels: Vec<[f32; 4]>,
+        grid_w: usize,
+        grid_h: usize,
+    },
+}
+
+impl ResampleGrid {
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Direct { grid_w, grid_h, .. } | Self::Mip { grid_w, grid_h, .. } => (*grid_w, *grid_h),
+        }
+    }
+
+    fn texel(&self, ix: usize, iy: usize) -> [f32; 4] {
+        match self {
+            Self::Direct { planes, offset_x, offset_y, src_w, src_h, .. } => {
+                let (lx, ly) = (ix as i64 - *offset_x, iy as i64 - *offset_y);
+                if lx < 0 || ly < 0 || lx >= *src_w as i64 || ly >= *src_h as i64 {
+                    return [0.0; 4];
+                }
+                let i = ly as usize * *src_w + lx as usize;
+                let a = planes[0][i];
+                if a == 0 { return [0.0; 4]; }
+                if a == 255 { return [1.0, f32::from(planes[1][i]), f32::from(planes[2][i]), f32::from(planes[3][i])]; }
+                let alpha = f32::from(a) * (1.0 / 255.0);
+                [alpha, f32::from(planes[1][i]) * alpha, f32::from(planes[2][i]) * alpha, f32::from(planes[3][i]) * alpha]
+            }
+            Self::Mip { texels, grid_w, .. } => texels[iy * *grid_w + ix],
+        }
+    }
+
+    fn sample_bilinear(&self, gu: f64, gv: f64, repeat: bool) -> [f32; 4] {
+        let (gw, gh) = self.dims();
+        let (su, sv) = (gu - 0.5, gv - 0.5);
+        let (u0, v0) = (su.floor() as i64, sv.floor() as i64);
+        let (fu, fv) = ((su - su.floor()) as f32, (sv - sv.floor()) as f32);
+        let idx = |v: i64, lim: usize| -> usize {
+            if repeat { v.rem_euclid(lim as i64) as usize } else { v.clamp(0, lim as i64 - 1) as usize }
+        };
+        let (x0, x1) = (idx(u0, gw), idx(u0 + 1, gw));
+        let (y0, y1) = (idx(v0, gh), idx(v0 + 1, gh));
+        let [a, b, c, d] = [self.texel(x0, y0), self.texel(x1, y0), self.texel(x0, y1), self.texel(x1, y1)];
+        std::array::from_fn(|k| (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_area_mip(
+    planes: &[Vec<u8>], bmp: &DecodedClipBitmap, source_size: (u32, u32), mip_w: usize, mip_h: usize,
+    budget: u64, cancelled: &AtomicBool,
+) -> Result<Vec<[f32; 4]>, PsdImportError> {
+    let (src_w, src_h) = (bmp.width as usize, bmp.height as usize);
+    let (w_i, h_i) = (i64::from(source_size.0), i64::from(source_size.1));
+    let (scale_x, scale_y) = (mip_w as f64 / f64::from(source_size.0), mip_h as f64 / f64::from(source_size.1));
+    let mut mip = try_alloc_zeroed::<[f32; 4]>(mip_w * mip_h, budget)?;
+    let mut row_acc = try_alloc_zeroed::<[f64; 4]>(mip_w, budget)?;
+    for ly in 0..src_h {
+        if ly & 63 == 0 { check_cancelled(cancelled)?; }
+        let sy = i64::from(bmp.offset_y) + ly as i64;
+        if sy < 0 || sy >= h_i { continue; }
+        row_acc.fill([0.0; 4]);
+        let row_base = ly * src_w;
+        for lx in 0..src_w {
+            let i = row_base + lx;
+            let a = u32::from(planes[0][i]);
+            if a == 0 { continue; }
+            let sx = i64::from(bmp.offset_x) + lx as i64;
+            if sx < 0 || sx >= w_i { continue; }
+            let af = f64::from(a) / 255.0;
+            let p = [af, f64::from(planes[1][i]) * af, f64::from(planes[2][i]) * af, f64::from(planes[3][i]) * af];
+            let (x0, x1) = (sx as f64 * scale_x, (sx + 1) as f64 * scale_x);
+            let mx0 = (x0.floor() as usize).min(mip_w - 1);
+            let split = (mx0 + 1) as f64;
+            if x1 <= split || mx0 + 1 >= mip_w {
+                let w = x1 - x0;
+                for k in 0..4 { row_acc[mx0][k] += p[k] * w; }
+            } else {
+                let (w0, w1) = (split - x0, x1 - split);
+                for k in 0..4 {
+                    row_acc[mx0][k] += p[k] * w0;
+                    row_acc[mx0 + 1][k] += p[k] * w1;
+                }
+            }
+        }
+        let (y0, y1) = (sy as f64 * scale_y, (sy + 1) as f64 * scale_y);
+        let my0 = (y0.floor() as usize).min(mip_h - 1);
+        let split = (my0 + 1) as f64;
+        if y1 <= split || my0 + 1 >= mip_h {
+            let w = y1 - y0;
+            let dst = &mut mip[my0 * mip_w..(my0 + 1) * mip_w];
+            for (d, s) in dst.iter_mut().zip(&row_acc) {
+                for k in 0..4 { d[k] += (s[k] * w) as f32; }
+            }
+        } else {
+            let (w0, w1) = (split - y0, y1 - split);
+            let (lo, hi) = mip.split_at_mut((my0 + 1) * mip_w);
+            for ((d0, d1), s) in lo[my0 * mip_w..].iter_mut().zip(hi[..mip_w].iter_mut()).zip(&row_acc) {
+                for k in 0..4 {
+                    d0[k] += (s[k] * w0) as f32;
+                    d1[k] += (s[k] * w1) as f32;
+                }
+            }
+        }
+    }
+    Ok(mip)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_original(
     bmp: DecodedClipBitmap, source_size: (u32, u32), placement: &Placement, offset: (i64, i64), canvas: &ClipCanvas,
     max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<Option<(Rect, Vec<ChannelData>)>, PsdImportError> {
-    let (x, y) = (placement.x + offset.0 as f64, placement.y + offset.1 as f64);
-    if !placement.repeat && placement.scale_x == 1.0 && placement.scale_y == 1.0 && x.fract() == 0.0 && y.fract() == 0.0 {
-        return Ok(Some((placed_rect(&bmp, x as i64, y as i64), bmp.channels)));
+    let origin = [placement.origin[0] + offset.0 as f64, placement.origin[1] + offset.1 as f64];
+    let (u_vec, v_vec) = (placement.u_vec, placement.v_vec);
+    if !placement.repeat && u_vec == [1.0, 0.0] && v_vec == [0.0, 1.0] && origin[0].fract() == 0.0 && origin[1].fract() == 0.0 {
+        return Ok(Some((placed_rect(&bmp, origin[0] as i64, origin[1] as i64), bmp.channels)));
     }
+    let (w_f, h_f) = (f64::from(source_size.0), f64::from(source_size.1));
+    let bx0 = (f64::from(bmp.offset_x) - 1.0).clamp(0.0, w_f);
+    let by0 = (f64::from(bmp.offset_y) - 1.0).clamp(0.0, h_f);
+    let bx1 = (f64::from(bmp.offset_x) + f64::from(bmp.width) + 1.0).clamp(bx0, w_f);
+    let by1 = (f64::from(bmp.offset_y) + f64::from(bmp.height) + 1.0).clamp(by0, h_f);
+    let source_retained = bmp.channels.iter().map(|ch| ch.data.len() as u64).sum::<u64>();
     let (left, top, right, bottom) = if placement.repeat {
         (0.0, 0.0, f64::from(canvas.width), f64::from(canvas.height))
     } else {
-        (x.floor(), y.floor(), (x + f64::from(source_size.0) * placement.scale_x).ceil(), (y + f64::from(source_size.1) * placement.scale_y).ceil())
+        if bx1 <= bx0 || by1 <= by0 {
+            admission.release_retained(source_retained);
+            return Ok(Some((Rect::default(), blank_channels())));
+        }
+        let corner = |u: f64, v: f64| [origin[0] + u * u_vec[0] + v * v_vec[0], origin[1] + u * u_vec[1] + v * v_vec[1]];
+        let corners = [corner(bx0, by0), corner(bx1, by0), corner(bx0, by1), corner(bx1, by1)];
+        let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|c| c[1]).fold(f64::NEG_INFINITY, f64::max);
+        (min_x.floor(), min_y.floor(), max_x.ceil(), max_y.ceil())
     };
     let (out_w, out_h) = (right - left, bottom - top);
-    let source_retained = bmp.channels.iter().map(|ch| ch.data.len() as u64).sum::<u64>();
     if !(1.0..=f64::from(max_dim)).contains(&out_w) || !(1.0..=f64::from(max_dim)).contains(&out_h) || left.abs() > f64::from(i32::MAX) || top.abs() > f64::from(i32::MAX) {
         admission.release_retained(source_retained);
         return Ok(None);
     }
+    let det = u_vec[0] * v_vec[1] - u_vec[1] * v_vec[0];
+    let (du_dx, du_dy, dv_dx, dv_dy) = (v_vec[1] / det, -v_vec[0] / det, -u_vec[1] / det, u_vec[0] / det);
+    let (step_u, step_v) = (du_dx.hypot(du_dy), dv_dx.hypot(dv_dy));
+    let use_mip = step_u > 2.0 || step_v > 2.0;
+    let mip_dim = |src: u32, step: f64| -> usize {
+        if step > 2.0 {
+            (2.0 * f64::from(src) / step).floor().clamp(1.0, f64::from(src / 2).max(1.0)) as usize
+        } else {
+            src as usize
+        }
+    };
+    let (mip_w, mip_h) = if use_mip {
+        (mip_dim(source_size.0, step_u), mip_dim(source_size.1, step_v))
+    } else {
+        (source_size.0 as usize, source_size.1 as usize)
+    };
     let (out_w, out_h, src_w, src_h) = (out_w as usize, out_h as usize, bmp.width as usize, bmp.height as usize);
-    let (src_bytes, out_bytes) = (src_w * src_h * 4, (out_w as u64) * (out_h as u64) * 4);
+    let (src_bytes, out_bytes) = ((src_w as u64) * (src_h as u64) * 4, (out_w as u64) * (out_h as u64) * 4);
+    let working_bytes = if use_mip {
+        let mip_bytes = (mip_w as u64).saturating_mul(mip_h as u64).saturating_mul(16);
+        let row_bytes = (mip_w as u64).saturating_mul(32);
+        src_bytes.saturating_add(mip_bytes).saturating_add(row_bytes).max(mip_bytes.saturating_add(out_bytes))
+    } else {
+        src_bytes.saturating_add(out_bytes)
+    };
     admission.charge_decoded(out_bytes)?;
-    admission.check_working((src_bytes as u64).saturating_add(out_bytes))?;
+    admission.check_working(working_bytes)?;
     let layout = PlaneLayout { planes: 1, width: src_w, height: src_h, depth: 8, version: Version::Psb };
     let planes = bmp.channels.iter().map(|ch| decode_planes_cancellable(Compression::Rle, &ch.data, &layout, cancelled)).collect::<Result<Vec<_>, _>>().map_err(PsdImportError::Parse)?;
     admission.release_retained(source_retained);
-    let texel = |sx: i64, sy: i64| -> [f32; 4] {
-        let (sx, sy) = if placement.repeat { (sx.rem_euclid(i64::from(source_size.0)), sy.rem_euclid(i64::from(source_size.1))) } else { (sx, sy) };
-        let (lx, ly) = (sx - i64::from(bmp.offset_x), sy - i64::from(bmp.offset_y));
-        if lx < 0 || ly < 0 || lx >= src_w as i64 || ly >= src_h as i64 { return [0.0; 4]; }
-        let i = ly as usize * src_w + lx as usize;
-        let alpha = f32::from(planes[0][i]) / 255.0;
-        [alpha, f32::from(planes[1][i]) * alpha, f32::from(planes[2][i]) * alpha, f32::from(planes[3][i]) * alpha]
+    let grid = if use_mip {
+        let texels = build_area_mip(&planes, &bmp, source_size, mip_w, mip_h, admission.budget, cancelled)?;
+        drop(planes);
+        ResampleGrid::Mip { texels, grid_w: mip_w, grid_h: mip_h }
+    } else {
+        ResampleGrid::Direct {
+            planes,
+            offset_x: i64::from(bmp.offset_x),
+            offset_y: i64::from(bmp.offset_y),
+            src_w,
+            src_h,
+            grid_w: source_size.0 as usize,
+            grid_h: source_size.1 as usize,
+        }
     };
-    let taps = |scale: f64| (1.0 / scale).ceil().clamp(1.0, 8.0) as usize;
-    let (taps_x, taps_y) = (taps(placement.scale_x), taps(placement.scale_y));
+    let (scale_u, scale_v) = (grid.dims().0 as f64 / w_f, grid.dims().1 as f64 / h_f);
+    let (base_tx, base_ty) = (
+        ((du_dx * scale_u).hypot(dv_dx * scale_v) - 1e-6).ceil().clamp(1.0, 2.0) as usize,
+        ((du_dy * scale_u).hypot(dv_dy * scale_v) - 1e-6).ceil().clamp(1.0, 2.0) as usize,
+    );
+    let (half_u, half_v) = (0.5 * (du_dx.abs() + du_dy.abs()), 0.5 * (dv_dx.abs() + dv_dy.abs()));
     let mut out = (0..4).map(|_| try_alloc_zeroed::<u8>(out_w * out_h, admission.budget)).collect::<Result<Vec<_>, _>>()?;
     for row in 0..out_h {
         if row & 63 == 0 { check_cancelled(cancelled)?; }
+        let py = top + row as f64;
+        let dy_c = py + 0.5 - origin[1];
         for col in 0..out_w {
+            let px = left + col as f64;
+            let dx_c = px + 0.5 - origin[0];
+            let (tx_n, ty_n) = if placement.repeat {
+                (base_tx, base_ty)
+            } else {
+                let uc = du_dx * dx_c + du_dy * dy_c;
+                let vc = dv_dx * dx_c + dv_dy * dy_c;
+                if uc <= bx0 - half_u || uc >= bx1 + half_u || vc <= by0 - half_v || vc >= by1 + half_v {
+                    continue;
+                }
+                if uc < half_u || uc > w_f - half_u || vc < half_v || vc > h_f - half_v {
+                    (base_tx.max(4), base_ty.max(4))
+                } else {
+                    (base_tx, base_ty)
+                }
+            };
             let mut sum = [0.0f32; 4];
-            for ty in 0..taps_y {
-                let v = (top + row as f64 + (ty as f64 + 0.5) / taps_y as f64 - y) / placement.scale_y - 0.5;
-                let (v0, fv) = (v.floor(), (v - v.floor()) as f32);
-                for tx in 0..taps_x {
-                    let u = (left + col as f64 + (tx as f64 + 0.5) / taps_x as f64 - x) / placement.scale_x - 0.5;
-                    let (u0, fu) = (u.floor(), (u - u.floor()) as f32);
-                    let (u0, v0) = (u0 as i64, v0 as i64);
-                    let [a, b, c, d] = [texel(u0, v0), texel(u0 + 1, v0), texel(u0, v0 + 1), texel(u0 + 1, v0 + 1)];
-                    for (k, total) in sum.iter_mut().enumerate() {
-                        *total += (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv;
+            for ty in 0..ty_n {
+                let dy = py + (ty as f64 + 0.5) / ty_n as f64 - origin[1];
+                for tx in 0..tx_n {
+                    let dx = px + (tx as f64 + 0.5) / tx_n as f64 - origin[0];
+                    let u = du_dx * dx + du_dy * dy;
+                    let v = dv_dx * dx + dv_dy * dy;
+                    if !placement.repeat && (u < 0.0 || u >= w_f || v < 0.0 || v >= h_f) {
+                        continue;
+                    }
+                    let sample = grid.sample_bilinear(u * scale_u, v * scale_v, placement.repeat);
+                    for (total, val) in sum.iter_mut().zip(sample) {
+                        *total += val;
                     }
                 }
             }
-            let alpha = sum[0] / (taps_x * taps_y) as f32;
+            let alpha = (sum[0] / (tx_n * ty_n) as f32).clamp(0.0, 1.0);
             let i = row * out_w + col;
             out[0][i] = (alpha * 255.0).round() as u8;
             for (plane, total) in out[1..].iter_mut().zip(&sum[1..]) {
@@ -1188,7 +1393,7 @@ fn place_original(
             }
         }
     }
-    drop(planes);
+    drop(grid);
     let mut channels = Vec::with_capacity(4);
     for (id, plane) in [CHANNEL_TRANSPARENCY, 0, 1, 2].into_iter().zip(&out) {
         let channel = ChannelData::encode(id, Compression::Rle, plane, out_w, out_h, 8, Version::Psb).map_err(PsdImportError::Parse)?;
