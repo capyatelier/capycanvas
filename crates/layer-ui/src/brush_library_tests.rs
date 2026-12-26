@@ -1146,6 +1146,24 @@ fn moving_library_window_reuses_shared_view_without_deep_cloning() {
 }
 
 #[test]
+fn a_picture_loaded_for_another_brush_leaves_the_library_and_selected_brush_alone() {
+    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+    let rows = |s: &UiSession<Recorder>| std::sync::Arc::as_ptr(s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap());
+    let before = rows(&s);
+    let pixels: std::sync::Arc<[u8]> = vec![180; 256].into();
+    let tip = layer_core::tip_masks::tip_identity(16, 16, &pixels);
+    let change = s.tip_loaded(&tip, 16, 16, pixels).unwrap();
+    assert_eq!(change.regions & crate::regions::SETTINGS, 0);
+    let paper = gray_texture_source(77);
+    let id = crate::paper_library::paper_identity(&paper).unwrap();
+    let mask = crate::paper_library::texture_mask(&paper);
+    let change = s.paper_loaded(&id, paper, mask).unwrap();
+    assert_eq!(change.regions & (crate::regions::SETTINGS | crate::regions::DOCUMENT), 0);
+    assert_eq!(rows(&s), before);
+    assert!(s.papers.tip_pixels(&tip).is_some() && s.papers.texture_pixels(&id).is_some());
+}
+
+#[test]
 fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     use crate::brush_pack::{
         BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushLibraryHostRequest,

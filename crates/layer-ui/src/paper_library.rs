@@ -552,7 +552,7 @@ impl PaperLibrary {
         self.tip_entries = Some(entries);
     }
     fn touch_mask(&mut self, kind: BrushAssetKind, id: &str) {
-        self.mask_lru.retain(|(k, k_id)| !(*k == kind && k_id == id));
+        if let Some(index) = self.mask_lru.iter().rposition(|(k, k_id)| *k == kind && k_id == id) { self.mask_lru.remove(index); }
         self.mask_lru.push_back((kind, id.to_string()));
     }
     fn keep_mask(&mut self, kind: BrushAssetKind, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {

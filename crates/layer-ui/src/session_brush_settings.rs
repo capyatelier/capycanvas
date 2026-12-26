@@ -898,6 +898,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         matched
     }
 
+    fn selected_brush_uses_tip(&self, id: &str) -> bool {
+        self.tools.brush(self.state.brush.preset).is_ok_and(|brush| tip_ids(&brush).any(|tip| tip == id))
+    }
+    pub(crate) fn selected_brush_uses_texture(&self, id: &str) -> bool {
+        self.tools.brush(self.state.brush.preset).is_ok_and(|brush| texture_ids(&brush).any(|texture| texture == id))
+    }
+
     pub fn apply_parked_paper_sync(&mut self, sync: crate::paper_library::PaperSync) -> UiChange {
         use crate::paper_library::PaperSync;
         let mut active_uses = false;
@@ -916,8 +923,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some((width, height, pixels)) = mask {
                     let _ = self.papers.keep_texture(&id, width, height, pixels);
                 }
-                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| texture_ids(&brush).any(|tex| tex == id));
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_texture(&id);
             }
             PaperSync::PaperImported { entry, id, image, mask } => {
                 if let Some(entry) = entry {
@@ -927,26 +933,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some((width, height, pixels)) = mask {
                     let _ = self.papers.keep_texture(&id, width, height, pixels);
                 }
-                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| texture_ids(&brush).any(|tex| tex == id));
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_texture(&id);
             }
             PaperSync::MergeTipEntries(entries) => self.papers.merge_tip_entries(entries),
             PaperSync::TipLoaded { id, width, height, pixels } => {
                 let _ = self.papers.keep_tip(&id, width, height, pixels);
-                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| {
-                        tip_ids(&brush).any(|tip| tip == id)
-                    });
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_tip(&id);
             }
             PaperSync::TipImported { entry, id, width, height, pixels } => {
                 if let Some(entry) = entry {
                     self.papers.merge_tip_entry(entry);
                 }
                 let _ = self.papers.keep_tip(&id, width, height, pixels);
-                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| {
-                        tip_ids(&brush).any(|tip| tip == id)
-                    });
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_tip(&id);
             }
         }
         if active_uses {
@@ -962,12 +961,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
         let _ = self.try_upload_tip_mask(id, width, height, shared);
         self.evict_excess_brush_masks();
+        if !self.selected_brush_uses_tip(id) {
+            return Ok(self.changed(crate::regions::BRUSH, true));
+        }
         self.brush_stamps.invalidate();
-        let active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-            && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| {
-                tip_ids(&brush).any(|tip| tip == id)
-            });
-        if active_uses {
+        if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.reconfigure_active_brush()?;
             self.report_active_brush_asset_failure();
         } else {

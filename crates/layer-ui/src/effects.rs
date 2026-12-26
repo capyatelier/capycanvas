@@ -1765,19 +1765,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         let image = self.cache_paper(id, image, mask).ok_or("Invalid paper")?;
         self.papers.requested_textures.remove(id);
-        self.brush_stamps.invalidate();
-        let active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-            && self
-                .tools
-                .brush(self.state.brush.preset)
-                .ok()
-                .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
-                .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id));
+        let selected_uses = self.selected_brush_uses_texture(id);
         if let Some(pending) = self.papers.pending.as_mut().filter(|pending| pending.id == id) {
             pending.image = Some(image);
+        } else if !selected_uses {
+            return Ok(self.changed(regions::BRUSH, true));
         }
+        self.brush_stamps.invalidate();
         self.apply_loaded_paper();
-        if active_uses {
+        if selected_uses && self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.reconfigure_active_brush()?;
             if self.papers.active_asset_failed {
                 if self.holding_input() {
