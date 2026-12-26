@@ -122,6 +122,9 @@ class Picker(unittest.TestCase):
         os.close(descriptor)
         self.assertEqual(gpu.bus, "c1:00.0")
 
+    def test_a_test_lists_its_gpu_first_for_programs_that_open_the_default_one(self):
+        self.assertEqual(gpu_pin.first_in_vulkan(self.gpus[1]), {"DRI_PRIME": "pci-0000_c1_00_0", "LAYER_GPU_INDEX": "0"})
+
     def test_a_named_gpu_is_found_by_index_or_address(self):
         self.assertEqual(gpu_pin.named("2", self.gpus).bus, "c1:00.0")
         self.assertEqual(gpu_pin.named("f1:00", self.gpus).index, 0)

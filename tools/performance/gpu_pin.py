@@ -9,8 +9,9 @@ A bench holds the GPU's lock exclusively and never lands on the display GPU unle
 named; a test holds it shared and uses the display GPU only when CAPY_GPU_ALLOW_DISPLAY=1 and no other GPU
 can take it. INDEX is the LAYER_GPU_INDEX (Vulkan) index. `run` waits for the
 lock, exports CAPY_BENCH_GPU (the PCI address that workspace-motion.sh pins its
-private Mutter to) and, for tests, LAYER_GPU_INDEX, then execs COMMAND holding
-the lock. Work that does not pin keeps the global GPU lock.
+private Mutter to) and, for tests, DRI_PRIME, which lists the GPU first for every
+Vulkan program, and LAYER_GPU_INDEX=0, then execs COMMAND holding the lock.
+Work that does not pin keeps the global GPU lock.
 """
 import argparse
 import ctypes
@@ -85,7 +86,7 @@ class Properties(ctypes.Structure):
 
 @functools.cache
 def vulkan_uuids():
-    display = {name: os.environ.pop(name) for name in ("DISPLAY", "WAYLAND_DISPLAY") if name in os.environ}
+    display = {name: os.environ.pop(name) for name in ("DISPLAY", "WAYLAND_DISPLAY", "DRI_PRIME") if name in os.environ}
     try:
         return enumerate_vulkan()
     finally:
@@ -128,6 +129,10 @@ def gpus():
         display = Path(f"/sys/bus/pci/devices/0000:{bus}/boot_vga").read_text().strip() == "1"
         found.append(Gpu(bus, name, int(utilization), int(memory), order.index(uuid), display))
     return sorted(found, key=lambda gpu: gpu.bus)
+
+
+def first_in_vulkan(gpu):
+    return {"DRI_PRIME": f"pci-0000_{re.sub(r'[:.]', '_', gpu.bus)}", "LAYER_GPU_INDEX": "0"}
 
 
 def named(spec, available):
@@ -276,8 +281,8 @@ def main(argv):
         os.set_inheritable(descriptor, True)
         environment = dict(os.environ, CAPY_BENCH_GPU=gpu.bus, **{LOCKED: gpu.bus})
         if args.kind == "test":
-            environment["LAYER_GPU_INDEX"] = str(gpu.index)
-        print(f"gpu-pick: {args.kind} on {gpu.bus} (LAYER_GPU_INDEX={gpu.index})", file=sys.stderr, flush=True)
+            environment.update(first_in_vulkan(gpu))
+        print(f"gpu-pick: {args.kind} on {gpu.bus}", file=sys.stderr, flush=True)
         os.execvpe(program[0], program, environment)
 
 
