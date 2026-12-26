@@ -18955,7 +18955,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_ruler_strokes_clear_held_line_without_hover() {
+    fn ended_ruler_strokes_clear_held_line_without_hover() {
         use ctk_runtime::router::{ContactRoute, InputTimestamp};
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.worker.publish_backing();
@@ -19029,9 +19029,12 @@ mod tests {
         assert!(owner.session().engine().has_active_stroke(), "touch drag starts an active stroke");
         assert!(owner.session().engine().active_ruler_constraint().is_some(), "stroke holds a ruler direction");
         assert_eq!(strong_guides(&owner), 2, "drawing along a direction shows the held line");
+        let undo = owner.session().engine().undo_len();
         touch(&mut owner, 1, ContactPhase::Move, near, 16);
         touch(&mut owner, 1, ContactPhase::Up, near, 16);
-        check_cleared(&mut owner, "7px discard");
+        for _ in 0..8 { if owner.session().engine().has_active_stroke() { owner.turn(); } }
+        assert_eq!(owner.session().engine().undo_len(), undo + 1, "lifting near the start keeps the line drawn before");
+        check_cleared(&mut owner, "lift near the start");
 
         owner.clock.advance_ms(500);
         touch(&mut owner, 2, ContactPhase::Down, start, 16);

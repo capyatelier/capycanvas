@@ -3551,21 +3551,22 @@ fn perspective_grid_snap_strokes_zero_hook_tap_rechoose_shapes_selections_line_p
     let tap_dab = s.engine.backend().recorded_dabs[0].center;
     assert!(tap_dab.distance(press) < 1., "tap stays at exact real press");
 
-    s.engine.backend_mut().recorded_dabs.clear();
+    s.engine.backend_mut().canvas_batches.clear();
     let t2 = t1 + 500_000_000;
     s.pen(pen_at(&s, 30, PenPhase::Down, press, t2));
     s.pen(pen_at(&s, 31, PenPhase::Move, move2, t2 + 10_000_000));
     s.pen(pen_at(&s, 32, PenPhase::Move, press, t2 + 20_000_000));
     s.frame(t2 + 30_000_000, t2 + 30_000_000).unwrap();
     s.frame(t2 + 250_000_000, t2 + 250_000_000).unwrap();
-    assert!(s.held_perspective_constraint().is_some(), "returning to real press withdraws into Held");
+    assert!(s.held_perspective_constraint().is_some(), "returning to real press pauses with candidates shown");
     let dir1 = layer_core::Perspective::target_direction(guide.targets()[1], press).unwrap();
     let other_end = Point { x: press.x + dir1.x * 60. * unit, y: press.y + dir1.y * 60. * unit };
     s.pen(pen_at(&s, 33, PenPhase::Move, other_end, t2 + 260_000_000));
     s.pen(pen_at(&s, 34, PenPhase::Up, other_end, t2 + 270_000_000));
     for step in 0..8 { s.frame(t2 + 280_000_000 + step * 16_000_000, t2 + 280_000_000 + step * 16_000_000).unwrap(); }
-    assert!(!s.engine.backend().recorded_dabs.is_empty());
-    for dab in &s.engine.backend().recorded_dabs {
+    let final_dabs: Vec<_> = s.engine.backend().canvas_batches.iter().flat_map(|(_, _, dabs)| dabs.iter()).collect();
+    assert!(!final_dabs.is_empty());
+    for dab in final_dabs {
         let flat = inv.map(dab.center).unwrap();
         assert!(is_grid_coord(flat.x), "rechosen direction starts on grid line with zero hook: flat={flat:?}");
     }

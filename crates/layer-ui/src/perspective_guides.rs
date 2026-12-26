@@ -465,8 +465,8 @@ impl<B: CanvasRenderer> UiSession<B> {
         if drag.held { return true; }
         let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
         let dist_px = drag.start.distance(end) / self.ruler_unit();
-        if let Some(guide) = drag.guide { self.effective_face(guide).is_none() && (drag.back.discards(dist_px) || !drag.moved) }
-        else { !self.interaction.modifiers.shift && drag.line.is_some_and(|l| l.has_choices()) && drag.back.discards(dist_px) }
+        if let Some(guide) = drag.guide { self.effective_face(guide).is_none() && (drag.back.returned_near_start(dist_px) || !drag.moved) }
+        else { !self.interaction.modifiers.shift && drag.line.is_some_and(|l| l.has_choices()) && drag.back.returned_near_start(dist_px) }
     }
     pub(super) fn shape_face(&self, start: Point, end: Point, square: bool) -> Option<(PerspectiveFace, Projective, Perspective)> {
         let (drag, page_w) = (self.rulers.shape_drag?, self.page_size().x);

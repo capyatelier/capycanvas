@@ -2081,29 +2081,101 @@ impl RulerConstraint {
     pub fn has_grid_snap(self) -> bool {
         (0..self.choice_count as usize).any(|i| self.choice_origins[i].distance(self.origin) > 1e-3)
     }
+    fn candidate_distance(self, index: usize, point: Point) -> f32 {
+        if let Some((place, fe)) = self.fisheye {
+            return fisheye_curve_from_bent(place, fe, self.origin, self.choices[index])
+                .map_or(f32::INFINITY, |c| c.at(c.follow(None, point)).distance(point));
+        }
+        cross(self.choices[index], sub(point, self.origin)).abs()
+    }
+    pub fn nearest_choice(self, point: Point) -> Option<usize> {
+        (0..self.choice_count as usize)
+            .map(|i| (i, self.candidate_distance(i, point)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+    pub fn better_choice(self, current: usize, point: Point, screen_per_doc: f32, margin_px: f32) -> Option<usize> {
+        if current >= self.choice_count as usize { return None; }
+        let best = self.nearest_choice(point)?;
+        if best == current { return None; }
+        let gain_px = (self.candidate_distance(current, point) - self.candidate_distance(best, point)) * screen_per_doc;
+        (gain_px > margin_px).then_some(best)
+    }
+    pub fn resolved_choice(mut self, index: usize) -> Option<Self> {
+        if index >= self.choice_count as usize { return None; }
+        self.origin = self.choice_origins[index];
+        if let Some((place, fe)) = self.fisheye {
+            let curve = fisheye_curve_from_bent(place, fe, self.origin, self.choices[index])?;
+            self.direction = None;
+            self.progress = Some(curve.follow(None, self.origin));
+            self.curve = Some(curve);
+        } else {
+            self.direction = Some(self.choices[index]);
+            self.curve = None;
+            self.progress = None;
+        }
+        Some(self)
+    }
+    pub fn same_resolved(self, other: Self, point: Point, screen_per_doc: f32, tolerance_px: f32) -> bool {
+        let scale = screen_per_doc.max(1e-6);
+        if let (
+            Some(a @ GuideCurve::Ellipse { center: ca, axis_a: aa, axis_b: ba }),
+            Some(b @ GuideCurve::Ellipse { center: cb, axis_a: ab, axis_b: bb }),
+        ) = (self.curve, other.curve)
+        {
+            let tol = tolerance_px / scale;
+            let fits = |c, x, y, target: GuideCurve| {
+                [add(c, x, 1.), add(c, x, -1.), add(c, y, 1.), add(c, y, -1.)]
+                    .into_iter()
+                    .all(|pt| target.at(target.follow(None, pt)).distance(pt) <= tol)
+            };
+            return fits(ca, aa, ba, b) && fits(cb, ab, bb, a);
+        }
+        if self.curve.is_some() != other.curve.is_some() || self.origin.distance(other.origin) > 1e-3 {
+            return false;
+        }
+        let tangent = |c: Self| match (c.curve, c.direction) {
+            (Some(curve @ GuideCurve::Fisheye { .. }), _) => curve_tangent(curve, curve.follow(None, c.origin)),
+            (None, Some(dir)) => Some(dir),
+            _ => None,
+        };
+        let (Some(ta), Some(tb)) = (tangent(self), tangent(other)) else { return false };
+        if self.on_point {
+            cross(ta, tb).abs() * (point.distance(self.origin) * scale).max(tolerance_px / PERSPECTIVE_ON_POINT_SCORE) <= tolerance_px
+        } else {
+            cross(ta, tb).abs() <= 1e-3
+        }
+    }
     pub fn resolve(&mut self, point: Point) { self.resolve_at(point, 1.); }
     pub fn resolve_at(&mut self, point: Point, screen_per_doc: f32) {
-        if self.direction.is_some() || self.curve.is_some() { return; }
+        let _ = self.resolve_choice_at(point, screen_per_doc);
+    }
+    pub fn resolve_choice_at(&mut self, point: Point, screen_per_doc: f32) -> Option<Option<usize>> {
+        if self.direction.is_some() || self.curve.is_some() { return None; }
         if !self.is_perspective() {
             self.direction = unit(sub(point, self.origin));
-            return;
+            return self.direction.map(|_| None);
         }
-        if point.distance(self.origin) * screen_per_doc <= PERSPECTIVE_CHOOSE_PX { return; }
-        let Some(m) = unit(sub(point, self.origin)) else { return };
-        if let Some((idx, d)) = nearest_direction(
-            m,
-            (0..self.choice_count as usize).map(|i| (Some(i), Some(self.choices[i]))).chain(self.on_point.then_some((None, None))),
-        ) {
-            if let Some(i) = idx { self.origin = self.choice_origins[i]; }
-            if let Some((place, fe)) = self.fisheye {
-                if let Some(curve) = fisheye_curve_from_bent(place, fe, self.origin, d) {
-                    self.progress = Some(curve.follow(None, self.origin));
-                    self.curve = Some(curve);
-                }
-            } else {
-                self.direction = Some(d);
-            }
+        if point.distance(self.origin) * screen_per_doc <= PERSPECTIVE_CHOOSE_PX { return None; }
+        let m = unit(sub(point, self.origin))?;
+        let (idx, d) = if self.on_point {
+            nearest_direction(
+                m,
+                (0..self.choice_count as usize).map(|i| (Some(i), Some(self.choices[i]))).chain(std::iter::once((None, None))),
+            )?
+        } else {
+            let i = self.nearest_choice(point)?;
+            (Some(i), self.choices[i])
+        };
+        if let Some(i) = idx { self.origin = self.choice_origins[i]; }
+        if let Some((place, fe)) = self.fisheye {
+            let curve = fisheye_curve_from_bent(place, fe, self.origin, d)?;
+            self.progress = Some(curve.follow(None, self.origin));
+            self.curve = Some(curve);
+        } else {
+            self.direction = Some(d);
         }
+        Some(idx)
     }
     pub fn project(self, point: Point) -> Point {
         if let Some(curve) = self.curve { return curve.at(curve.follow(self.progress, point)); }
@@ -3810,5 +3882,45 @@ mod tests {
             .projected(floor_map, 0.25).unwrap();
         let bent_rect = two.bend_path(&rect_geom, Point::default(), 0.25).unwrap();
         assert_eq!(bent_rect.subpaths()[0].anchors().filter(|a| a.kind == AnchorKind::CORNER).count(), 4);
+    }
+
+    #[test]
+    fn same_resolved_matches_perspective_radial_fisheye_and_ellipse_rings() {
+        let page = p(1600., 1000.);
+        let two = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
+        let at = p(800., 600.);
+        let base = two.constraint(at, None, 0.).unwrap();
+        let vp0 = base.resolved_choice(0).unwrap();
+        let vp1 = base.resolved_choice(1).unwrap();
+        assert!(vp0.same_resolved(vp0, p(at.x - 12., at.y), 1., 6.));
+        assert!(!vp0.same_resolved(vp1, p(at.x + 12., at.y), 1., 6.));
+
+        let shifted = RulerConstraint::single(p(at.x + 2., at.y), vp0.direction);
+        assert!(!vp0.same_resolved(shifted, p(at.x - 12., at.y), 1., 6.));
+
+        let center = p(500., 500.);
+        let ray = |d| RulerConstraint { on_point: true, ..RulerConstraint::single(center, d) };
+        let up = ray(Some(p(0., -1.)));
+        let wobble = ray(unit(p(2., -21.)));
+        let down = ray(Some(p(0., 1.)));
+        let tilted = ray(unit(p(4., -12.)));
+        assert!(up.same_resolved(wobble, p(502., 479.), 1., 6.));
+        assert!(up.same_resolved(down, p(500., 520.), 1., 6.));
+        assert!(!up.same_resolved(tilted, p(504., 488.), 1., 6.));
+
+        let fe = two.toggle_fisheye(page);
+        let fe_at = p(480., 620.);
+        let fe_base = fe.constraint(fe_at, None, 0.).unwrap();
+        let fe0 = fe_base.resolved_choice(0).unwrap();
+        let fe1 = fe_base.resolved_choice(1).unwrap();
+        assert!(fe0.same_resolved(fe0, p(fe_at.x - 15., fe_at.y), 1., 6.));
+        assert!(!fe0.same_resolved(fe1, p(fe_at.x + 15., fe_at.y), 1., 6.));
+
+        let ring_a = GuideCurve::Ellipse { center, axis_a: p(100., 0.), axis_b: p(0., 60.) };
+        let ring_b = GuideCurve::Ellipse { center, axis_a: p(120., 0.), axis_b: p(0., 72.) };
+        let ca = RulerConstraint::curved(ring_a.at(0.), ring_a, Some(0.));
+        let cb = RulerConstraint::curved(ring_b.at(0.), ring_b, Some(0.));
+        assert!(ca.same_resolved(ca, ring_a.at(0.3), 1., 6.));
+        assert!(!ca.same_resolved(cb, ring_b.at(0.3), 1., 6.));
     }
 }

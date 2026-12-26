@@ -1068,7 +1068,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                     let discard_shape = creating_ellipse && self.shape_drag_discards();
                     self.rulers.shape_drag = None;
                     if let Some(mut drag) = self.rulers.drag.take() {
-                        if (matches!(drag.part, Grab::PerspectiveEdge { .. }) && drag.back.discards(drag.current.distance(drag.press) / unit)) || discard_shape {
+                        if (matches!(drag.part, Grab::PerspectiveEdge { .. }) && drag.back.returned_near_start(drag.current.distance(drag.press) / unit)) || discard_shape {
                             drag.moved = false;
                         }
                         if !drag.moved {

@@ -4352,7 +4352,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let first = self.dabs.len();
                 self.process_captured_event(event)?;
                 self.wet_input_consumed();
-                if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
+                if !event.flags.contains(SampleFlags::CORRECTION)
+                    && (event.phase == PenPhase::Up
+                        || (event.phase == PenPhase::Cancel
+                            && self.input.peek().is_none_or(|next| next.phase != PenPhase::Down)))
+                {
                     break;
                 }
                 if self.active_stroke.as_ref().is_some_and(|stroke| {

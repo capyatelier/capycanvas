@@ -41,6 +41,9 @@ pub(crate) struct Recorder {
     pub(crate) pending_operations: Vec<(SourceTarget, RasterOperation)>,
     pub(crate) last_style: Option<layer_render::DabStyle>,
     pub(crate) recorded_dabs: Vec<layer_render::Dab>,
+    pub(crate) canvas_batches: Vec<(layer_core::StrokeId, layer_render::DabStyle, Vec<layer_render::Dab>)>,
+    pub(crate) restored_rasters: Vec<(SourceTarget, layer_core::raster::RasterIdentity)>,
+    pub(crate) reset_submits: usize,
     pub(crate) liquify_amount_batches: Vec<f32>,
     pub(crate) prepared_liquify: Vec<SourceTarget>,
     pub(crate) recorded_liquify_batches: Vec<layer_render::DabBatch>,
@@ -127,6 +130,9 @@ impl CanvasRenderer for Recorder {
         }
     }
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
+    fn cancel_active_stamp(&mut self, _target: SourceTarget, stroke_id: layer_core::StrokeId) {
+        self.canvas_batches.retain(|(id, _, _)| *id != stroke_id);
+    }
     fn set_display_rate(&mut self, _: u32) {}
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.watercolor_evaporations.push(evaporation); }
     type Error = BackendError;
@@ -422,6 +428,21 @@ impl CanvasRenderer for Recorder {
         }
         if let Some(batch) = packet.dab_batches.iter().rev().find(|b| b.dab_count > 0) {
             self.last_style = Some(batch.style.clone());
+        }
+        if packet.reset_layers {
+            self.reset_submits += 1;
+            self.canvas_batches.clear();
+        }
+        if !packet.restore_rasters.is_empty() {
+            self.canvas_batches.clear();
+            self.restored_rasters.extend(packet.restore_rasters.iter().map(|(t, r)| (*t, r.identity())));
+        }
+        for batch in packet.dab_batches {
+            if batch.kind == layer_render::DabBatchKind::Persistent && batch.dab_count > 0 {
+                let start = batch.first_dab as usize;
+                let end = start + batch.dab_count as usize;
+                self.canvas_batches.push((batch.stroke_id, batch.style.clone(), packet.dabs[start..end].to_vec()));
+            }
         }
         self.recorded_dabs.extend_from_slice(packet.dabs);
         if packet.commit_rasters

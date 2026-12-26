@@ -4,44 +4,58 @@ use layer_engine::{PenEvent, PenPhase, SampleFlags};
 use layer_render::CanvasRenderer;
 use std::collections::BTreeSet;
 
-const RECHOOSE_FAR_PX: f32 = 14.;
 pub(super) const RECHOOSE_REST_PX: f32 = 9.;
-const RECHOOSE_DISCARD_PX: f32 = 7.;
+const RECHOOSE_OPEN_PX: f32 = 160.;
+const RECHOOSE_SWITCH_PX: f32 = 6.;
+const RECHOOSE_SHADE_FAR_PX: f32 = 16.;
+const RECHOOSE_SHADE_BACK_PX: f32 = 8.;
 const RECHOOSE_STILL_PX: f32 = 2.5;
 const RECHOOSE_REST_NS: u64 = 170_000_000;
+const RECHOOSE_MAX_EVENTS: usize = 2048;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReturnToStart {
-    far: bool,
+    far: f32,
     rest: Option<(Point, Option<u64>)>,
 }
 impl ReturnToStart {
-    pub(super) fn from_distance(dist_px: f32) -> Self { Self { far: dist_px > RECHOOSE_FAR_PX, rest: None } }
+    pub(super) fn from_distance(dist_px: f32) -> Self { Self { far: dist_px, rest: None } }
     pub(super) fn sample(&mut self, pos: Point, dist_px: f32, px_per_unit: f32) {
-        if dist_px > RECHOOSE_FAR_PX {
-            (self.far, self.rest) = (true, None);
-        } else if self.far && dist_px < RECHOOSE_REST_PX {
-            if self.rest.is_none_or(|(anchor, _)| pos.distance(anchor) * px_per_unit > RECHOOSE_STILL_PX) { self.rest = Some((pos, None)); }
+        self.far = self.far.max(dist_px);
+        if dist_px < RECHOOSE_REST_PX.min(self.far * 0.5) {
+            if self.rest.is_none_or(|(anchor, _)| pos.distance(anchor) * px_per_unit > RECHOOSE_STILL_PX) {
+                self.rest = Some((pos, None));
+            }
         } else {
             self.rest = None;
         }
     }
+    pub(super) fn far(&self) -> f32 { self.far }
     pub(super) fn deadline(&self) -> Option<Option<u64>> {
-        self.far.then(|| self.rest.map(|(_, since)| since.map(|at| at.saturating_add(RECHOOSE_REST_NS)))).flatten()
+        self.rest.map(|(_, since)| since.map(|at| at.saturating_add(RECHOOSE_REST_NS)))
     }
     pub(super) fn advance(&mut self, now_ns: u64) -> bool {
-        let Some((_, since)) = self.far.then_some(&mut self.rest).and_then(Option::as_mut) else { return false };
+        let Some((_, since)) = &mut self.rest else { return false };
         now_ns.saturating_sub(*since.get_or_insert(now_ns)) >= RECHOOSE_REST_NS
     }
-    pub(super) fn discards(&self, dist_px: f32) -> bool { self.far && dist_px < RECHOOSE_DISCARD_PX }
+    pub(super) fn returned_near_start(&self, dist_px: f32) -> bool {
+        self.far > layer_core::PERSPECTIVE_CHOOSE_PX && dist_px <= layer_core::PERSPECTIVE_CHOOSE_PX
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RechooseTarget { Paint, VectorLine, VectorErase }
 
 enum RechoosePhase {
-    Drawing { back: ReturnToStart, estimated: BTreeSet<u64> },
-    Held { tap: bool },
+    GridTap,
+    Drawing {
+        cur: Option<usize>,
+        open: bool,
+        paused: bool,
+        back: ReturnToStart,
+        recorded: Vec<PenEvent>,
+        estimated: BTreeSet<u64>,
+    },
 }
 
 struct PerspectiveRechoose {
@@ -51,6 +65,7 @@ struct PerspectiveRechoose {
     active_down_seq: u64,
     last_ts: u64,
     constraint: RulerConstraint,
+    resolved: Option<RulerConstraint>,
     target: RechooseTarget,
     phase: RechoosePhase,
 }
@@ -60,13 +75,36 @@ impl Default for RulerChoosing {
     fn default() -> Self { Self { active: None, next_seq: 1 << 62 } }
 }
 
+fn patch_sample(saved: &mut PenEvent, correction: PenEvent) {
+    saved.surface_position = correction.surface_position;
+    saved.pressure = correction.pressure;
+    saved.tilt_radians = correction.tilt_radians;
+    saved.twist_radians = correction.twist_radians;
+    saved.distance = correction.distance;
+    saved.flags = SampleFlags((saved.flags.0 & !SampleFlags::ESTIMATED.0) | (correction.flags.0 & SampleFlags::ESTIMATED.0));
+}
+
+struct Redirect {
+    target: RechooseTarget,
+    chosen: RulerConstraint,
+    next_cur: Option<usize>,
+    replay: Vec<PenEvent>,
+    down_ts: u64,
+    down_view: u64,
+    cancel_ts: u64,
+    reset_leg: bool,
+    dist_px: f32,
+}
+
 impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn rechoose_target(&self, event: &PenEvent) -> Option<RechooseTarget> {
         let r = self.rulers.choosing.active.as_ref()?;
         (r.device_id == event.device_id && (event.phase != PenPhase::Down || event.flags.contains(SampleFlags::PREDICTED))).then_some(r.target)
     }
     pub(super) fn held_perspective_constraint(&self) -> Option<RulerConstraint> {
-        self.rulers.choosing.active.as_ref().filter(|r| matches!(r.phase, RechoosePhase::Held { .. })).map(|r| r.constraint)
+        self.rulers.choosing.active.as_ref()
+            .filter(|r| matches!(r.phase, RechoosePhase::GridTap | RechoosePhase::Drawing { paused: true, .. }))
+            .map(|r| r.constraint)
     }
     fn alloc_rechoose_seq(&mut self) -> u64 {
         let seq = self.rulers.choosing.next_seq;
@@ -83,7 +121,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
     }
     pub(super) fn perspective_rechoose_deadline(&self) -> Option<Option<u64>> {
-        if let Some(RechoosePhase::Drawing { back, .. }) = self.rulers.choosing.active.as_ref().map(|r| &r.phase)
+        if let Some(RechoosePhase::Drawing { paused: false, back, .. }) = self.rulers.choosing.active.as_ref().map(|r| &r.phase)
             && let Some(deadline) = back.deadline()
         {
             return Some(deadline);
@@ -91,68 +129,118 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.ruler_edge_deadline().or_else(|| self.shape_drag_deadline())
     }
     pub(super) fn advance_perspective_rechoose(&mut self, now_ns: u64) -> bool {
-        let expired = self.rulers.choosing.active.as_mut().is_some_and(|r| {
-            let RechoosePhase::Drawing { back, .. } = &mut r.phase else { return false };
-            back.advance(now_ns)
+        let paused = self.rulers.choosing.active.as_mut().is_some_and(|r| {
+            let RechoosePhase::Drawing { paused, back, .. } = &mut r.phase else { return false };
+            if *paused || !back.advance(now_ns) { return false; }
+            *paused = true;
+            back.rest = None;
+            true
         });
-        (expired && self.withdraw_perspective_rechoose().is_ok())
-            || self.advance_ruler_edge(now_ns)
-            || self.advance_shape_drag(now_ns)
-    }
-    fn withdraw_perspective_rechoose(&mut self) -> Result<(), PenEvent> {
-        let Some(r) = self.rulers.choosing.active.as_ref() else { return Ok(()) };
-        if matches!(r.phase, RechoosePhase::Held { .. }) { return Ok(()); }
-        let (target, first, last_ts) = (r.target, r.first, r.last_ts);
-        let cancel = self.rechoose_cancel_event(first, last_ts);
-        self.deliver_paint_event(target, cancel)?;
-        if let Some(r) = self.rulers.choosing.active.as_mut() { r.phase = RechoosePhase::Held { tap: false }; }
-        self.pen_contact = true;
-        self.layer_interaction.changed = true;
-        Ok(())
+        if paused {
+            self.layer_interaction.changed = true;
+        }
+        paused || self.advance_ruler_edge(now_ns) || self.advance_shape_drag(now_ns)
     }
     pub(super) fn cancel_perspective_rechoose(&mut self) -> bool {
         let Some(r) = self.rulers.choosing.active.take() else { return false };
         match r.phase {
-            RechoosePhase::Held { .. } => self.pen_contact = false,
+            RechoosePhase::GridTap => self.pen_contact = false,
             RechoosePhase::Drawing { .. } => {
                 let cancel = self.rechoose_cancel_event(r.first, r.last_ts);
                 let _ = self.deliver_paint_event(r.target, cancel);
                 if r.target == RechooseTarget::Paint { self.pen_contact = false; }
             }
         }
+        self.layer_interaction.changed = true;
         true
     }
     pub(super) fn rechoose_correction(&mut self, mut event: PenEvent) -> Option<PenEvent> {
         let Some(r) = self.rulers.choosing.active.as_mut() else { return Some(event) };
         if event.device_id != r.device_id { return Some(event); }
         if event.sequence == r.orig_first_seq {
-            r.first.surface_position = event.surface_position;
-            r.first.pressure = event.pressure;
-            r.first.tilt_radians = event.tilt_radians;
-            r.first.twist_radians = event.twist_radians;
-            r.first.distance = event.distance;
-            r.first.flags = SampleFlags((r.first.flags.0 & !SampleFlags::ESTIMATED.0) | (event.flags.0 & SampleFlags::ESTIMATED.0));
-            if matches!(r.phase, RechoosePhase::Held { .. }) { return None; }
+            patch_sample(&mut r.first, event);
+            if matches!(r.phase, RechoosePhase::GridTap) { return None; }
             event.sequence = r.active_down_seq;
             return Some(event);
         }
         match &mut r.phase {
-            RechoosePhase::Drawing { estimated, .. } if estimated.contains(&event.sequence) => {
+            RechoosePhase::Drawing { recorded, estimated, .. } if estimated.contains(&event.sequence) => {
+                if let Some(saved) = recorded.iter_mut().find(|e| e.sequence == event.sequence) {
+                    patch_sample(saved, event);
+                }
                 if !event.flags.contains(SampleFlags::ESTIMATED) { estimated.remove(&event.sequence); }
                 Some(event)
             }
             _ => None,
         }
     }
+    fn paint_queue_ready(&self, target: RechooseTarget, needed: usize) -> bool {
+        target != RechooseTarget::Paint || (!self.engine.live_edit_settle_pending() && self.pen.free_slots() >= needed)
+    }
+    fn redirect_stroke(&mut self, next: Redirect) {
+        let first = self.rulers.choosing.active.as_ref().unwrap().first;
+        let cancel = self.rechoose_cancel_event(first, next.cancel_ts);
+        let down_seq = self.alloc_rechoose_seq();
+        let down = PenEvent {
+            phase: PenPhase::Down,
+            timestamp_ns: next.down_ts,
+            sequence: down_seq,
+            view_revision: next.down_view,
+            flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0),
+            ..first
+        };
+        let _ = self.deliver_paint_event(next.target, cancel);
+        self.engine.set_ruler_override(down_seq, next.chosen);
+        let _ = self.deliver_paint_event(next.target, down);
+        for &mv in &next.replay {
+            let _ = self.deliver_paint_event(next.target, mv);
+        }
+        if let Some(r) = self.rulers.choosing.active.as_mut() {
+            if next.reset_leg {
+                r.first.timestamp_ns = next.down_ts;
+                r.first.view_revision = next.down_view;
+            }
+            r.active_down_seq = down_seq;
+            r.last_ts = next.cancel_ts;
+            r.resolved = Some(next.chosen);
+            if let RechoosePhase::Drawing { cur, open, paused, back, recorded, estimated } = &mut r.phase {
+                *cur = next.next_cur;
+                *paused = false;
+                if next.reset_leg {
+                    *open = r.constraint.has_choices()
+                        && next.dist_px <= RECHOOSE_OPEN_PX
+                        && next.replay.len() < RECHOOSE_MAX_EVENTS;
+                    *back = ReturnToStart::from_distance(next.dist_px);
+                    estimated.clear();
+                    for mv in &next.replay {
+                        if mv.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(mv.sequence); }
+                    }
+                } else {
+                    if let Some(last) = next.replay.last() && last.flags.contains(SampleFlags::ESTIMATED) {
+                        estimated.insert(last.sequence);
+                    }
+                    if next.replay.len() >= RECHOOSE_MAX_EVENTS { *open = false; }
+                }
+                *recorded = if *open { next.replay } else { Vec::new() };
+            }
+        }
+        self.layer_interaction.changed = true;
+    }
     pub(super) fn rechoose_pen(&mut self, target: RechooseTarget, event: PenEvent) -> Result<(), PenEvent> {
         let predicted = event.flags.contains(SampleFlags::PREDICTED);
         if event.phase == PenPhase::Down && !predicted {
             if let Some(r) = self.rulers.choosing.active.as_ref() {
                 if r.device_id != event.device_id {
-                    return if matches!(r.phase, RechoosePhase::Held { .. }) { Ok(()) } else { self.deliver_paint_event(target, event) };
+                    return if matches!(r.phase, RechoosePhase::GridTap) { Ok(()) } else { self.deliver_paint_event(target, event) };
                 }
-                if matches!(r.phase, RechoosePhase::Held { .. }) { self.pen_contact = false; }
-                self.rulers.choosing.active = None;
+                let prev = self.rulers.choosing.active.take().unwrap();
+                match prev.phase {
+                    RechoosePhase::GridTap => self.pen_contact = false,
+                    RechoosePhase::Drawing { .. } => {
+                        let cancel = self.rechoose_cancel_event(prev.first, prev.last_ts);
+                        let _ = self.deliver_paint_event(prev.target, cancel);
+                    }
+                }
             }
             let constraint = (self.rulers.visible && self.rulers.snapping).then(|| {
                 let origin = self.state.camera.input_transform().map(event.surface_position);
@@ -166,7 +254,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             if accepted && let Some(constraint) = constraint.filter(|snap| snap.has_grid_snap()) {
                 self.rulers.choosing.active = Some(PerspectiveRechoose {
                     device_id: event.device_id, first: event, orig_first_seq: event.sequence, active_down_seq: event.sequence,
-                    last_ts: event.timestamp_ns, constraint, target, phase: RechoosePhase::Held { tap: true },
+                    last_ts: event.timestamp_ns, constraint, resolved: None, target, phase: RechoosePhase::GridTap,
                 });
                 self.pen_contact = true;
                 self.layer_interaction.changed = true;
@@ -181,66 +269,178 @@ impl<B: CanvasRenderer> UiSession<B> {
             if started && let Some(constraint) = constraint {
                 self.rulers.choosing.active = Some(PerspectiveRechoose {
                     device_id: event.device_id, first: event, orig_first_seq: event.sequence, active_down_seq: event.sequence,
-                    last_ts: event.timestamp_ns, constraint, target,
-                    phase: RechoosePhase::Drawing { back: ReturnToStart::default(), estimated: BTreeSet::new() },
+                    last_ts: event.timestamp_ns, constraint, resolved: None, target,
+                    phase: RechoosePhase::Drawing {
+                        cur: None, open: constraint.has_choices(), paused: false,
+                        back: ReturnToStart::default(), recorded: Vec::new(), estimated: BTreeSet::new(),
+                    },
                 });
             }
             return Ok(());
         }
         let Some(r) = self.rulers.choosing.active.as_ref() else { return self.deliver_paint_event(target, event) };
         if r.device_id != event.device_id {
-            return if matches!(r.phase, RechoosePhase::Held { .. }) { Ok(()) } else { self.deliver_paint_event(target, event) };
+            return if matches!(r.phase, RechoosePhase::GridTap | RechoosePhase::Drawing { paused: true, .. }) {
+                Ok(())
+            } else {
+                self.deliver_paint_event(target, event)
+            };
         }
-        let (target, held_tap, start_surface) = (r.target, match r.phase { RechoosePhase::Held { tap } => Some(tap), _ => None }, r.first.surface_position);
-        if predicted { return if held_tap.is_some() { Ok(()) } else { self.deliver_paint_event(target, event) }; }
+        let (target, start_surface, constraint, prev_resolved, last_ts, first_ts, first_view) =
+            (r.target, r.first.surface_position, r.constraint, r.resolved, r.last_ts, r.first.timestamp_ns, r.first.view_revision);
+        let suppress_predicted = matches!(r.phase, RechoosePhase::GridTap | RechoosePhase::Drawing { paused: true, .. });
+        if predicted { return if suppress_predicted { Ok(()) } else { self.deliver_paint_event(target, event) }; }
         let scale = self.surface_scale().max(1e-6);
         match event.phase {
             PenPhase::Move => {
                 let dist_px = event.surface_position.distance(start_surface) / scale;
-                if let Some(tap) = held_tap {
-                    if dist_px <= if tap { layer_core::PERSPECTIVE_CHOOSE_PX } else { RECHOOSE_REST_PX } {
-                        if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
-                        return Ok(());
+                let doc_point = self.state.camera.input_transform().map(event.surface_position);
+                let px_per_doc = 1. / self.ruler_unit().max(1e-6);
+                match &r.phase {
+                    RechoosePhase::GridTap => {
+                        if dist_px <= layer_core::PERSPECTIVE_CHOOSE_PX {
+                            if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
+                            return Ok(());
+                        }
+                        let mut chosen = constraint;
+                        let Some(picked) = chosen.resolve_choice_at(doc_point, px_per_doc) else {
+                            if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
+                            return Ok(());
+                        };
+                        if !self.paint_queue_ready(target, 2) { return Err(event); }
+                        let ts = event.timestamp_ns.max(last_ts);
+                        let first = self.rulers.choosing.active.as_ref().unwrap().first;
+                        let down_seq = self.alloc_rechoose_seq();
+                        let down = PenEvent {
+                            phase: PenPhase::Down, timestamp_ns: ts, sequence: down_seq, view_revision: event.view_revision,
+                            flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0), ..first
+                        };
+                        self.engine.set_ruler_override(down_seq, chosen);
+                        self.deliver_paint_event(target, down).map_err(|_| { self.engine.take_ruler_override(down_seq); event })?;
+                        if target != RechooseTarget::Paint { self.pen_contact = false; }
+                        let moved = PenEvent { timestamp_ns: ts, ..event };
+                        let open = constraint.has_choices() && dist_px <= RECHOOSE_OPEN_PX;
+                        if let Some(r) = self.rulers.choosing.active.as_mut() {
+                            let mut estimated = BTreeSet::new();
+                            if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
+                            r.first.timestamp_ns = ts;
+                            r.first.view_revision = event.view_revision;
+                            r.active_down_seq = down_seq;
+                            r.last_ts = ts;
+                            r.resolved = Some(chosen);
+                            r.phase = RechoosePhase::Drawing {
+                                cur: picked, open, paused: false,
+                                back: ReturnToStart::from_distance(dist_px),
+                                recorded: if open { vec![moved] } else { Vec::new() },
+                                estimated,
+                            };
+                        }
+                        self.layer_interaction.changed = true;
+                        self.deliver_paint_event(target, moved)
                     }
-                    let override_ruler = r.constraint.has_grid_snap().then(|| {
-                        let mut resolved = r.constraint;
-                        resolved.resolve_at(self.state.camera.input_transform().map(event.surface_position), 1. / self.ruler_unit().max(1e-6));
-                        resolved
-                    });
-                    if override_ruler.is_some_and(|c| c.direction.is_none() && c.curve().is_none()) {
-                        if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
-                        return Ok(());
+                    RechoosePhase::Drawing { paused: true, .. } => {
+                        if dist_px <= RECHOOSE_REST_PX {
+                            if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
+                            return Ok(());
+                        }
+                        let mut chosen = constraint;
+                        let Some(picked) = chosen.resolve_choice_at(doc_point, px_per_doc) else {
+                            if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
+                            return Ok(());
+                        };
+                        let ts = event.timestamp_ns.max(last_ts);
+                        let moved = PenEvent { timestamp_ns: ts, ..event };
+                        if prev_resolved.is_some_and(|prev| prev.same_resolved(chosen, doc_point, px_per_doc, RECHOOSE_SWITCH_PX)) {
+                            let open = constraint.has_choices() && dist_px <= RECHOOSE_OPEN_PX;
+                            if let Some(r) = self.rulers.choosing.active.as_mut() {
+                                r.first.timestamp_ns = ts;
+                                r.first.view_revision = event.view_revision;
+                                r.last_ts = ts;
+                                if let RechoosePhase::Drawing { open: r_open, paused, back, recorded, estimated, .. } = &mut r.phase {
+                                    *paused = false;
+                                    *r_open = open;
+                                    *back = ReturnToStart::from_distance(dist_px);
+                                    *recorded = if open { vec![moved] } else { Vec::new() };
+                                    if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
+                                }
+                            }
+                            self.layer_interaction.changed = true;
+                            return self.deliver_paint_event(target, moved);
+                        }
+                        if !self.paint_queue_ready(target, 3) { return Err(event); }
+                        self.redirect_stroke(Redirect {
+                            target, chosen, next_cur: picked, replay: vec![moved],
+                            down_ts: ts, down_view: event.view_revision, cancel_ts: ts, reset_leg: true, dist_px,
+                        });
+                        Ok(())
                     }
-                    if target == RechooseTarget::Paint && self.engine.live_edit_settle_pending() { return Err(event); }
-                    let (ts, first) = (event.timestamp_ns.max(r.last_ts), r.first);
-                    let down_seq = self.alloc_rechoose_seq();
-                    let down = PenEvent { phase: PenPhase::Down, timestamp_ns: ts, sequence: down_seq, view_revision: event.view_revision, flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0), ..first };
-                    if let Some(chosen) = override_ruler { self.engine.set_ruler_override(down_seq, chosen); }
-                    self.deliver_paint_event(target, down).map_err(|_| { self.engine.take_ruler_override(down_seq); event })?;
-                    if target != RechooseTarget::Paint { self.pen_contact = false; }
-                    if let Some(r) = self.rulers.choosing.active.as_mut() {
-                        let mut estimated = BTreeSet::new();
-                        if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
-                        r.active_down_seq = down_seq;
-                        r.last_ts = ts;
-                        r.phase = RechoosePhase::Drawing { back: ReturnToStart::from_distance(dist_px), estimated };
+                    RechoosePhase::Drawing { cur, open, paused: false, back, recorded, .. } => {
+                        let (mut cur, mut resolved, open, far, recorded_len) = (*cur, prev_resolved, *open, back.far(), recorded.len());
+                        if resolved.is_none() && dist_px > layer_core::PERSPECTIVE_CHOOSE_PX {
+                            let mut probe = constraint;
+                            if let Some(picked) = probe.resolve_choice_at(doc_point, px_per_doc) {
+                                cur = picked;
+                                resolved = Some(probe);
+                            }
+                        }
+                        let next_far = far.max(dist_px);
+                        let still_open = open
+                            && dist_px <= RECHOOSE_OPEN_PX
+                            && !(next_far > RECHOOSE_SHADE_FAR_PX && dist_px < next_far - RECHOOSE_SHADE_BACK_PX);
+                        let switch_to = if resolved.is_some() && still_open && let Some(cur_idx) = cur {
+                            constraint.better_choice(cur_idx, doc_point, px_per_doc, RECHOOSE_SWITCH_PX)
+                                .and_then(|next| constraint.resolved_choice(next).map(|c| (next, c)))
+                        } else {
+                            None
+                        };
+                        if let Some((next_idx, chosen)) = switch_to {
+                            if !self.paint_queue_ready(target, 3 + recorded_len) { return Err(event); }
+                            let cancel_ts = event.timestamp_ns.max(last_ts);
+                            let mut replay = if let Some(RechoosePhase::Drawing { back, recorded, .. }) =
+                                self.rulers.choosing.active.as_mut().map(|r| &mut r.phase)
+                            {
+                                if constraint.has_choices() { back.sample(event.surface_position, dist_px, 1. / scale); }
+                                std::mem::take(recorded)
+                            } else {
+                                Vec::new()
+                            };
+                            replay.push(event);
+                            self.redirect_stroke(Redirect {
+                                target, chosen, next_cur: Some(next_idx), replay,
+                                down_ts: first_ts, down_view: first_view, cancel_ts, reset_leg: false, dist_px,
+                            });
+                            return Ok(());
+                        }
+                        if let Some(r) = self.rulers.choosing.active.as_mut() {
+                            r.last_ts = r.last_ts.max(event.timestamp_ns);
+                            r.resolved = resolved;
+                            if let RechoosePhase::Drawing { cur: r_cur, open: r_open, back, recorded, estimated, .. } = &mut r.phase {
+                                *r_cur = cur;
+                                if resolved.is_some() && constraint.has_choices() {
+                                    back.sample(event.surface_position, dist_px, 1. / scale);
+                                }
+                                if !still_open {
+                                    *r_open = false;
+                                    recorded.clear();
+                                } else if *r_open {
+                                    recorded.push(event);
+                                    if recorded.len() >= RECHOOSE_MAX_EVENTS {
+                                        *r_open = false;
+                                        recorded.clear();
+                                    }
+                                }
+                                if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
+                            }
+                        }
+                        self.deliver_paint_event(target, event)
                     }
-                    return self.deliver_paint_event(target, PenEvent { timestamp_ns: ts, ..event });
                 }
-                if let Some(r) = self.rulers.choosing.active.as_mut() {
-                    r.last_ts = r.last_ts.max(event.timestamp_ns);
-                    let can_rechoose = r.constraint.has_choices();
-                    if let RechoosePhase::Drawing { back, estimated } = &mut r.phase {
-                        if can_rechoose { back.sample(event.surface_position, dist_px, 1. / scale); }
-                        if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
-                    }
-                }
-                self.deliver_paint_event(target, event)
             }
             PenPhase::Up | PenPhase::Cancel => {
                 let r = self.rulers.choosing.active.take().unwrap();
+                self.layer_interaction.changed = true;
                 match r.phase {
-                    RechoosePhase::Held { tap: true } if event.phase == PenPhase::Up => {
+                    RechoosePhase::GridTap if event.phase == PenPhase::Up => {
                         self.pen_contact = false;
                         if self.deliver_paint_event(r.target, r.first).is_err() {
                             self.rulers.choosing.active = Some(r);
@@ -250,11 +450,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                         if r.target != RechooseTarget::Paint { self.pen_contact = false; }
                         self.deliver_paint_event(r.target, event)
                     }
-                    RechoosePhase::Held { .. } => { self.pen_contact = false; Ok(()) }
-                    RechoosePhase::Drawing { back, .. } if event.phase == PenPhase::Up && r.constraint.has_choices() && back.discards(event.surface_position.distance(start_surface) / scale) => {
-                        let cancel = self.rechoose_cancel_event(event, event.timestamp_ns.max(r.last_ts));
-                        self.deliver_paint_event(r.target, cancel)
-                    }
+                    RechoosePhase::GridTap => { self.pen_contact = false; Ok(()) }
                     RechoosePhase::Drawing { .. } => self.deliver_paint_event(r.target, event),
                 }
             }
@@ -404,12 +600,11 @@ mod tests {
         assert!(s.engine.has_active_stroke(), "100ms is too soon");
 
         s.frame(t0 + 195_000_000, t0 + 195_000_000).unwrap();
-        assert!(!s.engine.has_active_stroke());
+        assert!(s.engine.has_active_stroke(), "ink stays visible while paused");
+        assert!(s.held_perspective_constraint().is_some());
         assert!(s.pen_contact && !s.canvas_idle());
         assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::ContactHeld);
-        assert!(!s.can_park_document() && !s.recovery_document().busy);
-        let capture = s.capture_session().unwrap();
-        assert_eq!(capture.artwork().artwork.paint, before_doc.paint, "recovery copy while held equals drawing without stroke");
+        assert!(!s.can_park_document());
         assert_eq!(s.engine.document().artwork, before_doc);
         assert_eq!(s.engine.checkpoint(), before_checkpoint);
         assert!(s.dispatch(UiAction::Invoke { command: CommandId::Ruler }).is_err());
@@ -419,13 +614,15 @@ mod tests {
         s.append_ruler_overlay(&mut overlay);
         assert_eq!(overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 4, "horizon + 3 held directions");
 
+        let dabs_before_other = canvas_dabs(&s);
         let mut other = pen_event_at(&s, 50, PenPhase::Down, [600., 600.], t0 + 200_000_000, 0.5, SampleFlags::PRIMARY);
         other.device_id = 2;
         s.pen(other);
-        assert!(!s.engine.has_active_stroke());
+        s.frame(t0 + 201_000_000, t0 + 201_000_000).unwrap();
+        assert_eq!(canvas_dabs(&s), dabs_before_other);
 
         s.pen(pen_event_at(&s, 13, PenPhase::Move, [start[0], start[1] - 40. * unit], t0 + 205_000_000, 0.6, SampleFlags::PREDICTED));
-        assert!(!s.engine.has_active_stroke());
+        assert!(s.held_perspective_constraint().is_some());
 
         s.pen(pen_event_at(&s, 11, PenPhase::Move, [start[0] + 40. * unit, start[1]], t0 + 206_000_000, 0.99, SampleFlags::CORRECTION));
         s.pen(pen_event_at(&s, 10, PenPhase::Down, start, t0 + 207_000_000, 0.85, SampleFlags::CORRECTION));
@@ -449,8 +646,9 @@ mod tests {
         s.pen(pen_event_at(&s, 18, PenPhase::Move, start, t_late + 20_000_000, 0.7, SampleFlags::PRIMARY));
         s.frame(t_late + 20_000_000, t_late + 20_000_000).unwrap();
         s.frame(t_late + 250_000_000, t_late + 250_000_000).unwrap();
-        assert!(!s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "late frame withdraws in one step");
+        assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "late frame enters pause with ink visible");
         assert!(key(&mut s, "Escape", true, false, false).handled);
+        s.frame(t_late + 260_000_000, t_late + 260_000_000).unwrap();
         assert!(s.held_perspective_constraint().is_none() && !s.pen_contact && s.canvas_idle(), "Escape while held ends contact cleanly");
 
         let t_lost = t_late + 500_000_000;
@@ -483,11 +681,7 @@ mod tests {
         let ys: Vec<f32> = s.engine.backend().recorded_dabs.iter().map(|d| d.center.y).collect();
         assert!(ys.iter().any(|&y| y < start[1] - 20. * unit) && ys.iter().any(|&y| y > start[1] + 20. * unit));
 
-        invoke(&mut s, CommandId::Undo);
-        settle_frames(&mut s, t1 + 200_000_000);
-        let undo_with_redo = s.engine.undo_len();
-        let redo_before = s.engine.redo_len();
-        assert_eq!(redo_before, 1);
+        let undo_before_return_lift = s.engine.undo_len();
         let t2 = t1 + 500_000_000;
         s.pen(pen_event_at(&s, 30, PenPhase::Down, start, t2, 0.7, SampleFlags::PRIMARY));
         s.pen(pen_event_at(&s, 31, PenPhase::Move, [start[0] + 40. * unit, start[1]], t2 + 10_000_000, 0.7, SampleFlags::PRIMARY));
@@ -495,8 +689,7 @@ mod tests {
         s.pen(pen_event_at(&s, 32, PenPhase::Move, [start[0] + 3. * unit, start[1]], t2 + 20_000_000, 0.7, SampleFlags::PRIMARY));
         s.pen(pen_event_at(&s, 33, PenPhase::Up, [start[0] + 3. * unit, start[1]], t2 + 30_000_000, 0.7, SampleFlags::PRIMARY));
         settle_frames(&mut s, t2 + 40_000_000);
-        assert_eq!(s.engine.undo_len(), undo_with_redo);
-        assert_eq!(s.engine.redo_len(), redo_before);
+        assert_eq!(s.engine.undo_len(), undo_before_return_lift + 1, "lifting near start keeps ink");
 
         let undo_before_tap = s.engine.undo_len();
         let t3 = t2 + 500_000_000;
@@ -516,10 +709,10 @@ mod tests {
         s.frame(t_tremble + 220_000_000, t_tremble + 220_000_000).unwrap();
         assert!(s.held_perspective_constraint().is_some());
         s.pen(pen_event_at(&s, 93, PenPhase::Move, [start[0] + 7. * unit, start[1]], t_tremble + 230_000_000, 0.7, SampleFlags::PRIMARY));
-        assert!(!s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "7px tremble stays held inside rest circle");
+        assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "7px tremble stays paused inside rest circle with ink visible");
         s.pen(pen_event_at(&s, 94, PenPhase::Up, rest_pt, t_tremble + 240_000_000, 0.7, SampleFlags::PRIMARY));
         settle_frames(&mut s, t_tremble + 250_000_000);
-        assert_eq!(s.engine.undo_len(), undo_before_tremble);
+        assert_eq!(s.engine.undo_len(), undo_before_tremble + 1, "lifting during pause keeps visible ink");
 
         let t_suspend = t_tremble + 500_000_000;
         s.pen(pen_event_at(&s, 80, PenPhase::Down, start, t_suspend, 0.7, SampleFlags::PRIMARY));
@@ -654,13 +847,13 @@ mod tests {
             a.pen(pen_event_at(&a, 12, PenPhase::Move, start, t0 + 30_000_000, 0.75, SampleFlags::PRIMARY));
             a.frame(t0 + 30_000_000, t0 + 30_000_000).unwrap();
             a.frame(t0 + 210_000_000, t0 + 210_000_000).unwrap();
-            assert!(!a.engine.has_active_stroke() && a.held_perspective_constraint().is_some());
+            assert!(a.held_perspective_constraint().is_some());
 
             b.pen(pen_event_at(&b, 10, PenPhase::Down, start, t0, 0.75, SampleFlags::PRIMARY));
             b.pen(pen_event_at(&b, 11, PenPhase::Move, dir1, t0 + 15_000_000, 0.75, SampleFlags::PRIMARY));
             b.frame(t0 + 15_000_000, t0 + 15_000_000).unwrap();
             b.pen(pen_event_at(&b, 12, PenPhase::Move, start, t0 + 30_000_000, 0.75, SampleFlags::PRIMARY));
-            b.pen(pen_event_at(&b, 13, PenPhase::Up, start, t0 + 35_000_000, 0.75, SampleFlags::PRIMARY));
+            assert!(key(&mut b, "Escape", true, false, false).handled);
             b.frame(t0 + 40_000_000, t0 + 40_000_000).unwrap();
             assert!(b.canvas_idle());
 
@@ -774,7 +967,7 @@ mod tests {
         sb.pen(pen_event_at(&sb, 11, PenPhase::Move, dir1, t0 + 15_000_000, 0.75, SampleFlags::PRIMARY));
         sb.frame(t0 + 15_000_000, t0 + 15_000_000).unwrap();
         sb.pen(pen_event_at(&sb, 12, PenPhase::Move, start, t0 + 30_000_000, 0.75, SampleFlags::PRIMARY));
-        sb.pen(pen_event_at(&sb, 13, PenPhase::Up, start, t0 + 35_000_000, 0.75, SampleFlags::PRIMARY));
+        assert!(key(&mut sb, "Escape", true, false, false).handled);
         sb.frame(t0 + 40_000_000, t0 + 40_000_000).unwrap();
         assert!(sb.held_perspective_constraint().is_none());
 
@@ -805,5 +998,401 @@ mod tests {
         assert_eq!(a.engine.backend().recorded_liquify_batches.len(), b.engine.backend().recorded_liquify_batches.len(), "liquify on several layers");
         assert_eq!(a.engine.backend().recorded_dabs, b.engine.backend().recorded_dabs, "liquify on several layers dabs");
         assert_eq!(a.engine.undo_len(), b.engine.undo_len());
+    }
+
+    fn canvas_dabs(s: &UiSession<Recorder>) -> Vec<layer_render::Dab> {
+        s.engine.backend().canvas_batches.iter().flat_map(|(_, _, dabs)| dabs.iter().copied()).collect()
+    }
+
+    fn canvas_work(s: &UiSession<Recorder>) -> Vec<(layer_render::DabStyle, layer_render::Dab)> {
+        s.engine.backend().canvas_batches.iter()
+            .flat_map(|(_, style, dabs)| dabs.iter().map(|&dab| (style.clone(), dab)))
+            .collect()
+    }
+
+    #[test]
+    fn perspective_wrong_first_hook_redirects_and_matches_pixels_across_brushes_and_vector() {
+        let setup_guide = |s: &mut UiSession<Recorder>, only_vertical: bool| {
+            let [w, h] = s.engine.document().composition().size;
+            let mut p = Perspective::preset(PerspectivePreset::TwoPoint, Point { x: w as f32, y: h as f32 }, None);
+            if only_vertical {
+                p.off.set(0, true);
+                p.off.set(1, true);
+            }
+            let r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(p));
+            s.layer_edit(s.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
+            s.sync_ruler_snapping();
+        };
+        let drive_hook = |s: &mut UiSession<Recorder>, start: [f32; 2], t0: u64| {
+            let unit = s.ruler_unit();
+            let hook = [start[0] + 10. * unit, start[1] - 3. * unit];
+            let steer = [start[0] + 3. * unit, start[1] - 42. * unit];
+            let end = [start[0], start[1] - 110. * unit];
+            s.pen(pen_event_at(s, 10, PenPhase::Down, start, t0, 0.7, SampleFlags::PRIMARY));
+            s.pen(pen_event_at(s, 11, PenPhase::Move, hook, t0 + 10_000_000, 0.72, SampleFlags::PRIMARY));
+            s.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+            s.pen(pen_event_at(s, 12, PenPhase::Move, steer, t0 + 20_000_000, 0.78, SampleFlags::PRIMARY));
+            s.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+            let redirect_dabs = canvas_dabs(s).len();
+            s.pen(pen_event_at(s, 13, PenPhase::Move, end, t0 + 30_000_000, 0.8, SampleFlags::PRIMARY));
+            s.pen(pen_event_at(s, 14, PenPhase::Up, end, t0 + 40_000_000, 0.8, SampleFlags::PRIMARY));
+            settle_frames(s, t0 + 50_000_000);
+            redirect_dabs
+        };
+        let start = [400., 700.];
+        let t0 = 1_000_000_000u64;
+
+        for (label, preset) in [("ordinary GPen", DefaultBrushPreset::GPen), ("wet WatercolorWash", DefaultBrushPreset::WatercolorWash)] {
+            let mut redirected = page_session();
+            let mut clean = page_session();
+            setup_guide(&mut redirected, false);
+            setup_guide(&mut clean, true);
+            for s in [&mut redirected, &mut clean] {
+                s.select_brush(preset as u32).unwrap();
+                settle_frames(s, 10_000_000);
+            }
+            clean.pen(pen_event_at(&clean, 1, PenPhase::Down, start, 500_000_000, 0.7, SampleFlags::PRIMARY));
+            clean.pen(pen_event_at(&clean, 2, PenPhase::Up, start, 510_000_000, 0.7, SampleFlags::PRIMARY));
+            settle_frames(&mut clean, 520_000_000);
+            invoke(&mut clean, CommandId::Undo);
+            settle_frames(&mut clean, 700_000_000);
+            for s in [&mut redirected, &mut clean] {
+                s.engine.backend_mut().canvas_batches.clear();
+                s.engine.backend_mut().recorded_dabs.clear();
+                s.engine.backend_mut().reset_submits = 0;
+            }
+            let undo_before = redirected.engine.undo_len();
+            let redirect_frame_dabs = drive_hook(&mut redirected, start, t0);
+            drive_hook(&mut clean, start, t0);
+            if preset == DefaultBrushPreset::GPen {
+                assert!(redirect_frame_dabs > 0, "{label}: redirect frame renders immediately with no blank flicker");
+            }
+            assert_eq!(redirected.engine.undo_len(), undo_before + 1, "{label}: one undo step");
+            assert!(redirected.engine.backend().reset_submits >= 1, "{label}: redirected stroke resets prior wrong-direction ink");
+            let dabs_a = canvas_dabs(&redirected);
+            assert!(!dabs_a.is_empty());
+            assert!(dabs_a.iter().all(|d| (d.center.x - start[0]).abs() < 1.0), "{label}: zero ink left on wrong direction");
+            assert_eq!(canvas_work(&redirected), canvas_work(&clean), "{label}: final batches match direct stroke");
+        }
+
+        let mut vec_a = page_session();
+        let mut vec_b = page_session();
+        setup_guide(&mut vec_a, false);
+        setup_guide(&mut vec_b, true);
+        for s in [&mut vec_a, &mut vec_b] {
+            layer(s, LayerAction::NewVector);
+            s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+            settle_frames(s, 10_000_000);
+        }
+        let target_a = vec_a.engine.document().working.occurrence.unwrap();
+        let target_b = vec_b.engine.document().working.occurrence.unwrap();
+        let undo_before = vec_a.engine.undo_len();
+        drive_hook(&mut vec_a, start, t0);
+        drive_hook(&mut vec_b, start, t0);
+        assert_eq!(vec_a.engine.undo_len(), undo_before + 1);
+        assert_eq!(vector_paths_on(&vec_a, target_a), vector_paths_on(&vec_b, target_b), "vector layer matches direct stroke");
+
+        let mut ve = page_session();
+        setup_guide(&mut ve, false);
+        layer(&mut ve, LayerAction::NewVector);
+        let target = ve.engine.document().working.occurrence.unwrap();
+        put_vector_paths(&mut ve, target, vec![
+            straight_path(1, &[[414., 660.], [414., 740.]]),
+            straight_path(2, &[[360., 620.], [440., 620.]]),
+        ]);
+        invoke(&mut ve, CommandId::Eraser);
+        invoke(&mut ve, CommandId::EraseWholePaths);
+        ve.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+        let undo_before = ve.engine.undo_len();
+        drive_hook(&mut ve, start, t0);
+        assert_eq!(ve.engine.undo_len(), undo_before + 1);
+        let remaining: Vec<_> = vector_paths_on(&ve, target).into_iter().map(|p| p.id.0).collect();
+        assert_eq!(remaining, [1], "vector eraser restores path touched by wrong hook and erases final direction");
+
+        let mut sym_a = page_session();
+        let mut sym_b = page_session();
+        setup_guide(&mut sym_a, false);
+        setup_guide(&mut sym_b, true);
+        for s in [&mut sym_a, &mut sym_b] {
+            s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Symmetry } } }).unwrap();
+            invoke(s, CommandId::Brush);
+            s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+            settle_frames(s, 10_000_000);
+        }
+        sym_b.pen(pen_event_at(&sym_b, 1, PenPhase::Down, start, 500_000_000, 0.7, SampleFlags::PRIMARY));
+        sym_b.pen(pen_event_at(&sym_b, 2, PenPhase::Up, start, 510_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut sym_b, 520_000_000);
+        invoke(&mut sym_b, CommandId::Undo);
+        settle_frames(&mut sym_b, 700_000_000);
+        for s in [&mut sym_a, &mut sym_b] {
+            s.engine.backend_mut().canvas_batches.clear();
+        }
+        drive_hook(&mut sym_a, start, t0);
+        drive_hook(&mut sym_b, start, t0);
+        assert_eq!(canvas_work(&sym_a), canvas_work(&sym_b), "symmetry redirected stroke matches direct stroke");
+        assert!(sym_a.engine.backend().last_style.as_ref().unwrap().symmetry.is_some());
+
+        let mut fe = page_session();
+        let mut guide = Perspective::preset(PerspectivePreset::TwoPoint, fe.page_size(), None);
+        guide = guide.toggle_fisheye(fe.page_size());
+        let r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(guide));
+        fe.layer_edit(fe.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
+        fe.sync_ruler_snapping();
+        fe.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut fe, 10_000_000);
+        fe.engine.backend_mut().canvas_batches.clear();
+        let fe_start = [480., 620.];
+        let unit = fe.ruler_unit();
+        let undo_fe = fe.engine.undo_len();
+        fe.pen(pen_event_at(&fe, 1, PenPhase::Down, fe_start, t0, 0.7, SampleFlags::PRIMARY));
+        fe.pen(pen_event_at(&fe, 2, PenPhase::Move, [fe_start[0] + 10. * unit, fe_start[1]], t0 + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        fe.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        fe.pen(pen_event_at(&fe, 3, PenPhase::Move, [fe_start[0], fe_start[1] - 48. * unit], t0 + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        fe.pen(pen_event_at(&fe, 4, PenPhase::Up, [fe_start[0], fe_start[1] - 96. * unit], t0 + 30_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut fe, t0 + 40_000_000);
+        assert_eq!(fe.engine.undo_len(), undo_fe + 1);
+        assert!(fe.engine.backend().reset_submits >= 1, "fisheye hook redirects onto curved ray");
+        let fe_dabs = canvas_dabs(&fe);
+        assert!(fe_dabs.iter().any(|d| d.center.y < fe_start[1] - 40. * unit));
+        assert!(fe_dabs.iter().all(|d| (d.center.x - fe_start[0]).abs() < 20. * unit));
+
+        let mut ex = page_session();
+        let mut ex_guide = Perspective::preset(PerspectivePreset::TwoPoint, ex.page_size(), None);
+        ex_guide = ex_guide.add_extra_point(Point { x: 400., y: 300. }).unwrap().0;
+        let ex_r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(ex_guide));
+        ex.layer_edit(ex.engine.document().ruler_edit(vec![ex_r]).unwrap()).unwrap();
+        ex.sync_ruler_snapping();
+        ex.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut ex, 10_000_000);
+        ex.engine.backend_mut().canvas_batches.clear();
+        let ex_start = [600., 700.];
+        let ex_u = ex.ruler_unit();
+        let to_ex = Point { x: 400. - ex_start[0], y: 300. - ex_start[1] };
+        let to_ex_len = to_ex.x.hypot(to_ex.y);
+        let ex_dir = [to_ex.x / to_ex_len, to_ex.y / to_ex_len];
+        let undo_ex = ex.engine.undo_len();
+        ex.pen(pen_event_at(&ex, 1, PenPhase::Down, ex_start, t0, 0.7, SampleFlags::PRIMARY));
+        ex.pen(pen_event_at(&ex, 2, PenPhase::Move, [ex_start[0], ex_start[1] - 10. * ex_u], t0 + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        ex.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        ex.pen(pen_event_at(&ex, 3, PenPhase::Move, [ex_start[0] + ex_dir[0] * 50. * ex_u, ex_start[1] + ex_dir[1] * 50. * ex_u], t0 + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        ex.pen(pen_event_at(&ex, 4, PenPhase::Up, [ex_start[0] + ex_dir[0] * 100. * ex_u, ex_start[1] + ex_dir[1] * 100. * ex_u], t0 + 30_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut ex, t0 + 40_000_000);
+        assert_eq!(ex.engine.undo_len(), undo_ex + 1);
+        let ex_dabs = canvas_dabs(&ex);
+        assert!(ex_dabs.iter().all(|d| ((d.center.x - ex_start[0]) * ex_dir[1] - (d.center.y - ex_start[1]) * ex_dir[0]).abs() < 1.5), "extra point redirect aligns to extra ray");
+
+        let mut gs = page_session();
+        put_perspective(&mut gs, PerspectivePreset::TwoPoint);
+        gs.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
+        gs.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+        gs.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+        gs.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+        let gguide = gs.selected_ruler().unwrap().geometry.perspective().unwrap();
+        let gmap = gguide.grid_map(gs.page_size().x).unwrap();
+        let ginv = gmap.inverse().unwrap();
+        let gsize = gguide.grid.unwrap().size;
+        let is_grid = |v: f32| (v / gsize - (v / gsize).round()).abs() < 0.03;
+        invoke(&mut gs, CommandId::Brush);
+        gs.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut gs, 10_000_000);
+        gs.engine.backend_mut().canvas_batches.clear();
+        gs.engine.backend_mut().reset_submits = 0;
+        let gpress = gmap.map(Point { x: gsize * 0.35, y: gsize * 0.35 }).unwrap();
+        let gd0 = layer_core::Perspective::target_direction(gguide.targets()[0], gpress).unwrap();
+        let gd1 = layer_core::Perspective::target_direction(gguide.targets()[1], gpress).unwrap();
+        let gu = gs.ruler_unit();
+        let undo_gs = gs.engine.undo_len();
+        gs.pen(pen_event_at(&gs, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 0.7, SampleFlags::PRIMARY));
+        gs.pen(pen_event_at(&gs, 2, PenPhase::Move, [gpress.x + gd0.x * 10. * gu, gpress.y + gd0.y * 10. * gu], t0 + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        gs.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        gs.pen(pen_event_at(&gs, 3, PenPhase::Move, [gpress.x + gd1.x * 45. * gu, gpress.y + gd1.y * 45. * gu], t0 + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        gs.pen(pen_event_at(&gs, 4, PenPhase::Up, [gpress.x + gd1.x * 90. * gu, gpress.y + gd1.y * 90. * gu], t0 + 30_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut gs, t0 + 40_000_000);
+        assert_eq!(gs.engine.undo_len(), undo_gs + 1);
+        assert!(gs.engine.backend().reset_submits >= 1, "grid snap wrong hook redirects onto second grid axis");
+        let gs_dabs = canvas_dabs(&gs);
+        assert!(!gs_dabs.is_empty());
+        assert!(gs_dabs.iter().all(|d| is_grid(ginv.map(d.center).unwrap().x)), "every grid-snap dab lies on redirected grid line");
+    }
+
+    #[test]
+    fn perspective_shading_closed_circle_and_zigzag_never_discard_or_flip() {
+        let mut s = page_session();
+        put_perspective(&mut s, PerspectivePreset::TwoPoint);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let start = [400., 700.];
+        let mut t = 1_000_000_000u64;
+        let mut seq = 1u64;
+
+        let undo_start = s.engine.undo_len();
+        for end_px in [0.0_f32, 1.5, 3.0, 5.0, 6.5] {
+            s.pen(pen_event_at(&s, seq, PenPhase::Down, start, t, 0.7, SampleFlags::PRIMARY));
+            seq += 1; t += 10_000_000;
+            s.pen(pen_event_at(&s, seq, PenPhase::Move, [start[0], start[1] - 48. * unit], t, 0.7, SampleFlags::PRIMARY));
+            seq += 1; t += 10_000_000;
+            s.frame(t, t).unwrap();
+            s.pen(pen_event_at(&s, seq, PenPhase::Move, [start[0], start[1] - end_px * unit], t, 0.7, SampleFlags::PRIMARY));
+            seq += 1; t += 10_000_000;
+            s.pen(pen_event_at(&s, seq, PenPhase::Up, [start[0], start[1] - end_px * unit], t, 0.7, SampleFlags::PRIMARY));
+            seq += 1; t += 10_000_000;
+            settle_frames(&mut s, t);
+            t += 200_000_000;
+        }
+        assert_eq!(s.engine.undo_len(), undo_start + 5, "all five shading marks ending 0..7px from start are kept");
+
+        let undo_circle = s.engine.undo_len();
+        let center = [520., 680.];
+        let radius = 24. * unit;
+        let p0 = [center[0] + radius, center[1]];
+        s.pen(pen_event_at(&s, seq, PenPhase::Down, p0, t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        for step in 1..=16 {
+            let a = step as f32 * std::f32::consts::TAU / 16.;
+            let pt = [center[0] + radius * a.cos(), center[1] + radius * a.sin()];
+            s.pen(pen_event_at(&s, seq, PenPhase::Move, pt, t, 0.7, SampleFlags::PRIMARY));
+            seq += 1; t += 8_000_000;
+        }
+        s.pen(pen_event_at(&s, seq, PenPhase::Up, p0, t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        settle_frames(&mut s, t);
+        assert_eq!(s.engine.undo_len(), undo_circle + 1, "closed circle beside perspective guide is kept");
+
+        t += 300_000_000;
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().reset_submits = 0;
+        let undo_zig = s.engine.undo_len();
+        s.pen(pen_event_at(&s, seq, PenPhase::Down, start, t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        s.pen(pen_event_at(&s, seq, PenPhase::Move, [start[0], start[1] - 30. * unit], t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        s.frame(t, t).unwrap();
+        s.pen(pen_event_at(&s, seq, PenPhase::Move, [start[0], start[1] - 15. * unit], t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        s.pen(pen_event_at(&s, seq, PenPhase::Move, [start[0] + 45. * unit, start[1]], t, 0.7, SampleFlags::PRIMARY));
+        seq += 1; t += 10_000_000;
+        s.pen(pen_event_at(&s, seq, PenPhase::Up, [start[0] + 45. * unit, start[1]], t, 0.7, SampleFlags::PRIMARY));
+        t += 10_000_000;
+        settle_frames(&mut s, t);
+        assert_eq!(s.engine.undo_len(), undo_zig + 1);
+        assert_eq!(s.engine.backend().reset_submits, 0, "zigzag inside 160px locks direction after >8px pullback");
+        assert!(canvas_dabs(&s).iter().all(|d| (d.center.x - start[0]).abs() < 1.0), "zigzag stays on vertical");
+    }
+
+    #[test]
+    fn perspective_pause_on_12px_line_same_direction_skips_redraw_and_lift_during_pause_keeps_ink() {
+        let mut s = page_session();
+        put_perspective(&mut s, PerspectivePreset::TwoPoint);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let start = [400., 700.];
+        let t0 = 1_000_000_000u64;
+
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().reset_submits = 0;
+        let undo0 = s.engine.undo_len();
+        s.pen(pen_event_at(&s, 1, PenPhase::Down, start, t0, 0.7, SampleFlags::PRIMARY));
+        for step in 1u64..=12 {
+            let y = start[1] - (step as f32 / 12. * 80.) * unit;
+            s.pen(pen_event_at(&s, 1 + step, PenPhase::Move, [start[0], y], t0 + step * 8_000_000, 0.7, SampleFlags::PRIMARY));
+        }
+        s.frame(t0 + 100_000_000, t0 + 100_000_000).unwrap();
+        s.pen(pen_event_at(&s, 14, PenPhase::Move, [start[0], start[1] - 3. * unit], t0 + 110_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t0 + 110_000_000, t0 + 110_000_000).unwrap();
+        s.frame(t0 + 300_000_000, t0 + 300_000_000).unwrap();
+        assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "pause keeps ink visible");
+
+        s.pen(pen_event_at(&s, 15, PenPhase::Move, [start[0], start[1] - 21. * unit], t0 + 310_000_000, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 16, PenPhase::Up, [start[0], start[1] - 21. * unit], t0 + 320_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0 + 330_000_000);
+        assert_eq!(s.engine.backend().reset_submits, 0, "picking the same direction after pause redraws nothing");
+        assert_eq!(s.engine.undo_len(), undo0 + 1);
+        let top_y = canvas_dabs(&s).iter().map(|d| d.center.y).fold(f32::INFINITY, f32::min);
+        assert!(top_y < start[1] - 50. * unit, "full 80px ink before pause stays after 21px lift: top_y={top_y}, start={} unit={unit}", start[1]);
+
+        let t0b = t0 + 600_000_000;
+        s.engine.backend_mut().reset_submits = 0;
+        s.pen(pen_event_at(&s, 17, PenPhase::Down, start, t0b, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 100, PenPhase::Move, [start[0], start[1] - 12. * unit], t0b + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t0b + 10_000_000, t0b + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 101, PenPhase::Move, [start[0], start[1] - 3. * unit], t0b + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t0b + 20_000_000, t0b + 20_000_000).unwrap();
+        s.frame(t0b + 200_000_000, t0b + 200_000_000).unwrap();
+        assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "pause works on a 12px line with ink still visible");
+        s.pen(pen_event_at(&s, 102, PenPhase::Move, [start[0], start[1] - 30. * unit], t0b + 210_000_000, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 103, PenPhase::Up, [start[0], start[1] - 50. * unit], t0b + 220_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0b + 230_000_000);
+        assert_eq!(s.engine.backend().reset_submits, 0, "12px pause same direction skips redraw");
+        assert_eq!(s.engine.undo_len(), undo0 + 2);
+
+        let t1 = t0b + 600_000_000;
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().reset_submits = 0;
+        let undo1 = s.engine.undo_len();
+        s.pen(pen_event_at(&s, 110, PenPhase::Down, start, t1, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 111, PenPhase::Move, [start[0] + 12. * unit, start[1]], t1 + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t1 + 10_000_000, t1 + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 112, PenPhase::Move, [start[0] + 3. * unit, start[1]], t1 + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t1 + 20_000_000, t1 + 20_000_000).unwrap();
+        s.frame(t1 + 200_000_000, t1 + 200_000_000).unwrap();
+        assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some());
+        s.pen(pen_event_at(&s, 113, PenPhase::Move, [start[0], start[1] - 36. * unit], t1 + 210_000_000, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 114, PenPhase::Up, [start[0], start[1] - 60. * unit], t1 + 220_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t1 + 230_000_000);
+        assert_eq!(s.engine.undo_len(), undo1 + 1);
+        assert!(s.engine.backend().reset_submits >= 1, "picking a different direction after 12px pause replaces ink");
+        assert!(canvas_dabs(&s).iter().all(|d| (d.center.x - start[0]).abs() < 1.0));
+
+        let t2 = t1 + 600_000_000;
+        s.engine.backend_mut().canvas_batches.clear();
+        let undo2 = s.engine.undo_len();
+        s.pen(pen_event_at(&s, 20, PenPhase::Down, start, t2, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 21, PenPhase::Move, [start[0], start[1] - 12. * unit], t2 + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t2 + 10_000_000, t2 + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 22, PenPhase::Move, [start[0], start[1] - 2. * unit], t2 + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t2 + 20_000_000, t2 + 20_000_000).unwrap();
+        s.frame(t2 + 200_000_000, t2 + 200_000_000).unwrap();
+        assert!(s.held_perspective_constraint().is_some());
+        s.pen(pen_event_at(&s, 23, PenPhase::Up, [start[0], start[1] - 2. * unit], t2 + 210_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t2 + 220_000_000);
+        assert_eq!(s.engine.undo_len(), undo2 + 1, "lifting during pause keeps the visible ink");
+        assert!(!canvas_dabs(&s).is_empty());
+    }
+
+    #[test]
+    fn perspective_bounded_queue_past_event_limit_holds_direction_without_losing_ink() {
+        let mut s = page_session();
+        put_perspective(&mut s, PerspectivePreset::TwoPoint);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let start = [400., 700.];
+        let mut t = 1_000_000_000u64;
+        let undo_before = s.engine.undo_len();
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().reset_submits = 0;
+
+        s.pen(pen_event_at(&s, 1, PenPhase::Down, start, t, 0.7, SampleFlags::PRIMARY));
+        for i in 1..=(RECHOOSE_MAX_EVENTS as u64 + 60) {
+            t += 4_000_000;
+            let y = start[1] - (10. + (i % 5) as f32) * unit;
+            s.pen(pen_event_at(&s, i + 1, PenPhase::Move, [start[0], y], t, 0.7, SampleFlags::PRIMARY));
+            if i % 40 == 0 {
+                s.frame(t, t).unwrap();
+            }
+        }
+        t += 4_000_000;
+        let far_end = [start[0] + 60. * unit, start[1] - 120. * unit];
+        s.pen(pen_event_at(&s, RECHOOSE_MAX_EVENTS as u64 + 100, PenPhase::Move, far_end, t, 0.7, SampleFlags::PRIMARY));
+        t += 4_000_000;
+        s.pen(pen_event_at(&s, RECHOOSE_MAX_EVENTS as u64 + 101, PenPhase::Up, far_end, t, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t + 16_000_000);
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+        assert_eq!(s.engine.backend().reset_submits, 0, "past recorded event bound, direction holds");
+        let dabs = canvas_dabs(&s);
+        assert!(dabs.iter().all(|d| (d.center.x - start[0]).abs() < 1.0));
+        assert!(dabs.iter().any(|d| d.center.y < start[1] - 100. * unit), "stroke past event bound loses no ink");
     }
 }

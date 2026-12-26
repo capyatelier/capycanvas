@@ -297,6 +297,9 @@ pub fn input_queue<T>(capacity: usize) -> (InputProducer<T>, InputConsumer<T>) {
 }
 
 impl<T> InputProducer<T> {
+    pub fn free_slots(&self) -> usize {
+        self.inner.slots()
+    }
     /// Returns the event to the adapter if the queue is full. Never blocks.
     pub fn push(&mut self, event: T) -> Result<(), T> {
         self.inner
