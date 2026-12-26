@@ -1189,6 +1189,8 @@ fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
 
 pub(crate) const LONGEST_FADE: u32 = 10_000;
 
+pub(crate) fn offers_fade(brush: &BrushSnapshot) -> bool { !layer_core::recipe::draws_a_line(brush) || brush.senses(BrushSensor::FadeSteps) }
+
 fn counts_stamps(brush: &BrushSnapshot) -> bool { brush.path.fade_steps == 1 && brush.senses(BrushSensor::FadeSteps) }
 
 pub(crate) fn fade_steps(brush: &BrushSnapshot) -> f32 {
@@ -2508,7 +2510,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
-            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() { return None; }
+            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),

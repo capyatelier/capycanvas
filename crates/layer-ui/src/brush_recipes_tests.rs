@@ -358,6 +358,47 @@ fn a_brush_keeps_its_fade_without_a_length_when_an_unsaved_change_gives_it_one()
     }
 }
 
+fn line(brush: &BrushSnapshot) -> Vec<(f32, f32)> {
+    let length = 60.0 * brush.reference_diameter().max(8.0);
+    let point = |i: u32| StrokePoint { position: Point { x: i as f32, y: 0.0 }, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 4000 };
+    let stroke = Stroke::new(StrokeId(1), SourceTarget::Paint(PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), (0..length as u32).map(point).collect::<Vec<_>>()).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    dabs.into_iter().map(|dab| (dab.center.x, dab.radii[0])).collect()
+}
+
+#[test]
+fn a_brush_that_draws_a_line_keeps_its_fade_as_a_distance() {
+    use DefaultBrushPreset::{Charcoal, CloneStamp, GPen, Pencil};
+    let l = Localizer::shared(UiLanguage::English);
+    let faded = |brush: &BrushSnapshot| {
+        let line = line(brush);
+        let full = line.iter().map(|(_, radius)| *radius).fold(0.0, f32::max);
+        [line[0].1 / full, line.iter().find(|(_, radius)| *radius > full * 0.99).unwrap().0]
+    };
+    for (base, size) in [(GPen, 3.0), (GPen, 18.0), (Pencil, 14.0), (Charcoal, 60.0), (CloneStamp, 160.0)] {
+        let fade = [("size@fade", 0.5), ("fade_steps", 40.0)];
+        let plain = json!({"size": size, "taper": 0.0});
+        let mut settings = plain.clone();
+        settings.as_object_mut().unwrap().extend(fade.map(|(id, value)| (id.to_owned(), json!(value))));
+        for (way, mut tools) in [("saved", own_brush(base, json!({"settings": settings}))), ("unsaved", unsaved(own_brush(base, json!({"settings": plain})), &fade))] {
+            let title = format!("{base:?} {size} {way}");
+            let before = beta(&tools).unwrap();
+            assert_eq!(converted(&tools).unwrap().left_out, [""; 0], "{title}");
+            tools.wake(OWN);
+            if way == "unsaved" {
+                assert!(line(&tools.brush(OWN).unwrap()) == line(&before), "{title}");
+                tools.update_default(OWN, &l).unwrap();
+            }
+            assert!(tools.overrides.get(&OWN).is_none_or(BTreeMap::is_empty), "{title}");
+            let after = tools.brush(OWN).unwrap();
+            let ([from, end], [start, close]) = (faded(&before), faded(&after));
+            assert!((start - from).abs() < 0.02 && (close / end - 1.0).abs() < 0.1, "{title}: {from} until {end}, then {start} until {close}");
+            assert_eq!((value(&after, "size@distance"), value(&after, "size@fade")), (Some(0.5), Some(0.0)), "{title}");
+        }
+    }
+}
+
 #[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_");

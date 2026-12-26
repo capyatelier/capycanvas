@@ -974,6 +974,32 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
 }
 
 #[test]
+fn a_brush_that_draws_a_line_offers_distance_and_saves_an_old_fade_as_one() {
+    use crate::{BrushSettingsAction, PenInput};
+    let offers = |s: &UiSession<Recorder>, input: PenInput| {
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let listed = view.pen.active.iter().map(|pen| pen.input).chain(view.pen.unused.iter().map(|pen| pen.input)).any(|listed| listed == input);
+        let size = view.row("size").unwrap().setting.details.dynamics.iter().find(|dynamic| dynamic.input == input).map(|dynamic| dynamic.setting.value);
+        assert_eq!(listed, size.is_some());
+        size
+    };
+    let has_steps = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("fade_steps").is_some();
+    let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let own = s.state.brush.preset;
+    assert_eq!((offers(&s, PenInput::Fade), offers(&s, PenInput::Distance), has_steps(&s)), (None, Some(0.0), false));
+    s.dispatch(UiAction::SetToolSetting { id: "size@fade".into(), value: 0.5 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "fade_steps".into(), value: 40.0 }).unwrap();
+    assert_eq!((offers(&s, PenInput::Fade), offers(&s, PenInput::Distance), has_steps(&s)), (Some(0.5), Some(0.0), true));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::UpdateDefault }).unwrap();
+    assert_eq!((offers(&s, PenInput::Fade), offers(&s, PenInput::Distance), has_steps(&s)), (None, Some(0.5), false));
+    let mut opened = open_brush_settings(DefaultBrushPreset::Spray);
+    opened.restore_editing(s.editing_state()).unwrap();
+    opened.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    assert_eq!((offers(&opened, PenInput::Fade), offers(&opened, PenInput::Distance), has_steps(&opened)), (None, Some(0.5), false));
+}
+
+#[test]
 fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     use crate::{BrushSettingsAction, BrushSettingsSection, BrushTipOrder, BrushTipShape, HostRequestKind};
     use crate::paper_library::{PaperEntry, PaperRequest};

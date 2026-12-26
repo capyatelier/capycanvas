@@ -1512,6 +1512,7 @@ pub(crate) fn setting_details(
     let dynamics = if tool_settings::supports_dynamic(brush, id) {
         tool_settings::dynamics_of(id).filter_map(|(dynamic, sensor)| {
             let value = tool_settings::value(brush, dynamic)?;
+            if sensor == BrushSensor::FadeSteps && !tool_settings::offers_fade(brush) { return None; }
             if sensor == BrushSensor::Random && (tool_settings::has_variation_row(id) || matches!(id, "size" | "angle" | "spacing") && value == 0.0) {
                 return None;
             }
@@ -2379,6 +2380,7 @@ pub(crate) fn view(
     let mut curve_changes = 0;
     let sources = CurveSources { base: input.base_preset, live: input.curves, saved: input.default_curves, defaults: input.defaults };
     for pen_input in PenInput::ALL {
+        if pen_input == PenInput::Fade && !tool_settings::offers_fade(input.brush) { continue; }
         let shared_key = BrushCurveKey::Input(pen_input);
         let shared_changed = !same_curve_points(&sources.points(shared_key), &sources.default_points(shared_key));
         let setting_edits = input.curves.keys().filter(|key| key.is_setting() && key.input() == pen_input).count();
