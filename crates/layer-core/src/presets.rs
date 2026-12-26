@@ -994,7 +994,7 @@ fn liquify(diameter: f32, hardness: f32, spacing: f32, deform: BrushDeform) -> B
 
 fn retouching(execution: BrushExecution, diameter: f32, hardness: f32) -> BrushSnapshot {
     BrushSnapshot {
-        contact: Some(BrushContact { linear_edge: true, ..BrushContact::default() }),
+        contact: Some(BrushContact::default()),
         diameter,
         hardness,
         flow: 1.0,

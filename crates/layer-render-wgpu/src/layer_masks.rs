@@ -158,6 +158,7 @@ impl Pipelines {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("mask coverage brush"),
                     source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
+                        include_str!("round_fade.wgsl"),
                         include_str!("analytic_coverage.wgsl"),
                         include_str!("brush.wgsl"),
                         include_str!("selection_clip.wgsl"),
@@ -835,6 +836,43 @@ mod tests {
             }
             let error=coverage.iter().zip(&deposit).map(|(c,p)|(c-p[3]).abs()).fold(0f32,f32::max);
             assert!(error<2e-3,"incoming={incoming:?} weight={weight}: the mask differs from the painted completion by {error}");
+        }
+    }
+
+    #[test]
+    fn a_soft_round_tip_fades_out_without_a_rim_on_paint_and_masks() {
+        let (extent,radius)=([256;2],100f64);
+        for hardness in [0.05f32,0.5,1.] {
+            let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Airbrush);
+            let mut document=placement::paint_document(extent,"Soft round");
+            let mut mask=placement::reveal_all(extent,[0;2]);
+            mask.source.default_coverage=0.;
+            placement::set_mask(&mut document,mask);
+            let tap=[layer_render::Dab {center:layer_core::Point {x:128.5,y:128.5},radii:[radius as f32;2],hardness,flow:1.,..crate::layer_tests::dab([1.;4])}];
+            let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            crate::test_support::submit_ready(&mut r,FramePacket {reset_layers:true,..crate::test_support::packet(document.scene(),extent)}).unwrap();
+            let covered=SourceTarget::Coverage(placement::mask_snapshot(&document).target);
+            let painted=placement::target(&document);
+            for (stroke,target) in [(1,covered),(2,painted)] {
+                let mut batch=crate::test_support::dab_batch(target,style.clone(),tap[0].bounds());
+                batch.stroke_id=layer_core::StrokeId(stroke);
+                crate::test_support::submit_ready(&mut r,FramePacket {dabs:&tap,dab_batches:std::slice::from_ref(&batch),
+                    ..crate::test_support::packet(document.scene(),extent)}).unwrap();
+            }
+            let coverage:Vec<f32>=crate::test_support::mask_page_bytes(&r,covered,[0,0]).as_chunks::<4>().0.iter().map(|v|f32::from_le_bytes(*v)).collect();
+            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+            let paint=crate::test_support::float_pixels(&r,&r.read_color_page(painted,page,false,None).unwrap().value().texture);
+            let edge=(1.-f64::from(hardness)).max(1./radius);
+            for off in 0..=radius as usize {
+                let expected=crate::test_support::round_fade(((1.-off as f64/radius)/edge).clamp(0.,1.),edge*radius);
+                let at=128*PAGE_SIZE as usize+128+off;
+                for (kind,got) in [("mask",coverage[at]),("paint",paint[at][3])] {
+                    assert!((f64::from(got)-expected).abs()<3e-3,"hardness {hardness}, {off} px out: {kind} {got}, expected {expected}");
+                }
+            }
+            let rim=paint[128*PAGE_SIZE as usize+128+(radius as usize-5)][3];
+            let straight=(5./(edge*radius)) as f32;
+            assert!(hardness==1.||rim<0.7*straight,"hardness {hardness}: {rim} is left 5 px inside the edge, a straight fade leaves {straight}");
         }
     }
 }

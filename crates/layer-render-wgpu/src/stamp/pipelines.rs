@@ -670,9 +670,11 @@ fn accum_variants(
     std::array::from_fn(|v| built[v & used].clone())
 }
 
+const TIP_WGSL: &str = concat!(include_str!("../round_fade.wgsl"), include_str!("tip.wgsl"));
+
 fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode, paper: bool) -> String {
     let sel_g2 = include_str!("../selection_clip.wgsl").replace("@group(1)", "@group(2)");
-    let common = [ACCUM_RECORDS_WGSL, include_str!("accum_common.wgsl"), include_str!("tip.wgsl"), ACCUM_JOINS];
+    let common = [ACCUM_RECORDS_WGSL, include_str!("accum_common.wgsl"), TIP_WGSL, ACCUM_JOINS];
     let pt = paper_tooth_wgsl(paper);
     match mode {
         StorageMode::Scalar => compose_wgsl(&[
@@ -734,7 +736,7 @@ fn preview_second(alpha: f32, pixel: vec2<u32>) -> f32 {
 fn preview_wgsl(second: bool, paper: bool) -> String {
     let hook: &[&str] = if second { &[include_str!("second_tip.wgsl"), PREVIEW_SECOND] } else { &[PREVIEW_PLAIN] };
     let mut parts = vec![
-        include_str!("tip.wgsl"), include_str!("../paper_sample.wgsl"), paper_tooth_wgsl(paper), include_str!("grain.wgsl"),
+        TIP_WGSL, include_str!("../paper_sample.wgsl"), paper_tooth_wgsl(paper), include_str!("grain.wgsl"),
     ];
     parts.extend_from_slice(hook);
     parts.push(include_str!("stamp_preview.wgsl"));
@@ -807,7 +809,7 @@ fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String
         WET_COMMON_WGSL,
         if variant & 1 == 1 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
         include_str!("../selection_clip.wgsl"),
-        include_str!("tip.wgsl"),
+        TIP_WGSL,
         include_str!("wet_pickup.wgsl"),
     ])
     .into_owned()
@@ -898,7 +900,7 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
         if base & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
-        include_str!("tip.wgsl"),
+        TIP_WGSL,
     ];
     if variant >= super::WET_DEPOSIT_PLAIN_PAINT {
         parts.extend([ACCUM_RECORDS_WGSL, include_str!("wet_deposit.wgsl"), WET_DEPOSIT_GRAIN_PLAIN]);

@@ -123,7 +123,7 @@ fn coverage(dab: &Dab, [x, y]: [usize; 2]) -> f64 {
     }
     let edge = (1. - f64::from(dab.hardness)).max(1. / radius);
     let solid = (1. - edge).max(0.);
-    if squared <= solid * solid { 1. } else { ((1. - squared.sqrt()) / edge).clamp(0., 1.) }
+    if squared <= solid * solid { 1. } else { crate::test_support::round_fade(((1. - squared.sqrt()) / edge).clamp(0., 1.), edge * radius) }
 }
 
 #[test]

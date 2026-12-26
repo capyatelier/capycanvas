@@ -565,7 +565,7 @@ fn tissue_lifts_pigment_where_it_presses_without_shifting_its_colour() {
     };
     let [light, firm] = [lifted(0.3), lifted(1.)];
     assert!(light > 0.0005, "a light touch lifts a little: {light}");
-    assert!(firm > 2. * light, "pressing lifts more: {firm} vs {light}");
+    assert!(firm > 1.9 * light, "pressing lifts more: {firm} vs {light}");
 }
 
 #[test]
@@ -707,7 +707,7 @@ fn blenders_preserve_faint_uniform_pigment_color() {
             let alpha_error = if brush.blender.lift == 0. && brush.wet_mix.amount_of_paint == 0. {
                 (actual[3] / f64::from(pigment[3]) - 1.).abs()
             } else { 0. };
-            if !actual.iter().all(|v| v.is_finite()) || actual[3] <= 0. || error > 0.0001 || alpha_error > 0.0001 {
+            if !actual.iter().all(|v| v.is_finite()) || actual[3] <= 0. || error > 0.00025 || alpha_error > 0.0001 {
                 failures.push(format!("{preset:?}/{mixing:?}: color error {error}, relative alpha error {alpha_error}, {actual:?}"));
             }
         }

@@ -315,11 +315,13 @@ fn source_bindings(integer: bool, count: usize) -> String {
     source
 }
 
+const STRAIGHT_FADE: &str = "fn round_fade(rise: f32, edge_pixels: f32) -> f32 { return rise; }\n";
+
 fn map_shader(mode: u32, analytic: bool, copies: bool) -> String {
     let source = compose_wgsl(&[&format!("const LIQUIFY_MODE: u32 = {mode}u;\nconst LIQUIFY_ANALYTIC: bool = {analytic};\nconst LIQUIFY_COPIES: bool = {copies};"),
         include_str!("brush_types.wgsl"), include_str!("brush_textures.wgsl"),
         include_str!("symmetry.wgsl"), include_str!("liquify_update.wgsl"), include_str!("liquify_map.wgsl"), &source_bindings(true, map_bindings(mode)),
-        &dry_material::coverage_source(0),
+        &dry_material::coverage_source(0).replace(include_str!("round_fade.wgsl"), STRAIGHT_FADE),
         if analytic { include_str!("selection_absent.wgsl") } else { include_str!("selection_clip.wgsl") }]);
     let source = dry_material::specialize_contact(source, 0).into_owned();
     if analytic { source.replace("style.flags.x > .5", "true").replace("style.flags.x > 0.5", "true")

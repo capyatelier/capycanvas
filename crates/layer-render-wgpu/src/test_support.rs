@@ -1410,3 +1410,8 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
         (end-start) as f64*r.queue.get_timestamp_period() as f64/1e6
     },raw)
 }
+
+pub(crate) fn round_fade(rise: f64, edge_pixels: f64) -> f64 {
+    let bell = ((-3.2461 * (1. - rise).powi(2)).exp2() - 0.1053992) / 0.8946008;
+    rise + (bell - rise) * (edge_pixels - 1.).clamp(0., 1.)
+}

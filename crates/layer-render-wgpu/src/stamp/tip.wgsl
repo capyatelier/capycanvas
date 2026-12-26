@@ -57,7 +57,7 @@ fn eval_tip(local: vec2<f32>, lod: f32, edge: f32, no_aa: bool) -> f32 {
         if r2 <= solid * solid {
             return 1.0;
         }
-        return clamp((1.0 - sqrt(r2)) / edge, 0.0, 1.0);
+        return round_fade(clamp((1.0 - sqrt(r2)) / edge, 0.0, 1.0), -lod * edge);
     }
     if abs(local.x) >= 1.0 || abs(local.y) >= 1.0 {
         return 0.0;

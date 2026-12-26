@@ -7459,7 +7459,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
         let brush = spans(include_str!("brush_types.wgsl"));
         assert_eq!(brush["Dab"], mem::size_of::<DabGpu>());
         assert_eq!(brush["Style"], mem::size_of::<StyleGpu>());
-        let mask = compose_wgsl(&[include_str!("analytic_coverage.wgsl"), include_str!("symmetry.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
+        let mask = compose_wgsl(&[include_str!("round_fade.wgsl"), include_str!("analytic_coverage.wgsl"), include_str!("symmetry.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
         assert_eq!(spans(&mask)["Target"], mem::size_of::<TargetGpu>());
     }
 

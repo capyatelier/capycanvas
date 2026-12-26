@@ -33,18 +33,16 @@ const JITTER_ALONE_REACH: f32 = 0.75;
 const WET_EDGES_MIDDLE: f32 = 0.6;
 const FULL_LEAN_OF_PEN_LYING_DOWN: f32 = std::f32::consts::FRAC_2_PI;
 const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
-const PHOTOSHOP_SOFT_ROUND_CORE: f32 = 0.13;
-const PHOTOSHOP_ROUND_HARDNESS_BEND: f32 = 0.52;
+const PHOTOSHOP_ROUND_HARDNESS_BEND: f32 = 0.49;
 
 fn photoshop_hardness(hardness: f32) -> f32 {
     let h = hardness.clamp(0.0, 1.0);
-    let curve = h / (PHOTOSHOP_ROUND_HARDNESS_BEND + (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * h);
-    (PHOTOSHOP_SOFT_ROUND_CORE + (1.0 - PHOTOSHOP_SOFT_ROUND_CORE) * curve).clamp(0.0, 1.0)
+    h / (PHOTOSHOP_ROUND_HARDNESS_BEND + (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * h)
 }
 
 fn capy_hardness_to_abr(hardness: f32) -> f32 {
-    let t = ((hardness.clamp(0.0, 1.0) - PHOTOSHOP_SOFT_ROUND_CORE) / (1.0 - PHOTOSHOP_SOFT_ROUND_CORE)).clamp(0.0, 1.0);
-    (PHOTOSHOP_ROUND_HARDNESS_BEND * t / (1.0 - (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * t)).clamp(0.0, 1.0)
+    let h = hardness.clamp(0.0, 1.0);
+    PHOTOSHOP_ROUND_HARDNESS_BEND * h / (1.0 - (1.0 - PHOTOSHOP_ROUND_HARDNESS_BEND) * h)
 }
 
 fn desc_obj<'a>(d: &'a Json, key: &str) -> Option<&'a Json> { d.get(key).filter(|inner| inner.get("_class").is_some()) }

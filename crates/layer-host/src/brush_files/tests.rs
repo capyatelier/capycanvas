@@ -755,14 +755,13 @@ fn photoshop_round_hardness_matches_gaussian_profile_and_round_trips() {
         let edge_px = 1.2f32;
         let pc_core = (core * radius).min(radius - edge_px).max(0.0);
         let pc_shoulder = (shoulder * radius).max(edge_px);
-        let capy_edge = (1.0 - capy_h).max(1.0 / radius);
-        let capy_solid = (1.0 - capy_edge).max(0.0);
+        let edge = (1.0 - capy_h).max(1.0 / radius);
         let samples = 180usize;
         let sum_sq: f32 = (0..=samples).map(|i| {
             let d = (i as f32 / samples as f32) * 1.8 * radius;
             let pc = if d <= pc_core { 1.0 } else { (-((d - pc_core) / pc_shoulder).powi(2)).exp() };
-            let r = d / radius;
-            let capy = if r >= 1.0 { 0.0 } else if r <= capy_solid { 1.0 } else { ((1.0 - r) / capy_edge).clamp(0.0, 1.0) };
+            let fall = (1.0 - (1.0 - d / radius) / edge).clamp(0.0, 1.0);
+            let capy = ((-3.2461 * fall * fall).exp2() - 0.1053992) / 0.8946008;
             (pc - capy).powi(2)
         }).sum();
         (sum_sq / (samples + 1) as f32).sqrt()
@@ -785,10 +784,9 @@ fn photoshop_round_hardness_matches_gaussian_profile_and_round_trips() {
         let imported_h = read.imported.pack.brushes[i].painted().unwrap().hardness;
         let round_tripped_h = again.imported.pack.brushes[i].painted().unwrap().hardness;
         assert!((imported_h - round_tripped_h).abs() < 1e-4, "h={h}: {imported_h} vs {round_tripped_h}");
-        let err_raw = rmse(core, shoulder, h);
-        let err_mapped = rmse(core, shoulder, imported_h);
         if h < 1.0 {
-            assert!(err_mapped < err_raw * 0.6, "h={h}: mapped {err_mapped} not much closer than raw {err_raw}");
+            let error = rmse(core, shoulder, imported_h);
+            assert!(error < 0.07, "h={h}: {error} away from Photoshop's fade");
         } else {
             assert!((imported_h - 1.0).abs() < 1e-5);
         }

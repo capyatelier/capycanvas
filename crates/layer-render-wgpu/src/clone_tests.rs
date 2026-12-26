@@ -92,7 +92,7 @@ fn an_integer_offset_clones_the_source_exactly_and_a_second_pass_sees_the_first(
 }
 
 /// A stroke's coverage across its width, where it runs straight, is one
-/// continuous stamp with the brush's linear edge to within a code, hard or
+/// continuous stamp with a smooth edge to within a code, hard or
 /// soft; stamps laid a spacing apart scallop instead.
 #[test]
 fn clone_strokes_lay_one_continuous_stamp() {
@@ -110,8 +110,9 @@ fn clone_strokes_lay_one_continuous_stamp() {
         let mut worst = 0f32;
         for x in 200..568u32 {
             for y in 140..256u32 {
-                let rho = ((y as f32 + 0.5 - 200.).abs() / radius).min(1.);
-                let ideal = ((1. - rho) / edge).clamp(0., 1.);
+                let rho = (y as f32 + 0.5 - 200.).abs() / radius;
+                let rise = ((1. + 0.5 / radius - rho) / (edge + 0.5 / radius)).clamp(0., 1.);
+                let ideal = rise * rise * (3. - 2. * rise);
                 let got = pages[(x / PAGE_SIZE) as usize][(y * PAGE_SIZE + x % PAGE_SIZE) as usize][3];
                 worst = worst.max((got - ideal).abs());
             }

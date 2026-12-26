@@ -459,7 +459,7 @@ pub(crate) fn encode_dab_geom_shifted(
     let disk_clip = !analytic && !style.is_stamp();
     let mut rx = (dab.radii[0] * inv_scale).max(0.005);
     let mut ry = (dab.radii[1] * inv_scale).max(0.005);
-    let lod = if analytic { -1.0 } else { layer_render::stamp_tip_lod(dab, style, tip_side, display_shift) };
+    let lod = if analytic { -rx.min(ry) } else { layer_render::stamp_tip_lod(dab, style, tip_side, display_shift) };
     let cone = lod < 0.0;
     let ramp = if analytic { 1.0 - dab.hardness.clamp(0.0, 1.0) } else { 0.0 };
     if cone && !analytic && !no_aa {

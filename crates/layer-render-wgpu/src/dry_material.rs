@@ -112,7 +112,7 @@ fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, s
             &relief_source(flags),include_str!("dry_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     } else {
         let relief = if allow_relief && has(64) { relief_source(flags) } else { include_str!("relief_absent.wgsl").into() };
-        compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("analytic_coverage.wgsl"),
+        compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("round_fade.wgsl"),include_str!("analytic_coverage.wgsl"),
             include_str!("brush_coverage.wgsl"),include_str!("contact_field.wgsl"),
             if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},
             &relief,
@@ -1740,10 +1740,10 @@ mod tests {
     fn contact_presets_keep_the_specialized_variant_set_bounded() {
         assert_eq!(
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
-            vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x101, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
+            vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
         let blended = |kind| variant_keys().filter(|&(_, blend)| blend == kind).count();
-        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (106, 62, 62));
+        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (104, 60, 60));
     }
 
     #[test]

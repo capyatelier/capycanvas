@@ -850,7 +850,10 @@ fn analytic_stamp_alpha(dabs: &[Dab], x: f32, y: f32) -> f32 {
         if r2 >= 1. { continue; }
         let edge = (1. - dab.hardness.clamp(0., 1.)).max(1. / dab.radii[0].min(dab.radii[1]).max(0.005));
         let solid = (1. - edge).max(0.);
-        let cov = if r2 <= solid * solid { 1. } else { ((1. - r2.sqrt()) / edge).clamp(0., 1.) };
+        let rise = if r2 <= solid * solid { 1. } else { ((1. - r2.sqrt()) / edge).clamp(0., 1.) };
+        let soft = (edge * dab.radii[0].min(dab.radii[1]) - 1.).clamp(0., 1.);
+        let bell = ((-3.2461 * (1. - rise).powi(2)).exp2() - 0.1053992) / 0.8946008;
+        let cov = rise + (bell - rise) * soft;
         let a = (cov * dab.flow * dab.color_rgba_linear[3]).clamp(0., 1.);
         alpha += a * (1. - alpha);
     }

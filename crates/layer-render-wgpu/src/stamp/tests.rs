@@ -260,7 +260,7 @@ fn oracle_analytic_mask(world: [f64; 2], dab: &Dab, no_aa: bool) -> f64 {
     if r <= solid {
         return 1.0;
     }
-    ((1.0 - r) / edge).clamp(0.0, 1.0)
+    crate::test_support::round_fade(((1.0 - r) / edge).clamp(0.0, 1.0), edge * min_r)
 }
 
 fn oracle_step_color(
@@ -5896,7 +5896,15 @@ fn m2_review_grain_and_moving_grain_regressions() {
     let mut dodge_near = burn_style.clone();
     dodge_near.grain.as_mut().unwrap().mode = GrainBlendMode::Dodge;
     dodge_near.grain.as_mut().unwrap().brightness = 1.0 - 2e-5;
-    let mut tiny_tip_dab = make_dab([128.5 - 99.999, 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
+    let tip_at = |value: f64| {
+        let (mut low, mut high) = (0f64, 1f64);
+        for _ in 0..50 {
+            let rise = (low + high) * 0.5;
+            if crate::test_support::round_fade(rise, 100.0) < value { low = rise } else { high = rise }
+        }
+        128.5 - 100.0 * (1.0 - low) as f32
+    };
+    let mut tiny_tip_dab = make_dab([tip_at(1e-5), 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
     tiny_tip_dab.material[0] = 1.0;
     let dodge_px = run_stroke(&mut r, &mut sid, dodge_near, &[tiny_tip_dab]);
     let dodge_a = pixel_at(&dodge_px, extent[0], 128, 128)[3];
@@ -5904,7 +5912,7 @@ fn m2_review_grain_and_moving_grain_regressions() {
 
     let mut burn_near = burn_style.clone();
     burn_near.grain.as_mut().unwrap().brightness = 2e-5;
-    let mut high_tip_dab = make_dab([128.5 - 0.001, 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
+    let mut high_tip_dab = make_dab([tip_at(1.0 - 1e-5), 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
     high_tip_dab.material[0] = 1.0;
     let burn_px = run_stroke(&mut r, &mut sid, burn_near, &[high_tip_dab]);
     let burn_a = pixel_at(&burn_px, extent[0], 128, 128)[3];
@@ -5913,7 +5921,7 @@ fn m2_review_grain_and_moving_grain_regressions() {
     let mut hm_style = burn_style.clone();
     hm_style.grain.as_mut().unwrap().mode = GrainBlendMode::HardMix;
     hm_style.grain.as_mut().unwrap().brightness = 0.500001;
-    let mut hm_dab = make_dab([128.5 - 50.0004, 128.5], 100.0, [0.4, 0.5, 0.6, 1.0], 1.0, 0.0);
+    let mut hm_dab = make_dab([tip_at(0.499996), 128.5], 100.0, [0.4, 0.5, 0.6, 1.0], 1.0, 0.0);
     hm_dab.material[0] = 1.0;
     let mut extra_color_dab = make_dab([220.0, 220.0], 8.0, [0.9, 0.1, 0.2, 1.0], 1.0, 1.0);
     extra_color_dab.material[0] = 1.0;

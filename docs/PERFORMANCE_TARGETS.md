@@ -202,6 +202,11 @@ measured on low and mid tiers:
   Fit, fresh/s): TCL 220/512 px 19.6/2.6 → 23.5/3.6, MovinkPad 11 44.0/7.7 →
   47.6/9.9, MovinkPad Pro 14 119/69.5 → 119/96.6. 512 px gap p99 809 → 578,
   272 → 186 and 34.8 → 25.7 ms, still misses.
+- Gentler fade on round tips (2026-12-26, `36b47af65e` → `01dc61bcc7`; RubensTab
+  T8 standing in for the TCL, six mirrored passes, updates/s at Fit): Soft Eraser
+  1024 px 42.4 → 42.5, Airbrush 1024 px 56.6 → 55.5 (55.2–57.1 and 54.1–58.1),
+  512 px 60.0 → 60.3. Gap p99, first ink and lift hold. Soft Eraser and Airbrush
+  1024 px stay shared misses.
 - Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
   TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
   G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the
