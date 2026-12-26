@@ -61,3 +61,26 @@ fn a_filmed_pen_stroke_paints_the_canvas_frame_by_frame() {
     std::fs::remove_dir_all(&directory).unwrap();
     assert!(changed(0, 1) > 200 && changed(0, 2) > changed(0, 1) * 3 / 2, "{} then {}", changed(0, 1), changed(0, 2));
 }
+
+#[test]
+fn an_opened_file_is_the_active_drawing_before_the_next_request_runs() {
+    let file = std::env::temp_dir().join(format!("capy-film-open-{}.png", std::process::id()));
+    let [width, height] = [1200_u32, 900];
+    let mut encoder = png::Encoder::new(std::fs::File::create(&file).unwrap(), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    let pixels: Vec<u8> = (0..width * height * 3).map(|byte| (byte.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+    let mut film = Film::launch();
+    for _ in 0..6 {
+        assert_eq!(film.ask(json!({"do": "open", "files": [file]})), json!({"ok": true}));
+        assert_eq!(film.ask(json!({"do": "act", "action": {"type": "select_brush", "id": 5}})), json!({"ok": true}));
+        assert_eq!(film.ask(json!({"do": "act", "action": {"type": "effect", "action": {"op": "insert", "effect": "kaleidoscope"}}})), json!({"ok": true}));
+        film.ask(json!({"do": "play", "cues": [], "until_s": 0.3, "fps": 30}));
+        let state = film.ask(json!({"do": "state"}));
+        assert_eq!(state["canvas"], json!([width, height]));
+        assert_eq!(state["brush"]["preset"], 5);
+        assert_eq!(state["layers"].as_array().unwrap().len(), 2, "{}", state["layers"]);
+    }
+    film.close();
+    std::fs::remove_file(&file).unwrap();
+}

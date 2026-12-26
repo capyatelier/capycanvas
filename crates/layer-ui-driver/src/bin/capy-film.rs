@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] < requests.jsonl";
 const PATIENCE: Duration = Duration::from_secs(120);
+const OPENING: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -101,10 +102,7 @@ impl Film {
                 self.app.app().open_project(Document::new(PortableId::random(), width, height, names))?;
                 self.app.wait_compiled(PATIENCE)?;
             }
-            Request::Open { files } => {
-                self.app.app().open_files(files.into_iter().map(FileHandle::local).collect());
-                self.app.wait_compiled(PATIENCE)?;
-            }
+            Request::Open { files } => self.open(files)?,
             Request::Choose { files } => self.app.services().answer(FileChoice::Selected(files.into_iter().map(FileHandle::local).collect())),
             Request::Act { action } => { self.act(action)?; self.app.wait_compiled(PATIENCE)?; }
             Request::Press { action } => { self.press(action)?; self.app.wait_compiled(PATIENCE)?; }
@@ -119,6 +117,22 @@ impl Film {
             Request::Play(play) => return self.play(play),
         }
         Ok(json!({"ok": true}))
+    }
+
+    fn epoch(&self) -> Result<u64, String> {
+        self.app.wait_compiled(PATIENCE)?;
+        let snapshot = self.app.app().shared.model.snapshot.load_full();
+        Ok(snapshot.as_ref().as_ref().ok_or("the app shows nothing yet")?.document.document_file.epoch)
+    }
+
+    fn open(&self, files: Vec<PathBuf>) -> Result<(), String> {
+        let (before, asked) = (self.epoch()?, Instant::now());
+        self.app.app().open_files(files.into_iter().map(FileHandle::local).collect());
+        while self.epoch()? == before {
+            if asked.elapsed() > OPENING { return Err("the file did not open".into()); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
     }
 
     fn act(&self, action: UiAction) -> Result<(), String> { self.app.app().dispatch(action) }
