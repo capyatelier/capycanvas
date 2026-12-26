@@ -5385,6 +5385,8 @@ fn clip_studio_pressure_textures_map_through_contact() {
         ("J14 Painty Pencil", SutTextureCase { code: 2, density: 15.0, levels: (32.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: true, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
         ("J15 Textured Painty", SutTextureCase { code: 2, density: 87.0, levels: (74.0, 70.0, true), emphasize: false, plot: true, flow: 80.0, mixing: true, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
         ("J21 Tilty Pencil", SutTextureCase { code: 4, density: 100.0, levels: (4.0, 14.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
+        ("J13 Pastel", SutTextureCase { code: 8, density: 74.0, levels: (4.0, 26.0, false), emphasize: false, plot: false, flow: 50.0, mixing: true, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
+        ("Mode 8 on each stamp", SutTextureCase { code: 8, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
     ];
 
     for (label, case, p_min, flow_follows_p) in cases {
@@ -5492,7 +5494,7 @@ fn clip_studio_textures_outside_contact_rule_stay_on_direct_modes() {
         ("Whole stroke code 9", SutTextureCase { code: 9, density: 8.0, levels: (0.0, 0.0, false), emphasize: false, plot: false, flow: 50.0, mixing: false, deff: Some(make_effector(0x10, [25, 0, 0, 0], &linear)), feff: None }, GrainBlendMode::Subtract, 1.0, 0.40),
         ("Emphasize mode 4", SutTextureCase { code: 4, density: 50.0, levels: (0.0, 0.0, false), emphasize: true, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Multiply, 1.0, 0.40),
         ("Fixed low flow mode 2", SutTextureCase { code: 2, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: None }, GrainBlendMode::Subtract, 0.50, 0.40),
-        ("Mode 8 with flow", SutTextureCase { code: 8, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Height, 0.25, 0.40),
+        ("Whole stroke mode 8", SutTextureCase { code: 8, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: false, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Height, 0.25, 0.40),
     ];
     for (label, case, mode, depth, want_flow) in cases {
         let (has_deff, has_feff, plot) = (case.deff.is_some(), case.feff.is_some(), case.plot);

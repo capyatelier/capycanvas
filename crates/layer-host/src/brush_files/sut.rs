@@ -540,11 +540,11 @@ fn csp_contact_texture(
         (1.0, 10.0 * d, density_eff?, levels.swapped(1.0, 0.0))
     } else {
         if base_flow <= 0.0 || density_eff.is_some_and(|e| e.drivers != 0) { return None; }
-        (d, base_flow * if code == 4 { 1.0 + d } else { 1.0 }, flow_eff?, levels)
+        (d, base_flow * match code { 4 => 1.0 + d, 8 => 2.0, _ => 1.0 }, flow_eff?, levels)
     };
     let p_min = a_eff.floor(Dynamic::Pressure).filter(|&floor| floor < 1.0)?;
     let t_hi = a_eff.tilt("").map_or(1.0, |t| t.least_pct.max(t.most_pct) as f32 / 100.0);
-    let cap_a = if code == 9 { 10.0 } else if code == 4 { 1.0 + big_d } else { 1.0 };
+    let cap_a = match code { 9 => 10.0, 4 => 1.0 + big_d, 8 => 2.0, _ => 1.0 };
     let (lowest_a, highest_a) = ((scale_a * p_min).min(cap_a), (scale_a * t_hi).min(cap_a));
     if lowest_a >= 0.5 * big_d || highest_a > 3.0 * big_d || highest_a <= 0.0 { return None; }
     let b0 = (0.5 * big_d / (big_d - lowest_a)).clamp(0.5, 1.0);
@@ -1160,9 +1160,10 @@ pub fn read_sut(
                 num("texturereversedensity").is_some_and(|v| v != 0.0),
             );
             let (density_eff, flow_eff, base_flow) = (effector("texturedensityeffector"), effector("brushfloweffector"), settings.get("flow").copied().unwrap_or(1.0));
-            let contact = (placement == GrainPlacement::CanvasFixed && (code == 9 || (matches!(code, 2 | 4) && !emphasize)))
+            let contact = (if placement == GrainPlacement::CanvasFixed { code == 9 || (matches!(code, 2 | 4 | 8) && !emphasize) } else { mixing && code == 8 })
                 .then(|| csp_contact_texture(code, density, levels, base_flow, density_eff.as_ref(), flow_eff.as_ref())).flatten();
             let plain = contact.is_none().then(|| csp_texture(code, density, levels, emphasize, mixing && placement == GrainPlacement::PerStroke)).flatten();
+            let placement = if contact.is_some() { GrainPlacement::CanvasFixed } else { placement };
             if contact.is_some() || plain.is_some() {
                 let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
