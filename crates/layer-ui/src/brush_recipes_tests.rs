@@ -231,7 +231,8 @@ fn a_landing_follows_its_fade_length_as_the_beta_painted_it() {
 
 #[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
-    let ids: Vec<_> = crate::tool_settings::every_saved_id().into_iter().filter(|id| !id.starts_with("second_")).collect();
+    let own = |id: &&str| !id.starts_with("second_");
+    let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
     let mixing = [
         "pull", "pull@pressure", "pull@speed", "over_paint", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
     ];
@@ -243,9 +244,9 @@ fn unsaved_changes_paint_the_same_on_the_recipe() {
         };
         let mut wrong = Vec::new();
         for round in 0..80 {
-            let ids = if round % 2 == 0 { &ids[..] } else { &mixing };
-            let mut settings = || -> Vec<_> { (0..3).map(|_| (ids[pick(ids.len())], [0.0, 1.0, 0.3, 2.0, 5.0][pick(5)])).collect() };
-            let (saved, changed) = (settings(), settings());
+            let [saved_ids, unsaved_ids] = if round % 2 == 0 { [&saved_ids[..], &unsaved_ids] } else { [&mixing[..]; 2] };
+            let mut settings = |ids: &[&'static str]| -> Vec<_> { (0..3).map(|_| (ids[pick(ids.len())], [0.0, 1.0, 0.3, 2.0, 5.0][pick(5)])).collect() };
+            let (saved, changed) = (settings(saved_ids), settings(unsaved_ids));
             let own: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();
             let mut tools = unsaved(own_brush(base, json!({"settings": own})), &changed);
             let Ok(before) = beta(&tools) else { continue };
