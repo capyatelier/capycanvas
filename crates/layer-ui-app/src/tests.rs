@@ -14193,7 +14193,7 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     let area = node_bounds(&host, floating);
 
     let view = session.state().brush_settings.clone().unwrap();
-    let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
+    let section = view.sections.iter().position(|group| group.section == layer_ui::BrushSettingsSection::Color).expect("Color");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 10 * ms);
     assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + fast / 2), area), "the sections cross-fade");
     assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + standard), area), "the cross-fade outlasts 150 ms");
