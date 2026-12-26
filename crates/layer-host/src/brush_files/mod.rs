@@ -15,7 +15,7 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
 use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{self, Original, Recipe, Source, built_in_picture_name, table::SOURCE_IMAGES};
-use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
+use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
 use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
@@ -338,7 +338,7 @@ pub(super) fn store_square_tip_asset(
 }
 
 pub(super) fn store_tip_asset(
-    w: u32, h: u32, pixels: &[u8],
+    w: u32, h: u32, pixels: &[u8], max_side: u32,
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
     budget: &mut BrushJobBudget,
 ) -> Result<(String, bool), BrushImportRefusal> {
@@ -346,8 +346,8 @@ pub(super) fn store_tip_asset(
         return Err(BrushImportRefusal::InvalidImage);
     }
     let max_dim = w.max(h);
-    let downsampled = max_dim > MAX_TIP_SIDE;
-    let side = max_dim.clamp(1, MAX_TIP_SIDE);
+    let downsampled = max_dim > max_side;
+    let side = max_dim.min(max_side);
     let scale = f64::from(side) / f64::from(max_dim);
     let sw = (f64::from(w) * scale).round().clamp(1.0, f64::from(side)) as u32;
     let sh = (f64::from(h) * scale).round().clamp(1.0, f64::from(side)) as u32;

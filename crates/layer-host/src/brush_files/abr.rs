@@ -8,7 +8,7 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::paper::paper_id_from_asset;
 use layer_core::recipe::{Effect, How, Input, Join, Recipe, Rule, When, beside};
-use layer_core::tip_masks::{decode_tip_png, encode_tip_png, tip_id_from_asset};
+use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, decode_tip_png, encode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
     BrushTip, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
@@ -299,7 +299,7 @@ fn sampled_tip(
 ) -> Result<(String, bool), BrushImportRefusal> {
     let key = (sample.id.clone(), flip_x, flip_y);
     if let Some(hit) = cache.get(&key) { return Ok(hit.clone()); }
-    let stored = store_tip_asset(sample.width, sample.height, &sample_to_u8(sample, flip_x, flip_y), assets, budget)?;
+    let stored = store_tip_asset(sample.width, sample.height, &sample_to_u8(sample, flip_x, flip_y), MAX_STORED_TIP_SIDE, assets, budget)?;
     cache.insert(key, stored.clone());
     Ok(stored)
 }
@@ -508,7 +508,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
                 LegacyTip::Sampled(sample) => {
                     let pixels = sample_to_u8(sample, false, false);
-                    let (asset, ds) = store_tip_asset(sample.width, sample.height, &pixels, &mut assets, budget)?;
+                    let (asset, ds) = store_tip_asset(sample.width, sample.height, &pixels, MAX_STORED_TIP_SIDE, &mut assets, budget)?;
                     any_downsampled |= ds;
                     settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
                     settings.insert("anti_aliasing".into(), if lb.anti_alias { 1.0 } else { 0.0 });
@@ -811,7 +811,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if used_samples.contains(sample.id.as_str()) { continue; }
             check_cancelled(cancelled)?;
             let pixels = sample_to_u8(sample, false, false);
-            let (asset, ds) = store_tip_asset(sample.width, sample.height, &pixels, &mut assets, budget)?;
+            let (asset, ds) = store_tip_asset(sample.width, sample.height, &pixels, MAX_STORED_TIP_SIDE, &mut assets, budget)?;
             any_downsampled |= ds;
             let mut settings = stamp_brush_base();
             settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));

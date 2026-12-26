@@ -103,8 +103,8 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert_eq!(tpx[4 + 1], 255);
     assert_eq!(tpx[0], 0);
 
-    let big_w = 600u32;
-    let big_h = 300u32;
+    let big_w = 1200u32;
+    let big_h = 600u32;
     let big_sample = AbrSample { id: "big-tip".into(), width: big_w, height: big_h, depth: 8, data: vec![240; (big_w * big_h) as usize] };
     let pat = PsdPattern {
         mode: 3, width: 16, height: 8, name: "Canvas".into(), id: "pat-canvas".into(), palette: None, depth: 8,
@@ -156,7 +156,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert_eq!(b0.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
     let SavedBrushTip::Image { asset: big_tip_asset } = b0.tip.as_ref().unwrap() else { panic!() };
     let (dw, dh, _) = decode_tip_png(&parsed.assets[&(BrushAssetKind::Tip, tip_id_from_asset(big_tip_asset).unwrap().into())]).unwrap();
-    assert_eq!((dw, dh), (512, 512));
+    assert_eq!((dw, dh), (1024, 1024));
     let SavedBrushTexture::Image { asset: tex_asset } = b0.texture.as_ref().unwrap() else { panic!() };
     let tex_img = stored_paper(layer_core::paper::paper_id_from_asset(tex_asset).unwrap(), &parsed.assets[&(BrushAssetKind::Texture, layer_core::paper::paper_id_from_asset(tex_asset).unwrap().into())]).unwrap();
     assert_eq!(tex_img.extent, [16, 8]);
@@ -166,6 +166,130 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTextures { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrUnsupportedDynamics), "a scatter driven by an unsupported control must say so");
     assert_eq!(parsed.manifest.brushes[1].settings.get("scatter_across"), Some(&0.1));
+}
+
+#[test]
+fn imported_tips_keep_up_to_1024_px_and_cap_brushes_with_more_than_four_tips() {
+    let cancel = AtomicBool::new(false);
+    let comb = |side: u32| -> Vec<u8> {
+        (0..side as usize).flat_map(|_| (0..side as usize).map(|x| if x % 2 == 0 { 255 } else { 0 })).collect()
+    };
+    let sut_pattern = |names: &[&str]| {
+        names.iter().fold(vec![0u8; 6], |blob, name| [blob, utf16le(&format!("0:data:{name}")), vec![0, 0]].concat())
+    };
+    let sut_material = |side: u32, ink: &[u8]| {
+        let paper: Vec<u8> = ink.iter().map(|v| 255 - v).collect();
+        if side <= 1024 {
+            layer_core::tip_masks::encode_tip_png(side, side, &paper).unwrap()
+        } else {
+            lossless_png([side, side], SourceChannels::Gray, SampleDepth::U8, &paper).unwrap()
+        }
+    };
+    let read_tip = |read: &ReadBrushArchive, asset: &str| {
+        let id = tip_id_from_asset(asset).unwrap();
+        decode_tip_png(&read.assets[&(BrushAssetKind::Tip, id.into())]).unwrap()
+    };
+
+    for side in [511u32, 512, 513, 1024, 2048] {
+        let expected_side = side.min(1024);
+        let expect_note = side > 1024;
+        let pixels = comb(side);
+
+        let sample = AbrSample { id: "comb".into(), width: side, height: side, depth: 8, data: pixels.clone() };
+        let preset = Descriptor::new("brushPreset")
+            .with("Nm  ", txt("Comb"))
+            .with("Brsh", Value::Descriptor(
+                Descriptor::new("sampledBrush")
+                    .with("Dmtr", unit_f(b"#Pxl", f64::from(side)))
+                    .with("sampledData", txt("comb")),
+            ));
+        let abr = write_v6_folders(2, &[sample], &[], &[preset], &[vec![]], true).unwrap();
+        let parsed = read_abr(&abr, "comb.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        let SavedBrushTip::Image { asset } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let (w, h, got) = read_tip(&parsed, asset);
+        assert_eq!((w, h), (expected_side, expected_side), "abr {side}");
+        assert_eq!(parsed.notes.contains(&BrushImportNote::TipsScaledDown), expect_note, "abr {side}");
+        if !expect_note {
+            assert_eq!(got, pixels, "abr {side} must keep 1-pixel comb lines");
+        }
+
+        let png = sut_material(side, &pixels);
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Comb".into()), SqlValue::Int(1)]]),
+            (
+                "Variant",
+                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+                vec![vec![SqlValue::Int(1), SqlValue::Real(f64::from(side)), SqlValue::Int(1), SqlValue::Blob(sut_pattern(&["comb"]))]],
+            ),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:comb".into()), SqlValue::Blob(png)]]),
+        ]);
+        let parsed = read_sut(&db, "comb.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        let SavedBrushTip::Image { asset } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let (w, h, got) = read_tip(&parsed, asset);
+        assert_eq!((w, h), (expected_side, expected_side), "sut {side}");
+        assert_eq!(parsed.notes.contains(&BrushImportNote::TipsScaledDown), expect_note, "sut {side}");
+        if !expect_note {
+            assert_eq!(got, pixels, "sut {side} must keep 1-pixel comb lines");
+        }
+    }
+
+    let comb_1024 = comb(1024);
+    let comb_513 = comb(513);
+    let mat_specs = [("t0", 1024u32), ("t1", 513), ("t2", 513), ("t3", 513), ("t4", 513)];
+    let mat_names = ["t0", "t1", "t2", "t3", "t4"];
+    let materials: Vec<Vec<SqlValue>> = mat_specs.iter().enumerate().map(|(i, &(name, side))| {
+        let mut ink = if side == 1024 { comb_1024.clone() } else { comb_513.clone() };
+        ink[0] = (i as u8).saturating_mul(40);
+        vec![SqlValue::Text(format!("0:data:{name}")), SqlValue::Blob(sut_material(side, &ink))]
+    }).collect();
+
+    let four_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Four".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Blob(sut_pattern(&mat_names[..4]))]],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", materials[..4].to_vec()),
+    ]);
+    let four = read_sut(&four_db, "four.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert!(!four.notes.contains(&BrushImportNote::TipsScaledDown));
+    let SavedBrushTip::Images { assets, .. } = four.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+    assert_eq!(assets.len(), 4);
+    for (idx, (asset, &(_, side))) in assets.iter().zip(&mat_specs[..4]).enumerate() {
+        let (w, h, got) = read_tip(&four, asset);
+        assert_eq!((w, h), (side, side));
+        let expected = if side == 1024 { &comb_1024 } else { &comb_513 };
+        assert_eq!(&got[1..side as usize], &expected[1..side as usize], "tip {idx} keeps 1-pixel lines");
+    }
+
+    let mixed_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![
+            vec![SqlValue::Text("One".into()), SqlValue::Int(1)],
+            vec![SqlValue::Text("Five".into()), SqlValue::Int(2)],
+        ]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Blob(sut_pattern(&["t0"]))],
+                vec![SqlValue::Int(2), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Blob(sut_pattern(&mat_names))],
+            ],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", materials),
+    ]);
+    let mixed = read_sut(&mixed_db, "five.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert!(mixed.notes.contains(&BrushImportNote::TipsScaledDown));
+    let SavedBrushTip::Image { asset: single_asset } = mixed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+    let (sw, sh, single_px) = read_tip(&mixed, single_asset);
+    assert_eq!((sw, sh), (1024, 1024));
+    assert_eq!(&single_px[1..1024], &comb_1024[1..1024]);
+    let SavedBrushTip::Images { assets: five_assets, .. } = mixed.manifest.brushes[1].tip.as_ref().unwrap() else { panic!() };
+    assert_eq!(five_assets.len(), 5);
+    for asset in five_assets {
+        let (w, h, _) = read_tip(&mixed, asset);
+        assert_eq!((w, h), (512, 512));
+    }
 }
 
 fn photoshop_round(name: &str) -> Descriptor {
@@ -1089,9 +1213,9 @@ fn clip_studio_materials_are_found_behind_many_metadata_rows() {
 #[test]
 fn clip_studio_materials_wider_than_a_texture_still_become_full_detail_tips() {
     let (side, mask, preview) = imported_tip(&sut_with_material(&clip_material_layer(4400, 8, 8, 0), false), &mut BrushJobBudget::for_process());
-    assert_eq!(side, 512);
+    assert_eq!(side, 1024);
     assert!(!preview);
-    assert!(mask[255 * 512 + 10] > 0 && mask[255 * 512 + 500] > 0, "the thin line spans the reduced tip");
+    assert!(mask[511 * 1024 + 10] > 0 && mask[511 * 1024 + 1010] > 0, "the thin line spans the reduced tip");
 }
 
 #[test]

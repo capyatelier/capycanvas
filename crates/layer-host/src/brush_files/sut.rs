@@ -9,6 +9,7 @@ use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
+use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, MAX_TIP_SIDE};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode, WetTransparency,
@@ -40,6 +41,7 @@ const C2F_MAGIC: [u8; 8] = [0x89, b'C', b'2', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
 const MATERIAL_SCRATCH: u64 = 1 << 20;
 const PALE_INK_RATIO: u64 = 50;
 const RIBBON_BAR: (u32, u32) = (32, 256);
+const LARGE_TIP_COUNT_LIMIT: usize = 4;
 const RIBBON_SPACING: f32 = 0.02;
 const SHORTEST_STRIP: f64 = 0.25;
 const STRAIGHT_RESPONSE: [(f32, f32); 2] = [(0.0, 0.0), (1.0, 1.0)];
@@ -630,7 +632,7 @@ pub fn read_sut(
     let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
-    let mut tip_cache: HashMap<String, Option<(String, bool, f32)>> = HashMap::new();
+    let mut tip_cache: HashMap<String, Option<(String, bool, bool, f32)>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
     let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, false, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
@@ -750,7 +752,7 @@ pub fn read_sut(
             }
             if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
                 let strip = store_texture_asset(along, across, &ink, &mut assets, budget)?;
-                let (bar, _) = store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], &mut assets, budget)?;
+                let (bar, _) = store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], MAX_STORED_TIP_SIDE, &mut assets, budget)?;
                 ribbon = Some((bar, strip, along as f32 / across as f32));
             }
         }
@@ -758,20 +760,21 @@ pub fn read_sut(
         let tip = if let Some((bar, ..)) = &ribbon {
             SavedBrushTip::Image { asset: bar.clone() }
         } else {
+            let tip_cap = if keys.len() > LARGE_TIP_COUNT_LIMIT { MAX_TIP_SIDE } else { MAX_STORED_TIP_SIDE };
             let (mut tip_assets, mut ink_sum) = (Vec::new(), 0.0);
             for key in &keys {
-                let hit = lookup_cached(&mut tip_cache, &format!("{turned} {key}"), || -> Result<_, BrushImportRefusal> {
+                let hit = lookup_cached(&mut tip_cache, &format!("{turned} {tip_cap} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
                     let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
                     check_cancelled(cancelled)?;
                     let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
                     let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
-                    let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
-                    any_downsampled |= ds;
-                    Ok(Some((asset, is_thumb, mean_ink(&pixels))))
+                    let (asset, ds) = store_tip_asset(w, h, &pixels, tip_cap, &mut assets, budget)?;
+                    Ok(Some((asset, is_thumb, ds, mean_ink(&pixels))))
                 })?;
-                if let Some((asset, is_thumb, ink)) = hit {
+                if let Some((asset, is_thumb, ds, ink)) = hit {
                     any_thumb_tip |= *is_thumb;
+                    any_downsampled |= *ds;
                     tip_assets.push(asset.clone());
                     ink_sum += ink;
                 } else {

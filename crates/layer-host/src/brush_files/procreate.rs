@@ -13,6 +13,7 @@ use layer_core::package::archive::LooseZip;
 use layer_core::paper::{DEFAULT_PAPER, paper_asset_id};
 use layer_core::recipe::table::MainOnly;
 use layer_core::recipe::{Join, Original, Recipe, beside};
+use layer_core::tip_masks::MAX_STORED_TIP_SIDE;
 use layer_core::{
     AlphaCutoffMode, AmplitudeLaw, AngleLaw, BRISTLE_LINES_TIP_ASSET, BrushAccumulation,
     BrushBlendMode, BrushOptions, CountLaw, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
@@ -484,7 +485,7 @@ fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> 
             lum.push(v);
         }
     }
-    let side = if w.max(h) > 256 { w.max(h).next_power_of_two().min(1024) } else { 256 };
+    let side = if w.max(h) > 256 { w.max(h).next_power_of_two().min(MAX_STORED_TIP_SIDE) } else { 256 };
     let (n, wu, hu) = (side as usize, w as usize, h as usize);
     let finish = |v: f32| {
         let v = if invert { 255.0 - v } else { v };
