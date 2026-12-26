@@ -1543,6 +1543,11 @@ impl BrushWetMix {
         self.transparency == WetTransparency::Fill
             && (self.driven || self.charge > 0.0 && (self.dilution < 1.0 || self.wetness_jitter > 0.0))
     }
+
+    pub fn blends_at_stroke(&self, blend_mode: BrushBlendMode) -> bool {
+        !matches!(blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind)
+            && self.transparency != WetTransparency::Smear
+    }
 }
 
 impl Default for BrushWetMix {
@@ -2010,6 +2015,10 @@ impl BrushSnapshot {
 
     pub fn mixes_stamp_paint(&self) -> bool {
         self.is_stamp() && self.wet_mix.is_active()
+    }
+
+    pub fn blends_wet_at_stroke(&self) -> bool {
+        self.mixes_stamp_paint() && self.wet_mix.blends_at_stroke(self.rendering.blend_mode)
     }
 
     pub fn random_tip_turn(&self) -> f32 {

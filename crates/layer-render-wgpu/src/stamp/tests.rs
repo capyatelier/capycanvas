@@ -16959,3 +16959,160 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
     }
     assert!(saw_empty && saw_filled, "unequally scaled rotated wet strip must span both empty and filled zones");
 }
+
+#[test]
+fn blended_wet_stroke_mixes_alone_and_blends_once_over_the_layer() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace, WetTransparency};
+
+    let extent = [128u32, 64u32];
+    let wet_style = |blend: BrushBlendMode, dilution: f32, pull: f32, transparency: WetTransparency| {
+        let mut brush = wet_test_brush(
+            BrushWetMix { dilution, pull, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::LinearRgb, transparency, ..Default::default() },
+            BrushAccumulation::Flow,
+        );
+        (brush.diameter, brush.flow, brush.opacity, brush.rendering.blend_mode) = (32.0, 0.8, 1.0, blend);
+        DabStyle::for_brush(&brush, StrokeTool::Brush)
+    };
+    let dab = |x: f32, r: f32, color: [f32; 4], flow: f32, dilution: f32, pull: f32, dist: f32| Dab {
+        dilution, contact: [1.0, 0.0, dist, 1.0], material: [0.0, pull, 1.0, 0.0], ..make_dab([x, 32.0], r, color, flow, 1.0)
+    };
+    let max_diff = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        a.iter().zip(b).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0_f32, f32::max)
+    };
+
+    let paint = [0.5_f32, 0.5, 0.5, 1.0];
+    let flat_base = [0.6_f32, 0.7, 0.5, 1.0];
+    let flat_dab = make_dab([64.0, 32.0], 96.0, flat_base, 1.0, 1.0);
+    let dabs: Vec<Dab> = (0..24).map(|i| dab(28.0 + i as f32 * 3.0, 16.0, paint, 0.8, 0.5, 0.7, i as f32 * 0.1)).collect();
+    let mult_style = wet_style(BrushBlendMode::Multiply, 0.5, 0.7, WetTransparency::Fill);
+
+    let clear = make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 0.0, 1.0], 0.0, 1.0);
+    let empty_normal = wet_stamp_over_base(clear, wet_style(BrushBlendMode::Normal, 0.5, 0.7, WetTransparency::Fill), &dabs);
+    let empty_mult = wet_stamp_over_base(clear, mult_style.clone(), &dabs);
+    assert!(max_diff(&empty_normal, &empty_mult) < 1e-4, "empty-layer Multiply must match Normal");
+
+    let flat_px = wet_stamp_over_base(flat_dab, mult_style.clone(), &dabs);
+    let mut darkened = false;
+    for y in 24..40u32 {
+        for x in 28..96u32 {
+            let p = pixel_at(&flat_px, extent[0], x, y);
+            for c in 0..3 {
+                assert!(p[c] >= flat_base[c] * paint[c] - 3e-3, "({x},{y}) ch {c} below base*paint: {p:?}");
+                darkened |= p[c] < flat_base[c] - 0.05;
+            }
+        }
+    }
+    assert!(darkened, "overlapping Multiply stamps must darken flat colored base");
+
+    let (one_base, one_paint, one_flow) = ([0.8_f32, 0.6, 0.4, 1.0], [0.2_f32, 0.5, 0.8, 1.0], 0.6_f32);
+    let mut one_style = wet_style(BrushBlendMode::Multiply, 0.0, 0.0, WetTransparency::Fill);
+    one_style.wet_mix.charge_depletion = 0.1;
+    let one_dab = dab(64.0, 20.0, one_paint, one_flow, 0.0, 0.0, 0.0);
+    let one_ground = make_dab([64.0, 32.0], 96.0, one_base, 1.0, 1.0);
+    let wet_c = pixel_at(&wet_stamp_over_base(one_ground, one_style, &[one_dab]), extent[0], 64, 32);
+    let dry_c = pixel_at(&wet_stamp_over_base(one_ground, stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Multiply), &[one_dab]), extent[0], 64, 32);
+    for c in 0..3 {
+        let exp = one_base[c] * (1.0 - one_flow) + one_base[c] * one_paint[c] * one_flow;
+        assert!((wet_c[c] - exp).abs() < 3e-3 && (wet_c[c] - dry_c[c]).abs() < 3e-3, "single stamp ch {c}: {wet_c:?} vs {dry_c:?}");
+    }
+
+    for (depth, space) in [
+        (SampleDepth::U8, BlendSpace::Linear),
+        (SampleDepth::U8, BlendSpace::Perceptual),
+        (SampleDepth::F32, BlendSpace::Linear),
+        (SampleDepth::F32, BlendSpace::Perceptual),
+    ] {
+        let color = DocumentColor { space: RgbSpace::Srgb, depth };
+        let mut doc = doc_with_color(extent, color);
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = space;
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let base_st = stamp_style(BrushAccumulation::Flow, 1.0, space, BrushBlendMode::Normal);
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true, blend_space: space, dabs: &[flat_dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, base_st, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let st = DabStyle { blend_space: space, ..mult_style.clone() };
+        submit_ready(&mut r, FramePacket {
+            blend_space: space, dabs: &dabs,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, st.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        let live = canonical_pixels(&mut r);
+        submit_settled(&mut r, FramePacket {
+            blend_space: space, dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, st, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let merged = canonical_pixels(&mut r);
+        assert!(max_diff(&live, &merged) < 2e-3, "live vs merged ({depth:?},{space:?})");
+        let center = pixel_at(&merged, extent[0], 64, 32);
+        for c in 0..3 {
+            let floor = if space == BlendSpace::Perceptual {
+                RgbSpace::Srgb.decode(RgbSpace::Srgb.encode(f64::from(flat_base[c])) * RgbSpace::Srgb.encode(f64::from(paint[c]))) as f32
+            } else { flat_base[c] * paint[c] };
+            assert!(center[c] >= floor - 5e-3 && center[c] < flat_base[c] - 0.05, "({depth:?},{space:?}) ch {c}: {center:?} floor {floor}");
+        }
+    }
+
+    let right = [[64.0, 0.0], [128.0, 0.0], [128.0, 64.0], [64.0, 64.0]].map(|[x, y]| Point { x, y });
+    let sel_px = wet_stamp_over_base(flat_dab, DabStyle { selection: Some(Arc::new(Selection::polygon(right.to_vec()).unwrap())), ..mult_style.clone() }, &dabs);
+    let (sl, sr) = (pixel_at(&sel_px, extent[0], 44, 32), pixel_at(&sel_px, extent[0], 80, 32));
+    assert!((0..3).all(|c| (sl[c] - flat_base[c]).abs() < 3e-3) && sr[0] < flat_base[0] - 0.05, "selection: {sl:?} / {sr:?}");
+
+    let sym_dabs: Vec<Dab> = (0..10).flat_map(|i| {
+        let a = dab(24.0 + i as f32 * 2.5, 12.0, paint, 0.8, 0.5, 0.7, i as f32 * 0.1);
+        [a, Dab { center: Point { x: 128.0 - a.center.x, y: 32.0 }, ..a }]
+    }).collect();
+    let sym_st = DabStyle {
+        symmetry: Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry { center: Point { x: 64.0, y: 32.0 }, axis: Point { x: 0.0, y: 1.0 }, mode: layer_core::SymmetryMode::Mirror, sections: 2 },
+            placed: true,
+        }),
+        ..mult_style.clone()
+    };
+    let sym_px = wet_stamp_over_base(flat_dab, sym_st, &sym_dabs);
+    let (yl, yr) = (pixel_at(&sym_px, extent[0], 34, 32), pixel_at(&sym_px, extent[0], 93, 32));
+    assert!((0..4).all(|c| (yl[c] - yr[c]).abs() < 5e-3) && yl[0] < flat_base[0] - 0.05 && yl[0] >= flat_base[0] * paint[0] - 3e-3, "symmetry: {yl:?} / {yr:?}");
+
+    let half_base = rgba8_source(extent, |x, _| if x < 64 { [180, 180, 180, 255] } else { [0, 0, 0, 0] });
+    for (label, alpha_locked, transparency) in [("alpha_locked", true, WetTransparency::Fill), ("wet_keep", false, WetTransparency::Keep)] {
+        let mut doc = paint_document(extent, label);
+        paint_mut(&mut doc).base = Some(PaintBase::new(half_base.clone().into()));
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let st = DabStyle { alpha_locked, ..wet_style(BrushBlendMode::Multiply, 0.5, 0.7, transparency) };
+        submit_settled(&mut r, FramePacket {
+            reset_layers: true, dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, st, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let px = canonical_pixels(&mut r);
+        let (filled, empty) = (pixel_at(&px, extent[0], 44, 32), pixel_at(&px, extent[0], 84, 32));
+        assert!(filled[3] > 0.99 && filled[0] < 0.42 && filled[0] > 0.20 && empty[3] < 1e-4, "{label}: {filled:?} / {empty:?}");
+    }
+
+    let mut mdoc = paint_document(extent, "wet-mult-mask");
+    paint_mut(&mut mdoc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [180, 180, 180, 255]).into()));
+    let mut mask = reveal_all(extent, [0; 2]);
+    mask.source.default_coverage = 0.0;
+    set_mask(&mut mdoc, mask);
+    let (tid, mtid) = (target(&mdoc), SourceTarget::Coverage(mask_snapshot(&mdoc).target));
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true, dabs: &[make_dab([32.0, 32.0], 24.0, [1.0; 4], 1.0, 1.0)],
+        dab_batches: &[make_batch(mtid, 1, DabBatchKind::Persistent, true, true, 0, 1, stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), extent)],
+        ..packet(mdoc.scene(), extent)
+    });
+    submit_settled(&mut r, FramePacket {
+        dabs: &dabs,
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, mult_style, extent)],
+        ..packet(mdoc.scene(), extent)
+    });
+    let mpx = canonical_pixels(&mut r);
+    let (shown, hidden) = (pixel_at(&mpx, extent[0], 36, 32), pixel_at(&mpx, extent[0], 84, 32));
+    assert!(shown[3] > 0.99 && shown[0] < 0.42 && shown[0] > 0.20 && hidden[3] < 1e-4, "layer mask: {shown:?} / {hidden:?}");
+}

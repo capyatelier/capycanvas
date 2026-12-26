@@ -3686,3 +3686,67 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
         assert!(tile_max_diff(&whole_tiles, &recovered_tiles) <= 1, "wet={wet} pt={paper_tooth}: recovered prefix replay drifted");
     }
 }
+
+#[test]
+fn live_edit_wet_multiply_new_strength_matches_fresh_stroke() {
+    use layer_core::{BrushBlendMode, BrushWetMix, ColorMixSpace};
+
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    let mut initial = dry_brush(48.0, 1.0, 1.0);
+    initial.color_rgba_linear = [0.2, 0.45, 0.85, 1.0];
+    initial.flow = 0.8;
+    initial.spacing = 0.15;
+    initial.rendering.accumulation = BrushAccumulation::Flow;
+    initial.rendering.blend_mode = BrushBlendMode::Multiply;
+    initial.wet_mix = BrushWetMix {
+        dilution: 0.5,
+        pull: 0.7,
+        attack: 1.0,
+        charge: 1.0,
+        mix_space: ColorMixSpace::LinearRgb,
+        ..Default::default()
+    };
+    let mut edited = initial.clone();
+    edited.opacity = 0.4;
+
+    let points = [[180.0, 210.0], [260.0, 220.0], [340.0, 235.0], [420.0, 255.0]];
+
+    let (mut p_edit, mut e_edit) = make_engine(base_doc.clone());
+    set_brush_with_contact(&mut e_edit, initial.clone(), 77);
+    push_captured_stroke(&mut p_edit, &mut e_edit, 100, &points);
+    let now = drive_until_settled(&mut e_edit, 5_000_000_000);
+    assert_eq!(
+        e_edit.preview_last_stroke(1, LiveBrushEdit::replace(edited.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    let now = drive_until_settled(&mut e_edit, now);
+    let preview_px = crate::test_support::canonical_pixels(e_edit.backend_mut());
+    assert_eq!(
+        e_edit.settle_last_stroke(LiveBrushEdit::replace(edited.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut e_edit, now);
+    let settled_px = crate::test_support::canonical_pixels(e_edit.backend_mut());
+    let edited_tiles = settled_tiles(&e_edit, target);
+
+    let (mut p_fresh, mut e_fresh) = make_engine(base_doc);
+    set_brush_with_contact(&mut e_fresh, edited, 77);
+    push_captured_stroke(&mut p_fresh, &mut e_fresh, 100, &points);
+    let _ = drive_until_settled(&mut e_fresh, 5_000_000_000);
+    let fresh_tiles = settled_tiles(&e_fresh, target);
+
+    assert_tiles_eq(
+        &edited_tiles,
+        &fresh_tiles,
+        "live-edited wet Multiply stroke at new Strength",
+    );
+    let prev_diff = preview_px
+        .iter()
+        .zip(&settled_px)
+        .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        prev_diff <= 0.01,
+        "live-edit preview vs settled wet Multiply mismatch: {prev_diff}"
+    );
+}

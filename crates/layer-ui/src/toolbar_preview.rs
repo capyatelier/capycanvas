@@ -429,7 +429,7 @@ pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
 
 pub(crate) fn pad_mixes_paint(tool: Tool, brush: &BrushSnapshot, preview: &crate::BrushPreview) -> bool {
     let wet_preview = brush.options.as_deref().and_then(|o| o.preview).map_or(preview.wet_mix, |p| p.wet_mix);
-    wet_preview && brush.mixes_stamp_paint() && !shape_only(tool, brush)
+    wet_preview && brush.mixes_stamp_paint() && !brush.blends_wet_at_stroke() && !shape_only(tool, brush)
 }
 
 const TAPER_PREVIEW_DIAMETER: f32 = 16.;
@@ -623,7 +623,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Taper => (1., [(STAMP_ROWS as f32 * TAPER_STAMP[0] / TAPER_STAMP[1] / 4.).round() as u32 * 4, STAMP_ROWS]),
             StampPurpose::Swatch(_) | StampPurpose::Pad => (1., swatch_frame.1),
         };
-        let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.mixes_stamp_paint());
+        let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.mixes_stamp_paint() && !brush.blends_wet_at_stroke());
         Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
     }
 

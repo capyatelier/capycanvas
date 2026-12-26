@@ -255,6 +255,16 @@ fn add_coat(under: vec4<f32>, laid: f32, wanted: f32, mode_flags: u32) -> vec4<f
     return mix(under, paint, clamp((wanted - laid) / max(1.0 - laid, 1e-5), 0.0, 1.0));
 }
 
+fn wet_blend_encoded(base: vec4<f32>, work: vec4<f32>, blend_t: f32, mode_flags: u32) -> vec4<f32> {
+    let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
+    let dst = select(base, working_encode(base), perceptual);
+    let src = select(work * blend_t, working_encode(work * blend_t), perceptual);
+    if blend_mode(params.flags.x) == 29u {
+        return min(dst, src + dst * (1.0 - src.a));
+    }
+    return blend_layer(src, dst, params.flags.x, (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u);
+}
+
 fn ordered_blend_composite(src: vec4<f32>, dst: vec4<f32>, code: u32, gamma: bool) -> vec4<f32> {
     let mode = blend_mode(code);
     if mode == 30u { return dst + src * (1.0 - dst.a); }
@@ -480,6 +490,10 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
             }
             *touched = true;
             var out_lin = mix(base, work, blend_t);
+            if blend_mode(params.flags.x) != 0u && !is_behind {
+                let out_b = wet_blend_encoded(base, work, blend_t, mode_flags);
+                out_lin = select(out_b, working_decode(out_b), (mode_flags & RESOLVE_PERCEPTUAL) != 0u);
+            }
             if RESOLVE_WET_EDGE {
                 if edged && out_lin.a > 1e-6 {
                     out_lin = vec4<f32>(ring_color(out_lin.rgb / out_lin.a, ring * shown * selected) * out_lin.a, out_lin.a);
@@ -621,6 +635,9 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
                 let base_b = select(base, working_encode(base), perceptual);
                 let work_b = select(work, working_encode(work), perceptual);
                 var main_b = mix(base_b, work_b, blend_t);
+                if blend_mode(params.flags.x) != 0u && !is_behind {
+                    main_b = wet_blend_encoded(base, work, blend_t, mode_flags);
+                }
                 if RESOLVE_WET_EDGE {
                     if ordered && burn_w > 0.0 {
                         main_b = apply_burnt_edge(main_b, base_b, edge_code, burn_w);
@@ -631,6 +648,10 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
                 out_lin = select(out_b, working_decode(out_b), perceptual);
             } else {
                 out_lin = mix(base, work, blend_t);
+                if blend_mode(params.flags.x) != 0u && !is_behind {
+                    let out_b = wet_blend_encoded(base, work, blend_t, mode_flags);
+                    out_lin = select(out_b, working_decode(out_b), perceptual);
+                }
                 if RESOLVE_WET_EDGE {
                     if ordered && burn_w > 0.0 {
                         let burnt = apply_burnt_edge(

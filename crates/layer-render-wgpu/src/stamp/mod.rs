@@ -363,7 +363,8 @@ fn resolve_mode_flags(
             (style.alpha_locked
                 || (wet_mix
                     && style.wet_mix.transparency == layer_core::WetTransparency::Keep
-                    && second_field(style, is_mask).is_some()))
+                    && (second_field(style, is_mask).is_some()
+                        || style.wet_mix.blends_at_stroke(style.rendering.blend_mode))))
                 && !is_mask,
             RESOLVE_ALPHA_LOCKED,
         ),
@@ -2909,7 +2910,11 @@ impl StampEngine {
             ]
         };
 
-        let blend_code = resolve_blend_code(&stroke.style, doc_color);
+        let blend_code = if wet_mix && !stroke.style.wet_mix.blends_at_stroke(stroke.style.rendering.blend_mode) {
+            0
+        } else {
+            resolve_blend_code(&stroke.style, doc_color)
+        };
         let native_quant = native_quant_params(
             native_enabled,
             stroke.is_mask,
@@ -5042,11 +5047,7 @@ impl WgpuRasterizer {
         let mix_space = style.wet_mix.mix_space as u32;
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let is_behind = style.mode == DabMode::Paint && style.rendering.blend_mode == BrushBlendMode::Behind;
-        let blend_code = if style.mode == DabMode::Paint
-            && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind)
-        {
-            resolve_blend_code(style, self.document_color)
-        } else if is_behind && style.blend_space == BlendSpace::Perceptual {
+        let blend_code = if is_behind && style.blend_space == BlendSpace::Perceptual {
             256
         } else {
             0
@@ -5056,7 +5057,11 @@ impl WgpuRasterizer {
         let s_align = limits.min_storage_buffer_offset_alignment;
         let rule = rule_code(style.rendering.accumulation);
         let no_aa_flag = u32::from(!style.rendering.anti_aliasing) << 9;
-        let transparency = (style.wet_mix.transparency as u32) << 8;
+        let transparency = if style.wet_mix.blends_at_stroke(style.rendering.blend_mode) {
+            0
+        } else {
+            (style.wet_mix.transparency as u32) << 8
+        };
 
         let arena_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).min(8 << 20);
         let mut cursor = 0usize;
@@ -5276,7 +5281,12 @@ impl WgpuRasterizer {
             }
         }
         let missing_coords: Vec<[u32; 2]> = missing_set.into_iter().collect();
-        let page_views = self.collect_seed_page_views(target, &missing_coords, &receipt)?;
+        let blended = style.wet_mix.blends_at_stroke(style.rendering.blend_mode);
+        let page_views = if blended {
+            IdMap::default()
+        } else {
+            self.collect_seed_page_views(target, &missing_coords, &receipt)?
+        };
         if !missing_coords.is_empty() {
             let (allocated, allocated_amounts) = if preview {
                 let Some(color) = self.stamp.try_alloc_preview_slots(&self.device, encoder, storage, missing_coords.len()) else {
@@ -5309,11 +5319,17 @@ impl WgpuRasterizer {
                     target_slots.insert(coord, slot);
                     fields[WET_AMOUNT].insert(coord, aslot);
                     clear_amounts.push([u32::MAX, aslot]);
-                    seeded_by_page.entry([coord[0] / 4, coord[1] / 4]).or_default().push([coord[0] % 4, coord[1] % 4, slot, 0]);
+                    if blended {
+                        clear_empty.push([u32::MAX, slot]);
+                    } else {
+                        seeded_by_page.entry([coord[0] / 4, coord[1] / 4]).or_default().push([coord[0] % 4, coord[1] % 4, slot, 0]);
+                    }
                 }
             }
             self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &clear_amounts);
-            self.dispatch_seed_color_slots(encoder, storage, preview, 0, &page_views, seeded_by_page, &mut clear_empty);
+            if !seeded_by_page.is_empty() {
+                self.dispatch_seed_color_slots(encoder, storage, preview, 0, &page_views, seeded_by_page, &mut clear_empty);
+            }
             if !clear_empty.is_empty() {
                 self.dispatch_slot_ops(encoder, storage, preview, &clear_empty);
             }

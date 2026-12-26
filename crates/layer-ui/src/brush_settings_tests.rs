@@ -790,6 +790,17 @@ fn a_wet_preview_strip_lays_the_switch_track_shade_and_follows_theme_switches() 
         let laid = pad_request(&mut s).colored_ground.expect("a ground under wet paint");
         assert!(laid.iter().zip(ground).all(|(a, b)| (a - b).abs() < 1e-6), "{theme:?}: {laid:?}");
     }
+    for (blend, transparency, wants_ground) in [
+        (layer_core::BrushBlendMode::Multiply, layer_core::WetTransparency::Fill, false),
+        (layer_core::BrushBlendMode::Behind, layer_core::WetTransparency::Fill, true),
+        (layer_core::BrushBlendMode::Multiply, layer_core::WetTransparency::Smear, true),
+    ] {
+        s.dispatch(UiAction::SetToolSetting { id: "blend_mode".into(), value: f32::from(blend as u8) }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "wet_transparency".into(), value: f32::from(transparency as u8) }).unwrap();
+        assert_eq!(pad_request(&mut s).colored_ground.is_some(), wants_ground, "{blend:?} {transparency:?}");
+        let view = s.state.brush_settings.as_ref().unwrap();
+        assert_eq!((view.pad_ground, view.pad_in_color), (wants_ground, wants_ground), "{blend:?} {transparency:?}");
+    }
 }
 
 #[test]

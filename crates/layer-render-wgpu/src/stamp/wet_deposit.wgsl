@@ -117,13 +117,6 @@ fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u
         }
         return state + s * (1.0 - state.a);
     }
-    if blend_mode(blend_code) != 0u && !smear {
-        let s = vec4<f32>(src.rgb * w, w);
-        if (blend_code & 256u) != 0u {
-            return working_decode(blend_composite(working_encode(s), working_encode(state), blend_code));
-        }
-        return blend_composite(s, state, blend_code);
-    }
     let a_next = mix(state.a, select(max(state.a, src.a), src.a, smear), clamp(w_eff, 0.0, 1.0));
     if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
     let t_mix = clamp(w / max(a_next, 1e-5), 0.0, 1.0);

@@ -897,8 +897,6 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
         color.as_str(),
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
-        include_str!("../blend_codes.wgsl"),
-        include_str!("../blend_modes.wgsl"),
         if base & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         include_str!("tip.wgsl"),
     ];
