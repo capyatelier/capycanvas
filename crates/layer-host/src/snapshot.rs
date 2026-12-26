@@ -735,6 +735,7 @@ mod tests {
         assert_eq!(activating["brush_ready"],false);
         outgoing.session.cancel_document_park().unwrap();
         outgoing.replace_renderer(unprepared()).unwrap();
+        outgoing.startup.canvas_ready=true;
         let cancelled=decoded(outgoing.take_update_bytes().unwrap()).unwrap();
         assert_eq!(cancelled["canvas_notice"],"brush");
         assert_eq!(cancelled["brush_ready"],false);
