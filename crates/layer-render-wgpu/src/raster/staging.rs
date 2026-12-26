@@ -468,7 +468,7 @@ impl RestorePreflight {
         Self {key,commit,native:None,awaits_capture,targets,failure,consumed:false,starts:Vec::new(),transforms,preview:None,originals:None,growth:None,refused:None,wait:Default::default(),prefix:None,footprint:0}
     }
     fn complete(&self)->bool {self.failure.is_some() || self.targets.iter().flatten().all(TargetRestore::complete)}
-    fn waiting(&self)->bool {!self.complete() || self.failure.is_none() && self.refused.is_some()}
+    fn waiting(&self)->bool {!self.complete() || self.failure.is_none() && (self.refused.is_some() || matches!(self.key,Key::Originals {..}))}
     fn cursor(&self)->usize {self.targets.iter().flatten().map(|target|target.next).sum()}
 }
 fn rectangular_preview_pages<'a>(outputs:&'a [(SourceTarget,Output)],batch:&'a DabBatch,extent:[u32;2])->impl Iterator<Item=[u32;2]>+'a {

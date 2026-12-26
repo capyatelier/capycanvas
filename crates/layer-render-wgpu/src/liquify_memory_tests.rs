@@ -394,6 +394,8 @@ fn a_rebuilt_original_leaves_the_photo_page_it_decoded_to_the_next_admission() {
             ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * (0.5 + RADIUS * angle.cos()), view.height_px as f32 * (0.5 + RADIUS * angle.sin())], SampleFlags::PRIMARY) }).unwrap();
         for _ in 0..SAMPLE_FRAMES {
             canvas.frame(canvas.clock + FRAME_NS);
+            assert!(!canvas.engine.has_active_stroke() || canvas.engine.frame_demand() != layer_render::FrameDemand::Wait || !canvas.engine.backend().outstanding_terms().is_empty(),
+                "a stroke that waits names what it waits for: step {step}");
             let document = canvas.engine.document();
             let state = document.scene().paint(paint).and_then(|source| source.raster.liquify()).expect("the session keeps its field");
             let originals = state.field.as_any().downcast_ref::<Field>().unwrap().originals.lock().unwrap();
