@@ -509,7 +509,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_stamp(Target::Pull).main_only(MainOnly::Mixing)
             .needs(&[STAMP_PAINTS, Any(&[&[OnEngine(S | C | M)], &[Is("filter_kind", &["texture", "hue", "marbling", "painterly", "scatter"])]])]),
         number("over_paint", S, "-1 to 1", -1.0, 1.0, 0.0, Number(|b| &mut b.wet_mix.over_paint),
-            "How much new paint goes on where the canvas already has paint. Below 0 it is less than on clear canvas, and at -1 the brush only moves the paint there. Above 0 it is more, and at 1 it covers that paint completely.")
+            "Changes the share of new paint where the canvas already has paint. At 0 the share is the one `charge` and `dilution` give. Below 0 it moves toward no new paint, which it reaches at -1. Above 0 it moves toward only new paint, which it reaches at 1.")
             .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, FRESH_PAINT]),
         share("average_pickup", S | P, 0.0, Number(|b| &mut b.wet_mix.average), "Mixes the picked-up paint across the tip into one color.")
             .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES]),

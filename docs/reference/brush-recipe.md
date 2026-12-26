@@ -2,7 +2,7 @@
 
 [Technical documentation](../README.md)
 
-This format is not finished. It may change until Capy Canvas 1.2.0, and the app doesn't write it yet.
+This format is not finished. It may change until Capy Canvas 1.2.0.
 
 Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. The [JSON Schema](brush-recipe.schema.json) comes from the same table.
 
@@ -120,7 +120,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | `charge` | 0 to 1 = 0 to 100% | 1 | per stamp | `stamp`, `procreate` | How much of the color on the brush is new paint. The rest is what it picked up. At 0 the brush only moves paint that is already there. | a `tool` other than `eraser` |
 | `dilution` | 0 to 1 = 0 to 100% | 0 | per stamp | `stamp`, `procreate` | Thins the paint so it goes on more transparent. Over clear canvas thinned paint still covers more than less paint does. At 1 no new paint goes on, only what the brush picks up. | a `tool` other than `eraser`; `charge` above 0 |
 | `pull` | 0 to 1 = 0 to 100% | 0 | per stamp | `stamp`, `watercolor`, `blend`, `filter`, `procreate` | How much color the brush picks up from the canvas and drags along. | `engine` `watercolor` or `blend` or `filter` or a `tool` other than `eraser`; `engine` `stamp` or `watercolor` or `blend` or `filter_kind` `texture` or `hue` or `marbling` or `painterly` or `scatter` |
-| `over_paint` | -1 to 1 | 0 |  | `stamp` | How much new paint goes on where the canvas already has paint. Below 0 it is less than on clear canvas, and at -1 the brush only moves the paint there. Above 0 it is more, and at 1 it covers that paint completely. | a `tool` other than `eraser`; `charge` above 0 |
+| `over_paint` | -1 to 1 | 0 |  | `stamp` | Changes the share of new paint where the canvas already has paint. At 0 the share is the one `charge` and `dilution` give. Below 0 it moves toward no new paint, which it reaches at -1. Above 0 it moves toward only new paint, which it reaches at 1. | a `tool` other than `eraser`; `charge` above 0 |
 | `average_pickup` | 0 to 1 = 0 to 100% | 0 |  | `stamp`, `procreate` | Mixes the picked-up paint across the tip into one color. | a `tool` other than `eraser`; a brush that mixes paint |
 | `charge_depletion` | 0 to 1 = 0 to 100% | 0 |  | `stamp`, `ink`, `procreate` | How quickly the brush runs out of paint along the stroke. After a distance of `d` brush widths `exp(−Paint fade × d)` of it is left. | `engine` `ink` or a `tool` other than `eraser`; `engine` `ink` or `engine` `ink` or `blend` or `filter` or a brush that mixes paint; `engine` `ink` or `charge` above 0 |
 | `wetness_jitter` | 0 to 1 = 0 to 100% | 0 |  | `stamp`, `procreate` | Changes new paint and dilution together from stamp to stamp, by one random number. | a `tool` other than `eraser`; a brush that mixes paint; `charge` above 0 |
@@ -507,3 +507,10 @@ These stand in `procreate.curves`, with 2 to 4096 points `[pressure, result]` ea
 | `stamp_darkness_jitter` | Darkness variation. |
 | `stamp_secondary_jitter` | Second color variation. |
 | `pull` | Color pickup, when a rule changes it by pressure. |
+
+## Rules for later changes
+
+- All words of version 1 ship in one beta. After that beta a new word raises the recipe version, because an app that knows only version 1 would drop it on Update Default.
+- The defaults of version 1 are frozen. A file leaves out every value that equals its default, so tuning a new brush never changes them.
+- A backup lists changes to built-in brushes in `library`. An addition there that older apps would drop raises the pack version.
+- A changed built-in brush keeps only its changes and takes the rest from the built-in brush of the app that opens it. Built-in brushes that have shipped, their pictures and the named papers stay available.

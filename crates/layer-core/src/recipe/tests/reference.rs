@@ -4,6 +4,7 @@ use table::{
     CURVE_POINTS, CURVES, IMAGE_RULES, JOIN_STRENGTH, Kind, MainOnly, PART_RULES, PRESSURE_CURVE_POINTS, PROCREATE_RECIPE_BYTES, RECIPE_BYTES, Rules,
     SIZE_OFFSET, SIZE_RATIO, SOURCE_IMAGES, Setting, TIP_COLOR_STRENGTH, WEIGHT,
 };
+use std::collections::BTreeSet;
 
 fn code<'a>(ids: impl IntoIterator<Item = &'a str>) -> String { ids.into_iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ") }
 
@@ -68,7 +69,7 @@ fn plain(rows: &[Setting]) -> String {
 
 fn page() -> String {
     let mut out = format!(
-        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nThis format is not finished. It may change until Capy Canvas 1.2.0, and the app doesn't write it yet.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
+        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nThis format is not finished. It may change until Capy Canvas 1.2.0.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
         The [JSON Schema](brush-recipe.schema.json) comes from the same table.\n\n\
         - A recipe lists the settings that differ from the default. A default never changes.\n\
         - *Per stamp*: a rule can change the setting for each stamp. *Per print*: a rule of one tip image can change it too.\n\
@@ -117,8 +118,26 @@ fn page() -> String {
     out += "## Imported Procreate brushes\n\nThese stand in `procreate`.\n\n";
     for (group, rows) in table::PROCREATE { out += &format!("### {group}\n\n{}", plain(rows)); }
     out += &format!("### Pressure curves\n\nThese stand in `procreate.curves`, with 2 to {PRESSURE_CURVE_POINTS} points `[pressure, result]` each.\n\n");
-    out += table_of(&["ID", "What it shapes"], CURVES.iter().map(|curve| vec![format!("`{}`", curve.id), curve.shapes.into()])).trim_end();
-    out + "\n"
+    out += &table_of(&["ID", "What it shapes"], CURVES.iter().map(|curve| vec![format!("`{}`", curve.id), curve.shapes.into()]));
+    out + "## Rules for later changes\n\n\
+        - All words of version 1 ship in one beta. After that beta a new word raises the recipe version, because an app that knows only version 1 would drop it on Update Default.\n\
+        - The defaults of version 1 are frozen. A file leaves out every value that equals its default, so tuning a new brush never changes them.\n\
+        - A backup lists changes to built-in brushes in `library`. An addition there that older apps would drop raises the pack version.\n\
+        - A changed built-in brush keeps only its changes and takes the rest from the built-in brush of the app that opens it. \
+        Built-in brushes that have shipped, their pictures and the named papers stay available.\n"
+}
+
+#[test]
+fn the_defaults_of_version_1_are_frozen() {
+    let mut frozen = BTreeMap::<String, BTreeSet<String>>::new();
+    let others = [&SIZE_RATIO, &SIZE_OFFSET, &JOIN_STRENGTH, &TIP_COLOR_STRENGTH];
+    for setting in table::settings().chain(table::procreate_settings()).chain(others) {
+        frozen.entry(default(setting)).or_default().insert(setting.id.into());
+        let varied = engines(setting.engines).filter_map(|engine| Some((engine, setting.on(engine)?))).filter(|(_, own)| own.default != setting.default);
+        for (engine, own) in varied { frozen.entry(default(&own)).or_default().insert(format!("{}@{}", own.id, engine.id())); }
+    }
+    let text: String = frozen.into_iter().map(|(value, ids)| format!("{value}: {}\n", ids.into_iter().collect::<Vec<_>>().join(" "))).collect();
+    assert_eq!(text, include_str!("fixtures/defaults-1.txt"), "saved brushes leave out these values, and a new word needs a new recipe version");
 }
 
 #[test]
