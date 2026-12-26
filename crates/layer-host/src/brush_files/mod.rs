@@ -256,7 +256,7 @@ pub(super) fn input_curves<'a>(
     curves
 }
 
-pub(super) fn aspect_effect(by: Input, range: [f64; 2], mult: impl Fn(f32) -> f32) -> Option<Effect> {
+pub(super) fn sampled_effect(by: Input, range: [f64; 2], mult: impl Fn(f32) -> f32) -> Option<Effect> {
     let samples: Vec<f32> = (0..=ASPECT_CURVE_STEPS).map(|step| mult(step as f32 / ASPECT_CURVE_STEPS as f32)).collect();
     let (lo, hi) = samples.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     if (hi - lo) <= 1e-6 {
@@ -277,7 +277,7 @@ pub(super) fn flatten_aspect_rules(recipe: &mut Recipe) {
             layer_core::RuleCurve::new(&pts, curve.straight)
         });
         let (least, span) = (*low as f32, (*high - *low) as f32);
-        let Some(effect) = aspect_effect(response.by, response.range, |x| {
+        let Some(effect) = sampled_effect(response.by, response.range, |x| {
             let y = rise.as_ref().map_or(x, |curve| curve.sample(x)).clamp(0.0, 1.0);
             1.0 / (least + span * y).clamp(FLATTEST_TIP, 1.0)
         }) else { return false };

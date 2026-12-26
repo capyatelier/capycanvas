@@ -2,7 +2,7 @@ use super::sqlite::{self, Table, Value};
 use super::{
     Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
     finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    FLATTEST_TIP, aspect_effect, flatten_aspect_rules,
+    FLATTEST_TIP, flatten_aspect_rules, sampled_effect,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -529,6 +529,48 @@ fn csp_texture(code: i64, density: f32, levels: GrainLevels, emphasize: bool, mi
     }
 }
 
+type ContactTexture = (GrainLevels, [(&'static str, f32); 6], Vec<Rule>);
+
+fn csp_contact_texture(
+    code: i64, density: f32, levels: GrainLevels, base_flow: f32, density_eff: Option<&Effector>, flow_eff: Option<&Effector>,
+) -> Option<ContactTexture> {
+    let d = density.clamp(0.0, 1.0);
+    if d <= 0.0 { return None; }
+    let (big_d, scale_a, a_eff, pos) = if code == 9 {
+        (1.0, 10.0 * d, density_eff?, levels.swapped(1.0, 0.0))
+    } else {
+        if base_flow <= 0.0 || density_eff.is_some_and(|e| e.drivers != 0) { return None; }
+        (d, base_flow * if code == 4 { 1.0 + d } else { 1.0 }, flow_eff?, levels)
+    };
+    let p_min = a_eff.floor(Dynamic::Pressure).filter(|&floor| floor < 1.0)?;
+    let t_hi = a_eff.tilt("").map_or(1.0, |t| t.least_pct.max(t.most_pct) as f32 / 100.0);
+    let cap_a = if code == 9 { 10.0 } else if code == 4 { 1.0 + big_d } else { 1.0 };
+    let (lowest_a, highest_a) = ((scale_a * p_min).min(cap_a), (scale_a * t_hi).min(cap_a));
+    if lowest_a >= 0.5 * big_d || highest_a > 3.0 * big_d || highest_a <= 0.0 { return None; }
+    let b0 = (0.5 * big_d / (big_d - lowest_a)).clamp(0.5, 1.0);
+    let shift = big_d - big_d / (2.0 * b0);
+    let lam = 1.0f32.min(2.0 / (highest_a - shift).max(1e-6)).min(2.0 / highest_a).min(4.0 * b0 / big_d);
+    let fl_const = if code == 9 { base_flow } else { highest_a.min(1.0) };
+    let fs = if code == 9 { 1.0 } else { fl_const };
+    let fill = (2.0 * lam * (highest_a - shift)).clamp(0.0, 4.0);
+    let mul = |id: &str, target, effect| Rule { id: id.into(), target, how: How::Multiply, effect, when: When::new(), scale: None };
+    let mut rules: Vec<Rule> = (fl_const > 0.0 && fl_const < 1.0).then(|| mul("contact-flow", "flow", Effect::Value(f64::from(fl_const)))).into_iter().collect();
+    rules.extend(
+        a_eff.curves[Dynamic::Pressure as usize].as_deref().and_then(normalize_capy_curve)
+            .filter(|curve| fill > 0.0 && curve.as_slice() != LINEAR_CURVE)
+            .and_then(|curve| sampled_effect(Input::Pressure, Response::FULL, |p| {
+                let x = p.max(1e-3);
+                (layer_core::curve_value(&curve, x).clamp(0.0, 1.0) / x).min(4.0 / fill)
+            }))
+            .map(|effect| mul("contact-pressure", "grain_fill_gaps", effect)),
+    );
+    Some((pos.affine(b0, 0.0), [
+        ("grain_contact_gain", 1.0), ("grain_contact_contrast", (lam * big_d / b0).clamp(0.0, 4.0)),
+        ("grain_contact_rim_relief", 0.0), ("grain_contact_rim_fade", (fs / highest_a).clamp(0.01, 1.0)),
+        ("grain_edge_softness", (0.75 * lam * fs).clamp(0.005, 1.0)), ("grain_fill_gaps", fill),
+    ], rules))
+}
+
 struct ColIndex(HashMap<String, usize>);
 
 impl ColIndex {
@@ -694,7 +736,7 @@ fn tilt_rule(rule: &TiltRule, base_roundness: f32) -> Option<Rule> {
     let flipped = normalize_capy_curve(&flipped_raw).unwrap_or_else(|| FALLING_CURVE.to_vec());
     if target == "aspect" {
         let (least, most) = (rule.least_pct as f32 / 100.0, rule.most_pct as f32 / 100.0);
-        return aspect_effect(Input::Tilt, [0.0, 90.0], |t| {
+        return sampled_effect(Input::Tilt, [0.0, 90.0], |t| {
             let share = least + (most - least) * layer_core::curve_value(&flipped, t).clamp(0.0, 1.0);
             base_roundness / (base_roundness * share).clamp(FLATTEST_TIP, 1.0)
         }).map(|effect| Rule { id: "tilt-aspect".into(), target: "aspect", how: How::Multiply, effect, when: When::new(), scale: None });
@@ -1097,6 +1139,7 @@ pub fn read_sut(
             settings.insert("color_mixing".into(), f32::from(mix_space as u8));
         }
         let mut texture = Some(SavedBrushTexture::Off);
+        let mut contact_rules = Vec::new();
         if let Some((_, strip, repeat)) = ribbon {
             let stamped = |key: &str| ["spacing", "roundness", "rotation_jitter"].iter().any(|own| key.starts_with(own));
             settings.retain(|key, _| !stamped(key));
@@ -1110,19 +1153,17 @@ pub fn read_sut(
             texture = Some(SavedBrushTexture::Image { asset: strip });
         } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
+            let (code, density, emphasize) = (num("texturecompositemode").map_or(0, |v| v as i64), percent("texturedensity", 0.0).unwrap_or(1.0), num("texturestressdensity").is_some_and(|v| v != 0.0));
             let levels = GrainLevels::of_clip_studio(
                 percent("texturebrightness", -100.0).unwrap_or(0.0),
                 percent("texturecontrast", -100.0).unwrap_or(0.0),
                 num("texturereversedensity").is_some_and(|v| v != 0.0),
             );
-            let mapped = csp_texture(
-                num("texturecompositemode").map_or(0, |v| v as i64),
-                percent("texturedensity", 0.0).unwrap_or(1.0),
-                levels,
-                num("texturestressdensity").is_some_and(|v| v != 0.0),
-                mixing && placement == GrainPlacement::PerStroke,
-            );
-            if let Some((mode, depth, levels, flow_scale)) = mapped {
+            let (density_eff, flow_eff, base_flow) = (effector("texturedensityeffector"), effector("brushfloweffector"), settings.get("flow").copied().unwrap_or(1.0));
+            let contact = (placement == GrainPlacement::CanvasFixed && (code == 9 || (matches!(code, 2 | 4) && !emphasize)))
+                .then(|| csp_contact_texture(code, density, levels, base_flow, density_eff.as_ref(), flow_eff.as_ref())).flatten();
+            let plain = contact.is_none().then(|| csp_texture(code, density, levels, emphasize, mixing && placement == GrainPlacement::PerStroke)).flatten();
+            if contact.is_some() || plain.is_some() {
                 let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
                     let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
@@ -1134,21 +1175,34 @@ pub fn read_sut(
                 if let Some((asset, own_scale, is_thumb)) = loaded {
                     any_thumb_tip |= is_thumb;
                     texture = Some(SavedBrushTexture::Image { asset });
-                    levels.write_settings(&mut settings, mode, depth);
-                    if flow_scale < 1.0 {
-                        let flow = settings.get("flow").copied().unwrap_or(1.0);
-                        settings.insert("flow".into(), (flow * flow_scale).clamp(0.0, 1.0));
-                    }
                     let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
                     settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
                     settings.insert("grain_placement".into(), placement as u8 as f32);
                     if let Some(rot) = num("texturerotate") {
                         settings.insert("grain_rotation".into(), normalize_angle_radians((rot as f32).to_radians()));
                     }
-                    if let Some(eff) = effector("texturedensityeffector") {
-                        apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
-                        if placement == GrainPlacement::PerStroke {
-                            tilt_rules.retain(|rule| rule.base != "grain_depth");
+                    if let Some((levels, values, rules)) = contact {
+                        levels.write_settings(&mut settings, GrainBlendMode::Contact, 1.0);
+                        settings.extend(values.map(|(k, v)| (k.into(), v)));
+                        if code != 9 || base_flow > 0.0 { settings.insert("flow".into(), 1.0); }
+                        if code != 9 {
+                            settings.retain(|key, _| !key.starts_with("flow@"));
+                            settings.insert("flow@pressure".into(), 0.0);
+                            responses.retain(|response| !response.2.starts_with("flow@"));
+                            tilt_rules.retain(|rule| rule.base != "flow");
+                        }
+                        if let Some(eff) = if code == 9 { density_eff.as_ref() } else { flow_eff.as_ref() } {
+                            apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_fill_gaps", eff, 5);
+                            settings.remove("grain_fill_gaps@pressure");
+                            responses.retain(|response| response.2 != "grain_fill_gaps@pressure");
+                        }
+                        contact_rules = rules;
+                    } else if let Some((mode, depth, levels, flow_scale)) = plain {
+                        levels.write_settings(&mut settings, mode, depth);
+                        if flow_scale < 1.0 { settings.insert("flow".into(), (base_flow * flow_scale).clamp(0.0, 1.0)); }
+                        if let Some(eff) = density_eff {
+                            apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
+                            if placement == GrainPlacement::PerStroke { tilt_rules.retain(|rule| rule.base != "grain_depth"); }
                         }
                     }
                 } else {
@@ -1172,6 +1226,7 @@ pub fn read_sut(
         for rule in &tilt_rules {
             recipe.main.rules.extend(tilt_rule(rule, base_roundness));
         }
+        recipe.main.rules.extend(contact_rules);
         let pictures = ["brushpatternimagearray", "textureimage", "dualpatternimagearray", "dualtextureimage"].into_iter().filter_map(blob).flat_map(pattern_keys);
         recipe.source = named("clip_studio", values::of_row(vt, vr), pictures);
         recipes.push(recipe);

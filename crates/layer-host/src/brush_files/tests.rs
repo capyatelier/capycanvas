@@ -5271,3 +5271,238 @@ fn clip_studio_textures_follow_clip_studio_laws() {
     let (plain_recipe, plain_snap) = round_trip(&plain_read);
     assert!(plain_recipe.main.texture.is_none() && plain_snap.grain.is_none());
 }
+
+fn apply_contact_oracle(tip: f32, adj: f32, load: f32, contrast: f32, softness: f32, rim_relief: f32, rim_fade: f32) -> f32 {
+    if tip <= 0.0 { return 0.0; }
+    let r = rim_relief * (1.0 - tip);
+    let num = 0.5 * load - r + (1.0 + 0.25 * r) * contrast * (adj - 0.5);
+    if num <= 0.0 { return 0.0; }
+    let u = (num / softness.max(1e-4)).clamp(0.0, 1.0);
+    let rim = (tip / rim_fade.max(1e-4)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u) * rim
+}
+
+fn probe_texture_dab(snap: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32) -> layer_render::Dab {
+    let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+    generator.reset_for_stroke(layer_core::StrokeId(1), snap);
+    let mut dabs = Vec::new();
+    generator.append(
+        layer_core::StrokePoint {
+            position: layer_core::Point { x: 40.0, y: 40.0 },
+            pressure,
+            tilt: [lean_deg.to_radians(), 0.0],
+            twist: 0.0,
+            elapsed_micros: 0,
+        },
+        snap,
+        &mut dabs,
+    );
+    if dabs.is_empty() {
+        generator.append(
+            layer_core::StrokePoint {
+                position: layer_core::Point { x: 42.0, y: 40.0 },
+                pressure,
+                tilt: [lean_deg.to_radians(), 0.0],
+                twist: 0.0,
+                elapsed_micros: 1_000_000,
+            },
+            snap,
+            &mut dabs,
+        );
+    }
+    dabs[0]
+}
+
+fn painted_dab_with_grain(snap: &layer_core::BrushSnapshot, dab: &layer_render::Dab, tip: f32, g: f32) -> f32 {
+    let textured = match &snap.grain {
+        Some(grain) if grain.is_contact() => {
+            let adj = adjust_grain_oracle(g, grain.brightness, grain.contrast, grain.invert);
+            apply_contact_oracle(tip, adj, dab.material[0], grain.contact_contrast, dab.contact[1], grain.contact_rim_relief, grain.contact_rim_fade)
+        }
+        Some(grain) => {
+            let adj = adjust_grain_oracle(g, grain.brightness, grain.contrast, grain.invert);
+            let depth = if grain.placement == GrainPlacement::PerStroke { grain.depth } else { dab.material[0] };
+            apply_grain_oracle(tip, adj, depth, grain.mode)
+        }
+        None => tip,
+    };
+    (textured * dab.flow).clamp(0.0, 1.0)
+}
+
+struct SutTextureCase {
+    code: i64,
+    density: f64,
+    levels: (f64, f64, bool),
+    emphasize: bool,
+    plot: bool,
+    flow: f64,
+    mixing: bool,
+    deff: Option<Vec<u8>>,
+    feff: Option<Vec<u8>>,
+}
+
+fn import_sut_texture_case(case: SutTextureCase) -> (layer_core::recipe::Recipe, layer_core::BrushSnapshot) {
+    let tex_png = layer_core::tip_masks::encode_tip_png(16, 16, &[128u8; 256]).unwrap();
+    let tex_tar = make_tar(&[("thumbnail/thumbnail.png", &tex_png)]);
+    let mut tex_blob = vec![0u8; 6];
+    tex_blob.extend(utf16le("0:data:tex-contact"));
+    tex_blob.extend([0, 0]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Case".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushUseWatercolor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL, TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureBrightness REAL, TextureContrast REAL, TextureReverseDensity INTEGER, TextureStressDensity INTEGER, TextureForPlot INTEGER, TextureDensityEffector BLOB, BrushFlowEffector BLOB)",
+            vec![vec![
+                SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(case.flow), SqlValue::Int(i64::from(case.mixing)),
+                SqlValue::Real(60.0), SqlValue::Real(60.0), SqlValue::Real(50.0),
+                SqlValue::Blob(tex_blob), SqlValue::Int(case.code), SqlValue::Real(case.density), SqlValue::Real(case.levels.0), SqlValue::Real(case.levels.1),
+                SqlValue::Int(i64::from(case.levels.2)), SqlValue::Int(i64::from(case.emphasize)), SqlValue::Int(i64::from(case.plot)),
+                case.deff.map_or(SqlValue::Null, SqlValue::Blob), case.feff.map_or(SqlValue::Null, SqlValue::Blob),
+            ]],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tex-contact".into()), SqlValue::Blob(tex_tar)]]),
+    ]);
+    let read = read_sut(&db, "contact.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let packed = &read.imported.pack.brushes[0];
+    let recipe = packed.recipe.read(&packed.name).unwrap();
+    let written = layer_core::recipe::write(&recipe);
+    let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+        panic!("contact texture recipe did not validate: {written}");
+    };
+    let compiled = layer_core::recipe::compile(&reopened, &|kind, name| match kind {
+        layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+        layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+        layer_core::recipe::PictureUse::Original => None,
+    }).unwrap().brush;
+    (*reopened, compiled)
+}
+
+#[test]
+fn clip_studio_pressure_textures_map_through_contact() {
+    let linear = [(0.0, 0.0), (1.0, 1.0)];
+    let cases = [
+        ("J10 Rough Dot", SutTextureCase { code: 9, density: 8.0, levels: (10.0, 2.0, true), emphasize: false, plot: true, flow: 100.0, mixing: false, deff: Some(make_effector(0x10, [25, 0, 0, 0], &linear)), feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.25f32, true),
+        ("J14 Painty Pencil", SutTextureCase { code: 2, density: 15.0, levels: (32.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: true, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
+        ("J15 Textured Painty", SutTextureCase { code: 2, density: 87.0, levels: (74.0, 70.0, true), emphasize: false, plot: true, flow: 80.0, mixing: true, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
+        ("J21 Tilty Pencil", SutTextureCase { code: 4, density: 100.0, levels: (4.0, 14.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, 0.0, false),
+    ];
+
+    for (label, case, p_min, flow_follows_p) in cases {
+        let (code, d, (b, c, inv), flow, mixing) = (case.code, case.density, case.levels, case.flow, case.mixing);
+        let (recipe, snap) = import_sut_texture_case(case);
+        let grain = snap.grain.as_ref().unwrap();
+        assert_eq!(grain.mode, GrainBlendMode::Contact, "{label}");
+        assert_eq!(grain.contact_rim_relief, 0.0, "{label}");
+        assert_eq!(grain.contact_gain, 1.0, "{label}");
+        assert_eq!(snap.mixes_stamp_paint(), mixing, "{label}");
+        assert!(!snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainDepth), "{label}");
+        if code != 9 {
+            assert!(!recipe.main.rules.iter().any(|r| r.target == "flow" && !matches!(r.effect, layer_core::recipe::Effect::Value(_))), "{label}");
+        }
+        for p in [0.25f32, 0.4, 0.7, 1.0] {
+            let dab = probe_texture_dab(&snap, p, 0.0);
+            let mut sum_got = 0.0f32;
+            let mut sum_want = 0.0f32;
+            for yi in 0..20 {
+                let y = (yi as f32 + 0.5) / 20.0;
+                for gi in 0..=40 {
+                    let g = gi as f32 / 40.0;
+                    let (mut rem_got, mut rem_want) = (1.0f32, 1.0f32);
+                    for xi in 0..40 {
+                        let x = -0.975 + xi as f32 * 0.05;
+                        let tip = ((1.0 - x.hypot(y)) / 0.4).clamp(0.0, 1.0);
+                        if tip <= 0.0 { continue; }
+                        let got = painted_dab_with_grain(&snap, &dab, tip, g);
+                        let want = if code == 9 {
+                            let dp = (d as f32 / 100.0) * (p_min + (1.0 - p_min) * p);
+                            let fp = if flow_follows_p { (flow as f32 / 100.0) * p } else { flow as f32 / 100.0 };
+                            fp * csp_texture_law(9, dp, (b as f32, c as f32, inv), false, false, tip, g)
+                        } else {
+                            let fp = (flow as f32 / 100.0) * p;
+                            csp_texture_law(code, d as f32 / 100.0, (b as f32, c as f32, inv), false, false, fp * tip, g)
+                        };
+                        rem_got *= 1.0 - got;
+                        rem_want *= 1.0 - want;
+                    }
+                    sum_got += 1.0 - rem_got;
+                    sum_want += 1.0 - rem_want;
+                }
+            }
+            let mean_got = sum_got / (20.0 * 41.0);
+            let mean_want = sum_want / (20.0 * 41.0);
+            assert!(mean_got > 0.05, "{label} light stroke empty at p={p}: {mean_got}");
+            if p >= 0.4 {
+                let ratio = mean_got / mean_want.max(1e-6);
+                assert!((0.75..=1.25).contains(&ratio), "{label} p={p}: mean_got={mean_got:.4} mean_want={mean_want:.4} ratio={ratio:.3}");
+            }
+            for gi in 0..=40 {
+                let g = gi as f32 / 40.0;
+                let strict_zero = if code == 9 {
+                    let dp = (d as f32 / 100.0) * (p_min + (1.0 - p_min) * p);
+                    csp_texture_law(9, dp + 1e-4, (b as f32, c as f32, inv), false, false, 1.0, g) == 0.0
+                } else {
+                    let fp = (flow as f32 / 100.0) * p;
+                    csp_texture_law(code, d as f32 / 100.0, (b as f32, c as f32, inv), false, false, fp + 1e-4, g) == 0.0
+                };
+                if strict_zero {
+                    assert_eq!(painted_dab_with_grain(&snap, &dab, 1.0, g), 0.0, "{label} leaked ink at p={p} g={g}");
+                }
+            }
+        }
+    }
+
+    let concave = [(0.0, 0.0), (0.6, 0.34), (1.0, 1.0)];
+    let (bristle_recipe, bristle) = import_sut_texture_case(SutTextureCase {
+        code: 4, density: 100.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 89.0, mixing: true,
+        deff: None,
+        feff: Some(make_effector(0x90, [0, 0, 0, 7], &concave)),
+    });
+    assert_eq!(bristle.grain.as_ref().unwrap().mode, GrainBlendMode::Contact);
+    assert!(bristle_recipe.main.rules.iter().any(|r| r.id == "contact-pressure" && r.target == "grain_fill_gaps"));
+    assert!(bristle.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainFillGaps && m.sensor == layer_core::BrushSensor::Random));
+    assert!(!bristle.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainDepth));
+    let full_load = probe_texture_dab(&bristle, 1.0, 0.0).material[0];
+    let half_load = probe_texture_dab(&bristle, 0.5, 0.0).material[0];
+    assert!(half_load < full_load * 0.4, "concave curve lowers midpoint load: half={half_load} full={full_load}");
+
+    let (_, tilted_speed) = import_sut_texture_case(SutTextureCase {
+        code: 9, density: 8.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 50.0, mixing: false,
+        deff: Some(make_effector_full(44, 0x70, [25, 20, 50, 0], 100, &linear, &linear)), feff: None,
+    });
+    assert_eq!(tilted_speed.grain.as_ref().unwrap().mode, GrainBlendMode::Contact);
+    assert!((probe_texture_dab(&tilted_speed, 1.0, 0.0).flow - 0.5).abs() < 1e-4);
+    assert!(tilted_speed.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainFillGaps && m.sensor == layer_core::BrushSensor::TiltMagnitude));
+    assert!(tilted_speed.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainFillGaps && m.sensor == layer_core::BrushSensor::Speed));
+    let upright_load = probe_texture_dab(&tilted_speed, 1.0, 0.0).material[0];
+    assert!(probe_texture_dab(&tilted_speed, 1.0, 90.0).material[0] < upright_load * 0.3);
+}
+
+#[test]
+fn clip_studio_textures_outside_contact_rule_stay_on_direct_modes() {
+    let linear = [(0.0, 0.0), (1.0, 1.0)];
+    let cases = [
+        ("J07 Dry Brush Inker", SutTextureCase { code: 9, density: 77.0, levels: (73.0, 84.0, false), emphasize: false, plot: true, flow: 64.0, mixing: false, deff: None, feff: None }, GrainBlendMode::Height, 1.0, 0.64),
+        ("J08 The Sludger", SutTextureCase { code: 9, density: 43.0, levels: (91.0, 100.0, true), emphasize: false, plot: true, flow: 75.0, mixing: false, deff: None, feff: None }, GrainBlendMode::Height, 0.825, 0.75),
+        ("J09 Soft Shader", SutTextureCase { code: 9, density: 75.0, levels: (18.0, -78.0, true), emphasize: false, plot: true, flow: 11.0, mixing: false, deff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)), feff: None }, GrainBlendMode::Height, 1.0, 0.11),
+        ("Super Smooth Inker", SutTextureCase { code: 9, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 100.0, mixing: false, deff: Some(make_effector(0x10, [71, 0, 0, 0], &linear)), feff: None }, GrainBlendMode::Height, 1.0, 1.0),
+        ("Water Dipped", SutTextureCase { code: 2, density: 17.0, levels: (-6.0, -48.0, true), emphasize: false, plot: true, flow: 100.0, mixing: false, deff: Some(make_effector(0x10, [80, 0, 0, 0], &linear)), feff: Some(make_effector(0x90, [34, 0, 0, 15], &linear)) }, GrainBlendMode::Subtract, 0.17, 1.0),
+        ("Japanese pencil mode 4", SutTextureCase { code: 4, density: 25.0, levels: (0.0, 0.0, true), emphasize: false, plot: true, flow: 70.0, mixing: false, deff: Some(make_effector(0x10, [30, 0, 0, 0], &linear)), feff: Some(make_effector(0xD0, [0, 0, 90, 79], &linear)) }, GrainBlendMode::Height, 0.0625, 0.70),
+        ("Japanese pencil mode 2", SutTextureCase { code: 2, density: 20.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 95.0, mixing: false, deff: Some(make_effector(0x90, [0, 0, 0, 82], &linear)), feff: Some(make_effector(0x90, [36, 0, 53, 9], &linear)) }, GrainBlendMode::Subtract, 0.20, 0.95),
+        ("Dry Bristle 3", SutTextureCase { code: 4, density: 100.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 88.0, mixing: true, deff: Some(make_effector(0x90, [0, 0, 0, 87], &linear)), feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Height, 0.25, 0.88),
+        ("Whole stroke code 9", SutTextureCase { code: 9, density: 8.0, levels: (0.0, 0.0, false), emphasize: false, plot: false, flow: 50.0, mixing: false, deff: Some(make_effector(0x10, [25, 0, 0, 0], &linear)), feff: None }, GrainBlendMode::Subtract, 1.0, 0.40),
+        ("Emphasize mode 4", SutTextureCase { code: 4, density: 50.0, levels: (0.0, 0.0, false), emphasize: true, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Multiply, 1.0, 0.40),
+        ("Fixed low flow mode 2", SutTextureCase { code: 2, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: None }, GrainBlendMode::Subtract, 0.50, 0.40),
+        ("Mode 8 with flow", SutTextureCase { code: 8, density: 50.0, levels: (0.0, 0.0, false), emphasize: false, plot: true, flow: 40.0, mixing: false, deff: None, feff: Some(make_effector(0x10, [0, 0, 0, 0], &linear)) }, GrainBlendMode::Height, 0.25, 0.40),
+    ];
+    for (label, case, mode, depth, want_flow) in cases {
+        let (has_deff, has_feff, plot) = (case.deff.is_some(), case.feff.is_some(), case.plot);
+        let (_, snap) = import_sut_texture_case(case);
+        let grain = snap.grain.as_ref().unwrap();
+        assert_eq!(grain.mode, mode, "{label}");
+        assert!((grain.depth - depth).abs() < 1e-4, "{label} depth: got={} want={depth}", grain.depth);
+        assert!((snap.flow - want_flow).abs() < 1e-4, "{label} flow: got={} want={want_flow}", snap.flow);
+        assert_eq!(snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainDepth), has_deff && plot, "{label} depth rule");
+        assert_eq!(snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::Flow), has_feff, "{label} flow rule");
+        assert!(!snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainFillGaps), "{label} fill rule");
+    }
+}
