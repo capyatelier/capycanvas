@@ -351,6 +351,7 @@ documents-drop-images = 画像をレイヤーとして追加
 documents-package-unsupported-body = このバージョンの{ common-app-name }では編集できないレイヤーや設定が含まれています。
 documents-package-damaged-body = このファイルの一部が破損しています。
 documents-flats-name = 下塗り
+documents-flats-added = 「{ documents-flats-name }」レイヤーを追加しました。
 documents-undo-tab-reorder = タブの並べ替えを元に戻す
 documents-redo-tab-reorder = タブの並べ替えをやり直す
 

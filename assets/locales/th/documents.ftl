@@ -347,6 +347,7 @@ documents-drop-images = เพิ่มภาพเป็นเลเยอร�
 documents-package-unsupported-body = มีเลเยอร์หรือการตั้งค่าที่ { common-app-name } เวอร์ชันนี้แก้ไขไม่ได้
 documents-package-damaged-body = ไฟล์นี้เสียหายบางส่วน
 documents-flats-name = สีพื้น
+documents-flats-added = เพิ่มเลเยอร์ “{ documents-flats-name }” แล้ว
 documents-undo-tab-reorder = เลิกทำการเรียงแท็บ
 documents-redo-tab-reorder = ทำซ้ำการเรียงแท็บ
 

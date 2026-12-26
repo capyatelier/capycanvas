@@ -830,7 +830,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let result=match result {
                     RegionOutput::FlatAreas {raster,..}=> {
                         if !matches!(target.purpose,Purpose::FlatAreas) {return Err("Unexpected region result".into());}
-                        self.insert_flat_areas(raster)?;return Ok(regions::DOCUMENT|regions::COMMANDS);
+                        self.insert_flat_areas(raster)?;self.notify_flats_added();return Ok(regions::DOCUMENT|regions::COMMANDS);
                     }
                     RegionOutput::Mask(result)=>result,
                 };

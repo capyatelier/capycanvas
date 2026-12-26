@@ -32,7 +32,7 @@ pub struct Notice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes, ExportPsd }
+pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes, ShowLayers, ExportPsd }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoticeAction {
@@ -189,6 +189,7 @@ impl NoticeCopy {
             (_, NoticeActionId::UseVectorPen | NoticeActionId::ResetSetting) => String::new(),
             (_, NoticeActionId::Undo) => CommandId::Undo.localized_label(localization).to_string(),
             (_, NoticeActionId::ShowBrushes) => localization.text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
+            (_, NoticeActionId::ShowLayers) => Panel::Layers.localized_label(localization).to_string(),
             (_, NoticeActionId::ExportPsd) => localization.text(MessageId::DOCUMENTS_EXPORT_PSD_ACTION).to_string(),
         }
     }
@@ -198,6 +199,7 @@ impl NoticeCopy {
 pub(super) enum NoticeRun {
     Dispatch(Box<UiAction>),
     RevealMask(OccurrenceHandle),
+    RevealPanel(Panel),
     Bake(layer_core::MergeKind),
     PaintLayerUnder,
     UndoBrushWindow(u64),
@@ -312,6 +314,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn raise_message_notice(&mut self, message: MessageId) {
         self.raise_notice(self.localization().text(message).to_string(), Vec::new());
         self.notices.copy = Some(NoticeCopy::Message(message));
+    }
+
+    pub(super) fn notify_flats_added(&mut self) {
+        if self.panel_visible(Panel::Layers) { return; }
+        let copy = NoticeCopy::Message(MessageId::DOCUMENTS_FLATS_ADDED);
+        let layers = self.notice_choice(&copy, NoticeActionId::ShowLayers, NoticeRun::RevealPanel(Panel::Layers), None);
+        self.raise_notice(copy.text(self.localization(), &self.tools), vec![layers]);
+        self.notices.copy = Some(copy);
     }
 
     pub fn raise_psd_imported_clean_notice(&mut self, name: String) {
@@ -662,6 +672,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_document();
                 self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true)
             }).map_err(GateError::Failed),
+            NoticeRun::RevealPanel(panel) => {
+                let hidden = if self.phone_layout().is_some() { self.state.phone.hidden } else { self.state.workspace.zen_mode };
+                let shown = if hidden { self.dispatch(UiAction::Invoke { command: CommandId::ZenMode }) } else { Ok(self.changed(0, false)) };
+                shown.and_then(|shown| Ok(shown.merged(self.reveal_panel(panel)?))).map_err(GateError::Failed)
+            }
             NoticeRun::Bake(kind) => self.bake(kind).map(|_| self.changed(regions::DOCUMENT | regions::COMMANDS, true)).map_err(GateError::Failed),
             NoticeRun::PaintLayerUnder => self.new_paint_layer_under().map(|_| {
                 self.refresh_document();

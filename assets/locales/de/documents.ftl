@@ -350,6 +350,7 @@ documents-drop-images = Bilder als Ebenen hinzufügen
 documents-package-unsupported-body = Es enthält Ebenen oder Einstellungen, die diese Version von { common-app-name } nicht bearbeiten kann.
 documents-package-damaged-body = Ein Teil dieser Datei ist beschädigt.
 documents-flats-name = Grundfarben
+documents-flats-added = Ebene „{ documents-flats-name }“ hinzugefügt.
 documents-undo-tab-reorder = Tab-Anordnung rückgängig machen
 documents-redo-tab-reorder = Tab-Anordnung wiederholen
 

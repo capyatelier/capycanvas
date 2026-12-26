@@ -350,6 +350,7 @@ documents-drop-images = 將影像新增為圖層
 documents-package-unsupported-body = 其中包含此版本的{ common-app-name }無法編輯的圖層或設定。
 documents-package-damaged-body = 此檔案的部分內容已損壞。
 documents-flats-name = 平塗
+documents-flats-added = 已加入「{ documents-flats-name }」圖層。
 documents-undo-tab-reorder = 復原分頁排序
 documents-redo-tab-reorder = 重做分頁排序
 

@@ -350,6 +350,7 @@ documents-drop-images = Ajouter les images comme calques
 documents-package-unsupported-body = Il contient des calques ou des réglages que cette version de { common-app-name } ne peut pas modifier.
 documents-package-damaged-body = Une partie de ce fichier est endommagée.
 documents-flats-name = Aplats
+documents-flats-added = Calque « { documents-flats-name } » ajouté.
 documents-undo-tab-reorder = Annuler la réorganisation des onglets
 documents-redo-tab-reorder = Rétablir la réorganisation des onglets
 

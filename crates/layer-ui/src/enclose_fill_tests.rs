@@ -1423,6 +1423,36 @@ mod fill_option_checks {
     }
 
     #[test]
+    fn flat_all_areas_names_its_layer_and_opens_layers_when_the_panel_is_not_on_screen() {
+        #[derive(Clone,Copy,Debug,PartialEq)] enum View {Shown,Closed,Hidden,Phone}
+        for view in [View::Shown,View::Closed,View::Hidden,View::Phone] {
+            let mut s=session(if view==View::Phone {Platform::Android} else {Platform::Gtk});
+            let viewport=if view==View::Phone {[412,915]} else {[1600,1000]};
+            s.set_viewport(viewport.map(|n|n as f32),viewport).unwrap();
+            if view!=View::Phone {s.reveal_panel(Panel::Layers).unwrap();}
+            match view {
+                View::Closed=>{s.dispatch(UiAction::Customize {action:CustomizationAction::SetPanelVisible {panel:Panel::Layers,visible:false}}).unwrap();}
+                View::Hidden=>{invoke(&mut s,CommandId::ZenMode);}
+                View::Shown|View::Phone=>{}
+            }
+            assert_eq!(s.panel_visible(Panel::Layers),view==View::Shown,"{view:?}");
+            let raster=flats_raster(&s);
+            invoke(&mut s,CommandId::FlatAllAreas);s.frame(10,10).unwrap();
+            let request_id=s.renderer_mut().flat_requests.last().unwrap().request_id;
+            s.renderer_mut().region_output=Some(layer_render::RegionOutput::FlatAreas {request_id,raster});
+            s.frame(20,20).unwrap();
+            let flats=s.engine.document().working.occurrence;
+            if view==View::Shown {assert!(s.state.notice.is_none());continue;}
+            let notice=s.state.notice.clone().unwrap_or_else(||panic!("{view:?} names the new layer"));
+            assert_eq!(notice.text,"Flats layer added.");
+            assert_eq!(notice.actions.iter().map(|action|(action.id,action.label.as_str())).collect::<Vec<_>>(),[(NoticeActionId::ShowLayers,"Layers")]);
+            s.dispatch(UiAction::Notice {id:notice.id,accept:true,action:Some(NoticeActionId::ShowLayers)}).unwrap();
+            assert!(s.panel_visible(Panel::Layers),"{view:?} opens Layers");
+            assert_eq!(s.engine.document().working.occurrence,flats);assert!(s.state.notice.is_none());
+        }
+    }
+
+    #[test]
     fn flat_all_areas_discards_cancelled_stale_and_failed_results_without_a_layer() {
         for cause in 0..4 {
             let mut s=session(Platform::Gtk);invoke(&mut s,CommandId::FlatAllAreas);s.frame(10,10).unwrap();
