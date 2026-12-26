@@ -21,12 +21,18 @@ struct CachedStage {
     output_valid: bool,
     dependencies: Vec<OccurrenceHandle>,
     input_gather: Option<InputGather>,
+    grids: [Option<display_mips::Plan>; 2],
     charges: [crate::residency::Charge; 2],
 }
 impl CachedStage {
     fn new(id: OccurrenceHandle, tiers: &[Arc<crate::residency::Tier>; 2]) -> Self {
         Self { id, input: None, input_owned: true, output: None, mask: None, mask_offset: None, time: f32::NAN, input_valid: false, output_valid: false,
-            dependencies: Vec::new(), input_gather: None, charges: tiers.clone().map(|tier| tier.charge(0)) }
+            dependencies: Vec::new(), input_gather: None, grids: [None; 2], charges: tiers.clone().map(|tier| tier.charge(0)) }
+    }
+    fn emptied(self, tiers: &[Arc<crate::residency::Tier>; 2]) -> Self {
+        let Self { id, input, input_owned, output, mask, mut charges, .. } = self;
+        charges[1].resize(0);
+        Self { input: input.filter(|_| input_owned), output, mask, charges, ..Self::new(id, tiers) }
     }
     fn bytes(&self) -> u64 {
         [self.input.as_ref().filter(|_| self.input_owned), self.output.as_ref(), self.mask.as_ref()].into_iter().flatten().map(Image::bytes).sum()
@@ -45,6 +51,18 @@ struct InputGather {
     sources:Option<sources::AcceptedInputs>,
     lease: crate::watercolor::Lease,
 }
+impl Image {
+    fn refit(image: &mut Option<Self>, r: &WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, grid: display_mips::Plan, playing: bool, label: &'static str) {
+        let Some(held) = image.take() else { return };
+        let size = if playing { std::array::from_fn(|axis| held.plan.size[axis].max(grid.size[axis])) } else { grid.size };
+        let [x, y] = [grid.bounds.min_x(), grid.bounds.min_y()];
+        let plan = display_mips::Plan::window(grid.extent, 0, PixelRect::new(x, y, x + size[0], y + size[1]));
+        *image = if held.plan.size == size {
+            if size != grid.size { drop(encoder.color_pass(label, &held.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))); }
+            Some(Self { plan, ..held })
+        } else { playing.then(|| Self::new(r, plan, label)) };
+    }
+}
 pub(crate) struct Drawn { pub content: layer_core::raster::ContentVersion, pub exact: bool }
 impl Drawn {
     fn covers(&self, wanted: &Self) -> bool { (self.exact || !wanted.exact) && self.content.matches(&wanted.content) == Some(true) }
@@ -62,6 +80,7 @@ pub(super) struct ImageStages {
     object_moving: Option<OccurrenceHandle>,
     blend_space: layer_core::BlendSpace,
     incomplete: bool,
+    prepared: bool,
     pub(super) content: Option<Drawn>,
     pub input_updates: u64,
     pub pass_updates: u64,
@@ -81,6 +100,12 @@ impl ImageStages {
         Self { tiers: [gpu.clone(), ram.clone()], ..Default::default() }
     }
     pub(super) fn hold(&self, drawn: Option<&Drawn>) -> bool { self.content.as_ref().zip(drawn).is_some_and(|(held, drawn)| held.covers(drawn)) }
+    fn emptied(&mut self, content: Option<Drawn>) -> Self {
+        let tiers = std::mem::take(&mut self.tiers);
+        let stages = std::mem::take(&mut self.stages).into_iter().map(|stage| stage.emptied(&tiers)).collect();
+        Self { tiers, content, stages, scratch: std::mem::take(&mut self.scratch), scratch_charge: self.scratch_charge.take(),
+            input_updates: self.input_updates, pass_updates: self.pass_updates, pass_pixels: self.pass_pixels, ..Default::default() }
+    }
     fn renewed(&self, content: Option<Drawn>, tiers: &Tiers) -> Self {
         Self { content, input_updates: self.input_updates, pass_updates: self.pass_updates, pass_pixels: self.pass_pixels, ..Self::charged(&tiers.gpu, &tiers.ram) }
     }
@@ -377,6 +402,13 @@ impl Scene {
     pub(crate) fn reset_images(&mut self, content: Option<Drawn>) {
         self.retire_images(|scene| scene.images = scene.images.renewed(content, &scene.tiers));
     }
+    pub(super) fn move_images(&mut self, content: Option<Drawn>) { self.images = self.images.emptied(content); }
+    pub(super) fn begin_windows(&mut self) {
+        let prepared = std::mem::take(&mut self.images.prepared);
+        if self.images.content.is_some() { return; }
+        if prepared { self.move_images(None); } else { self.reset_images(None); }
+    }
+    pub(crate) fn prepared_windows(&self) -> bool { self.images.prepared }
     pub(crate) fn holds_drawn_images(&self) -> bool { self.images.content.is_some() }
     pub(super) fn gathers_whole_input(&self, scene: SceneView<'_>) -> bool {
         self.images.stages.iter().any(|stage| !stage.input_valid && scene.effect(stage.id).is_some_and(|effect| effect.damage_radius().is_none()))
@@ -449,10 +481,12 @@ impl Scene {
         let grid_for = |region:DocRect| { let bounds=region.in_frame(extent); display_mips::Plan::window(extent, 0, if bounds.is_empty(){PixelRect::new(0,0,1,1)}else{bounds}) };
         if self.images.extent != extent || self.images.doc_bounds != doc_bounds {
             let content = self.images.content.take();
-            self.images = ImageStages { extent, doc_bounds, ..self.images.renewed(content, &self.tiers) };
+            self.images = ImageStages { extent, doc_bounds, ..self.images.emptied(content) };
         }
+        self.images.prepared = true;
         let dirty = dirty.intersect(bounds);
         let scene=packet.scene;let order=scene.order();
+        let playing=crate::animates(scene);
         if self.images.stages.is_empty() && !order.iter().any(|h|visible(scene,*h)&&scene.effect(*h).is_some_and(|e|e.program.image_boundary())){return Ok(dirty);}
         self.images.stages.retain(|s|visible(scene,s.id)&&scene.effect(s.id).is_some_and(|e|e.program.image_boundary()));
         let metadata: std::collections::HashMap<_,_> = order.iter().map(|&h|(h,Metadata::new_cached(scene,h,&mut self.object_spatial))).collect();
@@ -520,12 +554,19 @@ impl Scene {
                 } else {
                     CachedStage::new(handle, &self.images.tiers)
                 };
-            let outgrown = |image: &Option<Image>, grid| image.as_ref().is_some_and(|image| image.plan != grid);
-            if outgrown(&cached.output, output_grid) || outgrown(&cached.mask, output_grid) { cached.output=None; cached.mask=None; cached.mask_offset=None; cached.output_valid=false; }
-            if cached.input_owned && outgrown(&cached.input, input_grid) { cached.input=None; cached.input_valid=false; cached.input_gather=None; }
+            if cached.grids[1].replace(output_grid) != Some(output_grid) {
+                Image::refit(&mut cached.output, r, encoder, output_grid, playing, "effect result cache");
+                Image::refit(&mut cached.mask, r, encoder, output_grid, playing, "effect mask cache");
+                cached.mask_offset=None; cached.output_valid=false;
+            }
+            if cached.input_owned && cached.grids[0].replace(input_grid) != Some(input_grid) {
+                Image::refit(&mut cached.input, r, encoder, input_grid, playing, "effect source cache");
+                cached.input_valid=false; cached.input_gather=None;
+            }
             if let Some(input) = alias {
                 cached.input = Some(input);
                 cached.input_owned = false;
+                cached.grids[0] = None;
             } else if !cached.input_owned {
                 cached.input = None;
                 cached.input_owned = true;
@@ -672,6 +713,7 @@ impl Scene {
                 let regions: Vec<Vec<_>> = output_dirty.regions.iter().map(|&region| effects::document_pass_regions(effect, region.into(), input_support, 0)
                     .into_iter().map(|region| region.in_frame(extent)).collect()).collect();
                 for (index,size) in scratch.iter().copied().enumerate().take(count.saturating_sub(1).min(2)) {
+                    let size=self.images.scratch.get(index).filter(|_|playing).map_or(size,|held|std::array::from_fn(|axis|held.plan.size[axis].max(size[axis])));
                     let plan=display_mips::Plan::at(size,0);
                     if index == self.images.scratch.len() { self.images.scratch.push(Image::new(r,plan,"reusable effect intermediate")); }
                     else if self.images.scratch[index].plan != plan { self.images.scratch[index]=Image::new(r,plan,"reusable effect intermediate"); }

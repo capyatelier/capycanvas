@@ -1726,6 +1726,36 @@ fn a_playing_filter_redraws_its_pages_instead_of_adding_new_ones() {
 }
 
 #[test]
+fn a_playing_filter_reuses_the_window_textures_of_the_filters_below_it() {
+    let extent = [960, 540];
+    let mut doc = document_at(extent);
+    paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new((rgba8_source(extent, |x, y| [(x / 8) as u8, (y / 5) as u8, 90, if x < 500 { 255 } else { 0 }])).into()));
+    for (id, key, value) in [("gaussian_blur", "sigma", 24.), ("motion_blur", "distance", 32.)] {
+        let blur = effect(&mut doc, id);
+        set_effect_value(&mut doc, blur, key, EffectValue::Number(value));
+        insert_occurrence(&mut doc, blur, 0);
+        doc.artwork.occurrences.get_mut(blur).unwrap().attachment = layer_core::Attachment::Effect;
+    }
+    let playing = effect(&mut doc, "vhs"); insert_occurrence(&mut doc, playing, 0);
+    let color = doc.composition().color;
+    let mut frame = packet(doc.scene(), extent);
+    frame.view.document_to_surface = [0.45, 0., 0., 0.45, 0., 0.];
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let textures = |r: &WgpuRasterizer| r.scene.as_ref().unwrap().images.textures().into_iter().collect::<std::collections::HashSet<_>>();
+    let mut held = Vec::new();
+    for step in 0..6 {
+        frame.time_seconds = step as f32 / 30.;
+        submit_published(&mut r, frame);
+        held.push(textures(&r));
+    }
+    assert!(!held[1].is_empty(), "the window textures of the blurs are gone after a frame");
+    assert!(held[2..].iter().all(|now| *now == held[1]), "each frame replaces window textures: {:?}", held.iter().map(|now| now.difference(&held[1]).count()).collect::<Vec<_>>());
+    let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_published(&mut fresh, frame);
+    assert_eq!(display_pixels(&r), display_pixels(&fresh), "reused window textures keep the picture");
+}
+
+#[test]
 fn an_opened_drawing_shows_while_a_filter_plays_in_a_view_of_its_corner() {
     let extent = [1536, 768];
     let mut doc = document_at(extent);

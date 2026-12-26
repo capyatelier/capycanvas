@@ -247,7 +247,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let outer_handle = cache.accept_parent(&mut scene, &mut r, frame, page_rect([0, 0]), &[], 0, true, std::slice::from_ref(&outer_expr), Root::Store, false, Class::Visible, Class::Prefetch, crate::frame_demand::Allowance::Fresh, None, &mut enc).unwrap().unwrap();
     scene.jobs.push(Job::Clear(outer_image.view.clone(), wgpu::Color::GREEN));
     scene.jobs.push(Job::Clear(root.view.clone(), wgpu::Color::GREEN));
-    let mut outer_units = ReadyUnits { units: vec![ReadyUnit { unit: Unit { pages: vec![outer_write], window: vec![root_write], reads: vec![outer_image.clone()], ..Default::default() }, handle: outer_handle, publish: false }], committed: 0 };
+    let mut outer_units = ReadyUnits { units: vec![ReadyUnit { unit: Unit { pages: vec![outer_write], window: vec![root_write], reads: vec![outer_image.clone()], ..Default::default() }, handle: outer_handle, publish: false, lag: None }], committed: 0 };
     let first_id = enc.submission().observation_id();
     let split = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, Some(&mut outer_units)).unwrap() };
     assert_ne!(enc.submission().observation_id(), first_id, "one-tile upload window splits encoder");

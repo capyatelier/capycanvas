@@ -1435,7 +1435,7 @@ impl Cache {
             if direct_try {target=Root::Window;}
             let required_total=composes.iter().filter(|region|!region.intersect(served).is_empty()).count();
             let mut timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
-            let (mut completed,mut sleeping,paired)=loop {
+            let (mut completed,sleeping,paired)=loop {
                 let atomic=direct_try && target==Root::Window;
                 let ctx=ComposeContext {
                     target, atomic, visible, deferred, transition, own:&own, tiled, settles, captures, detail, input,
@@ -1448,7 +1448,13 @@ impl Cache {
                     for (index,&region) in composes.iter().enumerate() {
                         let required=atomic && !region.intersect(served).is_empty();
                         let outcome=self.accept_cell(scene,r,packet,encoder,budget,region,planned.get_mut(index).and_then(Option::take),&ctx,&mut attempt)?;
-                        if let Some(cell)=attempt.record(region,required,outcome) {attempt.accepted.push(cell);}
+                        match attempt.record(region,required,outcome) {
+                            Some(cell) if cell.captured=>{
+                                let outcome=self.evaluate_cell(scene,r,packet,encoder,budget,cell,&ctx,&mut attempt)?;
+                                if let Some(ready)=attempt.record(region,required,outcome) {attempt.completed.push(ready);}
+                            },
+                            cell=>attempt.accepted.extend(cell),
+                        }
                         if attempt.aborted || attempt.exhausted {break;}
                     }
                     Ok(())
@@ -1474,8 +1480,7 @@ impl Cache {
                 if atomic {self.staged.clear();}
                 break (attempt.completed,attempt.sleeping,attempt.paired);
             };
-            sleeping.extend(completed.units.iter_mut().filter(|ready|ready.publish).map(|ready|(ready.handle.region(),std::mem::take(&mut ready.unit.waits))));
-            let lags=self.shown_writes(&completed.units.iter().filter(|ready|ready.publish).map(|ready|ready.handle.region()).collect::<Vec<_>>());
+            let lags=completed.units.iter().filter(|ready|ready.publish).map(|ready|ready.lag).collect::<Vec<_>>();
             if let Some(phase) = compose_phase { r.telemetry.phase_begin(phase, &r.device, &r.queue, encoder); }
             let encoded = (|| -> Result<(bool, Option<_>, PixelRect), GpuRasterError> {
                 self.encode_ready_units(scene, r, encoder, &mut completed)?;
@@ -1485,7 +1490,7 @@ impl Cache {
                 }
                 if target==Root::Window {
                     for region in &composed {written=written.union(texels(*region));}
-                    shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
+                    shown=composed.iter().zip(lags).fold(shown,|shown,(region,lag)|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
                 }
                 let mut held_regions=None;
                 let held=target==Root::Store && {
@@ -1590,8 +1595,9 @@ impl Cache {
         (!own.is_empty() && if own.contains(&region) {self.pivot_missing(region)}else {self.keyless_unrefused(region)})
             || (region.intersect(visible).is_empty() && !own.contains(&region) && self.awaits_pair(region))
     }
-    fn prepare_native_cell<T>(&self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,region:PixelRect,ctx:&ComposeContext<'_>)->Result<Option<CellOutcome<T>>,GpuRasterError> {
-        match self.prepare_native(scene,r,packet,encoder,region,ctx.input) {
+    #[expect(clippy::too_many_arguments, reason = "A window shares the pass's scene, encoder and context with the units drawn before it")]
+    fn prepare_native_cell<T>(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,region:PixelRect,ctx:&ComposeContext<'_>,completed:&mut ReadyUnits)->Result<Option<CellOutcome<T>>,GpuRasterError> {
+        match self.prepare_native(scene,r,packet,encoder,region,ctx.input,completed) {
             Ok(())=>Ok(None),
             Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>Ok(Some(CellOutcome::Blocked(waiting_on(scene,r,ctx.declarations,&error)))),
             Err(GpuRasterError::SourceWorkingSetExceeded)=>Ok(Some(CellOutcome::Refused(outgrown(r,ctx.class(region)),self.cell_allowance(r,region)))),
@@ -1608,7 +1614,7 @@ impl Cache {
             self.streaming(region)?
         };
         let cell_class = ctx.class(region);
-        if !budget.fits(cell_class, !attempt.accepted.is_empty(), object_cache::PASS_TAPS) { return Ok(CellOutcome::Later(true)); }
+        if !budget.fits(cell_class, !attempt.accepted.is_empty() || !attempt.completed.is_empty(), object_cache::PASS_TAPS) { return Ok(CellOutcome::Later(true)); }
         let requests = match planned {
             Some(requests) => requests,
             None => {
@@ -1623,10 +1629,9 @@ impl Cache {
             }
         };
         let node = if ctx.settles && self.pivot_missing(region) { ctx.content.clone() } else { ctx.root.clone() };
-        if !ctx.atomic && !streaming && ctx.captures && cell_plan::Footprint::captures(&node, packet.scene, self.plan.level, ctx.detail) {
-            attempt.staged = Some(region);
-            if let Some(outcome) = self.prepare_native_cell(scene, r, packet, encoder, region, ctx)? { return Ok(outcome); }
-        }
+        let captured = !ctx.atomic && ctx.captures && cell_plan::Footprint::captures(&node, packet.scene, self.plan.level, ctx.detail);
+        if captured && !streaming
+            && let Some(outcome) = self.prepare_native_cell(scene, r, packet, encoder, region, ctx, &mut attempt.completed)? { return Ok(outcome); }
         let allowance = self.cell_allowance(r, region);
         let handle = match self.accept_parent(scene, r, packet, region, &requests, ctx.retained, ctx.tiled, std::slice::from_ref(&node), ctx.target, ctx.preview, cell_class, if budget.required(cell_class) { cell_class } else { Class::Prefetch }, allowance, attempt.closed.as_ref(), encoder) {
             Ok(Ok(handle)) => handle,
@@ -1664,24 +1669,24 @@ impl Cache {
         }
         let evaluated = if sources.objects_fall_back() { Class::Fallback } else { cell_class };
         #[cfg(test)] crate::test_support::PassCounts { destination_units: 1, ..Default::default() }.record();
-        Ok(CellOutcome::Ready(AcceptedCell { region, handle, sources, class: evaluated, node }))
+        Ok(CellOutcome::Ready(AcceptedCell { region, handle, sources, class: evaluated, node, captured, prepared: !streaming }))
     }
     #[expect(clippy::too_many_arguments, reason = "Per-cell evaluation shares the pass's scene, encoder, budget, context and attempt state")]
     fn evaluate_cell(
         &mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder,
         budget: &mut WorkBudget, cell: AcceptedCell, ctx: &ComposeContext<'_>, attempt: &mut ComposeAttempt,
     ) -> Result<CellOutcome<ReadyUnit>, GpuRasterError> {
-        let AcceptedCell { region, handle, mut sources, class: evaluated, node } = cell;
+        let AcceptedCell { region, handle, mut sources, class: evaluated, node, captured, prepared } = cell;
         let cell_class = ctx.class(region);
-        if !ctx.atomic && ctx.captures && cell_plan::Footprint::captures(&node, packet.scene, self.plan.level, ctx.detail) && attempt.staged.replace(region) != Some(region) {
-            match self.prepare_native_cell(scene, r, packet, encoder, region, ctx) {
+        if captured && !prepared {
+            match self.prepare_native_cell(scene, r, packet, encoder, region, ctx, &mut attempt.completed) {
                 Ok(Some(outcome)) => {
                     if matches!(outcome, CellOutcome::Blocked(_)) && cell_class.demanded() { self.pages.lock().unwrap().hold_inputs(&handle, sources)?; }
                     else { self.pages.lock().unwrap().finish_inputs(&handle); }
                     return Ok(outcome);
                 }
                 Ok(None) => {}
-                Err(error) => { scene.discard_unencoded_jobs(); return Err(error); }
+                Err(error) => return Err(error),
             }
         }
         let start = scene.jobs.len();
@@ -1711,7 +1716,9 @@ impl Cache {
                     scene.discard_jobs_from(start);return Ok(CellOutcome::Later(true));
                 }
                 budget.spend(work);unit.work = work;
-                Ok(CellOutcome::Ready(ReadyUnit { unit, handle, publish: true }))
+                attempt.sleeping.push((region, std::mem::take(&mut unit.waits)));
+                let lag = self.shown_writes(&[region])[0].1;
+                Ok(CellOutcome::Ready(ReadyUnit { unit, handle, publish: true, lag }))
             }
             Err(GpuRasterError::Waiting(waiting)) => { self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);Ok(CellOutcome::Refused(waiting.need().clone(), self.cell_allowance(r, region))) }
             Err(error @ (GpuRasterError::NotReady | GpuRasterError::NotPublished)) => {
@@ -1724,16 +1731,15 @@ impl Cache {
             Err(error) => { scene.discard_unencoded_jobs();Err(error) }
         }
     }
-    fn prepare_native(&self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder, region: PixelRect, input: display_mips::Plan)
+    #[expect(clippy::too_many_arguments, reason = "A window shares the pass's scene and encoder with the units drawn before it")]
+    fn prepare_native(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder, region: PixelRect, input: display_mips::Plan, completed: &mut ReadyUnits)
         -> Result<(), GpuRasterError> {
-        let jobs = std::mem::take(&mut scene.jobs);
-        let source_jobs = std::mem::take(&mut scene.source_jobs);
+        self.encode_ready_units(scene, r, encoder, completed)?;
         let output = DocRect::from(region).aligned(PAGE_SIZE.max(display_mips::doc_align(self.plan.level))).intersect(input.doc_bounds).in_frame(packet.document_extent);
         let window = scene.cached_capture_window(packet.scene, output);
         let drawn = self.drawn(r, packet, self.graph.root.as_ref().unwrap(), window, false)?;
         let result = scene.prepare_drawn_region(r, packet, (output, window), drawn, encoder);
         scene.discard_unencoded_jobs();
-        scene.jobs = jobs; scene.source_jobs = source_jobs;
         scene.placement_display = true;
         result
     }
@@ -1772,7 +1778,7 @@ impl Cache {
                 touched=true;
             }
             if !streaming && missing.iter().any(|half|cell_plan::Footprint::captures(half,packet.scene,self.plan.level,detail)) {
-                match self.prepare_native(scene,r,packet,encoder,region,input) {
+                match self.prepare_native(scene,r,packet,encoder,region,input,completed) {
                     Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{built.blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
                     Err(GpuRasterError::SourceWorkingSetExceeded)=>{built.refusals.push((region,outgrown(r,class),allowance));continue;},
                     result=>result?,
@@ -1819,7 +1825,7 @@ impl Cache {
                     let work=scene.planned_work(start);
                     if !budget.fits(class,!completed.is_empty(),work) {self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);built.deferred=true;break;}
                     budget.spend(work);unit.work=work;
-                    completed.push(ReadyUnit {unit,handle,publish:false});
+                    completed.push(ReadyUnit {unit,handle,publish:false,lag:None});
                 },
                 Err(GpuRasterError::SourceWorkingSetExceeded) => {
                     self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
@@ -2066,6 +2072,7 @@ struct ReadyUnit {
     unit: Unit,
     handle: pages::Accepted,
     publish: bool,
+    lag: Option<PixelRect>,
 }
 #[derive(Default)]
 struct ReadyUnits {
@@ -2084,7 +2091,7 @@ impl ReadyUnits {
 enum Root {Window, Store}
 
 enum CellOutcome<T> { Ready(T), Blocked(Option<crate::frame_demand::UnitWait>), Paired, Refused(crate::residency::Blocked, crate::frame_demand::Allowance), Later(bool) }
-struct AcceptedCell { region: PixelRect, handle: pages::Accepted, sources: crate::scene::sources::AcceptedInputs, class: Class, node: graph::Node }
+struct AcceptedCell { region: PixelRect, handle: pages::Accepted, sources: crate::scene::sources::AcceptedInputs, class: Class, node: graph::Node, captured: bool, prepared: bool }
 struct ComposeContext<'a> {
     target: Root, atomic: bool, visible: PixelRect, deferred: Class, transition: bool, own: &'a [PixelRect],
     tiled: bool, settles: bool, captures: bool, detail: cell_plan::Detail, input: display_mips::Plan,
@@ -2105,7 +2112,6 @@ struct ComposeAttempt {
     paired: Vec<PixelRect>,
     producing: Option<Option<crate::frame_demand::UnitWait>>,
     closed: Option<crate::residency::Blocked>,
-    staged: Option<PixelRect>,
     budget_mark: (u64, Option<Class>),
     aborted: bool, exhausted: bool,
 }

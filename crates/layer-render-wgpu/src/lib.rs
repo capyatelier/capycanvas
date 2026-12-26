@@ -6178,7 +6178,7 @@ impl WgpuRasterizer {
             refined = !changed.is_empty();
             publications[1] = changed;
         }
-        if self.scene.as_ref().is_some_and(|scene| scene.holds_drawn_images()) && !self.scale_display.as_ref().is_some_and(|cache| cache.draws_next(self)) {
+        if self.scene.as_ref().is_some_and(|scene| scene.holds_drawn_images() && !(animated && scene.prepared_windows())) && !self.scale_display.as_ref().is_some_and(|cache| cache.draws_next(self)) {
             self.scene.as_mut().unwrap().reset_images(None);
         }
         if let Some(scene) = &mut self.scene { scene.release_images(&encoder); }

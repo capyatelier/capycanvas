@@ -2357,14 +2357,14 @@ impl Scene {
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, (output, window): (PixelRect, DocRect),
         dirty: PixelRect, raw: bool, encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<(), GpuRasterError> {
-        if self.placement_display || self.images.content.is_some() { self.reset_images(None); }
+        if self.placement_display || self.images.content.is_some() || self.images.doc_bounds != window { self.reset_images(None); }
         self.update_region(r, packet, (output, window), dirty, raw, encoder)
     }
     fn prepare_drawn_region(
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, (output, window): (PixelRect, DocRect),
         drawn: Option<images::Drawn>, encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<(), GpuRasterError> {
-        if images::has_images(packet.scene) && !self.images.hold(drawn.as_ref()) { self.reset_images(drawn); }
+        if images::has_images(packet.scene) && !self.images.hold(drawn.as_ref()) { self.move_images(drawn); }
         self.update_region(r, packet, (output, window), PixelRect::EMPTY, false, encoder)
     }
     fn update_region(
@@ -2775,7 +2775,7 @@ impl Scene {
                 && cache.render_preview(self, r, packet, &mut scale::Encoding { encoder, commands: &mut commands, retained:0, budget })? {
                 return Ok(PixelRect::full(packet.document_extent));
             }
-                if self.images.content.is_none() { self.reset_images(None); }
+                self.begin_windows();
                 self.image_window = None; self.image_output = None;
                 if cache.plan.level > 0 && !scale::bounded(packet.scene) {
                     self.clear_material_pages();
