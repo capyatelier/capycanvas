@@ -561,6 +561,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 tip_settings(&mut settings, brsh, None);
                 SavedBrushTip::Round
             };
+            let short_side = settings["roundness"];
+            if let Some(spacing) = settings.get_mut("spacing") { *spacing = (*spacing * short_side).max(0.005); }
             let mut tilt_angle = false;
             if desc_bool(preset, "useTipDynamics") == Some(true) {
                 let min_diam = desc_pct(preset, "minimumDiameter").unwrap_or(0.0).clamp(0.0, 1.0);
@@ -977,7 +979,7 @@ pub fn export_abr(
                 .with("Dmtr", abr_px(snap.diameter))
                 .with("Angl", abr_ang(angle_deg))
                 .with("Rndn", abr_pct(roundness))
-                .with("Spcn", abr_pct(snap.spacing.clamp(0.01, 10.0)))
+                .with("Spcn", abr_pct((snap.spacing / roundness).clamp(0.01, 10.0)))
                 .with("Intr", Value::Boolean(true))
                 .with("sampledData", abr_text(&sid))
         } else {
@@ -986,7 +988,7 @@ pub fn export_abr(
                 .with("Hrdn", abr_pct(capy_hardness_to_abr(snap.hardness)))
                 .with("Angl", abr_ang(angle_deg))
                 .with("Rndn", abr_pct(roundness))
-                .with("Spcn", abr_pct(snap.spacing.clamp(0.01, 10.0)))
+                .with("Spcn", abr_pct((snap.spacing / roundness).clamp(0.01, 10.0)))
                 .with("Intr", Value::Boolean(true))
         };
         let (sz_c, sz_j, sz_min, sz_fade) = mapping_for(&snap, BrushTarget::Diameter);

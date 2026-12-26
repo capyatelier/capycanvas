@@ -149,6 +149,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert_eq!(parsed.manifest.sets[0].name, "Inks / Heavy");
     let b0 = &parsed.manifest.brushes[0];
     assert_eq!(b0.settings.get("size"), Some(&900.0));
+    assert!((b0.settings["spacing"] - 0.18 * 0.8).abs() < 1e-5);
     assert!((b0.settings["flow@pressure"] - 0.8).abs() < 1e-5);
     assert_eq!(b0.settings.get("blend_mode"), Some(&(BrushBlendMode::ColorBurn as u8 as f32)));
     assert_eq!(b0.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
@@ -254,6 +255,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     manifest.sets.push(PackSet { uid: set_uid, tool: layer_ui::Tool::Brush, name: "Sketching".into(), origin: None });
     let mut s1 = stamp_brush_base();
     s1.insert("size".into(), 64.0);
+    s1.insert("roundness".into(), 0.5);
     s1.insert("spacing".into(), 0.22);
     s1.insert("angle".into(), -0.5);
     s1.insert("opacity".into(), 0.8);
