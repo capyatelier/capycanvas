@@ -773,17 +773,25 @@ pub(crate) fn fit_swatch_rect(container: Rect) -> Rect {
 }
 
 fn library_row_pad_y(theme: &CapyTheme) -> f32 {
-    (theme.metrics.drawer.padding * 0.5).round().clamp(4.0, 8.0)
+    library_row_pad_y_for(&theme.metrics)
 }
 
-pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
+fn library_row_pad_y_for(m: &CapyMetrics) -> f32 {
+    (m.drawer.padding * 0.5).round().clamp(4.0, 8.0)
+}
+
+pub fn brush_library_row_height_for(m: &CapyMetrics, width: f32) -> f32 {
     let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
-    let natural = ((width - theme.metrics.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y(theme) * 2.0).round();
-    if theme.metrics.drawer.tile_scale.is_some() {
-        natural.max(theme.metrics.drawer.set_row_height)
+    let natural = ((width - m.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y_for(m) * 2.0).round();
+    if m.drawer.tile_scale.is_some() {
+        natural.max(m.drawer.set_row_height)
     } else {
         natural
     }
+}
+
+pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
+    brush_library_row_height_for(&theme.metrics, width)
 }
 
 pub struct BrushLibraryRowSpec<'a> {

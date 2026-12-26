@@ -38,6 +38,29 @@ pub fn picker_drawer_height(rows: &[layer_ui::DrawerPickerRow], m: &crate::CapyM
     super::header::overlays::brush_header_height_for(m) + SingleColumnPickerLayout::compute(rows, m).content_height
 }
 
+pub fn fill_and_shape_sheet_height(view: &layer_ui::DrawerPickerView, width: f32, m: &crate::CapyMetrics) -> f32 {
+    let side_w = (width * LibraryPhoneLayout::SIDEBAR_FRACTION)
+        .clamp(LibraryPhoneLayout::SIDEBAR_MIN, LibraryPhoneLayout::SIDEBAR_MAX)
+        .round()
+        .min(width.max(0.0));
+    let main_w = (width - side_w).max(0.0);
+    let pad = m.drawer.padding;
+    let row_w = (main_w - pad * 2.0).max(0.0);
+    let row_h = super::controls::brush_library_row_height_for(m, row_w);
+    let max_rows = view.sets.iter().map(|s| s.count).max().unwrap_or(view.rows.len());
+    let list_h = if max_rows == 0 {
+        pad * 2.0
+    } else {
+        pad * 2.0 + max_rows as f32 * row_h + max_rows.saturating_sub(1) as f32 * m.drawer.brush_row_gap
+    };
+    let sets_h = if view.sets.is_empty() {
+        pad * 2.0
+    } else {
+        pad * 2.0 + view.sets.len() as f32 * m.drawer.set_row_height + view.sets.len().saturating_sub(1) as f32 * m.drawer.set_row_gap
+    };
+    super::header::overlays::brush_header_height_for(m) + list_h.max(sets_h)
+}
+
 pub fn default_row_width() -> f32 {
     280.0
 }

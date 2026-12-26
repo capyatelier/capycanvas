@@ -826,6 +826,12 @@ pub fn phone_drawer_natural_height(
             let height = super::brush_library::picker_drawer_height(&view.rows, metrics);
             return Some(layer_ui::SheetFit::natural((height + pad_t + pad_b + footer_height.max(0.0)).ceil()));
         }
+        if picker == layer_ui::DrawerPicker::FillAndShape
+            && let Some(view) = content.drawer_picker.filter(|v| v.picker == picker)
+        {
+            let height = super::brush_library::fill_and_shape_sheet_height(view, sheet_inner_w, metrics);
+            return Some(layer_ui::SheetFit::open_to_full((height + pad_t + pad_b + footer_height.max(0.0)).ceil()));
+        }
         return None;
     }
     let outer_inset = if drawer.phone_scale().drawer_scale().is_some() {

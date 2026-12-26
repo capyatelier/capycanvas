@@ -2672,6 +2672,12 @@ fn phone_sheet_policy_opens_a_drawer_to_its_declared_open_extent_below_the_full_
         assert!(policy.layout.merged);
     }
     assert_eq!(layout.sheet_policy(kind, fit(260.0, 300.0), false).stops, vec![0.0, 260.0]);
+    let full_fit = layout.sheet_policy(kind, Some(crate::SheetFit::open_to_full(normal_open + 40.0)), false);
+    assert_eq!(full_fit.stops, vec![0.0, normal_open + 40.0]);
+    assert!(full_fit.layout.merged);
+    let capped_fit = layout.sheet_policy(kind, Some(crate::SheetFit::open_to_full(full + 60.0)), false);
+    assert_eq!(capped_fit.stops, vec![0.0, full]);
+    assert!(capped_fit.layout.merged);
 
     s.set_viewport([844.0, 390.0], [1688, 780]).unwrap();
     let land = s.phone_layout().unwrap();

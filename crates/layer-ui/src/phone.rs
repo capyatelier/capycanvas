@@ -693,6 +693,9 @@ impl SheetFit {
     pub const fn natural(natural: f32) -> Self {
         Self { natural, open: None }
     }
+    pub const fn open_to_full(natural: f32) -> Self {
+        Self { natural, open: Some(natural) }
+    }
 }
 
 pub type PhoneSheetIdentity = (PhoneSheetKind, Option<crate::Panel>, Option<crate::DrawerPicker>);
@@ -1372,7 +1375,7 @@ impl PhoneLayout {
             && let Some(fit) = fit.filter(|fit| fit.natural.is_finite() && fit.natural > 0.0)
         {
             let natural = fit.natural + lift;
-            let declared_open = fit.open.filter(|open| open.is_finite() && *open < fit.natural).map(|open| open + lift);
+            let declared_open = fit.open.filter(|open| open.is_finite() && *open <= fit.natural).map(|open| open + lift);
             let normal_open = layout.open_extent();
             let max_ext = layout.expanded_extent();
             let corner_min = (2.0 * Self::drawer_scale().corner_radius()).round().min(max_ext);
@@ -1391,7 +1394,7 @@ impl PhoneLayout {
             if let Some((target, min_ext, max_fit)) = fit_range {
                 let mut open_ext = target.clamp(min_ext, max_fit);
                 let merge_up = opens_to_full && (max_ext - open_ext).abs() <= Self::SHEET_STOP_MERGE;
-                let merge_down = !two_stop && !opens_to_full;
+                let merge_down = !two_stop && (!opens_to_full || declared_open.is_some_and(|open| open >= natural - 0.5));
                 if merge_up {
                     open_ext = max_ext;
                 }

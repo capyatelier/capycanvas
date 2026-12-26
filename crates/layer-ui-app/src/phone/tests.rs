@@ -9482,6 +9482,12 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                         .and_then(|v| v.drawer_picker.as_deref())
                         .filter(|v| v.picker == picker)
                         .map(|v| (layer_ui_kit::components::brush_library::picker_drawer_height(&v.rows, &metrics) + pad_t + pad_b).ceil())
+                } else if picker == DrawerPicker::FillAndShape {
+                    let sheet_inner_w = (base.open.width - pad_l - pad_r).max(1.0);
+                    h.snap.brush_settings.as_deref()
+                        .and_then(|v| v.drawer_picker.as_deref())
+                        .filter(|v| v.picker == picker)
+                        .map(|v| (layer_ui_kit::components::brush_library::fill_and_shape_sheet_height(v, sheet_inner_w, &metrics) + pad_t + pad_b).ceil())
                 } else {
                     None
                 }
@@ -9518,14 +9524,16 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                 Some((sum + 2.0 * outer_inset + pad_t + pad_b).ceil())
             };
             let leading = drawer.columns.iter().flatten().next().map(|&p| drawer.page_panel(p));
-            let expected_open = (drawer.picker.is_none() && leading == Some(Panel::Color))
-                .then(|| {
-                    let inset = metrics.spacing.panel_inset;
-                    let col_w = (base.open.width - pad_l - pad_r - 2.0 * outer_inset).max(1.0);
-                    layer_ui::ColorPanelLayout::fit_scaled(col_w - 2.0 * inset, None, 0.0, false, metrics.drawer.tile_scale)
-                        .map(|fit| (fit.layout.height() + 2.0 * inset + 2.0 * outer_inset + pad_t + pad_b).ceil())
-                })
-                .flatten();
+            let expected_open = if drawer.picker == Some(DrawerPicker::FillAndShape) {
+                expected_natural
+            } else if drawer.picker.is_none() && leading == Some(Panel::Color) {
+                let inset = metrics.spacing.panel_inset;
+                let col_w = (base.open.width - pad_l - pad_r - 2.0 * outer_inset).max(1.0);
+                layer_ui::ColorPanelLayout::fit_scaled(col_w - 2.0 * inset, None, 0.0, false, metrics.drawer.tile_scale)
+                    .map(|fit| (fit.layout.height() + 2.0 * inset + 2.0 * outer_inset + pad_t + pad_b).ceil())
+            } else {
+                None
+            };
 
             let phone = h.layout();
             let policy = phone.sheet_policy(
@@ -19975,4 +19983,52 @@ fn a_list_swipe_while_the_drawer_replaces_the_menu_keeps_the_painters_position()
     settle_phone_sheet(&mut h);
     assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "the drawer stays open");
     assert!((h.host.scroll_offset(LAYERS) - left).abs() < 0.5, "the drawer settles with the list where the swipe left it: {} vs {left}", h.host.scroll_offset(LAYERS));
+}
+
+#[test]
+fn fill_and_shape_sheet_fits_longest_tab_without_changing_brush_picker() {
+    use layer_ui::{BrushLibraryAction, BrushSetFamily, DrawerPicker, DrawerPickerSetKey, ToolSlotId};
+    let note10 = ctk::WindowInsets {
+        safe_area: ctk::EdgeInsets { top: 38.0, right: 0.0, bottom: 46.0, left: 0.0 },
+        system_bars: ctk::EdgeInsets { top: 38.0, right: 0.0, bottom: 46.0, left: 0.0 },
+        status_bar_top: 38.0,
+        ..Default::default()
+    };
+    let sheet_h = |h: &PhoneHarness| {
+        crate::phone::sheet_outline(h.host.latest_layout()).expect("open sheet").0.height
+    };
+    let rows_max_scroll = |h: &PhoneHarness| {
+        h.host.latest_layout().scroll_bindings
+            .get(&OverlayScroll::BrushLibraryRows.key())
+            .expect("rows scroll binding")
+            .max_scroll_y
+    };
+
+    for (label, preset, insets, expected_h, expected_scroll) in [
+        ("360x740/Sketch/zero", WorkspacePreset::Painter, ctk::WindowInsets::default(), 429.0, 0.0),
+        ("360x740/Sketch/note10", WorkspacePreset::Painter, note10, 452.0, 0.0),
+        ("360x740/Paint/note10", WorkspacePreset::Illustrator, note10, 416.0, 36.0),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, [360.0, 740.0], 1.0, preset);
+        h.set_insets(insets);
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::FillAndShape } }]);
+        let _ = h.frame();
+        assert!((sheet_h(&h) - expected_h).abs() < 0.5, "{label}: open height {} vs {expected_h}", sheet_h(&h));
+        for slot in [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Ruler] {
+            h.apply([UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot } } }]);
+            let _ = h.frame();
+            assert!((sheet_h(&h) - expected_h).abs() < 0.5, "{label}/{slot:?}: switching tabs must not resize sheet ({} vs {expected_h})", sheet_h(&h));
+        }
+        assert!((rows_max_scroll(&h) - expected_scroll).abs() < 0.5, "{label}: Ruler scroll {} vs {expected_scroll}", rows_max_scroll(&h));
+    }
+
+    for (label, insets) in [("zero", ctk::WindowInsets::default()), ("note10", note10)] {
+        let mut h = PhoneHarness::new(Platform::Android, [360.0, 740.0], 1.0, WorkspacePreset::Painter);
+        h.set_insets(insets);
+        let normal_open = h.layout().sheet_layout(false).open.height;
+        assert_eq!(normal_open, 360.0);
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        let _ = h.frame();
+        assert!((sheet_h(&h) - normal_open).abs() < 0.5, "Brush picker ({label}) keeps opening height {normal_open}, got {}", sheet_h(&h));
+    }
 }
