@@ -365,14 +365,17 @@ pub(crate) fn resolve_input_brush(
     brush: &BrushSnapshot,
     pen: bool,
     exact: bool,
+    guided: bool,
     tilted: bool,
     input_scale: Option<f32>,
 ) -> std::borrow::Cow<'_, BrushSnapshot> {
     let untilted = !tilted && brush.contact.is_some_and(|contact| contact.dry.is_some());
     let taper = brush.taper_for_input(pen || exact);
     let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
+    let drop_stab = guided && brush.stabilization.strength != 0.0;
     if !untilted
         && !exact
+        && !drop_stab
         && taper == brush.taper
         && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
     {
@@ -386,6 +389,8 @@ pub(crate) fn resolve_input_brush(
     if exact {
         resolved.stabilization.strength = 0.0;
         resolved.stabilization.pressure_smoothing = 0.0;
+    } else if guided {
+        resolved.stabilization.strength = 0.0;
     }
     if let Some(scale) = scale {
         resolved.stabilization.input_scale = scale;
@@ -1885,12 +1890,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Ok(out)
     }
 
+    fn active_stroke_offset(active: &ActiveStroke, doc: &Document) -> layer_core::Point {
+        if active.style.execution == BrushExecution::Liquify && !matches!(active.target, SourceTarget::Coverage(_)) {
+            layer_core::Point::default()
+        } else {
+            layer_core::offsets::point(doc.target_offset(active.target))
+        }
+    }
+
     fn stroke_space_offset(&self, event: &PenEvent) -> layer_core::Point {
         if let Some(active) = &self.active_stroke {
-            if active.style.execution == BrushExecution::Liquify && !matches!(active.target, SourceTarget::Coverage(_)) {
-                return layer_core::Point { x: 0., y: 0. };
-            }
-            return layer_core::offsets::point(self.document().target_offset(active.target));
+            return Self::active_stroke_offset(active, self.document());
         }
         let target = self.stroke_primary_target(self.stroke_tool(event));
         if self.settings.brush.execution == BrushExecution::Liquify
@@ -4367,23 +4377,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn resolve_brush_for_input<'a>(
         brush: &'a BrushSnapshot,
         event: &PenEvent,
+        guided: bool,
         input_scale: Option<f32>,
     ) -> std::borrow::Cow<'a, BrushSnapshot> {
         let tilted = event.flags.contains(SampleFlags::MEASURED_TILT) || event.tilt_radians != [0.; 2];
-        resolve_input_brush(brush, event.tool.is_pen(), event.flags.contains(SampleFlags::EXACT), tilted, input_scale)
+        resolve_input_brush(brush, event.tool.is_pen(), event.flags.contains(SampleFlags::EXACT), guided, tilted, input_scale)
     }
 
     fn input_brush(&self, event: &PenEvent) -> std::borrow::Cow<'_, BrushSnapshot> {
-        Self::resolve_brush_for_input(&self.settings.brush, event, None)
+        Self::resolve_brush_for_input(&self.settings.brush, event, false, None)
     }
 
-    pub(crate) fn stroke_brush(&self, event: &PenEvent) -> BrushSnapshot {
+    pub(crate) fn stroke_brush_for(&self, event: &PenEvent, guided: bool) -> BrushSnapshot {
         let input_scale = self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]);
-        Self::resolve_brush_for_input(&self.settings.brush, event, Some(input_scale)).into_owned()
+        Self::resolve_brush_for_input(&self.settings.brush, event, guided, Some(input_scale)).into_owned()
     }
 
     fn resolve_ordered_context(
-        &self, event: &PenEvent, tool: StrokeTool, brush: &BrushSnapshot, zoom: f32, in_pad: bool,
+        &self, event: &PenEvent, tool: StrokeTool, brush: &BrushSnapshot, zoom: f32, in_pad: bool, guided: bool,
     ) -> layer_core::OrderedStrokeContext {
         let is_pen = event.tool.is_pen();
         let tilt_measured = is_pen
@@ -4397,14 +4408,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let view_rotation = if !in_pad && va.hypot(vb) > 1e-6 { vb.atan2(va) } else { 0.0 };
         let route_eligible = brush.is_stamp() && brush.second_brush.is_none() && brush.second_color.is_none()
             && !brush.mixes_stamp_paint() && !brush.options.as_deref().is_some_and(|o| o.recursive_mixing);
-        let destep_until = if !in_pad && zoom.is_finite() && zoom > 0.0 && route_eligible
+        let destep_until = if !in_pad && !guided && zoom.is_finite() && zoom > 0.0 && route_eligible
             && crate::brush::ordered_filter::is_exact_integer(event.surface_position)
         { u32::MAX } else { 0 };
         layer_core::OrderedStrokeContext {
             is_pen, tilt_measured, zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
             display_scale: self.settings.display_scale,
             pressure_enabled: is_pen || finger_force.is_some(), finger_force,
-            view_rotation, in_pad, exact: event.flags.contains(SampleFlags::EXACT), destep_until, ..Default::default()
+            view_rotation, in_pad, exact: event.flags.contains(SampleFlags::EXACT), guided, destep_until, ..Default::default()
         }
     }
 
@@ -4419,9 +4430,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn push_event_and_observe(&mut self, event: PenEvent, transform: ViewTransform) {
+    fn push_event_and_observe(&mut self, event: PenEvent, transform: ViewTransform, step: Option<crate::input::CurveStep>) {
         let prev = self.builder.real_points().len();
-        self.builder.push(event, transform, self.settings.pressure.clone());
+        self.builder.push(event, transform, self.settings.pressure.clone(), step);
         let len = self.builder.real_points().len();
         if len > prev { self.cut_ordered_destep(len - 1, event.surface_position); }
         self.record_builder_sample(event);
@@ -4438,8 +4449,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(&first) = events.first() else {
             return Ok((brush.clone(), Vec::new(), Vec::new()));
         };
-        let resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
-        let mut ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true);
+        let resolved = Self::resolve_brush_for_input(brush, &first, false, Some(input_scale)).into_owned();
+        let mut ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true, false);
         if !apply_calibration {
             ordered_context.tilt_measured = first.flags.contains(SampleFlags::MEASURED_TILT);
             ordered_context.steady = true;
@@ -4451,9 +4462,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             (PressureCurve::default(), crate::TiltCurve::default())
         };
         let mut builder = StrokeBuilder::with_capacity(events.len());
-        builder.begin_calibrated(first, transform, pressure_curve.clone(), tilt_curve);
+        builder.begin(first, transform, pressure_curve.clone(), tilt_curve, None);
         for &event in &events[1..] {
-            builder.push(event, transform, pressure_curve.clone());
+            builder.push(event, transform, pressure_curve.clone(), None);
         }
         let points = builder.finish().unwrap_or_else(|| std::sync::Arc::from([]));
         let target = self
@@ -4479,22 +4490,30 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.settings.ruler_snapping.filter(|_| style.execution.mirrors()).and_then(|_| self.document().symmetry())
     }
 
-    pub(crate) fn snap_to_ruler(&mut self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>) -> Option<layer_core::RulerConstraint> {
+    pub(crate) fn snap_to_ruler(
+        &mut self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>,
+    ) -> (Option<layer_core::RulerConstraint>, Option<crate::input::CurveStep>) {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
             self.take_ruler_override(event.sequence).or_else(|| {
                 self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach, None))
             })
         } else { active };
-        if let Some(snap) = &mut ruler {
-            if !event.flags.contains(SampleFlags::PREDICTED) {
-                let m = transform.surface_to_document;
-                let screen_per_doc = 1. / (m[0].hypot(m[1]).max(1e-6) * self.settings.display_scale.max(1e-6));
-                snap.resolve_at(point, screen_per_doc);
-            }
+        let Some(snap) = &mut ruler else { return (None, None); };
+        let doc_per_px = transform.surface_to_document[0].hypot(transform.surface_to_document[1]).max(1e-6);
+        let predicted = event.flags.contains(SampleFlags::PREDICTED);
+        if !snap.is_curved() {
+            if !predicted { snap.resolve_at(point, 1. / (doc_per_px * self.settings.display_scale.max(1e-6))); }
             transform.surface_to_document = snap.transform(transform.surface_to_document);
+            return (ruler, None);
         }
-        ruler
+        let mut probe = *snap;
+        let target = if predicted { &mut probe } else { snap };
+        let step = target.curve().zip(target.follow(point)).map(|(curve, (from, to, position))| crate::input::CurveStep {
+            curve, from: (predicted || event.phase != PenPhase::Down).then_some(from).flatten(), to, position,
+            tolerance_doc: layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(doc_per_px),
+        });
+        (ruler, step)
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
@@ -4516,7 +4535,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let mut transform = self.event_transform(&event);
         let pre_guide = transform.surface_to_document;
-        let ruler = self.snap_to_ruler(&event, &mut transform, self.active_ruler_constraint());
+        let (ruler, step) = self.snap_to_ruler(&event, &mut transform, self.active_ruler_constraint());
         if let Some(active) = &mut self.active_stroke {
             active.ruler = ruler;
         }
@@ -4539,7 +4558,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .selection
                     .as_ref()
                     .map(|s| s.content_version().identity());
-                let mut brush = self.stroke_brush(&event);
+                let guided = ruler.is_some_and(|r| r.is_curved());
+                let mut brush = self.stroke_brush_for(&event, guided);
                 let is_liquify = brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none();
                 let mut resolved_targets = if is_liquify {
                     let Ok(targets) = self.liquify_stroke_targets(tool) else { return Ok(()); };
@@ -4602,7 +4622,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
                 let mut style = stroke_style(&self.backend, &brush, tool);
                 if style.second_brush.is_none() { brush.second_brush = None; }
-                let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false);
+                let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
                 style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
@@ -4744,7 +4764,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.pending_chunk_dabs.clear();
                 self.finalized_real_points = 0;
-                self.builder.begin_calibrated(event, transform, self.settings.pressure.clone(), self.settings.tilt.clone());
+                let shift = Self::active_stroke_offset(self.active_stroke.as_ref().expect("set above"), self.document());
+                self.builder.begin(event, transform, self.settings.pressure.clone(), self.settings.tilt.clone(), step.map(|s| s.translated(layer_core::Point { x: -shift.x, y: -shift.y })));
                 self.record_builder_sample(event);
                 let active = self.active_stroke.as_mut().expect("set above");
                 self.dab_generator.reset_for_stroke_with_context(id, &active.brush, active.ordered_context);
@@ -4757,13 +4778,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .last()
                     .expect("begin adds a point");
                 self.begin_clone_stroke(point.position, offset);
-                self.track_estimate(event, transform);
+                self.track_estimate(event, transform, 0, guided);
             }
             PenPhase::Move => {
                 if self.active_stroke.is_none() {
                     return Ok(());
                 }
-                self.push_event_and_observe(event, transform);
+                let prev_len = self.builder.real_points().len();
+                let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
+                self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })));
                 let active = self.active_stroke.as_mut().unwrap();
                 if !event.flags.contains(SampleFlags::PREDICTED) {
                     active.last_real_frame_ns = self.frame_clock_ns;
@@ -4774,7 +4797,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.recording.observe(event);
                     active.tip.prediction.observe(event);
                 }
-                self.track_estimate(event, transform);
+                self.track_estimate(event, transform, prev_len, guided);
             }
             PenPhase::Up => {
                 if self.active_stroke.is_none() {
@@ -4785,7 +4808,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 let momentum = self.active_stroke.as_ref().unwrap().momentum.is_some();
                 if self.pending_up.take().is_none() && !momentum && self.builder.real_points().len()<MAX_CONTACT_POINTS {
-                    self.push_event_and_observe(event, transform);
+                    let prev_len = self.builder.real_points().len();
+                    let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
+                    self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })));
                     self.ramp_estimates_to_lift(event);
                     let active = self.active_stroke.as_ref().unwrap();
                     let settles = self.dab_generator.pen_up_settlement_micros(&active.brush, false) > 0
@@ -4809,7 +4834,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             self.dab_generator.frozen()
                         };
                         if !frozen {
-                            self.track_estimate(event, transform);
+                            self.track_estimate(event, transform, prev_len, guided);
                             self.pending_up = Some((event, self.frame_clock_ns.unwrap()));
                             return Ok(());
                         }
@@ -5202,6 +5227,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 requested_elapsed,
             );
         }
+        let stroke_offset = Self::active_stroke_offset(active, self.editor.document());
+        let tol_doc = layer_core::CURVE_FILL_TOLERANCE_PX
+            / f64::from(self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]).max(1e-6));
+        let curve = active.ruler.and_then(|r| {
+            r.curve().map(|c| (c.translated(layer_core::Point { x: -stroke_offset.x, y: -stroke_offset.y }), r.progress(), tol_doc))
+        });
         let input = TipInput {
             real: self.builder.real_points(),
             pending: &self.builder.real_points()[self.finalized_real_points..],
@@ -5211,6 +5242,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             boundary,
             held: active.taper.as_ref(),
             landing: active.landing.as_ref().map(|landing| (landing.preview.as_slice(), landing.path_diameters)),
+            curve,
         };
         let source = active.tip.build(&self.dab_generator, input, start, &mut self.dabs);
         self.push_active_preview(start);
@@ -6751,7 +6783,7 @@ mod tests {
             let document=canvas.document().clone();let checkpoint=canvas.checkpoint();
             input.push(event(3,PenPhase::Down,24.)).unwrap();canvas.render_frame().unwrap();
             for sequence in 4..(MAX_CONTACT_POINTS-remaining+3) {
-                canvas.builder.push(event(sequence as u64,PenPhase::Move,24.),TRANSFORM,PressureCurve::default());
+                canvas.builder.push(event(sequence as u64,PenPhase::Move,24.),TRANSFORM,PressureCurve::default(),None);
             }
             if remaining!=0 {
                 for sequence in [200_000,200_001] {input.push(event(sequence,PenPhase::Move,24.)).unwrap();}
@@ -10007,6 +10039,7 @@ mod tests {
                 event(sequence, PenPhase::Move, 8.),
                 ViewTransform::IDENTITY,
                 PressureCurve::default(),
+                None,
             );
         }
         engine.render_frame().unwrap();
@@ -10759,7 +10792,7 @@ mod tests {
                 }
                 _ => {
                     for sequence in 2..=MAX_CONTACT_POINTS as u64 {
-                        engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default());
+                        engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default(), None);
                     }
                     engine.render_frame().unwrap();
                     assert_eq!(engine.metrics().input_budget_completions, 1);
@@ -10804,7 +10837,7 @@ mod tests {
         input.push(event(1, PenPhase::Down, 8.)).unwrap();
         engine.render_frame_at(1_000_000).unwrap();
         for sequence in 2..=MAX_CONTACT_POINTS as u64 {
-            engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default());
+            engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default(), None);
         }
         engine.backend_mut().capture_blocked = true;
         for frame in 1..6u64 {
@@ -12338,7 +12371,7 @@ mod tests {
                 sample.surface_position.y = 24. + (sequence / 640) as f32 * 4.;
                 sample.pressure = if sequence % 3 == 0 { 0.5 } else { 0.9 };
                 if feedback {
-                    canvas.builder.push(sample, TRANSFORM, PressureCurve::default());
+                    canvas.builder.push(sample, TRANSFORM, PressureCurve::default(), None);
                 } else {
                     input.push(sample).unwrap();
                     if sequence % 512 == 0 { canvas.render_frame().unwrap(); }
@@ -18687,5 +18720,380 @@ mod tests {
         let before = preview.cells;
         preview.observe(64 << 10, 12.0);
         assert!(preview.cells < before);
+    }
+
+    #[test]
+    fn uncurved_strokes_leave_guided_off_and_keep_one_point_per_event() {
+        use layer_core::{InputFilter, Ruler, RulerGeometry};
+        let run = |brush: BrushSnapshot, ruler: Option<RulerGeometry>| {
+            let (mut producer, mut eng) = engine("uncurved", 256, 256);
+            eng.set_brush(brush).unwrap();
+            if let Some(geom) = ruler {
+                let r = Ruler::new(layer_core::authored::PortableId::from_bytes([7; 16]), geom);
+                eng.apply_edit(rulers_edit(eng.document(), vec![r])).unwrap();
+                eng.set_ruler_snapping(Some(12.));
+            }
+            for i in 0..=16 {
+                let t = i as f32 / 16.;
+                let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+                let mut ev = event(i as u64 + 1, phase, 24. + 180. * t);
+                ev.surface_position.y = 120. + 24. * (t * std::f32::consts::PI).sin();
+                ev.pressure = 0.25 + 0.65 * (t * std::f32::consts::PI).sin();
+                ev.timestamp_ns = (i as u64 + 1) * 8_000_000;
+                producer.push(ev).unwrap();
+                eng.render_frame().unwrap();
+            }
+            let stroke = eng.completed_stroke.as_ref().unwrap();
+            assert!(!stroke.ordered_context.expect("context set").guided);
+            assert_eq!(stroke.points.len(), 17);
+        };
+        let mut stamp = default_brush(DefaultBrushPreset::Airbrush);
+        stamp.stabilization.filter = InputFilter::Causal;
+        stamp.stabilization.strength = 0.5;
+        let mut ordered = default_brush(DefaultBrushPreset::Monoline);
+        ordered.stabilization.filter = InputFilter::Ordered;
+        ordered.stabilization.strength = 0.5;
+        let mut tapered = default_brush(DefaultBrushPreset::GPen);
+        tapered.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+        let line = RulerGeometry::Straight { start: Point { x: 20., y: 120. }, end: Point { x: 220., y: 120. } };
+        for (brush, ruler) in [
+            (stamp, None),
+            (ordered, None),
+            (default_brush(DefaultBrushPreset::Pencil), None),
+            (default_brush(DefaultBrushPreset::BristleDab), None),
+            (default_brush(DefaultBrushPreset::WetWatercolor), None),
+            (tapered, None),
+            (default_brush(DefaultBrushPreset::GPen), Some(line)),
+        ] {
+            run(brush, ruler);
+        }
+    }
+
+    #[test]
+    fn curved_strokes_follow_oval_and_fisheye_across_engines_zooms_turns_speed_and_prediction() {
+        use layer_core::{Affine, GuideCurve, InputFilter, Ruler, RulerConstraint, RulerGeometry};
+
+        let dist_to_curve = |curve: GuideCurve, p: Point| curve.at(curve.follow(None, p)).distance(p);
+
+        let engines = |name: &str| -> BrushSnapshot {
+            let mut b = match name {
+                "causal" => {
+                    let mut b = default_brush(DefaultBrushPreset::Airbrush);
+                    b.stabilization.filter = InputFilter::Causal;
+                    b
+                }
+                "ordered" => {
+                    let mut b = default_brush(DefaultBrushPreset::Monoline);
+                    b.stabilization.filter = InputFilter::Ordered;
+                    b
+                }
+                "dry" => default_brush(DefaultBrushPreset::Pencil),
+                "wet" => default_brush(DefaultBrushPreset::BristleDab),
+                "watercolor" => default_brush(DefaultBrushPreset::WetWatercolor),
+                _ => unreachable!(),
+            };
+            b.stabilization.strength = 1.0;
+            b.path.jitter_along = 0.;
+            b.path.jitter_across = 0.;
+            b.diameter = 12.0;
+            b
+        };
+
+        let oval_curve = GuideCurve::Ellipse {
+            center: Point { x: 256., y: 256. },
+            axis_a: Point { x: 180., y: 0. },
+            axis_b: Point { x: 0., y: 100. },
+        };
+        let fish_curve = GuideCurve::fisheye(
+            Affine::translation(Point { x: 256., y: 256. }),
+            Point::default(),
+            200.,
+            1.0,
+            Point { x: 0., y: 90. },
+            Point { x: 1., y: 0. },
+        )
+        .unwrap();
+
+        for zoom in [0.1f32, 1.0, 64.0] {
+            let bar = (0.25 / zoom).max(0.25);
+            for kind in ["causal", "ordered", "dry", "wet", "watercolor"] {
+                for (label, curve, range) in [
+                    ("oval", oval_curve, (0.0f64, 2.2f64)),
+                    ("fisheye", fish_curve, (-1.1f64, 1.1f64)),
+                ] {
+                    let (mut producer, mut eng) = engine("curved", 512, 512);
+                    let base_view = eng.view();
+                    eng.set_view(
+                        ViewState { document_to_surface: [zoom, 0., 0., zoom, 0., 0.], ..base_view },
+                        ViewTransform { revision: 1, surface_to_document: [1. / zoom, 0., 0., 1. / zoom, 0., 0.] },
+                    );
+                    eng.set_brush(engines(kind)).unwrap();
+                    let start_doc = curve.at(range.0);
+                    eng.set_ruler_override(
+                        1,
+                        RulerConstraint::curved(start_doc, curve, Some(range.0)),
+                    );
+                    for i in 0..=14 {
+                        let u = i as f64 / 14.;
+                        let t = range.0 + (range.1 - range.0) * u;
+                        let doc_p = curve.at(t);
+                        let phase = if i == 0 { PenPhase::Down } else if i == 14 { PenPhase::Up } else { PenPhase::Move };
+                        let mut ev = event(i as u64 + 1, phase, doc_p.x * zoom);
+                        ev.view_revision = 1;
+                        ev.surface_position = Point { x: doc_p.x * zoom, y: doc_p.y * zoom };
+                        ev.pressure = 0.7;
+                        ev.timestamp_ns = (i as u64 + 1) * 8_000_000;
+                        producer.push(ev).unwrap();
+                        eng.render_frame().unwrap();
+                    }
+                    assert!(!eng.backend.persistent.is_empty(), "{kind}/{label}@{zoom}");
+                    for dab in &eng.backend.persistent {
+                        let err = dist_to_curve(curve, dab.center);
+                        assert!(err <= bar, "{kind}/{label}@{zoom}: dab err {err} > {bar}");
+                    }
+                }
+            }
+        }
+
+        let (mut producer, mut eng) = engine("turns", 512, 512);
+        let mut brush = engines("ordered");
+        brush.diameter = 10.;
+        eng.set_brush(brush).unwrap();
+        let oval_geom = RulerGeometry::Ellipse {
+            center: Point { x: 256., y: 256. },
+            axis_a: Point { x: 150., y: 0. },
+            axis_b: Point { x: 0., y: 90. },
+        };
+        let oval = GuideCurve::Ellipse { center: Point { x: 256., y: 256. }, axis_a: Point { x: 150., y: 0. }, axis_b: Point { x: 0., y: 90. } };
+        eng.apply_edit(rulers_edit(eng.document(), vec![Ruler::new(layer_core::authored::PortableId::from_bytes([2; 16]), oval_geom)])).unwrap();
+        eng.set_ruler_snapping(Some(12.));
+        let steps = 80u32;
+        for i in 0..=steps {
+            let ang = f64::from(i) * (2.2 * std::f64::consts::TAU / f64::from(steps));
+            let pos = oval.at(ang);
+            let phase = if i == 0 { PenPhase::Down } else if i == steps { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(u64::from(i) + 1, phase, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = (u64::from(i) + 1) * 6_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame().unwrap();
+        }
+        let real = &eng.completed_stroke.as_ref().unwrap().points;
+        assert!(real.len() > 80);
+        for w in real.windows(2) {
+            assert!(w[0].position.distance(w[1].position) < 40., "no jump across two turns");
+            assert!(dist_to_curve(oval, w[1].position) <= 0.25);
+        }
+
+        let (mut producer, mut eng) = engine("thin-cross", 512, 512);
+        eng.set_brush(engines("ordered")).unwrap();
+        let thin = GuideCurve::Ellipse { center: Point { x: 256., y: 256. }, axis_a: Point { x: 100., y: 0. }, axis_b: Point { x: 0., y: 1. } };
+        eng.set_ruler_override(1, RulerConstraint::curved(Point { x: 256., y: 257. }, thin, Some(std::f64::consts::FRAC_PI_2)));
+        for (seq, (phase, x, y)) in [
+            (PenPhase::Down, 256., 257.),
+            (PenPhase::Move, 256., 255.),
+            (PenPhase::Move, 280., 255.),
+            (PenPhase::Up, 300., 255.),
+        ].into_iter().enumerate() {
+            let mut ev = event(seq as u64 + 1, phase, x);
+            ev.surface_position = Point { x, y };
+            ev.timestamp_ns = (seq as u64 + 1) * 8_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame().unwrap();
+        }
+        for dab in &eng.backend.persistent {
+            assert!(dab.center.y >= 256. - 0.1, "crossing center of 100x1 oval stays on near side: {:?}", dab.center);
+            assert!(dist_to_curve(thin, dab.center) <= 0.25);
+        }
+
+        let (mut producer, mut eng) = engine("fast-pred", 512, 512);
+        eng.set_brush(engines("ordered")).unwrap();
+        eng.set_ruler_override(1, RulerConstraint::curved(oval.at(0.), oval, Some(0.)));
+        for i in 0..8u32 {
+            let ang = f64::from(i) * 0.28;
+            let pos = oval.at(ang);
+            let mut ev = event(u64::from(i) + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = (u64::from(i) + 1) * 4_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame().unwrap();
+        }
+        let mut pred = event(9, PenPhase::Move, oval.at(2.5).x);
+        pred.surface_position = oval.at(2.5);
+        pred.flags = SampleFlags::PREDICTED;
+        pred.timestamp_ns = 36_000_000;
+        producer.push(pred).unwrap();
+        eng.render_frame().unwrap();
+        assert!(!eng.backend.preview.is_empty());
+        for dab in &eng.backend.preview {
+            assert!(dist_to_curve(oval, dab.center) <= 0.25, "predicted tip off curve: {:?}", dab.center);
+        }
+        let mut up = event(10, PenPhase::Up, oval.at(2.5).x);
+        up.surface_position = oval.at(2.5);
+        up.timestamp_ns = 36_000_000;
+        producer.push(up).unwrap();
+        eng.render_frame().unwrap();
+        for dab in &eng.backend.persistent {
+            assert!(dist_to_curve(oval, dab.center) <= 0.25, "5000 px/s off curve: {:?}", dab.center);
+        }
+
+        let (mut producer, mut eng) = engine("engine-pred", 512, 512);
+        eng.set_brush(engines("ordered")).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        eng.set_ruler_override(1, RulerConstraint::curved(oval.at(0.), oval, Some(0.)));
+        for i in 0..8u32 {
+            let ang = f64::from(i) * 0.2;
+            let pos = oval.at(ang);
+            let mut ev = event(u64::from(i) + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = (u64::from(i) + 1) * 4_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame_at(ev.timestamp_ns).unwrap();
+        }
+        assert!(!eng.backend.preview.is_empty());
+        for dab in &eng.backend.preview {
+            assert!(dist_to_curve(oval, dab.center) <= 0.25, "engine extrapolated tip off curve: {:?}", dab.center);
+        }
+
+        let (mut producer, mut eng) = engine("taper-ext", 512, 512);
+        let mut classic = default_brush(DefaultBrushPreset::GPen);
+        classic.stabilization.filter = InputFilter::Causal;
+        classic.stabilization.strength = 1.0;
+        classic.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+        eng.set_brush(classic).unwrap();
+        eng.set_ruler_override(1, RulerConstraint::curved(oval.at(0.), oval, Some(0.)));
+        for i in 0..=16u32 {
+            let ang = f64::from(i) * (1.8 / 16.);
+            let pos = oval.at(ang);
+            let mut ev = event(u64::from(i) + 1, if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move }, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = (u64::from(i) + 1) * 8_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame().unwrap();
+        }
+        let max_taper_err = eng.backend.persistent.iter().map(|d| dist_to_curve(oval, d.center)).fold(0.0f32, f32::max);
+        assert!(max_taper_err <= 1.0, "classic taper extension left oval by {max_taper_err} px");
+    }
+
+    #[test]
+    fn curved_stroke_correction_refills_both_sides_without_moving_and_rebuilds_equally() {
+        use layer_core::{GuideCurve, RulerConstraint};
+        let oval = GuideCurve::Ellipse { center: Point { x: 256., y: 256. }, axis_a: Point { x: 180., y: 0. }, axis_b: Point { x: 0., y: 120. } };
+
+        let (mut producer, mut eng) = engine("curve-correct", 512, 512);
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.stabilization.strength = 1.0;
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_ruler_override(1, RulerConstraint::curved(oval.at(0.), oval, Some(0.)));
+
+        let mut down = event(1, PenPhase::Down, oval.at(0.).x);
+        down.surface_position = oval.at(0.);
+        down.pressure = 0.2;
+        down.timestamp_ns = 1_000_000;
+        producer.push(down).unwrap();
+
+        let mut est = event(2, PenPhase::Move, oval.at(0.6).x);
+        est.surface_position = oval.at(0.6);
+        est.pressure = 0.2;
+        est.flags = SampleFlags::ESTIMATED;
+        est.timestamp_ns = 5_000_000;
+        producer.push(est).unwrap();
+
+        let mut next = event(3, PenPhase::Move, oval.at(1.2).x);
+        next.surface_position = oval.at(1.2);
+        next.pressure = 0.2;
+        next.timestamp_ns = 5_000_000;
+        producer.push(next).unwrap();
+        eng.render_frame().unwrap();
+
+        let before: Vec<_> = eng.builder.real_points().to_vec();
+        assert!(before.len() > 5, "wide oval spans must emit filled points on both sides");
+        let mid_idx = before.iter().position(|p| p.position.distance(oval.at(0.6)) < 1e-2).unwrap();
+        assert!(mid_idx > 1 && mid_idx + 1 < before.len());
+
+        let mut corr = est;
+        corr.pressure = 0.95;
+        corr.flags = SampleFlags::CORRECTION;
+        corr.surface_position = Point { x: 10., y: 10. };
+        let dabs_before = eng.backend.preview.clone();
+        producer.push(corr).unwrap();
+        eng.render_frame().unwrap();
+        let dabs_after = eng.backend.preview.clone();
+        let max_radius = |dabs: &[Dab]| dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+        assert!(max_radius(&dabs_after) > max_radius(&dabs_before) + 0.5, "correction grows dab width between points");
+
+        let after: Vec<_> = eng.builder.real_points().to_vec();
+        assert_eq!(after.len(), before.len());
+        for (a, b) in after.iter().zip(&before) {
+            assert_eq!(a.position, b.position, "correction keeps every curve position");
+        }
+        assert!(after[mid_idx - 1].pressure > before[mid_idx - 1].pressure + 0.1, "left filled neighbor updated");
+        assert!(after[mid_idx + 1].pressure > before[mid_idx + 1].pressure + 0.1, "right filled neighbor updated");
+
+        let mut up = event(4, PenPhase::Up, oval.at(1.5).x);
+        up.surface_position = oval.at(1.5);
+        up.pressure = 0.5;
+        up.timestamp_ns = 12_000_000;
+        producer.push(up).unwrap();
+        eng.render_frame().unwrap();
+
+        let live_dabs = eng.backend.persistent.clone();
+        let stroke = eng.completed_stroke.as_ref().unwrap().clone();
+        let mut rebuilt = Vec::new();
+        DabGenerator::generate(&stroke, eng.document().composition().color.space, &mut rebuilt);
+        assert_eq!(live_dabs, rebuilt, "rebuild matches live curved stroke");
+
+        let mut live_edit_dabs = Vec::new();
+        let editable = eng.live_edit.editable.as_ref().unwrap();
+        let (resolved_brush, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &brush).unwrap();
+        let mut live_gen = DabGenerator::new(eng.document().composition().color.space);
+        live_gen.reset_for_stroke_with_context(editable.seed_stroke_id, &resolved_brush, stroke.ordered_context.unwrap());
+        live_gen.set_barrel_twist(stroke.barrel_twist);
+        live_gen.append_points(&stroke.points, &resolved_brush, true, &mut live_edit_dabs);
+        live_gen.finish(&resolved_brush, &mut live_edit_dabs);
+        live_gen.drain_second(&mut live_edit_dabs);
+        assert_eq!(live_dabs, live_edit_dabs, "live edit matches live curved stroke");
+
+        let (mut r_in, mut r_eng) = engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+        r_eng.apply_edit(references(r_eng.document(), [photo_handle()].into())).unwrap();
+        r_eng.set_retouch(Some(RetouchSource::References));
+        let mut r_brush = default_brush(DefaultBrushPreset::GPen);
+        r_brush.stabilization.strength = 1.0;
+        r_eng.set_brush(r_brush).unwrap();
+        r_eng.render_frame().unwrap();
+        let small_oval = GuideCurve::Ellipse { center: Point { x: 32., y: 32. }, axis_a: Point { x: 20., y: 0. }, axis_b: Point { x: 0., y: 14. } };
+        r_eng.set_ruler_override(1, RulerConstraint::curved(small_oval.at(0.), small_oval, Some(0.)));
+        for (seq, (phase, ang)) in [(PenPhase::Down, 0.0), (PenPhase::Move, 0.9), (PenPhase::Up, 1.8)].into_iter().enumerate() {
+            let pos = small_oval.at(ang);
+            let mut ev = event(seq as u64 + 1, phase, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = (seq as u64 + 1) * 10_000_000;
+            r_in.push(ev).unwrap();
+            r_eng.render_frame().unwrap();
+        }
+        let retouch_live = r_eng.backend.persistent.clone();
+        let retouch_id = r_eng.completed_stroke.as_ref().unwrap().id;
+        r_eng.backend.persistent.clear();
+        r_eng.backend_mut().retouch_misses.push(retouch_id);
+        r_eng.render_frame().unwrap();
+        assert_eq!(r_eng.backend.persistent, retouch_live, "retouch replay matches live curved stroke");
+
+        let (_, mut vec_eng) = engine("vec-curve", 512, 512);
+        let mut vbrush = default_brush(DefaultBrushPreset::GPen);
+        vbrush.stabilization.strength = 1.0;
+        vbrush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [4., 4.], ..Default::default() };
+        vec_eng.set_brush(vbrush).unwrap();
+        vec_eng.set_ruler_override(1, RulerConstraint::curved(oval.at(0.), oval, Some(0.)));
+        let mut vstroke = vec_eng.begin_vector_stroke(1, down, [0., 0.], 0.5);
+        assert!(vec_eng.push_vector_stroke(&mut vstroke, est));
+        assert!(vec_eng.push_vector_stroke(&mut vstroke, next));
+        assert!(vec_eng.push_vector_stroke(&mut vstroke, corr));
+        assert!(vec_eng.push_vector_stroke(&mut vstroke, up));
+        let vsamples = vstroke.samples();
+        assert!(vsamples.len() > 5);
+        for &(pt, _) in &vsamples {
+            let p = Point { x: pt[0] as f32, y: pt[1] as f32 };
+            assert!(oval.at(oval.follow(None, p)).distance(p) <= 0.5, "vector stroke sample off oval: {pt:?}");
+        }
     }
 }

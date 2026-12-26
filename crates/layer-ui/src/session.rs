@@ -8741,10 +8741,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(mixing.then_some(tool_settings::COLOR_MIXING_COMMANDS).into_iter().flatten())
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
                 .chain(turning.into_iter().flatten())
-                .chain(matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }).then_some(CommandId::FigureSquare))
+                .chain((matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. } | LayerCanvasTool::Ruler { kind: RulerKind::Ellipse })
+                    || (matches!(tool, LayerCanvasTool::Ruler { .. }) && guide.is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse))).then_some(CommandId::FigureSquare))
                 .chain(arranging.then_some(CommandId::ScaleOutlineWidths))
                 .chain(editing_points.then_some([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath]).into_iter().flatten())
-                .map(|command| ToolSettingAction::new(command, command.is_toggle()))
+                .map(|command| {
+                    let action = ToolSettingAction::new(command, command.is_toggle());
+                    if command == CommandId::FigureSquare && matches!(tool, LayerCanvasTool::Ruler { .. }) { action.before(rulers::GUIDE_OPACITY) } else { action }
+                })
                 .collect()
         };
         self.sync_retouch();
@@ -12903,7 +12907,7 @@ mod tests {
         s.frame(1, 1).unwrap();
         invoke(&mut s, CommandId::Ruler);
         assert!(s.state.tool_set.groups.is_empty());
-        assert_eq!(s.state.tool_set.subtools.len(), 5);
+        assert_eq!(s.state.tool_set.subtools.len(), 6);
         assert_eq!(s.state.tool_actions.len(), 3);
         assert!(s.command(CommandId::ShowRulers).checkable);
         assert!(s.command(CommandId::SnapRulers).checkable);

@@ -275,6 +275,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             self.layer_interaction.tool,
             LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }
                 | LayerCanvasTool::Selection { kind: SelectionTool::Rectangle | SelectionTool::Ellipse }
+                | LayerCanvasTool::Ruler { kind: RulerKind::Ellipse }
         )
     }
     pub(super) fn shape_perspective(&self) -> Option<Perspective> {
@@ -323,7 +324,13 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn shape_drag_square(&self) -> bool {
         match self.layer_interaction.tool {
-            LayerCanvasTool::Figure { .. } => self.figure_options.square || self.interaction.modifiers.shift,
+            LayerCanvasTool::Figure { .. } | LayerCanvasTool::Ruler { kind: RulerKind::Ellipse } => {
+                self.figure_options.square || self.interaction.modifiers.shift
+            }
+            LayerCanvasTool::Ruler { .. } | LayerCanvasTool::Move => {
+                (self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse) && self.figure_options.square)
+                    || self.interaction.modifiers.shift
+            }
             LayerCanvasTool::Selection { .. } => {
                 let (mods, opts) = (self.selection_geometry_modifiers(), &self.selection_tools.options);
                 mods.shift || (opts.constraint == SelectionConstraint::Ratio && opts.ratio[0] == opts.ratio[1])
@@ -348,7 +355,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn begin_shape_drag(&mut self, p: Point, is_line: bool) -> Point {
         let (guide, line, start) = if is_line {
             let snap = (self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight))
-                .then(|| layer_core::choose_ruler(self.engine.document().working_rulers(), p, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit()))))
+                .then(|| self.choose_tool_ruler(p, true))
                 .flatten();
             (None, snap, p)
         } else {

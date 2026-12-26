@@ -737,10 +737,12 @@ pub(crate) fn resolve_live_brush_and_style(
         return None;
     }
     let exact = editable.stroke.ordered_context.is_some_and(|ctx| ctx.exact);
+    let guided = editable.stroke.ordered_context.is_some_and(|ctx| ctx.guided);
     let mut brush = crate::canvas::resolve_input_brush(
         candidate_brush,
         editable.tool_is_pen,
         exact,
+        guided,
         editable.effective_tilt,
         Some(editable.input_scale),
     )

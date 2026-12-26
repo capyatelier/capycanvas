@@ -28,7 +28,7 @@ impl Line {
     fn allows_shape_snap(&self) -> bool {
         self.snapped.is_none()
             && self.continues.is_none()
-            && !self.stroke.ruler().is_some_and(|r| r.is_perspective())
+            && !self.stroke.ruler().is_some_and(|r| r.is_perspective() || r.is_curved())
             && self.surface_length >= SNAP_MIN_LENGTH_PX
     }
 }
@@ -336,15 +336,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn queue_vector_erase(&mut self, raw: Point) {
-        let scale = 1. / self.ruler_unit().max(1e-6);
+        let unit = self.ruler_unit().max(1e-6);
+        let scale = 1. / unit;
+        let tol = layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(unit);
         let Some(erasing) = &mut self.vector_lines.erasing else { return };
+        let offset = self.engine.document().scene().occurrence_offset64(erasing.layer);
         let p = if let Some(ruler) = erasing.ruler.as_mut() {
             ruler.resolve_at(raw, scale);
-            ruler.project(raw)
+            if let Some(curve) = ruler.curve() && let Some((prev, next, on)) = ruler.follow(raw) {
+                if let Some(from) = prev {
+                    for (_, mid) in curve.between(from, next, tol) {
+                        erasing.pending.push([f64::from(mid.x) - offset[0], f64::from(mid.y) - offset[1]]);
+                    }
+                }
+                on
+            } else {
+                ruler.project(raw)
+            }
         } else {
             raw
         };
-        let offset = self.engine.document().scene().occurrence_offset64(erasing.layer);
         erasing.pending.push([f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]]);
     }
     fn erase_queued_samples(&mut self) {

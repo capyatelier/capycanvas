@@ -297,7 +297,8 @@ fn encode_guides(guides:&Guides)->Result<Value,String> {
         if !seen.insert(*id) {return Err("Duplicate ruler identity".into());} geometry.validate().map_err(|e|e.to_string())?;
         let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
             RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections}),
-            RulerGeometry::Perspective(perspective)=>encode_perspective(perspective)?};
+            RulerGeometry::Perspective(perspective)=>encode_perspective(perspective)?,
+            RulerGeometry::Ellipse {center,axis_a,axis_b}=>json!({"kind":"ellipse","center":v::encode_point(center)?,"axis_a":v::encode_point(axis_a)?,"axis_b":v::encode_point(axis_b)?})};
         let mut ruler=json!({"id":id,"geometry":geometry}).as_object().unwrap().clone();set_bool(&mut ruler,"paused",*paused,false);
         if let Some(layer)=layer {ruler.insert("layer".into(),json!(layer));}
         rulers.push(Value::Object(ruler));
@@ -317,6 +318,10 @@ fn decode_guides(value:&Value)->DecodeResult<Guides> {
                 let sections=u8::try_from(sections).map_err(|_|DecodeError::Unsupported("Too many symmetry sections".into()))?;
                 RulerGeometry::Symmetry {center:v::parse_point(v::required(data,"center")?)?,end:v::parse_point(v::required(data,"end")?)?,mode,sections}},
             "perspective"=>RulerGeometry::Perspective(decode_perspective(geometry)?),
+            "ellipse"=> {let data=fields(geometry,&["kind","center","axis_a","axis_b"])?;
+                let geometry=RulerGeometry::Ellipse {center:v::parse_point(v::required(data,"center")?)?,axis_a:v::parse_point(v::required(data,"axis_a")?)?,axis_b:v::parse_point(v::required(data,"axis_b")?)?};
+                geometry.validate().map_err(|e|DecodeError::Invalid(e.to_string()))?;
+                geometry},
             name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};
         let (start,end)=geometry.handles();
         if end==Some(start) {return Err("Ruler endpoints must be distinct".into());}

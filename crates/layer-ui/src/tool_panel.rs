@@ -191,6 +191,7 @@ impl UiState {
         let mut taper_emitted = taper_option.is_none();
         let mut group = "";
         let mut grid = None;
+        let mut placed_actions = Vec::new();
         for entry in entries {
             let control = match entry {
                 SettingEntry::Range { id, label, bounds: [lower, upper] } => {
@@ -220,7 +221,16 @@ impl UiState {
                     ToolOption::Checklist { before: Some(id), .. } | ToolOption::Button { before: Some(id), .. } => !own && *id == control.id,
                     _ => false,
                 });
-                if group.is_empty() { rows.extend(opening(false).map(option)); }
+                if group.is_empty() {
+                    for &(action, state) in &joined {
+                        if action.before == Some(control.id) {
+                            placed_actions.push(action.command);
+                            let item = command(action, state, caption(state));
+                            rows.push(if action.checkable { ToolPanelRow::Check(item) } else { ToolPanelRow::Button(item) });
+                        }
+                    }
+                    rows.extend(opening(false).map(option));
+                }
                 for choice in opening(true) {
                     if let ToolOption::Choice { id, heading: Some(text), .. } = choice { rows.push(ToolPanelRow::Heading { id, text: text.clone() }); }
                     rows.push(option(choice));
@@ -254,6 +264,7 @@ impl UiState {
         let mut dropdowns = Vec::new();
         let mut open_row = None;
         for &(action, state) in &joined {
+            if placed_actions.contains(&action.command) { continue; }
             if let Some(group) = action.group() {
                 if top_mode(group) { continue; }
                 if action.checkable {

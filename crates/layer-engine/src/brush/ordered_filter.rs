@@ -552,7 +552,8 @@ impl OrderedInputPipeline {
         let (motion, lane_response) =
             brush.options.as_ref().map_or(([0.0; 3], [0.0; 5]), |opt| (opt.motion, opt.lane_response));
         let (period_ms, active) = (ctx.period_ms(), !ctx.exact && !ctx.steady);
-        let motion_kernel = (active && motion[0] > 0.0)
+        let pos_active = active && !ctx.guided;
+        let motion_kernel = (pos_active && motion[0] > 0.0)
             .then(|| {
                 brush.motion_kernels.0.as_deref()
                     .filter(|p| p.matches(motion[0], motion[1]))
@@ -560,7 +561,7 @@ impl OrderedInputPipeline {
             })
             .flatten()
             .filter(|k| k.radius > 0);
-        let stab_radius = if active {
+        let stab_radius = if pos_active {
             (120.0_f64 * f64::from(motion[2].clamp(0.0, 1.0)).powf(2.2)).floor() as usize
         } else { 0 };
         let (s, p) = (
@@ -569,7 +570,7 @@ impl OrderedInputPipeline {
         );
         let pressure_enabled = ctx.pressure_active();
         let use_queue = active && (s > 0.0 || (pressure_enabled && p > 0.0));
-        let destep_active = active && ctx.zoom.is_finite() && ctx.zoom > 0.0 && ctx.destep_until > 0;
+        let destep_active = pos_active && ctx.zoom.is_finite() && ctx.zoom > 0.0 && ctx.destep_until > 0;
         Self {
             ctx, sample_count: 0, last_time_ms: None, history_time_ms: 0.0,
             motion: CenteredFilter::new(

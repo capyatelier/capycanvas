@@ -17,14 +17,19 @@ pub struct ToolSettingAction {
     pub command: crate::CommandId,
     pub checkable: bool,
     pub(crate) reset_default: bool,
+    pub(crate) before: Option<&'static str>,
 }
 
 impl ToolSettingAction {
     pub(crate) const fn new(command: crate::CommandId, checkable: bool) -> Self {
-        Self { command, checkable, reset_default: false }
+        Self { command, checkable, reset_default: false, before: None }
     }
     pub(crate) const fn with_default(mut self, reset_default: bool) -> Self {
         self.reset_default = reset_default;
+        self
+    }
+    pub(crate) const fn before(mut self, id: &'static str) -> Self {
+        self.before = Some(id);
         self
     }
 }

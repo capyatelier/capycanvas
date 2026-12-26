@@ -516,14 +516,14 @@ pub struct OrderedStrokeContext {
     pub is_pen: bool, #[serde(default = "default_true")] pub tilt_measured: bool,
     pub zoom: f32, pub display_scale: f32, pub pen_scale: f32, pub pressure_enabled: bool,
     pub finger_force: Option<f32>, #[serde(default)] pub view_rotation: f32,
-    pub in_pad: bool, pub exact: bool,
+    pub in_pad: bool, pub exact: bool, #[serde(default)] pub guided: bool,
     pub steady: bool, pub detached_motion: bool, pub destep_until: u32,
 }
 impl Default for OrderedStrokeContext {
     fn default() -> Self {
         Self { is_pen: true, tilt_measured: true, zoom: 1.0, display_scale: 1.0, pen_scale: 1.0,
             pressure_enabled: true, finger_force: None, view_rotation: 0.0,
-            in_pad: false, exact: false, steady: false, detached_motion: false, destep_until: 0 }
+            in_pad: false, exact: false, guided: false, steady: false, detached_motion: false, destep_until: 0 }
     }
 }
 impl OrderedStrokeContext {
@@ -531,6 +531,7 @@ impl OrderedStrokeContext {
     pub fn has_tilt(self) -> bool { self.is_pen && self.tilt_measured }
     pub fn has_pressure(self) -> bool { self.is_pen || self.finger_force.is_some() }
     pub fn pressure_active(self) -> bool { self.pressure_enabled && self.has_pressure() }
+    pub fn plain_chords(self) -> bool { self.exact || self.guided }
     pub fn for_view(is_pen: bool, zoom: f32, display_scale: f32) -> Self {
         Self { is_pen, tilt_measured: is_pen, zoom: Self::positive_or_one(zoom),
             display_scale: Self::positive_or_one(display_scale), pressure_enabled: is_pen, ..Self::default() }

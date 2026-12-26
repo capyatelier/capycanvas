@@ -341,9 +341,18 @@ pub(crate) fn extend_prediction(predicted: &mut Vec<StrokePoint>, point: StrokeP
     predicted.push(point);
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CurveStep { pub curve: layer_core::GuideCurve, pub from: Option<f64>, pub to: f64, pub position: Point, pub tolerance_doc: f64 }
+impl CurveStep {
+    pub(crate) fn translated(self, delta: Point) -> Self {
+        Self { curve: self.curve.translated(delta), position: Point { x: self.position.x + delta.x, y: self.position.y + delta.y }, ..self }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StrokeBuilder {
     real: Vec<StrokePoint>,
+    filled: Option<Vec<f32>>,
     sample_ns: Option<Vec<u64>>,
     predicted: Vec<StrokePoint>,
     start_ns: Option<u64>,
@@ -355,6 +364,7 @@ impl StrokeBuilder {
     pub fn with_capacity(samples: usize) -> Self {
         Self {
             real: Vec::with_capacity(samples),
+            filled: None,
             sample_ns: None,
             predicted: Vec::with_capacity(PREDICTED_POINTS),
             start_ns: None,
@@ -363,20 +373,30 @@ impl StrokeBuilder {
         }
     }
 
-    pub fn begin(&mut self, event: PenEvent, transform: ViewTransform, curve: PressureCurve) {
-        self.begin_calibrated(event, transform, curve, TiltCurve::default());
-    }
-
-    pub(crate) fn begin_calibrated(&mut self, event: PenEvent, transform: ViewTransform, curve: PressureCurve, tilt: TiltCurve) {
+    pub(crate) fn begin(
+        &mut self,
+        event: PenEvent,
+        transform: ViewTransform,
+        curve: PressureCurve,
+        tilt: TiltCurve,
+        step: Option<CurveStep>,
+    ) {
         self.real.clear();
+        self.filled = None;
         if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         self.predicted.clear();
         self.start_ns = Some(event.timestamp_ns);
         self.tilt = tilt;
-        self.push(event, transform, curve);
+        self.push(event, transform, curve, step);
     }
 
-    pub fn push(&mut self, event: PenEvent, transform: ViewTransform, curve: PressureCurve) {
+    pub(crate) fn push(
+        &mut self,
+        event: PenEvent,
+        transform: ViewTransform,
+        curve: PressureCurve,
+        step: Option<CurveStep>,
+    ) {
         let Some(start_ns) = self.start_ns else {
             return;
         };
@@ -384,6 +404,7 @@ impl StrokeBuilder {
             return;
         }
         let mut point = calibrated_stroke_point(event, transform, curve, &self.tilt, start_ns);
+        if let Some(step) = step { point.position = step.position; }
         if event.flags.contains(SampleFlags::PREDICTED) {
             if self.real.last().is_some_and(|last| point.elapsed_micros <= last.elapsed_micros) {
                 return;
@@ -395,12 +416,60 @@ impl StrokeBuilder {
             }
             self.predicted.clear();
             self.last_event = Some(event);
+            let sample_time = self.sample_ns.as_ref().map(|ns| {
+                let latest = ns.last().copied().unwrap_or(0);
+                if matches!(event.phase, PenPhase::Down | PenPhase::Move) { latest.max(event.timestamp_ns) } else { latest }
+            });
+            if let Some(step) = step && let (Some(prev), Some(from)) = (self.real.last().copied(), step.from)
+                && step.curve.steps(from, step.to, step.tolerance_doc) > 1
+            {
+                let filled = self.filled.get_or_insert_with(|| vec![0.; self.real.len()]);
+                for (u, pos) in step.curve.between(from, step.to, step.tolerance_doc) {
+                    let mut mid = crate::brush::interpolate_point(prev, point, u);
+                    mid.position = pos;
+                    self.real.push(mid);
+                    filled.push(u);
+                    if let (Some(ns), Some(t)) = (&mut self.sample_ns, sample_time) { ns.push(t); }
+                }
+            }
             self.real.push(point);
-            if let Some(sample_ns) = &mut self.sample_ns {
-                let latest_ns = sample_ns.last().copied().unwrap_or(0);
-                sample_ns.push(if matches!(event.phase, PenPhase::Down | PenPhase::Move) { latest_ns.max(event.timestamp_ns) } else { latest_ns });
+            if let Some(filled) = &mut self.filled { filled.push(0.); }
+            if let (Some(ns), Some(t)) = (&mut self.sample_ns, sample_time) { ns.push(t); }
+        }
+    }
+
+    pub(crate) fn correct_curved(
+        &mut self,
+        indices: &[usize],
+        consumed: usize,
+        calibrated: StrokePoint,
+        mut on_replace: impl FnMut(usize, StrokePoint),
+    ) -> (bool, Option<usize>) {
+        let (mut changed, mut first_index) = (false, None);
+        for &index in indices {
+            if index < consumed || index >= self.real.len() || self.filled.as_deref().and_then(|f| f.get(index)).is_some_and(|&u| u > 0.) { continue; }
+            let old = self.real[index];
+            let new = StrokePoint { position: old.position, elapsed_micros: old.elapsed_micros, ..calibrated };
+            if new != old {
+                self.real[index] = new;
+                on_replace(index, new);
+                changed = true;
+                first_index = Some(first_index.map_or(index, |cur: usize| cur.min(index)));
+            }
+            let Some(filled) = self.filled.as_deref() else { continue };
+            let (mut left, mut right) = (index, index + 1);
+            while left > 0 && filled[left - 1] > 0. { left -= 1; }
+            while right < self.real.len() && filled[right] > 0. { right += 1; }
+            for (a_idx, b_idx) in [(left > 0 && left < index).then_some((left - 1, index)), (right < self.real.len() && right > index + 1).then_some((index, right))].into_iter().flatten() {
+                let (a, b) = (self.real[a_idx], self.real[b_idx]);
+                for idx in (a_idx + 1).max(consumed)..b_idx {
+                    let old = self.real[idx];
+                    let updated = StrokePoint { position: old.position, elapsed_micros: old.elapsed_micros, ..crate::brush::interpolate_point(a, b, filled[idx]) };
+                    if updated != old { self.real[idx] = updated; on_replace(idx, updated); changed = true; }
+                }
             }
         }
+        (changed, first_index)
     }
 
     pub fn real_points(&self) -> &[StrokePoint] {
@@ -440,6 +509,7 @@ impl StrokeBuilder {
     pub(crate) fn truncate_real(&mut self, len: usize) {
         if len >= self.real.len() { return; }
         self.real.truncate(len);
+        if let Some(filled) = &mut self.filled { filled.truncate(len); }
         if let Some(sample_ns) = &mut self.sample_ns { sample_ns.truncate(len); }
         self.predicted.clear();
         self.last_event = None;
@@ -469,12 +539,14 @@ impl StrokeBuilder {
         self.predicted.clear();
         let points = Arc::from(self.real.as_slice());
         self.real.clear();
+        self.filled = None;
         if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         Some(points)
     }
 
     pub fn cancel(&mut self) {
         self.real.clear();
+        self.filled = None;
         if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         self.predicted.clear();
         self.start_ns = None;
@@ -708,17 +780,19 @@ mod tests {
         let mut builder = StrokeBuilder::with_capacity(8);
         let mut first = event(1, false);
         first.phase = PenPhase::Down;
-        builder.begin(first, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.begin(first, ViewTransform::IDENTITY, PressureCurve::default(), TiltCurve::default(), None);
         builder.push(
             event(2, true),
             ViewTransform::IDENTITY,
             PressureCurve::default(),
+            None,
         );
         assert_eq!(builder.predicted_points().len(), 1);
         builder.push(
             event(3, false),
             ViewTransform::IDENTITY,
             PressureCurve::default(),
+            None,
         );
         assert!(builder.predicted_points().is_empty());
         assert_eq!(builder.finish().unwrap().len(), 2);
@@ -746,12 +820,15 @@ mod tests {
             event(1, false),
             ViewTransform::IDENTITY,
             PressureCurve::default(),
+            TiltCurve::default(),
+            None,
         );
         for sequence in 2..102 {
             builder.push(
                 event(sequence, true),
                 ViewTransform::IDENTITY,
                 PressureCurve::default(),
+                None,
             );
         }
         assert_eq!(builder.predicted_points().len(), 32);
@@ -763,18 +840,18 @@ mod tests {
     #[test]
     fn a_prediction_delivered_without_a_new_real_sample_replaces_the_previous_one() {
         let mut builder = StrokeBuilder::with_capacity(8);
-        builder.begin(PenEvent { phase: PenPhase::Down, ..event(1, false) }, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.begin(PenEvent { phase: PenPhase::Down, ..event(1, false) }, ViewTransform::IDENTITY, PressureCurve::default(), TiltCurve::default(), None);
         let deliver = |builder: &mut StrokeBuilder, turn: f32| for sequence in 2..5 {
             let mut predicted = event(sequence, true);
             predicted.surface_position.y += turn * sequence as f32;
-            builder.push(predicted, ViewTransform::IDENTITY, PressureCurve::default());
+            builder.push(predicted, ViewTransform::IDENTITY, PressureCurve::default(), None);
         };
         deliver(&mut builder, 0.);
         deliver(&mut builder, 2.);
         let trajectory: Vec<_> = builder.predicted_points().iter().map(|p| (p.elapsed_micros, p.position.y)).collect();
         assert_eq!(trajectory, [(1000, 20.), (2000, 22.), (3000, 24.)],
             "the platform tip reads one ascending trajectory from the latest delivery");
-        builder.push(event(5, false), ViewTransform::IDENTITY, PressureCurve::default());
+        builder.push(event(5, false), ViewTransform::IDENTITY, PressureCurve::default(), None);
         assert!(builder.predicted_points().is_empty());
     }
 
@@ -794,10 +871,10 @@ mod tests {
         assert_eq!(filtered_up.timestamp_ns, 10_000_000);
 
         let mut builder = StrokeBuilder::with_capacity(8);
-        builder.begin(down, ViewTransform::IDENTITY, PressureCurve::default());
-        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 15_000_000, ..event(6, false) }, ViewTransform::IDENTITY, PressureCurve::default());
-        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 12_000_000, ..event(7, false) }, ViewTransform::IDENTITY, PressureCurve::default());
-        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 14_000_000, ..event(8, true) }, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.begin(down, ViewTransform::IDENTITY, PressureCurve::default(), TiltCurve::default(), None);
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 15_000_000, ..event(6, false) }, ViewTransform::IDENTITY, PressureCurve::default(), None);
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 12_000_000, ..event(7, false) }, ViewTransform::IDENTITY, PressureCurve::default(), None);
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 14_000_000, ..event(8, true) }, ViewTransform::IDENTITY, PressureCurve::default(), None);
         assert!(builder.predicted_points().is_empty());
         assert!(builder.real_points().windows(2).all(|pair| pair[1].elapsed_micros >= pair[0].elapsed_micros));
     }

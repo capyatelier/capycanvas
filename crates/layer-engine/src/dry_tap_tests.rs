@@ -585,7 +585,7 @@ fn dry_contact_budget_keeps_the_last_real_move_after_a_sample_gap() {
             }
             engine
                 .builder
-                .push(pen, ViewTransform::IDENTITY, PressureCurve::default());
+                .push(pen, ViewTransform::IDENTITY, PressureCurve::default(), None);
             if !feedback {
                 engine.append_real_point(engine.builder.real_points().len() - 1, false);
             }

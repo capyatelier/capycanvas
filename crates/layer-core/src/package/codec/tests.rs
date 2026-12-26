@@ -247,7 +247,8 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"off":["point_5"]}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"lines":[{"point":"point_4","through":[10.0,20.0]}]}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"lines":vec![json!({"point":"depth","through":[10.0,20.0]}); 13]}}]),
-        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"spiral","center":[10.0,10.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[0.0,10.0],"extra":1}}]),
     ];
     for future in unknown_members {
         let outcome = open(backing(guides(future.clone())), Default::default(), &AtomicBool::new(false)).unwrap();
@@ -267,7 +268,17 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"squares":{"left":-1.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"extra":[{"number":4,"point":[1.0,2.0]},{"number":4,"point":[3.0,4.0]}]}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"locked":["depth","depth"]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[0.0,0.0],"axis_b":[0.0,10.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[10.0,10.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0]}}]),
     ];
+    let ellipse_expected = json!([{"id":id,"geometry":{"kind":"ellipse","center":[120.0,80.0],"axis_a":[40.0,30.0],"axis_b":[-15.0,20.0]}}]);
+    let ellipse_artwork = editable(guides(ellipse_expected.clone()));
+    assert_eq!(
+        ellipse_artwork.guides.iter().next().unwrap().2.rulers,
+        [crate::Ruler::new(id, RulerGeometry::Ellipse { center: Point { x: 120., y: 80. }, axis_a: Point { x: 40., y: 30. }, axis_b: Point { x: -15., y: 20. } })]
+    );
+    assert_eq!(saved(&ellipse_artwork), ellipse_expected);
     for bad in invalid {
         let outcome = open(backing(guides(bad.clone())), Default::default(), &AtomicBool::new(false)).unwrap();
         assert!(

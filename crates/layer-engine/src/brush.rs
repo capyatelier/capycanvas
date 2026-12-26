@@ -714,7 +714,7 @@ impl DabGenerator {
             return Rect::EMPTY;
         }
         let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px);
-        if ctx.exact {
+        if ctx.plain_chords() {
             return self.step_ordered_chord(c, curr, None, brush, output);
         }
         let Some(mut mid) = self.path.next.replace(curr) else { return Rect::EMPTY; };
@@ -730,7 +730,7 @@ impl DabGenerator {
         &mut self, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
         brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
-        let p0 = if p3.is_some() || !self.ordered_context().exact { self.path.prev } else { None };
+        let p0 = if p3.is_some() || !self.ordered_context().plain_chords() { self.path.prev } else { None };
         let Some(mut taper) = self.path.taper.take() else {
             let (end_pt, damage) = self.walk_ordered_chord(p0, p1, p2, p3, None, None, brush, output);
             (self.path.prev, self.last) = (Some(p1), Some(end_pt));
@@ -3298,7 +3298,7 @@ fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f
     }
 }
 
-fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
+pub(crate) fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
     let elapsed = (f64::from(a.elapsed_micros)
         + f64::from(b.elapsed_micros.saturating_sub(a.elapsed_micros)) * f64::from(t)).round() as u32;
     lerp_stroke_point(a, b, t, elapsed, mix_angle(a.twist, b.twist, t, std::f32::consts::TAU))

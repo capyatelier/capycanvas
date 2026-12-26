@@ -659,6 +659,7 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         (RulerKind::Radial, None, vec!["Pause guide", "Center on page", "Show guides"]),
         (RulerKind::Symmetry, Some("Mirror ×2"), vec!["Pause guide", "Center on page", "Show guides"]),
         (RulerKind::Perspective, Some("1 point"), vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Ellipse, Some("1:1"), vec!["Pause guide", "Center on page", "Show guides"]),
     ] {
         pick_ruler(&mut s, kind);
         if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
@@ -693,7 +694,7 @@ fn delete_never_lands_where_snap_was() {
         };
         let idle = s.state.settings_bar.clone().unwrap();
         let idle_layout = measured_bar_layout_in(&mut s, CanvasBarSlot::Settings, measure(&idle, 40.)).unwrap();
-        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective] {
+        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective, RulerKind::Ellipse] {
             pick_ruler(&mut s, kind);
             if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
             let bar = s.state.canvas_bar.clone().unwrap();
@@ -749,7 +750,7 @@ fn a_phone_reaches_rulers_from_its_menu_when_the_grid_has_no_button_for_them() {
         let symmetry = picker.rows.iter().find(|row| row.item.label.as_ref() == "Symmetry").unwrap();
         s.dispatch(symmetry.item.action.clone()).unwrap();
         assert_eq!(s.selected_ruler().map(|r| r.geometry.kind()), Some(RulerKind::Symmetry), "{preset:?}");
-        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective"], "{preset:?} keeps the picker open");
+        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective", "Ellipse"], "{preset:?} keeps the picker open");
     }
 }
 
@@ -1453,7 +1454,8 @@ fn selected_perspective(s: &UiSession<Recorder>) -> layer_core::Perspective {
 #[test]
 fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_search() {
     let mut s = page_session();
-    assert_eq!(ToolSlotId::Ruler.variants().last().copied(), Some(ToolVariant::Ruler { kind: RulerKind::Perspective }));
+    assert_eq!(ToolSlotId::Ruler.variants()[4], ToolVariant::Ruler { kind: RulerKind::Perspective });
+    assert_eq!(ToolSlotId::Ruler.variants().last().copied(), Some(ToolVariant::Ruler { kind: RulerKind::Ellipse }));
 
     for (query, found) in [("perspective", "Perspective"), ("vanishing point", "Perspective")] {
         invoke(&mut s, CommandId::SearchCommands);
@@ -2312,7 +2314,7 @@ fn line_and_path_follow_every_ruler_and_snapped_tap_stays_a_corner() {
             RulerKind::Parallel => put_single(&mut s, layer_core::RulerGeometry::Parallel { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. } }),
             RulerKind::Radial => put_single(&mut s, layer_core::RulerGeometry::Radial { center: Point { x: 200., y: 400. } }),
             RulerKind::Perspective => { setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint); }
-            RulerKind::Symmetry => unreachable!(),
+            RulerKind::Symmetry | RulerKind::Ellipse => unreachable!(),
         }
         pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
         let start = if kind == RulerKind::Straight { [300., 404.] } else { [400., 400.] };
@@ -4199,4 +4201,187 @@ fn perspective_picked_point_and_line_get_their_own_more_menu_section() {
     let line_new = with_line.iter().position(|sec| sec.iter().any(|l| l == "New perspective guide")).unwrap();
     assert!(with_line[line_new].iter().all(|l| l != "Delete line"));
     assert_eq!(with_line[line_new + 1], ["Delete line"]);
+}
+
+#[test]
+fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line_exclusion() {
+    let mut s = page_session();
+    let mid = page_middle(&s);
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    let check_square_pos = |s: &UiSession<Recorder>, after_angle: bool| {
+        let rows = s.state.tool_settings_panel().rows;
+        let sq = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Check(c) if c.command == CommandId::FigureSquare)).expect("1:1 in tool panel");
+        let look = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Heading { id, .. } if *id == rulers::GUIDE_COLOR)).expect("appearance heading");
+        assert!(sq < look, "1:1 sits before Appearance, not at the bottom: sq={sq} look={look}");
+        if after_angle {
+            let angle = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Number(n) if n.setting.id == "ruler_angle")).expect("angle slider");
+            assert_eq!(sq, angle + 1, "1:1 sits right after Angle");
+        }
+    };
+    check_square_pos(&s, false);
+    guide_drag(&mut s, &[[200., 220.], [440., 340.]]);
+    check_square_pos(&s, true);
+    let guide_bar = s.state.canvas_bar.as_ref().expect("guide bar");
+    let bar_cmds: Vec<_> = guide_bar.items.iter().filter_map(|i| match &i.option { ToolOption::Action { state, .. } => Some(state.id), _ => None }).collect();
+    assert_eq!(bar_cmds, [CommandId::SnapRulers, CommandId::FigureSquare, CommandId::DeleteRuler]);
+    assert!(guide_bar.items.iter().all(|i| !matches!(&i.option, ToolOption::Action { state, .. } if state.id == CommandId::FigureSquare && state.icon.is_some())), "the 1:1 button shows only its ratio");
+    let (center, axis_a, axis_b) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((center.x - 320.).abs() < 0.5 && (center.y - 280.).abs() < 0.5);
+    assert!((axis_a.x.hypot(axis_a.y) - 120.).abs() < 0.5 && (axis_b.x.hypot(axis_b.y) - 60.).abs() < 0.5);
+
+    guide_drag(&mut s, &[[320. + 4., 280. - 3.], [360. + 4., 295. - 3.]]);
+    let (moved_c, _, _) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((moved_c.x - 360.).abs() < 1. && (moved_c.y - 295.).abs() < 1., "center drag preserves finger offset: {moved_c:?}");
+
+    guide_drag(&mut s, &[[360. + 120. + 3., 295.], [360. + 160. + 3., 295. + 40.]]);
+    let (c2, a2, b2) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((c2.x - 360.).abs() < 0.5 && (c2.y - 295.).abs() < 0.5);
+    let len_a2 = a2.x.hypot(a2.y);
+    let len_b2 = b2.x.hypot(b2.y);
+    assert!(len_a2 > 155. && (len_b2 - 60.).abs() < 1. && (a2.x * b2.x + a2.y * b2.y).abs() < 1e-2 * len_a2 * len_b2);
+    assert!(a2.y.atan2(a2.x).abs() > 0.15, "axis end turns the oval");
+
+    invoke(&mut s, CommandId::FigureSquare);
+    assert!(s.command(CommandId::FigureSquare).selected);
+    let handle_end = Point { x: c2.x + a2.x, y: c2.y + a2.y };
+    let ratio_before = len_b2 / len_a2;
+    guide_drag(&mut s, &[[handle_end.x, handle_end.y], [c2.x + a2.x * 1.5, c2.y + a2.y * 1.5]]);
+    let (_, a3, b3) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((a3.x.hypot(a3.y) / len_a2 - 1.5).abs() < 0.05);
+    assert!((b3.x.hypot(b3.y) / a3.x.hypot(a3.y) - ratio_before).abs() < 0.02, "1:1 scales both axes together");
+
+    let first_id = s.selected_ruler().unwrap().id;
+    guide_drag(&mut s, &[[50., 50.], [210., 120.]]);
+    let (_, sq_a, sq_b) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((sq_a.x.hypot(sq_a.y) - sq_b.x.hypot(sq_b.y)).abs() < 0.5, "1:1 creation locks circle");
+    invoke(&mut s, CommandId::FigureSquare);
+    invoke(&mut s, CommandId::DeleteRuler);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: first_id } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
+
+    let small_id = layer_core::authored::PortableId::random();
+    let small = layer_core::Ruler::new(small_id, layer_core::RulerGeometry::Ellipse {
+        center: mid,
+        axis_a: Point { x: 16., y: 0. },
+        axis_b: Point { x: 0., y: 10. },
+    });
+    s.put_ruler(small).unwrap();
+    s.select_ruler(small);
+    let unit = s.ruler_unit();
+    let remote_x = mid.x + 48. * unit;
+    guide_drag(&mut s, &[[remote_x + 4. * unit, mid.y], [remote_x + 24. * unit, mid.y]]);
+    let (_, sa, sb) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((sa.x.hypot(sa.y) - (16. + 20. * unit)).abs() < 1., "remote grip along axis stretches keeping offset: {sa:?}");
+    assert!((sb.x.hypot(sb.y) - 10.).abs() < 0.5);
+    let new_remote = mid.x + sa.x.hypot(sa.y).max(48. * unit);
+    guide_drag(&mut s, &[[new_remote, mid.y], [mid.x, mid.y + (new_remote - mid.x)]]);
+    let (_, sa_turn, _) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!(sa_turn.y.atan2(sa_turn.x).abs() > 1.2, "remote grip sideways turns: {sa_turn:?}");
+    invoke(&mut s, CommandId::DeleteRuler);
+
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let persp_id = s.selected_ruler().unwrap().id;
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    invoke(&mut s, CommandId::FigureSquare);
+    guide_drag(&mut s, &[[mid.x - 60., mid.y + 80.], [mid.x + 60., mid.y + 180.]]);
+    let face_ellipse = s.selected_ruler().unwrap();
+    let (_, fa, fb) = face_ellipse.geometry.ellipse().unwrap();
+    assert!(fa.x.hypot(fa.y) > 10. && fb.x.hypot(fb.y) > 5.);
+    assert!((fa.x.hypot(fa.y) - fb.x.hypot(fb.y)).abs() > 5., "perspective floor wheel foreshortens into an oval: {fa:?} {fb:?}");
+    invoke(&mut s, CommandId::FigureSquare);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: None } }).unwrap();
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: persp_id } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
+    let remaining: Vec<_> = s.engine.document().rulers().collect();
+    assert_eq!(remaining, vec![face_ellipse], "deleting perspective guide leaves ellipse ruler unchanged");
+
+    pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+    assert!(!s.tool_uses_ruler(RulerKind::Ellipse), "Line ignores Ellipse ruler");
+    pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+    assert!(!s.tool_uses_ruler(RulerKind::Ellipse), "Path ignores Ellipse ruler");
+}
+
+#[test]
+fn ellipse_ruler_guides_painting_vector_lines_and_vector_eraser_and_disables_shape_snap() {
+    let mut s = page_session();
+    let mid = page_middle(&s);
+    let oval = layer_core::GuideCurve::Ellipse {
+        center: mid,
+        axis_a: Point { x: 140., y: 0. },
+        axis_b: Point { x: 0., y: 90. },
+    };
+    let guide = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 140., y: 0. }, axis_b: Point { x: 0., y: 90. } },
+    );
+    s.put_ruler(guide).unwrap();
+    invoke(&mut s, CommandId::Pen);
+
+    let dist = |p: Point| oval.at(oval.follow(None, p)).distance(p);
+    let mut seq = 1u64;
+    let send = |s: &mut UiSession<Recorder>, seq: &mut u64, phase: PenPhase, p: Point, t: u64| {
+        let mut ev = event(s, *seq, phase, 0.8);
+        ev.device_id = 1;
+        ev.surface_position = on_surface(s, p);
+        ev.timestamp_ns = t;
+        ev.flags = layer_engine::SampleFlags::PRIMARY;
+        s.pen(ev);
+        s.frame(t, t).unwrap();
+        *seq += 1;
+    };
+    let stroke = |s: &mut UiSession<Recorder>, seq: &mut u64, pts: &[Point]| {
+        for (i, &p) in pts.iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+            let t = *seq * 10_000_000;
+            send(s, seq, phase, p, t);
+        }
+        let end_t = *seq * 10_000_000 + 80_000_000;
+        s.frame(end_t, end_t).unwrap();
+    };
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    let guided_pts: Vec<_> = (0..=12).map(|i| {
+        let a = f64::from(i) * (2.5 / 12.);
+        let on = oval.at(a);
+        if i == 0 { Point { x: on.x + 4., y: on.y } } else { Point { x: on.x + 25., y: on.y - 18. } }
+    }).collect();
+    stroke(&mut s, &mut seq, &guided_pts);
+    assert!(s.engine.backend().recorded_dabs.len() > 10);
+    for dab in &s.engine.backend().recorded_dabs {
+        assert!(dist(dab.center) <= 0.25, "painted stroke left oval: {:?}", dab.center);
+    }
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    let free_pts = [Point { x: mid.x - 10., y: mid.y }, Point { x: mid.x + 20., y: mid.y + 10. }, Point { x: mid.x + 40., y: mid.y + 15. }];
+    stroke(&mut s, &mut seq, &free_pts);
+    assert!(!s.engine.backend().recorded_dabs.is_empty());
+    assert!(dist(s.engine.backend().recorded_dabs[0].center) > 40., "stroke outside reach draws freely");
+
+    layer(&mut s, LayerAction::NewVector);
+    let vlayer = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::Pen);
+    let vpts: Vec<_> = (0..=10).map(|i| oval.at(f64::from(i) * (2.0 / 10.))).collect();
+    for (i, &p) in vpts.iter().enumerate() {
+        let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+        let t = seq * 10_000_000;
+        send(&mut s, &mut seq, phase, p, t);
+    }
+    let hold_t = seq * 10_000_000 + 800_000_000;
+    s.frame(hold_t, hold_t).unwrap();
+    send(&mut s, &mut seq, PenPhase::Up, *vpts.last().unwrap(), hold_t + 10_000_000);
+    let paths: Vec<_> = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().map(|(_, p)| p.clone()).collect();
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].shape.is_none(), "hold-for-shape stays off on Ellipse ruler");
+    for seg in paths[0].geometry.segments() {
+        let p = seg.point(0.5);
+        assert!(dist(Point { x: p[0] as f32, y: p[1] as f32 }) <= 1.0, "vector line follows oval");
+    }
+
+    invoke(&mut s, CommandId::Eraser);
+    let erase_pts = [oval.at(0.2), oval.at(1.0), oval.at(1.8)];
+    stroke(&mut s, &mut seq, &erase_pts);
+    let remaining: Vec<_> = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().map(|(_, p)| p.clone()).collect();
+    assert!(remaining.is_empty() || remaining[0].geometry != paths[0].geometry, "vector eraser follows oval and cuts the arc");
 }

@@ -298,6 +298,7 @@ mod tests {
                 boundary: false,
                 held: None,
                 landing: None,
+                curve: None,
             },
             0,
             &mut output,

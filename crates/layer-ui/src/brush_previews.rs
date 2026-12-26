@@ -67,6 +67,7 @@ tool_preview_table! {
     ToolVariant::Ruler { kind: RulerKind::Radial } => "ruler-radial",
     ToolVariant::Ruler { kind: RulerKind::Symmetry } => "ruler-symmetry",
     ToolVariant::Ruler { kind: RulerKind::Perspective } => "ruler-perspective",
+    ToolVariant::Ruler { kind: RulerKind::Ellipse } => "ruler-ellipse",
 }
 
 pub fn tool_preview_ids() -> impl Iterator<Item = (u32, &'static str)> {

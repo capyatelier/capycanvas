@@ -9,6 +9,7 @@ const TOKEN_CAPACITY: usize = 8192;
 pub(super) struct Capture {
     elapsed_micros: u32,
     transform: ViewTransform,
+    curved: bool,
     pub(super) curve: PressureCurve,
     pub(super) tilt: crate::TiltCurve,
 }
@@ -98,22 +99,28 @@ impl Estimates {
 }
 
 impl<B: CanvasRenderer> CanvasEngine<B> {
-    pub(super) fn track_estimate(&mut self, event: PenEvent, transform: ViewTransform) {
+    pub(super) fn track_estimate(&mut self, event: PenEvent, transform: ViewTransform, first_index: usize, curved: bool) {
         if event.flags.contains(SampleFlags::PREDICTED) || self.active_stroke.is_none() {
             return;
         }
-        let index = self.builder.real_points().len() - 1;
-        let elapsed_micros = self.builder.real_points()[index].elapsed_micros;
+        let len = self.builder.real_points().len();
+        if len <= first_index {
+            return;
+        }
+        let elapsed_micros = self.builder.real_points()[len - 1].elapsed_micros;
         if !event.flags.contains(SampleFlags::ESTIMATED) {
             return self.estimates.measure(elapsed_micros, event.pressure);
         }
         let (curve, tilt) = (&self.settings.pressure, &self.settings.tilt);
-        self.estimates.track((event.device_id, event.sequence), index, || Capture {
-            elapsed_micros,
-            transform,
-            curve: curve.clone(),
-            tilt: tilt.clone(),
-        });
+        for index in first_index..len {
+            self.estimates.track((event.device_id, event.sequence), index, || Capture {
+                elapsed_micros,
+                transform,
+                curved,
+                curve: curve.clone(),
+                tilt: tilt.clone(),
+            });
+        }
     }
 
     fn amend_estimate(
@@ -164,10 +171,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn correct_input(&mut self, event: PenEvent) -> bool {
         let key = (event.device_id, event.sequence);
         // All spatial/pressure policy belongs to the original observation.
-        let (changed, moved, anchored, first_index) = self.amend_estimate(key, |capture, old| layer_core::StrokePoint {
-            elapsed_micros: old.elapsed_micros,
-            ..calibrated_stroke_point(event, capture.transform, capture.curve.clone(), &capture.tilt, 0)
-        });
+        let (changed, moved, anchored, first_index) = if let Some(estimate) = self.estimates.live.get(&key) && estimate.capture.curved {
+            let calibrated = calibrated_stroke_point(event, estimate.capture.transform, estimate.capture.curve.clone(), &estimate.capture.tilt, 0);
+            let (changed, first_index) = self.builder.correct_curved(&estimate.indices, self.finalized_real_points, calibrated, |i, pt| {
+                self.recording.event(crate::recording::Event::Replace(i, pt.into()));
+            });
+            (changed, false, false, first_index)
+        } else {
+            self.amend_estimate(key, |capture, old| layer_core::StrokePoint {
+                elapsed_micros: old.elapsed_micros,
+                ..calibrated_stroke_point(event, capture.transform, capture.curve.clone(), &capture.tilt, 0)
+            })
+        };
         if let Some(idx) = first_index {
             self.cut_ordered_destep(idx, event.surface_position);
         }

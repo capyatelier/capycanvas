@@ -30,6 +30,7 @@ pub(crate) struct TipInput<'a> {
     pub boundary: bool,
     pub held: Option<&'a HeldStroke>,
     pub landing: Option<(&'a [Dab], f32)>,
+    pub curve: Option<(layer_core::GuideCurve, Option<f64>, f64)>,
 }
 
 pub(crate) fn tip_times(feedback: InstantFeedbackConfig, latest: StrokePoint, elapsed: impl Fn(u64) -> u32,
@@ -94,13 +95,26 @@ impl PreviewTip {
         output: &mut Vec<Dab>,
     ) -> Option<TipSource> {
         let latest = *input.real.last()?;
-        let estimate = if input.feedback.enabled && input.ending.is_none() && !input.boundary {
+        let mut estimate = if input.feedback.enabled && input.ending.is_none() && !input.boundary {
             self.prediction.estimate_for(input.real, input.platform, input.requested, input.now, input.transform, input.feedback)
         } else { None };
         self.predicted.clear();
         if input.ending.is_none() {
             if let Some(est) = estimate {
                 self.predicted.extend(self.prediction.preview_points(latest, input.platform, est));
+                if let Some((curve, prog, tol_doc)) = input.curve && !self.predicted.is_empty() {
+                    let (mut prev_t, mut prev) = (prog.unwrap_or_else(|| curve.follow(None, latest.position)), latest);
+                    for mut pt in std::mem::take(&mut self.predicted) {
+                        let next_t = curve.follow(Some(prev_t), pt.position);
+                        pt.position = curve.at(next_t);
+                        for (u, pos) in curve.between(prev_t, next_t, tol_doc) {
+                            self.predicted.push(StrokePoint { position: pos, ..crate::brush::interpolate_point(prev, pt, u) });
+                        }
+                        self.predicted.push(pt);
+                        (prev_t, prev) = (next_t, pt);
+                    }
+                    if let Some(&point) = self.predicted.last() { estimate = Some(super::TipEstimate { point, ..est }); }
+                }
             }
             self.preview_taper = estimate.is_some_and(|estimate| estimate.source != TipSource::Real);
         }

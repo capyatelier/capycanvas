@@ -891,6 +891,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             RulerKind::Straight => Some(PlanItem::Command(CommandId::StraightenToGuide)),
             RulerKind::Symmetry => Some(PlanItem::Menu(CanvasBarMenu::Symmetry)),
             RulerKind::Perspective => Some(PlanItem::Menu(CanvasBarMenu::Perspective)),
+            RulerKind::Ellipse => Some(PlanItem::Command(CommandId::FigureSquare)),
             RulerKind::Parallel | RulerKind::Radial => None,
         };
         Some(Plan {
@@ -1738,7 +1739,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
         let mut state = self.published_command(id).into_owned();
-        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)) {
+        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE) | PlanItem::Command(CommandId::FigureSquare)) {
             state.icon = None;
         }
         CanvasBarItem {
