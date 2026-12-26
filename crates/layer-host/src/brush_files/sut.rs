@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
+    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
     finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     FLATTEST_TIP, aspect_effect, flatten_aspect_rules,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
@@ -444,11 +444,6 @@ fn layer_pixels<P: Copy>(layer: &[u8], headroom: u64, cancelled: &AtomicBool, pi
     (Some((attr.width, attr.height)), decoded.ok().map(|()| (attr.width, attr.height, image)))
 }
 
-const GRAIN_MODE_CODES: [(i64, GrainBlendMode); 8] = [
-    (2, GrainBlendMode::Subtract), (3, GrainBlendMode::Compare), (4, GrainBlendMode::Outline), (5, GrainBlendMode::Overlay),
-    (6, GrainBlendMode::Burn), (7, GrainBlendMode::Dodge), (8, GrainBlendMode::Height), (9, GrainBlendMode::HardMix),
-];
-
 fn turned_ink((w, h, ink): &InkImage, turn: f32) -> InkImage {
     let (sin, cos) = turn.sin_cos();
     let (half_w, half_h) = (*w as f32 / 2.0, *h as f32 / 2.0);
@@ -490,8 +485,48 @@ fn ribbon_strip(tips: &[InkImage], there_and_back: bool) -> Option<InkImage> {
     Some((order.iter().map(|&tip| scaled[tip].0).sum(), height, strip))
 }
 
-fn csp_grain_mode(code: i64) -> GrainBlendMode {
-    GRAIN_MODE_CODES.iter().find(|&&(listed, _)| listed == code).map_or(GrainBlendMode::Multiply, |&(_, mode)| mode)
+fn csp_texture(code: i64, density: f32, levels: GrainLevels, emphasize: bool, mixing_whole: bool) -> Option<(GrainBlendMode, f32, GrainLevels, f32)> {
+    let code = if (0..=9).contains(&code) { code } else { 0 };
+    let d = density.clamp(0.0, 1.0);
+    if mixing_whole && matches!(code, 4 | 9) { return None; }
+    if emphasize && matches!(code, 0..=4) {
+        let q = levels.affine(10.0 * d, 0.75 * (1.0 - 10.0 * d));
+        return match code {
+            0 => (d > 0.0).then(|| (GrainBlendMode::Multiply, 0.75, q.affine(1.0 / 0.75, 0.0), 1.0)),
+            _ => Some((GrainBlendMode::Multiply, 1.0, q, 1.0)),
+        };
+    }
+    if d <= 0.0 { return None; }
+    if mixing_whole && matches!(code, 1..=3) { return Some((GrainBlendMode::Multiply, d, levels, 1.0)); }
+    match code {
+        0 => (d > 0.5).then(|| (GrainBlendMode::Multiply, d - 0.5, levels.affine(d / (d - 0.5), 0.0), 1.0)),
+        1 => Some((GrainBlendMode::Multiply, d, levels, 1.0)),
+        2 => Some((GrainBlendMode::Subtract, d, levels, 1.0)),
+        4 => Some((GrainBlendMode::Height, d * 0.25, levels, 1.0)),
+        3 | 5 | 6 | 7 | 8 => {
+            let h = (if d < 1.0 { levels.capped_at_zero() } else { levels }).affine(d, 1.0 - d);
+            let (mode, depth) = match code {
+                3 => (GrainBlendMode::Darken, 1.0),
+                5 => (GrainBlendMode::Overlay, 1.0),
+                6 => (GrainBlendMode::Dodge, 1.0),
+                7 => (GrainBlendMode::Burn, 1.0),
+                _ => (GrainBlendMode::Height, 0.25),
+            };
+            Some((mode, depth, h, 1.0))
+        }
+        9 => {
+            let gain = 10.0 * d;
+            let (mode, depth, stretch, flow) = if gain >= 2.0 {
+                let k = ((gain - 1.0) * 0.25).min(1.0);
+                (GrainBlendMode::Height, k, (1.0 + 4.0 * k) / (4.0 * k * gain), 1.0)
+            } else {
+                (GrainBlendMode::Subtract, 1.0, 1.0 / gain, gain.min(1.0))
+            };
+            let levels = if stretch < 1.0 { levels.capped_at_one() } else { levels };
+            Some((mode, depth, levels.swapped(stretch, 0.0), flow))
+        }
+        _ => unreachable!(),
+    }
 }
 
 struct ColIndex(HashMap<String, usize>);
@@ -1031,7 +1066,8 @@ pub fn read_sut(
         if num("usedualbrush").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
         }
-        if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
+        let mixing = num("brushusewatercolor").is_some_and(|v| v != 0.0);
+        if mixing {
             let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let mode = num("brushwatercolor").map_or(0, |v| v as i64);
             let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
@@ -1060,7 +1096,7 @@ pub fn read_sut(
             };
             settings.insert("color_mixing".into(), f32::from(mix_space as u8));
         }
-        let mut texture = None;
+        let mut texture = Some(SavedBrushTexture::Off);
         if let Some((_, strip, repeat)) = ribbon {
             let stamped = |key: &str| ["spacing", "roundness", "rotation_jitter"].iter().any(|own| key.starts_with(own));
             settings.retain(|key, _| !stamped(key));
@@ -1073,41 +1109,51 @@ pub fn read_sut(
             ].map(|(key, value)| (key.to_string(), value)));
             texture = Some(SavedBrushTexture::Image { asset: strip });
         } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
-            let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
-                let Some(mats) = materials.as_ref() else { return Ok(None); };
-                let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
-                check_cancelled(cancelled)?;
-                let Some((w, h, pixels, own_size, is_thumb)) = found else { return Ok(None); };
-                let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
-                Ok(Some((asset, texture_scale_factor(own_size.unwrap_or((w, h)), paper_extent(w, h)), is_thumb)))
-            })?.cloned();
-            if let Some((asset, own_scale, is_thumb)) = loaded {
-                any_thumb_tip |= is_thumb;
-                texture = Some(SavedBrushTexture::Image { asset });
-                let em = num("texturestressdensity").is_some_and(|v| v != 0.0);
-                let density = percent("texturedensity", 0.0).unwrap_or(1.0);
-                settings.insert("grain_depth".into(), (density * if em { 2.0 } else { 1.0 }).clamp(0.0, 1.0));
-                let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
-                settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
-                if num("texturereversedensity").is_some_and(|v| v != 0.0) { settings.insert("grain_invert".into(), 1.0); }
-                let mode = csp_grain_mode(num("texturecompositemode").map_or(0, |v| v as i64));
-                settings.insert("grain_mode".into(), mode as u8 as f32);
-                let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
-                settings.insert("grain_placement".into(), placement as u8 as f32);
-                if let Some(rot) = num("texturerotate") {
-                    settings.insert("grain_rotation".into(), normalize_angle_radians((rot as f32).to_radians()));
-                }
-                for (column, key) in [("texturebrightness", "grain_brightness"), ("texturecontrast", "grain_contrast")] {
-                    if let Some(share) = percent(column, -100.0) { settings.insert(key.into(), share); }
-                }
-                if let Some(eff) = effector("texturedensityeffector") {
-                    apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
-                    if placement == GrainPlacement::PerStroke {
-                        tilt_rules.retain(|rule| rule.base != "grain_depth");
+            let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
+            let levels = GrainLevels::of_clip_studio(
+                percent("texturebrightness", -100.0).unwrap_or(0.0),
+                percent("texturecontrast", -100.0).unwrap_or(0.0),
+                num("texturereversedensity").is_some_and(|v| v != 0.0),
+            );
+            let mapped = csp_texture(
+                num("texturecompositemode").map_or(0, |v| v as i64),
+                percent("texturedensity", 0.0).unwrap_or(1.0),
+                levels,
+                num("texturestressdensity").is_some_and(|v| v != 0.0),
+                mixing && placement == GrainPlacement::PerStroke,
+            );
+            if let Some((mode, depth, levels, flow_scale)) = mapped {
+                let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
+                    let Some(mats) = materials.as_ref() else { return Ok(None); };
+                    let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                    check_cancelled(cancelled)?;
+                    let Some((w, h, pixels, own_size, is_thumb)) = found else { return Ok(None); };
+                    let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
+                    Ok(Some((asset, texture_scale_factor(own_size.unwrap_or((w, h)), paper_extent(w, h)), is_thumb)))
+                })?.cloned();
+                if let Some((asset, own_scale, is_thumb)) = loaded {
+                    any_thumb_tip |= is_thumb;
+                    texture = Some(SavedBrushTexture::Image { asset });
+                    levels.write_settings(&mut settings, mode, depth);
+                    if flow_scale < 1.0 {
+                        let flow = settings.get("flow").copied().unwrap_or(1.0);
+                        settings.insert("flow".into(), (flow * flow_scale).clamp(0.0, 1.0));
                     }
+                    let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
+                    settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
+                    settings.insert("grain_placement".into(), placement as u8 as f32);
+                    if let Some(rot) = num("texturerotate") {
+                        settings.insert("grain_rotation".into(), normalize_angle_radians((rot as f32).to_radians()));
+                    }
+                    if let Some(eff) = effector("texturedensityeffector") {
+                        apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
+                        if placement == GrainPlacement::PerStroke {
+                            tilt_rules.retain(|rule| rule.base != "grain_depth");
+                        }
+                    }
+                } else {
+                    missing_materials = true;
                 }
-            } else {
-                missing_materials = true;
             }
         }
         responses.sort_by_key(|response| response.0);

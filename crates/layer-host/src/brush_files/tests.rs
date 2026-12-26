@@ -1024,7 +1024,8 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     assert!((gpen.settings["size"] - (2.0 * 350.0 / 25.4) as f32).abs() < 0.05);
     assert!((gpen.settings["roundness"] - (100.0 / 140.0)).abs() < 1e-4);
     assert_eq!(gpen.settings.get("taper"), Some(&(TaperMode::Fixed as u8 as f32)));
-    assert_eq!(gpen.settings.get("grain_mode"), Some(&(GrainBlendMode::Outline as u8 as f32)));
+    assert_eq!(gpen.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
+    assert_eq!(gpen.settings.get("grain_depth"), Some(&0.125));
     assert_eq!(gpen.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
     assert!(gpen.curves.contains_key(&PenInput::Pressure.into()));
     assert!(matches!(gpen.tip, Some(SavedBrushTip::Image { .. })));
@@ -1471,7 +1472,7 @@ fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
 
     let mut tight = BrushJobBudget::for_process().with_max_bytes(4 << 20);
     let over_headroom = read_sut(&db_rgba, "tight-rgba.sut", None, &mut tight, &AtomicBool::new(false)).unwrap();
-    assert!(over_headroom.manifest.brushes[0].texture.is_none());
+    assert_eq!(over_headroom.manifest.brushes[0].texture, Some(SavedBrushTexture::Off));
     assert!(over_headroom.notes.contains(&BrushImportNote::SutMissingMaterials));
 
     let chunk = |kind: &[u8; 4], data: &[u8]| {
@@ -1505,7 +1506,7 @@ fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
         ),
     ]);
     let read_huge = read_sut(&db_huge, "huge-png.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert!(read_huge.manifest.brushes[0].texture.is_none());
+    assert_eq!(read_huge.manifest.brushes[0].texture, Some(SavedBrushTexture::Off));
     assert!(read_huge.notes.contains(&BrushImportNote::SutMissingMaterials));
 }
 
@@ -4755,14 +4756,14 @@ fn clip_studio_tilt_runs_over_ninety_degrees_with_maximum_curves_and_targets() {
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Thick20", "Thick100", "FlowOp", "MixCountSpace", "TexPlot", "TexWhole"].iter().enumerate().map(|(i, n)| vec![SqlValue::Text((*n).into()), SqlValue::Int(i as i64 + 1)]).collect()),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushFlow REAL, Opacity REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSprayDensity INTEGER, BrushUseWatercolor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL, TextureImage BLOB, TextureDensity REAL, TextureForPlot INTEGER, BrushThicknessEffector BLOB, BrushFlowEffector BLOB, BrushOpacityEffector BLOB, BrushIntervalEffector BLOB, BrushSprayDensityEffector BLOB, BrushMixAlphaEffector BLOB, TextureDensityEffector BLOB)",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushFlow REAL, Opacity REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSprayDensity INTEGER, BrushUseWatercolor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL, TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER, BrushThicknessEffector BLOB, BrushFlowEffector BLOB, BrushOpacityEffector BLOB, BrushIntervalEffector BLOB, BrushSprayDensityEffector BLOB, BrushMixAlphaEffector BLOB, TextureDensityEffector BLOB)",
             vec![
-                vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(20.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 100, 0, 0], 764, &[], &heavy_tilt)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
-                vec![SqlValue::Int(2), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 400, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
-                vec![SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [0, 50, 0, 0], 400, &straight, &straight)), SqlValue::Blob(make_effector_full(44, 0x20, [0, 20, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
-                vec![SqlValue::Int(4), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Real(25.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(1), SqlValue::Real(80.0), SqlValue::Real(60.0), SqlValue::Real(50.0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 25, 0, 0], 200, &[], &straight)), SqlValue::Null],
-                vec![SqlValue::Int(5), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(1), SqlValue::Real(10.0), SqlValue::Int(0), SqlValue::Int(4), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob.clone()), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [24, 100, 0, 0], 1000, &straight, &shading))],
-                vec![SqlValue::Int(6), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob), SqlValue::Real(100.0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight))],
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(20.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 100, 0, 0], 764, &[], &heavy_tilt)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 400, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [0, 50, 0, 0], 400, &straight, &straight)), SqlValue::Blob(make_effector_full(44, 0x20, [0, 20, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(4), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Real(25.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(1), SqlValue::Real(80.0), SqlValue::Real(60.0), SqlValue::Real(50.0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 25, 0, 0], 200, &[], &straight)), SqlValue::Null],
+                vec![SqlValue::Int(5), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(1), SqlValue::Real(10.0), SqlValue::Int(0), SqlValue::Int(4), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob.clone()), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [24, 100, 0, 0], 1000, &straight, &shading))],
+                vec![SqlValue::Int(6), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight))],
             ],
         ),
         ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tex-tilt".into()), SqlValue::Blob(tex_tar)]]),
@@ -5041,4 +5042,232 @@ fn distinct_tables(set: &layer_core::CompiledCurveSet) -> usize {
         }
     }
     seen.len()
+}
+
+fn adjust_grain_oracle(raw: f32, brightness: f32, contrast: f32, invert: bool) -> f32 {
+    let sample = if invert { 1.0 - raw } else { raw };
+    let slope = if contrast > 0.0 { 1.0 / (1.0 - 0.9 * contrast).max(0.05) } else { 1.0 + contrast };
+    ((sample - 0.5) * slope + 0.5 + brightness).clamp(0.0, 1.0)
+}
+
+fn apply_grain_oracle(tip: f32, g: f32, depth: f32, mode: GrainBlendMode) -> f32 {
+    if tip <= 0.0 { return 0.0; }
+    let d = depth.clamp(0.0, 1.0);
+    if d <= 0.0 { return tip; }
+    let mix = |z: f32| (tip + (z - tip) * d).clamp(0.0, 1.0);
+    match mode {
+        GrainBlendMode::Multiply => tip * (1.0 - d * (1.0 - g)),
+        GrainBlendMode::Subtract => (tip - (1.0 - g) * d).clamp(0.0, 1.0),
+        GrainBlendMode::Height => (tip * (1.0 + 4.0 * d) - (1.0 - g) * (4.0 * d)).clamp(0.0, 1.0),
+        GrainBlendMode::Compare => (tip * (1.0 + 2.0 * d) - (1.0 - g) * d).clamp(0.0, 1.0),
+        GrainBlendMode::Outline => {
+            let edge = d * (1.0 - (2.0 * tip - 1.0).abs()).clamp(0.0, 1.0);
+            (tip + (tip * g - tip) * edge).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Burn => mix(if tip >= 1.0 { 1.0 } else if g > 1.0 - tip { 1.0 - (1.0 - tip) / g } else { 0.0 }),
+        GrainBlendMode::Dodge => mix(if 1.0 - g > tip { tip / (1.0 - g) } else { 1.0 }),
+        GrainBlendMode::Overlay => mix(if tip < 0.5 { 2.0 * tip * g } else { 1.0 - 2.0 * (1.0 - tip) * (1.0 - g) }),
+        GrainBlendMode::Darken => mix(tip.min(g)),
+        GrainBlendMode::HardMix => mix(if tip + g >= 1.0 { 1.0 } else { 0.0 }),
+        other => panic!("unexpected grain mode {other:?}"),
+    }
+}
+
+fn painted_with_grain(snap: &layer_core::BrushSnapshot, tip: f32, g: f32) -> f32 {
+    let textured = match &snap.grain {
+        Some(grain) => apply_grain_oracle(tip, adjust_grain_oracle(g, grain.brightness, grain.contrast, grain.invert), grain.depth, grain.mode),
+        None => tip,
+    };
+    (textured * snap.flow).clamp(0.0, 1.0)
+}
+
+fn csp_texture_law(code: i64, density: f32, levels: (f32, f32, bool), emphasize: bool, mixing_whole: bool, tip: f32, g: f32) -> f32 {
+    let (brightness_pct, contrast_pct, inverted) = levels;
+    let code = if (0..=9).contains(&code) { code } else { 0 };
+    let (b, c, d) = (brightness_pct / 100.0, contrast_pct / 100.0, density.clamp(0.0, 1.0));
+    let mut gp = if c <= -1.0 {
+        0.5
+    } else if c >= 1.0 {
+        let mid = 0.5 + 0.5 * b;
+        if g < mid { 0.0 } else if g > mid { 1.0 } else { 0.5 }
+    } else {
+        let slope = if c < 0.0 { 1.0 + c } else { 1.0 / (1.0 - c) };
+        ((g - 0.5 - 0.5 * b) * slope + 0.5).clamp(0.0, 1.0)
+    };
+    if inverted { gp = 1.0 - gp; }
+    if mixing_whole && matches!(code, 4 | 9) { return tip; }
+    if emphasize && matches!(code, 0..=4) {
+        let q = (0.75 + 10.0 * d * (gp - 0.75)).clamp(0.0, 1.0);
+        return match code {
+            0 => (tip * (q + 0.25).min(1.0)).clamp(0.0, 1.0),
+            4 if !mixing_whole => if tip >= 0.4 { (tip * q).clamp(0.0, 1.0) } else { 0.0 },
+            _ => (tip * q).clamp(0.0, 1.0),
+        };
+    }
+    let h = 1.0 - d * (1.0 - gp);
+    if mixing_whole && matches!(code, 1..=3) { return (tip * h).clamp(0.0, 1.0); }
+    match code {
+        0 => (tip * if mixing_whole { (h + 0.5).min(1.0) } else { h + 0.5 }).clamp(0.0, 1.0),
+        1 => (tip * h).clamp(0.0, 1.0),
+        2 => (tip + h - 1.0).clamp(0.0, 1.0),
+        3 => tip.min(h).clamp(0.0, 1.0),
+        4 => (tip * (1.0 + d) - d * (1.0 - gp)).clamp(0.0, 1.0),
+        5 => if tip < 0.5 { 2.0 * tip * h } else { 1.0 - 2.0 * (1.0 - tip) * (1.0 - h) }.clamp(0.0, 1.0),
+        6 => if 1.0 - h <= 0.0 { 1.0 } else { (tip / (1.0 - h)).clamp(0.0, 1.0) },
+        7 => if tip >= 1.0 { 1.0 } else if h <= 0.0 { 0.0 } else { (1.0 - (1.0 - tip) / h).clamp(0.0, 1.0) },
+        8 => (2.0 * tip + h - 1.0).clamp(0.0, 1.0),
+        9 => (10.0 * d * tip - gp).clamp(0.0, 1.0),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn clip_studio_textures_follow_clip_studio_laws() {
+    let tex_png = layer_core::tip_masks::encode_tip_png(16, 16, &[128u8; 256]).unwrap();
+    let tex_tar = make_tar(&[("thumbnail/thumbnail.png", &tex_png)]);
+    let mut tex_blob = vec![0u8; 6];
+    tex_blob.extend(utf16le("0:data:tex-law"));
+    tex_blob.extend([0, 0]);
+
+    let import_case = |code: i64, density_pct: f64, brightness: f64, contrast: f64, inverted: bool, emphasize: bool, mixing_whole: bool, flow_pct: f64, eff: Option<Vec<u8>>| {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Case".into()), SqlValue::Int(1)]]),
+            (
+                "Variant",
+                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushUseWatercolor INTEGER, TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureBrightness REAL, TextureContrast REAL, TextureReverseDensity INTEGER, TextureStressDensity INTEGER, TextureForPlot INTEGER, TextureDensityEffector BLOB)",
+                vec![vec![
+                    SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(flow_pct), SqlValue::Int(i64::from(mixing_whole)),
+                    SqlValue::Blob(tex_blob.clone()), SqlValue::Int(code), SqlValue::Real(density_pct), SqlValue::Real(brightness),
+                    SqlValue::Real(contrast), SqlValue::Int(i64::from(inverted)), SqlValue::Int(i64::from(emphasize)),
+                    SqlValue::Int(i64::from(!mixing_whole)), eff.map_or(SqlValue::Null, SqlValue::Blob),
+                ]],
+            ),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tex-law".into()), SqlValue::Blob(tex_tar.clone())]]),
+        ]);
+        read_sut(&db, "law.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
+    };
+
+    let round_trip = |read: &ReadBrushArchive| {
+        let packed = &read.imported.pack.brushes[0];
+        let recipe = packed.recipe.read(&packed.name).unwrap();
+        let written = layer_core::recipe::write(&recipe);
+        let layer_core::recipe::Reading::Recipe(read_back) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("texture recipe did not validate: {written}");
+        };
+        let compiled = layer_core::recipe::compile(&read_back, &|kind, name| match kind {
+            layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+            layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+            layer_core::recipe::PictureUse::Original => None,
+        }).unwrap().brush;
+        (read_back, compiled)
+    };
+
+    let densities = [0.08f32, 0.3, 0.74, 1.0];
+    let level_sets = [
+        ("neutral", 0.0f32, 0.0f32, false),
+        ("(-81,61)", -81.0, 61.0, false),
+        ("(74,70,inv)", 74.0, 70.0, true),
+        ("(-17,100)", -17.0, 100.0, false),
+    ];
+    let tips = [0.25f32, 0.5, 0.75, 1.0];
+    let neutral_dry_limits = [0.26, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.33];
+    let finite_non_em_limits = [0.29, 0.10, 0.10, 0.10, 0.10, 0.10, 0.14, 0.12, 0.10, 0.41];
+    let overall_limits = [0.34, 0.43, 0.43, 0.43, 0.43, 0.32, 0.33, 0.53, 0.32, 0.46];
+
+    for code in 0..=9i64 {
+        let mut worst_dry_neutral = 0.0f32;
+        let mut worst_finite_non_em = 0.0f32;
+        let mut worst_all = 0.0f32;
+        let mut worst_case = String::new();
+        let em_choices: &[bool] = if code <= 4 { &[false, true] } else { &[false] };
+        let mw_choices: &[bool] = if matches!(code, 0..=4 | 8 | 9) { &[false, true] } else { &[false] };
+        for &(lname, b, c, inv) in &level_sets {
+            for &d in &densities {
+                for &em in em_choices {
+                    for &mw in mw_choices {
+                        let read = import_case(code, f64::from(d * 100.0), f64::from(b), f64::from(c), inv, em, mw, 100.0, None);
+                        let (recipe, snap) = round_trip(&read);
+                        let no_texture = (mw && matches!(code, 4 | 9)) || (code == 0 && !em && d <= 0.5);
+                        assert_eq!(recipe.main.texture.is_none(), no_texture, "code={code} {lname} d={d} em={em} mw={mw}");
+                        assert_eq!(snap.grain.is_none(), no_texture, "code={code} {lname} d={d} em={em} mw={mw}");
+                        let source = recipe.source.as_ref().unwrap();
+                        assert!(source.original.images.iter().any(|[id, pic]| id == "0:data:tex-law" && read.imported.pictures.contains_key(pic)));
+                        for &tip in &tips {
+                            for step in 0..=40 {
+                                let g = step as f32 / 40.0;
+                                if c >= 100.0 && (g - (0.5 + 0.5 * b / 100.0)).abs() < 0.06 {
+                                    continue;
+                                }
+                                let want = csp_texture_law(code, d, (b, c, inv), em, mw, tip, g);
+                                let got = painted_with_grain(&snap, tip, g);
+                                let err = (got - want).abs();
+                                if lname == "neutral" && !em && !mw {
+                                    worst_dry_neutral = worst_dry_neutral.max(err);
+                                }
+                                if !em && c < 100.0 {
+                                    worst_finite_non_em = worst_finite_non_em.max(err);
+                                }
+                                if err > worst_all {
+                                    worst_all = err;
+                                    worst_case = format!("code={code} {lname} d={d} em={em} mw={mw} tip={tip} g={g:.3}: got={got:.4} want={want:.4}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst_dry_neutral <= neutral_dry_limits[code as usize], "code {code} dry neutral err {worst_dry_neutral:.4} > {}", neutral_dry_limits[code as usize]);
+        assert!(worst_finite_non_em <= finite_non_em_limits[code as usize], "code {code} finite non-em err {worst_finite_non_em:.4} > {}", finite_non_em_limits[code as usize]);
+        assert!(worst_all <= overall_limits[code as usize], "code {code} overall err {worst_all:.4} > {} ({worst_case})", overall_limits[code as usize]);
+    }
+
+    let unknown_low = import_case(99, 30.0, 0.0, 0.0, false, false, false, 100.0, None);
+    let (unknown_recipe, unknown_snap) = round_trip(&unknown_low);
+    assert!(unknown_recipe.main.texture.is_none() && unknown_snap.grain.is_none());
+    assert!(unknown_recipe.source.as_ref().unwrap().original.images.iter().any(|[id, pic]| id == "0:data:tex-law" && unknown_low.imported.pictures.contains_key(pic)));
+
+    let (_, dodge) = round_trip(&import_case(6, 100.0, 0.0, 0.0, false, false, false, 100.0, None));
+    let (_, burn) = round_trip(&import_case(7, 100.0, 0.0, 0.0, false, false, false, 100.0, None));
+    assert_eq!(dodge.grain.as_ref().unwrap().mode, GrainBlendMode::Dodge);
+    assert_eq!(burn.grain.as_ref().unwrap().mode, GrainBlendMode::Burn);
+
+    let (_, sketch_pencil) = round_trip(&import_case(8, 100.0, -81.0, 61.0, false, false, false, 100.0, None));
+    assert!(painted_with_grain(&sketch_pencil, 1.0, 0.5) > 0.95);
+
+    let (_, height_low) = round_trip(&import_case(9, 8.0, 0.0, 0.0, false, false, false, 50.0, None));
+    assert_eq!(height_low.grain.as_ref().unwrap().mode, GrainBlendMode::Subtract);
+    assert!((height_low.flow - 0.4).abs() < 1e-5);
+
+    let eff = make_effector(0x10, [25, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
+    let (_, scaled_eff) = round_trip(&import_case(4, 80.0, 0.0, 0.0, false, false, false, 100.0, Some(eff.clone())));
+    assert!((scaled_eff.grain.as_ref().unwrap().depth - 0.2).abs() < 1e-5);
+    let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+    generator.reset_for_stroke(layer_core::StrokeId(99), &scaled_eff);
+    let mut dabs = Vec::new();
+    generator.append(
+        layer_core::StrokePoint { position: layer_core::Point { x: 20.0, y: 20.0 }, pressure: 0.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+        &scaled_eff,
+        &mut dabs,
+    );
+    assert!((dabs[0].material[0] - 0.05).abs() < 1e-3, "scaled depth under pressure: {}", dabs[0].material[0]);
+
+    let (_, mode8_eff) = round_trip(&import_case(8, 33.0, -30.0, 4.0, true, false, false, 100.0, Some(eff)));
+    assert!((mode8_eff.grain.as_ref().unwrap().depth - 0.25).abs() < 1e-5);
+    generator.reset_for_stroke(layer_core::StrokeId(100), &mode8_eff);
+    dabs.clear();
+    generator.append(
+        layer_core::StrokePoint { position: layer_core::Point { x: 20.0, y: 20.0 }, pressure: 0.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+        &mode8_eff,
+        &mut dabs,
+    );
+    assert!((dabs[0].material[0] - 0.0625).abs() < 1e-3, "mode 8 depth under pressure: {}", dabs[0].material[0]);
+
+    let plain_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Plain".into()), SqlValue::Int(1)]]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", vec![vec![SqlValue::Int(1), SqlValue::Real(40.0)]]),
+    ]);
+    let plain_read = read_sut(&plain_db, "plain.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let (plain_recipe, plain_snap) = round_trip(&plain_read);
+    assert!(plain_recipe.main.texture.is_none() && plain_snap.grain.is_none());
 }

@@ -16,7 +16,7 @@ use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretat
 use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{self, Curve, Effect, How, Input, Original, Recipe, Response, Source, built_in_picture_name, table::SOURCE_IMAGES};
 use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
-use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
+use layer_core::{BrushAccumulation, DefaultBrushPreset, GrainBlendMode, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
     BrushArchiveManifest, BrushImportNote, BrushImportRefusal, BrushPack, MAX_BRUSH_JOB_BRUSHES,
@@ -25,7 +25,7 @@ use layer_ui::brush_pack::{
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
 };
-use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, SavedBrushTip, Tool, same_curve_points};
+use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, SavedBrushTexture, SavedBrushTip, Tool, same_curve_points};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,6 +286,99 @@ pub(super) fn flatten_aspect_rules(recipe: &mut Recipe) {
     });
 }
 
+pub(super) fn grain_contrast(steepness: f32) -> f32 {
+    if steepness > 1.0 { (1.0 - 1.0 / steepness) / 0.9 } else { steepness - 1.0 }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GrainLevels {
+    slope: f32,
+    mid: f32,
+}
+
+impl GrainLevels {
+    pub(super) fn from_shift(inverted: bool, steepness: f32, shift: f32) -> Self {
+        if steepness <= 0.0 {
+            return Self { slope: 0.0, mid: (0.5 + shift).clamp(0.0, 1.0) };
+        }
+        let slope = if inverted { -steepness } else { steepness };
+        Self { slope, mid: 0.5 - shift / slope }
+    }
+
+    pub(super) fn of_clip_studio(brightness: f32, contrast: f32, inverted: bool) -> Self {
+        if contrast <= -1.0 {
+            return Self { slope: 0.0, mid: 0.5 };
+        }
+        let steepness = if contrast < 0.0 { 1.0 + contrast } else if contrast >= 1.0 { f32::INFINITY } else { 1.0 / (1.0 - contrast) };
+        Self { slope: if inverted { -steepness } else { steepness }, mid: 0.5 + 0.5 * brightness }
+    }
+
+    pub(super) fn affine(self, scale: f32, add: f32) -> Self {
+        if self.slope == 0.0 {
+            return Self { slope: 0.0, mid: (scale * self.mid + add).clamp(0.0, 1.0) };
+        }
+        if scale == 0.0 {
+            return Self { slope: 0.0, mid: add.clamp(0.0, 1.0) };
+        }
+        let slope = scale * self.slope;
+        Self { slope, mid: self.mid + (0.5 * (1.0 - scale) - add) / slope }
+    }
+
+    pub(super) fn swapped(self, stretch: f32, lift: f32) -> Self {
+        self.affine(-stretch, 1.0 + lift)
+    }
+
+    pub(super) fn capped_at_zero(self) -> Self {
+        self.swapped(1.0, 0.0).capped_at_one().swapped(1.0, 0.0)
+    }
+
+    fn constant(self) -> Option<f32> {
+        if self.slope == 0.0 { return Some(self.mid.clamp(0.0, 1.0)); }
+        if self.slope.is_infinite() {
+            if self.mid <= 0.0 { return Some(f32::from(self.slope > 0.0)); }
+            if self.mid >= 1.0 { return Some(f32::from(self.slope < 0.0)); }
+            return None;
+        }
+        let (y0, y1) = (self.slope * -self.mid + 0.5, self.slope * (1.0 - self.mid) + 0.5);
+        if y0 <= 0.0 && y1 <= 0.0 { Some(0.0) } else if y0 >= 1.0 && y1 >= 1.0 { Some(1.0) } else { None }
+    }
+
+    pub(super) fn capped_at_one(self) -> Self {
+        if let Some(level) = self.constant() { return Self { slope: 0.0, mid: level }; }
+        if self.slope.is_finite() && self.slope * -self.mid <= 0.5 && self.slope * (1.0 - self.mid) <= 0.5 {
+            return self;
+        }
+        let rising = self.slope > 0.0;
+        if rising && self.mid > 0.0 { return Self { slope: 0.5 / (1.0 - self.mid), mid: self.mid }; }
+        if !rising && self.mid < 1.0 { return Self { slope: -0.5 / self.mid, mid: self.mid }; }
+        let edge = (if rising { self.slope * -self.mid } else { self.slope * (1.0 - self.mid) } + 0.5).clamp(0.0, 1.0);
+        let span = 1.0 - edge;
+        if span <= 0.0 { Self { slope: 0.0, mid: 1.0 } }
+        else if rising { Self { slope: span, mid: (0.5 - edge) / span } }
+        else { Self { slope: -span, mid: 1.0 - (0.5 - edge) / span } }
+    }
+
+    pub(super) fn to_settings(self) -> (bool, f32, f32) {
+        if let Some(level) = self.constant() { return (false, level - 0.5, -1.0); }
+        let inverted = self.slope < 0.0;
+        let offset = 0.5 - if inverted { 1.0 - self.mid } else { self.mid };
+        let mut steepness = self.slope.abs().min(10.0);
+        if offset.abs() * steepness > 1.0 { steepness = 1.0 / offset.abs(); }
+        (inverted, (offset * steepness).clamp(-1.0, 1.0) + 0.0, grain_contrast(steepness).clamp(-1.0, 1.0) + 0.0)
+    }
+
+    pub(super) fn write_settings(self, settings: &mut BTreeMap<String, f32>, mode: GrainBlendMode, depth: f32) {
+        let (inverted, brightness, contrast) = self.to_settings();
+        settings.extend([
+            ("grain_mode".into(), f32::from(mode as u8)),
+            ("grain_depth".into(), depth.clamp(0.0, 1.0)),
+            ("grain_invert".into(), f32::from(u8::from(inverted))),
+            ("grain_brightness".into(), brightness),
+            ("grain_contrast".into(), contrast),
+        ]);
+    }
+}
+
 pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {
     if !notes.contains(&note) { notes.push(note); }
 }
@@ -423,7 +516,7 @@ const IMPORTER_VERSION: &str = "1";
 
 impl ReadBrushes {
     fn convert(&mut self, brush: &mut PackBrush, assets: &Assets, budget: &mut BrushJobBudget) -> Result<Recipe, BrushImportRefusal> {
-        if brush.texture.is_some() {
+        if brush.texture.as_ref().is_some_and(|texture| *texture != SavedBrushTexture::Off) {
             for key in ["grain_brightness", "grain_contrast"] { brush.settings.entry(key.into()).or_insert(0.0); }
         }
         let snapshot = brush.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;

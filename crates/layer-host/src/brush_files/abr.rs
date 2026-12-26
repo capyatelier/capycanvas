@@ -1,6 +1,6 @@
 use super::values::{self, Values};
 use super::{
-    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set, finish_import,
+    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set, finish_import,
     imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, flatten_aspect_rules,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -160,30 +160,19 @@ fn abr_grain_mode(code: Option<&str>) -> GrainBlendMode {
 const PHOTOSHOP_HEIGHT_REACH: f32 = 12.0;
 const SHALLOW_HEIGHT_REACH: f32 = 1.6;
 
-fn grain_contrast(steepness: f32) -> f32 { if steepness > 1.0 { (1.0 - 1.0 / steepness) / 0.9 } else { steepness - 1.0 } }
+fn photoshop_grain_levels(preset: &Json) -> GrainLevels {
+    let share = |key, least, most, whole| (desc_num(preset, key).unwrap_or(0.0).clamp(least, most) / whole) as f32;
+    let (brightness, contrast) = (share("textureBrightness", -150.0, 150.0, 255.0), share("textureContrast", -50.0, 100.0, 100.0));
+    let inverted = desc_bool(preset, "InvT") == Some(true);
+    let steepness = if contrast > 0.0 { 1.0 / (1.0 - contrast.min(0.9)) } else { 1.0 + contrast };
+    let shift = brightness * steepness.max(1.0);
+    GrainLevels::from_shift(inverted, steepness, if inverted { -shift } else { shift })
+}
 
-#[derive(Clone, Copy)]
-struct GrainLevels { inverted: bool, steepness: f32, shift: f32 }
-
-impl GrainLevels {
-    fn of_photoshop(preset: &Json) -> Self {
-        let share = |key, least, most, whole| (desc_num(preset, key).unwrap_or(0.0).clamp(least, most) / whole) as f32;
-        let (brightness, contrast) = (share("textureBrightness", -150.0, 150.0, 255.0), share("textureContrast", -50.0, 100.0, 100.0));
-        let inverted = desc_bool(preset, "InvT") == Some(true);
-        let steepness = if contrast > 0.0 { 1.0 / (1.0 - contrast.min(0.9)) } else { 1.0 + contrast };
-        let shift = brightness * steepness.max(1.0);
-        Self { inverted, steepness, shift: if inverted { -shift } else { shift } }
-    }
-
-    fn to_photoshop(grain: &layer_core::BrushGrain) -> [i32; 2] {
-        let contrast = if grain.contrast > 0.0 { 0.9 * grain.contrast } else { grain.contrast };
-        let shift = if grain.invert { -grain.brightness } else { grain.brightness };
-        [(shift * (1.0 - contrast.max(0.0)) * 255.0).clamp(-150.0, 150.0), (contrast * 100.0).max(-50.0)].map(|level| level.round() as i32)
-    }
-
-    fn swapped(self, stretch: f32, lift: f32) -> Self {
-        Self { inverted: !self.inverted, steepness: self.steepness * stretch, shift: 0.5 - stretch * (0.5 + self.shift) + lift }
-    }
+fn photoshop_grain_export(grain: &layer_core::BrushGrain) -> [i32; 2] {
+    let contrast = if grain.contrast > 0.0 { 0.9 * grain.contrast } else { grain.contrast };
+    let shift = if grain.invert { -grain.brightness } else { grain.brightness };
+    [(shift * (1.0 - contrast.max(0.0)) * 255.0).clamp(-150.0, 150.0), (contrast * 100.0).max(-50.0)].map(|level| level.round() as i32)
 }
 
 fn grain_response(code: Option<&str>, depth: f32, levels: GrainLevels) -> (GrainBlendMode, f32, GrainLevels) {
@@ -645,12 +634,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                             apply_control(&mut settings, &mut fades, "grain_depth", control, 1.0 - least, fade, &mut notes);
                             if jitter > 0.0 { settings.insert("grain_depth@random".into(), jitter); }
                         }
-                        let (mode, depth, levels) = grain_response(code.as_deref(), depth, GrainLevels::of_photoshop(preset));
-                        settings.extend([
-                            ("grain_mode".into(), f32::from(mode as u8)), ("grain_depth".into(), depth),
-                            ("grain_invert".into(), f32::from(u8::from(levels.inverted))),
-                            ("grain_brightness".into(), levels.shift.clamp(-1.0, 1.0)), ("grain_contrast".into(), grain_contrast(levels.steepness).clamp(-1.0, 1.0)),
-                        ]);
+                        let (mode, depth, levels) = grain_response(code.as_deref(), depth, photoshop_grain_levels(preset));
+                        levels.write_settings(&mut settings, mode, depth);
                     }
                 } else {
                     missing_patterns += 1;
@@ -1060,7 +1045,7 @@ pub fn export_abr(
                 pid
             } else { String::new() };
             if !pid.is_empty() {
-                let [brightness, contrast] = GrainLevels::to_photoshop(grain);
+                let [brightness, contrast] = photoshop_grain_export(grain);
                 let txtr = Descriptor::new("Ptrn").with("Nm  ", abr_text(&pid)).with("Idnt", abr_text(&pid));
                 preset = preset
                     .with("useTexture", Value::Boolean(true))
