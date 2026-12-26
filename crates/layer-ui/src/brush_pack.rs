@@ -897,6 +897,7 @@ pub enum BrushImportNote {
     SecondBrushOlderNormal,
     SecondBrushUnknownJoin { brush: String, join: String },
     SecondBrushMissing { brush: String },
+    AbrSecondBrushLinearHeight,
     AbrDamagedSections { file: String },
     AbrUnsupportedDynamics,
     AbrBristleTipsRound,
@@ -960,6 +961,7 @@ impl BrushImportNote {
                 a.set("brush", brush.as_str());
                 l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_MISSING, &a)
             }
+            Self::AbrSecondBrushLinearHeight => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_SECOND_BRUSH_LINEAR_HEIGHT).to_string(),
             Self::AbrDamagedSections { file } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("file", file.as_str());

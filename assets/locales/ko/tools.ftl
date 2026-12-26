@@ -758,6 +758,7 @@ brush-library-import-note-second-brush-linear-height = 선형 높이를 사용�
 brush-library-import-note-second-brush-older-normal = Procreate의 이전 표준 모드를 사용하는 이중 브러시는 표준으로 설정했습니다.
 brush-library-import-note-second-brush-unknown-mode = { $brush }: 두 브러시를 합치는 모드({ $mode })를 Capy Canvas가 알지 못해 두 번째 브러시 없이 가져왔습니다.
 brush-library-import-note-second-brush-missing = { $brush }: 두 번째 브러시가 손상되었거나 파일에 없어 두 번째 브러시 없이 가져왔습니다.
+brush-library-import-note-abr-second-brush-linear-height = 선형 높이를 사용하는 이중 브러시는 색상 번으로 설정했습니다. 비슷해 보이지만 똑같지는 않습니다.
 brush-library-import-note-abr-damaged-sections = { $file }에서 손상되었거나 지원되지 않는 부분을 건너뛰었습니다.
 brush-library-import-note-abr-unsupported-dynamics = 일부 Photoshop 펜 설정은 지원되지 않아 껐습니다.
 brush-library-import-note-abr-bristle-tips = Photoshop 강모 및 마모 브러시 끝은 둥근 끝으로 가져왔습니다.

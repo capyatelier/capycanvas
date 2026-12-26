@@ -164,15 +164,17 @@ fn a_photoshop_dual_brush_keeps_its_second_brush() {
     let wet = Value::Descriptor(Descriptor::new("PbTl").with("wet", unit_f(b"#Prc", 50.0)));
     let whole = read(&[
         preset("Masked", "Mltp", sampled("speckle"), 60.0, [true, false]),
-        preset("Washed", "linearHeight", round(), 15.0, [false, true]),
+        preset("Raised", "linearHeight", round(), 15.0, [false, true]),
         preset("Wet", "CBrn", sampled("speckle"), 5000.0, [false, false]).with("toolOptions", wet),
+        preset("Rough", "linearHeight", sampled("speckle"), 30.0, [false, false]),
     ]);
-    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (3, &[BrushImportNote::SecondBrushLinearHeight][..]));
+    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (4, &[BrushImportNote::AbrSecondBrushLinearHeight][..]));
     assert!(whole.manifest.brushes.iter().all(|brush| brush.second_tip.is_none() && !brush.settings.keys().any(|key| key.starts_with("second_"))));
     let pairs = recipes(&whole);
-    assert_eq!(joins(&pairs), [Some(Join::Multiply), Some(Join::Wash), Some(Join::ColorBurn)]);
-    assert_eq!(pairs.iter().map(|pair| sizes(pair.second.as_ref().unwrap())).collect::<Vec<_>>(), [[2.0, 0.0], [0.5, 0.0], [0.0, 5000.0]]);
-    for (pair, (images, flip, along)) in pairs.iter().zip([(1, 0.5, 0.0), (0, 0.0, 0.75), (1, 0.0, 0.0)]) {
+    assert_eq!(joins(&pairs), [Some(Join::Multiply), Some(Join::ColorBurn), Some(Join::ColorBurn), Some(Join::ColorBurn)]);
+    assert_eq!(pairs.iter().map(|pair| sizes(pair.second.as_ref().unwrap())).collect::<Vec<_>>(), [[2.0, 0.0], [0.5, 0.0], [0.0, 5000.0], [1.0, 0.0]]);
+    assert_eq!(pairs.iter().map(|pair| pair.second.as_ref().unwrap().strength).collect::<Vec<_>>(), [1.0, 0.0, 1.0, 1.0]);
+    for (pair, (images, flip, along)) in pairs.iter().zip([(1, 0.5, 0.0), (0, 0.0, 0.75), (1, 0.0, 0.0), (1, 0.0, 0.0)]) {
         let second = &pair.second.as_ref().unwrap().part;
         let number = |id| if let Some(Set::Number(number)) = second.settings.get(id).copied().or_else(|| default_of(id)) { number } else { panic!("{id}") };
         assert_eq!((second.tip.images.len(), number("flip_x"), number("scatter_across"), number("scatter_along")), (images, flip, 0.75, along));
@@ -318,7 +320,8 @@ fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
         let mut seq = 0u64;
         for (id, recipe) in entries {
             let mut brush = reopened.tools.brush(id).unwrap();
-            assert!(brush.active_second_brush().is_some(), "{label} {}: second brush must stay active", recipe.name);
+            let strength = recipe.second.as_ref().unwrap().strength;
+            assert_eq!(brush.active_second_brush().is_some(), strength > 0.0, "{label} {}: second brush at strength {strength}", recipe.name);
             let mut colors = ColorState::default();
             colors.set_color(RgbColor::BLACK).unwrap();
             colors.load_paint(&mut brush, DocumentColor::default().space).unwrap();

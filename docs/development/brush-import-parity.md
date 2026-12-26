@@ -19,7 +19,7 @@ says.
 
 | Source | Today | What import needs |
 | --- | --- | --- |
-| Photoshop Dual Brush | Both brushes, joined in one of the eight modes. The second has its own image or round tip, size, spacing, angle, scatter and count. Linear Height becomes Wash; reported. **Silent:** Flip mirrors half of the stamps, which is a guess. An unknown mode or a missing second tip keeps the main brush; reported | A check of each mode and of Flip against a reference stroke |
+| Photoshop Dual Brush | Both brushes, joined in one of the eight modes. The second has its own image or round tip, size, spacing, angle, scatter and count, and its stamps build up. Linear Height becomes Color Burn, which paints solid at full coverage where Photoshop still shows the second tip. With a round second tip its strength is 0, because Photoshop shows only thin edges of such a tip. Reported. **Silent:** Flip mirrors half of the stamps, which is a guess. An unknown mode or a missing second tip keeps the main brush; reported | A Photoshop stroke in Linear Height with an image as the second tip, and one with Flip |
 | Procreate dual brushes | Both brushes, joined in one of the twelve modes, each with its own images, pressure curves and dynamics. Linear Height becomes Wash and the older Normal becomes Normal. The second brush's color, mixing, smoothing, blend mode and burnt edges are left off. An unknown mode or a damaged second brush keeps the main brush. All reported | A check of each mode against a reference stroke |
 | Clip Studio 2nd brush tip | Main brush only; reported. The second tip's values stay in `source` | Files with the second tip on, to map its settings and blend mode |
 

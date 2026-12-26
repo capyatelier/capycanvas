@@ -757,6 +757,7 @@ brush-library-import-note-second-brush-linear-height = แปรงคู่ท�
 brush-library-import-note-second-brush-older-normal = แปรงคู่ที่ใช้โหมดปกติแบบเก่าของ Procreate ถูกตั้งเป็นปกติ
 brush-library-import-note-second-brush-unknown-mode = นำเข้า { $brush } โดยไม่มีแปรงที่สอง เพราะ Capy Canvas ไม่รู้จักโหมดที่รวมแปรงทั้งสอง ({ $mode })
 brush-library-import-note-second-brush-missing = นำเข้า { $brush } โดยไม่มีแปรงที่สอง เพราะแปรงนั้นเสียหายหรือไม่มีอยู่ในไฟล์
+brush-library-import-note-abr-second-brush-linear-height = แปรงคู่ที่ใช้ความสูงเชิงเส้นถูกตั้งเป็นเผาสี ซึ่งดูคล้ายกันแต่ไม่เหมือนกัน
 brush-library-import-note-abr-damaged-sections = ข้ามส่วนที่เสียหายหรือไม่รองรับใน { $file }
 brush-library-import-note-abr-unsupported-dynamics = ไม่รองรับการตั้งค่าไดนามิกปากกาของ Photoshop บางรายการและได้ปิดไว้
 brush-library-import-note-abr-bristle-tips = นำเข้าปลายแปรงขนแปรงและปลายสึกหรอของ Photoshop เป็นปลายกลม

@@ -768,6 +768,7 @@ brush-library-import-note-second-brush-linear-height = Dual brushes that use Lin
 brush-library-import-note-second-brush-older-normal = Dual brushes that use Procreate's older Normal mode were set to Normal.
 brush-library-import-note-second-brush-unknown-mode = { $brush } was imported without its second brush, because Capy Canvas doesn't know the mode that combines the two ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } was imported without its second brush, because that brush is damaged or isn't in the file.
+brush-library-import-note-abr-second-brush-linear-height = Dual brushes that use Linear Height were set to Color Burn, which looks similar but not the same.
 brush-library-import-note-abr-damaged-sections = Skipped damaged or unsupported parts of { $file }.
 brush-library-import-note-abr-unsupported-dynamics = Some Photoshop pen dynamics aren't supported and were left off.
 brush-library-import-note-abr-bristle-tips = Bristle and erodible Photoshop tips were imported as round tips.

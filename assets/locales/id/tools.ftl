@@ -921,6 +921,7 @@ brush-library-import-note-second-brush-linear-height = Kuas ganda yang memakai T
 brush-library-import-note-second-brush-older-normal = Kuas ganda yang memakai mode Normal lama Procreate diatur ke Normal.
 brush-library-import-note-second-brush-unknown-mode = { $brush } diimpor tanpa kuas keduanya, karena Capy Canvas tidak mengenal mode yang menggabungkan keduanya ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } diimpor tanpa kuas keduanya, karena kuas itu rusak atau tidak ada di dalam file.
+brush-library-import-note-abr-second-brush-linear-height = Kuas ganda yang memakai Tinggi linear diatur ke Bakar Warna, yang tampak mirip tetapi tidak sama.
 brush-library-import-note-abr-damaged-sections = Bagian yang rusak atau tidak didukung di { $file } dilewati.
 brush-library-import-note-abr-unsupported-dynamics = Beberapa dinamika pena Photoshop tidak didukung dan dinonaktifkan.
 brush-library-import-note-abr-bristle-tips = Ujung bulu dan ujung aus Photoshop diimpor sebagai ujung bulat.

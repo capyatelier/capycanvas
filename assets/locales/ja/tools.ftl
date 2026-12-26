@@ -758,6 +758,7 @@ brush-library-import-note-second-brush-linear-height = リニアな高さを使�
 brush-library-import-note-second-brush-older-normal = Procreate の以前の通常モードを使うデュアルブラシは通常に設定しました。
 brush-library-import-note-second-brush-unknown-mode = { $brush } は2つ目のブラシなしで読み込みました。2つを組み合わせるモード（{ $mode }）に Capy Canvas が対応していないためです。
 brush-library-import-note-second-brush-missing = { $brush } は2つ目のブラシなしで読み込みました。2つ目のブラシが破損しているか、ファイルに含まれていないためです。
+brush-library-import-note-abr-second-brush-linear-height = リニアな高さを使うデュアルブラシは焼き込みカラーに設定しました。見た目は似ていますが、同じではありません。
 brush-library-import-note-abr-damaged-sections = { $file } の破損または非対応の部分をスキップしました。
 brush-library-import-note-abr-unsupported-dynamics = 一部の Photoshop ペン設定は非対応のためオフにしました。
 brush-library-import-note-abr-bristle-tips = Photoshop の毛筆・消耗先端は丸筆として読み込みました。

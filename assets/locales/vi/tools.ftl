@@ -758,6 +758,7 @@ brush-library-import-note-second-brush-linear-height = Cọ kép dùng Độ cao
 brush-library-import-note-second-brush-older-normal = Cọ kép dùng chế độ Bình thường cũ của Procreate đã được đặt về Bình thường.
 brush-library-import-note-second-brush-unknown-mode = { $brush } được nhập mà không có cọ thứ hai, vì Capy Canvas không biết chế độ kết hợp hai cọ ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } được nhập mà không có cọ thứ hai, vì cọ đó bị hỏng hoặc không có trong tệp.
+brush-library-import-note-abr-second-brush-linear-height = Cọ kép dùng Độ cao tuyến tính đã được đặt thành Đốt màu, trông tương tự nhưng không giống hệt.
 brush-library-import-note-abr-damaged-sections = Đã bỏ qua các phần bị hỏng hoặc không được hỗ trợ trong { $file }.
 brush-library-import-note-abr-unsupported-dynamics = Một số cài đặt động lực bút của Photoshop không được hỗ trợ và đã bị tắt.
 brush-library-import-note-abr-bristle-tips = Đầu cọ lông cứng và đầu cọ mòn của Photoshop đã được nhập thành đầu cọ tròn.

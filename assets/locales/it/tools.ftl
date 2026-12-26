@@ -767,6 +767,7 @@ brush-library-import-note-second-brush-linear-height = I pennelli doppi che usan
 brush-library-import-note-second-brush-older-normal = I pennelli doppi che usano il vecchio metodo Normale di Procreate sono stati impostati su Normale.
 brush-library-import-note-second-brush-unknown-mode = { $brush } è stato importato senza il secondo pennello, perché Capy Canvas non conosce il metodo che combina i due ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } è stato importato senza il secondo pennello, perché è danneggiato o non è nel file.
+brush-library-import-note-abr-second-brush-linear-height = I pennelli doppi che usano Altezza lineare sono stati impostati su Colore brucia, che ha un aspetto simile ma non uguale.
 brush-library-import-note-abr-damaged-sections = Parti danneggiate o non supportate di { $file } sono state saltate.
 brush-library-import-note-abr-unsupported-dynamics = Alcune dinamiche della penna di Photoshop non sono supportate e sono state disattivate.
 brush-library-import-note-abr-bristle-tips = Le punte a setole ed erodibili di Photoshop sono state importate come punte rotonde.

@@ -758,6 +758,7 @@ brush-library-import-note-second-brush-linear-height = 使用线性高度的双�
 brush-library-import-note-second-brush-older-normal = 使用 Procreate 旧版正常模式的双重画笔已设为正常。
 brush-library-import-note-second-brush-unknown-mode = { $brush } 导入时不含第二支画笔，因为 Capy Canvas 不认识组合两支画笔的模式（{ $mode }）。
 brush-library-import-note-second-brush-missing = { $brush } 导入时不含第二支画笔，因为该画笔已损坏或不在文件中。
+brush-library-import-note-abr-second-brush-linear-height = 使用线性高度的双重画笔已设为颜色加深，效果相似但不完全相同。
 brush-library-import-note-abr-damaged-sections = 已跳过 { $file } 中损坏或不支持的部分。
 brush-library-import-note-abr-unsupported-dynamics = 部分 Photoshop 画笔动态不受支持，已关闭。
 brush-library-import-note-abr-bristle-tips = Photoshop 硬毛和易损笔尖已作为圆形笔尖导入。

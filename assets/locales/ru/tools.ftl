@@ -777,6 +777,7 @@ brush-library-import-note-second-brush-linear-height = Двойные кисти
 brush-library-import-note-second-brush-older-normal = Двойные кисти со старым режимом «Обычный» из Procreate переведены на «Обычный».
 brush-library-import-note-second-brush-unknown-mode = { $brush }: импортировано без второй кисти, потому что Capy Canvas не знает режим, который соединяет две кисти ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush }: импортировано без второй кисти, потому что она повреждена или её нет в файле.
+brush-library-import-note-abr-second-brush-linear-height = Двойные кисти с режимом «Линейная высота» переведены на «Затемнение основы»: выглядит похоже, но не так же.
 brush-library-import-note-abr-damaged-sections = Повреждённые или неподдерживаемые части { $file } были пропущены.
 brush-library-import-note-abr-unsupported-dynamics = Некоторые параметры динамики пера Photoshop не поддерживаются и отключены.
 brush-library-import-note-abr-bristle-tips = Щетинные и стираемые кончики Photoshop импортированы как круглые.

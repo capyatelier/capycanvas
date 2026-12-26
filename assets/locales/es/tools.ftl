@@ -767,6 +767,7 @@ brush-library-import-note-second-brush-linear-height = Los pinceles dobles que u
 brush-library-import-note-second-brush-older-normal = Los pinceles dobles que usan el modo Normal antiguo de Procreate se cambiaron a Normal.
 brush-library-import-note-second-brush-unknown-mode = { $brush } se importó sin su segundo pincel, porque Capy Canvas no conoce el modo que combina los dos ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } se importó sin su segundo pincel, porque está dañado o no está en el archivo.
+brush-library-import-note-abr-second-brush-linear-height = Los pinceles dobles que usan Altura lineal se cambiaron a Subexponer color, que tiene un aspecto parecido, pero no igual.
 brush-library-import-note-abr-damaged-sections = Se omitieron partes dañadas o no compatibles de { $file }.
 brush-library-import-note-abr-unsupported-dynamics = Algunas dinámicas de lápiz de Photoshop no son compatibles y se desactivaron.
 brush-library-import-note-abr-bristle-tips = Las puntas de cerdas y erosionables de Photoshop se importaron como puntas redondas.

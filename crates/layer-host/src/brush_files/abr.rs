@@ -308,11 +308,10 @@ fn dual_join(code: &str) -> Option<Join> {
         "Mltp" | "multiply" => Join::Multiply,
         "Drkn" | "darken" => Join::Darken,
         "linearBurn" => Join::LinearBurn,
-        "CBrn" | "colorBurn" => Join::ColorBurn,
+        "CBrn" | "colorBurn" | "linearHeight" => Join::ColorBurn,
         "CDdg" | "colorDodge" => Join::ColorDodge,
         "Ovrl" | "overlay" => Join::Overlay,
         "hardMix" => Join::HardMix,
-        "linearHeight" => Join::Wash,
         _ => return None,
     })
 }
@@ -779,8 +778,12 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         let mut whole = PackBrush { texture: Some(SavedBrushTexture::Off), ..imported_brush(brush.name.clone(), second_settings(dual, second, sample), tip) };
                         let mut whole = imported.convert(&mut whole, &assets, budget)?.main;
                         whole.settings.remove("taper");
-                        recipe.second = Some(beside(&recipe.main, whole, join).0);
-                        if join == Join::Wash { push_note(&mut notes, BrushImportNote::SecondBrushLinearHeight); }
+                        let mut second = beside(&recipe.main, whole, join).0;
+                        if mode == "linearHeight" {
+                            if sample.is_none() { second.strength = 0.0; }
+                            push_note(&mut notes, BrushImportNote::AbrSecondBrushLinearHeight);
+                        }
+                        recipe.second = Some(second);
                     } else {
                         push_note(&mut notes, BrushImportNote::SecondBrushUnknownJoin { brush: brush.name.clone(), join: mode });
                     }

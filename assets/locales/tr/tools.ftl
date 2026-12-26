@@ -767,6 +767,7 @@ brush-library-import-note-second-brush-linear-height = Doğrusal yükseklik kull
 brush-library-import-note-second-brush-older-normal = Procreate'in eski Normal modunu kullanan çift fırçalar Normal olarak ayarlandı.
 brush-library-import-note-second-brush-unknown-mode = { $brush } ikinci fırçası olmadan içe aktarıldı, çünkü Capy Canvas ikisini birleştiren modu bilmiyor ({ $mode }).
 brush-library-import-note-second-brush-missing = { $brush } ikinci fırçası olmadan içe aktarıldı, çünkü o fırça hasarlı ya da dosyada yok.
+brush-library-import-note-abr-second-brush-linear-height = Doğrusal yükseklik kullanan çift fırçalar Renk yakma olarak ayarlandı. Benzer görünür ama aynı değildir.
 brush-library-import-note-abr-damaged-sections = { $file } içindeki hasarlı veya desteklenmeyen bölümler atlandı.
 brush-library-import-note-abr-unsupported-dynamics = Bazı Photoshop kalem dinamikleri desteklenmiyor ve kapatıldı.
 brush-library-import-note-abr-bristle-tips = Kıl ve aşınabilir Photoshop uçları yuvarlak uç olarak içe aktarıldı.
