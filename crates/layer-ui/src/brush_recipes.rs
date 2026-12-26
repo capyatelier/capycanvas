@@ -1,7 +1,7 @@
 use crate::brush_pack::{base_of, set_or_remove};
 use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
-use crate::tool_settings::{StrokeUse, dynamic_for, every_id, is_second_tip_setting, settle_for, value};
+use crate::tool_settings::{StrokeUse, borrow_second_tip_image, dynamic_for, every_id, is_second_tip_setting, paints_color_for, settle_for, value};
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
 use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, PenInput};
 use layer_core::authored::PortableId;
@@ -12,8 +12,8 @@ use layer_core::recipe::{
     from_snapshot, pressure_curves, rule_shapes, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
-use layer_core::{AssetId, BrushSecond, BrushSnapshot, DefaultBrushPreset, TipSecondColor};
-use serde::{Deserialize, Serialize};
+use layer_core::{AssetId, BrushSecond, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
+use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -46,20 +46,105 @@ pub fn recipe_tool(tool: Tool) -> recipe::Tool {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Frozen {
-    base: u32,
-    stamp: bool,
-    brush: BrushSnapshot,
+#[derive(Deserialize)]
+#[serde(default)]
+struct BetaSecondTip {
+    tip: BrushTip,
+    mode: String,
+    strength: f32,
+    size: f32,
+    spacing: f32,
+    roundness: f32,
+    angle: f32,
+    follow: f32,
+    rotation_jitter: f32,
+    scatter_along: f32,
+    scatter_across: f32,
+    count: u8,
 }
 
-fn frozen(base: DefaultBrushPreset, stamp: bool) -> Option<BrushSnapshot> {
+impl Default for BetaSecondTip {
+    fn default() -> Self {
+        Self {
+            tip: BrushTip::AnalyticEllipse,
+            mode: "Off".into(),
+            strength: 1.0,
+            size: 1.0,
+            spacing: 0.25,
+            roundness: 1.0,
+            angle: 0.0,
+            follow: 0.0,
+            rotation_jitter: 0.0,
+            scatter_along: 0.0,
+            scatter_across: 0.0,
+            count: 1,
+        }
+    }
+}
+
+impl BetaSecondTip {
+    fn apply(self, brush: &mut BrushSnapshot) {
+        match self.mode.as_str() {
+            "Color" => {
+                brush.second_color = Some(TipSecondColor { tip: self.tip, strength: self.strength });
+            }
+            "Multiply" | "LinearHeight" => {
+                let join = if self.mode == "LinearHeight" { SecondBrushJoin::Wash } else { SecondBrushJoin::Multiply };
+                let mut second = BrushSecond {
+                    join,
+                    strength: self.strength,
+                    size_ratio: f64::from(self.size),
+                    ..BrushSecond::default()
+                };
+                second.brush.tip = self.tip;
+                second.brush.diameter = BrushSecond::diameter_for(f64::from(brush.diameter), f64::from(self.size), 0.0);
+                second.brush.spacing = self.spacing;
+                second.brush.aspect = (1.0 / self.roundness).clamp(0.02, 50.0);
+                second.brush.angle_radians = self.angle;
+                second.brush.shape.follow_direction = self.follow;
+                second.brush.shape.rotation_jitter = self.rotation_jitter * 0.5;
+                second.brush.path.jitter_along = self.scatter_along;
+                second.brush.path.jitter_across = self.scatter_across;
+                second.brush.shape.count = self.count;
+                second.brush.rendering.anti_aliasing = brush.rendering.anti_aliasing;
+                brush.second_brush = Some(second);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BetaBrush {
+    #[serde(flatten)]
+    brush: BrushSnapshot,
+    #[serde(default)]
+    second_tip: Option<BetaSecondTip>,
+}
+
+impl BetaBrush {
+    fn into_snapshot(mut self) -> BrushSnapshot {
+        if let Some(second) = self.second_tip { second.apply(&mut self.brush); }
+        self.brush
+    }
+}
+
+#[derive(Deserialize)]
+struct Frozen {
+    brush: BetaBrush,
+}
+
+fn frozen_line(base: DefaultBrushPreset, stamp: bool) -> Option<&'static (&'static str, OnceLock<BrushSnapshot>)> {
     type Line = (&'static str, OnceLock<BrushSnapshot>);
     static LINES: LazyLock<HashMap<&str, Line>> = LazyLock::new(|| {
         FROZEN.lines().filter_map(|line| Some((line.split_once(",\"brush\"")?.0, (line, OnceLock::new())))).collect()
     });
-    let (line, brush) = LINES.get(&*format!("{{\"base\":{},\"stamp\":{stamp}", base as u32))?;
-    Some(brush.get_or_init(|| serde_json::from_str::<Frozen>(line).expect("a frozen brush").brush).clone())
+    LINES.get(&*format!("{{\"base\":{},\"stamp\":{stamp}", base as u32))
+}
+
+fn frozen(base: DefaultBrushPreset, stamp: bool) -> Option<BrushSnapshot> {
+    let (line, brush) = frozen_line(base, stamp)?;
+    Some(brush.get_or_init(|| serde_json::from_str::<Frozen>(line).expect("a frozen brush").brush.into_snapshot()).clone())
 }
 
 #[derive(Clone, Debug)]
@@ -87,10 +172,19 @@ impl BrushFields {
     }
 }
 
-fn second_at_work(base: u32, brush: &BrushSnapshot) -> (Option<BrushSecond>, Option<TipSecondColor>) {
+fn beta_second_at_work(base: u32, brush: &BrushSnapshot) -> (Option<BrushSecond>, Option<TipSecondColor>) {
     let mut settled = brush.clone();
-    settle_for(base, &mut settled, StrokeUse { erases: tool(base) == Tool::Eraser, coverage: false });
-    (settled.second_brush.filter(|second| second.join.is_active()), settled.second_color)
+    let erases = tool(base) == Tool::Eraser;
+    borrow_second_tip_image(&mut settled);
+    let (stamp, wet, paints, aa) = (settled.is_stamp(), settled.wet_mix.is_active(), paints_color_for(base, &settled), settled.rendering.anti_aliasing);
+    let second_color = settled.second_color.filter(|_| stamp && wet && !erases && paints);
+    let second_brush = settled.second_brush
+        .filter(|second| second.join.is_active() && stamp && !wet)
+        .map(|mut second| {
+            second.brush.rendering.anti_aliasing = aa;
+            second
+        });
+    (second_brush, second_color)
 }
 
 pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
@@ -232,9 +326,9 @@ impl OwnBrush {
 
     pub fn converted(&self, number: u32, unsaved: &BrushFields) -> Result<OldBrush, String> {
         let (own, [mut brush, mut changed]) = self.as_the_beta_painted(unsaved)?;
-        (changed.second_brush, changed.second_color) = second_at_work(self.base, &changed);
+        (changed.second_brush, changed.second_color) = beta_second_at_work(self.base, &changed);
         let mut second_strength = None;
-        let (saved_brush, saved_color) = second_at_work(self.base, &brush);
+        let (saved_brush, saved_color) = beta_second_at_work(self.base, &brush);
         brush.second_brush = match saved_brush {
             Some(second) if second.strength > 0.0 => Some(second),
             saved => changed.second_brush.clone().filter(|later| saved.as_ref() != Some(later)).map(|later| {
@@ -304,7 +398,7 @@ impl ToolMemory {
         let mut values = self.overrides.get(&id).cloned().unwrap_or_default();
         values.retain(|key, _| keeps(key));
         let settled = |mut brush: BrushSnapshot| {
-            (brush.second_brush, brush.second_color) = second_at_work(base, &brush);
+            settle_for(base, &mut brush, StrokeUse { erases: tool(base) == Tool::Eraser, coverage: false });
             brush
         };
         let after = settled(self.changed(id, &values, self.textures.get(&id))?);

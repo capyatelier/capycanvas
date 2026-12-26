@@ -2153,3 +2153,89 @@ fn delete_own_brush_undo_restores_drawing_and_erasing_working_values_across_stor
     assert!((reopened.host.session.state().brush.diameter - 72.0).abs() < 1e-3);
     assert!((reopened.host.session.engine().configured_brush().flow - 0.42).abs() < 1e-3);
 }
+
+fn run_hand_pairs_and_beta_second_tips_store<S: RawStoreInspect>(store: S, platform: Platform) {
+    let fixtures: [(&str, &str); 4] = [
+        ("ink", include_str!("../../layer-engine/tests/fixtures/ink.json")),
+        ("pastel", include_str!("../../layer-engine/tests/fixtures/pastel.json")),
+        ("dual-complete", include_str!("../../layer-engine/tests/fixtures/dual-complete.json")),
+        ("two-colors-and-second", include_str!("../../layer-engine/tests/fixtures/two-colors-and-second.json")),
+    ];
+    let mut raw: serde_json::Value = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    let mut expected = Vec::new();
+    for (idx, (name, text)) in fixtures.into_iter().enumerate() {
+        let recipe = match layer_core::recipe::read(text.as_bytes()) {
+            layer_core::recipe::Reading::Recipe(r) => *r,
+            other => panic!("{name}: {other:?}"),
+        };
+        let compiled = layer_core::recipe::compile(&recipe, &layer_ui::brush_recipes::picture_asset).unwrap().brush;
+        let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
+        let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+        raw["tools"]["brushes"][id.to_string()] = serde_json::json!({
+            "base": DefaultBrushPreset::Paintbrush as u32,
+            "name": recipe.name,
+            "recipe": saved_recipe,
+        });
+        expected.push((id, name, compiled));
+    }
+    store.set_raw_editing_json(&raw.to_string());
+
+    let mut win = ControllerWindow::open(store.clone(), platform, 2_000);
+    for (id, name, compiled) in &expected {
+        win.dispatch(UiAction::SelectBrush { id: *id });
+        let live = win.host.session.engine().configured_brush();
+        assert_eq!(live.second_brush, compiled.second_brush, "{name} base size second_brush");
+        assert_eq!(live.second_color, compiled.second_color, "{name} base size second_color");
+        assert_eq!(live.diameter, compiled.diameter, "{name} base size diameter");
+        let doubled = compiled.diameter * 2.0;
+        win.dispatch(UiAction::SetToolSetting { id: "size".into(), value: doubled });
+        let grown = win.host.session.engine().configured_brush();
+        assert_eq!(
+            grown.second_brush.as_ref().unwrap().resolved_diameter(grown.resolved_diameter()),
+            compiled.second_brush.as_ref().unwrap().resolved_diameter(doubled),
+            "{name} 2x second diameter",
+        );
+    }
+    win.flush_save();
+    pollster::block_on(win.controller.manager.close()).unwrap();
+    drop(win);
+
+    let mut reopened = ControllerWindow::open(store.clone(), platform, 3_000);
+    for (id, name, compiled) in &expected {
+        reopened.dispatch(UiAction::SelectBrush { id: *id });
+        let grown = reopened.host.session.engine().configured_brush();
+        let doubled = compiled.diameter * 2.0;
+        assert_eq!(grown.diameter, doubled, "{name} reopened 2x diameter");
+        assert_eq!(grown.second_brush, compiled.second_brush, "{name} reopened second_brush");
+        assert_eq!(grown.second_color, compiled.second_color, "{name} reopened second_color");
+    }
+    pollster::block_on(reopened.controller.manager.close()).unwrap();
+    drop(reopened);
+
+    let beta_json = include_str!("../../layer-host/tests/compat/1.2.0-beta/library.json");
+    store.set_raw_editing_json(beta_json);
+    let mut beta_a = ControllerWindow::open(store.clone(), platform, 4_000);
+    let beta_ids = [16777232u32, 16777233, 16777234, 16777235, 16777236, 16777237, 16777238, 4];
+    let first_pass: Vec<_> = beta_ids.iter().map(|&id| {
+        beta_a.dispatch(UiAction::SelectBrush { id });
+        let b = beta_a.host.session.engine().configured_brush();
+        (id, b.second_brush.clone(), b.second_color.clone())
+    }).collect();
+    beta_a.flush_save();
+    pollster::block_on(beta_a.controller.manager.close()).unwrap();
+    drop(beta_a);
+
+    let mut beta_b = ControllerWindow::open(store, platform, 5_000);
+    for (id, sb, sc) in first_pass {
+        beta_b.dispatch(UiAction::SelectBrush { id });
+        let b = beta_b.host.session.engine().configured_brush();
+        assert_eq!(b.second_brush, sb, "beta brush {id} second_brush after store save/reopen");
+        assert_eq!(b.second_color, sc, "beta brush {id} second_color after store save/reopen");
+    }
+}
+
+#[test]
+fn hand_pairs_and_beta_second_tips_survive_sqlite_and_browser_stores() {
+    run_hand_pairs_and_beta_second_tips_store(SqliteTestStore::new("hand-pairs-and-beta"), Platform::Gtk);
+    run_hand_pairs_and_beta_second_tips_store(BrowserTestStore::new(), Platform::Web);
+}

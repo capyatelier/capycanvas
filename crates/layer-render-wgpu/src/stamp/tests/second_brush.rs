@@ -1587,3 +1587,437 @@ fn second_brush_half_canvas_soft_edge_selection_stamp_and_procreate() {
         }
     }
 }
+
+#[derive(Default)]
+struct DabRecorder {
+    color: DocumentColor,
+    dabs: Vec<layer_render::Dab>,
+}
+
+impl CanvasRenderer for DabRecorder {
+    type Error = layer_render::BackendError;
+    fn wet_status(&mut self) -> layer_render::WetStatus { layer_render::WetStatus::default() }
+    fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
+    fn document_color(&self) -> DocumentColor { self.color }
+    fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+    fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+    fn release_asset(&mut self, _: &AssetId) {}
+    fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+        for batch in packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Persistent) {
+            let start = batch.first_dab as usize;
+            let end = start + batch.dab_count as usize;
+            self.dabs.extend_from_slice(&packet.dabs[start..end]);
+        }
+        Ok(())
+    }
+}
+
+fn generate_grouped_dabs(extent: [u32; 2], blend: BlendSpace, brush: &BrushSnapshot, events: &[PenEvent], cadence: usize) -> Vec<layer_render::Dab> {
+    let depth = if blend == BlendSpace::Perceptual { SampleDepth::U8 } else { SampleDepth::F32 };
+    let doc = doc_with_blend(extent, depth, blend);
+    let recorder = DabRecorder { color: doc.composition().color, dabs: Vec::new() };
+    let (mut input, consumer) = layer_engine::input_queue(256);
+    let mut eng = CanvasEngine::new(recorder, doc, consumer, crate::test_support::view(extent), layer_engine::ViewTransform::IDENTITY).unwrap();
+    eng.set_brush(brush.clone()).unwrap();
+    eng.set_instant_feedback(layer_engine::InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+    eng.render_frame().unwrap();
+    for (index, event) in events.iter().enumerate() {
+        input.push(*event).unwrap();
+        if index % cadence == cadence - 1 || index + 1 == events.len() {
+            while {
+                eng.render_frame_at(event.timestamp_ns).unwrap();
+                eng.has_pending_input()
+            } {}
+        }
+    }
+    eng.render_frame_at(events.last().map_or(0, |e| e.timestamp_ns) + 16_000_000).unwrap();
+    eng.backend().dabs.clone()
+}
+
+fn dab_bits(dab: &layer_render::Dab) -> [u32; 34] {
+    [
+        dab.center.x.to_bits(),
+        dab.center.y.to_bits(),
+        dab.radii[0].to_bits(),
+        dab.radii[1].to_bits(),
+        dab.rotation[0].to_bits(),
+        dab.rotation[1].to_bits(),
+        dab.motion[0].to_bits(),
+        dab.motion[1].to_bits(),
+        dab.color_rgba_linear[0].to_bits(),
+        dab.color_rgba_linear[1].to_bits(),
+        dab.color_rgba_linear[2].to_bits(),
+        dab.color_rgba_linear[3].to_bits(),
+        dab.flow.to_bits(),
+        dab.hardness.to_bits(),
+        dab.texture_sign[0].to_bits(),
+        dab.texture_sign[1].to_bits(),
+        dab.material[0].to_bits(),
+        dab.material[1].to_bits(),
+        dab.material[2].to_bits(),
+        dab.material[3].to_bits(),
+        dab.previous[0].to_bits(),
+        dab.previous[1].to_bits(),
+        dab.previous[2].to_bits(),
+        dab.previous[3].to_bits(),
+        dab.contact[0].to_bits(),
+        dab.contact[1].to_bits(),
+        dab.contact[2].to_bits(),
+        dab.contact[3].to_bits(),
+        dab.previous_contact[0].to_bits(),
+        dab.previous_contact[1].to_bits(),
+        dab.previous_contact[2].to_bits(),
+        dab.previous_contact[3].to_bits(),
+        dab.dilution.to_bits(),
+        u32::from(dab.is_second_tip()),
+    ]
+}
+
+fn reset_reused_engine(eng: &mut CanvasEngine<WgpuRasterizer>, extent: [u32; 2], depth: SampleDepth, blend: BlendSpace) {
+    let doc = doc_with_blend(extent, depth, blend);
+    eng.replace_document_idle(doc.clone());
+    let reset = FramePacket {
+        restore_rasters: &[],
+        stamp_publication: None,
+        time_seconds: 0.0,
+        view: crate::test_support::view(extent),
+        document_extent: extent,
+        scene: doc.scene(),
+        inspect_mask: None,
+        selection_overlays: None,
+        dabs: &[],
+        dab_batches: &[],
+        reset_layers: true,
+        commit_rasters: false,
+        composite_all: true,
+        blend_space: blend,
+    };
+    wait_until("reused engine reset", || {
+        eng.backend_mut().poll_startup().unwrap();
+        eng.backend_mut().poll_pending(reset.view).unwrap();
+        match eng.backend_mut().submit_when_ready(reset, None) {
+            std::task::Poll::Ready(Ok(())) => {
+                eng.backend_mut().wait_idle().unwrap();
+                Ok(())
+            }
+            std::task::Poll::Pending | std::task::Poll::Ready(Err(GpuRasterError::NotReady)) => {
+                eng.backend_mut().wait_idle().unwrap();
+                Err("pending")
+            }
+            std::task::Poll::Ready(Err(err)) => panic!("reset failed: {err:?}"),
+        }
+    });
+}
+
+#[test]
+fn hand_pairs_through_library_store_match_file_stamps_and_pixels_at_two_sizes() {
+    use layer_ui::brush_recipes::picture_asset;
+    use layer_ui::{EditingState, Localizer, UiLanguage};
+    let l = Localizer::shared(UiLanguage::English);
+    let extent = [320, 192];
+    let fixtures: [(&str, &str, BlendSpace); 4] = [
+        ("ink", include_str!("../../../../layer-engine/tests/fixtures/ink.json"), BlendSpace::Perceptual),
+        ("pastel", include_str!("../../../../layer-engine/tests/fixtures/pastel.json"), BlendSpace::Perceptual),
+        ("dual-complete", include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json"), BlendSpace::Linear),
+        ("two-colors-and-second", include_str!("../../../../layer-engine/tests/fixtures/two-colors-and-second.json"), BlendSpace::Linear),
+    ];
+
+    let mut brushes_json = serde_json::Map::new();
+    let mut ids = Vec::new();
+    for (idx, &(name, text, _)) in fixtures.iter().enumerate() {
+        let recipe = match layer_core::recipe::read(text.as_bytes()) {
+            layer_core::recipe::Reading::Recipe(recipe) => *recipe,
+            other => panic!("{name}: strict reader refused fixture: {other:?}"),
+        };
+        let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
+        let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+        brushes_json.insert(
+            id.to_string(),
+            serde_json::json!({
+                "base": DefaultBrushPreset::Paintbrush as u32,
+                "name": recipe.name,
+                "recipe": saved_recipe,
+            }),
+        );
+        ids.push((id, name, text, recipe));
+    }
+    let editing = EditingState::restore(&serde_json::json!({ "tools": { "brushes": brushes_json } }).to_string(), &l);
+    let saved = serde_json::to_string(&editing).unwrap();
+    let reopened = EditingState::restore(&saved, &l);
+
+    let (mut input_p, mut eng_p) = engine(doc_with_blend(extent, SampleDepth::U8, BlendSpace::Perceptual), plain_dry_brush(12.0), extent, false);
+    let (mut input_l, mut eng_l) = engine(doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear), plain_dry_brush(12.0), extent, false);
+    let mut paint_on = |blend: BlendSpace, brush: &BrushSnapshot, events: &[PenEvent], cadence: usize| -> Vec<[f32; 4]> {
+        let (depth, input, eng) = if blend == BlendSpace::Perceptual {
+            (SampleDepth::U8, &mut input_p, &mut eng_p)
+        } else {
+            (SampleDepth::F32, &mut input_l, &mut eng_l)
+        };
+        reset_reused_engine(eng, extent, depth, blend);
+        eng.set_brush(brush.clone()).unwrap();
+        settle(eng);
+        draw(eng, input, events, cadence);
+        canonical_pixels(eng.backend_mut())
+    };
+
+    for ((id, name, _text, recipe), (_, _, blend)) in ids.into_iter().zip(fixtures) {
+        let from_file = layer_core::recipe::compile(&recipe, &picture_asset).unwrap().brush;
+        let base_size = from_file.diameter;
+        for scale in [1.0_f32, 1.75_f32] {
+            let target_size = base_size * scale;
+            let mut file_brush = from_file.clone();
+            file_brush.diameter = target_size;
+            file_brush.color_rgba_linear = [0.68, 0.19, 0.15, 1.0];
+            if file_brush.color_dynamics.secondary_color_source != layer_core::SecondColorSource::Brush {
+                file_brush.color_dynamics.secondary_color_rgba_linear = [0.14, 0.52, 0.74, 1.0];
+            }
+
+            let mut tools = reopened.tools.clone();
+            if scale != 1.0 {
+                tools.set_override(id, "size", target_size, &l).unwrap();
+            }
+            let mut store_brush = tools.brush(id).unwrap();
+            store_brush.color_rgba_linear = file_brush.color_rgba_linear;
+            if store_brush.color_dynamics.secondary_color_source != layer_core::SecondColorSource::Brush {
+                store_brush.color_dynamics.secondary_color_rgba_linear = file_brush.color_dynamics.secondary_color_rgba_linear;
+            }
+            assert_eq!(store_brush, file_brush, "{name} x{scale}: reopened snapshot differs from file");
+
+            for low_first in [true, false] {
+                let events = crossing_events(low_first);
+                let ref_dabs = generate_grouped_dabs(extent, blend, &file_brush, &events, 1);
+                let ref_bits: Vec<_> = ref_dabs.iter().map(dab_bits).collect();
+                let main_count = ref_dabs.iter().filter(|d| !d.is_second_tip()).count();
+                let second_count = ref_dabs.iter().filter(|d| d.is_second_tip()).count();
+                assert!(main_count > 5 && second_count > 5, "{name} x{scale} low_first={low_first}: main={main_count} second={second_count}");
+
+                let ref_pixels = paint_on(blend, &file_brush, &events, 1);
+                assert!(ref_pixels.iter().any(|p| p[3] > 0.1), "{name} x{scale} low_first={low_first} must paint");
+                let ref_px_bits: Vec<[u32; 4]> = ref_pixels.iter().map(|p| p.map(f32::to_bits)).collect();
+
+                for cadence in [1usize, 3usize] {
+                    let file_dabs: Vec<_> = generate_grouped_dabs(extent, blend, &file_brush, &events, cadence).iter().map(dab_bits).collect();
+                    let store_dabs: Vec<_> = generate_grouped_dabs(extent, blend, &store_brush, &events, cadence).iter().map(dab_bits).collect();
+                    assert_eq!(file_dabs, ref_bits, "{name} x{scale} low_first={low_first} cadence={cadence}: file stamps differ");
+                    assert_eq!(store_dabs, ref_bits, "{name} x{scale} low_first={low_first} cadence={cadence}: store stamps differ");
+
+                    let file_px = if cadence == 1 { ref_pixels.clone() } else { paint_on(blend, &file_brush, &events, cadence) };
+                    let store_px = paint_on(blend, &store_brush, &events, cadence);
+                    let file_px_bits: Vec<[u32; 4]> = file_px.iter().map(|p| p.map(f32::to_bits)).collect();
+                    let store_px_bits: Vec<[u32; 4]> = store_px.iter().map(|p| p.map(f32::to_bits)).collect();
+                    assert_eq!(store_px_bits, file_px_bits, "{name} x{scale} low_first={low_first} cadence={cadence}: store pixels differ from file");
+                    if blend == BlendSpace::Perceptual {
+                        assert_eq!(store_px_bits, ref_px_bits, "{name} x{scale} low_first={low_first} cadence={cadence}: grouped pixels differ");
+                    } else {
+                        let diff = max_pixel_diff(&store_px, &ref_pixels);
+                        assert!(diff < 1e-4, "{name} x{scale} low_first={low_first} cadence={cadence}: grouped diff {diff}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn beta_library_second_tip_brushes_paint_identically_through_store_save_and_reopen() {
+    use layer_ui::brush_recipes::adopt_recipes;
+    use layer_ui::{EditingState, Localizer, UiLanguage};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    struct TestBetaSecond {
+        tip: BrushTip,
+        mode: String,
+        strength: f32,
+        size: f32,
+        spacing: f32,
+        roundness: f32,
+        angle: f32,
+        follow: f32,
+        rotation_jitter: f32,
+        scatter_along: f32,
+        scatter_across: f32,
+        count: u8,
+    }
+    impl Default for TestBetaSecond {
+        fn default() -> Self {
+            Self {
+                tip: BrushTip::AnalyticEllipse, mode: "Off".into(), strength: 1.0, size: 1.0, spacing: 0.25,
+                roundness: 1.0, angle: 0.0, follow: 0.0, rotation_jitter: 0.0, scatter_along: 0.0, scatter_across: 0.0, count: 1,
+            }
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct TestBetaBrush {
+        #[serde(flatten)]
+        brush: BrushSnapshot,
+        #[serde(default)]
+        second_tip: Option<TestBetaSecond>,
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let beta_dir = root.join("../layer-host/tests/compat/1.2.0-beta");
+    let raw_library = std::fs::read_to_string(beta_dir.join("library.json")).unwrap();
+    let raw_json: Value = serde_json::from_str(&raw_library).unwrap();
+    let painted: BTreeMap<u32, BTreeMap<String, BTreeMap<String, Value>>> =
+        serde_json::from_str(&std::fs::read_to_string(beta_dir.join("painted.json")).unwrap()).unwrap();
+    let frozen_lines: BTreeMap<u32, Value> = include_str!("../../../../../assets/brushes/beta-built-ins.jsonl")
+        .lines()
+        .filter_map(|line| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            if v["stamp"].as_bool()? { return None; }
+            Some((v["base"].as_u64()? as u32, v["brush"].clone()))
+        })
+        .collect();
+
+    let l = Localizer::shared(UiLanguage::English);
+    let own_ids: Vec<u32> = raw_json["tools"]["brushes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.parse::<u32>().unwrap())
+        .collect();
+    let strip_unsaved = |mut json: Value| -> EditingState {
+        if let Some(tools) = json["tools"].as_object_mut() {
+            for field in ["overrides", "eraser_values", "colors", "curves", "tips", "second_tips", "textures", "brush_types"] {
+                tools.remove(field);
+            }
+        }
+        EditingState::restore(&json.to_string(), &l)
+    };
+    let opened = EditingState::restore(&raw_library, &l);
+    let opened_saved = strip_unsaved(raw_json.clone());
+    let saved_json: Value = serde_json::from_str(&serde_json::to_string(&opened).unwrap()).unwrap();
+    let saved_reopened = EditingState::restore(&saved_json.to_string(), &l);
+    let saved_reopened_clean = strip_unsaved(saved_json);
+    let mut adopted_json = raw_json.clone();
+    adopt_recipes(&mut adopted_json["tools"], own_ids.iter().copied());
+    let adopted_reopened = EditingState::restore(&adopted_json.to_string(), &l);
+    let adopted_reopened_clean = strip_unsaved(adopted_json);
+
+    let custom_tips = [
+        ("273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5", 190u8),
+        ("91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4", 145u8),
+    ];
+    let extent = [256, 128];
+    let events = stroke(1, 14, |t| ([24.0 + 208.0 * t, 64.0 + 14.0 * (t * 4.0).sin()], 0.25 + 0.65 * t));
+
+    let (mut input, mut eng) = engine(doc_with_blend(extent, SampleDepth::U8, BlendSpace::Perceptual), plain_dry_brush(12.0), extent, false);
+    for (id, shade) in custom_tips {
+        let asset = layer_core::tip_masks::tip_asset_id(id);
+        let pixels = vec![shade; 24 * 24];
+        eng.backend_mut()
+            .prepare_asset(
+                &AssetId::from(asset.as_str()),
+                layer_render::HostImage { width: 24, height: 24, stride: 24, format: layer_render::PixelFormat::R8Unorm, bytes: &pixels },
+            )
+            .unwrap();
+    }
+    let custom_paper = layer_core::paper::paper_asset_id("f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418");
+    let paper_pixels: Vec<u8> = (0..32 * 32).map(|i| (((i * 19 + i / 32 * 7) % 180) + 60) as u8).collect();
+    eng.backend_mut()
+        .prepare_asset(
+            &AssetId::from(custom_paper.as_str()),
+            layer_render::HostImage { width: 32, height: 32, stride: 32, format: layer_render::PixelFormat::R8Unorm, bytes: &paper_pixels },
+        )
+        .unwrap();
+    let mut paint_beta = |mut brush: BrushSnapshot| -> Vec<[u32; 4]> {
+        brush.color_rgba_linear = [0.7, 0.2, 0.15, 1.0];
+        if brush.color_dynamics.secondary_color_source != layer_core::SecondColorSource::Brush {
+            brush.color_dynamics.secondary_color_rgba_linear = [0.15, 0.45, 0.8, 1.0];
+        }
+        reset_reused_engine(&mut eng, extent, SampleDepth::U8, BlendSpace::Perceptual);
+        eng.set_brush(brush).unwrap();
+        settle(&mut eng);
+        draw(&mut eng, &mut input, &events, events.len());
+        canonical_pixels(eng.backend_mut()).iter().map(|p| p.map(f32::to_bits)).collect()
+    };
+
+    let second_tip_ids = [16777232u32, 16777233, 16777234, 16777235, 16777236, 16777237, 16777238, 4];
+    for id in second_tip_ids {
+        let base = raw_json["tools"]["brushes"]
+            .get(id.to_string())
+            .and_then(|own| own["base"].as_u64())
+            .map_or(id, |b| b as u32);
+        let looks = &painted[&id];
+        for (look, changes) in looks {
+            let mut expected_json = frozen_lines[&base].clone();
+            for (place, value) in changes {
+                let (parent, member) = place.rsplit_once('/').unwrap();
+                match expected_json.pointer_mut(parent).unwrap() {
+                    Value::Array(items) => items[member.parse::<usize>().unwrap()] = value.clone(),
+                    Value::Object(members) if value.is_null() => { members.remove(member); }
+                    parent => parent[member] = value.clone(),
+                }
+            }
+            let parsed: TestBetaBrush = serde_json::from_value(expected_json).unwrap();
+            let mut expected_brush = parsed.brush;
+            if let Some(st) = parsed.second_tip {
+                match st.mode.as_str() {
+                    "Color" => {
+                        expected_brush.second_color = Some(layer_core::TipSecondColor { tip: st.tip, strength: st.strength });
+                    }
+                    "Multiply" | "LinearHeight" => {
+                        let join = if st.mode == "LinearHeight" { SecondBrushJoin::Wash } else { SecondBrushJoin::Multiply };
+                        let mut sb = BrushSecond { join, strength: st.strength, size_ratio: f64::from(st.size), ..BrushSecond::default() };
+                        sb.brush.tip = st.tip;
+                        sb.brush.diameter = BrushSecond::diameter_for(f64::from(expected_brush.diameter), f64::from(st.size), 0.0);
+                        sb.brush.spacing = st.spacing;
+                        sb.brush.aspect = (1.0 / st.roundness).clamp(0.02, 50.0);
+                        sb.brush.angle_radians = st.angle;
+                        sb.brush.shape.follow_direction = st.follow;
+                        sb.brush.shape.rotation_jitter = st.rotation_jitter * 0.5;
+                        sb.brush.path.jitter_along = st.scatter_along;
+                        sb.brush.path.jitter_across = st.scatter_across;
+                        sb.brush.shape.count = st.count;
+                        sb.brush.rendering.anti_aliasing = expected_brush.rendering.anti_aliasing;
+                        expected_brush.second_brush = Some(sb);
+                    }
+                    _ => {}
+                }
+            }
+            let expected_via_recipe = {
+                let recipe = layer_core::recipe::from_snapshot(
+                    &expected_brush,
+                    "beta-check",
+                    "Beta",
+                    layer_core::recipe::Tool::Brush,
+                    &layer_ui::brush_recipes::picture_name,
+                ).recipe;
+                layer_core::recipe::compile(&recipe, &layer_ui::brush_recipes::picture_asset).unwrap().brush
+            };
+            let expected_px = if id >= layer_ui::OWN_BRUSH_FIRST {
+                paint_beta(expected_via_recipe)
+            } else {
+                paint_beta(expected_brush.clone())
+            };
+            if !matches!(id, 16777233 | 16777237) && id >= layer_ui::OWN_BRUSH_FIRST {
+                assert_eq!(expected_px, paint_beta(expected_brush.clone()), "beta brush {id} ({look}) raw vs recipe");
+            }
+            let stages = if look == "saved" {
+                [("opened", &opened_saved), ("saved_reopened", &saved_reopened_clean), ("adopted_reopened", &adopted_reopened_clean)]
+            } else {
+                [("opened", &opened), ("saved_reopened", &saved_reopened), ("adopted_reopened", &adopted_reopened)]
+            };
+            let mut first_stage_px = None;
+            for (stage, state) in stages {
+                let actual_brush = state.tools.brush(id).unwrap();
+                let actual_px = paint_beta(actual_brush.clone());
+                if let Some(prev) = &first_stage_px {
+                    assert_eq!(&actual_px, prev, "beta brush {id} ({look}, {stage}) changed across save/reopen");
+                } else {
+                    first_stage_px = Some(actual_px.clone());
+                }
+                if actual_px != expected_px {
+                    panic!(
+                        "beta brush {id} ({look}, {stage}) pixels differ from painted.json\nactual.second_brush = {:#?}\nexpected.second_brush = {:#?}\nactual.second_color = {:#?}\nexpected.second_color = {:#?}",
+                        actual_brush.second_brush, expected_brush.second_brush, actual_brush.second_color, expected_brush.second_color,
+                    );
+                }
+            }
+        }
+    }
+}

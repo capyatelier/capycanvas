@@ -211,3 +211,172 @@ fn a_clip_studio_dual_brush_keeps_its_values_and_says_that_the_second_brush_is_l
     assert_eq!(recipe.second, None);
     assert_eq!(Json::Object(of_source(&recipe).values.clone()), json!({ "VariantID": 1, "BrushSize": 40.0, "UseDualBrush": 1, "DualSize": 12.5, "DualFlowEffector": { "base64": "AQID" } }));
 }
+
+#[test]
+fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
+    use layer_core::color::{DocumentColor, RgbColor};
+    use layer_core::paper::{decode_png, paper_asset_id};
+    use layer_core::tip_masks::{decode_tip_png, tip_asset_id};
+    use layer_core::{DefaultBrushPreset, Point, StrokeTool};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    use layer_render::{CanvasRenderer, HostImage, PixelFormat, ViewState};
+    use layer_render_wgpu::WgpuRasterizer;
+    use layer_ui::{ColorState, DocumentBackground, EditingState, NewDocumentOptions};
+    use std::collections::BTreeMap;
+
+    let l = Localizer::shared(UiLanguage::English);
+    let paint_recipes = |read: &ReadBrushArchive, label: &str| {
+        let mut brushes_json = serde_json::Map::new();
+        let mut entries = Vec::new();
+        for (idx, imported) in read.imported.pack.brushes.iter().enumerate() {
+            let name = &read.manifest.brushes[idx].name;
+            let recipe = imported.recipe.read(name).unwrap_or_else(|| panic!("{label} {name}: unreadable recipe"));
+            let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
+            let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+            brushes_json.insert(
+                id.to_string(),
+                json!({
+                    "base": DefaultBrushPreset::Paintbrush as u32,
+                    "name": recipe.name,
+                    "recipe": saved_recipe,
+                }),
+            );
+            entries.push((id, recipe));
+        }
+        let editing = EditingState::restore(&json!({ "tools": { "brushes": brushes_json } }).to_string(), &l);
+        let reopened = EditingState::restore(&serde_json::to_string(&editing).unwrap(), &l);
+
+        let extent = [128u32, 96];
+        let mut loaded: BTreeMap<String, (u32, u32, Vec<u8>)> = BTreeMap::new();
+        for (_, recipe) in &entries {
+            for (kind, name) in recipe.pictures() {
+                if layer_core::recipe::built_in_picture(name).is_some() { continue; }
+                let asset = match kind {
+                    layer_core::recipe::PictureUse::Tip => tip_asset_id(name),
+                    layer_core::recipe::PictureUse::Texture => paper_asset_id(name),
+                    layer_core::recipe::PictureUse::Original => continue,
+                };
+                if loaded.contains_key(&asset) { continue; }
+                let png = &read.imported.pictures[name];
+                let decoded = match kind {
+                    layer_core::recipe::PictureUse::Tip => {
+                        let (w, h, px) = decode_tip_png(png).unwrap();
+                        (w, h, px)
+                    }
+                    layer_core::recipe::PictureUse::Texture => {
+                        let source = decode_png(png).unwrap();
+                        let (mut rows, mut row, mut px) = (source.rows(), vec![0; source.row_bytes()], Vec::new());
+                        for y in 0..source.extent[1] {
+                            rows.read(y, &mut row).unwrap();
+                            px.extend_from_slice(&row[..source.extent[0] as usize]);
+                        }
+                        (source.extent[0], source.extent[1], px)
+                    }
+                    layer_core::recipe::PictureUse::Original => continue,
+                };
+                loaded.insert(asset, decoded);
+            }
+        }
+
+        let new_doc = || NewDocumentOptions { extent, background: DocumentBackground::White, ..Default::default() }.project_on(None, &l).unwrap();
+        let (mut pen, input) = input_queue(256);
+        let backend = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let mut engine = CanvasEngine::new(backend, new_doc(), input, view, ViewTransform::IDENTITY).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        engine.set_tool(StrokeTool::Brush);
+        for (asset, (w, h, px)) in &loaded {
+            engine.backend_mut().prepare_asset(&AssetId::from(asset.as_str()), HostImage {
+                width: *w, height: *h, stride: *w, format: PixelFormat::R8Unorm, bytes: px,
+            }).unwrap();
+        }
+        let mut clock = 1_000_000_000u64;
+        let step = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+            *clock += 8_000_000;
+            engine.backend_mut().poll_startup().unwrap();
+            engine.render_frame_at(*clock).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        };
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+            let start = std::time::Instant::now();
+            loop {
+                step(engine, clock);
+                if engine.backend().document_extent() == extent
+                    && !engine.has_active_stroke()
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                    && !engine.backend().has_pending_submission()
+                    && engine.backend().next_frame() != layer_render::FrameDemand::Work
+                {
+                    break;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(60), "{label}: renderer did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        settle(&mut engine, &mut clock);
+        let mut seq = 0u64;
+        for (id, recipe) in entries {
+            let mut brush = reopened.tools.brush(id).unwrap();
+            assert!(brush.active_second_brush().is_some(), "{label} {}: second brush must stay active", recipe.name);
+            let mut colors = ColorState::default();
+            colors.set_color(RgbColor::BLACK).unwrap();
+            colors.load_paint(&mut brush, DocumentColor::default().space).unwrap();
+            engine.set_brush(brush.clone()).unwrap();
+            engine.set_paint_color(colors.primary_for(&brush));
+            settle(&mut engine, &mut clock);
+            for i in 0..=8u64 {
+                seq += 1;
+                let t = i as f32 / 8.0;
+                let phase = if i == 0 { PenPhase::Down } else if i == 8 { PenPhase::Up } else { PenPhase::Move };
+                clock += 16_000_000;
+                pen.push(PenEvent {
+                    device_id: 1, sequence: seq, timestamp_ns: clock, view_revision: 0,
+                    surface_position: Point { x: 16.0 + 96.0 * t, y: 48.0 + 12.0 * (t * 3.0).sin() },
+                    pressure: 0.75, tilt_radians: [0.0, 0.0], twist_radians: 0.0, distance: 0.0, phase,
+                    tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+                }).unwrap();
+                step(&mut engine, &mut clock);
+            }
+            settle(&mut engine, &mut clock);
+            let pixels = engine.backend_mut().readback_srgb_rgba8().unwrap();
+            assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250), "{label} {} painted nothing", recipe.name);
+            while engine.undo().unwrap() {
+                settle(&mut engine, &mut clock);
+            }
+        }
+    };
+
+    let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200u8; 256]).unwrap();
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &(0..256u32).map(|i| ((i * 17) % 256) as u8).collect::<Vec<_>>()).unwrap();
+    let second = second_archive(&json!({ "name": "Second", "maxSize": 0.25, "minSize": 0.0625, "plotSpacing": 0.2, "bundledGrainPath": "Grain.png" }));
+    for code in [0, 1, 4, 6, 8, 9, 10, 11, 20, 26, 28, 34] {
+        let main = json!({ "name": format!("Procreate-{code}"), "dualBlendModeExtended": code, "maxSize": 0.4, "minSize": 0.1, "plotSpacing": 0.15, "dynamicsMix": if code == 1 { 0.4 } else { 0.0 } });
+        let read = read_pair(&main, &second, &[("Shape.png", &shape), ("Sub01/Shape.png", &shape), ("Sub01/Grain.png", &grain)]);
+        paint_recipes(&read, "procreate");
+    }
+
+    let speckle = AbrSample { id: "speckle".into(), width: 16, height: 16, depth: 8, data: vec![180; 256] };
+    let presets: Vec<_> = ["Mltp", "Drkn", "linearBurn", "CBrn", "CDdg", "Ovrl", "hardMix", "linearHeight"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mode)| {
+            let second = if i % 2 == 0 {
+                Descriptor::new("sampledBrush").with("sampledData", txt("speckle"))
+            } else {
+                Descriptor::new("computedBrush").with("Hrdn", unit_f(b"#Prc", 75.0))
+            };
+            let p = photoshop_round(&format!("Ps-{mode}")).with("dualBrush", Value::Descriptor(
+                Descriptor::new("dualBrush")
+                    .with("useDualBrush", Value::Boolean(true))
+                    .with("BlnM", en("BlnM", mode))
+                    .with("Brsh", Value::Descriptor(second.with("Dmtr", unit_f(b"#Pxl", 36.0)).with("Spcn", unit_f(b"#Prc", 30.0)).with("Rndn", unit_f(b"#Prc", 75.0)).with("Angl", unit_f(b"#Ang", 30.0))))
+                    .with("Cnt ", Value::Double(2.0)),
+            ));
+            if i == 0 { p.with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("wet", unit_f(b"#Prc", 40.0)))) } else { p }
+        })
+        .collect();
+    let abr = write_v6_folders(2, &[speckle], &[], &presets, &vec![vec![]; presets.len()], true).unwrap();
+    let read = read_abr(&abr, "all-dual.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    paint_recipes(&read, "photoshop");
+}

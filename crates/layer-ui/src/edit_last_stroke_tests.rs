@@ -811,14 +811,14 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::SetToolSetting {
         id: "second_mode".into(),
-        value: f32::from(crate::tool_settings::SecondTipMode::Multiply as u8),
+        value: f32::from(crate::tool_settings::SECOND_MODE_MASK),
     })
     .unwrap();
     draw_live_stroke(&mut s, 500_000_000);
     assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
     s.dispatch(UiAction::SetToolSetting {
         id: "second_mode".into(),
-        value: f32::from(crate::tool_settings::SecondTipMode::LinearHeight as u8),
+        value: f32::from(crate::tool_settings::SECOND_MODE_WASH),
     })
     .unwrap();
     live_frame(&mut s, 540_000_000);

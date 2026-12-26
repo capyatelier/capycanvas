@@ -2068,10 +2068,10 @@ pub(crate) fn unavailable_view(
     }
 }
 
-pub(crate) fn tip_shapes(target: TipTarget, mode: tool_settings::SecondTipMode) -> &'static [BrushTipShape] {
+pub(crate) fn tip_shapes(target: TipTarget, mode: u8) -> &'static [BrushTipShape] {
     use BrushTipShape::*;
     match target {
-        TipTarget::Second if mode.paints_wet() => &[Image],
+        TipTarget::Second if tool_settings::is_two_colors_mode(mode) => &[Image],
         _ => &[Round, Image, Images],
     }
 }
@@ -2260,7 +2260,7 @@ pub(crate) fn view(
         ].into_iter().flatten().collect();
         let basic = tool_settings::choice_basic(id);
         let in_use = tool_settings::choice_in_use(id, brush);
-        let description = if id == "second_mode" && tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke).paints_wet() {
+        let description = if id == "second_mode" && tool_settings::is_two_colors_mode(tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke)) {
             localizer.text(MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_TWO_COLORS)
         } else {
             about(id)
@@ -2526,19 +2526,19 @@ pub(crate) fn view(
     let tip_well = input.brush.is_stamp().then(|| {
         let current = input.tip_override.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
         let default_tip = SavedBrushTip::from_tip(&input.defaults.tip);
-        tip_well_view(TipTarget::Primary, true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SecondTipMode::Off), &input, localizer, &about, &command)
+        tip_well_view(TipTarget::Primary, true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &input, localizer, &about, &command)
     });
-    let second_mode = tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke);
-    let second_well_mode = if second_mode == tool_settings::SecondTipMode::Off {
-        let mode = tool_settings::shown_second_tip_mode(input.base_preset, dormant.brush, input.stroke);
-        (mode != tool_settings::SecondTipMode::Off).then_some((mode, false))
+    let second_mode = tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke);
+    let second_well_mode = if second_mode == tool_settings::SECOND_MODE_OFF {
+        let mode = tool_settings::shown_second_mode(input.base_preset, dormant.brush, input.stroke);
+        (mode != tool_settings::SECOND_MODE_OFF).then_some((mode, false))
     } else {
         Some((second_mode, true))
     };
     let second_tip_well = second_well_mode.map(|(mode, enabled)| {
         let saved = |brush: &BrushSnapshot| {
             let tip = tool_settings::second_tip_image(brush).cloned().unwrap_or(layer_core::BrushTip::AnalyticEllipse);
-            SavedBrushTip::from_tip(&tool_settings::borrowed_second_tip(mode, &tip, &input.brush.tip).unwrap_or(tip))
+            SavedBrushTip::from_tip(&tool_settings::borrowed_second_tip(tool_settings::is_two_colors_mode(mode), &tip, &input.brush.tip).unwrap_or(tip))
         };
         let current = input.second_tip_override.cloned().unwrap_or_else(|| saved(input.brush));
         let default_tip = saved(input.defaults);

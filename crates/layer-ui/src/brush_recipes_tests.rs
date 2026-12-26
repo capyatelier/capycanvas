@@ -4,8 +4,16 @@ use crate::tools::{OWN_BRUSH_FIRST, defaults, stamp_defaults};
 use layer_core::recipe::{Reading, compile, write};
 use layer_core::{BrushSensor, PaintHandle, Point, SourceTarget, Stroke, StrokeId, StrokePoint, StrokeTool};
 use crate::{Localizer, UiLanguage};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
+
+#[derive(Serialize)]
+struct FrozenWrite {
+    base: u32,
+    stamp: bool,
+    brush: BrushSnapshot,
+}
 
 #[test]
 fn the_frozen_brushes_are_todays_built_in_ones() {
@@ -13,7 +21,7 @@ fn the_frozen_brushes_are_todays_built_in_ones() {
     let bases: Vec<_> = bases.filter_map(|(base, stamp, brush)| Some((base, stamp, brush?))).collect();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/beta-built-ins.jsonl");
     if std::env::var_os("CAPY_BLESS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let lines = bases.iter().cloned().map(|(base, stamp, brush)| Frozen { base: base as u32, stamp, brush });
+        let lines = bases.iter().cloned().map(|(base, stamp, brush)| FrozenWrite { base: base as u32, stamp, brush });
         std::fs::write(&path, lines.map(|line| serde_json::to_string(&line).unwrap() + "\n").collect::<String>()).unwrap();
     }
     assert_eq!(FROZEN.lines().count(), bases.len());
@@ -39,8 +47,9 @@ fn changes(tools: &ToolMemory) -> BrushFields {
 
 fn beta(tools: &ToolMemory) -> Result<BrushSnapshot, String> {
     let own = &tools.brushes[&OWN];
-    let (_, [_, painted]) = own.as_the_beta_painted(&changes(tools))?;
-    Ok(settled(own.base, painted))
+    let (_, [_, mut painted]) = own.as_the_beta_painted(&changes(tools))?;
+    (painted.second_brush, painted.second_color) = beta_second_at_work(own.base, &painted);
+    Ok(painted)
 }
 
 fn converted(tools: &ToolMemory) -> Result<OldBrush, String> { tools.brushes[&OWN].converted(OWN, &changes(tools)) }
@@ -56,8 +65,13 @@ fn difference(place: &str, a: &Value, b: &Value) -> Option<String> {
 }
 
 fn painted(base: DefaultBrushPreset, brush: &BrushSnapshot) -> Value {
+    let active = BrushSnapshot {
+        second_brush: brush.active_second_brush().cloned(),
+        second_color: brush.active_second_color().cloned(),
+        ..brush.clone()
+    };
     let recipe = |brush: &BrushSnapshot| from_snapshot(brush, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).recipe;
-    let compiled = compile(&recipe(brush), &picture_asset).unwrap().brush;
+    let compiled = compile(&recipe(&active), &picture_asset).unwrap().brush;
     by_setting(serde_json::from_str(&write(&recipe(&compiled))).unwrap())
 }
 
@@ -402,28 +416,38 @@ fn every_other_saved_field_makes_the_same_brush_as_a_recipe() {
 #[test]
 fn the_beta_library_paints_as_it_did() {
     let file = |name: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta").join(name)).unwrap();
-    let library = crate::EditingState::restore(&file("library.json"), &Localizer::shared(UiLanguage::English)).tools;
+    let l = Localizer::shared(UiLanguage::English);
+    let raw_library = file("library.json");
+    let opened = crate::EditingState::restore(&raw_library, &l);
+    let saved_reopened = crate::EditingState::restore(&serde_json::to_string(&opened).unwrap(), &l);
+    let mut adopted_json: Value = serde_json::from_str(&raw_library).unwrap();
+    let own_ids: Vec<u32> = opened.tools.brushes.keys().copied().collect();
+    adopt_recipes(&mut adopted_json["tools"], own_ids);
+    let adopted_reopened = crate::EditingState::restore(&adopted_json.to_string(), &l);
+
     let brushes: BTreeMap<u32, BTreeMap<String, BTreeMap<String, Value>>> = serde_json::from_str(&file("painted.json")).unwrap();
-    assert_eq!(brushes.len(), library.brushes.len() + 2);
+    assert_eq!(brushes.len(), opened.tools.brushes.len() + 2);
     let mut other = Vec::new();
-    for (id, looks) in brushes {
-        let base = library.base(id).unwrap();
-        for (look, changes) in looks {
-            let mut tools = library.clone();
-            if look == "saved" { tools.clear_brush_overrides(id); }
-            let mut then = serde_json::to_value(frozen(base, false).unwrap()).unwrap();
-            for (place, value) in changes {
-                let (parent, member) = place.rsplit_once('/').unwrap();
-                match then.pointer_mut(parent).unwrap() {
-                    Value::Array(items) => items[member.parse::<usize>().unwrap()] = value,
-                    Value::Object(members) if value.is_null() => { members.remove(member); }
-                    parent => parent[member] = value,
+    for (stage, library) in [("opened", &opened.tools), ("saved_reopened", &saved_reopened.tools), ("adopted_reopened", &adopted_reopened.tools)] {
+        for (&id, looks) in &brushes {
+            let base = library.base(id).unwrap();
+            for (look, changes) in looks {
+                let mut tools = library.clone();
+                if look == "saved" { tools.clear_brush_overrides(id); }
+                let mut then = serde_json::from_str::<Value>(frozen_line(base, false).unwrap().0).unwrap()["brush"].take();
+                for (place, value) in changes {
+                    let (parent, member) = place.rsplit_once('/').unwrap();
+                    match then.pointer_mut(parent).unwrap() {
+                        Value::Array(items) => items[member.parse::<usize>().unwrap()] = value.clone(),
+                        Value::Object(members) if value.is_null() => { members.remove(member); }
+                        parent => parent[member] = value.clone(),
+                    }
                 }
+                let then = serde_json::from_value::<BetaBrush>(then).unwrap().into_snapshot();
+                let now = tools.brush(id).unwrap();
+                let name = library.brushes.get(&id).map_or("a built-in brush", |own| &own.name);
+                other.extend(difference("", &painted(base, &now), &painted(base, &then)).map(|what| format!("{stage} {name} {look}: {what}")));
             }
-            let then: BrushSnapshot = serde_json::from_value(then).unwrap();
-            let now = tools.brush(id).unwrap();
-            let name = library.brushes.get(&id).map_or("a built-in brush", |own| &own.name);
-            other.extend(difference("", &painted(base, &now), &painted(base, &then)).map(|what| format!("{name} {look}: {what}")));
         }
     }
     assert!(other.is_empty(), "{other:#?}");

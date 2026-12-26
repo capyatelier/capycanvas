@@ -372,9 +372,9 @@ fn complete_editing(english:&Localizer)->EditingState {
                 order: layer_core::BrushTipOrder::Reverse,
             }).unwrap();
             editing.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
-            let modes = crate::tool_settings::second_tip_modes(id, &defaults, crate::tool_settings::StrokeUse::default());
-            let mode = modes.iter().rev().find(|mode| mode.follows_path()).or(modes.last()).unwrap();
-            editing.tools.set_override(id, "second_mode", f32::from(*mode as u8), english).unwrap();
+            let modes = crate::tool_settings::usable_second_modes(id, &defaults, crate::tool_settings::StrokeUse::default());
+            let mode = modes.iter().rev().copied().find(|&mode| crate::tool_settings::is_second_brush_mode(mode)).or(modes.last().copied()).unwrap();
+            editing.tools.set_override(id, "second_mode", f32::from(mode), english).unwrap();
             editing.tools.set_override(id, "second_follow", 1.0, english).unwrap();
             let configured = editing.tools.brush(id).unwrap();
             for control in crate::tool_settings::controls(id, &configured, english).into_iter().filter(|control| control.id.starts_with("second_") && !controls.iter().any(|set| set.id == control.id)) {

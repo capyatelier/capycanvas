@@ -753,7 +753,7 @@ fn the_preview_strip_moves_or_flattens_its_full_width_stroke_clear_of_the_strip_
 #[test]
 fn a_second_tip_on_dry_paint_keeps_the_coverage_strip() {
     use crate::BrushSettingsAction;
-    use crate::tool_settings::SecondTipMode::*;
+    use crate::tool_settings::{SECOND_MODE_MASK, SECOND_MODE_OFF, SECOND_MODE_WASH};
     let preset = DefaultBrushPreset::ALL.into_iter()
         .find(|&preset| {
             let brush = crate::tools::defaults(crate::tools::preset(preset as u32).unwrap());
@@ -763,10 +763,10 @@ fn a_second_tip_on_dry_paint_keeps_the_coverage_strip() {
     let mut s = pad_session(preset);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     assert!(pad_request(&mut s).colored_ground.is_none(), "a dry stamp keeps its coverage strip");
-    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(Multiply as u8) }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(SECOND_MODE_MASK) }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
-    for mode in [Multiply, LinearHeight, Off] {
-        s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode as u8) }).unwrap();
+    for mode in [SECOND_MODE_MASK, SECOND_MODE_WASH, SECOND_MODE_OFF] {
+        s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode) }).unwrap();
         assert!(pad_request(&mut s).colored_ground.is_none(), "{mode:?}");
         assert!(!s.state.brush_settings.as_ref().unwrap().pad_ground, "{mode:?}: dry paint lays no ground");
         assert!(!s.state.brush_settings.as_ref().unwrap().pad_in_color, "{mode:?}: only a colour pad shows its own colours");
@@ -1440,7 +1440,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 panel.load_paint(&mut edited, layer_core::color::RgbSpace::Srgb).unwrap();
             }
 
-            let paints_without_path = id == "second_mode" && !tool_settings::second_tip_mode(&edited).follows_path();
+            let paints_without_path = id == "second_mode" && !tool_settings::is_second_brush_mode(tool_settings::second_mode_code(&edited));
             if style_only_setting(id) || paints_without_path {
                 let style_before = layer_render::DabStyle::for_brush(&setup, stroke_tool);
                 let style_after = layer_render::DabStyle::for_brush(&edited, stroke_tool);

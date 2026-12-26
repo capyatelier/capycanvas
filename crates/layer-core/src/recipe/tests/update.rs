@@ -75,3 +75,35 @@ fn a_changed_tip_replaces_all_images_and_their_rules() {
     own.main.tip = Tip { shape: Shape::Images, order: None, images: vec![image], second_color: own.main.tip.second_color.take() };
     assert_eq!(own, copy);
 }
+
+#[test]
+fn a_second_brush_keeps_its_part_id_rules_and_image_conditions_across_updates() {
+    let recipe = opened(include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json"));
+    let before = compile(&recipe, &|_, name| Some(AssetId::from(name))).unwrap().brush;
+
+    let mut edited = before.clone();
+    edited.diameter = 64.0;
+    edited.second_brush.as_mut().unwrap().strength = 0.45;
+    edited.second_brush.as_mut().unwrap().brush.spacing = 0.35;
+    let made = updated(&recipe, &before, &edited, &|asset| asset.0.to_string());
+    assert_eq!(made.left_out, [""; 0]);
+    assert_eq!(opened(&write(&made.recipe)), made.recipe);
+    let second = made.recipe.second.as_ref().unwrap();
+    let orig_second = recipe.second.as_ref().unwrap();
+    assert_eq!(second.part.id, orig_second.part.id);
+    assert_eq!(second.combine, orig_second.combine);
+    assert_eq!(second.strength, 0.45);
+    assert_eq!(second.size_ratio, orig_second.size_ratio);
+    assert_eq!(second.size_offset_px, orig_second.size_offset_px);
+    assert_eq!(second.part.rules, orig_second.part.rules);
+    assert_eq!(second.part.tip, orig_second.part.tip);
+    assert_eq!(second.part.settings.get("spacing"), Some(&table::Value::Number(0.35)));
+    assert_eq!(made.recipe.main.settings.get("size"), Some(&table::Value::Number(64.0)));
+    assert!(!differences(&recipe, &made.recipe).is_empty());
+
+    let mut removed = before.clone();
+    removed.second_brush = None;
+    let dropped = updated(&recipe, &before, &removed, &|asset| asset.0.to_string());
+    assert_eq!(dropped.recipe.second, None);
+    assert!(differences(&recipe, &dropped.recipe).iter().any(|d| d == "second brush"));
+}

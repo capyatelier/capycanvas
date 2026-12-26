@@ -611,35 +611,26 @@ const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBl
     BrushBlendMode::ColorDodge, BrushBlendMode::HardLight, BrushBlendMode::VividLight, BrushBlendMode::LinearLight,
     BrushBlendMode::PinLight, BrushBlendMode::HardMix, BrushBlendMode::Difference, BrushBlendMode::Exclusion,
     BrushBlendMode::Divide, BrushBlendMode::Hue, BrushBlendMode::Saturation, BrushBlendMode::Luminosity];
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum SecondTipMode {
-    #[default]
-    Off = 0,
-    Multiply = 1,
-    LinearHeight = 2,
-    Color = 5,
-}
+pub(crate) const SECOND_MODE_OFF: u8 = 0;
+pub(crate) const SECOND_MODE_MASK: u8 = 1;
+pub(crate) const SECOND_MODE_WASH: u8 = 2;
+pub(crate) const SECOND_MODE_TWO_COLORS: u8 = 5;
 
-impl SecondTipMode {
-    pub(crate) const ALL: [Self; 4] = [Self::Off, Self::Multiply, Self::LinearHeight, Self::Color];
-
-    pub(crate) const fn follows_path(self) -> bool {
-        matches!(self, Self::Multiply | Self::LinearHeight)
-    }
-
-    pub(crate) const fn paints_wet(self) -> bool {
-        matches!(self, Self::Color)
-    }
-}
-
-const SECOND_TIP_MODES: [(SecondTipMode, MessageId); 4] = [
-    (SecondTipMode::Off, MessageId::SETTINGS_OFF),
-    (SecondTipMode::Multiply, MessageId::BRUSH_SETTINGS_SECOND_TIP_MASK),
-    (SecondTipMode::LinearHeight, MessageId::BRUSH_SETTINGS_SECOND_TIP_WASH),
-    (SecondTipMode::Color, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS),
+const SECOND_MODES: [(u8, MessageId); 4] = [
+    (SECOND_MODE_OFF, MessageId::SETTINGS_OFF),
+    (SECOND_MODE_MASK, MessageId::BRUSH_SETTINGS_SECOND_TIP_MASK),
+    (SECOND_MODE_WASH, MessageId::BRUSH_SETTINGS_SECOND_TIP_WASH),
+    (SECOND_MODE_TWO_COLORS, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS),
 ];
-const RETIRED_SECOND_TIP_MODES: [u8; 3] = [3, 4, 6];
+const RETIRED_SECOND_MODES: [u8; 3] = [3, 4, 6];
+
+pub(crate) const fn is_second_brush_mode(mode: u8) -> bool {
+    matches!(mode, SECOND_MODE_MASK | SECOND_MODE_WASH)
+}
+
+pub(crate) const fn is_two_colors_mode(mode: u8) -> bool {
+    mode == SECOND_MODE_TWO_COLORS
+}
 
 fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
     if !brush.is_stamp() {
@@ -648,14 +639,14 @@ fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
     Some(brush.second_brush.get_or_insert_with(Default::default))
 }
 
-pub(crate) fn second_tip_mode(brush: &BrushSnapshot) -> SecondTipMode {
+pub(crate) fn second_mode_code(brush: &BrushSnapshot) -> u8 {
     if brush.second_color.is_some() {
-        return SecondTipMode::Color;
+        return SECOND_MODE_TWO_COLORS;
     }
     match brush.second_brush.as_ref().map(|second| second.join) {
-        Some(SecondBrushJoin::Multiply) => SecondTipMode::Multiply,
-        Some(SecondBrushJoin::Wash) => SecondTipMode::LinearHeight,
-        _ => SecondTipMode::Off,
+        Some(SecondBrushJoin::Multiply) => SECOND_MODE_MASK,
+        Some(SecondBrushJoin::Wash) => SECOND_MODE_WASH,
+        _ => SECOND_MODE_OFF,
     }
 }
 
@@ -674,12 +665,19 @@ pub(crate) fn set_second_tip_image(brush: &mut BrushSnapshot, tip: BrushTip) {
     brush.second_brush.get_or_insert_with(Default::default).brush.tip = tip;
 }
 
-pub(crate) fn set_second_tip_mode_enum(brush: &mut BrushSnapshot, mode: SecondTipMode) -> bool {
+pub(crate) fn set_second_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
     if !brush.is_stamp() {
         return false;
     }
+    let mode = if SECOND_MODES.iter().any(|(code, _)| *code == value) {
+        value
+    } else if RETIRED_SECOND_MODES.contains(&value) {
+        SECOND_MODE_OFF
+    } else {
+        return false;
+    };
     match mode {
-        SecondTipMode::Color => {
+        SECOND_MODE_TWO_COLORS => {
             let (tip, strength) = if let Some(color) = &brush.second_color {
                 (color.tip.clone(), color.strength)
             } else if let Some(second) = &brush.second_brush {
@@ -692,9 +690,12 @@ pub(crate) fn set_second_tip_mode_enum(brush: &mut BrushSnapshot, mode: SecondTi
             }
             brush.second_color = Some(TipSecondColor { tip, strength });
         }
-        SecondTipMode::Off | SecondTipMode::Multiply | SecondTipMode::LinearHeight => {
+        SECOND_MODE_OFF | SECOND_MODE_MASK | SECOND_MODE_WASH => {
             let prev_color = brush.second_color.take();
             let had_second = brush.second_brush.is_some();
+            if mode == SECOND_MODE_OFF && !had_second && prev_color.is_none() {
+                return true;
+            }
             let second = brush.second_brush.get_or_insert_with(Default::default);
             if let Some(color) = prev_color {
                 second.strength = color.strength;
@@ -703,11 +704,12 @@ pub(crate) fn set_second_tip_mode_enum(brush: &mut BrushSnapshot, mode: SecondTi
                 }
             }
             second.join = match mode {
-                SecondTipMode::Multiply => SecondBrushJoin::Multiply,
-                SecondTipMode::LinearHeight => SecondBrushJoin::Wash,
+                SECOND_MODE_MASK => SecondBrushJoin::Multiply,
+                SECOND_MODE_WASH => SecondBrushJoin::Wash,
                 _ => SecondBrushJoin::Off,
             };
         }
+        _ => return false,
     }
     true
 }
@@ -722,16 +724,15 @@ pub(crate) struct StrokeUse {
     pub coverage: bool,
 }
 
-pub(crate) fn second_tip_modes(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> &'static [SecondTipMode] {
-    use SecondTipMode::*;
+pub(crate) fn usable_second_modes(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> &'static [u8] {
     if !brush.is_stamp() {
         &[]
     } else if stroke.coverage || brush.wet_mix.is_active() && (stroke.erases || !paints_color_for(preset, brush)) {
-        &[Off]
+        &[SECOND_MODE_OFF]
     } else if brush.wet_mix.is_active() {
-        &[Off, Color]
+        &[SECOND_MODE_OFF, SECOND_MODE_TWO_COLORS]
     } else {
-        &[Off, Multiply, LinearHeight]
+        &[SECOND_MODE_OFF, SECOND_MODE_MASK, SECOND_MODE_WASH]
     }
 }
 
@@ -741,51 +742,60 @@ pub(crate) fn readable_second_tip_value(id: &str, value: f64) -> bool {
         && edit_value(&crate::tools::defaults(crate::BrushType::Stamp.template_preset()), id, value as f32).is_ok()
 }
 
-pub(crate) fn shown_second_tip_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> SecondTipMode {
-    let mode = second_tip_mode(brush);
-    if second_tip_modes(preset, brush, stroke).contains(&mode) { mode } else { SecondTipMode::Off }
+pub(crate) fn shown_second_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> u8 {
+    let mode = second_mode_code(brush);
+    if usable_second_modes(preset, brush, stroke).contains(&mode) { mode } else { SECOND_MODE_OFF }
 }
 
-pub(crate) fn waking_second_tip_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> Option<SecondTipMode> {
-    if !brush.is_stamp() || shown_second_tip_mode(preset, brush, stroke) != SecondTipMode::Off { return None }
-    let modes = second_tip_modes(preset, brush, stroke);
-    modes.iter().find(|mode| mode.follows_path()).or_else(|| modes.iter().find(|mode| **mode != SecondTipMode::Off)).copied()
+pub(crate) fn waking_second_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> Option<u8> {
+    if !brush.is_stamp() || shown_second_mode(preset, brush, stroke) != SECOND_MODE_OFF { return None }
+    let modes = usable_second_modes(preset, brush, stroke);
+    modes.iter().copied().find(|&mode| is_second_brush_mode(mode))
+        .or_else(|| modes.iter().copied().find(|&mode| mode != SECOND_MODE_OFF))
 }
 
 pub(crate) fn wake_second_tip(preset: u32, brush: &mut BrushSnapshot, stroke: StrokeUse) {
-    if let Some(mode) = waking_second_tip_mode(preset, brush, stroke) {
-        set_second_tip_mode_enum(brush, mode);
+    if let Some(mode) = waking_second_mode(preset, brush, stroke) {
+        set_second_mode(brush, mode);
     }
 }
 
 pub(crate) fn second_tip_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> bool {
     let Some(control) = id.strip_prefix("second_") else { return true };
-    let mode = shown_second_tip_mode(preset, brush, StrokeUse::default());
+    let mode = shown_second_mode(preset, brush, StrokeUse::default());
     match control {
         "mode" => brush.is_stamp() && !brush.moves_paint_only(),
-        "strength" => mode != SecondTipMode::Off,
-        _ => mode.follows_path(),
+        "strength" => mode != SECOND_MODE_OFF,
+        _ => is_second_brush_mode(mode),
     }
 }
 
-pub(crate) fn borrowed_second_tip(mode: SecondTipMode, second: &BrushTip, primary: &BrushTip) -> Option<BrushTip> {
-    (mode.paints_wet() && second.assets().is_empty())
+pub(crate) fn borrowed_second_tip(needs_image: bool, second: &BrushTip, primary: &BrushTip) -> Option<BrushTip> {
+    (needs_image && second.assets().is_empty())
         .then(|| BrushTip::Mask(primary.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into())))
 }
 
 pub(crate) fn borrow_second_tip_image(brush: &mut BrushSnapshot) {
     if let Some(color) = brush.second_color.as_mut()
-        && let Some(tip) = borrowed_second_tip(SecondTipMode::Color, &color.tip, &brush.tip)
+        && let Some(tip) = borrowed_second_tip(true, &color.tip, &brush.tip)
     {
         color.tip = tip;
     }
 }
 
 pub(crate) fn settle_for(preset: u32, brush: &mut BrushSnapshot, stroke: StrokeUse) {
-    let usable = second_tip_modes(preset, brush, stroke);
     borrow_second_tip_image(brush);
-    if !usable.contains(&second_tip_mode(brush)) {
-        set_second_tip_mode_enum(brush, SecondTipMode::Off);
+    if !brush.is_stamp() {
+        brush.second_brush = None;
+        brush.second_color = None;
+        return;
+    }
+    let color_usable = !stroke.coverage && !stroke.erases && brush.mixes_stamp_paint() && paints_color_for(preset, brush);
+    if !color_usable {
+        brush.second_color = None;
+    }
+    if stroke.coverage && let Some(second) = brush.second_brush.as_mut() {
+        second.join = SecondBrushJoin::Off;
     }
 }
 
@@ -796,31 +806,13 @@ pub(crate) fn settled(preset: u32, mut brush: BrushSnapshot) -> BrushSnapshot {
 
 pub(crate) fn validate_settled(brush: &BrushSnapshot) -> Result<(), String> {
     let borrows = brush.second_color.as_ref().is_some_and(|color| {
-        borrowed_second_tip(SecondTipMode::Color, &color.tip, &brush.tip).is_some()
+        borrowed_second_tip(true, &color.tip, &brush.tip).is_some()
     });
     if borrows {
         let mut settled = brush.clone();
         borrow_second_tip_image(&mut settled);
         settled.validate()
     } else { brush.validate() }.map_err(|e| e.to_string())
-}
-
-pub(crate) fn painted_second_tip_assets(brush: &BrushSnapshot) -> &[layer_core::AssetId] {
-    if let Some(color) = brush.active_second_color() {
-        let assets = color.tip.assets();
-        &assets[..assets.len().min(1)]
-    } else if let Some(second) = brush.active_second_brush() {
-        second.brush.tip.assets()
-    } else {
-        &[]
-    }
-}
-
-fn set_second_tip_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
-    let mode = SecondTipMode::ALL.into_iter().find(|mode| *mode as u8 == value)
-        .or_else(|| RETIRED_SECOND_TIP_MODES.contains(&value).then_some(SecondTipMode::Off));
-    let Some(mode) = mode else { return false };
-    set_second_tip_mode_enum(brush, mode)
 }
 
 fn get_second_strength(brush: &BrushSnapshot) -> Option<f32> {
@@ -1262,9 +1254,9 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
         applicable: BrushSnapshot::is_stamp,
-        options: || SECOND_TIP_MODES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
-        get: |b| second_tip_mode(b) as u8,
-        set: set_second_tip_mode,
+        options: || SECOND_MODES.to_vec(),
+        get: second_mode_code,
+        set: set_second_mode,
     },
     ChoiceSetting {
         id: "second_follow",
@@ -2521,7 +2513,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
             let options = if matches!(choice.id, "grain_placement" | "grain_mode") { choice.options_for(brush) } else { (choice.options)() };
             options.iter().any(|(v, _)| *v == option)
                 || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
-                || (choice.id == "second_mode" && RETIRED_SECOND_TIP_MODES.contains(&option))
+                || (choice.id == "second_mode" && RETIRED_SECOND_MODES.contains(&option))
                 || (choice.id == "blend_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
                     && BrushBlendMode::from_u8(option).is_some())
                 || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided

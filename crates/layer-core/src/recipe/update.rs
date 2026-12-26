@@ -7,32 +7,69 @@ pub fn updated(recipe: &Recipe, before: &BrushSnapshot, after: &BrushSnapshot, p
     let left_out = new.left_out.into_iter().filter(|what| !old.left_out.contains(what)).collect();
     let (old, new) = (old.recipe, new.recipe);
     let mut out = recipe.clone();
-    if old.second != new.second { out.second = new.second; }
     if old.second_color != new.second_color { out.second_color = new.second_color; }
-    if old.main.engine == new.main.engine {
-        put_changes(&mut out.main.settings, &old.main.settings, &new.main.settings);
-        put_changes(&mut out.main.procreate, &old.main.procreate, &new.main.procreate);
-        put_changes(&mut out.main.curves, &old.main.curves, &new.main.curves);
-        if old.main.texture != new.main.texture { out.main.texture = new.main.texture; }
-        put_rules(&mut out.main.rules, &old.main.rules, &new.main.rules);
-        let (old, new) = (old.main.tip, new.main.tip);
-        if old.second_color != new.second_color { out.main.tip.second_color = new.second_color; }
-        if (old.shape, old.order, &old.images) != (new.shape, new.order, &new.images) {
-            (out.main.tip.shape, out.main.tip.order, out.main.tip.images) = (new.shape, new.order, new.images);
+    put_part(&mut out.main, old.main, new.main);
+    match (&mut out.second, old.second, new.second) {
+        (Some(out), Some(old), Some(new)) => {
+            if old.combine != new.combine { out.combine = new.combine; }
+            if old.strength != new.strength { out.strength = new.strength; }
+            if old.size_ratio != new.size_ratio { out.size_ratio = new.size_ratio; }
+            if old.size_offset_px != new.size_offset_px { out.size_offset_px = new.size_offset_px; }
+            put_part(&mut out.part, old.part, new.part);
         }
-    } else {
-        out.main = Part { id: out.main.id, ..new.main };
+        (second, old, new) if old != new => {
+            *second = new.map(|mut added| {
+                if added.part.id == out.main.id {
+                    added.part.id = if out.main.id == "second" { "main" } else { "second" }.into();
+                }
+                added
+            });
+        }
+        _ => {}
     }
     Converted { recipe: out.canonical(), left_out }
 }
 
+fn put_part(out: &mut Part, old: Part, new: Part) {
+    if old.engine == new.engine {
+        put_changes(&mut out.settings, &old.settings, &new.settings);
+        put_changes(&mut out.procreate, &old.procreate, &new.procreate);
+        put_changes(&mut out.curves, &old.curves, &new.curves);
+        if old.texture != new.texture { out.texture = new.texture; }
+        put_rules(&mut out.rules, &old.rules, &new.rules);
+        let (old, new) = (old.tip, new.tip);
+        if old.second_color != new.second_color { out.tip.second_color = new.second_color; }
+        if (old.shape, old.order, &old.images) != (new.shape, new.order, &new.images) {
+            (out.tip.shape, out.tip.order, out.tip.images) = (new.shape, new.order, new.images);
+        }
+    } else {
+        *out = Part { id: out.id.clone(), ..new };
+    }
+}
+
 pub fn differences(a: &Recipe, b: &Recipe) -> Vec<String> {
-    let (x, y) = (&a.main, &b.main);
+    let mut diffs = part_differences(&a.main, &b.main);
+    if a.second_color != b.second_color { diffs.push("second color".into()); }
+    match (&a.second, &b.second) {
+        (Some(x), Some(y)) => {
+            if x.combine != y.combine { diffs.push("second join".into()); }
+            if x.strength != y.strength { diffs.push("second strength".into()); }
+            if x.size_ratio != y.size_ratio { diffs.push("second size ratio".into()); }
+            if x.size_offset_px != y.size_offset_px { diffs.push("second size offset".into()); }
+            diffs.extend(part_differences(&x.part, &y.part).into_iter().map(|what| format!("second {what}")));
+        }
+        (None, None) => {}
+        _ => diffs.push("second brush".into()),
+    }
+    diffs
+}
+
+fn part_differences(x: &Part, y: &Part) -> Vec<String> {
     let settings = changes(&x.settings, &y.settings).chain(changes(&x.procreate, &y.procreate)).chain(changes(&x.curves, &y.curves));
     let mut rules: Vec<_> = y.rules.iter().collect();
     let gone = x.rules.iter().filter(|rule| rules.iter().position(|other| same(rule, other)).map(|at| rules.remove(at)).is_none()).collect::<Vec<_>>();
     let rules = gone.into_iter().chain(rules).map(|rule| format!("{} by {}", rule.target, rule.by().map_or("always", |input| input.id())));
-    let rest = [(x.tip != y.tip, "tip"), (x.texture != y.texture, "texture"), (a.second_color != b.second_color, "second color")];
+    let rest = [(x.tip != y.tip, "tip"), (x.texture != y.texture, "texture")];
     settings.map(str::to_owned).chain(rules).chain(rest.into_iter().filter(|(differs, _)| *differs).map(|(_, what)| what.to_owned())).collect()
 }
 

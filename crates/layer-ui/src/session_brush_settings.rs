@@ -754,8 +754,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         textures.extend(self.papers.active_missing_textures.iter().cloned());
         if let Ok(brush) = self.tools.brush(self.state.brush.preset) {
             tips.extend(tip_ids(&brush).map(str::to_owned));
-            if let Some(raw) = brush.grain.as_ref().and_then(|g| g.texture.as_ref()).and_then(|a| layer_core::paper::paper_id_from_asset(&a.0))
-                && crate::paper_library::valid_paper_id(raw) { textures.insert(raw.to_string()); }
+            for part in [Some(&brush), brush.active_second_brush().map(|second| second.brush.as_ref())].into_iter().flatten() {
+                if let Some(raw) = part.grain.as_ref().and_then(|g| g.texture.as_ref()).and_then(|a| layer_core::paper::paper_id_from_asset(&a.0))
+                    && crate::paper_library::valid_paper_id(raw) { textures.insert(raw.to_string()); }
+            }
         }
         (tips, textures)
     }
@@ -806,21 +808,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let backend_ready = self.engine.backend().preparation_key(self.engine.document()).is_some();
         self.prepare_tip_masks(&mut brush.tip, active_brush.then_some(false), backend_ready)?;
-        let painted = crate::tool_settings::painted_second_tip_assets(brush).to_vec();
-        if let Some(color) = &mut brush.second_color {
-            if !painted.is_empty() {
-                if painted.len() < color.tip.assets().len() {
-                    color.tip = layer_core::BrushTip::Mask(painted[0].clone());
-                }
-                self.prepare_tip_masks(&mut color.tip, active_brush.then_some(true), backend_ready)?;
+        if brush.active_second_color().is_some()
+            && let Some(color) = &mut brush.second_color
+        {
+            if let [first, _, ..] = color.tip.assets() {
+                color.tip = layer_core::BrushTip::Mask(first.clone());
             }
+            self.prepare_tip_masks(&mut color.tip, active_brush.then_some(true), backend_ready)?;
             if color.tip.assets().is_empty() {
                 brush.second_color = None;
             }
-        } else if let Some(second) = &mut brush.second_brush
-            && !painted.is_empty()
+        }
+        if brush.active_second_brush().is_some()
+            && let Some(second) = &mut brush.second_brush
         {
             self.prepare_tip_masks(&mut second.brush.tip, active_brush.then_some(true), backend_ready)?;
+            self.prepare_brush_texture(&mut second.brush, active_brush, backend_ready)?;
         }
         self.prepare_brush_texture(brush, active_brush, backend_ready)?;
         if active_brush && !self.papers.active_assets_pending(true) {
@@ -910,9 +913,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let _ = self.papers.keep_texture(&id, width, height, pixels);
                 }
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok()
-                        .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
-                        .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id.as_str()));
+                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| texture_ids(&brush).any(|tex| tex == id));
             }
             PaperSync::PaperImported { entry, id, image, mask } => {
                 if let Some(entry) = entry {
@@ -923,9 +924,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let _ = self.papers.keep_texture(&id, width, height, pixels);
                 }
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
-                    && self.tools.brush(self.state.brush.preset).ok()
-                        .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
-                        .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id.as_str()));
+                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| texture_ids(&brush).any(|tex| tex == id));
             }
             PaperSync::MergeTipEntries(entries) => self.papers.merge_tip_entries(entries),
             PaperSync::TipLoaded { id, width, height, pixels } => {
@@ -1005,7 +1004,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn one_tip_image(&self, preset: u32, target: brush_settings::TipTarget) -> bool {
-        let mode = self.tools.brush(preset).ok().map_or(tool_settings::SecondTipMode::Off, |brush| tool_settings::second_tip_mode(&brush));
+        let mode = self.tools.brush(preset).ok().map_or(tool_settings::SECOND_MODE_OFF, |brush| tool_settings::second_mode_code(&brush));
         brush_settings::tip_shapes(target, mode) == [brush_settings::BrushTipShape::Image]
     }
 
@@ -1582,7 +1581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
-            .unwrap_or_else(|| f32::from(tool_settings::second_tip_mode(&defaults) as u8));
+            .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
         let choices_for = |brush: &layer_core::BrushSnapshot, defaults: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
                 && (!tool_settings::is_color_setting(choice.id)
@@ -1595,13 +1594,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).map(|choice| {
             let second_mode = choice.id == "second_mode";
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
-            let current = if second_mode { tool_settings::shown_second_tip_mode(self.state.brush.base, brush, stroke) as u8 } else { choice.value(brush) };
+            let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
             if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
             } else {
                 dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
                     .map(|(value, label)| {
-                        let usable = !second_mode || tool_settings::second_tip_modes(self.state.brush.base, brush, stroke).iter().any(|mode| *mode as u8 == value);
+                        let usable = !second_mode || tool_settings::usable_second_modes(self.state.brush.base, brush, stroke).contains(&value);
                         crate::ToolSetItem {
                             enabled: usable && !(second_mode && value == current && f32::from(value) != authored_mode),
                             disabled_reason: (!usable).then(|| localization.text(MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE_UNUSABLE)),
@@ -1662,7 +1661,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let base_texture = brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref());
         let texture_dormant = tool_settings::takes_texture(brush) && brush.grain.is_none();
-        let second_tip_dormant = tool_settings::waking_second_tip_mode(self.state.brush.base, brush, stroke).is_some();
+        let second_tip_dormant = tool_settings::waking_second_mode(self.state.brush.base, brush, stroke).is_some();
         let probes = (texture_dormant || second_tip_dormant).then(|| {
             let mut probe = brush.clone();
             let mut probe_defaults = if texture_dormant { raw_defaults } else { defaults.clone() };
@@ -1776,6 +1775,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 }
 
 fn tip_ids(brush: &layer_core::BrushSnapshot) -> impl Iterator<Item = &str> {
-    brush.tip.assets().iter().chain(crate::tool_settings::painted_second_tip_assets(brush))
+    let second_color = brush.active_second_color().into_iter().flat_map(|c| c.tip.assets().iter().take(1));
+    let second_brush = brush.active_second_brush().into_iter().flat_map(|s| s.brush.tip.assets().iter());
+    brush.tip.assets().iter().chain(second_color).chain(second_brush)
         .filter_map(|asset| layer_core::tip_masks::tip_id_from_asset(&asset.0))
+}
+
+fn texture_ids(brush: &layer_core::BrushSnapshot) -> impl Iterator<Item = &str> {
+    [Some(brush), brush.active_second_brush().map(|s| s.brush.as_ref())]
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.grain.as_ref()?.texture.as_ref())
+        .filter_map(|asset| layer_core::paper::paper_id_from_asset(&asset.0))
 }

@@ -360,28 +360,29 @@ the same state or passes. The
 [painterly paint-state reference](../reference/painterly-paint-state.md) explains
 those distinctions in detail.
 
-## Second tip
+## Second brush and two colors
 
-A stamp brush can carry a second tip (`BrushSecondTip`), like Procreate's dual
-brush and Clip Studio Paint's second brush tip. `DabGenerator` places its hits
-along the same path by their own spacing, scatter, count and angle, and keeps
-them apart from the first tip's dabs. A frame's hits follow its first-tip dabs
-and are taken only after admission, so a refused frame never charges a hit.
-Each hit (`Dab::second_tip`) records its path distance in nominal diameters.
-The landing reveal and refusal replay use that distance together with the
-separate first-tip and second-tip counts (`Refusal::drawn`, `Refusal::hits`).
+A stamp brush can carry a full second brush (`BrushSecond`) and, independently
+on wet stamps, a tip second color (`TipSecondColor`). `DabGenerator` drives the
+second brush through the same rule evaluator, dynamics, grain, overlap, taper
+and multi-image picker along the same stroke path, keeping its dabs apart from
+the main brush's dabs. Each hit (`Dab::second_tip`) records its path distance
+in nominal diameters. The landing reveal and refusal replay track first-tip and
+second-tip counts separately (`Refusal::drawn`, `Refusal::hits`).
 
-The renderer collects a batch's hits into a separate scalar `S`, kept as the
-largest value. When the stroke resolves, `S` changes the first tip's paint by
-`SecondTipMode`, scaled by the strength `k`:
+The renderer accumulates the second brush's hits into a separate scalar field
+`S`, applies its own per-stroke grain, Procreate wet edge, cutoff and opacity,
+and joins `S` with the main mark once at stroke resolve by `SecondBrushJoin`,
+scaled by strength `k`. Twelve active joins are supported: `Normal`, `Multiply`
+(Mask), `Darken`, `Lighten`, `LinearBurn`, `ColorBurn`, `ColorDodge`, `Overlay`,
+`HardMix`, `Difference`, `Divide`, and `Wash` (LinearHeight). `Normal` can
+paint outside the main mark and expands damage, undo, live edit and symmetry
+bounds accordingly. Both dry and wet-mixing stamps can carry a second brush.
 
-- **Mask** (`Multiply`) multiplies coverage `p` by `1 − k + k·S`.
-- **Wash** (`LinearHeight`) treats `S` as height. Light coverage reaches only
-  its peaks, and full coverage follows `S`.
-- **Two colors** (`Color`) applies only to wet stamps. It needs no hits. The
-  second image's first layer, read at the tip-local position at the
-  paint load's scale, mixes fresh paint toward the brush's second color, so one
-  load carries two colors that turn with the tip.
+**Two colors** (`TipSecondColor`) applies only to wet stamps that paint color
+and do not erase. It needs no path hits: its first image, read at the tip-local
+position at the paint load's scale, mixes fresh paint toward the brush's second
+color so one load carries two colors that turn with the tip.
 
 By default (`SecondColorSource::ColorPanel`), brushes that use a second color
 — a Two colors stamp tip or secondary color dynamics (`stamp_secondary_jitter`, `stroke_secondary_jitter`,
@@ -393,16 +394,14 @@ brushes keep the selected swatch. Setting `secondary_color_source` to
 own stored `secondary_color_rgba_linear` for both uses without swatch changes
 overwriting it.
 
-Path modes apply only to dry stamps and Two colors only to wet ones; any other
-combination paints as Off. Off keeps the original pipelines, so a brush without
-a second tip compiles and runs as before. Only the active images are prepared
-(`stamp::second_tip_assets`). `BrushSnapshot::second_tip_for` gives the second
-tip a stroke paints: an eraser keeps only Mask and Wash and a mask stroke paints
-none. A press waits for a second tip image only when its stroke paints it.
-Two colors needs an image: while the second tip has none of its own, it uses
-the first tip's first image, or the rough blob
-(`tool_settings::borrow_second_tip_image`), so choosing a mode changes nothing
-else.
+Without an active second brush, resolve stays on its solo pipeline variant so
+brushes without a second brush compile and run unchanged. Only active images
+are prepared (`stamp::second_tip_assets`). `BrushSnapshot::second_brush_for`
+and `BrushSnapshot::second_color_for` decide what a stroke paints: an eraser
+keeps its second brush and drops Two colors; a mask stroke paints neither. A
+press waits for a second image only when its stroke paints it. Two colors needs
+an image: while none is set, it borrows the main tip's first image or the rough
+blob (`tool_settings::borrow_second_tip_image`).
 
 ## Wet edge
 
