@@ -334,7 +334,7 @@ Color pickup controls the pulling of paint along the stroke.
 | Hue Blender | Blend lightness, Spread | Color pickup |
 | Wet Blender, Split Pickup | Persistence, Average pickup | — |
 | Color Mixer | Average pickup, Persistence | — |
-| Painterly Blender | Spread, Stretch | Color pickup |
+| Painterly Blender | Detail | Color pickup |
 | Comb | Edge keeping, Spread | — |
 | Scatter | Spread, Cell size, Grit | Color pickup |
 | Sharpen | Sharpness, Spread | — |

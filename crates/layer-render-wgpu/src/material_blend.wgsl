@@ -28,6 +28,7 @@ struct BlendContact {
     copy: u32,
     turn: f32,
     side: f32,
+    strength: f32,
 }
 
 struct Blended {
@@ -113,7 +114,7 @@ fn lane_pull(world: vec2<f32>, dab: Dab, diameter: f32) -> f32 {
 
 fn blend_contact(world: vec2<f32>, field: vec2<f32>, first: u32, count: u32, copy: u32) -> BlendContact {
     var result = BlendContact(0.0, 0.0, 0.0, 0.0, 0.0, vec2<f32>(1.0, 0.0), world, vec2<f32>(1.0, 0.0), world, 0u, 0u,
-        symmetry_source(style.guide, copy, world), copy, symmetry_angle(style.guide, copy), 1.0);
+        symmetry_source(style.guide, copy, world), copy, symmetry_angle(style.guide, copy), 1.0, 0.0);
     var motion = vec2<f32>(0.0);
     var swirl = vec2<f32>(0.0);
     let anchor = dabs[first].center;
@@ -137,6 +138,7 @@ fn blend_contact(world: vec2<f32>, field: vec2<f32>, first: u32, count: u32, cop
             result.seed = u32(dab.contact.w);
         }
         result.coverage = max(result.coverage, coverage);
+        result.strength = max(result.strength, abs(dab.flow));
         result.diameter = max(result.diameter, diameter);
         result.pressure = max(result.pressure, dab.contact.x);
         result.travel = max(result.travel, dab.contact.z);
@@ -337,40 +339,99 @@ fn cubic_canvas_sample(position: vec2<f32>) -> vec4<f32> {
     return clamp(sum, low, high);
 }
 
-fn painterly_field(contact: BlendContact) -> vec4<f32> {
-    let stretch = 1.0 + blender_character();
-    let radius = blend_radius(contact, BLEND_REACH_LIMIT / sqrt(stretch));
-    let u = contact.direction * radius * sqrt(stretch);
-    let v = vec2<f32>(-contact.direction.y, contact.direction.x) * radius / sqrt(stretch);
-    let rotation = (gradient_noise(contact.source) - 0.5) * 0.4;
-    var best = vec4<f32>(0.0);
-    var best_heading = rotation;
-    var lowest = 0.0;
-    for (var sector = 0u; sector < 8u; sector += 1u) {
-        let heading = f32(sector) * 0.7853982 + rotation;
-        var sum = vec4<f32>(0.0);
-        var spread = 0.0;
-        for (var side = -1.0; side < 1.5; side += 1.0) {
-            let angle = contact.side * (heading + side * 0.3);
-            let sample = blend_tap(contact.trace + (u * cos(angle) + v * sin(angle)) * (0.9 - 0.45 * abs(side)));
-            let deviation = sample * (side + 1.0) - sum;
-            spread += dot(deviation, deviation) * (3.0 - 2.0 * side);
-            sum += sample;
-        }
-        let variance = (spread / 18.0 + 0.00002) * (1.0 - 0.5 * cos(heading));
-        if sector == 0u || variance < lowest {
-            lowest = variance;
-            best = sum;
-            best_heading = heading;
-        }
-    }
-    if !PIGMENT { return best / 3.0; }
+const PAINTERLY_STRENGTH: f32 = 0.8;
+
+struct PainterlyPatch {
+    origin: vec2<f32>,
+    forward: vec2<f32>,
+    across: vec2<f32>,
+    ahead: f32,
+}
+
+fn painterly_detail() -> f32 { return clamp(-0.25 * log2(max(blender_reach(), 0.0001)), 0.0, 1.0); }
+
+fn painterly_radius(diameter: f32, limit: f32) -> f32 {
+    let radius = 0.49 * max(blender_reach(), 0.0625) * diameter;
+    return radius / sqrt(1.0 + radius * radius / (limit * limit));
+}
+
+fn bristle_drag(world: vec2<f32>, contact: BlendContact, forward: vec2<f32>) -> f32 {
+    let detail = painterly_detail();
+    let lateral = contact.side * dot(world - contact.center, vec2<f32>(-forward.y, forward.x)) / contact.diameter;
+    let widest = contact.diameter / 2.5;
+    let clumps = bristle_profile(lateral, min(4.0 + 18.0 * detail, widest), contact.seed);
+    let hairs = bristle_profile(lateral, min(11.0 + 52.0 * detail, widest), contact.seed ^ 0x2545f491u);
+    let grip = 0.6 * clumps + 0.4 * hairs;
+    return 0.85 + 1.3 * min(grip * grip, 0.42);
+}
+
+fn steady_pull(contact: BlendContact) -> f32 {
+    let reference = 1.0 - exp(-blender_rate() * contact.exposure * PAINTERLY_STRENGTH / max(contact.strength, 0.0001));
+    return reference / max(blend_amount(contact), 0.000001);
+}
+
+fn painterly_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
+    let stretch = sqrt(1.0 + blender_character());
+    let radius = painterly_radius(contact.diameter, BLEND_REACH_LIMIT / stretch);
+    let reach = vec2<f32>(radius * stretch, radius / stretch);
+    let pulled = world - contact.trace;
+    let forward = select(contact.direction, normalize(pulled), dot(pulled, pulled) > 0.25);
+    let drag = min(bristle_drag(world, contact, forward) * steady_pull(contact), SMUDGE_TRAVEL_LIMIT / max(length(pulled), 0.000001));
+    let area = PainterlyPatch(world - pulled * drag, forward, contact.side * vec2<f32>(-forward.y, forward.x), length(pulled) * drag);
+    let turn = noise_gradient(contact.source / max(radius, 2.0), contact.salt).x * 0.5;
+    let corner = floor(area.origin - 0.5) + 0.5;
+    let part = area.origin - corner;
+    let start = vec2<f32>(cos(turn - 0.5235988), sin(turn - 0.5235988));
+    var direction = start;
+    var middle = vec4<f32>(0.0);
+    var held = vec4<f32>(0.0);
+    var squares = 0.0;
+    var brightest = 1.0;
+    var reference = 1.0;
     var average = paint_average();
-    for (var side = -1.0; side < 1.5; side += 1.0) {
-        let angle = contact.side * (best_heading + side * 0.3);
-        paint_average_add(&average, blend_tap(contact.trace + (u * cos(angle) + v * sin(angle)) * (0.9 - 0.45 * abs(side))), 1.0);
+    var i = 0u;
+    loop {
+        if i == 17u {
+            if brightest <= 1.001 * reference { break; }
+            reference = brightest;
+            direction = start;
+            middle = vec4<f32>(0.0);
+            held = vec4<f32>(0.0);
+            squares = 0.0;
+            average = paint_average();
+            i = 0u;
+        }
+        let near = (i & 1u) == 0u;
+        let offset = direction * reach * select(0.9, 0.45, near);
+        let corner_step = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
+        let ring = area.origin + area.forward * min(offset.x, area.ahead) + area.across * offset.y;
+        let tap = blend_tap(select(ring, corner + corner_step, i < 4u));
+        brightest = max(brightest, max(tap.r, max(tap.g, tap.b)));
+        if i < 4u {
+            let share = mix(1.0 - part, part, corner_step);
+            middle += tap * (share.x * share.y);
+            continue;
+        }
+        direction = vec2<f32>(0.8660254 * direction.x - 0.5 * direction.y, 0.5 * direction.x + 0.8660254 * direction.y);
+        let square = dot(tap, tap);
+        if i < 6u || !near {
+            held += tap;
+            squares += square;
+            continue;
+        }
+        let mean = (middle + held + tap) * 0.25;
+        let variance = max(0.25 * (dot(middle, middle) + squares + square) - dot(mean, mean), 0.0);
+        held = tap;
+        squares = square;
+        let limit = 0.0004 * reference * reference;
+        let even = limit / (variance + limit);
+        let evenness = even * even * even * even + 0.0000001;
+        if PIGMENT { paint_average_add(&average, mean, sqrt(evenness)); }
+        else { average.lo += mean * evenness; average.weight += evenness; }
+        continuing { i += 1u; }
     }
-    return paint_average_field(average);
+    if PIGMENT { return paint_average_field(average); }
+    return average.lo / average.weight;
 }
 
 fn crystal_field(contact: BlendContact) -> vec4<f32> {
@@ -528,7 +589,7 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
             return Blended(mix_space_tap(cubic_canvas_sample(contact.trace)) * brush_selection_at(contact.trace), amount);
         }
         case BLEND_PAINTERLY: {
-            return Blended(painterly_field(contact), amount);
+            return Blended(painterly_field(world, contact), amount);
         }
         case BLEND_CRYSTAL: {
             return Blended(crystal_field(contact), amount);

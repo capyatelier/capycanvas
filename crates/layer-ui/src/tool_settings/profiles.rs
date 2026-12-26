@@ -64,7 +64,7 @@ pub(crate) fn for_blender(kind: BlenderKind) -> &'static ControlProfile {
         BlenderKind::Knife => &const { ControlProfile::with_sections(&["pull", "angle"], &["roundness", "grain_depth", "streaks"], &[("grain_depth", B), ("streaks", B)]) },
         BlenderKind::TextureKeeping => &const { ControlProfile::with_sections(&["texture_kept", "detail_size", "spread"], &[], PULL_BLENDER) },
         BlenderKind::Hue => &const { ControlProfile::with_sections(&["blend_lightness", "spread"], &["pull", "hardness"], PULL_BLENDER) },
-        BlenderKind::Painterly => &const { ControlProfile::with_sections(&["spread", "stretch"], &["pull", "hardness"], PULL_BLENDER) },
+        BlenderKind::Painterly => &const { ControlProfile::with_sections(&["detail"], &["pull", "hardness"], PULL_BLENDER) },
         BlenderKind::Comb => &const { ControlProfile::new(&["edge_keeping", "spread"], &["hardness"]) },
         BlenderKind::Scatter => &const { ControlProfile::with_sections(&["spread", "scatter_cell_size"], &["grit", "pull", "hardness"], &[("grit", B), ("pull", B)]) },
         BlenderKind::Sharpen => &const { ControlProfile::new(&["sharpness", "spread"], &["hardness"]) },

@@ -962,6 +962,19 @@ fn set_watercolor_character(brush: &mut BrushSnapshot, value: f32) -> bool {
     true
 }
 
+const DETAIL_OCTAVES: f32 = 4.0;
+
+fn get_detail(brush: &BrushSnapshot) -> Option<f32> {
+    (brush.execution == BrushExecution::Smudge && brush.blender.kind == BlenderKind::Painterly)
+        .then(|| (-brush.blender.reach.max(f32::MIN_POSITIVE).log2() / DETAIL_OCTAVES).clamp(0.0, 1.0))
+}
+
+fn set_detail(brush: &mut BrushSnapshot, value: f32) -> bool {
+    if get_detail(brush).is_none() { return false; }
+    brush.blender.reach = (-DETAIL_OCTAVES * value).exp2();
+    true
+}
+
 fn get_count(brush: &BrushSnapshot) -> Option<f32> {
     brush.is_stamp().then(|| f32::from(brush.shape.count))
 }
@@ -1227,6 +1240,7 @@ pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
         "hardness" => Some("watercolor_edge_softness"),
         "watercolor_edge_softness" => Some("hardness"),
         "watercolor_character_scale" => Some("watercolor_character"),
+        "detail" => Some("spread"),
         _ => None,
     }
 }
@@ -1459,6 +1473,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "stretch" => MessageId::TOOL_SETTING_ABOUT_STRETCH,
         "swirl" => MessageId::TOOL_SETTING_ABOUT_SWIRL,
         "edge_keeping" => MessageId::TOOL_SETTING_ABOUT_EDGE_KEEPING,
+        "detail" => MessageId::TOOL_SETTING_ABOUT_DETAIL,
         "detail_size" => MessageId::TOOL_SETTING_ABOUT_DETAIL_SIZE,
         "cell_size" => MessageId::TOOL_SETTING_ABOUT_CELL_SIZE,
         "dither_cell_size" => MessageId::TOOL_SETTING_ABOUT_DITHER_CELL_SIZE,
@@ -2088,6 +2103,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("stretch", MessageId::TOOL_SETTING_STRETCH, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| matches!(kind, BlenderKind::Painterly | BlenderKind::Crystal)).then_some(&mut b.blender.character)),
     Definition::field("swirl", MessageId::TOOL_SETTING_SWIRL, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.character)),
     Definition::field("edge_keeping", MessageId::TOOL_SETTING_EDGE_KEEPING, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Comb).then_some(&mut b.blender.character)),
+    Definition::custom("detail", MessageId::TOOL_SETTING_DETAIL, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, get_detail, set_detail),
     Definition::field("detail_size", MessageId::TOOL_SETTING_DETAIL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.scale)),
     Definition::field("cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Crystal).then_some(&mut b.blender.scale)),
     Definition::field("dither_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Dither).then_some(&mut b.blender.cell_size)),
@@ -2258,7 +2274,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
-            if d.id == replaced { return None; }
+            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -2571,7 +2587,8 @@ mod tests {
             (DefaultBrushPreset::CrystalBlender, &["spread", "stretch", "cell_size"], &["streaks", "swirl_size"]),
             (DefaultBrushPreset::Marbling, &["swirl", "swirl_size"], &["spread", "cell_size"]),
             (DefaultBrushPreset::CombBlender, &["spread", "edge_keeping"], &["streaks"]),
-            (DefaultBrushPreset::TextureBlender, &["texture_kept", "detail_size"], &["stretch"]),
+            (DefaultBrushPreset::TextureBlender, &["texture_kept", "detail_size"], &["stretch", "detail"]),
+            (DefaultBrushPreset::PainterlyBlender, &["detail", "stretch"], &["spread"]),
             (DefaultBrushPreset::ColorMixer, &["average_pickup", "persistence"], &["pull", "pressure_refill", "spread"]),
             (DefaultBrushPreset::WetBlender, &["average_pickup", "persistence"], &["pull", "pressure_refill", "spread"]),
             (DefaultBrushPreset::TexturedSmear, &["pull", "average_pickup"], &["persistence", "spread"]),
@@ -2585,6 +2602,13 @@ mod tests {
         let crystal = edit(&default_brush(DefaultBrushPreset::CrystalBlender), "cell_size", 0.3, &english).unwrap();
         assert_eq!(crystal.blender.scale, 0.3);
         assert!(edit(&crystal, "swirl", 1., &english).is_err());
+        let painterly = default_brush(DefaultBrushPreset::PainterlyBlender);
+        assert_eq!(value(&painterly, "detail"), Some(0.5));
+        for (detail, reach) in [(0.0, 1.0), (0.25, 0.5), (0.5, 0.25), (1.0, 0.0625)] {
+            assert_eq!(edit(&painterly, "detail", detail, &english).unwrap().blender.reach, reach);
+            assert_eq!(value(&edit(&painterly, "spread", reach, &english).unwrap(), "detail"), Some(detail));
+        }
+        assert_eq!(value(&edit(&painterly, "spread", 0.0, &english).unwrap(), "detail"), Some(1.0));
         let mixer = default_brush(DefaultBrushPreset::ColorMixer);
         assert!((value(&mixer, "persistence").unwrap() - 0.6).abs() < 0.005);
         for (persistence, pull) in [(0., 0.), (0.4, 0.5), (0.8, 0.5f32.sqrt())] {

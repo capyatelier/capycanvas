@@ -1229,6 +1229,7 @@ fn style_only_setting(id: &str) -> bool {
             | "stretch"
             | "swirl"
             | "edge_keeping"
+            | "detail"
             | "detail_size"
             | "cell_size"
             | "dither_cell_size"

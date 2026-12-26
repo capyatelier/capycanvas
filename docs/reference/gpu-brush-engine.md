@@ -227,9 +227,9 @@ Each kind compiles its own page kernel from
 [`material_blend.wgsl`](../../crates/layer-render-wgpu/src/material_blend.wgsl),
 selected by the module constant `BLENDER`: disc averages for Soft, Blur and Hue,
 frequency separation for Texture-Keeping,
-a clamped Catmull-Rom backtrace for the Knife, eight-sector minimum variance for
-Painterly, Voronoi cells for Crystal, curl-noise advection for Marbling, a
-structure-tensor streamline for Comb.
+a clamped Catmull-Rom backtrace for the Knife, a six-sector patch average behind
+each bristle for Painterly, Voronoi cells for Crystal, curl-noise advection for
+Marbling, a structure-tensor streamline for Comb.
 The 128 px trace and 112 px radius keep
 every sample inside the page's 3×3 neighbourhood, so these kernels need no
 gather, and a sample inside the page's own texture skips the neighbourhood
@@ -238,10 +238,15 @@ switch. Only the Tissue's and Chamois's lift lowers alpha.
 Texture-Keeping divides its frequency bands by their
 actual coverage. Hue preserves extended RGB until native publication, and
 Comb uses the document profile's luminance coefficients.
-Painterly compares sectors against its first candidate, without an absolute
-variance ceiling that could reject every sector on HDR paint. Each sector
-accumulates its variance from each tap's deviation from the mean of the taps
-before it, so a flat sector has exactly zero variance at any scale.
+Painterly drags the paint behind each bristle, then averages a patch around it
+from a blended center and twelve reads around it. Six overlapping sectors share
+the center, and the most even ones weigh most, so a patch stops at an edge.
+Variance is measured against the brightest read above 1, so HDR paint blends like
+SDR paint; paint above 1 takes a second pass. All reads go through one loop,
+because unrolled reads run many times slower on Mali. Detail sets the
+patch size and the number of bristles, and is saved as the reach: 100% down to
+6.25% of Size, halving every quarter of the slider. Strength sets how far the
+paint moves.
 
 Dither uses [`material_dither.wgsl`](../../crates/layer-render-wgpu/src/material_dither.wgsl).
 It samples seven fixed disc offsets with exact texel loads from stroke-start

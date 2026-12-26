@@ -3504,7 +3504,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[ColorMixer], &["average_pickup", "persistence"], &["hardness"]),
         (&[BlendingKnife], &["pull", "angle"], &["grain_depth", "roundness", "streaks"]),
         (&[SplitPickup], &["persistence", "average_pickup"], &["angle", "roundness"]),
-        (&[PainterlyBlender], &["spread", "stretch"], &["hardness", "pull"]),
+        (&[PainterlyBlender], &["detail"], &["hardness", "pull"]),
         (&[CombBlender], &["edge_keeping", "spread"], &["hardness"]),
         (&[ScatterBlender], &["spread", "scatter_cell_size"], &["grit", "hardness", "pull"]),
         (&[Sharpen], &["sharpness", "spread"], &["hardness"]),

@@ -198,6 +198,10 @@ measured on low and mid tiers:
 - Blenders on mixing stamps (2026-12-25, `a69ff71e91` → `b283c4e150`; TB336FU
   standing in for the TCL, 300 px fresh/s): Wet Blender 31.1 → 70.6, Color Mixer
   38.1 → 70.7, Split Pickup 51.2 → 73.7. Worst median gap p99 86.8 → 27.2 ms.
+- Painterly Blender (2026-12-25, `39a3fc05e3` → `f42e0cd614`; tier photo at
+  Fit, fresh/s): TCL 220/512 px 19.6/2.6 → 23.5/3.6, MovinkPad 11 44.0/7.7 →
+  47.6/9.9, MovinkPad Pro 14 119/69.5 → 119/96.6. 512 px gap p99 809 → 578,
+  272 → 186 and 34.8 → 25.7 ms, still misses.
 - Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
   TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
   G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the

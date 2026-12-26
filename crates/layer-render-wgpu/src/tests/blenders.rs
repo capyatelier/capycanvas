@@ -784,6 +784,65 @@ fn color_mixer_color_is_independent_of_uniform_coverage_scale() {
 
 
 #[test]
+fn painterly_drags_paint_the_way_the_brush_moves() {
+    let pulled = |reversed: bool| {
+        let mut canvas = canvas();
+        halves(&mut canvas, BLUE, RED);
+        let before = canvas.composite();
+        let brush = brush(P::PainterlyBlender, 40.);
+        let mut path = line([24., 64.], [104., 64.]);
+        if reversed { path.reverse(); }
+        canvas.stroke(1, &brush, &contacts(&brush, &path), 6, false);
+        let after = canvas.composite();
+        (48..80).flat_map(|y| (16..112).map(move |x| (x, y))).map(|(x, y)| pixel(&after, x, y)[2] - pixel(&before, x, y)[2]).sum::<f64>()
+    };
+    let (forward, back) = (pulled(false), pulled(true));
+    assert!(forward > 20. && back < -20., "blue pulled right {forward}, red pulled left {back}");
+}
+
+fn painterly_speckle(brush: &BrushSnapshot, speck: u32) -> [f64; 2] {
+    let mut canvas = canvas();
+    canvas.fill(canvas.base, [1.; 4]);
+    let bytes: Vec<_> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| {
+        let value = if scatter_cell_hash((i / PAGE_SIZE / speck) * PAGE_SIZE + i % PAGE_SIZE / speck) & 1 == 0 { 0.05 } else { 0.9 };
+        [value, value, value, 1.].into_iter().flat_map(f32::to_le_bytes)
+    }).collect();
+    let coordinate = canvas.r.paint_layers[0].pages[0].coordinate;
+    canvas.upload(canvas.base, coordinate, &bytes);
+    let middle = |canvas: &mut Canvas| -> Vec<f64> {
+        let pixels = canvas.composite();
+        (52..76).flat_map(|y| (44..84).map(move |x| (x, y))).map(|(x, y)| pixel(&pixels, x, y)[0]).collect()
+    };
+    let contrast = |values: &[f64]| {
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt()
+    };
+    let before = middle(&mut canvas);
+    canvas.stroke(1, brush, &contacts(brush, &line([20., 64.], [108., 64.])), 6, false);
+    let after = middle(&mut canvas);
+    let change = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).sum::<f64>() / before.len() as f64;
+    [contrast(&after) / contrast(&before), change]
+}
+
+#[test]
+fn painterly_strength_changes_texture_from_the_low_end() {
+    let change = [0.1, 0.2, 0.4, 0.8].map(|flow| painterly_speckle(&BrushSnapshot { flow, ..brush(P::PainterlyBlender, 60.) }, 4)[1]);
+    assert!(change.is_sorted() && change[1] > 0.15 * change[3], "{change:?}");
+}
+
+#[test]
+fn painterly_detail_keeps_more_of_a_texture_as_it_rises() {
+    for (diameter, speck) in [(60., 4), (120., 8)] {
+        let kept = [1., 0.5, 0.25, 0.125, 0.0625].map(|reach| {
+            let mut brush = brush(P::PainterlyBlender, diameter);
+            brush.blender.reach = reach;
+            painterly_speckle(&brush, speck)[0]
+        });
+        assert!(kept.is_sorted() && kept[4] > 2. * kept[0], "{diameter} px: {kept:?}");
+    }
+}
+
+#[test]
 fn painterly_blends_high_contrast_hdr_without_a_variance_ceiling() {
     let draw = |scale: f32| {
         let mut canvas = canvas();
