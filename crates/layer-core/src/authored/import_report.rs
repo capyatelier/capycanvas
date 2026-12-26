@@ -225,7 +225,6 @@ pub enum ImportReportKind {
         adjustment: String,
     },
     DamagedLayersSalvaged,
-    ToneAsPixels,
     EffectAsLayer {
         style: ImportStyleKind,
     },
@@ -310,7 +309,6 @@ impl ImportReportKind {
             | Self::CloseMatchBlend { .. }
             | Self::AdjustmentRangeClamped { .. }
             | Self::DamagedLayersSalvaged
-            | Self::ToneAsPixels
             | Self::EffectAsLayer { .. }
             | Self::BorderAsLayer => ImportReportGroup::Converted,
         }
@@ -645,9 +643,6 @@ impl ImportReportKind {
             Self::DamagedLayersSalvaged => {
                 map.insert("kind".into(), "damaged_layers_salvaged".into());
             }
-            Self::ToneAsPixels => {
-                map.insert("kind".into(), "tone_as_pixels".into());
-            }
             Self::EffectAsLayer { style } => {
                 map.insert("kind".into(), "effect_as_layer".into());
                 map.insert("style".into(), style.as_wire().into());
@@ -788,7 +783,6 @@ impl ImportReportKind {
                 adjustment: req_str("adjustment")?,
             },
             "damaged_layers_salvaged" => Self::DamagedLayersSalvaged,
-            "tone_as_pixels" => Self::ToneAsPixels,
             "effect_as_layer" => {
                 let Some(style) = ImportStyleKind::from_wire(&req_str("style")?) else {
                     return Ok(None);

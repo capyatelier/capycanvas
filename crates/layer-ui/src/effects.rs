@@ -607,7 +607,7 @@ pub(super) fn property_disclosure(doc: &Document, view: &LayerPropertiesView, l:
         Some("unsharp_mask" | "high_pass" | "bloom") => &["sigma", "amount"],
         Some("vibrance") => &["vibrance", "saturation"],
         Some("posterize") => &["levels"],
-        Some("pixel_mosaic" | "halftone") => &["size"],
+        Some("pixel_mosaic" | "halftone" | "screentone") => &["size"],
         Some("denoise" | "vignette" | "iridescence") => &["strength"],
         Some("clarity" | "dehaze" | "gradient_map" | "film_grain") => &["amount"],
         Some("shadows_highlights") => &["shadows", "highlights"],

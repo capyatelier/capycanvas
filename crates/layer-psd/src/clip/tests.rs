@@ -2652,104 +2652,240 @@ fn tiles_that_leave_part_of_the_image_uncovered_are_refused() {
     assert!(decoded.is_err());
 }
 
-fn tone_effect_blob(shape: u32, fixed_density: Option<u32>, lines_per_inch: f64, angle: u32, position: (i32, i32)) -> Vec<u8> {
+fn tone_effect_blob_full(
+    shape: u32,
+    density_source: u32,
+    density: u32,
+    lines_per_inch: f64,
+    angle: i32,
+    position: (i32, i32),
+    posterized: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     put_utf16be(&mut out, "EffectTone");
     out.extend_from_slice(&1u32.to_be_bytes());
     out.extend_from_slice(&600f64.to_be_bytes());
-    for v in [shape, if fixed_density.is_some() { 2 } else { 0 }, fixed_density.unwrap_or(20)] {
+    for v in [shape, density_source, density] {
         out.extend_from_slice(&v.to_be_bytes());
     }
     out.extend_from_slice(&lines_per_inch.to_be_bytes());
-    for v in [1, 0, angle, 30, 0, position.0 as u32, position.1 as u32, 0, 0, 0, 0] {
+    for v in [1, 0, angle as u32, 30, 0, position.0 as u32, position.1 as u32, 0, 0, 0, 0] {
         out.extend_from_slice(&v.to_be_bytes());
+    }
+    if posterized {
+        put_utf16be(&mut out, "EffectTonePosterize");
+        out.extend_from_slice(&28u32.to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&[0; 24]);
     }
     out
 }
 
 #[test]
-fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
+fn screentones_import_as_live_screentone_filters_and_unsupported_ones_are_listed() {
+    use layer_core::{
+        EffectValue, LayerBlend,
+        authored::{Affine64, OccurrenceContent},
+    };
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 600.0);
     let gray_tile = |gray: u8| -> Vec<u8> { std::iter::repeat_n(255u8, 256 * 256).chain(std::iter::repeat_n(gray, 256 * 256)).collect() };
-    for (id, gray) in [(10, 179), (11, 0), (12, 179), (13, 179), (14, 179)] {
+    for (id, gray) in [(10, 179), (11, 0), (12, 179), (13, 179), (14, 179), (16, 128), (17, 179), (18, 179), (19, 179)] {
         b.add_packed(id, 256, 256, &[Some(zip_compress(&gray_tile(gray)))], 1, false, false);
     }
     b.add_packed(15, 256, 256, &[Some(zip_compress(&(0..256 * 256).map(|i| if i % 256 < 128 { 0 } else { 255 }).collect::<Vec<u8>>()))], 0, false, false);
+
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;
+
     let mut gray = TestLayer::base(2, "Gray");
     gray.render_mipmap = 10;
-    gray.effect_info = Some(tone_effect_blob(1, None, 60.0, 45, (0, 0)));
+    gray.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
     gray.next = 3;
+
     let mut faint = TestLayer::base(3, "Faint black");
     faint.render_mipmap = 11;
     faint.opacity = 77;
-    faint.effect_info = Some(tone_effect_blob(1, None, 60.0, 45, (0, 0)));
+    faint.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
     faint.next = 4;
-    let mut other = TestLayer::base(4, "Other shape");
-    other.render_mipmap = 12;
-    other.effect_info = Some(tone_effect_blob(7, None, 60.0, 45, (0, 0)));
-    other.next = 5;
-    let mut slanted = TestLayer::base(5, "Other angle");
-    slanted.render_mipmap = 13;
-    slanted.effect_info = Some(tone_effect_blob(1, None, 60.0, 37, (0, 0)));
-    slanted.next = 6;
+
+    let mut noise = TestLayer::base(4, "Noise");
+    noise.render_mipmap = 12;
+    noise.effect_info = Some(tone_effect_blob_full(7, 1, 20, 60.0, 45, (0, 0), false));
+    noise.next = 5;
+
+    let mut lines = TestLayer::base(5, "Lines");
+    lines.render_mipmap = 13;
+    lines.effect_info = Some(tone_effect_blob_full(4, 0, 20, 50.0, 37, (0, 0), false));
+    lines.next = 6;
+
     let mut shifted = TestLayer::base(6, "Shifted");
     shifted.render_mipmap = 14;
-    shifted.effect_info = Some(tone_effect_blob(1, None, 60.0, 45, (8, -3)));
+    shifted.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (8, -3), false));
     shifted.next = 7;
+
     let mut fill = TestLayer::base(7, "Tone fill");
     fill.gradation_info = Some(make_gradation_blob(Some([10, 200, 30]), 16, &[], None));
     fill.mask_mipmap = 15;
-    fill.effect_info = Some(tone_effect_blob(1, Some(30), 60.0, 45, (0, 0)));
-    b.layers = vec![root, gray, faint, other, slanted, shifted, fill];
+    fill.effect_info = Some(tone_effect_blob_full(1, 2, 30, 60.0, 45, (0, 0), false));
+    fill.next = 8;
+
+    let mut folder = TestLayer::base(8, "Tone folder");
+    folder.folder = 17;
+    folder.first_child = 9;
+    folder.composite = 30;
+    folder.opacity = 128;
+    folder.draw_color_enable = 1;
+    folder.draw_color_rgb = [u32::MAX as i64, 0, 0];
+    folder.draw_color_sub_rgb = [0, 0, u32::MAX as i64];
+    folder.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
+    folder.next = 10;
+
+    let mut child = TestLayer::base(9, "Child gray");
+    child.render_mipmap = 16;
+
+    let mut square = TestLayer::base(10, "Square shape");
+    square.render_mipmap = 17;
+    square.effect_info = Some(tone_effect_blob_full(2, 0, 20, 60.0, 45, (0, 0), false));
+    square.next = 11;
+
+    let mut posterized = TestLayer::base(11, "Posterized");
+    posterized.render_mipmap = 18;
+    posterized.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), true));
+    posterized.next = 12;
+
+    let mut grad = TestLayer::base(12, "Tone gradient");
+    grad.gradation_info = Some(make_gradation_blob(
+        None,
+        16,
+        &[([0, 0, 0], u32::MAX, 0, false), ([255, 255, 255], u32::MAX, 32768, false)],
+        Some((0, 0, 0.0, 0.0, 256.0, 0.0)),
+    ));
+    grad.opacity = 128;
+    grad.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
+    grad.next = 13;
+
+    let mut text = TestLayer::base(13, "Tone text");
+    text.render_mipmap = 19;
+    text.has_text = true;
+    text.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
+    text.next = 14;
+
+    let mut hidden_tone = TestLayer::base(14, "Hidden tone");
+    hidden_tone.render_mipmap = 10;
+    hidden_tone.visibility = 0;
+    hidden_tone.effect_info = Some(tone_effect_blob_full(1, 0, 20, 60.0, 45, (0, 0), false));
+
+    b.layers = vec![root, gray, faint, noise, lines, shifted, fill, folder, child, square, posterized, grad, text, hidden_tone];
 
     let outcome = import_psd_bytes(&b.build(), "tone.clip", &PsdImportLimits::default(), &cancel).unwrap();
-    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
-    for (name, paper) in [("Gray", [255, 255, 255, 255]), ("Faint black", [0, 0, 0, 0])] {
-        let layer = occurrence(name);
-        assert_eq!(layer.opacity, 1.0, "{name}");
-        let mut inked = 0;
-        for y in 28..56 {
-            for x in 28..56 {
-                match sample_paint_rgba(&outcome.document, layer, x, y) {
-                    [0, 0, 0, 255] => inked += 1,
-                    pixel => assert_eq!(pixel, paper, "{name} ({x}, {y})"),
-                }
-            }
-        }
-        assert_eq!(inked, 232, "{name}");
-        for (x, y) in [(35, 28), (28, 35), (49, 42)] {
-            assert_eq!(sample_paint_rgba(&outcome.document, layer, x, y), [0, 0, 0, 255], "{name} dot centre ({x}, {y})");
-        }
-        for (x, y) in [(28, 28), (35, 35), (42, 28)] {
-            assert_eq!(sample_paint_rgba(&outcome.document, layer, x, y), paper, "{name} paper centre ({x}, {y})");
-        }
+    let scene = outcome.document.scene();
+    let find = |name: &str| {
+        outcome.document.artwork.occurrences.iter().find_map(|(h, _, o)| (o.name.as_ref() == name).then_some((h, o))).unwrap()
+    };
+    let attached_screentone = |owner| {
+        let attached = scene.attached_effects(owner);
+        assert_eq!(attached.len(), 1);
+        assert_eq!(scene.occurrence(attached[0]).unwrap().name.as_ref(), "Screentone");
+        let app = scene.effect_application(attached[0]).unwrap();
+        assert_eq!(app.program.id.as_ref(), "screentone");
+        (app, layer_core::EffectView::new(&app.program, &app.values))
+    };
+
+    let (gray_h, gray_occ) = find("Gray");
+    assert_eq!(gray_occ.opacity, 1.0);
+    assert_eq!(sample_paint_rgba(&outcome.document, gray_occ, 30, 30), [179, 179, 179, 255]);
+    let (_, gray_fx) = attached_screentone(gray_h);
+    assert_eq!(gray_fx.choice("shape"), Some("dots"));
+    assert_eq!(gray_fx.value("size"), Some(&EffectValue::Number(10.0)));
+    assert_eq!(gray_fx.value("angle"), Some(&EffectValue::Number(45.0)));
+    assert_eq!(gray_fx.value("density"), Some(&EffectValue::Number(100.0)));
+    assert_eq!(gray_fx.value("clear_paper"), Some(&EffectValue::Toggle(false)));
+
+    let (faint_h, faint_occ) = find("Faint black");
+    assert_eq!(faint_occ.opacity, 1.0);
+    let (_, faint_fx) = attached_screentone(faint_h);
+    let Some(EffectValue::Number(dens)) = faint_fx.value("density") else { panic!() };
+    assert!((*dens - (77.0 / 256.0) * 100.0).abs() < 1e-4);
+
+    let (noise_h, _) = find("Noise");
+    let (_, noise_fx) = attached_screentone(noise_h);
+    assert_eq!(noise_fx.choice("shape"), Some("noise"));
+    assert_eq!(noise_fx.value("clear_paper"), Some(&EffectValue::Toggle(true)));
+
+    let (lines_h, _) = find("Lines");
+    let (_, lines_fx) = attached_screentone(lines_h);
+    assert_eq!(lines_fx.choice("shape"), Some("lines"));
+    assert_eq!(lines_fx.value("size"), Some(&EffectValue::Number(12.0)));
+    assert_eq!(lines_fx.value("angle"), Some(&EffectValue::Number(37.0)));
+
+    let (shifted_h, _) = find("Shifted");
+    let (shifted_app, _) = attached_screentone(shifted_h);
+    assert_eq!(shifted_app.spatial.unwrap().mapping, Affine64([1.0, 0.0, 0.0, 1.0, 8.0, -3.0]));
+
+    let find_stack = |name: &str| {
+        outcome.document.artwork.occurrences.iter().find_map(|(h, _, o)| {
+            (o.name.as_ref() == name && matches!(o.content, OccurrenceContent::Stack(_))).then_some((h, o))
+        }).unwrap()
+    };
+
+    let (fill_h, fill_occ) = find_stack("Tone fill");
+    let OccurrenceContent::Stack(fill_stack) = fill_occ.content else { unreachable!() };
+    let (_, fill_fx) = attached_screentone(fill_h);
+    assert_eq!(fill_fx.value("clear_paper"), Some(&EffectValue::Toggle(true)));
+    let inner_fill = outcome.document.artwork.stacks.get(fill_stack).unwrap().entries[0];
+    let inner_occ = outcome.document.artwork.occurrences.get(inner_fill).unwrap();
+    let OccurrenceContent::Effect(solid_h) = inner_occ.content else { panic!() };
+    let solid = outcome.document.artwork.effects.get(solid_h).unwrap();
+    let Some(EffectValue::Color(fill_color)) = layer_core::EffectView::new(&solid.program, &solid.values).value("color") else { panic!() };
+    assert!((fill_color.rgba[0] - 0.7).abs() < 1e-4);
+    assert_eq!([sample_mask_u8(&outcome.document, inner_occ, 10, 10), sample_mask_u8(&outcome.document, inner_occ, 200, 10)], [0, 255]);
+
+    let (folder_h, folder_occ) = find("Tone folder");
+    assert_eq!(folder_occ.blend, LayerBlend::Normal);
+    assert_eq!(folder_occ.opacity, 1.0);
+    let (_, folder_fx) = attached_screentone(folder_h);
+    assert_eq!(folder_fx.value("density"), Some(&EffectValue::Number(50.0)));
+    let Some(EffectValue::Color(ink)) = folder_fx.value("ink") else { panic!() };
+    let Some(EffectValue::Color(paper)) = folder_fx.value("paper") else { panic!() };
+    assert!((ink.rgba[0] - 1.0).abs() < 1e-4 && ink.rgba[1].abs() < 1e-4 && ink.rgba[2].abs() < 1e-4);
+    assert!(paper.rgba[0].abs() < 1e-4 && paper.rgba[1].abs() < 1e-4 && (paper.rgba[2] - 1.0).abs() < 1e-4);
+
+    let (grad_h, _) = find_stack("Tone gradient");
+    let (_, grad_fx) = attached_screentone(grad_h);
+    assert_eq!(grad_fx.value("density"), Some(&EffectValue::Number(50.0)));
+
+    let (text_h, _) = find("Tone text");
+    let (_, text_fx) = attached_screentone(text_h);
+    assert_eq!(text_fx.choice("shape"), Some("dots"));
+
+    for name in ["Square shape", "Posterized"] {
+        let (h, occ) = find(name);
+        assert!(scene.attached_effects(h).is_empty(), "{name}");
+        assert_eq!(sample_paint_rgba(&outcome.document, occ, 30, 30), [179, 179, 179, 255], "{name}");
     }
-    for y in 28..56 {
-        for x in 28..56 {
-            let gray = sample_paint_rgba(&outcome.document, occurrence("Gray"), x, y);
-            assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Shifted"), x + 8, y - 3), gray, "Shifted ({x}, {y})");
-            let fill_dot = if gray == [0, 0, 0, 255] { gray } else { [0, 0, 0, 0] };
-            assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Tone fill"), x + 140, y), fill_dot, "Tone fill ({x}, {y})");
-        }
-    }
-    for name in ["Other shape", "Other angle"] {
-        assert_eq!(sample_paint_rgba(&outcome.document, occurrence(name), 30, 30), [179, 179, 179, 255], "{name}");
-    }
+
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
     assert_eq!(items, [
-        (ReportKind::ToneAsPixels, Some("Gray")),
-        (ReportKind::ToneAsPixels, Some("Faint black")),
-        (ReportKind::ToneEffect, Some("Other shape")),
-        (ReportKind::ToneEffect, Some("Other angle")),
-        (ReportKind::ToneAsPixels, Some("Shifted")),
-        (ReportKind::ToneAsPixels, Some("Tone fill")),
+        (ReportKind::FillBaseGrouped, Some("Tone fill")),
+        (ReportKind::ToneEffect, Some("Square shape")),
+        (ReportKind::ToneEffect, Some("Posterized")),
+        (ReportKind::FillBaseGrouped, Some("Tone gradient")),
+        (ReportKind::TextAsPixels, Some("Tone text")),
     ]);
-    assert_eq!([sample_mask_u8(&outcome.document, occurrence("Tone fill"), 10, 10), sample_mask_u8(&outcome.document, occurrence("Tone fill"), 200, 10)], [0, 255]);
-    assert_eq!(ReportKind::ToneAsPixels.group(), ReportGroup::Converted);
+
+    let (hidden_h, _) = find("Hidden tone");
+    let hidden_fx = scene.attached_effects(hidden_h)[0];
+    assert!(!scene.visible(hidden_h) && !scene.visible(hidden_fx));
+    let mut shown = outcome.document.artwork.occurrences.get(hidden_h).unwrap().clone();
+    shown.visible = true;
+    let mut editor = layer_core::Editor::new(outcome.document.clone());
+    editor.perform(layer_core::Edit::Occurrence(
+        layer_core::RecordChange::replace(&editor.document().artwork.occurrences, hidden_h, Some(shown)).unwrap(),
+    )).unwrap();
+    let shown_scene = editor.document().scene();
+    assert!(shown_scene.visible(hidden_h) && shown_scene.visible(hidden_fx));
 }
 
 #[test]

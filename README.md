@@ -147,7 +147,7 @@ without the all of the basics (proofing, effect chains, the whole enchilada)
 | [Vector](https://capycanvas.art/docs/layers/vector/) | Pressure-sensitive vector lines, shape snapping, live shapes, editable points, vector fills and SVG export. |
 | [Custom brushes](https://capycanvas.art/docs/brushes/tip-texture/) | Brush Settings with grain texture, color jitter and tilt dynamics; brushes up to 10,000 px. |
 | [Layers](https://capycanvas.art/docs/layers/types/) and [selections](https://capycanvas.art/docs/selections/tools/) | Groups, clipping, masks, blend modes, fill layers and selection layers; lasso, color and tonal range selections and Quick Mask. |
-| [Effects](https://capycanvas.art/docs/filters/adding/) | 57 live GPU effects, including halftone, crosshatch and painterly; gradient maps, .cube LUTs and multi-layer Liquify. |
+| [Effects](https://capycanvas.art/docs/filters/adding/) | 58 live GPU effects, including halftone, screentone, crosshatch and painterly; gradient maps, .cube LUTs and multi-layer Liquify. |
 | [Photo retouching](https://capycanvas.art/docs/retouch/dodge-burn/) | Frequency separation, dodge and burn, Healing Brush, Spot Healing Brush, Clone Stamp and on-image Curves. |
 | [HDR color](https://capycanvas.art/docs/color-management/hdr/) | sRGB to ProPhoto RGB, 16-bit and 32-bit float, HDR gain maps, EXR, Proof Colors and CMYK export. |
 | [Files from other apps](https://capycanvas.art/docs/files/open-save/) | Opens Photoshop (.psd, .psb), Clip Studio (.clip) and Procreate (.procreate) files with layers, masks and blend modes, and saves PSD. Imports brushes from Photoshop (.abr), Clip Studio (.sut, .sutg) and Procreate (.brush, .brushset). |

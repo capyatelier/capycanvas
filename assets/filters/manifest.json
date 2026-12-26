@@ -1242,6 +1242,73 @@
     },
     {
       "category": "artistic",
+      "icon": "screentone",
+      "program": {
+        "abi": 5,
+        "alpha": "filter",
+        "entry": "capy_screentone",
+        "id": "screentone",
+        "resolution": "display",
+        "kind": "adjustment",
+        "label": {"message":"resources-filter-screentone"},
+        "parameters": [
+          {
+            "default": {"kind":"choice","value":0},
+            "key": "shape",
+            "kind": {"kind":"choice","options":[
+              {"value":"dots","label":{"message":"resources-choice-screentone-shape-dots"}},
+              {"value":"lines","label":{"message":"resources-choice-screentone-shape-lines"}},
+              {"value":"noise","label":{"message":"resources-choice-screentone-shape-noise"}}
+            ]},
+            "label": {"message":"resources-parameter-screentone-shape"}
+          },
+          {
+            "dimension": "composition_pixels",
+            "default": {"kind":"number","value":10},
+            "soft_bounds": [3,48],
+            "key": "size",
+            "kind": {"decimals":1,"kind":"number","max":256,"min":2,"step":0.5,"unit":"px"},
+            "label": {"message":"resources-parameter-screentone-size"}
+          },
+          {
+            "dimension": "angle",
+            "default": {"kind":"number","value":45},
+            "key": "angle",
+            "kind": {"decimals":0,"kind":"number","max":180,"min":-180,"step":1,"unit":"°"},
+            "label": {"message":"resources-parameter-screentone-angle"}
+          },
+          {
+            "default": {"kind":"number","value":100},
+            "key": "density",
+            "kind": {"decimals":0,"kind":"number","max":100,"min":0,"step":1,"unit":"%"},
+            "label": {"message":"resources-parameter-density"}
+          },
+          {
+            "opaque":true,
+            "default": {"kind":"color","value":{"space":"Srgb","rgba":[0,0,0,1]}},
+            "key": "ink",
+            "kind": {"kind":"color"},
+            "label": {"message":"resources-parameter-screentone-ink"}
+          },
+          {
+            "opaque":true,
+            "default": {"kind":"color","value":{"space":"Srgb","rgba":[1,1,1,1]}},
+            "key": "paper",
+            "kind": {"kind":"color"},
+            "label": {"message":"resources-parameter-screentone-paper"}
+          },
+          {
+            "default": {"kind":"toggle","value":false},
+            "key": "clear_paper",
+            "kind": {"kind":"toggle"},
+            "label": {"message":"resources-parameter-screentone-clear-paper"}
+          }
+        ],
+        "wgsl": ["color.wgsl","effects.wgsl","filter_library.wgsl"]
+      }
+    },
+    {
+      "category": "artistic",
       "icon": "crosshatch",
       "program": {
         "abi": 5,

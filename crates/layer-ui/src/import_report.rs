@@ -625,11 +625,6 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_SALVAGED),
             String::new(),
         ),
-        ImportReportKind::ToneAsPixels => (
-            "tone_as_pixels".into(),
-            t(MessageId::DOCUMENTS_IMPORT_REPORT_TONE_PIXELS),
-            String::new(),
-        ),
         ImportReportKind::EffectAsLayer { style } => (
             "effect_as_layer".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_EFFECT_AS_LAYER),

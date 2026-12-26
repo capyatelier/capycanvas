@@ -1435,4 +1435,66 @@ mod tests {
             "expected unpremultiplied red ~{straight_r} at tiny alpha {a}, got r={r}"
         );
     }
+
+    #[test]
+    fn toned_folder_psd_export_has_the_dots() {
+        let mut art = Artwork::new([128, 128]).unwrap();
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        art.compositions.get_mut(art.root).unwrap().color = color;
+        let desc = color.paint_descriptor();
+        let mut buf = vec![0u8; desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let o = (y * TILE_SIZE as usize + x) * 4;
+                buf[o..o + 4].copy_from_slice(&[179, 179, 179, 255]);
+            }
+        }
+        let mut raster = RasterData::default();
+        raster.tiles.insert(
+            TileKey { plane: RasterPlane::Color, coordinate: [0, 0] },
+            RasterTile::backed(TileBlob::encode(desc, &buf).unwrap()),
+        );
+        let paint_h = art.paint.insert(PortableId::random(), PaintSource {
+            domain: [128, 128], raster: RasterRevision::backed(raster), base: None, operations: Arc::default(),
+        }).unwrap();
+        let child_occ = art.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(paint_h), "Gray")).unwrap();
+        let folder_stack = art.stacks.insert(PortableId::random(), layer_core::Stack { entries: vec![child_occ] }).unwrap();
+        let folder_occ = art.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Stack(folder_stack), "Tones")).unwrap();
+
+        let mut fx = EffectInstance::new(bundled_effect_catalog().get("screentone").unwrap().program());
+        fx.set_choice("shape", "dots").unwrap();
+        fx.set("size", EffectValue::Number(10.0)).unwrap();
+        fx.set("angle", EffectValue::Number(45.0)).unwrap();
+        fx.set("density", EffectValue::Number(100.0)).unwrap();
+        fx.set("ink", EffectValue::Color(RgbColor::new(RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap())).unwrap();
+        fx.set("paper", EffectValue::Color(RgbColor::new(RgbSpace::Srgb, [1., 1., 1., 1.]).unwrap())).unwrap();
+        fx.set("clear_paper", EffectValue::Toggle(false)).unwrap();
+        let eff_h = art.effects.insert(PortableId::random(), EffectApplication::new(fx.program, fx.values, [128, 128])).unwrap();
+        let mut fx_occ = Occurrence::new(OccurrenceContent::Effect(eff_h), "Screentone");
+        fx_occ.attachment = Attachment::Effect;
+        let fx_occ_h = art.occurrences.insert(PortableId::random(), fx_occ).unwrap();
+
+        let root = art.compositions.get(art.root).unwrap().result;
+        art.stacks.get_mut(root).unwrap().entries = vec![fx_occ_h, folder_occ];
+        let doc = Document::from_artwork(art).unwrap();
+        let rasterizer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut renderer = capture_doc(&doc, &rasterizer);
+        let mut out = Cursor::new(Vec::new());
+        write_psd(&mut renderer, &mut out, &ExportRecipe::web_share()).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let imported = layer_psd::import_psd_bytes(&out.into_inner(), "toned-folder.psd", &layer_psd::PsdImportLimits::default(), &cancel).unwrap();
+        assert!(imported.document.artwork.effects.is_empty());
+        let mut re_renderer = capture_doc(&imported.document, &rasterizer);
+        let px = re_renderer.read_region([0, 0, 128, 128]).unwrap();
+        let (mut ink, mut paper, mut total) = (0usize, 0usize, 0usize);
+        for p in px {
+            total += 1;
+            if p[0] < 0.01 && p[3] > 0.99 { ink += 1; }
+            else if p[0] > 0.99 && p[3] > 0.99 { paper += 1; }
+            else { panic!("expected hard dot or paper pixel in exported PSD, got {p:?}"); }
+        }
+        let share = ink as f64 / total as f64;
+        assert!((share - 0.30).abs() <= 0.02 && ink + paper == total, "exported PSD ink share={share:.4} paper={paper}");
+    }
 }

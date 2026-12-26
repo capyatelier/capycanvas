@@ -28,9 +28,12 @@ use crate::{
     vector::{fill_shows_outside_path, is_shape_layer, parse_vector_mask, try_build_vector_shape},
 };
 use layer_core::{
-    Artwork, Attachment, Document, Guides, ImageResolution, LayerBlend, MAX_NAME_BYTES,
-    Occurrence, OccurrenceContent, OccurrenceHandle, Point, PortableId, ResolutionUnit,
-    Ruler, RulerGeometry, Stack,
+    Artwork, Attachment, Document, EffectInstance, EffectValue, Guides, ImageResolution,
+    LayerBlend, MAX_NAME_BYTES, Occurrence, OccurrenceContent, OccurrenceHandle, Point, PortableId,
+    ResolutionUnit, Ruler, RulerGeometry, Stack,
+    authored::{Affine64, EffectApplication, EffectSpatialReference},
+    bundled_effect_catalog,
+    color::{RgbColor, RgbSpace},
 };
 use psd_format::{
     BlockData, Compression, Head, HeadReadLimits, HeadView, Header, ImageData, ImageResource, LayerRecord, PsdFile,
@@ -1694,6 +1697,7 @@ struct BuiltNode {
     is_clipped: bool,
     blends_clips_separately: bool,
     effects: EffectNodes,
+    attached: Vec<OccurrenceHandle>,
 }
 
 fn mark_skipped_base(frame_stack: &mut [Vec<Option<BuiltNode>>], rec: &LayerRecord) {
@@ -1961,18 +1965,22 @@ impl TreeBuildContext<'_> {
             .insert(occ_id, occ)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
 
-        Ok(BuiltNode {
-            handle,
-            id: occ_id,
-            name,
-            hidden,
-            is_adjustment: false,
-            is_fill_generator: false,
-            is_pass_through_group,
-            is_clipped,
-            blends_clips_separately: blends_clips_separately(rec),
-            effects: EffectNodes::default(),
-        })
+        self.attach_clip_tone(
+            layer_idx,
+            BuiltNode {
+                handle,
+                id: occ_id,
+                name,
+                hidden,
+                is_adjustment: false,
+                is_fill_generator: false,
+                is_pass_through_group,
+                is_clipped,
+                blends_clips_separately: blends_clips_separately(rec),
+                effects: EffectNodes::default(),
+                attached: Vec::new(),
+            },
+        )
     }
 
     fn build_leaf_node(
@@ -1997,8 +2005,8 @@ impl TreeBuildContext<'_> {
                         Some(ReportKind::UnsupportedAdjustment { key: (*label).into() })
                     }
                     ClipLayerExtra::TransformedWithoutPixels
+                    | ClipLayerExtra::Tone(_)
                     | ClipLayerExtra::ToneEffect
-                    | ClipLayerExtra::ToneAsPixels
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::Border { .. }
                     | ClipLayerExtra::DamagedMask
@@ -2282,7 +2290,7 @@ impl TreeBuildContext<'_> {
                         .occurrences
                         .insert(occ_id, occ)
                         .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-                    return Ok(Some(BuiltNode {
+                    let node = BuiltNode {
                         handle,
                         id: occ_id,
                         name,
@@ -2293,6 +2301,12 @@ impl TreeBuildContext<'_> {
                         is_clipped: rec.clipping != 0,
                         blends_clips_separately: blends_clips_separately(rec),
                         effects: EffectNodes::default(),
+                        attached: Vec::new(),
+                    };
+                    return Ok(Some(if fill {
+                        self.attach_clip_tone(layer_idx, node)?
+                    } else {
+                        node
                     }));
                 }
                 AdjustmentParseResult::FallbackPixels(kind) => {
@@ -2489,18 +2503,23 @@ impl TreeBuildContext<'_> {
             .insert(occ_id, occ)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
 
-        Ok(Some(BuiltNode {
-            handle,
-            id: occ_id,
-            name,
-            hidden,
-            is_adjustment: false,
-            is_fill_generator: false,
-            is_pass_through_group: false,
-            is_clipped: rec.clipping != 0,
-            blends_clips_separately: blends_clips_separately(rec),
-            effects,
-        }))
+        self.attach_clip_tone(
+            layer_idx,
+            BuiltNode {
+                handle,
+                id: occ_id,
+                name,
+                hidden,
+                is_adjustment: false,
+                is_fill_generator: false,
+                is_pass_through_group: false,
+                is_clipped: rec.clipping != 0,
+                blends_clips_separately: blends_clips_separately(rec),
+                effects,
+                attached: Vec::new(),
+            },
+        )
+        .map(Some)
     }
 
     fn draw_and_report_layer_effects(
@@ -2629,6 +2648,7 @@ impl TreeBuildContext<'_> {
                     is_clipped: source_clipped || placement == EffectPlacement::Above,
                     blends_clips_separately: false,
                     effects: EffectNodes::default(),
+                    attached: Vec::new(),
                 };
                 match placement {
                     EffectPlacement::Below => drawn.nodes.below.push(node),
@@ -2724,18 +2744,91 @@ impl TreeBuildContext<'_> {
             .occurrences
             .insert(occ_id, occ)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-        Ok(BuiltNode {
-            handle,
-            id: occ_id,
-            name,
-            hidden,
-            is_adjustment: false,
-            is_fill_generator: false,
-            is_pass_through_group: false,
-            is_clipped: rec.clipping != 0,
-            blends_clips_separately: blends_clips_separately(rec),
-            effects,
-        })
+        self.attach_clip_tone(
+            layer_idx,
+            BuiltNode {
+                handle,
+                id: occ_id,
+                name,
+                hidden,
+                is_adjustment: false,
+                is_fill_generator: false,
+                is_pass_through_group: false,
+                is_clipped: rec.clipping != 0,
+                blends_clips_separately: blends_clips_separately(rec),
+                effects,
+                attached: Vec::new(),
+            },
+        )
+    }
+
+    fn attach_clip_tone(
+        &mut self,
+        layer_idx: usize,
+        mut node: BuiltNode,
+    ) -> Result<BuiltNode, PsdImportError> {
+        let tone = self.clip_extras.get(layer_idx).and_then(|extras| {
+            extras.iter().find_map(|extra| match extra {
+                crate::clip::map::ClipLayerExtra::Tone(tone) => Some(*tone),
+                _ => None,
+            })
+        });
+        let Some(tone) = tone else {
+            return Ok(node);
+        };
+        if node.is_fill_generator {
+            node = self.wrap_single_base_in_isolated_group(node)?;
+            self.report.push_layer(
+                ReportKind::FillBaseGrouped,
+                Some(node.id),
+                node.name.clone(),
+                node.hidden,
+            );
+        }
+        let program = bundled_effect_catalog()
+            .get("screentone")
+            .ok_or_else(|| PsdImportError::DocumentValidation("Missing screentone filter".into()))?
+            .program();
+        let mut fx = EffectInstance::new(program);
+        let swatch = |rgb: [f32; 3]| -> Result<RgbColor, PsdImportError> {
+            match self.color_plan.convert_source_rgb_swatch(rgb) {
+                Some(color) => Ok(color),
+                None => RgbColor::new(RgbSpace::Srgb, [rgb[0], rgb[1], rgb[2], 1.0])
+                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string())),
+            }
+        };
+        let ink = swatch(tone.ink)?;
+        let paper = swatch(tone.paper)?;
+        fx.set_choice("shape", tone.spec.shape.choice_id())
+            .and_then(|()| fx.set("size", EffectValue::Number(tone.spec.size)))
+            .and_then(|()| fx.set("angle", EffectValue::Number(tone.spec.angle)))
+            .and_then(|()| fx.set("density", EffectValue::Number(tone.density)))
+            .and_then(|()| fx.set("ink", EffectValue::Color(ink)))
+            .and_then(|()| fx.set("paper", EffectValue::Color(paper)))
+            .and_then(|()| fx.set("clear_paper", EffectValue::Toggle(tone.spec.clear_paper)))
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        let application = EffectApplication {
+            program: fx.program,
+            values: fx.values,
+            spatial: Some(EffectSpatialReference {
+                mapping: Affine64([1.0, 0.0, 0.0, 1.0, tone.spec.origin[0], tone.spec.origin[1]]),
+                extent: [f64::from(self.file.header.width), f64::from(self.file.header.height)],
+            }),
+        };
+        let eff_handle = self
+            .artwork
+            .effects
+            .insert(PortableId::random(), application)
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        let mut occ = Occurrence::new(OccurrenceContent::Effect(eff_handle), "Screentone");
+        occ.attachment = Attachment::Effect;
+        let handle = self
+            .artwork
+            .occurrences
+            .insert(PortableId::random(), occ)
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        node.attached.push(handle);
+        Ok(node)
     }
 
     fn report_clip_extras(
@@ -2753,7 +2846,7 @@ impl TreeBuildContext<'_> {
         for extra in extras {
             let kind = match extra {
                 ClipLayerExtra::ToneEffect => Some(ReportKind::ToneEffect),
-                ClipLayerExtra::ToneAsPixels => Some(ReportKind::ToneAsPixels),
+                ClipLayerExtra::Tone(_) if occ_id.is_none() => Some(ReportKind::ToneEffect),
                 ClipLayerExtra::BorderEffect => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::Border { .. } if !border_drawn => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
@@ -2979,8 +3072,13 @@ impl TreeBuildContext<'_> {
             }
         }
 
-        output.reverse();
-        Ok(output.into_iter().map(|n| n.handle).collect())
+        let mut handles = Vec::with_capacity(output.len());
+        for node in output {
+            handles.push(node.handle);
+            handles.extend(node.attached);
+        }
+        handles.reverse();
+        Ok(handles)
     }
 
     fn apply_protection_locks(&mut self, occ: &mut Occurrence, rec: &LayerRecord, layer_idx: usize) {
@@ -3031,15 +3129,13 @@ impl TreeBuildContext<'_> {
             saved
         };
 
+        let mut entries = vec![base.handle];
+        entries.extend(base.attached);
+        entries.reverse();
         let stack_handle = self
             .artwork
             .stacks
-            .insert(
-                PortableId::random(),
-                Stack {
-                    entries: vec![base.handle],
-                },
-            )
+            .insert(PortableId::random(), Stack { entries })
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
 
         let wrapper_id = PortableId::random();
@@ -3071,9 +3167,10 @@ impl TreeBuildContext<'_> {
             is_adjustment: false,
             is_fill_generator: false,
             is_pass_through_group: false,
-            is_clipped: false,
+            is_clipped: base.is_clipped,
             blends_clips_separately: false,
             effects: EffectNodes::default(),
+            attached: Vec::new(),
         })
     }
 
@@ -3103,17 +3200,17 @@ impl TreeBuildContext<'_> {
             occ.attachment = Attachment::None;
         }
         run_members.push(adj);
-        run_members.reverse();
+        let mut entries = Vec::with_capacity(run_members.len());
+        for member in run_members {
+            entries.push(member.handle);
+            entries.extend(member.attached);
+        }
+        entries.reverse();
 
         let stack_handle = self
             .artwork
             .stacks
-            .insert(
-                PortableId::random(),
-                Stack {
-                    entries: run_members.into_iter().map(|n| n.handle).collect(),
-                },
-            )
+            .insert(PortableId::random(), Stack { entries })
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
 
         let wrapper_id = PortableId::random();
@@ -3148,6 +3245,7 @@ impl TreeBuildContext<'_> {
             is_clipped: false,
             blends_clips_separately: false,
             effects: EffectNodes::default(),
+            attached: Vec::new(),
         })
     }
 }

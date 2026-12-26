@@ -318,7 +318,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(opaque,10);
+        assert_eq!(opaque,12);
     }
     #[test]
     fn all_definitions_load_from_disk_and_share_module_storage() {

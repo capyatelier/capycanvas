@@ -301,6 +301,15 @@
     "seed":{"dimension":"scalar","kind":{"kind":"number","max":65535.0,"min":0.0},"opaque":false},
     "spread":{"dimension":"composition_pixels","kind":{"kind":"number","max":65536.0,"min":0.0},"opaque":false}
   }},
+  "screentone": {"version":1,"kind":"adjustment","alpha":"filter","space":"linear","time":false,"constraints":[],"parameters": {
+    "angle":{"dimension":"angle","kind":{"kind":"number","max":180.0,"min":-180.0},"opaque":false},
+    "clear_paper":{"dimension":"scalar","kind":{"kind":"toggle"},"opaque":false},
+    "density":{"dimension":"scalar","kind":{"kind":"number","max":100.0,"min":0.0},"opaque":false},
+    "ink":{"dimension":"scalar","kind":{"kind":"color"},"opaque":true},
+    "paper":{"dimension":"scalar","kind":{"kind":"color"},"opaque":true},
+    "shape":{"dimension":"scalar","kind":{"kind":"choice","options":["dots","lines","noise"]},"opaque":false},
+    "size":{"dimension":"composition_pixels","kind":{"kind":"number","max":65536.0,"min":0.0},"opaque":false}
+  }},
   "selective_color": {"version":1,"kind":"adjustment","alpha":"preserve","space":"linear","time":false,"constraints":[],"parameters": {
     "blacks_black":{"dimension":"scalar","kind":{"kind":"number","max":100.0,"min":-100.0},"opaque":false},
     "blacks_cyan":{"dimension":"scalar","kind":{"kind":"number","max":100.0,"min":-100.0},"opaque":false},

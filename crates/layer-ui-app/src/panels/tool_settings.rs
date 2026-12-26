@@ -3946,11 +3946,11 @@ mod tests {
     }
 
     #[test]
-    fn filter_settings_bar_and_more_expose_parameter_names_for_all_57_programs() {
+    fn filter_settings_bar_and_more_expose_parameter_names_for_every_program() {
         let viewport = [1366.0, 1024.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
         let entries = layer_core::bundled_effect_catalog().filters();
-        assert_eq!(entries.len(), 57, "built-in catalog has 57 programs");
+        assert_eq!(entries.len(), 58, "built-in filters");
 
         let check_nodes = |program: &layer_core::EffectProgram, where_at: &str, host: &mut crate::WorkspaceHost, bar: &layer_ui::CanvasBarView| {
             let program_id = program.id.as_ref();
@@ -4032,7 +4032,7 @@ mod tests {
                 let _ = host.build_scene(viewport, 1.0, Some(true), rev);
             }
         }
-        assert!(total_checked > 100, "checked numeric accessible names across all 57 programs: {total_checked}");
+        assert!(total_checked > 100, "checked numeric accessible names across all programs: {total_checked}");
     }
 
     #[test]

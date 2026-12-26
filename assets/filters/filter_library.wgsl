@@ -170,6 +170,114 @@ fn capy_halftone(c:vec4<f32>,p:vec2<f32>,b:u32)->vec4<f32>{
     let ink=select(select(dot,1.,density>=.9999),0.,density<=.0001);
     return fx_rgba(mix(fx_parameter(b,4u).rgb,fx_parameter(b,3u).rgb,ink),c.a);
 }
+fn screentone_dot_cdf(s:f32)->f32 {
+    let r2=max(select(2.*s,2.*(1.-s),s>=.5),0.);
+    let r=sqrt(r2);
+    let c=clamp(.70710678/max(r,1e-6),-1.,1.);
+    let full=FX_PI*r2;
+    let seg=4.*(r2*acos(c)-.70710678*sqrt(max(r2-.5,0.)));
+    let half_area=select(full-seg,full,r2<=.5)*.25;
+    return select(1.-half_area,half_area,s>=.5);
+}
+fn screentone_step(x:f32,t:f32,k:f32)->f32 {
+    if x<=0. {return 0.;}
+    if x>=1. {return 1.;}
+    let w=min(k,2.*min(x,1.-x));
+    if w<=1e-6 {return select(0.,1.,t<x);}
+    return smoothstep(-.5,.5,(x-t)/w);
+}
+fn screentone_threshold(shape:u32,p:vec2<f32>,size:f32,angle:f32,fp:f32)->f32 {
+    let axis=fx_axis(angle);
+    if shape==0u {
+        var u:f32;
+        var v:f32;
+        if size<=256. {
+            var m=i32(round(size*axis.x));
+            var n=i32(round(size*axis.y));
+            var cell=m*m+n*n;
+            if cell<2 {m=1;n=1;cell=2;}
+            let q=select(p-.5,floor(p),fp<=1.001);
+            let qi=vec2<i32>(floor(q));
+            let qf=q-vec2<f32>(qi);
+            let x=((qi.x%cell)+cell)%cell;
+            let y=((qi.y%cell)+cell)%cell;
+            let u0=(((x*m+y*n)%cell)+cell)%cell;
+            let v0=(((y*m-x*n)%cell)+cell)%cell;
+            let inv=1./f32(cell);
+            let mf=f32(m);
+            let nf=f32(n);
+            u=fract((f32(u0)+(qf.x-.35)*mf+(qf.y-.20)*nf)*inv);
+            v=fract((f32(v0)+(qf.y-.20)*mf-(qf.x-.35)*nf)*inv);
+        } else {
+            let q=vec2<f32>(p.x*axis.x+p.y*axis.y,p.y*axis.x-p.x*axis.y)/size;
+            u=fract(q.x);
+            v=fract(q.y);
+        }
+        let cu=abs(2.*u-1.);
+        let cv=abs(2.*v-1.);
+        let spot=select(((1.-cu)*(1.-cu)+(1.-cv)*(1.-cv))*.5,1.-(cu*cu+cv*cv)*.5,cu+cv<=1.);
+        return screentone_dot_cdf(spot);
+    }
+    if shape==1u {
+        let across=(-axis.y*p.x+axis.x*p.y+.25)/size;
+        return abs(2.*fract(across)-1.);
+    }
+    let grain=max(size*.25,1.);
+    let r=fx_rotate(p,axis)/grain;
+    let base=floor(r);
+    var best_d=1e9;
+    var best_h=0u;
+    for(var dy=-1;dy<=1;dy+=1){for(var dx=-1;dx<=1;dx+=1){
+        let cell=base+vec2<f32>(f32(dx),f32(dy));
+        let j=cell+.1+.8*fx_hash2(fx_cell(cell,11u));
+        let d=dot(r-j,r-j);
+        if d<best_d {best_d=d;best_h=fx_cell(cell,73u);}
+    }}
+    return fx_hash(best_h);
+}
+fn capy_screentone(c:vec4<f32>,p:vec2<f32>,b:u32)->vec4<f32>{
+    let shape=u32(fx_parameter(b,0u).x+.5);
+    let size=fx_period(fx_parameter(b,1u).x);
+    let angle=fx_parameter(b,2u).x;
+    let dens=clamp(fx_parameter(b,3u).x/100.,0.,1.);
+    let ink_col=fx_parameter(b,4u).rgb;
+    let paper_col=fx_parameter(b,5u).rgb;
+    let clear_paper=fx_parameter(b,6u).x>.5;
+    let fp=fx_footprint();
+    let fade=select(0.,1.-smoothstep(1.5,3.,size/fp),fp>1.001);
+    let a=clamp(c.a,0.,1.)*dens;
+    if a<=0. {return vec4<f32>(0.);}
+    let d=1.-clamp(fx_luma(fx_rgb(c)),0.,1.);
+    let ad=a*d;
+    let ink_px=fx_rgba(ink_col,1.);
+    let paper_px=fx_rgba(paper_col,1.);
+    let avg=ink_px*ad+paper_px*select(a-ad,0.,clear_paper);
+    if fade>=1. {return avg;}
+    if fp<=1.001 {
+        let t=screentone_threshold(shape,p,size,angle,fp);
+        let ink_on=ad>0.&&(ad>=1.||t<ad);
+        let paper_on=!clear_paper&&!ink_on&&(a>=1.||t<a);
+        return select(select(vec4<f32>(0.),paper_px,paper_on),ink_px,ink_on);
+    }
+    if shape==2u {
+        var ink=0.;
+        var cov=0.;
+        let step=fp*.25;
+        for(var sy=-1;sy<=1;sy+=2){for(var sx=-1;sx<=1;sx+=2){
+            let t=screentone_threshold(2u,p+vec2<f32>(f32(sx),f32(sy))*step,size,angle,fp);
+            ink+=select(0.,1.,ad>0.&&(ad>=1.||t<ad));
+            cov+=select(0.,1.,a>=1.||t<a);
+        }}
+        let soft=ink_px*(ink*.25)+paper_px*select((cov-ink)*.25,0.,clear_paper);
+        return mix(soft,avg,fade);
+    }
+    let t=screentone_threshold(shape,p,size,angle,fp);
+    let k=4.*fp/size;
+    let ink=screentone_step(ad,t,k);
+    let cov=screentone_step(a,t,k);
+    let soft=ink_px*ink+paper_px*select(cov-ink,0.,clear_paper);
+    return mix(soft,avg,fade);
+}
 fn capy_crosshatch(c:vec4<f32>,p:vec2<f32>,b:u32)->vec4<f32>{
     let spacing=fx_period(fx_parameter(b,0u).x);let width=fx_parameter(b,1u).x;let l=fx_luma(fx_rgb(c));var ink=0.;
     for(var i=0u;i<4u;i+=1u){let axis=fx_axis(fx_parameter(b,2u).x+f32(i)*45.);let distance=abs(fract(dot(p,axis)/spacing)-.5)*spacing;

@@ -87,19 +87,17 @@ Compare, flattened-preview, report and layer-note behaviour.
   then red, green and blue in each value's top byte) draws as an outline of
   every pixel the layer shows at all, a pixel layer below the layer that the
   layer mask also hides; a border on a folder, or one Capy can't read or draw,
-  reports under Not imported. A raster layer's Tone (`EffectTone`) with round
-  dots, density from the layer's brightness, an angle that is a multiple of
-  45° and the document's resolution is drawn into the layer's pixels
-  (Converted). Each dot cell steps the screen period (resolution ÷ lines per
-  inch) along the angle, rounded to whole pixels and anchored at the canvas
-  origin moved by the tone's position, and its pixels switch on in Euclidean
-  round-dot order. A pixel is black where the cell's order is below its
-  darkness × alpha × layer opacity, white where it is below alpha × layer
-  opacity, and clear elsewhere; the layer then keeps full opacity. A solid
-  fill's Tone with a set density draws the same dots as pixels over the
-  fill's mask area: black where the cell's order is below the density × layer
-  opacity and clear elsewhere, in place of the fill color. Other tones report
-  under Not imported.
+  reports under Not imported. Tone (`EffectTone`) with round dots (`1`), lines
+  (`4`) or noise (`7`) attaches a live **Screentone** filter to the layer or
+  folder (wrapping solid and gradient fills in an isolated group), leaving the
+  underlying gray paint intact: `Size` is `dpi ÷ lpi`, `Angle` is wrapped into
+  `−180..180°`, the dot origin goes into the filter's `spatial` placement,
+  layer or folder opacity moves to `Density` with the layer at 100%,
+  Layer Color sets `Ink` and `Paper`, a `Through` folder becomes
+  `Normal`, density from brightness (`1`) turns `Clear paper` on, and a set
+  density on a solid fill (`2`) sets the fill's gray with `Clear paper` on.
+  Other dot shapes, posterized tones (`EffectTonePosterize`), and set densities
+  outside fills report under Not imported.
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
   `RenderMipmap` pixels and report under Converted. Text and 3D layers report
   under Not imported when the file saved none. A layer is 3D when it has

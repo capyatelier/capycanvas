@@ -909,11 +909,11 @@ fn m42_preview_masks_reselect_stale_apply_animation_and_scrub_cost() {
 }
 
 #[test]
-fn all_57_bundled_filters_project_every_applicable_parameter_and_branch() {
+fn all_58_bundled_filters_project_every_applicable_parameter_and_branch() {
     use std::collections::BTreeSet;
     let mut s = sketch_session();
     let catalog = s.effect_catalog.clone();
-    assert_eq!(catalog.filters().len(), 57, "expected all 57 bundled filters");
+    assert_eq!(catalog.filters().len(), 58, "expected all 58 bundled filters");
     let six_upper = ["hue_saturation", "color_balance", "selective_color", "channel_mixer", "levels", "curves"];
     let sole_sliders = ["gaussian_blur", "clarity", "dehaze", "denoise", "pixel_mosaic", "posterize", "kaleidoscope", "swirl"];
     let zero_settings = ["invert", "desaturate", "brightness_to_opacity"];

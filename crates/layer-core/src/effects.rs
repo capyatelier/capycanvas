@@ -243,7 +243,7 @@ impl EffectProgram {
         if crate::bundled_effect_catalog().get(&self.id).is_none_or(|builtin| builtin.program().as_ref() != self) {
             return true;
         }
-        !self.passes.is_empty() || matches!(self.id.as_ref(), "vignette" | "film_grain" | "crosshatch" | "iridescence" | "gradient_fill" | "paper")
+        !self.passes.is_empty() || matches!(self.id.as_ref(), "vignette" | "film_grain" | "crosshatch" | "screentone" | "iridescence" | "gradient_fill" | "paper")
     }
 
     pub fn analysis(&self) -> Option<EffectAnalysisKind> {
@@ -762,6 +762,10 @@ impl<'a> EffectView<'a> {
                             ("threshold", "colors", Some("black")) | ("threshold", "transparency", Some("threshold")) => 1,
                             ("threshold", "colors", Some("white")) => 2,
                             ("threshold", "colors"|"transparency", _) => return Err("Unknown built-in choice".into()),
+                            ("screentone", "shape", Some("dots")) => 0,
+                            ("screentone", "shape", Some("lines")) => 1,
+                            ("screentone", "shape", Some("noise")) => 2,
+                            ("screentone", "shape", _) => return Err("Unknown built-in choice".into()),
                             ("curves", "domain", _) | ("selective_color", "mode", _) | ("gradient_fill", "style", _) => return Err("Unknown built-in choice".into()),
                             _ => *v,
                         }

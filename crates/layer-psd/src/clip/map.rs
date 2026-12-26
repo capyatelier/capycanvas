@@ -3,7 +3,7 @@ use crate::{
         container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
         strokes::{self, ClipBrush, ClipStrokes},
         tiles::{ClipAdmission, DecodedClipBitmap, LayerColor, decode_clip_bitmap, packing, parse_offscreen_attribute},
-        tone::{Tone, read_tone},
+        tone::{Tone, ToneSpec, read_tone},
     },
     error::PsdImportError,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header, try_alloc_zeroed},
@@ -49,10 +49,18 @@ const DEFAULT_HUE2_RANGES: [u8; 84] = [
     0x00, 0xff, 0x01, 0x1d, 0x01, 0x3b, 0x01, 0x59, 0, 0, 0, 0, 0, 0,
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub struct ClipTone {
+    pub spec: ToneSpec,
+    pub density: f32,
+    pub ink: [f32; 3],
+    pub paper: [f32; 3],
+}
+
 #[derive(Clone, Debug)]
 pub enum ClipLayerExtra {
+    Tone(ClipTone),
     ToneEffect,
-    ToneAsPixels,
     Draft,
     BorderEffect,
     Border { width: f64, rgb: [f32; 3] },
@@ -1411,23 +1419,28 @@ fn is_paper(layer: &ClipLayer) -> bool {
     layer.draw_color_enable != 0 && layer.paper_fill
 }
 
+fn tone_posterized(effect_info: &[u8]) -> bool {
+    find_effect_payload(effect_info, "EffectTonePosterize")
+        .and_then(|mut r| {
+            r.u32()?;
+            r.u32()
+        })
+        .is_some_and(|enabled| enabled != 0)
+}
+
+fn layer_color_rgb(layer: &ClipLayer) -> ([f32; 3], [f32; 3]) {
+    let channel = |v: i64| (v.clamp(0, i64::from(u32::MAX)) as f64 / f64::from(u32::MAX)) as f32;
+    if layer.draw_color_enable != 0 && !layer.paper_fill {
+        (layer.draw_color_rgb.map(channel), layer.draw_color_sub_rgb.map(channel))
+    } else {
+        ([0.0; 3], [1.0; 3])
+    }
+}
+
 fn layer_color(layer: &ClipLayer) -> Option<LayerColor> {
     let byte = |v: i64| (v.clamp(0, i64::from(u32::MAX)) as f64 * 255.0 / f64::from(u32::MAX)).round() as u8;
     (layer.draw_color_enable != 0 && !layer.paper_fill)
         .then(|| LayerColor { main: layer.draw_color_rgb.map(byte), sub: layer.draw_color_sub_rgb.map(byte) })
-}
-
-fn fill_area(mask: &MaskData, canvas: &ClipCanvas) -> Rect {
-    let whole = Rect { top: 0, left: 0, bottom: canvas.height as i32, right: canvas.width as i32 };
-    match mask {
-        MaskData::Mask(m) if m.default_color == 0 && m.flags & 2 == 0 => Rect {
-            top: m.rect.top.max(0),
-            left: m.rect.left.max(0),
-            bottom: m.rect.bottom.min(whole.bottom),
-            right: m.rect.right.min(whole.right),
-        },
-        _ => whole,
-    }
 }
 
 fn clip_opacity(layer: &ClipLayer) -> u8 {
@@ -1467,10 +1480,22 @@ fn build_layer_record(
     let need_pixels = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && !flat_fill;
     let is_vector = meta.vector_data.contains_key(&layer.main_id) || layer.has_vector_fields;
     let mut extras = Vec::new();
+    let tone = layer.effect_info.as_deref().and_then(|ei| {
+        find_effect_payload(ei, "EffectTone").map(|r| read_tone(r, meta.canvas.dpi, tone_posterized(ei)))
+    });
+    let live_tone = match tone {
+        Some(Tone::Supported(spec))
+            if !is_paper(layer) && layer.filter_info.is_none() && (spec.fixed_density.is_none() || flat_fill) =>
+        {
+            Some(spec)
+        }
+        _ => None,
+    };
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
     if need_pixels {
-        let decode = |mipmap_id, admission: &mut ClipAdmission| resolve_and_decode_bitmap(meta, index, source, mipmap_id, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled);
+        let pixel_color = if live_tone.is_some() { None } else { layer_color(layer) };
+        let decode = |mipmap_id, admission: &mut ClipAdmission| resolve_and_decode_bitmap(meta, index, source, mipmap_id, false, layer.shows_black_only, pixel_color, version, max_dim, admission, cancelled);
         let mut lookup = decode(layer.render_mipmap, admission)?;
         let mut placement = None;
         let unrendered = match &lookup {
@@ -1529,15 +1554,17 @@ fn build_layer_record(
         BitmapLookup::Absent => {}
     }
 
-    let (blend_mode, glow) = map_blend_mode(layer.composite);
-    let mut opacity = if glow { 255 } else { clip_opacity(layer) };
+    let (mut blend_mode, glow) = map_blend_mode(layer.composite);
+    if is_folder && live_tone.is_some() && blend_mode == BlendMode::PassThrough {
+        blend_mode = BlendMode::Normal;
+    }
+    let opacity = if glow || live_tone.is_some() { 255 } else { clip_opacity(layer) };
     let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);
     flags.set_hidden(!is_visible(layer));
     flags.set_transparency_protected(locked_alpha);
 
     let mut blocks = Vec::new();
-    let mut toned_fill = false;
     if is_folder {
         let kind = if (layer.layer_folder & 16) != 0 { SectionType::ClosedFolder } else { SectionType::OpenFolder };
         let mut lsct = kind.as_u32().to_be_bytes().to_vec();
@@ -1549,19 +1576,20 @@ fn build_layer_record(
     let lspf = (u32::from(locked_edit) << 31) | u32::from(locked_alpha);
     blocks.push(TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec()));
     blocks.push(TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)));
-    if glow { blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(clip_opacity(layer))]); }
+    if glow {
+        let fill_op = if live_tone.is_some() { 255 } else { clip_opacity(layer) };
+        blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(fill_op)]);
+    }
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
         extras.extend(border_effect(ei));
-        let area = if flat_fill { fill_area(&mask, &meta.canvas) } else { rect };
-        match find_effect_payload(ei, "EffectTone").map(|r| read_tone(r, meta.canvas.dpi)) {
-            Some(Tone::Dots(screen)) if (if flat_fill { screen.has_fixed_density() } else { has_pixels && !screen.has_fixed_density() }) && !glow && layer_color(layer).is_none() && screen.draw(area, opacity, &mut channels, admission, cancelled)? => {
-                (rect, opacity, toned_fill) = (area, 255, flat_fill);
-                extras.push(ClipLayerExtra::ToneAsPixels);
-            }
-            Some(Tone::Off) | None => {}
-            Some(Tone::Dots(_) | Tone::Unsupported) => extras.push(ClipLayerExtra::ToneEffect),
-        }
+    }
+    if let Some(spec) = live_tone {
+        let (ink, paper) = layer_color_rgb(layer);
+        let density = (layer.opacity.clamp(0, 256) as f32 / 256.0) * 100.0;
+        extras.push(ClipLayerExtra::Tone(ClipTone { spec, density, ink, paper }));
+    } else if matches!(tone, Some(Tone::Supported(_) | Tone::Unsupported)) {
+        extras.push(ClipLayerExtra::ToneEffect);
     }
 
     if !is_folder {
@@ -1572,7 +1600,10 @@ fn build_layer_record(
             add_filter_blocks(&mut blocks, &mut extras, fi);
         } else if layer.gradation_info.is_some() {
             match parsed_grad {
-                Some(ParsedGradation::FlatColor(_)) if toned_fill => {}
+                Some(ParsedGradation::FlatColor(_)) if live_tone.and_then(|t| t.fixed_density).is_some() => {
+                    let gray = f64::from(100 - live_tone.unwrap().fixed_density.unwrap()) * 255.0 / 100.0;
+                    blocks.push(solid_color_block([gray; 3]));
+                }
                 Some(ParsedGradation::FlatColor(rgb)) => blocks.push(solid_color_block(rgb)),
                 Some(ParsedGradation::Gradient(stops, geom)) => blocks.push(build_gradient_block(&stops, &geom, layer, &meta.canvas)),
                 None => blocks.push(TaggedBlock::new(*b"GdFl", Vec::new())),

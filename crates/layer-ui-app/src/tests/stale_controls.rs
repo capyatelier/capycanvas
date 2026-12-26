@@ -1381,9 +1381,9 @@ fn find_filter_completion_hit(h: &ReproHarness, want_apply: bool) -> Option<[f32
     })
 }
 
-fn exercise_all_57_filters(platform: Platform, viewport: [f32; 2], tag: &str) {
+fn exercise_all_filters(platform: Platform, viewport: [f32; 2], tag: &str) {
     let filters = layer_core::bundled_effect_catalog().filters();
-    assert_eq!(filters.len(), 57, "built-in catalog must have 57 filters");
+    assert_eq!(filters.len(), 58, "built-in filters");
     let mut h = ReproHarness::new(platform, viewport, WorkspacePreset::Illustrator);
     let mut baseline = ReproHarness::new(platform, viewport, WorkspacePreset::Illustrator);
     let ptr_src = if platform.presents_phone_layout() {
@@ -1660,9 +1660,9 @@ mod exhaustive_control_contract_across_all_phone_and_desktop_workspaces {
     #[test]
     fn desktop_brush_75() { desktop_state("desktop/brush_75", WHOLE, |h| h.apply_user([UiAction::SelectBrush { id: 75 }])) }
     #[test]
-    fn desktop_filters() { exercise_all_57_filters(Platform::Gtk, DESKTOP, "desktop/filters") }
+    fn desktop_filters() { exercise_all_filters(Platform::Gtk, DESKTOP, "desktop/filters") }
     #[test]
-    fn phone_filters() { exercise_all_57_filters(Platform::Android, PHONE, "phone/filters") }
+    fn phone_filters() { exercise_all_filters(Platform::Android, PHONE, "phone/filters") }
     #[test]
     fn desktop_transform() {
         desktop_state("desktop/transform", WHOLE, |h| h.apply_user([UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::TransformSelectionOutline }]));
