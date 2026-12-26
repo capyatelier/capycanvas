@@ -32,6 +32,8 @@ mod services;
 mod shell;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod surface_policy;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod wheel_pinch;
 #[cfg(target_arch = "wasm32")]
 mod workers;
 

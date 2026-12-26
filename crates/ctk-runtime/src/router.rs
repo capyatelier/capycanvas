@@ -842,6 +842,18 @@ impl InputRouter {
         matches!(self.pointer_capture, Some((CaptureTarget::Ui, _)))
     }
 
+    fn end_active_pinch(&mut self, emit: &mut impl FnMut(RouterAction)) {
+        if let Some(scale) = self.pinch_scale.take() {
+            emit(RouterAction::ContentPinch {
+                phase: GesturePhase::End, origin_physical: [0.0; 2], delta_physical: [0.0; 2], scale, rotation: 0.0,
+            });
+        }
+    }
+
+    pub fn has_active_touches(&self) -> bool {
+        !self.touch_contacts.is_empty() || !self.pending_touch.is_empty()
+    }
+
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
         self.hits_ui_for(pos, false)
     }
@@ -2074,12 +2086,7 @@ impl InputRouter {
                 if let Some(capture) = self.pointer_capture.take() {
                     self.finish_pointer(capture, PointerPhase::Cancel, false, scale, KeyModifiers::default(), time, &mut emit);
                 }
-                if let Some(scale) = self.pinch_scale.take() {
-                    emit(RouterAction::ContentPinch {
-                        phase: GesturePhase::End, origin_physical: [0.0; 2], delta_physical: [0.0; 2],
-                        scale, rotation: 0.0,
-                    });
-                }
+                self.end_active_pinch(&mut emit);
             }
             RouterInput::PointerLeave { scale, time_ns } => {
                 if let Some(capture) = self.pointer_capture.take() {
@@ -2324,23 +2331,34 @@ impl InputRouter {
             } => {
                 if phase == GesturePhase::Begin {
                     self.flush_touch(&mut emit);
-                    self.pinch_ignored = !self.touch_contacts.is_empty() || self.hits_ui(origin_logical.unwrap_or(self.pointer_logical));
+                    let origin = origin_logical.unwrap_or(self.pointer_logical);
+                    self.end_active_pinch(&mut emit);
+                    self.pinch_ignored = !self.touch_contacts.is_empty()
+                        || self.pointer_captured_by_ui()
+                        || self.has_consuming_popup()
+                        || self.pen_captures.values().any(|c| c.target != CaptureTarget::Content && !c.target.is_ignored())
+                        || self.hits_ui(origin);
                 }
                 if self.pinch_ignored {
                     self.pinch_ignored = phase != GesturePhase::End;
                     return;
                 }
+                if phase != GesturePhase::Begin && self.pinch_scale.is_none() {
+                    return;
+                }
                 self.flush_touch(&mut emit);
                 let orig = match phase {
                     GesturePhase::End => origin_logical.unwrap_or([0.0, 0.0]),
-                    GesturePhase::Begin | GesturePhase::Update => {
-                        origin_logical.unwrap_or(self.pointer_logical)
-                    }
+                    GesturePhase::Begin | GesturePhase::Update => origin_logical.unwrap_or(self.pointer_logical),
                 };
                 let scale = gesture_scale.unwrap_or(match phase {
                     GesturePhase::Begin => 1.0,
                     GesturePhase::Update | GesturePhase::End => self.pinch_scale.unwrap_or(1.0),
                 });
+                if !scale.is_finite() || scale <= 0.0 || !rotation_radians.is_finite() || !orig.into_iter().chain(delta_logical).all(f32::is_finite) {
+                    if phase == GesturePhase::End { self.end_active_pinch(&mut emit); } else if phase == GesturePhase::Begin { self.pinch_ignored = true; }
+                    return;
+                }
                 self.pinch_scale = (phase != GesturePhase::End).then_some(scale);
                 let output_scale = OutputScale::new(scale_factor);
                 emit(RouterAction::ContentPinch {
@@ -5862,6 +5880,66 @@ mod tests {
         assert_eq!(pinches(&trackpad), 1, "a trackpad pinch with no touches on screen still zooms");
         assert_eq!(pinches(&f.send(pinch(GesturePhase::Update, Some(1.5)))), 1);
         assert_eq!(pinches(&f.send(pinch(GesturePhase::End, None))), 1);
+    }
+
+    #[test]
+    fn pinch_latches_its_starting_surface_and_rejects_orphaned_invalid_or_captured_ui_streams() {
+        let mut f = RouterFixture::new();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        regions.push(Rect::new(0.0, 0.0, 200.0, 400.0), true, None);
+        f.shared.ui.publish_presented_hits(1, regions.build());
+
+        let pinch = |phase, origin, scale| RouterInput::Pinch {
+            phase,
+            origin_logical: Some(origin),
+            delta_logical: [0.0, 0.0],
+            scale_factor: 1.0,
+            gesture_scale: scale,
+            rotation_radians: 0.0,
+        };
+
+        assert!(f.send(pinch(GesturePhase::Update, [400.0, 200.0], Some(1.5))).is_empty());
+        assert!(f.send(pinch(GesturePhase::End, [400.0, 200.0], Some(1.5))).is_empty());
+
+        assert!(f.send(pinch(GesturePhase::Begin, [50.0, 200.0], Some(1.0))).is_empty());
+        assert!(f.send(pinch(GesturePhase::Update, [400.0, 200.0], Some(1.5))).is_empty());
+        assert!(f.send(pinch(GesturePhase::End, [400.0, 200.0], Some(1.5))).is_empty());
+
+        assert_eq!(f.send(pinch(GesturePhase::Begin, [400.0, 200.0], Some(1.0))).len(), 1);
+        assert_eq!(f.send(pinch(GesturePhase::Update, [50.0, 200.0], Some(1.5))).len(), 1);
+        assert!(f.send(pinch(GesturePhase::Update, [50.0, 200.0], Some(f32::NAN))).is_empty());
+        assert!(f.send(pinch(GesturePhase::Update, [50.0, 200.0], Some(0.0))).is_empty());
+        let dup = f.send(pinch(GesturePhase::Begin, [400.0, 200.0], Some(1.0)));
+        assert!(matches!(dup.as_slice(), [
+            RouterAction::ContentPinch { phase: GesturePhase::End, scale: 1.5, .. },
+            RouterAction::ContentPinch { phase: GesturePhase::Begin, scale: 1.0, .. },
+        ]));
+        assert_eq!(f.send(pinch(GesturePhase::End, [400.0, 200.0], Some(1.0))).len(), 1);
+
+        f.send(pointer_enter([50.0, 200.0]));
+        f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: true,
+            scale: 1.0,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+            time: InputTimestamp::same(10),
+        });
+        assert!(f.send(pinch(GesturePhase::Begin, [400.0, 200.0], Some(1.0))).is_empty());
+        assert!(f.send(pinch(GesturePhase::Update, [400.0, 200.0], Some(1.5))).is_empty());
+        assert!(f.send(pinch(GesturePhase::End, [400.0, 200.0], Some(1.5))).is_empty());
+
+        f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: false,
+            scale: 1.0,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+            time: InputTimestamp::same(20),
+        });
+        f.publish_menu(2, Rect::new(10.0, 10.0, 100.0, 80.0), 1);
+        assert!(f.send(pinch(GesturePhase::Begin, [400.0, 200.0], Some(1.0))).is_empty());
+        assert!(f.send(pinch(GesturePhase::End, [400.0, 200.0], Some(1.0))).is_empty());
     }
 
     #[test]

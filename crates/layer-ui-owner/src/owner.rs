@@ -2972,6 +2972,7 @@ impl OwnerRuntime {
     }
     pub(super) fn routed_blur(&mut self) {
         debug_assert!(!self.has_live_content_touch());
+        self.pinch_anchor = None;
         self.apply_input(layer_ui::UiInput::Blur);
     }
     pub(super) fn release_canvas_input(&mut self) {

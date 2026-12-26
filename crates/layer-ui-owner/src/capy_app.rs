@@ -3047,6 +3047,101 @@ mod tests {
         assert!(inbox.try_recv().is_err());
     }
 
+    #[test]
+    fn wheel_zoom_keeps_its_speed_curve_while_pinch_matches_exact_scale_at_every_speed() {
+        use ctk::KeyModifiers;
+        use ctk_runtime::router::{ContentEventSink, InputRouter, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action};
+        use ctk_runtime::state::{CompSender, GesturePhase, RuntimeCore, ShellUiSender};
+
+        let (viewport, scale) = ([1600., 1000.], 2.);
+        let anchor_logical = [700., 450.];
+        let anchor_physical = [1400., 900.];
+        let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
+
+        for zoom_speed in [0.25_f32, 1.0, 4.0] {
+            let mut session = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+            session.dispatch(layer_ui::UiAction::Preferences {
+                action: layer_ui::PreferenceAction::Edit {
+                    id: layer_ui::PreferenceId::ZoomSpeed,
+                    value: layer_ui::PreferenceValue::Number(zoom_speed),
+                },
+            }).unwrap();
+
+            let shared = Arc::new(RuntimeCore::default());
+            let mut router = InputRouter::new(
+                shared,
+                CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+                ShellUiSender::from_channel(mpsc::channel().0),
+            );
+            let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+            let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
+
+            let before_wheel = session.state().camera.zoom;
+            router.handle(
+                RouterInput::Scroll {
+                    position_logical: Some(anchor_logical),
+                    scale,
+                    motion: ScrollMotion::pixels(ScrollSource::Unknown, [0.0, -100.0]),
+                    modifiers: ctrl,
+                    time_ns: 10,
+                },
+                |action| { dispatch_content_action(Some(&sink), action); },
+            );
+            let OwnerMsg::Scroll(content) = inbox.try_recv().unwrap() else { panic!("expected canvas scroll") };
+            crate::owner_state::scroll_canvas(&mut session, content, scale).unwrap();
+            let expected_wheel = before_wheel * (100.0 * 0.0015 * zoom_speed).exp();
+            assert!((session.state().camera.zoom - expected_wheel).abs() < 1e-4, "zoom_speed={zoom_speed}");
+
+            let before_pinch = session.state().camera.clone();
+            let doc_under_anchor = [
+                (anchor_physical[0] - before_pinch.translation[0]) / before_pinch.zoom,
+                (anchor_physical[1] - before_pinch.translation[1]) / before_pinch.zoom,
+            ];
+            let mut pinch_anchor = None;
+            let mut run_pinch = |session: &mut layer_ui::UiSession<TestDummyRenderer>, phase, gesture_scale| {
+                router.handle(
+                    RouterInput::Pinch {
+                        phase,
+                        origin_logical: Some(anchor_logical),
+                        delta_logical: [0.0, 0.0],
+                        scale_factor: scale,
+                        gesture_scale: Some(gesture_scale),
+                        rotation_radians: 0.0,
+                    },
+                    |action| { dispatch_content_action(Some(&sink), action); },
+                );
+                let OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale: s, rotation } = inbox.try_recv().unwrap() else {
+                    panic!("expected pinch");
+                };
+                match phase {
+                    GesturePhase::Begin => {
+                        pinch_anchor = Some((origin_physical, 1.0_f32));
+                        session.begin_view_gesture();
+                    }
+                    GesturePhase::Update => {
+                        let (from, prev) = pinch_anchor.unwrap();
+                        let to = [from[0] + delta_physical[0], from[1] + delta_physical[1]];
+                        session.multi_touch_gesture(from, to, s / prev, rotation).unwrap();
+                        pinch_anchor = Some((to, s));
+                    }
+                    GesturePhase::End => pinch_anchor = None,
+                }
+            };
+            run_pinch(&mut session, GesturePhase::Begin, 1.0);
+            run_pinch(&mut session, GesturePhase::Update, 1.5);
+            run_pinch(&mut session, GesturePhase::Update, 2.0);
+            let after_double = session.state().camera.clone();
+            assert!((after_double.zoom / before_pinch.zoom - 2.0).abs() < 1e-4, "zoom_speed={zoom_speed}");
+            for axis in 0..2 {
+                let doc_after = (anchor_physical[axis] - after_double.translation[axis]) / after_double.zoom;
+                assert!((doc_after - doc_under_anchor[axis]).abs() < 1e-2, "anchor drifted on axis {axis}");
+            }
+            run_pinch(&mut session, GesturePhase::Update, 1.0);
+            run_pinch(&mut session, GesturePhase::End, 1.0);
+            assert!((session.state().camera.zoom / before_pinch.zoom - 1.0).abs() < 1e-4, "zoom_speed={zoom_speed}");
+        }
+    }
+
     fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,
         viewport: [f32; 2], start: [f32; 2]) -> Vec<(crate::owner_state::CanvasTouch, layer_ui::InputReply)> {
         use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputTimestamp, RouterInput, TouchInput};

@@ -12,6 +12,7 @@ use crate::surface_policy::{
     SurfaceEvent, SurfacePointerKind, apply_editable_text_surface, apply_non_text_surface, classify_event_target,
     should_prevent_default,
 };
+use crate::wheel_pinch::{PinchStep, RawWheelPinchEvent, WebWheelPinch, WheelDecision};
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
@@ -166,6 +167,7 @@ struct WebShell {
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
+    wheel_pinch: WebWheelPinch,
     safe_area: Option<[web_sys::HtmlElement; 2]>,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
@@ -251,6 +253,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             services: services.clone(),
             drag: None,
             gesture_rotation: 0.0,
+            wheel_pinch: WebWheelPinch::new(crate::browser::browser_wheel_pinch_decoder()),
             safe_area,
             _listeners: listen(&root, &document, &text),
             text,
@@ -423,6 +426,8 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     });
     on(&window, "blur", |shell, _| {
         let now = now_ns();
+        let ended = shell.wheel_pinch.on_focus_lost();
+        shell.finish_wheel_pinch(ended);
         shell.cancel_active_pen(now);
         shell.input.route(RouterInput::WindowFocus { focused: false, scale: shell.scale as f32, time: InputTimestamp::same(now) });
         shell.sync_router_deadline();
@@ -683,8 +688,12 @@ impl WebShell {
 
     fn gesture(&mut self, event: web_sys::Event) {
         event.prevent_default();
-        let number = |name: &str| js_sys::Reflect::get(&event, &name.into()).ok().and_then(|value| value.as_f64()).unwrap_or(0.0) as f32;
-        let (scale, rotation) = (number("scale"), number("rotation"));
+        let number = |name: &str| js_sys::Reflect::get(&event, &name.into()).ok().and_then(|value| value.as_f64());
+        let (scale, rotation) = (number("scale").unwrap_or(0.0) as f32, number("rotation").unwrap_or(0.0) as f32);
+        let origin_logical = match (number("clientX"), number("clientY")) {
+            (Some(x), Some(y)) => logical_from_client([x, y], self.root_origin()),
+            _ => None,
+        };
         let (phase, gesture_scale, rotation_radians) = match event.type_().as_str() {
             "gesturestart" => {
                 self.gesture_rotation = rotation;
@@ -697,8 +706,10 @@ impl WebShell {
             }
             _ => (GesturePhase::End, None, 0.0),
         };
+        let ended = self.wheel_pinch.on_safari_gesture(phase);
+        self.finish_wheel_pinch(ended);
         self.input.route(RouterInput::Pinch {
-            phase, origin_logical: None, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32, gesture_scale, rotation_radians,
+            phase, origin_logical, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32, gesture_scale, rotation_radians,
         });
     }
 
@@ -717,6 +728,8 @@ impl WebShell {
 
     fn lifecycle(&mut self, state: Lifecycle) {
         if !state.presents() {
+            let ended = self.wheel_pinch.on_focus_lost();
+            self.finish_wheel_pinch(ended);
             self.cancel_active_pen(now_ns());
         }
         self.input.route(RouterInput::Lifecycle { state, scale: self.scale as f32, time: InputTimestamp::same(now_ns()) });
@@ -788,6 +801,10 @@ impl WebShell {
     fn pointer(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::PointerEvent>() else { return };
         let kind = event.type_();
+        if kind != "lostpointercapture" {
+            let ended = self.wheel_pinch.on_pointer(event.ctrl_key(), matches!(kind.as_str(), "pointerdown" | "pointercancel"));
+            self.finish_wheel_pinch(ended);
+        }
         if kind == "pointerdown" {
             let pointer_kind = SurfacePointerKind::from_dom(&event.pointer_type());
             self.pointer_down_kind = pointer_kind;
@@ -866,8 +883,28 @@ impl WebShell {
         self.sync_router_deadline();
     }
 
+    fn next_deadline_ns(&self) -> Option<u64> {
+        match (self.input.router.next_deadline_ns(), self.wheel_pinch.next_deadline_ns()) {
+            (Some(router), Some(pinch)) => Some(router.min(pinch)),
+            (router, pinch) => router.or(pinch),
+        }
+    }
+
+    fn finish_wheel_pinch(&mut self, step: Option<PinchStep>) {
+        if let Some(step) = step {
+            self.input.route(step.into_router_input());
+            self.sync_router_deadline();
+        }
+    }
+
+    fn tick_wheel_pinch(&mut self, now_ns: u64) {
+        if let Some(step) = self.wheel_pinch.tick(now_ns) {
+            self.input.route(step.into_router_input());
+        }
+    }
+
     fn sync_router_deadline(&mut self) {
-        let next = self.input.router.next_deadline_ns();
+        let next = self.next_deadline_ns();
         if next != self.router_deadline_ns {
             self.router_deadline_ns = next;
             self.commands_waker.wake();
@@ -885,13 +922,43 @@ impl WebShell {
     fn wheel(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::WheelEvent>() else { return };
         event.prevent_default();
-        let delta = [event.delta_x() as f32, event.delta_y() as f32];
-        let motion = match event.delta_mode() {
+        let delta_x = event.delta_x();
+        let delta_y = event.delta_y();
+        let delta_mode = event.delta_mode();
+        let Some(position) = self.mouse_logical(event.as_ref()) else { return };
+        let momentum = js_sys::Reflect::get(&event, &"momentum".into()).ok().and_then(|value| value.as_bool());
+        let raw = RawWheelPinchEvent {
+            position_logical: position,
+            delta_x,
+            delta_y,
+            delta_mode,
+            ctrl_key: event.ctrl_key(),
+            shift_key: event.shift_key(),
+            alt_key: event.alt_key(),
+            meta_key: event.meta_key(),
+            buttons: event.buttons(),
+            momentum,
+            scale_factor: self.scale as f32,
+            receipt_ns: now_ns(),
+        };
+        match self.wheel_pinch.on_wheel(raw, self.input.router.has_active_touches()) {
+            WheelDecision::Pinch(steps) => {
+                for step in steps.iter() { self.input.route(step.into_router_input()); }
+                self.sync_router_deadline();
+                return;
+            }
+            WheelDecision::Suppress { ended_pinch } => {
+                self.finish_wheel_pinch(ended_pinch);
+                return;
+            }
+            WheelDecision::Scroll { ended_pinch } => self.finish_wheel_pinch(ended_pinch),
+        }
+        let delta = [delta_x as f32, delta_y as f32];
+        let motion = match delta_mode {
             web_sys::WheelEvent::DOM_DELTA_LINE => ScrollMotion::wheel(delta.map(|lines| (lines * 40.0).round() as i32)),
             web_sys::WheelEvent::DOM_DELTA_PAGE => ScrollMotion::wheel(delta.map(|pages| (pages * 120.0 * 3.0).round() as i32)),
             _ => ScrollMotion::pixels(ScrollSource::Unknown, delta),
         };
-        let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
     }
@@ -919,10 +986,14 @@ impl WebShell {
 
     fn key(&mut self, event: web_sys::Event, pressed: bool) -> bool {
         let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return false };
+        let key = event.key();
+        let code = event.code();
+        let ended = self.wheel_pinch.on_key(&key, &code, pressed, event.ctrl_key());
+        self.finish_wheel_pinch(ended);
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         let converted = DomText::Key {
-            key: &event.key(),
-            code: &event.code(),
+            key: &key,
+            code: &code,
             pressed,
             repeat: event.repeat(),
             composing: event.is_composing() || event.key_code() == 229,
@@ -1131,9 +1202,11 @@ struct ShellCommands {
 impl LoopBody for ShellCommands {
     fn handle(&mut self) -> Handled {
         let state = with_shell(|shell| {
-            shell.input.route(RouterInput::Tick { time_ns: now_ns() });
+            let now = now_ns();
+            shell.tick_wheel_pinch(now);
+            shell.input.route(RouterInput::Tick { time_ns: now });
             let stop = shell.drain_commands();
-            let deadline = shell.input.router.next_deadline_ns();
+            let deadline = shell.next_deadline_ns();
             shell.router_deadline_ns = deadline;
             (stop, deadline)
         });
@@ -1150,8 +1223,10 @@ impl LoopBody for ShellCommands {
 
     fn render(&mut self) -> Option<u64> {
         let deadline = with_shell(|shell| {
-            shell.input.route(RouterInput::Tick { time_ns: now_ns() });
-            let next = shell.input.router.next_deadline_ns();
+            let now = now_ns();
+            shell.tick_wheel_pinch(now);
+            shell.input.route(RouterInput::Tick { time_ns: now });
+            let next = shell.next_deadline_ns();
             shell.router_deadline_ns = next;
             next
         }).flatten();

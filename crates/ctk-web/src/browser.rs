@@ -33,6 +33,22 @@ pub enum KeyboardPlatform {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WheelPinchDecoder {
+    Exp,
+    Additive,
+}
+
+pub(crate) fn wheel_pinch_decoder(facts: &BrowserFacts) -> WheelPinchDecoder {
+    let is_gecko = facts.user_agent.contains("Firefox/")
+        || (facts.user_agent.contains("Gecko/") && !facts.user_agent.contains("like Gecko"));
+    if is_gecko && !facts.is_mobile_os() && classify_keyboard(facts) != KeyboardPlatform::Apple {
+        WheelPinchDecoder::Additive
+    } else {
+        WheelPinchDecoder::Exp
+    }
+}
+
 impl KeyboardPlatform {
     pub(crate) fn primary_modifier(self) -> ctk::PrimaryModifier {
         match self {
@@ -99,6 +115,11 @@ pub(crate) fn browser_form_factor() -> FormFactor {
 #[cfg(target_arch = "wasm32")]
 pub fn browser_keyboard_platform() -> KeyboardPlatform {
     read_browser_facts(classify_keyboard).unwrap_or(KeyboardPlatform::Other)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn browser_wheel_pinch_decoder() -> WheelPinchDecoder {
+    read_browser_facts(wheel_pinch_decoder).unwrap_or(WheelPinchDecoder::Exp)
 }
 
 #[cfg(test)]
@@ -186,5 +207,28 @@ mod tests {
         assert_eq!(held_mouse_buttons(0b101, true), 0b110);
         assert_eq!(held_mouse_buttons(0b1, false), 0b1);
         assert_eq!(held_mouse_buttons(0, true), 0);
+    }
+
+    #[test]
+    fn wheel_pinch_decoder_uses_additive_only_for_firefox_on_windows_and_linux() {
+        const LINUX_FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+        const MAC_FIREFOX: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
+        const ANDROID_FIREFOX: &str = "Mozilla/5.0 (Android 15; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0";
+        const WINDOWS_EDGE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0";
+        let cases = [
+            ("Windows Firefox", facts(WINDOWS_FIREFOX, "Win32", None, 0, 1080.), WheelPinchDecoder::Additive),
+            ("Linux Firefox", facts(LINUX_FIREFOX, "Linux x86_64", None, 0, 1080.), WheelPinchDecoder::Additive),
+            ("macOS Firefox", facts(MAC_FIREFOX, "MacIntel", None, 0, 1117.), WheelPinchDecoder::Exp),
+            ("Android Firefox", facts(ANDROID_FIREFOX, "Linux armv81", None, 5, 412.), WheelPinchDecoder::Exp),
+            ("Windows Chrome", facts(WINDOWS_CHROME, "Win32", Some((false, "Windows")), 0, 1080.), WheelPinchDecoder::Exp),
+            ("Windows Edge", facts(WINDOWS_EDGE, "Win32", Some((false, "Windows")), 0, 1080.), WheelPinchDecoder::Exp),
+            ("Linux Chrome", facts(DESKTOP_CHROME, "Linux x86_64", Some((false, "Linux")), 0, 1080.), WheelPinchDecoder::Exp),
+            ("macOS Chrome", facts(MAC_CHROME, "MacIntel", Some((false, "macOS")), 0, 1117.), WheelPinchDecoder::Exp),
+            ("macOS Safari", facts(MAC_SAFARI, "MacIntel", None, 0, 1117.), WheelPinchDecoder::Exp),
+            ("iPadOS Safari", facts(IPAD_SAFARI, "iPad", None, 5, 820.), WheelPinchDecoder::Exp),
+        ];
+        for (name, facts, expected) in cases {
+            assert_eq!(wheel_pinch_decoder(&facts), expected, "{name}");
+        }
     }
 }
