@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 pub(crate) const DEFAULT_INITIAL_TIME_NS: u64 = 1_000_000_000;
 pub(crate) const DEFAULT_REFRESH_HZ: f64 = 120.0;
@@ -6,6 +7,7 @@ pub(crate) const DEFAULT_REFRESH_HZ: f64 = 120.0;
 pub struct SyntheticClock {
     now_ns: AtomicU64,
     period_ns: AtomicU64,
+    live: Option<(Instant, u64)>,
 }
 
 impl SyntheticClock {
@@ -19,11 +21,20 @@ impl SyntheticClock {
         Self {
             now_ns: AtomicU64::new(initial_ns.max(1)),
             period_ns: AtomicU64::new(period_ns),
+            live: None,
         }
     }
 
+    pub(crate) fn live(mut self) -> Self {
+        self.live = Some((Instant::now(), self.now_ns()));
+        self
+    }
+
     pub fn now_ns(&self) -> u64 {
-        self.now_ns.load(Ordering::Acquire)
+        match self.live {
+            Some((started, initial_ns)) => self.advance_to(initial_ns + started.elapsed().as_nanos() as u64),
+            None => self.now_ns.load(Ordering::Acquire),
+        }
     }
 
     pub fn period_ns(&self) -> u64 {

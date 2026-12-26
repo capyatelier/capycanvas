@@ -455,10 +455,8 @@ impl HeadlessRuntimePlatform {
     pub fn new(
         window: HeadlessWindowConfig,
     ) -> (Box<Self>, mpsc::Receiver<HeadlessShellController>) {
-        let clock = Arc::new(SyntheticClock::new(
-            window.initial_time_ns,
-            window.refresh_hz,
-        ));
+        let clock = SyntheticClock::new(window.initial_time_ns, window.refresh_hz);
+        let clock = Arc::new(if window.live { clock.live() } else { clock });
         let driver = HeadlessPresentationDriver::new(
             clock.clone(),
             window.presentation_mode,

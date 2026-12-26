@@ -17,6 +17,7 @@ pub struct HeadlessWindowConfig {
     pub(crate) surface_format: wgpu::TextureFormat,
     pub(crate) form_factor: ctk_runtime::platform::FormFactor,
     pub(crate) stepped: bool,
+    pub(crate) live: bool,
 }
 
 impl Default for HeadlessWindowConfig {
@@ -32,6 +33,7 @@ impl Default for HeadlessWindowConfig {
             surface_format: wgpu::TextureFormat::Bgra8Unorm,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,
             stepped: false,
+            live: false,
         }
     }
 }
@@ -69,6 +71,11 @@ impl HeadlessWindowConfig {
 
     pub fn with_stepped_loops(mut self) -> Self {
         self.stepped = true;
+        self
+    }
+
+    pub fn with_live_clock(mut self) -> Self {
+        self.live = true;
         self
     }
 

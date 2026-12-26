@@ -2,7 +2,7 @@ use ctk_headless::{HeadlessEvent, InputPhase, KeyEvent, KeyModifiers, MouseButto
 use ctk_runtime::services::{FileChoice, FileHandle};
 use layer_core::{Document, DocumentNames, PortableId};
 use layer_ui::{ControlSurface, Settings, UiAction};
-use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig};
+use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessCanvasHandle};
 use png_frames::{Channels, Picture, PngFrames};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] [--hdr] < requests.jsonl";
+const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] [--hdr] [--live] < requests.jsonl";
 const PATIENCE: Duration = Duration::from_secs(120);
 const OPENING: Duration = Duration::from_secs(30);
 
@@ -69,7 +69,7 @@ enum Input {
 #[serde(rename_all = "snake_case")]
 enum Phase { Hover, Down, Move, Up }
 
-struct Film { app: HeadlessApp, pictures: PngFrames }
+struct Film { app: HeadlessApp, pictures: PngFrames, live: bool }
 
 fn main() {
     let args: Vec<f64> = std::env::args().skip(1).filter_map(|word| word.parse().ok()).collect();
@@ -78,10 +78,12 @@ fn main() {
         [width, height, scale, hz] => ([width as u32, height as u32], scale, hz),
         _ => { eprintln!("{USAGE}"); std::process::exit(2); }
     };
-    let mut config = HeadlessAppConfig::default().with_initial_size(size).with_scale(scale).with_refresh_hz(hz).with_stepped_loops();
-    config.hdr = std::env::args().any(|word| word == "--hdr");
+    let mut config = HeadlessAppConfig::default().with_initial_size(size).with_scale(scale).with_refresh_hz(hz);
+    let [hdr, live] = ["--hdr", "--live"].map(|option| std::env::args().any(|word| word == option));
+    config = if live { config.with_live_clock() } else { config.with_stepped_loops() };
+    config.hdr = hdr;
     let film = match HeadlessApp::launch(config).and_then(|app| app.wait_ready(PATIENCE).map(|_| app)) {
-        Ok(app) => Film { app, pictures: PngFrames::default() },
+        Ok(app) => Film { app, pictures: PngFrames::default(), live },
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
     println!("{}", json!({"ready": true}));
@@ -112,10 +114,10 @@ impl Film {
             Request::Tree => return Ok(self.tree()),
             Request::Shot { file, crop } => {
                 self.app.wait_compiled(PATIENCE)?;
-                self.save(file, crop)?;
+                save(self.app.canvas(), &self.pictures, file, crop)?;
                 self.pictures.finish()?;
             }
-            Request::Play(play) => return self.play(play),
+            Request::Play(play) => return if self.live { self.play_live(play) } else { self.play(play) },
         }
         Ok(json!({"ok": true}))
     }
@@ -189,7 +191,7 @@ impl Film {
             }
             if hold { self.app.wait_compiled(PATIENCE)?; } else { self.reach(start + at); }
             if let Some(directory) = frames.as_ref().filter(|_| frame.is_multiple_of(every)) {
-                self.save(directory.join(format!("{:05}.png", first + count)), crop)?;
+                save(self.app.canvas(), &self.pictures, directory.join(format!("{:05}.png", first + count)), crop)?;
                 count += 1;
             }
         }
@@ -233,11 +235,45 @@ impl Film {
         Ok(())
     }
 
-    fn save(&self, file: PathBuf, crop: Option<[u32; 4]>) -> Result<(), String> {
-        let frame = self.app.canvas().last_frame().ok_or("the canvas has no frame yet")?;
-        let ([width, height], hdr) = (frame.extent, frame.format() == wgpu::TextureFormat::Rgba16Float);
-        let (pixels, channels) = if hdr { (frame.readback(), Channels::RgbaHalf) } else { (frame.readback_bgra8(), Channels::Bgra) };
-        let file = if hdr { file.with_extension("npy") } else { file };
-        self.pictures.push(file, Picture { stride: pixels.len() / height.max(1) as usize, pixels, channels, crop: crop.unwrap_or([0, 0, width, height]) })
+    fn play_live(&self, Play { mut cues, until_s, frames, fps, crop, first, hold }: Play) -> Result<Value, String> {
+        if hold { return Err("a live film can't hold a frame".into()); }
+        if let Some(directory) = &frames { fs::create_dir_all(directory).map_err(|error| error.to_string())?; }
+        cues.sort_by(|a, b| a.at.total_cmp(&b.at));
+        self.app.wait_compiled(PATIENCE)?;
+        let started = Instant::now();
+        let reach = |seconds: f64| {
+            std::thread::sleep(Duration::from_secs_f64(seconds).saturating_sub(started.elapsed()));
+            started.elapsed().as_secs_f64() - seconds
+        };
+        let canvas = self.app.canvas().clone();
+        let record = || {
+            let (pictures, mut late, mut presents) = (PngFrames::default(), 0_f64, Vec::new());
+            for frame in 0..(until_s * f64::from(fps)).round() as usize {
+                late = late.max(reach(frame as f64 / f64::from(fps)));
+                presents.push(canvas.presents());
+                if let Some(directory) = &frames { save(&canvas, &pictures, directory.join(format!("{:05}.png", first + frame)), crop)?; }
+            }
+            pictures.finish()?;
+            Ok::<_, String>((late, presents))
+        };
+        let (late, presents) = std::thread::scope(|scope| {
+            let recorder = scope.spawn(record);
+            for cue in cues {
+                reach(cue.at);
+                self.input(cue.input)?;
+            }
+            recorder.join().map_err(|_| "the recorder stopped")?
+        })?;
+        let seconds = started.elapsed().as_secs_f64();
+        self.app.wait_compiled(PATIENCE)?;
+        Ok(json!({"frames": presents.len(), "seconds": seconds, "late_s": late, "presents": presents}))
     }
+}
+
+fn save(canvas: &HeadlessCanvasHandle, pictures: &PngFrames, file: PathBuf, crop: Option<[u32; 4]>) -> Result<(), String> {
+    let frame = canvas.last_frame().ok_or("the canvas has no frame yet")?;
+    let ([width, height], hdr) = (frame.extent, frame.format() == wgpu::TextureFormat::Rgba16Float);
+    let (pixels, channels) = if hdr { (frame.readback(), Channels::RgbaHalf) } else { (frame.readback_bgra8(), Channels::Bgra) };
+    let file = if hdr { file.with_extension("npy") } else { file };
+    pictures.push(file, Picture { stride: pixels.len() / height.max(1) as usize, pixels, channels, crop: crop.unwrap_or([0, 0, width, height]) })
 }

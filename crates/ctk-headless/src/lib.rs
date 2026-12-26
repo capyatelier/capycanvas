@@ -45,6 +45,15 @@ mod tests {
     }
 
     #[test]
+    fn a_live_clock_runs_with_the_wall_clock_from_its_initial_time() {
+        let clock = SyntheticClock::new(1_000_000_000, 60.0).live();
+        let started = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = clock.now_ns();
+        assert!((1_020_000_000..=1_000_000_000 + started.elapsed().as_nanos() as u64 + 1_000_000).contains(&now), "{now}");
+    }
+
+    #[test]
     fn presentation_driver_handles_auto_and_manual_modes() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

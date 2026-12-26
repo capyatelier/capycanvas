@@ -89,6 +89,11 @@ impl HeadlessAppConfig {
         self
     }
 
+    pub fn with_live_clock(mut self) -> Self {
+        self.window = self.window.with_live_clock();
+        self
+    }
+
     pub fn with_presentation_mode(mut self, mode: PresentationMode) -> Self {
         self.window = self.window.with_presentation_mode(mode);
         self

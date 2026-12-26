@@ -178,8 +178,15 @@ cargo run --locked --release -p layer-ui-driver --bin capy-film -- 972 594 2 < r
 The arguments are the logical window size, the scale and an optional refresh
 rate. Add `--hdr` to film as on an HDR screen: a 16-bit or 32-bit float drawing
 is then saved as half-float NumPy `.npy` pictures of the same name, in extended
-sRGB with 1.0 as plain white, so light brighter than white is kept. Each input
-line is one JSON request, and each gets one JSON line back, with
+sRGB with 1.0 as plain white, so light brighter than white is kept.
+
+Add `--live` to run the app in real time instead, on its own threads. `play` then
+sends each cue at its time and saves what the canvas shows at each frame's time,
+as a screen recorder does, so a frame the app didn't finish in time repeats the
+one before. Its answer lists in `presents` how many pictures the canvas had shown by
+each frame, and in `late_s` the longest a frame was saved after its time.
+
+Each input line is one JSON request, and each gets one JSON line back, with
 an `error` when the app refuses it:
 
 | `do` | What it does |
