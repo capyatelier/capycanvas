@@ -119,3 +119,50 @@ fn a_photoshop_import_keeps_its_original_pictures_under_their_ids() {
     let kept = read(&write_v12(2, &[old], true).unwrap());
     assert_eq!(pixels(&kept[0].0["sample 1"]), ([4, 2], gray, SampleDepth::U8, vec![0, 255, 255, 0, 0, 128, 128, 0]));
 }
+
+#[test]
+fn procreate_drops_originals_before_brushes_when_job_memory_is_tight() {
+    let cancel = AtomicBool::new(false);
+    let mk_tip = |seed: u8| {
+        let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let px: Vec<u8> = (0..64 * 64).map(|_| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17; s as u8
+        }).collect();
+        lossless_png([64, 64], SourceChannels::Gray, SampleDepth::U8, &px).unwrap()
+    };
+    let (t1, t2, t3) = (mk_tip(11), mk_tip(73), mk_tip(199));
+    let b1 = build_procreate_archive(|b| vec![("name", b.string("One"))], 100_000);
+    let b2 = build_procreate_archive(|b| vec![("name", b.string("Two"))], 100_000);
+    let b3 = build_procreate_archive(|b| vec![("name", b.string("Three"))], 100_000);
+    let plist = b"<plist><dict><key>name</key><string>Originals First</string><key>brushes</key><array>\
+        <string>a</string><string>b</string><string>c</string>\
+        </array></dict></plist>";
+    let archive = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("a/Brush.archive", &b1, 0, b1.len() as u64),
+        ("a/Shape.png", &t1, 0, t1.len() as u64),
+        ("b/Brush.archive", &b2, 0, b2.len() as u64),
+        ("b/Shape.png", &t2, 0, t2.len() as u64),
+        ("c/Brush.archive", &b3, 0, b3.len() as u64),
+        ("c/Shape.png", &t3, 0, t3.len() as u64),
+    ]);
+
+    let mut full = BrushJobBudget::for_process();
+    let full_read = read_procreate(&mut Cursor::new(&archive), "orig.brushset", &mut full, &cancel).unwrap();
+    let full_originals = originals(&full_read);
+    assert_eq!(full_originals.len(), 3);
+    assert!(full_originals.iter().all(|(imgs, miss)| imgs.contains_key("shape") && miss.is_empty()));
+
+    let mut tight = BrushJobBudget::for_process().with_max_bytes(full.used_bytes - 1);
+    let tight_read = read_procreate(&mut Cursor::new(&archive), "orig.brushset", &mut tight, &cancel).unwrap();
+    let names: Vec<&str> = tight_read.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["One", "Two", "Three"]);
+    assert!(tight_read.notes.is_empty(), "dropping originals emits no notice: {:?}", tight_read.notes);
+    let kept = originals(&tight_read);
+    assert_eq!(kept[0].0.keys().collect::<Vec<_>>(), ["shape"]);
+    assert!(kept[0].1.is_empty());
+    assert_eq!(kept[1].0.keys().collect::<Vec<_>>(), ["shape"]);
+    assert!(kept[1].1.is_empty());
+    assert!(kept[2].0.is_empty());
+    assert_eq!(kept[2].1, ["shape"]);
+}

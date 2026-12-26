@@ -2896,3 +2896,138 @@ fn a_blotty_pen_remembered_in_the_ink_set_restores_in_the_pen_set_or_where_the_p
     reopened.restore_editing(restored).unwrap();
     assert_eq!(reopened.state.brush.preset, blotty);
 }
+
+#[test]
+fn fit_library_pictures_reimports_same_set_and_drops_originals_before_working_pictures() {
+    use crate::brush_pack::{BrushPack, PackedBrush, fit_library_pictures};
+    use crate::paper_library::{BrushAssetCapacity, sha256_hex};
+    use layer_core::recipe::{Original, PictureUse, Source};
+    use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
+    use std::collections::{BTreeMap, HashSet};
+
+    let make_png = |fill: u8| {
+        let png = encode_tip_png(16, 16, &[fill; 256]).unwrap();
+        (sha256_hex(&png), png)
+    };
+    let (tip_a, tip_a_png) = make_png(10);
+    let (tip_b, tip_b_png) = make_png(20);
+    let (orig_a, orig_a_png) = make_png(30);
+    let (orig_b, orig_b_png) = make_png(40);
+    let make_brush = |name: &str, tip_fill: u8, tip_hash: &str, orig_hash: &str| {
+        let mut snap = tools::defaults(DefaultBrushPreset::Paintbrush);
+        let tip_id = tip_asset_id(&tip_identity(16, 16, &[tip_fill; 256]));
+        snap.tip = layer_core::BrushTip::Masks {
+            assets: [layer_core::AssetId::from(tip_id.as_str())].into(),
+            order: layer_core::BrushTipOrder::Repeat,
+        };
+        let mut recipe = layer_core::recipe::from_snapshot(
+            &snap,
+            &PortableId::random().to_string(),
+            name,
+            layer_core::recipe::Tool::Brush,
+            &|_| tip_hash.to_owned(),
+        ).recipe;
+        recipe.source = Some(Source {
+            app: "procreate".into(),
+            importer: "1".into(),
+            original: Original {
+                values: Default::default(),
+                images: vec![["shape".into(), orig_hash.into()]],
+                missing: Vec::new(),
+            },
+            second: None,
+        });
+        PackedBrush::try_from(&recipe).unwrap()
+    };
+
+    let base_pack = BrushPack {
+        name: Some("Pair".into()),
+        sets: Vec::new(),
+        brushes: vec![
+            make_brush("Alpha", 10, &tip_a, &orig_a),
+            make_brush("Beta", 20, &tip_b, &orig_b),
+        ],
+        library: None,
+    };
+    let base_pictures = BTreeMap::from([
+        (tip_a.clone(), tip_a_png.clone()),
+        (tip_b.clone(), tip_b_png.clone()),
+        (orig_a.clone(), orig_a_png.clone()),
+        (orig_b.clone(), orig_b_png.clone()),
+    ]);
+
+    let all_existing: HashSet<String> = base_pictures.keys().cloned().collect();
+    let full_cap = BrushAssetCapacity { used_entries: 100, max_entries: 100, used_bytes: 1000, max_bytes: 1000 };
+    let mut packs = vec![base_pack.clone()];
+    let mut pictures = base_pictures.clone();
+    assert_eq!(fit_library_pictures(&mut packs, &mut pictures, full_cap, &all_existing), Ok((0, 0)));
+    assert_eq!(pictures.len(), 4);
+
+    let working_bytes = (tip_a_png.len() + tip_b_png.len()) as u64;
+    let entry_cap = BrushAssetCapacity { used_entries: 97, max_entries: 100, used_bytes: 0, max_bytes: 1 << 20 };
+    let mut packs = vec![base_pack.clone()];
+    let mut pictures = base_pictures.clone();
+    let (entries, bytes) = fit_library_pictures(&mut packs, &mut pictures, entry_cap, &HashSet::new()).unwrap();
+    assert_eq!((entries, bytes), (3, working_bytes + orig_a_png.len() as u64));
+    assert!(pictures.contains_key(&tip_a) && pictures.contains_key(&tip_b) && pictures.contains_key(&orig_a));
+    assert!(!pictures.contains_key(&orig_b));
+    let alpha_src = packs[0].brushes[0].recipe.read("").unwrap().source.unwrap().original;
+    let beta_src = packs[0].brushes[1].recipe.read("").unwrap().source.unwrap().original;
+    assert_eq!(alpha_src.images, vec![["shape".to_owned(), orig_a.clone()]]);
+    assert!(alpha_src.missing.is_empty());
+    assert!(beta_src.images.is_empty());
+    assert_eq!(beta_src.missing, vec!["shape".to_owned()]);
+    assert!(!packs[0].brushes[1].recipe.pictures().iter().any(|(u, _)| *u == PictureUse::Original));
+
+    let exact_working_cap = BrushAssetCapacity { used_entries: 0, max_entries: 100, used_bytes: 0, max_bytes: working_bytes };
+    let mut packs = vec![base_pack.clone()];
+    let mut pictures = base_pictures.clone();
+    assert_eq!(fit_library_pictures(&mut packs, &mut pictures, exact_working_cap, &HashSet::new()), Ok((2, working_bytes)));
+    assert_eq!(pictures.len(), 2);
+    for brush in &packs[0].brushes {
+        let src = brush.recipe.read("").unwrap().source.unwrap().original;
+        assert!(src.images.is_empty());
+        assert_eq!(src.missing, vec!["shape".to_owned()]);
+    }
+
+    let too_small_cap = BrushAssetCapacity { used_entries: 0, max_entries: 1, used_bytes: 0, max_bytes: 1 << 20 };
+    let mut packs = vec![base_pack];
+    let mut pictures = base_pictures;
+    assert_eq!(fit_library_pictures(&mut packs, &mut pictures, too_small_cap, &HashSet::new()), Err((2, working_bytes)));
+}
+
+#[test]
+fn importing_large_pack_preserves_order_and_deduplicates_names_once_per_set() {
+    use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
+    use crate::{BrushLibraryAction, ResolvedLibrary};
+
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+    manifest.name = Some("Big Import".into());
+    for i in 0..1025usize {
+        let name = if i < 10 { "Duplicate".to_owned() } else { format!("Brush {:04}", i - 10) };
+        manifest.brushes.push(PackBrush {
+            uid: PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name,
+            set: None,
+            settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
+        });
+    }
+    let pack = manifest.into_pack().unwrap();
+    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+        files: vec![ImportPackFilePlan { source_name: "big.capybrushes".into(), pack, notes: Vec::new() }],
+        skipped: Vec::new(),
+    }).unwrap();
+
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let imported_set = resolved.all_sets().iter().copied().find(|k| k.is_own()).expect("own set");
+    let names: Vec<String> = resolved.brushes_of(imported_set).iter().filter_map(|&id| s.tools.label(id, &loc).map(|n| n.to_string())).collect();
+    assert_eq!(names.len(), 1025);
+    let expected_dups: Vec<String> = std::iter::once("Duplicate".to_owned()).chain((2..=10).map(|n| format!("Duplicate {n}"))).collect();
+    assert_eq!(&names[..10], expected_dups.as_slice());
+    assert_eq!(names[10], "Brush 0000");
+    assert_eq!(names[1024], "Brush 1014");
+}

@@ -783,11 +783,15 @@ impl BrushPack {
         serde_json::to_vec(&manifest).map_err(|error| error.to_string())
     }
 
-    pub fn pictures(&self) -> BTreeMap<String, BrushAssetKind> {
+    fn picture_uses(&self) -> impl Iterator<Item = (PictureUse, String)> + '_ {
         let mut found = BTreeSet::new();
         for changed in self.library.iter().flat_map(|library| library.brushes.values()) { collect_assets(changed.changes.images(), &mut found); }
-        let painted = self.brushes.iter().flat_map(|brush| brush.recipe.pictures()).map(|(used, name)| (name, if used == PictureUse::Texture { BrushAssetKind::Texture } else { BrushAssetKind::Tip }));
-        painted.chain(found.into_iter().map(|(kind, name)| (name, kind))).collect()
+        let painted = self.brushes.iter().flat_map(|brush| brush.recipe.pictures());
+        painted.chain(found.into_iter().map(|(kind, name)| (if kind == BrushAssetKind::Texture { PictureUse::Texture } else { PictureUse::Tip }, name)))
+    }
+
+    pub fn pictures(&self) -> BTreeMap<String, BrushAssetKind> {
+        self.picture_uses().map(|(used, name)| (name, if used == PictureUse::Texture { BrushAssetKind::Texture } else { BrushAssetKind::Tip })).collect()
     }
 
     pub fn rename_pictures(&mut self, names: &BTreeMap<String, String>) -> Result<(), String> {
@@ -1098,18 +1102,96 @@ fn unique_name_in_taken(base: &str, taken: &HashSet<String>) -> String {
     root
 }
 
-fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, origin: Option<ToolGroup>, uid: PortableId, l: &Localizer) -> Result<SetKey, String> {
+pub fn fit_library_pictures(
+    packs: &mut [BrushPack],
+    pictures: &mut BTreeMap<String, Vec<u8>>,
+    capacity: BrushAssetCapacity,
+    existing: &HashSet<String>,
+) -> Result<(usize, u64), (usize, u64)> {
+    let mut working = HashSet::new();
+    let mut originals_order = Vec::new();
+    let mut seen_originals = HashSet::new();
+    for (used, name) in packs.iter().flat_map(BrushPack::picture_uses) {
+        if used == PictureUse::Original {
+            if seen_originals.insert(name.clone()) { originals_order.push(name); }
+        } else {
+            working.insert(name);
+        }
+    }
+    let (mut needed_entries, mut needed_bytes) = (0usize, 0u64);
+    for (name, png) in pictures.iter() {
+        if working.contains(name) && !existing.contains(name) {
+            needed_entries += 1;
+            needed_bytes = needed_bytes.saturating_add(png.len() as u64);
+        }
+    }
+    if !capacity.fits(needed_entries, needed_bytes) {
+        return Err((needed_entries, needed_bytes));
+    }
+    let mut rem_entries = capacity.remaining_entries().saturating_sub(needed_entries);
+    let mut rem_bytes = capacity.remaining_bytes().saturating_sub(needed_bytes);
+    let mut dropped = HashSet::new();
+    for name in originals_order {
+        if working.contains(&name) || existing.contains(&name) { continue; }
+        let Some(png) = pictures.get(&name) else { continue };
+        let len = png.len() as u64;
+        if rem_entries >= 1 && rem_bytes >= len {
+            rem_entries -= 1;
+            rem_bytes -= len;
+            needed_entries += 1;
+            needed_bytes = needed_bytes.saturating_add(len);
+        } else {
+            dropped.insert(name);
+        }
+    }
+    pictures.retain(|name, _| !dropped.contains(name) && (working.contains(name) || seen_originals.contains(name)));
+    if !dropped.is_empty() {
+        for pack in packs.iter_mut() {
+            for brush in &mut pack.brushes {
+                let Some(mut recipe) = brush.recipe.read(&brush.name) else { continue };
+                let Some(source) = &mut recipe.source else { continue };
+                let mut changed = false;
+                for told in std::iter::once(&mut source.original).chain(source.second.as_mut()) {
+                    let before = told.images.len();
+                    told.images.retain(|[id, name]| {
+                        if dropped.contains(name) {
+                            if !told.missing.contains(id) && told.missing.len() < layer_core::recipe::table::SOURCE_IMAGES {
+                                told.missing.push(id.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    changed |= told.images.len() != before;
+                }
+                if changed && let Ok(saved) = SavedRecipe::try_from(&recipe) {
+                    brush.recipe = saved;
+                }
+            }
+        }
+    }
+    Ok((needed_entries, needed_bytes))
+}
+
+fn allocate_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, origin: Option<ToolGroup>, uid: PortableId, taken: &mut HashSet<String>) -> Result<SetKey, String> {
     let tool = library_tool(tool);
-    let resolved = ResolvedLibrary::of(tools);
-    let taken: HashSet<String> = resolved.all_sets().iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect();
+    let name = unique_name_in_taken(desired, taken);
+    taken.insert(name.trim().to_lowercase());
     let id = tools.alloc_set_id()?;
     let key = SetKey::Own(id);
-    tools.sets.insert(id, OwnSet { id, tool, name: unique_name_in_taken(desired, &taken), origin, uid: Some(uid), generation: 1 });
+    tools.sets.insert(id, OwnSet { id, tool, name, origin, uid: Some(uid), generation: 1 });
     if !tools.set_order.is_empty() {
         tools.set_order.push(key);
     }
     tools.members.insert(key, Vec::new());
     Ok(key)
+}
+
+fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, origin: Option<ToolGroup>, uid: PortableId, l: &Localizer) -> Result<SetKey, String> {
+    let resolved = ResolvedLibrary::of(tools);
+    let mut taken: HashSet<String> = resolved.all_sets().iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect();
+    allocate_own_set(tools, tool, desired, origin, uid, &mut taken)
 }
 
 pub(crate) struct ImportPackResult { pub created_sets: Vec<SetKey>, pub created_brushes: Vec<u32>, pub target_sets: Vec<SetKey> }
@@ -1120,6 +1202,8 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
     check_packs(tools, plans.iter().map(|plan| &plan.pack), l)?;
     let (mut created_sets, mut created_brushes, mut target_sets) = (Vec::new(), Vec::new(), Vec::new());
     let default_set_name = l.text(MessageId::BRUSH_LIBRARY_NEW_SET);
+    let mut taken_sets: Option<HashSet<String>> = None;
+    let mut taken_by_set: HashMap<SetKey, HashSet<String>> = HashMap::new();
     for ImportPackFilePlan { source_name, pack, .. } in plans {
         let own_name = |name: &str| Some(name.trim()).filter(|name| !name.is_empty()).map(str::to_owned);
         let first = pack.sets.first();
@@ -1130,9 +1214,14 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
             let place = brush.set.filter(|_| pack.sets.len() > 1);
             let dest_set = if let Some(&set) = set_map.get(&place) { set } else {
                 let (tool, name, origin) = place.and_then(|index| pack.sets.get(index)).map_or_else(|| file_set.clone(), |set| (set.tool, set.name.clone(), set.origin));
-                let set = allocate_unique_own_set(tools, tool, &name, origin, PortableId::random(), l)?;
+                let taken = taken_sets.get_or_insert_with(|| {
+                    let resolved = ResolvedLibrary::of(tools);
+                    resolved.all_sets().iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect()
+                });
+                let set = allocate_own_set(tools, tool, &name, origin, PortableId::random(), taken)?;
                 set_map.insert(place, set);
                 created_sets.push(set);
+                target_sets.push(set);
                 set
             };
             let mut meta = brush.meta.clone();
@@ -1140,15 +1229,13 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
             if meta.pack.is_none() { meta.pack.clone_from(&pack.name); }
             if meta.maker.is_none() { meta.maker = brush.recipe.read("").and_then(|recipe| Some(recipe.info.get("author")?.as_str()?.to_owned())); }
             (meta.source_file, meta.source_uid) = (Some(source_name.clone()), brush.recipe.id());
-            let resolved = ResolvedLibrary::of(tools);
-            let taken: HashSet<String> = resolved.brushes_of(dest_set).iter().filter_map(|&id| tools.label(id, l)).map(|s| s.trim().to_lowercase()).collect();
+            let taken = taken_by_set.entry(dest_set).or_default();
+            let name = unique_name_in_taken(&brush.name, taken);
+            taken.insert(name.trim().to_lowercase());
             let id = tools.alloc_brush_id()?;
-            tools.brushes.insert(id, brush.own(unique_name_in_taken(&brush.name, &taken), PortableId::random(), meta, l)?);
-            let mut members = resolved.brushes_of(dest_set).to_vec();
-            members.push(id);
-            tools.members.insert(dest_set, members);
+            tools.brushes.insert(id, brush.own(name, PortableId::random(), meta, l)?);
+            tools.members.entry(dest_set).or_default().push(id);
             created_brushes.push(id);
-            if !target_sets.contains(&dest_set) { target_sets.push(dest_set); }
         }
     }
     if created_brushes.is_empty() { return Err("Choose at least one brush to import".into()); }

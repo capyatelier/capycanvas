@@ -76,10 +76,16 @@ fn scan_brush_assets(directory: &Path) -> Result<(HashSet<BrushAssetKey>, u64), 
     Ok((existing, bytes))
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub fn brush_asset_capacity(directory: &Path) -> Result<BrushAssetCapacity, String> {
+pub fn brush_asset_inventory(directory: &Path) -> Result<(BrushAssetCapacity, HashSet<String>), String> {
     let (_g, _l) = (LIBRARY.lock().map_err(|_| "Paper library is unavailable")?, lock_brush_assets(directory)?);
     let (existing, used_bytes) = scan_brush_assets(directory)?;
-    Ok(BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES })
+    let capacity = BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES };
+    let ids = existing.into_iter().filter_map(|(kind, id)| kind.is_none().then_some(id)).collect();
+    Ok((capacity, ids))
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn brush_asset_capacity(directory: &Path) -> Result<BrushAssetCapacity, String> {
+    brush_asset_inventory(directory).map(|(capacity, _)| capacity)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn admit_brush_assets(directory: &Path, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
@@ -326,6 +332,9 @@ impl PaperStore {
     pub async fn list_both(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
         (list(&self.directory).map(PaperResult::Entries), list_tips(&self.directory).map(PaperResult::TipEntries))
     }
+    pub async fn brush_asset_inventory(&self) -> Result<(BrushAssetCapacity, HashSet<String>), String> {
+        brush_asset_inventory(&self.directory)
+    }
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         brush_asset_capacity(&self.directory)
     }
@@ -360,6 +369,9 @@ impl PaperStore {
     pub async fn list_both(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
         (browser::list_store(browser::PAPERS, false).await.map(PaperResult::Entries),
          browser::list_store(browser::TIPS, true).await.map(PaperResult::TipEntries))
+    }
+    pub async fn brush_asset_inventory(&self) -> Result<(BrushAssetCapacity, HashSet<String>), String> {
+        browser::brush_asset_inventory().await
     }
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         browser::brush_asset_capacity().await
@@ -767,12 +779,18 @@ mod browser {
         Ok(state.take())
     }
 
-    pub(super) async fn brush_asset_capacity() -> Result<BrushAssetCapacity, String> {
+    pub(super) async fn brush_asset_inventory() -> Result<(BrushAssetCapacity, HashSet<String>), String> {
         let (existing, used_bytes) = match open_existing().await? {
             Some(db) => { let r = scan_brush_assets_in(&db).await; db.close(); r? }
             None => (HashSet::new(), 0),
         };
-        Ok(BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES })
+        let capacity = BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES };
+        let ids = existing.into_iter().filter_map(|(kind, id)| kind.is_none().then_some(id)).collect();
+        Ok((capacity, ids))
+    }
+
+    pub(super) async fn brush_asset_capacity() -> Result<BrushAssetCapacity, String> {
+        brush_asset_inventory().await.map(|(capacity, _)| capacity)
     }
 
     pub(super) async fn admit_brush_assets(pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
@@ -1289,10 +1307,13 @@ mod tests {
 
         assert!(list_tips(&directory).unwrap().is_empty());
         assert!(list(&directory).unwrap().is_empty());
-        let cap = brush_asset_capacity(&directory).unwrap();
+        let (cap, ids) = brush_asset_inventory(&directory).unwrap();
         assert_eq!(cap.used_entries, 3);
         assert_eq!(cap.max_entries, layer_ui::paper_library::BRUSH_ASSET_ENTRIES);
         assert!(cap.used_bytes >= (tip_a_png.len() + tex_png.len()) as u64);
+        assert_eq!(ids, HashSet::from([tip_a_id.clone(), tip_b_id.clone(), tex_id.clone()]));
+        admit_brush_assets(&directory, &BTreeMap::from([(tip_a_id.clone(), tip_a_png.clone())])).unwrap();
+        assert_eq!(brush_asset_capacity(&directory).unwrap().used_entries, 3);
 
         let (w, h, decoded) = load_tip(&directory, &tip_a_id).unwrap();
         assert_eq!((w, h), (16, 16));

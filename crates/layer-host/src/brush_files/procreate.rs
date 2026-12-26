@@ -28,9 +28,8 @@ use layer_core::{
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, MAX_BRUSH_JOB_BRUSHES, PackBrush,
-    PackSet, PackedBrush, PortableSetRef,
+    PackSet, PortableSetRef,
 };
-use layer_ui::paper_library::sha256_hex;
 use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, SavedBrushTexture, SavedBrushTip, Tool};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashSet};
@@ -655,7 +654,6 @@ impl ProcreateNotes {
 struct ReadBrush {
     brush: PackBrush,
     original: Original,
-    pictures: Vec<Vec<u8>>,
 }
 
 fn read_values<R: Read + Seek>(zip: &LooseZip, input: &mut R, prefix: &str, budget: &mut BrushJobBudget) -> Result<Values, BrushEntryError> {
@@ -679,21 +677,20 @@ fn read_brush<R: Read + Seek>(
     let number = |key: &str| number_in(&values, key);
     let switched_on = |key: &str| matches!(number(key), Some(v) if v >= 0.5);
     let text = |key: &str| text_in(&values, key);
-    let (mut images, mut pictures, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut images, mut missing) = (Vec::new(), Vec::new());
     let mut embedded = |id: &str, own: &str, bundled: Option<&str>, invert: bool, budget: &mut BrushJobBudget| -> Result<_, BrushEntryError> {
         let named = bundled.map_or(vec![own], |path| vec![path, path.rsplit('/').next().unwrap_or(path)]);
         let Some(name) = named.into_iter().find(|name| zip.entry_index(&format!("{prefix}{name}")).is_some()) else {
             missing.extend(bundled.map(str::to_owned));
             return Ok(None);
         };
-        let bytes = match read_zip_image(zip, input, &format!("{prefix}{name}"), budget) {
+        let path = format!("{prefix}{name}");
+        let bytes = match read_zip_image(zip, input, &path, budget) {
             Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
             read => read.ok().flatten(),
         };
-        let decoded = bytes.and_then(|bytes| Some((decode_procreate_gray(&bytes, invert, cancelled)?, bytes))).map(|(decoded, bytes)| {
-            images.push([id.to_owned(), sha256_hex(&bytes)]);
-            pictures.push(bytes);
-            decoded
+        let decoded = bytes.and_then(|bytes| decode_procreate_gray(&bytes, invert, cancelled)).inspect(|_| {
+            images.push([id.to_owned(), path]);
         });
         if decoded.is_none() { missing.push(name.to_owned()); }
         Ok(Some(decoded))
@@ -1128,7 +1125,7 @@ fn read_brush<R: Read + Seek>(
         ..imported_brush(name, settings, tip)
     };
     brush.validate_authored().map_err(|_| BrushEntryError::Damaged)?;
-    Ok(ReadBrush { brush, original: Original { values, images, missing }, pictures })
+    Ok(ReadBrush { brush, original: Original { values, images, missing } })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1144,7 +1141,7 @@ fn import_brush_in<R: Read + Seek>(
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
     flags: &mut ProcreateNotes,
-) -> Result<PackBrush, BrushEntryError> {
+) -> Result<(PackBrush, Recipe), BrushEntryError> {
     let mut read = |prefix: &str, flags: &mut ProcreateNotes| {
         let values = read_values(zip, input, prefix, budget)?;
         read_brush(values, zip, input, prefix, pack_name, source_name, assets, budget, cancelled, flags)
@@ -1165,9 +1162,7 @@ fn import_brush_in<R: Read + Seek>(
         }
         Some(Err(err)) => return Err(err),
     };
-    let (brush, recipe) = joined(main, second, assets, picture_names, imported, budget, flags)?;
-    imported.pack.brushes.push(PackedBrush::try_from(&recipe).map_err(|_| BrushEntryError::Damaged)?);
-    Ok(brush)
+    joined(main, second, assets, picture_names, imported, budget, flags)
 }
 
 fn joined(
@@ -1181,7 +1176,6 @@ fn joined(
 ) -> Result<(PackBrush, Recipe), BrushEntryError> {
     let mut recipe = imported.convert(&mut main.brush, assets, picture_names, budget)?;
     recipe.info.extend(text_in(&main.original.values, "authorName").map(|author| ("author".to_owned(), author.into())));
-    let mut originals = main.pictures;
     let second = second.map(|mut second| -> Result<_, BrushEntryError> {
         match join_in(&main.original.values) {
             Ok(join) => {
@@ -1196,10 +1190,8 @@ fn joined(
             }
             Err(join) => flags.pairs.push(BrushImportNote::SecondBrushUnknownJoin { brush: main.brush.name.clone(), join }),
         }
-        originals.append(&mut second.pictures);
         Ok(second.original)
     }).transpose()?;
-    for picture in originals { imported.add_picture(picture); }
     recipe.source = source("procreate", main.original, second);
     Ok((main.brush, recipe))
 }
@@ -1228,7 +1220,7 @@ pub fn read_procreate<R: Read + Seek>(
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
     let mut picture_names = PictureNames::new();
-    let mut imported = ReadBrushes::default();
+    let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut flags = ProcreateNotes::default();
 
     let set_plist = read_zip_member(&zip, input, "brushset.plist", MAX_SET_PLIST_BYTES, budget).map_err(BrushEntryError::from)?;
@@ -1281,9 +1273,10 @@ pub fn read_procreate<R: Read + Seek>(
                 cancelled,
                 &mut entry_flags,
             ) {
-                Ok(brush) => {
+                Ok((brush, recipe)) => {
                     budget.charge_brushes(1)?;
                     flags.merge(&entry_flags);
+                    recipes.push(recipe);
                     manifest.brushes.push(PackBrush { set: set_ref, ..brush });
                 }
                 Err(BrushEntryError::MemoryBudget) => {
@@ -1306,12 +1299,18 @@ pub fn read_procreate<R: Read + Seek>(
         }
     } else if zip.entry_index("Brush.archive").is_some() {
         manifest.name = Some(stem.chars().take(SET_NAME_LIMIT).collect());
-        let brush = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut picture_names, &mut imported, budget, cancelled, &mut flags)?;
+        let (brush, recipe) = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut picture_names, &mut imported, budget, cancelled, &mut flags)?;
         budget.charge_brushes(1)?;
+        recipes.push(recipe);
         manifest.brushes.push(brush);
     } else {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
+
+    imported.add_with_originals(recipes, &mut manifest, budget, |path| {
+        let idx = zip.entry_index(path)?;
+        Some((zip.read_entry(input, idx, MAX_IMAGE_BYTES).ok()?, true))
+    });
 
     if manifest.brushes.is_empty() {
         if flags.unsupported_versions > 0 && flags.damaged_brushes == 0 {

@@ -116,17 +116,24 @@ impl ReadBrushes {
     ) {
         let mut known = HashMap::new();
         for (mut recipe, brush) in recipes.into_iter().zip(std::mem::take(&mut manifest.brushes)) {
-            if let Some(Source { original: told, .. }) = &mut recipe.source {
-                for [id, _] in std::mem::take(&mut told.images) {
-                    let (kept, whole) = known.entry(id.clone()).or_insert_with(|| {
-                        let found = original(&id).filter(|(png, _)| png.len() <= PICTURE_BYTES && budget.charge_assets(1, png.len() as u64).is_ok());
-                        found.map_or((None, false), |(png, whole)| (Some(self.add_picture(png)), whole))
-                    });
-                    let kept = kept.clone().filter(|_| told.images.len() < SOURCE_IMAGES);
-                    if kept.is_none() || !*whole { told.missing.push(id.clone()); }
-                    told.images.extend(kept.map(|name| [id, name]));
+            if let Some(Source { original: main, second, .. }) = &mut recipe.source {
+                for told in std::iter::once(main).chain(second.as_mut()) {
+                    for [id, lookup] in std::mem::take(&mut told.images) {
+                        let key = if lookup.is_empty() { id.clone() } else { lookup };
+                        let (kept, whole) = known.entry(key.clone()).or_insert_with(|| {
+                            let found = original(&key).filter(|(png, _)| {
+                                png.len() <= PICTURE_BYTES
+                                    && (self.pictures.contains_key(&sha256_hex(png))
+                                        || budget.charge_assets(1, png.len() as u64).is_ok())
+                            });
+                            found.map_or((None, false), |(png, whole)| (Some(self.add_picture(png)), whole))
+                        });
+                        let kept = kept.clone().filter(|_| told.images.len() < SOURCE_IMAGES);
+                        if kept.is_none() || !*whole { told.missing.push(id.clone()); }
+                        told.images.extend(kept.map(|name| [id, name]));
+                    }
+                    told.missing.truncate(SOURCE_IMAGES);
                 }
-                told.missing.truncate(SOURCE_IMAGES);
             }
             if self.add_brush(&recipe) { manifest.brushes.push(brush); }
         }

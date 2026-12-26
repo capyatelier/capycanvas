@@ -66,7 +66,7 @@ enum ResultKind {
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
     BrushPicked { choice: Result<FileChoice, ServiceError> },
-    BrushBackupStaged { mixed_other_files: bool, capacity: BrushAssetCapacity, source_name: String, read: Box<ReadBrushes> },
+    BrushBackupStaged { mixed_other_files: bool, capacity: BrushAssetCapacity, asset_count: usize, asset_bytes: u64, source_name: String, read: Box<ReadBrushes> },
     BrushPackImported(Result<(Vec<ImportPackFilePlan>, Vec<ImportPackSkipped>), String>),
     BrushAssetsAdmitted(Result<BrushLibraryAction, String>),
     BrushExportReady { name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, result: Result<Vec<u8>, String> },
@@ -626,12 +626,20 @@ impl HostRequests {
         let (services, control) = (self.services.clone(), self.running.get(&id).cloned().unwrap_or_default());
         self.submit_async(id, move || async move {
             let default_cap = BrushAssetCapacity { used_entries: 0, max_entries: BRUSH_ASSET_ENTRIES, used_bytes: 0, max_bytes: BRUSH_ASSET_BYTES };
-            let capacity = match services.paper_store().ok().flatten() { Some(s) => s.brush_asset_capacity().await.unwrap_or(default_cap), None => default_cap };
+            let (capacity, existing) = match services.paper_store().ok().flatten() {
+                Some(s) => s.brush_asset_inventory().await.unwrap_or_else(|_| (default_cap, HashSet::new())),
+                None => (default_cap, HashSet::new()),
+            };
             let mut budget = BrushJobBudget::for_process();
             let mut results = stage_brush_handles(files, document_ppi, &mut budget, control.cancellation_flag()).await;
             if results.len() == 1 && matches!(&results[0].1, Ok(read) if read.pack.library.is_some()) {
-                let (source_name, Ok(read)) = results.pop().unwrap() else { unreachable!() };
-                return ResultKind::BrushBackupStaged { mixed_other_files, capacity, source_name, read: Box::new(read) };
+                let (source_name, Ok(mut read)) = results.pop().unwrap() else { unreachable!() };
+                let (asset_count, asset_bytes) = match layer_ui::brush_pack::fit_library_pictures(
+                    std::slice::from_mut(&mut read.pack), &mut read.pictures, capacity, &existing,
+                ) {
+                    Ok(needed) | Err(needed) => needed,
+                };
+                return ResultKind::BrushBackupStaged { mixed_other_files, capacity, asset_count, asset_bytes, source_name, read: Box::new(read) };
             }
             let (mut packs, mut skipped) = (Vec::new(), Vec::new());
             for (source_name, res) in results {
@@ -661,8 +669,11 @@ impl HostRequests {
                 };
                 return ResultKind::BrushPackImported(Err(err));
             }
-            let pictures: BTreeMap<_, _> = packs.iter_mut().flat_map(|(_, read)| std::mem::take(&mut read.pictures)).collect();
-            if let Some(err) = layer_ui::import_capacity_error(capacity, pictures.len(), pictures.values().map(|png| png.len() as u64).sum(), &loc) {
+            let mut pictures: BTreeMap<_, _> = packs.iter_mut().flat_map(|(_, read)| std::mem::take(&mut read.pictures)).collect();
+            let mut brush_packs: Vec<_> = packs.iter_mut().map(|(_, read)| std::mem::take(&mut read.pack)).collect();
+            if let Err((needed_entries, needed_bytes)) = layer_ui::brush_pack::fit_library_pictures(&mut brush_packs, &mut pictures, capacity, &existing)
+                && let Some(err) = layer_ui::import_capacity_error(capacity, needed_entries, needed_bytes, &loc)
+            {
                 let err = if skipped.is_empty() { err } else { format!("{err}\n{}", format_skipped(&skipped)) };
                 return ResultKind::BrushPackImported(Err(err));
             }
@@ -670,7 +681,7 @@ impl HostRequests {
                 let err = if skipped.is_empty() { err } else { format!("{err}\n{}", format_skipped(&skipped)) };
                 return ResultKind::BrushPackImported(Err(err));
             }
-            let plans = packs.into_iter().map(|(source_name, read)| ImportPackFilePlan { source_name, pack: read.pack, notes: read.notes }).collect();
+            let plans = packs.into_iter().zip(brush_packs).map(|((source_name, read), pack)| ImportPackFilePlan { source_name, pack, notes: read.notes }).collect();
             ResultKind::BrushPackImported(Ok((plans, skipped)))
         });
     }
@@ -1753,7 +1764,7 @@ impl HostRequests {
             let change = session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() })?;
             return Ok(selected.then_some(change));
         }
-        if let ResultKind::BrushBackupStaged { mixed_other_files, capacity, source_name, read } = completion {
+        if let ResultKind::BrushBackupStaged { mixed_other_files, capacity, asset_count, asset_bytes, source_name, read } = completion {
             let mut done_change = UiChange::default();
             if id.request != 0 {
                 let _ = self.retire(&id);
@@ -1761,7 +1772,6 @@ impl HostRequests {
             }
             self.next_brush_stage += 1;
             let token = self.next_brush_stage;
-            let (asset_count, asset_bytes) = (read.pictures.len(), read.pictures.values().map(|png| png.len() as u64).sum());
             self.staged_backup = Some((token, *read));
             let sheet_change = active.open_brush_restore_sheet(StagedBrushBackup { token, source_name, asset_count, asset_bytes, capacity, mixed_other_files });
             return Ok(Some(done_change.merged(sheet_change)));
