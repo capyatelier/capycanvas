@@ -404,7 +404,7 @@ impl BrushArchiveManifest {
                 texture: old.texture, brush_type: old.brush_type, options: old.options, uid: Some(old.uid), ..OwnBrush::default()
             };
             let OldBrush { recipe, woken, .. } = own.converted(OWN_BRUSH_FIRST, &changes)?;
-            if woken != BrushFields::default() { library.brushes.entry(id).or_default().changes = woken.under(&changes); }
+            if woken != BrushFields::default() { library.brushes.entry(id).or_default().changes = woken.added_to(&changes); }
             let set = self.sets.iter().position(|set| old.set == Some(PortableSetRef::Own(set.uid)));
             brushes.push((place.get(&id).copied().unwrap_or(usize::MAX), PackedBrush { recipe: (&recipe).into(), name: old.name, base, set, meta: old.meta.unwrap_or_default() }));
         }

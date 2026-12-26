@@ -2085,7 +2085,7 @@ impl ToolMemory {
         self.groups = groups_map;
         self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing));
         self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt));
-        for id in self.brushes.keys().copied().filter(|&id| self.has_changes(id)).collect::<Vec<_>>() { self.wake(id); }
+        for id in self.brushes.keys().copied().collect::<Vec<_>>() { self.wake(id); }
         self.refresh_all_compiled_curves();
         self.prune_eraser_state(false);
     }

@@ -70,9 +70,9 @@ pub struct OldBrush {
 }
 
 impl BrushFields {
-    pub(crate) fn under(&self, changes: &Self) -> Self {
+    pub(crate) fn added_to(&self, changes: &Self) -> Self {
         let mut both = changes.clone();
-        for (id, value) in &self.settings { both.settings.entry(id.clone()).or_insert(*value); }
+        both.settings.extend(self.settings.clone());
         for (id, color) in &self.colors { both.colors.entry(id.clone()).or_insert(*color); }
         for (key, curve) in &self.curves { both.curves.entry(*key).or_insert_with(|| curve.clone()); }
         both
@@ -253,7 +253,7 @@ impl OwnBrush {
         draw_curves(&mut recipe, own.curves.values().filter_map(CurveChoice::points));
         let look = Look::of((&recipe).into(), &recipe).ok_or("This brush has no recipe")?;
         let wanted = recipe_of(&changed).recipe;
-        let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.under(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
+        let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.added_to(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
             differences(&recipe_of(&BrushSnapshot { second_tip: changed.second_tip.clone(), ..now }).recipe, &wanted)
         });
         let mut woken = BrushFields::default();
@@ -283,7 +283,9 @@ pub fn adopt_recipes(tools: &mut Json, touched: impl IntoIterator<Item = u32>) {
         tools["brushes"][&own_key]["recipe"] = json!(own.recipe);
         for (section, values) in [("overrides", json!(unsaved.settings)), ("colors", json!(unsaved.colors)), ("curves", json!(unsaved.curves))] {
             let Json::Object(values) = values else { continue };
-            for (key, value) in values.into_iter().filter(|(key, _)| tools[section][&own_key].get(key).is_none()).collect::<Vec<_>>() { tools[section][&own_key][key] = value; }
+            let number = |value: &Json| value.as_f64().map(|value| value as f32);
+            let new = |(key, value): &(String, Json)| tools[section][&own_key].get(key).is_none_or(|stored| number(stored) != number(value));
+            for (key, value) in values.into_iter().filter(new).collect::<Vec<_>>() { tools[section][&own_key][key] = value; }
         }
     }
 }
@@ -312,11 +314,11 @@ impl ToolMemory {
 
     pub(crate) fn wake(&mut self, id: u32) {
         let unsaved = self.values(id).overrides;
-        let Some(own) = self.brushes.get_mut(&id).filter(|own| own.recipe.is_none()) else { return };
+        let Some(own) = self.brushes.get_mut(&id).filter(|own| own.recipe.is_none() && unsaved != BrushFields::default()) else { return };
         let Ok(OldBrush { recipe, woken, .. }) = own.converted(id, &unsaved) else { return };
         if woken == BrushFields::default() && SavedRecipe::from(&recipe) == own.look(id).saved { return; }
         own.put(&recipe);
-        self.set_changes(id, woken.under(&unsaved));
+        self.set_changes(id, woken.added_to(&unsaved));
     }
 
     pub(crate) fn set_changes(&mut self, id: u32, changes: BrushFields) {

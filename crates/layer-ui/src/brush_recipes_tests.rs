@@ -230,6 +230,21 @@ fn a_landing_follows_its_fade_length_as_the_beta_painted_it() {
 }
 
 #[test]
+fn a_size_above_the_limit_of_an_old_import_stays_the_size_it_painted() {
+    let imported = json!({"settings": {"curve_evaluator": 1.0, "input_filter": 1.0, "max_size": 256.0, "size": 100.0}, "options": {"spacing_caps_size": true}});
+    let mut tools = unsaved(own_brush(DefaultBrushPreset::Paintbrush, imported), &[("size", 1000.0), ("flow", 0.7)]);
+    let painted = beta(&tools).unwrap().resolved_diameter();
+    assert_eq!(painted, 256.0);
+    let mut stored = serde_json::to_value(&tools).unwrap();
+    stored["overrides"][OWN.to_string()]["flow"] = json!(0.7);
+    adopt_recipes(&mut stored, [OWN]);
+    assert_eq!(stored["overrides"][OWN.to_string()], json!({"flow": 0.7, "size": 256.0}));
+    tools.wake(OWN);
+    assert_eq!(tools.overrides[&OWN], BTreeMap::from([("flow".to_owned(), 0.7), ("size".to_owned(), painted)]));
+    assert_eq!(tools.brush(OWN).unwrap().resolved_diameter(), painted);
+}
+
+#[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_");
     let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
