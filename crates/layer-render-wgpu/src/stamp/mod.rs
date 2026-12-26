@@ -51,7 +51,11 @@ pub(crate) const IDLE_MERGE_CHUNK_PAGES: usize = crate::native_tiles::MAX_BATCH_
 const MAX_DRY_STAMP_SUBTILES_PER_DISPATCH: usize = 524_288;
 const PREVIEW_SLOT_BIT: u32 = 0x4000_0000;
 const EDGE_IMAGE_SIDE: u32 = 8;
-type StampFieldTouched = (PixelRect, Vec<[u32; 2]>);
+struct StampFieldTouched {
+    touched_slots: Vec<[u32; 2]>,
+    page_rects: IdMap<[u32; 2], PixelRect>,
+    page_slots: IdMap<[u32; 2], u16>,
+}
 
 fn preview_max_slots(device: &PipelineDevice, mode: StorageMode) -> u32 {
     let cap = match mode {
@@ -2637,7 +2641,7 @@ impl StampEngine {
             } else {
                 layer_render::stamp_conservative_reduced_pad(&batch.style, target.is_coverage())
             };
-            layer_render::extend_stamp_touched_pages(&mut pages, &batch.style, slice, extent, pad);
+            layer_render::extend_stamp_touched_pages(&mut pages, &batch.style, slice, extent, pad, target.is_coverage());
         }
         pages.into_iter().collect()
     }
@@ -4412,7 +4416,7 @@ impl WgpuRasterizer {
                     active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, paper_tooth, style.into_owned());
                 }
             }
-            return self.encode_wet_stamp_batch(encoder, batch.target, slice, relief, &tip, need_new, preview, sub_range);
+            return self.encode_wet_stamp_batch(encoder, batch.target, slice, relief, &tip, need_new, second_opens, preview, sub_range);
         }
 
         if preview {
@@ -4469,15 +4473,12 @@ impl WgpuRasterizer {
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
         let mut updated_active = false;
         let mut promoted = false;
-        let (raw_chunks_src, hl_chunks_src): (&[Dab], &[Dab]) =
-            if direct { (raw_slice, raw_slice) } else { (slice, &hairlined) };
+        let chunks_src: &[Dab] = if direct { raw_slice } else { &hairlined };
 
-        for (chunk_idx, (raw_chunk, hl_chunk)) in
-            raw_chunks_src.chunks(max_dry_dabs).zip(hl_chunks_src.chunks(max_dry_dabs)).enumerate()
-        {
+        for (chunk_idx, chunk) in chunks_src.chunks(max_dry_dabs).enumerate() {
             let first_hit = batch.first_stroke_dab.saturating_add((chunk_idx * max_dry_dabs) as u64);
             let mut binned = bin_dabs_shifted(
-                &style, hl_chunk, extent, tip.metrics(), space, planned_storage,
+                &style, chunk, extent, tip.metrics(), space, planned_storage,
                 relief, grain_tile, grain_axes, grain_extent, reduced_pitch, 0, None, first_hit, tile_clip, edit_stream.as_deref(),
             );
             if binned.sub_tiles.is_empty() {
@@ -4600,10 +4601,10 @@ impl WgpuRasterizer {
             } else {
                 0
             };
-            for dab in raw_chunk {
+            for dab in chunk {
                 if !dab_is_fed(style.rendering.accumulation, dab) { continue; }
                 if let Some((min_x, min_y, max_x, max_y)) =
-                    layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, extent, 0)
+                    layer_render::stamp_dab_pixel_bounds_for_style(dab, &style, extent, 0)
                 {
                     let (min_x, min_y, max_x, max_y) = match tile_clip {
                         Some(([cx0, cy0, cx1, cy1], _)) => (min_x.max(cx0), min_y.max(cy0), max_x.min(cx1), max_y.min(cy1)),
@@ -4743,19 +4744,19 @@ impl WgpuRasterizer {
         let dabs: Vec<Dab> = hits.iter().map(second_hit_dab).collect();
         let stream: Option<Vec<Dab>> =
             self.live_tile_grid().map(|_| all_dabs.iter().filter(|d| d.is_second_tip()).map(second_hit_dab).collect());
-        let Some((changed, touched_slots)) = self.fill_stamp_field(
+        let Some(mut touched) = self.fill_stamp_field(
             encoder, SECOND_HITS, &style, &hairlines(&dabs, &style, 0), stream.as_deref(),
             &tip.view, tip.metrics(), grain_tile, grain_axes, grain_depth, grain_lod,
             grain_extent, &grain_view, relief, paper_tooth.as_ref(), preview,
         )? else {
             return Ok(PixelRect::EMPTY);
         };
-        if changed.is_empty() {
+        if touched.page_rects.is_empty() {
             return Ok(PixelRect::EMPTY);
         }
         if second_needs_finish(&style, grain_depth) {
             if !self.finish_second_slots(
-                encoder, &style, &touched_slots, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, preview,
+                encoder, &style, &touched.touched_slots, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, preview,
             )? {
                 return Ok(PixelRect::EMPTY);
             }
@@ -4763,49 +4764,33 @@ impl WgpuRasterizer {
         }
         let expands = second.join.paints_outside_main();
         let active = self.stamp.active.as_mut().unwrap();
-        let damage = if expands { changed } else { changed.intersect(active.total_bounds()) };
-        let mut page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
-        let mut page_slots: IdMap<[u32; 2], u16> = IdMap::default();
-        record_rect_pages(&mut page_rects, damage);
         if !expands {
-            page_rects.retain(|page, _| active.touches_page(*page, preview));
+            let clip = if preview { active.total_bounds() } else { active.committed_bounds };
+            touched.page_rects.retain(|page, rect| {
+                if !active.touches_page(*page, preview) {
+                    return false;
+                }
+                *rect = rect.intersect(clip);
+                !rect.is_empty()
+            });
+            touched.page_slots.retain(|page, mask| {
+                let Some(&rect) = touched.page_rects.get(page) else { return false; };
+                *mask &= rect_slot_mask(*page, rect);
+                *mask != 0
+            });
         }
-        for &rect in page_rects.values() {
-            record_rect_page_slots(&mut page_slots, rect);
+        if touched.page_rects.is_empty() {
+            return Ok(PixelRect::EMPTY);
         }
-        let pages: BTreeSet<[u32; 2]> = page_rects.keys().copied().collect();
+        let pages: BTreeSet<[u32; 2]> = touched.page_rects.keys().copied().collect();
+        let damage = touched.page_rects.values().fold(PixelRect::EMPTY, |rect, page| rect.union(*page));
         let generation = self.stamp.bump_generation();
         let receipt = encoder.submission();
         let active = self.stamp.active.as_mut().unwrap();
-        if expands {
-            active.record_batch_pages(preview, &pages, &page_rects, &page_slots, damage, generation, receipt);
-        } else {
-            active.generation = generation;
-            if preview {
-                active.preview_pages.extend(pages.iter().copied());
-                for (&page, &rect) in &page_rects {
-                    union_page_rect(&mut active.preview_page_damage, page, rect);
-                }
-                for (&page, &mask) in &page_slots {
-                    *active.preview_page_slots.entry(page).or_insert(0) |= mask;
-                }
-                active.preview_bounds = active.preview_bounds.union(damage);
-                active.preview_generation = generation;
-                for &page in &pages {
-                    active.preview_page_names.insert(page, ContentName::fresh());
-                }
-                active.last_preview_submission = Some(receipt);
-            } else {
-                for &page in &pages {
-                    active.committed_page_generations.insert(page, generation);
-                    active.committed_page_names.insert(page, ContentName::fresh());
-                }
-                active.last_submission = Some(receipt);
-            }
-        }
-        self.stamp.note_frame_page_damage(batch.target, &page_rects);
-        self.stamp.note_frame_page_slots(batch.target, &page_slots);
-        Ok(page_rects.values().fold(PixelRect::EMPTY, |rect, page| rect.union(*page)))
+        active.record_batch_pages(preview, &pages, &touched.page_rects, &touched.page_slots, damage, generation, receipt);
+        self.stamp.note_frame_page_damage(batch.target, &touched.page_rects);
+        self.stamp.note_frame_page_slots(batch.target, &touched.page_slots);
+        Ok(damage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4949,7 +4934,8 @@ impl WgpuRasterizer {
     ) -> Result<Option<StampFieldTouched>, GpuRasterError> {
         let extent = self.stamp.active.as_ref().unwrap().extent;
         let tile_clip = self.live_tile_grid();
-        let mut changed = PixelRect::EMPTY;
+        let mut page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
+        let mut page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut touched_set: BTreeSet<[u32; 2]> = BTreeSet::new();
         for chunk in dabs.chunks(max_dry_dabs(style)) {
             let mut binned = bin_dabs_shifted(
@@ -4990,12 +4976,14 @@ impl WgpuRasterizer {
                 held[field].insert(coord, slot);
             }
             for (_, origin, _) in &binned.sub_tiles {
-                changed = changed.union(PixelRect::new(
+                let tile_rect = PixelRect::new(
                     origin[0],
                     origin[1],
                     (origin[0] + binned.tile_size).min(extent[0]),
                     (origin[1] + binned.tile_size).min(extent[1]),
-                ));
+                );
+                record_rect_pages(&mut page_rects, tile_rect);
+                record_rect_page_slots(&mut page_slots, tile_rect);
             }
             let tooth_owned = paper_tooth.cloned();
             let tooth = paper_tooth_binding(&tooth_owned, style, [1.0, 1.0, 0.0, 0.0]);
@@ -5005,7 +4993,11 @@ impl WgpuRasterizer {
                 grain_depth, grain_lod, grain_view, tip_view, 0, &mut binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,
             );
         }
-        Ok(Some((changed, touched_set.into_iter().collect())))
+        Ok(Some(StampFieldTouched {
+            touched_slots: touched_set.into_iter().collect(),
+            page_rects,
+            page_slots,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5232,6 +5224,7 @@ impl WgpuRasterizer {
         relief: f32,
         tip: &TipSource,
         need_new: bool,
+        second_opens: bool,
         preview: bool,
         sub_range: Option<layer_render::StampSubRange>,
     ) -> Result<PixelRect, GpuRasterError> {
@@ -5357,6 +5350,7 @@ impl WgpuRasterizer {
                     initialized = true;
                 }
                 for dab in chunk {
+                    if !dab_is_fed(style.rendering.accumulation, dab) { continue; }
                     if let Some((mut x0, mut y0, mut x1, mut y1)) = layer_render::stamp_dab_pixel_bounds_for_style(dab, &style, extent, 0) {
                         if let Some(([cx0, cy0, cx1, cy1], _)) = tile_clip {
                             (x0, y0, x1, y1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
@@ -5390,7 +5384,7 @@ impl WgpuRasterizer {
             );
         }
         if total_damage.is_empty() {
-            if prepared_chunks.is_empty() && need_new && sub_range.is_none() {
+            if prepared_chunks.is_empty() && need_new && sub_range.is_none() && !second_opens {
                 self.stamp.active = None;
             } else if let Some(active) = self.stamp.active.as_mut() {
                 if preview { active.last_preview_submission = Some(receipt); } else { active.last_submission = Some(receipt); }

@@ -1516,26 +1516,22 @@ pub fn stamp_conservative_reduced_pad(style: &DabStyle, is_mask: bool) -> u32 {
     }
 }
 
-fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
+pub fn extend_stamp_touched_pages(
     pages: &mut std::collections::BTreeSet<[u32; 2]>,
     style: &DabStyle,
     dabs: &[Dab],
     extent: [u32; 2],
     pad: u32,
+    is_mask: bool,
 ) {
     let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
     let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
     let tile = layer_core::raster::TILE_SIZE;
-    let normal_second = style.second_brush.as_deref()
-        .filter(|s| s.join.paints_outside_main() && s.strength > 0.0)
+    let normal_second = stamp_second_field(style, is_mask)
+        .filter(|s| s.join.paints_outside_main())
         .map(|s| stamp_second_style(style, s));
     let mut record = |dab_style: &DabStyle, raw_dab: Dab, dab_pad: u32| {
-        let least = if EXPAND_HAIRLINES { stamp_thinnest_drawn(dab_style, 0) } else { 0.0 };
-        let dab = if EXPAND_HAIRLINES && raw_dab.radii[0].min(raw_dab.radii[1]) <= least {
-            stamp_hairline(raw_dab, dab_style, 0)
-        } else {
-            raw_dab
-        };
+        let dab = stamp_hairline(raw_dab, dab_style, 0);
         if !stamp_dab_is_fed(dab_style.rendering.accumulation, &dab) {
             return;
         }
@@ -1577,16 +1573,6 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
     }
 }
 
-pub fn extend_stamp_touched_pages(
-    pages: &mut std::collections::BTreeSet<[u32; 2]>,
-    style: &DabStyle,
-    dabs: &[Dab],
-    extent: [u32; 2],
-    pad: u32,
-) {
-    extend_stamp_touched_pages_inner::<false>(pages, style, dabs, extent, pad);
-}
-
 pub fn stamp_touched_pages(
     style: &DabStyle,
     dabs: &[Dab],
@@ -1594,7 +1580,7 @@ pub fn stamp_touched_pages(
     pad: u32,
 ) -> std::collections::BTreeSet<[u32; 2]> {
     let mut pages = std::collections::BTreeSet::new();
-    extend_stamp_touched_pages_inner::<true>(&mut pages, style, dabs, extent, pad);
+    extend_stamp_touched_pages(&mut pages, style, dabs, extent, pad, false);
     pages
 }
 

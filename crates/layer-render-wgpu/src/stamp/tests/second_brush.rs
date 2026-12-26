@@ -2021,3 +2021,115 @@ fn beta_library_second_tip_brushes_paint_identically_through_store_save_and_reop
         }
     }
 }
+
+#[test]
+fn second_brush_normal_multipage_merge_keeps_second_marks_without_missing_pages() {
+    let extent = [512, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+    let tid = target(&doc);
+
+    for (wet, join) in [
+        (false, SecondBrushJoin::Normal),
+        (true, SecondBrushJoin::Normal),
+        (false, SecondBrushJoin::Multiply),
+    ] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style = if wet {
+            DabStyle::for_brush(
+                &wet_test_brush(
+                    BrushWetMix { charge: 0.9, pull: 0.2, dilution: 0.1, ..Default::default() },
+                    BrushAccumulation::Max,
+                ),
+                StrokeTool::Brush,
+            )
+        } else {
+            stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal)
+        };
+        style.stroke_color = Some([0.1, 0.2, 0.9]);
+        let sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join,
+            strength: 1.0,
+        }));
+        let mut main_dab = make_dab([48.0, 48.0], 24.0, [0.9, 0.15, 0.1, 1.0], 1.0, 1.0);
+        main_dab.material[2] = 1.0;
+        let dabs = vec![
+            main_dab,
+            second_hit(48.0, 48.0, 24.0),
+            second_hit(464.0, 464.0, 24.0),
+        ];
+        let batch = make_batch(tid, 41, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent);
+        submit_settled(&mut r, FramePacket { reset_layers: true, dabs: &dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) });
+        let px = canonical_pixels(&mut r);
+
+        assert!(pixel_at(&px, extent[0], 48, 48)[3] > 0.5, "wet={wet} {join:?}: page [0,0] must paint");
+        let far = pixel_at(&px, extent[0], 464, 464);
+        if join.paints_outside_main() {
+            assert!(far[3] > 0.5, "wet={wet} {join:?}: second-only page [1,1] must keep second brush marks, got {far:?}");
+            assert!(far[2] > 0.4, "wet={wet} {join:?}: second-only page [1,1] must use stroke color, got {far:?}");
+        } else {
+            assert_eq!(far[3], 0.0, "wet={wet} {join:?}: non-Normal join must not paint outside main");
+        }
+        assert_eq!(pixel_at(&px, extent[0], 464, 48)[3], 0.0, "wet={wet} {join:?}: untouched corner page [1,0] must stay empty");
+        assert_eq!(pixel_at(&px, extent[0], 48, 464)[3], 0.0, "wet={wet} {join:?}: untouched corner page [0,1] must stay empty");
+    }
+
+    let wide = [768, 512];
+    let mut main = plain_dry_brush(28.0);
+    main.spacing = 0.25;
+    let mut sub = second_sub_brush();
+    sub.spacing = 0.25;
+    sub.path.jitter_across = 0.0;
+    let brush = with_second(main, sub, SecondBrushJoin::Normal, 1.0, 1.4, 0.0);
+    let curve = stroke(1, 24, |t| {
+        let x = 40.0 + 680.0 * t;
+        let y = 72.0 + 360.0 * t * t;
+        ([x, y], 0.85)
+    });
+    let doc_single = doc_with_blend(wide, SampleDepth::U8, BlendSpace::Perceptual);
+    let (mut input_s, mut eng_s) = engine(doc_single, brush.clone(), wide, false);
+    settle(&mut eng_s);
+    draw(&mut eng_s, &mut input_s, &curve, curve.len());
+    let single_px = canonical_pixels(eng_s.backend_mut());
+    assert!(pixel_at(&single_px, wide[0], 40, 72)[3] > 0.5);
+    assert!(pixel_at(&single_px, wide[0], 720, 432)[3] > 0.5);
+    assert_eq!(pixel_at(&single_px, wide[0], 40, 432)[3], 0.0);
+    assert!(
+        !tiles(&eng_s).keys().any(|k| k.coordinate == [0, 1]),
+        "untouched corner page [0, 1] must not be stored in document tiles",
+    );
+
+    let doc_multi = doc_with_blend(wide, SampleDepth::U8, BlendSpace::Perceptual);
+    let (mut input_m, mut eng_m) = engine(doc_multi, brush, wide, false);
+    settle(&mut eng_m);
+    draw(&mut eng_m, &mut input_m, &curve, 6);
+    assert_eq!(canonical_pixels(eng_m.backend_mut()), single_px);
+
+    let mut r_hl = WgpuRasterizer::new_native_headless(color).unwrap();
+    let tip = solid_mask(&mut r_hl, "test:sb-hl-square", 255);
+    let mut hl_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    hl_style.tip = tip.clone();
+    hl_style.rendering.anti_aliasing = false;
+    hl_style.stroke_color = Some([0.2, 0.7, 0.3]);
+    let mut hl_sec = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    hl_sec.tip = tip;
+    hl_sec.rendering.anti_aliasing = false;
+    hl_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: hl_sec,
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let main_hl = Dab {
+        center: Point { x: 258.9, y: 128.0 },
+        radii: [1.5, 0.2],
+        rotation: [diag, diag],
+        ..make_dab([258.9, 128.0], 1.5, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)
+    };
+    let sec_hl = Dab::second_tip(Point { x: 258.9, y: 384.0 }, [1.5, 0.2], [diag, diag], 0, 0.0);
+    let hl_dabs = [main_hl, sec_hl];
+    let hl_batch = make_batch(tid, 42, DabBatchKind::Persistent, true, true, 0, hl_dabs.len() as u32, hl_style, extent);
+    submit_settled(&mut r_hl, FramePacket { reset_layers: true, dabs: &hl_dabs, dab_batches: &[hl_batch], ..packet(doc.scene(), extent) });
+}
