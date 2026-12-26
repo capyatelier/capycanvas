@@ -859,6 +859,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "detail" | "detail_size" => "high-pass",
         "cell_size" | "dither_cell_size" | "scatter_cell_size" => "mosaic",
         "swirl_size" => "swirl-size",
+        "over_paint" => "over-paint",
         "average_pickup" => "average-pickup",
         "persistence" => "persistence",
         "pressure_refill" => "pressure-refill",

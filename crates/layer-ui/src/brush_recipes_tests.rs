@@ -206,7 +206,7 @@ fn an_unsaved_change_never_makes_two_brushes_one() {
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let ids: Vec<_> = crate::tool_settings::every_saved_id().into_iter().filter(|id| !id.starts_with("second_")).collect();
     let mixing = [
-        "pull", "pull@pressure", "pull@speed", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
+        "pull", "pull@pressure", "pull@speed", "over_paint", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
     ];
     let wrong = on_every_base(|base| {
         let mut random = base as u64;

@@ -207,7 +207,9 @@ pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32,
     let full = (load * atk_scale * (1.0 - dil_eff) * (1.0 - 0.8 * pull) * jit_scale).clamp(0.0, 1.0);
     let (fresh, kept) = wet_exchange(full, pull, steps);
     let empty_alpha = if full > 0.0 { (load * atk_scale * (1.0 - 0.75 * dil_eff) * jit_scale).clamp(0.0, 1.0) } else { 0.0 };
-    WetDabFactors { fresh, empty_alpha, kept, hold: (1.0 - full) * pull }
+    let more = if wm.over_paint < 0.0 { wm.over_paint } else { wm.over_paint * (1.0 / full.max(f32::EPSILON) - 1.0) };
+    let hold = (1.0 - full) * pull;
+    WetDabFactors { fresh, empty_alpha, kept, hold: hold - (1.0 - hold) * more }
 }
 
 pub(crate) fn wet_paint_load(style: &DabStyle) -> f32 {

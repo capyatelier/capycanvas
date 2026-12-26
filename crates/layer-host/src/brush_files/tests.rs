@@ -1759,8 +1759,8 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     ]);
     let read = read_sut(&db, "darken.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let overlap = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings.get("overlap").copied();
-    let (max, uniform) = (Some(layer_core::BrushAccumulation::Max as u8 as f32), Some(layer_core::BrushAccumulation::Uniform as u8 as f32));
-    assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, uniform, uniform]);
+    let [max, uniform, flow] = [layer_core::BrushAccumulation::Max, layer_core::BrushAccumulation::Uniform, layer_core::BrushAccumulation::Flow].map(|overlap| Some(overlap as u8 as f32));
+    assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, flow, uniform]);
 }
 
 #[test]
@@ -2298,8 +2298,7 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     let sut = read_sut(&sut_db, "oil.sut", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
     let sb = &sut.manifest.brushes[0];
     let mix = sb.to_snapshot().unwrap().wet_mix;
-    assert_eq!((mix.charge, mix.dilution), (0.4, 0.0), "the amount of paint counts once");
-    assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
+    assert_eq!((mix.average, sb.settings["overlap"]), (1.0, layer_core::BrushAccumulation::Flow as u8 as f32));
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
     assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
     assert_eq!(sut.manifest.brushes[1].settings.get("color_mixing"), Some(&(ColorMixSpace::Classic as u8 as f32)));
@@ -2312,6 +2311,30 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert_eq!(detect_brush_format(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.sut"), None);
     assert_eq!(classify_prefix(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.sut"), PrefixClass::LayeredDrawing);
     assert_eq!(classify_prefix(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.png"), PrefixClass::LayeredDrawing);
+}
+
+#[test]
+fn clip_studio_mixing_keeps_the_density_and_the_amount_of_paint_apart() {
+    let mixing = |amount, density, stretch, spacing| {
+        let values = sut::paint_mixing(amount, density, stretch, spacing, 1.0).map(|(_, value)| value);
+        assert!(values.iter().all(|value| (-1.0..=1.0).contains(value)), "{values:?}");
+        values
+    };
+    for spacing in [0.003, 0.02, 0.1, 0.4, 1.2] {
+        assert_eq!(mixing(1.0, 1.0, 0.0, spacing), [1.0, 0.0, 0.0, 1.0, 1.0], "plain paint at {spacing}");
+        assert_eq!(mixing(0.0, 0.0, 1.0, spacing)[0], 0.0, "a blender brings no paint at {spacing}");
+        for density in [0.25, 0.5, 0.75, 1.0] {
+            let [charge, dilution, pull, less, _] = mixing(0.25, density, 0.9, spacing);
+            let more = mixing(0.75, density, 0.9, spacing);
+            assert_eq!([charge, dilution, pull], more[..3], "the amount of paint only matters over paint");
+            assert!(less < more[3], "more paint covers more: {less} and {}", more[3]);
+            let kept = |[charge, dilution, pull, ..]: [f32; 5]| (1.0 - charge * (1.0 - dilution) * (1.0 - 0.8 * pull)) * pull;
+            assert!(kept(more) > kept(mixing(0.75, density, 0.1, spacing)), "a longer stretch keeps more");
+            if dilution > 0.0 && charge < 1.0 {
+                assert!((charge * (1.0 - 0.75 * dilution) - density).abs() < 1e-5, "the first touch has the density");
+            }
+        }
+    }
 }
 
 #[test]

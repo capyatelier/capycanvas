@@ -1397,6 +1397,8 @@ pub struct BrushWetMix {
     /// keeps the paint where the tip picked it up, one carries a single color
     /// averaged over the whole tip.
     pub average: f32,
+    #[serde(default)]
+    pub over_paint: f32,
     #[serde(default, deserialize_with = "deserialize_transparency_lenient")]
     pub transparency: WetTransparency,
     #[serde(default)]
@@ -1416,7 +1418,12 @@ impl BrushWetMix {
             || self.wetness_jitter > 0.0
             || self.charge < 1.0
             || self.attack < 1.0
+            || self.over_paint != 0.0
             || self.driven
+    }
+
+    pub fn substeps(spacing: f32) -> usize {
+        if spacing > 0.06 && spacing <= 0.35 { (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize } else { 1 }
     }
 
     pub fn lays_paint(&self) -> bool {
@@ -1439,6 +1446,7 @@ impl Default for BrushWetMix {
             wetness_jitter: 0.0,
             mix_space: ColorMixSpace::LinearRgb,
             average: 0.0,
+            over_paint: 0.0,
             transparency: WetTransparency::Fill,
             driven: false,
         }
@@ -2015,6 +2023,7 @@ impl BrushSnapshot {
                 .any(|value| !value.is_finite())
             || !(0.0..=1.0).contains(&colors[3])
             || bounds.iter().any(|value| !value.is_finite())
+            || !(-1.0..=1.0).contains(&self.wet_mix.over_paint)
             || !self.shape.follow_direction.is_finite()
             || !(-1.0..=1.0).contains(&self.shape.follow_direction)
             || !self.path.particle_bias.is_finite()

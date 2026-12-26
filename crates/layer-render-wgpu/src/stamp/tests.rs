@@ -10017,6 +10017,24 @@ fn full_attack_lays_full_paint_at_light_pressure() {
 }
 
 #[test]
+fn covering_power_changes_only_what_is_laid_over_paint() {
+    use layer_core::BrushWetMix;
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    let mut dab = make_dab([32.0, 32.0], 8.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    dab.material = [0.0, 0.4, 0.5, 0.0];
+    let mut factors = |over_paint| {
+        brush.wet_mix = BrushWetMix { charge: 0.5, pull: 0.4, over_paint, ..Default::default() };
+        stamp_wet_dab_factors(&DabStyle::for_brush(&brush, StrokeTool::Brush), &dab, 0, f32::INFINITY)
+    };
+    let (none, less, same, more, full) = (factors(-1.0), factors(-0.5), factors(0.0), factors(0.5), factors(1.0));
+    for f in [&none, &less, &more, &full] {
+        assert_eq!((f.fresh, f.empty_alpha, f.kept), (same.fresh, same.empty_alpha, same.kept), "clear canvas and what the brush picks up stay the same");
+    }
+    let holds = [&none, &less, &same, &more, &full].map(|f| f.hold);
+    assert!(holds.is_sorted_by(|a, b| a > b), "each step covers more: {holds:?}");
+}
+
+#[test]
 fn a_wet_exchange_over_a_distance_does_not_depend_on_how_it_is_split() {
     let exchange = |load: f32, canvas: f32, paint: f32, displaced: f32, (fresh, kept): (f32, f32)| {
         let fresh = fresh * (1.0 - displaced);

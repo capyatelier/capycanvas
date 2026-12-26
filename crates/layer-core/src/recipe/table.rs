@@ -312,7 +312,7 @@ pub const WEIGHT_NEEDS: &[Need] = &[One(Fact::RandomOrder)];
 pub const RETOUCH_NEEDS: &[Need] = &[One(Fact::Tool(RETOUCH_TOOLS))];
 pub const RETOUCH_TOOL_NEEDS: &[Need] = &[One(OnEngine(R))];
 pub const RETOUCH_TOOLS: &[Tool] = &[Tool::Clone, Tool::Heal, Tool::SpotHeal];
-pub const MIXING: [&str; 6] = ["charge", "dilution", "pull", "charge_depletion", "blur", "wetness_jitter"];
+pub const MIXING: [&str; 7] = ["charge", "dilution", "pull", "over_paint", "charge_depletion", "blur", "wetness_jitter"];
 
 pub const SIZE_RATIO: Setting = number("size_ratio", S | P, "× the main brush's Brush size", 0.0, 100.0, 1.0, Slot,
     "How much of the main brush's Brush size the second brush takes on. At 0 it keeps its size when that slider moves.");
@@ -508,6 +508,9 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         share("pull", S | C | M | F | P, 0.0, Number(|b| &mut b.wet_mix.pull), "How much color the brush picks up from the canvas and drags along.")
             .per_stamp(Target::Pull).main_only(MainOnly::Mixing)
             .needs(&[STAMP_PAINTS, Any(&[&[OnEngine(S | C | M)], &[Is("filter_kind", &["texture", "hue", "marbling", "painterly", "scatter"])]])]),
+        number("over_paint", S, "-1 to 1", -1.0, 1.0, 0.0, Number(|b| &mut b.wet_mix.over_paint),
+            "How much new paint goes on where the canvas already has paint. Below 0 it is less than on clear canvas, and at -1 the brush only moves the paint there. Above 0 it is more, and at 1 it covers that paint completely.")
+            .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, FRESH_PAINT]),
         share("average_pickup", S | P, 0.0, Number(|b| &mut b.wet_mix.average), "Mixes the picked-up paint across the tip into one color.")
             .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES]),
         share("charge_depletion", S | I | P, 0.0, Number(|b| &mut b.wet_mix.charge_depletion),

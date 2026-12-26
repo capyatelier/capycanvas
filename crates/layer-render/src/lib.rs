@@ -480,11 +480,7 @@ impl DabStyle {
     }
 
     pub fn wet_substeps(&self) -> usize {
-        if self.spacing > 0.06 && self.spacing <= 0.35 {
-            (self.spacing / 0.05).ceil().clamp(1.0, 4.0) as usize
-        } else {
-            1
-        }
+        layer_core::BrushWetMix::substeps(self.spacing)
     }
 
     pub fn wet_microbatch_k(&self) -> usize {

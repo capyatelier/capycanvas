@@ -11,8 +11,8 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::recipe::Original;
 use layer_core::{
-    BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, GrainBlendMode, GrainPlacement,
-    MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
+    BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement,
+    MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode, WetTransparency,
 };
 use layer_psd::clip::container::parse_exta_blocks;
 use layer_psd::clip::strokes::curve_at;
@@ -23,7 +23,7 @@ use layer_ui::brush_pack::{
 };
 use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
@@ -524,6 +524,44 @@ pub(super) fn collect_ordered_nodes(db: &sqlite::Database<'_>, nodes: &Table) ->
     ordered
 }
 
+const RUNNING: i64 = 1;
+const SMEAR: i64 = 2;
+const CLOSEST_STAMPS: f32 = 0.02;
+const STAMPS_KEPT_AT_FULL_STRETCH: f32 = 14.0;
+
+pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32, tip_fill: f32) -> [(&'static str, f32); 5] {
+    let spacing = spacing.max(CLOSEST_STAMPS);
+    let steps = BrushWetMix::substeps(spacing) as f32;
+    let kept_stamps = STAMPS_KEPT_AT_FULL_STRETCH * stretch;
+    let kept_per_stamp = kept_stamps / (1.0 + kept_stamps);
+    let kept = kept_per_stamp.powf(BrushWetMix::PULL_STEP_DIAMETERS / spacing);
+    let overlap = (1.0 - 4.0 / PI * spacing).max(0.0);
+    let built_up = density / (1.0 - (1.0 - density) * overlap * tip_fill);
+    let laid_per_stamp = built_up * (1.0 - overlap) / (1.0 - built_up * overlap);
+    let laid_per_step = (1.0 - (1.0 - laid_per_stamp * (1.0 - kept_per_stamp)).powf(1.0 / steps)) / (1.0 - kept_per_stamp.powf(1.0 / steps));
+    let fresh = (0.6 * laid_per_step + 0.4 * laid_per_stamp) * (1.0 - kept);
+    let mut pull = (kept / (1.0 - fresh).max(f32::EPSILON)).min(1.0);
+    if fresh > 1.0 - 0.8 * pull {
+        pull = (kept / 0.8).sqrt().min(1.0);
+    }
+    let room = 1.0 - 0.8 * pull;
+    let load = fresh / room;
+    let (charge, dilution) = if load < density {
+        let dilution = (1.0 - load / density) / (1.0 - 0.75 * load / density);
+        ((density / (1.0 - 0.75 * dilution)).min(1.0), dilution)
+    } else {
+        ((density + load.min(1.0)) / 2.0, 0.0)
+    };
+    let (laid, over) = (charge * (1.0 - dilution) * room, amount.powf(2.5) * (1.0 - kept));
+    let over_paint = if amount >= 1.0 { 1.0 } else if over < laid { over / laid - 1.0 } else { (over - laid) / (1.0 - laid).max(f32::EPSILON) };
+    [("charge", charge), ("dilution", dilution), ("pull", pull), ("over_paint", over_paint), ("average_pickup", 1.0)]
+}
+
+fn mean_ink(pixels: &[u8]) -> f32 {
+    let (sum, inked) = pixels.iter().filter(|&&ink| ink > 0).fold((0u64, 0u64), |(sum, inked), &ink| (sum + u64::from(ink), inked + 1));
+    sum as f32 / (255 * inked.max(1)) as f32
+}
+
 type Responses = Vec<(u8, PenInput, &'static str, Vec<[f32; 2]>)>;
 
 fn apply_effector(
@@ -577,7 +615,7 @@ pub fn read_sut(
     let mut imported = ReadBrushes::default();
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
-    let mut tip_cache: HashMap<String, Option<(String, bool)>> = HashMap::new();
+    let mut tip_cache: HashMap<String, Option<(String, bool, f32)>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
     let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, false, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
@@ -702,10 +740,11 @@ pub fn read_sut(
                 ribbon = Some((bar, strip, along as f32 / across as f32));
             }
         }
+        let mut tip_ink = 1.0;
         let tip = if let Some((bar, ..)) = &ribbon {
             SavedBrushTip::Image { asset: bar.clone() }
         } else {
-            let mut tip_assets = Vec::new();
+            let (mut tip_assets, mut ink_sum) = (Vec::new(), 0.0);
             for key in &keys {
                 let hit = lookup_cached(&mut tip_cache, &format!("{turned} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
@@ -715,14 +754,18 @@ pub fn read_sut(
                     let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
                     let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
                     any_downsampled |= ds;
-                    Ok(Some((asset, is_thumb)))
+                    Ok(Some((asset, is_thumb, mean_ink(&pixels))))
                 })?;
-                if let Some((asset, is_thumb)) = hit {
+                if let Some((asset, is_thumb, ink)) = hit {
                     any_thumb_tip |= *is_thumb;
                     tip_assets.push(asset.clone());
+                    ink_sum += ink;
                 } else {
                     missing.push(key.clone());
                 }
+            }
+            if !tip_assets.is_empty() {
+                tip_ink = ink_sum / tip_assets.len() as f32;
             }
             match tip_assets.len() {
                 0 => SavedBrushTip::Round,
@@ -732,6 +775,7 @@ pub fn read_sut(
         };
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
             settings.insert("hardness".into(), hardness);
+            tip_ink = hardness;
         }
         settings.insert("roundness".into(), if thickness > 1.0 { 1.0 / thickness } else { thickness.max(FLATTEST_TIP) });
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
@@ -884,13 +928,20 @@ pub fn read_sut(
             push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
         }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
-            let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
-            let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
-            settings.insert("charge".into(), amt);
-            if ext > 0.0 {
-                settings.insert("pull".into(), ext);
+            let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+            let mode = num("brushwatercolor").map_or(0, |v| v as i64);
+            let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
+            let spacing = settings.get("spacing").copied().unwrap_or(0.1);
+            let mixing = paint_mixing(share("brushmixcolor"), density, share("brushmixcolorextension"), spacing, 0.85 + 0.15 * tip_ink);
+            settings.extend(mixing.map(|(key, value)| (key.into(), value)));
+            settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
+            if density == 0.0 {
+                settings.insert("wet_transparency".into(), WetTransparency::Smear as u8 as f32);
             }
-            if num("brushwatercolor").is_some_and(|v| v == 1.0) {
+            if density > 0.0 && mode != SMEAR && let Some(eff) = effector("brushmixalphaeffector") {
+                apply_effector(&mut settings, &mut responses, "charge", &eff, 5);
+            }
+            if mode == RUNNING {
                 let blur = num("brushblur").map_or(0.3, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
                 if blur > 0.0 {
                     settings.insert("blur".into(), blur);

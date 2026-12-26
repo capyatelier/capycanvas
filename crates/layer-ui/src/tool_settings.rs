@@ -1499,6 +1499,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "paint" | "watercolor_strength" => MessageId::TOOL_SETTING_ABOUT_PAINT,
         "pull" => MessageId::TOOL_SETTING_ABOUT_PULL,
         "dilution" => MessageId::TOOL_SETTING_ABOUT_DILUTION,
+        "over_paint" => MessageId::TOOL_SETTING_ABOUT_OVER_PAINT,
         "average_pickup" => MessageId::TOOL_SETTING_ABOUT_AVERAGE_PICKUP,
         "persistence" => MessageId::TOOL_SETTING_ABOUT_PERSISTENCE,
         "pressure_refill" => MessageId::TOOL_SETTING_ABOUT_PRESSURE_REFILL,
@@ -1713,7 +1714,7 @@ pub(crate) fn mixes_color(b: &BrushSnapshot) -> bool {
 pub(crate) fn is_stamp_mixing_setting(id: &str) -> bool {
     matches!(
         id,
-        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter" | "average_pickup" | "persistence"
+        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter" | "over_paint" | "average_pickup" | "persistence"
     )
 }
 
@@ -2123,6 +2124,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
     Definition::field("blur", MessageId::TOOL_SETTING_BLUR, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
+    Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| b.is_stamp().then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
     Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
     Definition::custom("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, get_persistence, set_persistence).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |_| None).neutral(0.0),

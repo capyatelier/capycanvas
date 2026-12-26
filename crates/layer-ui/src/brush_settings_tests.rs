@@ -1209,6 +1209,7 @@ fn style_only_setting(id: &str) -> bool {
             | "material_hardness"
             | "paint"
             | "dilution"
+            | "over_paint"
             | "charge"
             | "attack"
             | "charge_depletion"
