@@ -11,7 +11,7 @@ fn asset(file: &str, image: &[u8], inverse: bool) -> (u32, u32, Vec<u8>) {
         ("Brush.archive", &archive, 0, archive.len() as u64),
         (file, image, 0, image.len() as u64),
     ]);
-    let parsed = read_brush_file(&mut Cursor::new(&zip), "tip.brush", None,
+    let parsed = read_procreate(&mut Cursor::new(&zip), "tip.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     if file == "Grain.png" {
         let SavedBrushTexture::Image { asset } = parsed.manifest.brushes[0].texture.as_ref().unwrap() else { panic!() };
@@ -109,7 +109,7 @@ fn named_paths_skip_unrelated_generic_members() {
         ("Shape.png", &png, 0, png.len() as u64),
         ("Grain.png", &png, 0, png.len() as u64),
     ]);
-    let parsed = read_brush_file(&mut Cursor::new(&zip), "named.brush", None,
+    let parsed = read_procreate(&mut Cursor::new(&zip), "named.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let b = &parsed.manifest.brushes[0];
     eprintln!("named paths: {:?} {:?}, {} embedded assets", b.tip, b.texture, parsed.assets.len());
@@ -136,7 +136,7 @@ fn grain_inverts_the_half_byte_before_rounding() {
         ("Brush.archive", &archive, 0, archive.len() as u64),
         ("Grain.png", &png, 0, png.len() as u64),
     ]);
-    let parsed = read_brush_file(&mut Cursor::new(&zip), "inverse.brush", None,
+    let parsed = read_procreate(&mut Cursor::new(&zip), "inverse.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let b = &parsed.manifest.brushes[0];
     let SavedBrushTexture::Image { asset } = b.texture.as_ref().unwrap() else { panic!() };
@@ -160,7 +160,7 @@ fn distinct_512_sources_keep_their_detail() {
             ("Brush.archive", &archive, 0, archive.len() as u64),
             ("Shape.png", &image, 0, image.len() as u64),
         ]);
-        let parsed = read_brush_file(&mut Cursor::new(&zip), "detail.brush", None,
+        let parsed = read_procreate(&mut Cursor::new(&zip), "detail.brush",
             &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
         let b = &parsed.manifest.brushes[0];
         let SavedBrushTip::Image { asset } = b.tip.as_ref().unwrap() else { panic!() };

@@ -19,6 +19,11 @@ fn old_own_brush(base: u32, saved: serde_json::Value) -> (crate::tools::ToolMemo
     (tools, id)
 }
 
+fn read_again(pack: &crate::brush_pack::BrushPack) -> crate::brush_pack::BrushPack {
+    let recipes = pack.brushes.iter().map(|brush| (brush.recipe.id().unwrap(), (brush.recipe.read("").unwrap().name, brush.recipe.clone())));
+    crate::brush_pack::PackManifest::read(&pack.manifest().unwrap()).unwrap().pack(recipes.collect())
+}
+
 #[test]
 fn duplicate_makes_an_own_brush_from_the_current_values_and_keeps_the_original() {
     use crate::BrushSettingsAction;

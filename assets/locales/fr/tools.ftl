@@ -812,6 +812,7 @@ brush-library-import-refusal-missing-asset = Une image de pointe ou de texture m
 brush-library-import-refusal-invalid-image = Ce fichier de pinceaux contient une image de pointe ou de texture illisible.
 brush-library-import-refusal-no-brushes = Ce fichier ne contient aucun pinceau importable.
 brush-library-export-refusal-no-brushes = Choisissez au moins un pinceau à exporter.
+brush-library-export-not-shared = Impossible à partager : { $brushes }. Pour enregistrer une copie, utilisez « Sauvegarder les pinceaux ».
 brush-edit-last-stroke-hint = Essayez sur la toile
 brush-edit-last-stroke-not-available = Indisponible pour { $brush }
 brush-edit-last-stroke-updates-on-release = S’actualise au relâchement

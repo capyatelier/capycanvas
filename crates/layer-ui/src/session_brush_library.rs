@@ -804,6 +804,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             BrushExportTarget::Set { set } if !self.state.library_faces.resolved.has_set(*set) => return Err("Unknown brush set".into()),
                             _ => {}
                         }
+                        if target != BrushExportTarget::LibraryBackup && let (_, Some(note)) = self.tools.capture_shared(&target, &self.state.localization)? { self.notify_window(note); }
                         let sets = self.tools.sets_needing_uids(&target);
                         if !sets.is_empty() {
                             self.pending_brush_export = Some(target);
@@ -814,9 +815,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     BrushLibraryAction::PromptExportAbr { target } => {
-                        let manifest = self.tools.capture_abr_pack(&target, &self.state.localization)?;
-                        let name = manifest.name.clone().unwrap_or_else(|| library_tool_label(Tool::Brush, &self.state.localization).to_string());
-                        let notes = crate::brush_pack::abr_export_loss_notes(&manifest, &self.state.localization);
+                        let pack = self.tools.capture_abr_pack(&target, &self.state.localization)?;
+                        let name = pack.name.clone().unwrap_or_else(|| library_tool_label(Tool::Brush, &self.state.localization).to_string());
+                        let notes = crate::brush_pack::abr_export_loss_notes(&pack, &self.state.localization);
                         let _ = self.open_library_sheet(BrushLibrarySheet::ExportAbr { id: crate::next_dialog_id(), target, name, notes }, false);
                     }
                     BrushLibraryAction::ConfirmExportAbr { target, .. } => {

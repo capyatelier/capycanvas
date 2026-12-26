@@ -812,6 +812,7 @@ brush-library-import-refusal-missing-asset = In questo file di pennelli manca un
 brush-library-import-refusal-invalid-image = Questo file di pennelli contiene un'immagine di punta o texture illeggibile.
 brush-library-import-refusal-no-brushes = Questo file non contiene pennelli importabili.
 brush-library-export-refusal-no-brushes = Scegli almeno un pennello da esportare.
+brush-library-export-not-shared = Impossibile condividere: { $brushes }. Per salvare una copia, usa “Esegui backup dei pennelli”.
 brush-edit-last-stroke-hint = Prova sulla tela
 brush-edit-last-stroke-not-available = Non disponibile per { $brush }
 brush-edit-last-stroke-updates-on-release = Si aggiorna al rilascio

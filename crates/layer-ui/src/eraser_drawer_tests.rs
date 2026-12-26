@@ -796,7 +796,7 @@ fn eraser_edits_saved_for_the_stamp_engine_still_load() {
 }
 
 fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
-    use crate::brush_pack::{BrushExportTarget, BrushArchiveManifest, ImportPackFilePlan};
+    use crate::brush_pack::{BrushExportTarget, ImportPackFilePlan};
     let own = tools::OWN_BRUSH_FIRST;
     let loc = Localizer::shared(UiLanguage::English);
     let tip = crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() };
@@ -841,10 +841,8 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     stamped(&mut reopened, own);
 
     let packed = |s: &UiSession<Recorder>| {
-        let pack = s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap();
-        let pack: BrushArchiveManifest = serde_json::from_str(&serde_json::to_string(&pack).unwrap()).unwrap();
-        pack.validate().unwrap();
-        let brush = pack.brushes[0].to_snapshot().unwrap();
+        let pack = read_again(&s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap());
+        let brush = pack.brushes[0].painted().unwrap();
         assert!(brush.is_stamp() && brush.tip == tip.to_brush_tip() && brush.second_tip.is_none());
         pack
     };
@@ -876,7 +874,7 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     let before: std::collections::BTreeSet<u32> = reopened.tools.brushes.keys().copied().collect();
     reopened.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::OpenLibrary }).unwrap();
     reopened.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::CommitImportPack {
-        files: vec![ImportPackFilePlan { source_name: "erasers.capybrushes".into(), manifest: pack, notes: Vec::new() }],
+        files: vec![ImportPackFilePlan { source_name: "erasers.capybrushes".into(), pack, notes: Vec::new() }],
         skipped: Vec::new(),
     } }).unwrap();
     let imported = *reopened.tools.brushes.keys().find(|id| !before.contains(id)).expect("imported copy");

@@ -784,6 +784,7 @@ brush-library-import-refusal-missing-asset = ไฟล์แปรงนี้�
 brush-library-import-refusal-invalid-image = ไฟล์แปรงนี้มีภาพปลายแปรงหรือพื้นผิวที่ไม่สามารถอ่านได้
 brush-library-import-refusal-no-brushes = ไฟล์นี้ไม่มีแปรงที่สามารถนำเข้าได้
 brush-library-export-refusal-no-brushes = เลือกแปรงอย่างน้อยหนึ่งอันเพื่อส่งออก
+brush-library-export-not-shared = แชร์ไม่ได้: { $brushes } หากต้องการบันทึกสำเนา ให้ใช้ “สำรองข้อมูลแปรง”
 brush-edit-last-stroke-hint = วาดบนผืนผ้าใบเพื่อลอง
 brush-edit-last-stroke-not-available = ใช้กับ { $brush } ไม่ได้
 brush-edit-last-stroke-updates-on-release = อัปเดตเมื่อปล่อย

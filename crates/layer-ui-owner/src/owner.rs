@@ -7265,7 +7265,6 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
             name: "Picker Ink".into(),
             set: None,
-            recipe: None,
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
@@ -7277,7 +7276,7 @@ mod tests {
             meta: None,
         });
         let mut pack_bytes = Vec::new();
-        layer_host::brush_files::write_capybrushes(&mut pack_bytes, &manifest, |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
+        layer_host::brush_files::write_capybrushes(&mut pack_bytes, &manifest.into_pack().unwrap(), |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
         let pack_path = dir.join("picker.capybrushes");
         std::fs::write(&pack_path, &pack_bytes).unwrap();
 
@@ -11072,7 +11071,6 @@ mod tests {
         };
         use layer_ui::brush_library::BrushLibraryAction;
         use layer_ui::brush_pack::BrushExportTarget;
-        use layer_ui::paper_library::BrushAssetKind;
         use layer_ui::{
             BrushMenuAction, BrushSettingsAction, CommandId, ManagerAction, UiAction, WorkspaceCommand,
             WorkspaceInput,
@@ -11114,11 +11112,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let roots = layer_host::StorageRoots::within(&dir);
         let orphan_pixels = vec![42u8; 64];
-        let orphan_id = layer_core::tip_masks::tip_identity(8, 8, &orphan_pixels);
         let orphan_png = layer_core::tip_masks::encode_tip_png(8, 8, &orphan_pixels).unwrap();
-        layer_host::papers::admit_brush_assets(&roots.papers(), &[
-            layer_host::papers::AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: orphan_id.clone(), png: orphan_png },
-        ]).unwrap();
+        let orphan_id = layer_ui::paper_library::sha256_hex(&orphan_png);
+        layer_host::papers::admit_brush_assets(&roots.papers(), &std::collections::BTreeMap::from([(orphan_id.clone(), orphan_png)])).unwrap();
 
         let recorder = Arc::new(RecordingShareServices { inner: Default::default(), shared: Mutex::default() });
         let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, roots.clone(), recorder.clone());
@@ -11149,7 +11145,7 @@ mod tests {
             &mut layer_host::brush_files::BrushJobBudget::for_process(),
             &std::sync::atomic::AtomicBool::new(false),
         ).unwrap();
-        assert_eq!(decoded.manifest.brushes.len(), 1);
+        assert_eq!(decoded.pack.brushes.len(), 1);
 
         let ws_id = owner.runtime().workspaces.as_ref().unwrap().manager.active_id().unwrap().to_owned();
         owner.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage });
@@ -11177,7 +11173,7 @@ mod tests {
             target: layer_ui::FileDropTarget::Canvas,
             position_logical: [200.0, 200.0],
         });
-        let expected_set_name = decoded.manifest.name.clone().unwrap_or_else(|| "dropped".into());
+        let expected_set_name = decoded.pack.name.clone().unwrap_or_else(|| "dropped".into());
         assert!(settle_until(&mut owner, |o| {
             let tools = &o.runtime().session.editing_state().tools;
             let resolved = layer_ui::ResolvedLibrary::of(tools);
@@ -11214,12 +11210,11 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
             name: "Clean Ink".into(),
             set: None,
-            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         let mut good_bytes = Vec::new();
-        layer_host::brush_files::write_capybrushes(&mut good_bytes, &manifest, |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
+        layer_host::brush_files::write_capybrushes(&mut good_bytes, &manifest.into_pack().unwrap(), |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
         let good_path = dir.join("good.capybrushes");
         let corrupt_path = dir.join("corrupt.capybrushes");
         std::fs::write(&good_path, &good_bytes).unwrap();
@@ -11258,13 +11253,12 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Blocked Tip".into(),
             set: None,
-            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
             second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         let mut tip_pack_bytes = Vec::new();
-        layer_host::brush_files::write_capybrushes(&mut tip_pack_bytes, &tip_manifest, |_, _| Ok(tip_png.clone())).unwrap();
+        layer_host::brush_files::write_capybrushes(&mut tip_pack_bytes, &tip_manifest.into_pack().unwrap(), |_, _| Ok(tip_png.clone())).unwrap();
         let tip_pack_path = dir.join("blocked-tip.capybrushes");
         let bad_alongside_path = dir.join("corrupt-alongside-admission.capybrushes");
         std::fs::write(&tip_pack_path, &tip_pack_bytes).unwrap();

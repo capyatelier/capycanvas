@@ -785,6 +785,7 @@ brush-library-import-refusal-missing-asset = このブラシファイルには�
 brush-library-import-refusal-invalid-image = このブラシファイルに読み込めない先端またはテクスチャ画像が含まれています。
 brush-library-import-refusal-no-brushes = このファイルに読み込めるブラシはありません。
 brush-library-export-refusal-no-brushes = 書き出すブラシを1つ以上選んでください。
+brush-library-export-not-shared = 共有できません：{ $brushes }。コピーを保存するには「ブラシをバックアップ」を使ってください。
 brush-edit-last-stroke-hint = キャンバスに描いて試す
 brush-edit-last-stroke-not-available = 「{ $brush }」では使えません
 brush-edit-last-stroke-updates-on-release = 手を離すと更新

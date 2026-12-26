@@ -812,6 +812,7 @@ brush-library-import-refusal-missing-asset = Bu fırça dosyasında bir uç veya
 brush-library-import-refusal-invalid-image = Bu fırça dosyası okunamayan bir uç veya doku görseli içeriyor.
 brush-library-import-refusal-no-brushes = Bu dosya içe aktarılabilecek fırça içermiyor.
 brush-library-export-refusal-no-brushes = Dışa aktarmak için en az bir fırça seçin.
+brush-library-export-not-shared = Paylaşılamıyor: { $brushes }. Kopyasını kaydetmek için Fırçaları Yedekle'yi kullanın.
 brush-edit-last-stroke-hint = Tuvalde deneyin
 brush-edit-last-stroke-not-available = { $brush } için kullanılamaz
 brush-edit-last-stroke-updates-on-release = Bırakınca güncellenir

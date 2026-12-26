@@ -813,6 +813,7 @@ brush-library-import-refusal-missing-asset = This brush file is missing a tip or
 brush-library-import-refusal-invalid-image = This brush file contains an unreadable tip or texture image.
 brush-library-import-refusal-no-brushes = This file contains no brushes that can be imported.
 brush-library-export-refusal-no-brushes = Choose at least one brush to export.
+brush-library-export-not-shared = Can't be shared: { $brushes }. To save a copy, use Back Up Brushes.
 brush-edit-last-stroke-hint = Draw on the canvas to try
 brush-edit-last-stroke-not-available = Not available for { $brush }
 brush-edit-last-stroke-updates-on-release = Updates when you let go

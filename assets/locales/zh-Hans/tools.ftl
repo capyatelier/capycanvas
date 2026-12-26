@@ -785,6 +785,7 @@ brush-library-import-refusal-missing-asset = 此画笔文件缺少笔尖或纹�
 brush-library-import-refusal-invalid-image = 此画笔文件包含无法读取的笔尖或纹理图像。
 brush-library-import-refusal-no-brushes = 此文件中没有可导入的画笔。
 brush-library-export-refusal-no-brushes = 请至少选择一支画笔导出。
+brush-library-export-not-shared = 无法分享：{ $brushes }。如需保存副本，请使用“备份画笔”。
 brush-edit-last-stroke-hint = 在画布上画一笔试试
 brush-edit-last-stroke-not-available = 此功能不适用于{ $brush }
 brush-edit-last-stroke-updates-on-release = 松开后更新

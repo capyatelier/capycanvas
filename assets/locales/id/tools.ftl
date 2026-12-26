@@ -948,6 +948,7 @@ brush-library-import-refusal-missing-asset = File kuas ini kekurangan gambar uju
 brush-library-import-refusal-invalid-image = File kuas ini berisi gambar ujung atau tekstur yang tidak dapat dibaca.
 brush-library-import-refusal-no-brushes = File ini tidak berisi kuas yang dapat diimpor.
 brush-library-export-refusal-no-brushes = Pilih setidaknya satu kuas untuk diekspor.
+brush-library-export-not-shared = Tidak bisa dibagikan: { $brushes }. Untuk menyimpan salinan, gunakan Cadangkan Kuas.
 brush-edit-last-stroke-hint = Coba di kanvas
 brush-edit-last-stroke-not-available = Tidak tersedia untuk { $brush }
 brush-edit-last-stroke-updates-on-release = Diperbarui saat dilepas

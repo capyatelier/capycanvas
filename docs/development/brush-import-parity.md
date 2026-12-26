@@ -14,8 +14,8 @@ apps, such as Krita's `.kpp` and `.bundle`, don't import.
 
 Each importer returns a [recipe](../reference/brush-recipe.md) for every brush
 (`ReadBrushes`), with the second brush of a dual brush as its second part and the
-file's own values in `source`. The library still stores and paints the main brush
-alone, so the marks of a second brush don't show yet.
+file's own values in `source`. The library keeps both brushes, and the canvas
+paints the main one alone, so the marks of a second brush don't show yet.
 
 | Source | Today | What import needs |
 | --- | --- | --- |
@@ -26,6 +26,9 @@ alone, so the marks of a second brush don't show yet.
 Exporting to `.abr` drops the second tip.
 
 ## Photoshop brushes
+
+Size and angle jitter import with Photoshop's range: size only shrinks, down to
+the minimum in the file, and the tip turns up to half a turn either way.
 
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
@@ -79,31 +82,33 @@ Exporting to `.abr` drops the second tip.
 
 ## Procreate brushes
 
+These import with their own pressure curves and tilt angles, and paint without a
+known loss: StreamLine, stabilisation, motion filtering and pressure smoothing;
+spacing with its jitter; tapers, one for the finger and one for the pen; the
+shape's rotation, scatter, count, flips, roundness, roll and azimuth; colour
+jitter for each stamp and each stroke, with lighter and darker apart; the six
+rendering modes; bleed, falloff and alpha threshold.
+
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
-| StreamLine, stabilisation and motion filtering | **Silent.** The strongest one is used | Each smoothing kept separately |
-| Spacing jitter | **Silent.** Jitter only widens the gap, up to its full range. Older brushes, and brushes that also change spacing with speed or pressure, use a narrower range that can also close the gap | Each spacing jitter setting |
-| Speed effects | **Silent.** Positive size and opacity speed values make strokes faster than 1500 pixels a second thinner and fainter, and speed spacing widens their gap. Capy measures speed in drawing pixels, so zooming out makes the same hand speed count as faster. Effects stop growing at 2000 pixels a second. Negative values, and speed spacing on brushes with spacing jitter, are lost | Signed speed controls, spacing with jitter and Procreate's speed scale |
-| Separate touch and Apple Pencil settings | **Silent.** Both use one size taper, preferring the Pencil's. When both are complete and each has no size effect or no length, taper stays off. Opacity taper is lost | Separate settings by input |
-| Shape | **Silent.** Randomized turns the tip a random amount for each stroke. Partial or reversed rotation becomes full forward rotation or none. Roll takes precedence over azimuth; lateral and lengthwise jitter import | Each shape setting |
-| Grain movement | **Silent.** Moving and texturized grain keep their scale and orientation; only moving grain turns with or against the stroke and reads zoom and a new start position. Movement strength and filtering are lost | Movement and filtering |
-| Grain depth | **Silent.** Depth jitter imports only on moving grain at full depth with no minimum, tilt or depth pressure curve. Depth minimum and pressure response are lost | Depth controls and minimum |
-| Bleed and pen effects | **Silent.** Bleed is left off. Some pressure, tilt and roll effects import. Tilt acts only past each control's tilt angle, up to the 57° lean Capy measures; tilt size grows the brush from its upright size, so Brush size shows the leaning size. Size and opacity keep their own shaped pressure curves, and so does flow when Overall is a straight line; other pressure responses use Overall or a straight line, and two curves are never combined | Bleed and each effect |
-| Rendering modes | **Silent.** Six modes become four ways of overlapping dabs | Procreate's rendering modes |
-| Wet mix | Dilution, Charge and Attack become how much paint each 0.4 diameters lays, using the charge left after a short stroke, so a brush never runs dry; a brush with full dilution, no charge and no attack becomes water. Grade and blur jitter are dropped; either gives the same wet mix report. Other losses can be silent | Procreate's wet mix |
-| Lighter and darker jitter | **Silent.** With no darker jitter, lighter jitter only lightens: per stroke, and per dab with one copy and no lightness jitter pressure curve. Otherwise the larger amount lightens and darkens | Each jitter |
-| Blend modes | **Silent.** Unrecognised brush modes keep Normal; unrecognised grain modes use Multiply | The missing modes |
-| Brush size | **Silent.** Estimated in pixels from where the size sits between its minimum and maximum, with its own scale for round tips. The minimum and maximum also set how far pressure thins the brush; the size control goes past both | Procreate's size law |
-| Wet and burnt edges | Left out; any amount of either is reported once per file | Both edges |
-| Metallic and roughness | Left out; reported for material images, bundled paths or metallic above 1%. Roughness alone isn't reported | Materials for 3D painting |
-| Procreate's built-in tips and textures | Similar Capy images; reported. A named blank grain gets no stand-in | — |
-| Brush previews | **Silent.** Preview size, pressure and tilt import, and the brush list draws Procreate's sample stroke with them. The extra size Procreate gives fast brushes in its preview and the wet mix preview switch are left out | Both |
+| Speed effects | **Silent.** Size and opacity follow speed in both directions, from 1500 to 7500 points a second on the screen, and speed spacing widens the gap. A negative speed spacing is lost | Negative speed spacing, and a check of the speed scale |
+| Tilt | **Silent.** Each effect starts past its own tilt angle and is full at a lean of 64° | A check of the tilt scale |
+| Size and opacity of the smudge and erase sliders | **Silent.** The brush takes the paint slider's size and opacity for every tool. The others stay in `source` | Values for each tool |
+| Grain movement | **Silent.** Movement, scale, zoom, rotation, a new start position and grain that stays with the screen import. Filtering is only off or on | Procreate's two kinds of filtering |
+| Grain depth | **Silent.** On moving grain, depth imports with its minimum, jitter, pressure curve and tilt. Texturized grain has one depth for the whole stroke, so those four don't count | Depth that changes along a texturized stroke |
+| Wet mix | Dilution, Pull, blur and wetness jitter import. Charge and Attack count only when both are 0 and Dilution is full, which makes a brush that only moves paint; other brushes start full and never run dry. Grade and blur jitter are left out; reported. Other losses are silent | Procreate's wet mix |
+| Blend modes | **Silent.** Brush and grain modes that aren't recognised become Normal. The grain modes Hue, Saturation, Color and Luminosity leave the stroke as it is | The missing modes |
+| Brush size | **Silent.** Estimated in pixels from where the paint slider sits between the smallest and largest size, with its own scale for round tips | A check of the size scale |
+| Wet and burnt edges | Both import, with the burnt edge's blend mode. They are approximate on brushes that mix paint; reported. A brush at full Dilution has none | Both edges on brushes that mix paint |
+| Metallic and roughness | Left out; reported for material images, bundled paths or metallic above 1%. A roughness amount alone isn't reported | Materials for 3D painting |
+| Procreate's built-in tips and textures | Similar Capy images; reported. A named blank grain gets a plain white grain if its brightness and contrast weaken the paint, and none otherwise | — |
+| Brush previews | **Silent.** The preview's size, pressure, tilt, single stamp and wet mix switch import, and Brushes draws Procreate's sample stroke with them. The extra size Procreate gives fast brushes in its preview is left out | That extra size |
 
 ## Losses shared by all three
 
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
-| Large tip images | Images over 512 px on the long side are reduced; reported. Non-square tips keep their proportions | Larger tip images |
+| Large tip images | Images over 512 px on the long side are reduced, over 1024 px in Procreate files; reported. Non-square tips keep their proportions, except in Procreate files, where they are stretched to a square | Larger tip images |
 | Large textures | **Silent.** Textures over 4096 px on the long side lose detail; their scale keeps the repeat as closely as rounding and the 0.05–16 scale range allow | Larger textures |
 | Settings the file doesn't set | **Silent.** Missing opacity can take Paintbrush's in Photoshop and Clip Studio; Procreate places paint opacity between a valid minimum and maximum, or caps it by a valid maximum, falling back to the maximum or 100%. Missing smoothing can take Paintbrush's in all three | A neutral base for imports |
 | Partial files | Clip Studio stops at 256 brushes. Procreate checks up to 256 brush folders and can keep earlier brushes when memory runs out; both report it. Photoshop has no 256-brush limit. Some damaged entries and non-brush tools are skipped and reported, and a whole file can fail | — |

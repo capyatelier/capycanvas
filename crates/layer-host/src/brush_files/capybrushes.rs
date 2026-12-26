@@ -1,100 +1,165 @@
 use super::{check_cancelled, manifest_refusal, BrushJobBudget, ReadBrushes};
+use layer_core::authored::PortableId;
 use layer_core::package::archive::{crc32, write_archive, Directory, InputMember, BRUSHES_MIMETYPE};
+use layer_core::recipe::{self, built_in_picture, table::PROCREATE_RECIPE_BYTES, PictureUse, Reading, SavedRecipe};
+use layer_core::tip_masks::builtin_picture_png;
 use layer_ui::brush_pack::{
-    canonical_asset_path, parse_manifest_strict, BrushArchiveManifest, BrushImportNote,
-    BrushImportRefusal, PackAsset, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA,
+    manifest_version, parse_manifest_strict, BrushArchiveManifest, BrushImportRefusal, BrushPack, PackManifest,
+    BRUSH_ARCHIVE_RECIPE_VERSION, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA, MAX_PACK_PICTURES,
 };
-use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, BrushAssetKind, BRUSH_ASSET_BYTES};
+use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 
-#[derive(Clone, Debug)]
-pub struct ReadBrushArchive {
-    pub manifest: BrushArchiveManifest,
-    pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
-    pub notes: Vec<BrushImportNote>,
-    pub imported: ReadBrushes,
-}
+const PICTURE_BYTES: usize = 32 << 20;
 
-pub(super) fn read_archive_manifest<R: Read + Seek>(
-    input: &mut R, budget: Option<&mut BrushJobBudget>,
-) -> Result<(Directory, BrushArchiveManifest), BrushImportRefusal> {
-    let dir = Directory::read_with_mimetype(input, BRUSHES_MIMETYPE, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA as u64)
-        .map_err(|_| BrushImportRefusal::Unreadable)?;
-    let member = dir.member("manifest.json").cloned().ok_or(BrushImportRefusal::DamagedFile)?;
-    if let Some(budget) = budget { budget.charge_bytes(member.length)?; }
-    let bytes = dir.read_member(input, &member, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::DamagedFile)?;
-    let manifest = parse_manifest_strict(&bytes).map_err(manifest_refusal)?;
-    Ok((dir, manifest))
+fn fits(kind: BrushAssetKind, name: &str, png: &[u8]) -> bool {
+    match kind {
+        BrushAssetKind::Tip => stored_tip(name, png).is_ok(),
+        BrushAssetKind::Texture => stored_paper(name, png).is_ok(),
+    }
 }
 
 pub fn write_capybrushes(
-    output: &mut impl Write, manifest: &BrushArchiveManifest, mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
+    output: &mut impl Write, pack: &BrushPack, mut load: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
 ) -> Result<(), BrushImportRefusal> {
-    let required = manifest.required_assets();
-    let mut final_manifest = manifest.clone();
-    final_manifest.assets.clear();
-    final_manifest.canonicalize();
-    final_manifest.version = final_manifest.required_version();
-    let (mut asset_blobs, mut total_png_bytes) = (Vec::with_capacity(required.len()), 0u64);
-    for (kind, id) in required {
-        let png = load_asset_png(kind, &id)?;
-        match kind {
-            BrushAssetKind::Tip => { stored_tip(&id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; }
-            BrushAssetKind::Texture => { stored_paper(&id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; }
+    let mut pack = pack.clone();
+    let (mut names, mut images) = (BTreeMap::new(), BTreeMap::new());
+    for (name, kind) in pack.pictures() {
+        let png = if let Some(asset) = built_in_picture(&name) { builtin_picture_png(asset).ok_or(BrushImportRefusal::MissingAsset)?.into_owned() } else { load(kind, &name)? };
+        let checksum = sha256_hex(&png);
+        if checksum != name {
+            if !fits(kind, &name, &png) { return Err(BrushImportRefusal::InvalidImage); }
+            names.insert(name, checksum.clone());
         }
-        total_png_bytes = total_png_bytes.checked_add(png.len() as u64).ok_or(BrushImportRefusal::TooManyAssets)?;
-        if total_png_bytes > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
-        let path = canonical_asset_path(kind, &id);
-        final_manifest.assets.push(PackAsset { kind, id, path: path.clone(), sha256: sha256_hex(&png), bytes: png.len() as u64 });
-        asset_blobs.push((path, png));
+        images.insert(checksum, png);
     }
-    final_manifest.validate().map_err(manifest_refusal)?;
-    let manifest_bytes = serde_json::to_vec(&final_manifest).map_err(|_| BrushImportRefusal::DamagedFile)?;
-    if manifest_bytes.len() > MAX_BRUSH_ARCHIVE_METADATA { return Err(BrushImportRefusal::TooManyAssets); }
-    let (mut mime_reader, mut manifest_reader) = (Cursor::new(BRUSHES_MIMETYPE), Cursor::new(manifest_bytes.as_slice()));
-    let mut asset_readers: Vec<_> = asset_blobs.into_iter().map(|(p, b)| (p, b.len() as u64, crc32(&b), Cursor::new(b))).collect();
-    let mut members = Vec::with_capacity(2 + asset_readers.len());
-    members.push(InputMember { name: "mimetype", length: BRUSHES_MIMETYPE.len() as u64, crc32: crc32(BRUSHES_MIMETYPE), input: &mut mime_reader });
-    members.push(InputMember { name: "manifest.json", length: manifest_bytes.len() as u64, crc32: crc32(&manifest_bytes), input: &mut manifest_reader });
-    for (path, length, crc, reader) in &mut asset_readers {
-        members.push(InputMember { name: path.as_str(), length: *length, crc32: *crc, input: reader });
+    pack.rename_pictures(&names);
+    let mut files = vec![("mimetype".to_owned(), BRUSHES_MIMETYPE.to_vec()), ("manifest.json".to_owned(), pack.manifest().map_err(|_| BrushImportRefusal::DamagedFile)?)];
+    for brush in &pack.brushes {
+        files.push((format!("brushes/{}.json", brush.recipe.id().ok_or(BrushImportRefusal::DamagedFile)?), brush.recipe.text().as_bytes().to_vec()));
     }
+    let limit = if pack.library.is_some() { BRUSH_ASSET_ENTRIES } else { MAX_PACK_PICTURES };
+    let bytes: usize = files.iter().map(|(_, file)| file.len()).chain(images.values().map(Vec::len)).sum();
+    if images.len() > limit || pack.library.is_none() && bytes as u64 > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
+    files.extend(images.into_iter().map(|(name, png)| (format!("images/{name}.png"), png)));
+    let mut readers: Vec<_> = files.iter().map(|(_, file)| Cursor::new(file.as_slice())).collect();
+    let mut members: Vec<_> = files.iter().zip(&mut readers).map(|((name, file), input)| InputMember { name, length: file.len() as u64, crc32: crc32(file), input }).collect();
     write_archive(output, &mut members, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::Unreadable)
 }
 
-pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushArchive, BrushImportRefusal> {
+pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushes, BrushImportRefusal> {
     check_cancelled(cancelled)?;
     budget.charge_file()?;
     if input.seek(SeekFrom::End(0)).map_err(|_| BrushImportRefusal::Unreadable)? > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
-    let (dir, manifest) = read_archive_manifest(input, Some(budget))?;
-    check_cancelled(cancelled)?;
-    budget.charge_brushes(manifest.brushes.len())?;
-    let mut expected_paths = BTreeSet::from(["mimetype".to_string(), "manifest.json".to_string()]);
-    let mut total_png_bytes = 0u64;
-    for asset in &manifest.assets {
-        let Some(member) = dir.member(&asset.path) else { return Err(BrushImportRefusal::MissingAsset); };
-        if member.compressed_length.is_some() || member.length != asset.bytes { return Err(BrushImportRefusal::DamagedFile); }
-        total_png_bytes = total_png_bytes.checked_add(asset.bytes).ok_or(BrushImportRefusal::TooManyAssets)?;
-        expected_paths.insert(asset.path.clone());
+    let dir = Directory::read_with_mimetype(input, BRUSHES_MIMETYPE, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA as u64)
+        .map_err(|_| BrushImportRefusal::Unreadable)?;
+    let member = dir.member("manifest.json").ok_or(BrushImportRefusal::DamagedFile)?;
+    budget.charge_bytes(member.length)?;
+    let manifest = dir.read_member(input, member, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::DamagedFile)?;
+    let mut read = if manifest_version(&manifest).is_some_and(|version| version < BRUSH_ARCHIVE_RECIPE_VERSION) {
+        read_beta(input, &dir, parse_manifest_strict(&manifest).map_err(manifest_refusal)?, budget, cancelled)?
+    } else {
+        read_recipes(input, &dir, PackManifest::read(&manifest).map_err(manifest_refusal)?, budget, cancelled)?
+    };
+    let used = read.pack.pictures();
+    read.pictures.retain(|name, _| used.contains_key(name) && built_in_picture(name).is_none());
+    if read.pack.brushes.is_empty() && read.pack.library.is_none() && let Some((_, why)) = read.skipped.first() { return Err(*why); }
+    Ok(read)
+}
+
+fn read_recipes<R: Read + Seek>(
+    input: &mut R, dir: &Directory, manifest: PackManifest, budget: &mut BrushJobBudget, cancelled: &AtomicBool,
+) -> Result<ReadBrushes, BrushImportRefusal> {
+    let (mut files, mut images) = (BTreeMap::new(), Vec::new());
+    for member in &dir.members {
+        let inside = |folder: &str, end: &str| member.name.strip_prefix(folder)?.strip_suffix(end);
+        if let Some(id) = inside("brushes/", ".json").and_then(|name| name.parse::<PortableId>().ok()) {
+            files.insert(id, member);
+        } else if let Some(name) = inside("images/", ".png").filter(|name| valid_paper_id(name)) {
+            images.push((name, member));
+        } else if !["mimetype", "manifest.json"].contains(&member.name.as_str()) {
+            return Err(BrushImportRefusal::DamagedFile);
+        }
     }
-    if dir.members.len() != expected_paths.len() { return Err(BrushImportRefusal::DamagedFile); }
-    budget.charge_assets(manifest.assets.len(), total_png_bytes)?;
-    let mut assets = BTreeMap::new();
+    if manifest.listed().any(|id| !files.contains_key(&id)) { return Err(BrushImportRefusal::DamagedFile); }
+    let whole: u64 = dir.members.iter().map(|member| member.length).sum();
+    if !manifest.is_backup() && (images.len() > MAX_PACK_PICTURES || whole > BRUSH_ASSET_BYTES) { return Err(BrushImportRefusal::TooManyAssets); }
+    budget.charge_brushes(files.len())?;
+    budget.charge_bytes(files.values().map(|member| member.length).sum())?;
+    budget.charge_assets(images.len(), images.iter().map(|(_, member)| member.length).sum())?;
+    let mut read = ReadBrushes::default();
+    for (name, member) in images {
+        check_cancelled(cancelled)?;
+        let png = dir.read_member(input, member, PICTURE_BYTES).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        if sha256_hex(&png) != name { return Err(BrushImportRefusal::DamagedFile); }
+        read.pictures.insert(name.to_owned(), png);
+    }
+    read.skip_unknown(&manifest.skipped);
+    let mut checked = BTreeMap::new();
+    let mut usable = |used: PictureUse, name: &str| -> Result<(), BrushImportRefusal> {
+        let png = read.pictures.get(name).ok_or(BrushImportRefusal::MissingAsset)?;
+        let whole = *checked.entry((used, name.to_owned())).or_insert_with(|| match used {
+            PictureUse::Tip => fits(BrushAssetKind::Tip, name, png),
+            PictureUse::Texture => fits(BrushAssetKind::Texture, name, png),
+            PictureUse::Original => true,
+        });
+        if whole { Ok(()) } else { Err(BrushImportRefusal::InvalidImage) }
+    };
+    let mut recipes = BTreeMap::new();
+    for (id, member) in files {
+        check_cancelled(cancelled)?;
+        let bytes = dir.read_member(input, member, PROCREATE_RECIPE_BYTES).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let (name, found) = match recipe::read(&bytes) {
+            Reading::Recipe(recipe) if recipe.main.engine.stays_in_the_app() && !manifest.is_backup() => (Some(recipe.name), Err(BrushImportRefusal::DamagedFile)),
+            Reading::Recipe(recipe) => {
+                let found = recipe.pictures().try_for_each(|(used, name)| usable(used, name));
+                (Some(recipe.name.clone()), found.map(|()| SavedRecipe::from(&*recipe)))
+            }
+            Reading::NeedsNewer { name, images } => {
+                let found = images.iter().try_for_each(|name| usable(PictureUse::Original, name));
+                (name, found.and_then(|()| Ok(String::from_utf8(bytes).map_err(|_| BrushImportRefusal::DamagedFile)?.into())))
+            }
+            Reading::Mistakes(_) => (serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|json| json["name"].as_str().map(str::to_owned)), Err(BrushImportRefusal::DamagedFile)),
+        };
+        let name = name.unwrap_or_else(|| member.name.clone());
+        match found.and_then(|recipe| Some(recipe).filter(|recipe| recipe.id() == Some(id)).ok_or(BrushImportRefusal::DamagedFile)) {
+            Ok(recipe) => { recipes.insert(id, (name, recipe)); }
+            Err(why) => read.skipped.push((name, why)),
+        }
+    }
+    read.pack = manifest.pack(recipes);
+    read.pack.keep_changes_with(|kind, name| usable(if kind == BrushAssetKind::Tip { PictureUse::Tip } else { PictureUse::Texture }, name).is_ok());
+    Ok(read)
+}
+
+fn read_beta<R: Read + Seek>(
+    input: &mut R, dir: &Directory, manifest: BrushArchiveManifest, budget: &mut BrushJobBudget, cancelled: &AtomicBool,
+) -> Result<ReadBrushes, BrushImportRefusal> {
+    budget.charge_brushes(manifest.brushes.len())?;
+    let mut expected: BTreeSet<_> = ["mimetype", "manifest.json"].into();
+    let mut total = 0u64;
+    for asset in &manifest.assets {
+        let member = dir.member(&asset.path).ok_or(BrushImportRefusal::MissingAsset)?;
+        if member.compressed_length.is_some() || member.length != asset.bytes { return Err(BrushImportRefusal::DamagedFile); }
+        total = total.saturating_add(asset.bytes);
+        expected.insert(&asset.path);
+    }
+    if dir.members.len() != expected.len() { return Err(BrushImportRefusal::DamagedFile); }
+    budget.charge_assets(manifest.assets.len(), total)?;
+    let (mut read, mut names) = (ReadBrushes::default(), BTreeMap::new());
     for asset in &manifest.assets {
         check_cancelled(cancelled)?;
-        let member = dir.member(&asset.path).unwrap().clone();
-        let png = dir.read_member(input, &member, asset.bytes as usize).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let png = dir.read_member(input, dir.member(&asset.path).unwrap(), PICTURE_BYTES).map_err(|_| BrushImportRefusal::DamagedFile)?;
         if sha256_hex(&png) != asset.sha256 { return Err(BrushImportRefusal::DamagedFile); }
-        let decoded_bytes = match asset.kind {
-            BrushAssetKind::Tip => { let (w, h, _) = stored_tip(&asset.id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; u64::from(w).saturating_mul(u64::from(h)) }
-            BrushAssetKind::Texture => { let s = stored_paper(&asset.id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; u64::from(s.extent[0]).saturating_mul(u64::from(s.extent[1])) }
-        };
-        if decoded_bytes > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
-        assets.insert((asset.kind, asset.id.clone()), png);
+        if !fits(asset.kind, &asset.id, &png) { return Err(BrushImportRefusal::InvalidImage); }
+        names.insert(asset.id.clone(), read.add_picture(png));
     }
-    Ok(ReadBrushArchive { manifest, assets, notes: Vec::new(), imported: ReadBrushes::default() })
+    read.skip_unknown(&manifest.skipped);
+    read.pack = manifest.into_pack().map_err(|_| BrushImportRefusal::DamagedFile)?;
+    read.pack.rename_pictures(&names);
+    Ok(read)
 }
 
 #[cfg(test)]
@@ -102,12 +167,42 @@ mod tests {
     use super::*;
     use crate::brush_files::classify::{classify_prefix, PrefixClass, WorkspaceFileKind};
     use crate::brush_files::tests::as_recipe;
-    use layer_core::authored::PortableId;
     use layer_core::DefaultBrushPreset;
     use layer_ui::brush_library::{BrushLibraryOp, SetKey};
-    use layer_ui::brush_pack::{BrushArchiveKind, BrushExportTarget, ImportPackFilePlan, PortableBrushRef, RestoreBackupMode};
+    use layer_ui::brush_pack::{BrushExportTarget, ImportPackFilePlan, PortableBrushRef, RestoreBackupMode};
     use layer_ui::{Localizer, PenInput, SavedBrushTexture, SavedBrushTip, Tool, ToolMemory, ToolSlotMemory, UiLanguage};
-    use std::io::Cursor;
+    use serde_json::{json, Value as Json};
+
+    fn read(file: &[u8]) -> Result<ReadBrushes, BrushImportRefusal> {
+        read_capybrushes(&mut Cursor::new(file), &mut BrushJobBudget::for_process(), &AtomicBool::new(false))
+    }
+
+    fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut readers: Vec<_> = files.iter().map(|(_, file)| Cursor::new(file.as_slice())).collect();
+        let mut members: Vec<_> = files.iter().zip(&mut readers).map(|((name, file), input)| InputMember { name, length: file.len() as u64, crc32: crc32(file), input }).collect();
+        let mut out = Vec::new();
+        write_archive(&mut out, &mut members, 1 << 20).unwrap();
+        out
+    }
+
+    fn unzip(file: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut input = Cursor::new(file);
+        let dir = Directory::read_with_mimetype(&mut input, BRUSHES_MIMETYPE, 1 << 10, 1 << 20).unwrap();
+        dir.members.iter().map(|member| (member.name.clone(), dir.read_member(&mut input, member, 1 << 24).unwrap())).collect()
+    }
+
+    fn change_json(file: &mut [u8], change: impl FnOnce(&mut Json)) -> Vec<u8> {
+        let mut json = serde_json::from_slice(file).unwrap();
+        change(&mut json);
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    fn restored(pack: BrushPack) -> ToolMemory {
+        let mut tools = ToolMemory::default();
+        let op = BrushLibraryOp::RestoreBackup { pack: Box::new(pack), mode: RestoreBackupMode::Replace, skipped: Vec::new() };
+        op.apply(&mut tools, &mut ToolSlotMemory::default(), &Localizer::shared(UiLanguage::English)).unwrap();
+        tools
+    }
 
     fn sample_tip_and_texture() -> ((String, Vec<u8>), (String, Vec<u8>)) {
         let tip_pixels = vec![205u8; 24 * 24];
@@ -174,33 +269,39 @@ mod tests {
             }
         };
 
-        let pack_manifest = tools
-            .capture_brush_pack(&BrushExportTarget::Set { set: SetKey::Own(set_id) }, &loc)
-            .unwrap();
+        let checksums = BTreeMap::from([(tip_id.clone(), sha256_hex(&tip_png)), (tex_id.clone(), sha256_hex(&tex_png))]);
+        let painted = |mut pack: BrushPack| { pack.rename_pictures(&checksums); as_recipe(&pack.brushes[0].painted().unwrap()) };
+
+        let pack = tools.capture_brush_pack(&BrushExportTarget::Set { set: SetKey::Own(set_id) }, &loc).unwrap();
         let mut pack_bytes = Vec::new();
-        write_capybrushes(&mut pack_bytes, &pack_manifest, load_png).unwrap();
+        write_capybrushes(&mut pack_bytes, &pack, load_png).unwrap();
+        let decoded_pack = read(&pack_bytes).unwrap();
+        assert!(decoded_pack.pack.library.is_none());
+        assert_eq!((decoded_pack.pack.sets.len(), decoded_pack.pack.sets[0].name.as_str()), (1, "Studio Inks"));
+        assert_eq!((decoded_pack.pack.brushes.len(), decoded_pack.pack.brushes[0].set), (1, Some(0)));
+        assert_eq!(decoded_pack.pack.brushes[0].recipe.id(), Some(own_uid));
+        assert_eq!(painted(decoded_pack.pack), painted(pack));
+        assert_eq!(decoded_pack.pictures.into_values().collect::<BTreeSet<_>>(), [tip_png.clone(), tex_png.clone()].into());
 
-        let mut budget = BrushJobBudget::for_process();
-        let cancelled = AtomicBool::new(false);
-        let decoded_pack = read_capybrushes(&mut Cursor::new(&pack_bytes), &mut budget, &cancelled).unwrap();
-        assert_eq!(decoded_pack.manifest.kind, BrushArchiveKind::Pack);
-        assert_eq!(decoded_pack.manifest.sets.len(), 1);
-        assert_eq!(decoded_pack.manifest.brushes.len(), 1);
-        let brush = &decoded_pack.manifest.brushes[0];
-        assert_eq!(brush.uid, own_uid);
-        assert_eq!(as_recipe(&brush.to_snapshot().unwrap()), as_recipe(&tools.brush(own_id).unwrap()));
-        assert_eq!(decoded_pack.assets.len(), 2);
-
-        let backup_manifest = tools
-            .capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc)
-            .unwrap();
+        let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
         let mut backup_bytes = Vec::new();
-        write_capybrushes(&mut backup_bytes, &backup_manifest, load_png).unwrap();
-        let decoded_backup = read_capybrushes(&mut Cursor::new(&backup_bytes), &mut BrushJobBudget::for_process(), &cancelled).unwrap();
-        assert_eq!(decoded_backup.manifest.kind, BrushArchiveKind::Backup);
-        assert_eq!(decoded_backup.manifest.pins, vec![PortableBrushRef::Own(own_uid)]);
-        assert!(decoded_backup.manifest.sets.iter().any(|s| s.uid == set_uid));
-        assert!(decoded_backup.manifest.overrides.iter().any(|o| o.target == PortableBrushRef::Builtin(DefaultBrushPreset::Pencil)));
+        write_capybrushes(&mut backup_bytes, &backup, load_png).unwrap();
+        let decoded_backup = read(&backup_bytes).unwrap();
+        assert!(decoded_backup.pack.sets.iter().any(|s| s.id == set_uid));
+        let library = decoded_backup.pack.library.as_ref().unwrap();
+        assert_eq!(library.pins, vec![PortableBrushRef::Own(own_uid)]);
+        assert_eq!(library.brushes[&PortableBrushRef::Builtin(DefaultBrushPreset::Pencil)].changes.settings["size"], 24.0);
+        assert_eq!(decoded_backup.pictures.len(), 2, "pictures that only an unsaved change uses");
+        let again = restored(decoded_backup.pack);
+        let id = again.own_brush_uids().find(|(_, uid)| *uid == own_uid).unwrap().0;
+        let saved = serde_json::to_value(&again).unwrap();
+        assert_eq!(saved["tips"][id.to_string()], json!({"kind": "image", "asset": layer_core::tip_masks::tip_asset_id(&checksums[&tip_id])}));
+
+        let mut files = unzip(&backup_bytes);
+        files.retain(|(name, _)| *name != format!("images/{}.png", checksums[&tip_id]));
+        let without_tip = read(&zip(&files)).unwrap();
+        let kept = &without_tip.pack.library.as_ref().unwrap().brushes[&PortableBrushRef::Own(own_uid)].changes;
+        assert_eq!((kept.tip.is_some(), kept.texture.is_some(), without_tip.skipped.len()), (false, true, 0));
 
         assert_eq!(classify_prefix(&pack_bytes, "renamed.zip"), PrefixClass::BrushArchive);
         assert_eq!(classify_prefix(&backup_bytes, "renamed.bin"), PrefixClass::BrushArchive);
@@ -218,25 +319,112 @@ mod tests {
         };
         let before = painted(&library);
         let mut seen = BTreeSet::new();
-        for (name, version) in [("version-1", 1), ("version-2", 2), ("version-3", 3), ("version-4", 4), ("backup", 4)] {
-            let mut file = std::fs::File::open(folder.join(name).with_extension("capybrushes")).unwrap();
-            let manifest = read_capybrushes(&mut file, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap_or_else(|why| panic!("{name}: {why:?}")).manifest;
-            assert_eq!(manifest.version, version, "{name}");
+        for name in ["version-1", "version-2", "version-3", "version-4", "backup"] {
+            let file = std::fs::read(folder.join(name).with_extension("capybrushes")).unwrap();
+            let ReadBrushes { pack, pictures, skipped, .. } = read(&file).unwrap_or_else(|why| panic!("{name}: {why:?}"));
+            assert_eq!(skipped, [], "{name}");
+            let manifest: Json = serde_json::from_slice(&unzip(&file)[1].1).unwrap();
+            let checksums: BTreeMap<_, _> = manifest["assets"].as_array().into_iter().flatten().map(|asset| ["id", "sha256"].map(|key| asset[key].as_str().unwrap().to_owned())).map(|[id, checksum]| (id, checksum)).collect();
+            assert!(pictures.keys().collect::<BTreeSet<_>>() == checksums.values().collect(), "{name}");
             let mut tools = ToolMemory::default();
             let op = if name == "backup" {
-                BrushLibraryOp::RestoreBackup { manifest: Box::new(manifest), mode: RestoreBackupMode::Replace }
+                BrushLibraryOp::RestoreBackup { pack: Box::new(pack), mode: RestoreBackupMode::Replace, skipped: Vec::new() }
             } else {
-                BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: name.into(), manifest, notes: Vec::new() }], skipped: Vec::new() }
+                BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: name.into(), pack, notes: Vec::new() }], skipped: Vec::new() }
             };
             op.apply(&mut tools, &mut ToolSlotMemory::default(), &loc).unwrap();
             let after = painted(&tools);
             assert!(name != "backup" || after.keys().eq(before.keys()));
             for (brush, after) in after {
-                assert_eq!(after, before[&brush], "{name}: {brush}");
+                let mut before = before[&brush].clone();
+                before.rename_pictures(&checksums);
+                assert_eq!(after, before, "{name}: {brush}");
                 if name != "backup" { seen.insert(brush); }
             }
         }
         assert!(seen.iter().eq(before.keys()));
+    }
+
+    #[test]
+    fn a_backup_brings_every_brush_and_change_back_and_a_shared_set_makes_copies() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.2.0-beta");
+        let beta = unzip(&std::fs::read(folder.join("backup.capybrushes")).unwrap());
+        let manifest: Json = serde_json::from_slice(&beta[1].1).unwrap();
+        let assets = manifest["assets"].as_array().unwrap().iter().map(|asset| ["id", "sha256", "path"].map(|key| asset[key].as_str().unwrap()));
+        let checksums: BTreeMap<_, _> = assets.clone().map(|[id, checksum, _]| (id.to_owned(), checksum.to_owned())).collect();
+        let pictures: BTreeMap<_, _> = assets.map(|[id, _, path]| (id, &beta.iter().find(|(name, _)| name == path).unwrap().1)).collect();
+        let load = |_, name: &str| pictures.get(name).map(|png| png.to_vec()).ok_or(BrushImportRefusal::MissingAsset);
+
+        let mut library: Json = serde_json::from_str(&std::fs::read_to_string(folder.join("library.json")).unwrap()).unwrap();
+        let brushes = library["tools"]["brushes"].as_object_mut().unwrap();
+        let (woken, twin) = brushes.iter().find(|(_, own)| own["name"] == "Woken mask").map(|(id, own)| (id.clone(), own.clone())).unwrap();
+        let asset = twin["second_tip"]["asset"].as_str().unwrap();
+        let other = pictures.keys().map(|id| layer_core::tip_masks::tip_asset_id(id)).find(|other| other != asset && manifest.to_string().contains(other)).unwrap();
+        let mut twin = twin.clone();
+        (twin["name"], twin["uid"], twin["second_tip"]["asset"]) = (json!("Twin mask"), json!(PortableId::random()), json!(other));
+        let twin_id = (layer_ui::OWN_BRUSH_FIRST + 900).to_string();
+        brushes.insert(twin_id.clone(), twin);
+        library["tools"]["overrides"][&twin_id] = library["tools"]["overrides"][&woken].clone();
+        library["tools"]["next_brush"] = json!(layer_ui::OWN_BRUSH_FIRST + 901);
+        let mut tools = layer_ui::EditingState::restore(&library.to_string(), &loc).tools;
+        for preset in DefaultBrushPreset::ALL { tools.duplicate(preset as u32, &loc).unwrap(); }
+        for set in 1..=4 { tools.ensure_set_uid(set).unwrap(); }
+        assert_ne!(as_recipe(&tools.brush(woken.parse().unwrap()).unwrap()), as_recipe(&tools.brush(twin_id.parse().unwrap()).unwrap()));
+
+        let painted = |tools: &ToolMemory, id: u32| {
+            let mut recipe = as_recipe(&tools.brush(id).unwrap());
+            recipe.rename_pictures(&checksums);
+            recipe.main.rules.iter_mut().for_each(|rule| rule.id.clear());
+            recipe.main.rules.sort_by(|a, b| a.target.cmp(b.target));
+            recipe
+        };
+        let name = |tools: &ToolMemory, id: u32| serde_json::to_value(tools).unwrap()["brushes"][id.to_string()]["name"].clone();
+        let mut file = Vec::new();
+        write_capybrushes(&mut file, &tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap(), load).unwrap();
+        let ReadBrushes { pack, skipped, .. } = read(&file).unwrap();
+        assert_eq!(skipped, []);
+        let mut merged = tools.clone();
+        let op = BrushLibraryOp::RestoreBackup { pack: Box::new(pack.clone()), mode: RestoreBackupMode::Merge, skipped: Vec::new() };
+        op.apply(&mut merged, &mut ToolSlotMemory::default(), &loc).unwrap();
+        for (after, how) in [(restored(pack), "in an empty library"), (merged, "right after the export")] {
+            let ids: BTreeMap<_, _> = after.own_brush_uids().map(|(id, uid)| (uid, id)).collect();
+            assert_eq!(ids.len(), tools.own_brush_uids().count(), "{how}");
+            for (id, uid) in tools.own_brush_uids() {
+                assert_eq!((name(&after, ids[&uid]), painted(&after, ids[&uid])), (name(&tools, id), painted(&tools, id)), "{how}");
+            }
+            for preset in DefaultBrushPreset::ALL { assert_eq!(painted(&after, preset as u32), painted(&tools, preset as u32), "{how}: {preset:?}"); }
+        }
+
+        let sets = layer_ui::ResolvedLibrary::of(&tools);
+        let (mut shared, mut unshared) = (0, 0);
+        for &set in sets.all_sets() {
+            let title = sets.set_label(&tools, set, &loc).to_string();
+            let (kept, sent): (Vec<_>, Vec<_>) = sets.brushes_of(set).iter().partition(|&&id| painted(&tools, id).main.engine.stays_in_the_app());
+            unshared += kept.len();
+            let pack = match tools.capture_brush_pack(&BrushExportTarget::Set { set }, &loc) {
+                Err(why) => { assert!(sent.is_empty() && !kept.is_empty() && why.starts_with("Can't be shared"), "{title}: {why}"); continue }
+                Ok(pack) => pack,
+            };
+            let mut file = Vec::new();
+            write_capybrushes(&mut file, &pack, load).unwrap();
+            let ReadBrushes { pack, skipped, .. } = read(&file).unwrap();
+            assert_eq!(skipped, [], "{title}");
+            let mut copies = ToolMemory::default();
+            BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "set.capybrushes".into(), pack, notes: Vec::new() }], skipped: Vec::new() }
+                .apply(&mut copies, &mut ToolSlotMemory::default(), &loc).unwrap();
+            let after = layer_ui::ResolvedLibrary::of(&copies);
+            let own: Vec<_> = after.all_sets().iter().copied().filter(|set| set.is_own()).collect();
+            assert_eq!(own.len(), 1, "{title}");
+            let ids = after.brushes_of(own[0]);
+            assert_eq!(ids.len(), sent.len(), "{title}");
+            for (&copy, &id) in ids.iter().zip(&sent) {
+                assert_eq!(painted(&copies, copy), painted(&tools, id), "{title}: {id}");
+                assert!(copies.own_brush_uid(copy).is_some() && copies.own_brush_uid(copy) != tools.own_brush_uid(id), "{title}: {id}");
+            }
+            shared += ids.len();
+        }
+        assert!(shared > 250 && unshared > 0, "{shared} {unshared}");
     }
 
     #[test]
@@ -271,9 +459,9 @@ mod tests {
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
         tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
-        let manifest = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &loc).unwrap();
+        let pack = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &loc).unwrap();
         let mut bytes = Vec::new();
-        write_capybrushes(&mut bytes, &manifest, |_, _| Ok(tip_png.clone())).unwrap();
+        write_capybrushes(&mut bytes, &pack, |_, _| Ok(tip_png.clone())).unwrap();
         let mut tiny_budget = BrushJobBudget::for_process().with_max_bytes(16);
         assert!(read_capybrushes(&mut Cursor::new(&bytes), &mut tiny_budget, &AtomicBool::new(false)).is_err());
 
@@ -312,5 +500,121 @@ mod tests {
         .unwrap();
         assert_eq!(classify_prefix(&drawing_zip, "art.zip"), PrefixClass::Drawing);
         assert_eq!(classify_prefix(b"\x89PNG\r\n\x1a\nxxxx", "photo.png"), PrefixClass::Image);
+    }
+
+    #[test]
+    fn a_pack_with_a_fault_is_refused_and_a_brush_with_one_is_skipped_by_name() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let (_, (_, texture)) = sample_tip_and_texture();
+        let mut tools = ToolMemory::default();
+        let ids = [DefaultBrushPreset::InkSplash, DefaultBrushPreset::Paintbrush].map(|preset| tools.duplicate(preset as u32, &loc).unwrap());
+        let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let mut written = Vec::new();
+        write_capybrushes(&mut written, &BrushPack { library: None, ..backup.clone() }, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let whole = unzip(&written);
+        let [first, second] = ids.map(|id| format!("brushes/{}.json", tools.own_brush_uid(id).unwrap()));
+        let name = |id| backup.brushes.iter().find(|brush| brush.recipe.id() == tools.own_brush_uid(id)).unwrap().name.clone();
+        let at = |files: &[(String, Vec<u8>)], path: &str| files.iter().position(|(name, _)| name == path).unwrap();
+        let picture = whole.iter().position(|(name, _)| name.starts_with("images/")).unwrap();
+        assert_eq!(read(&written).unwrap().pack.brushes.len(), 2);
+
+        type Fault<'a> = &'a dyn Fn(&mut Vec<(String, Vec<u8>)>);
+        let refused: [(&str, Fault); 6] = [
+            ("another path", &|files| files.push(("notes.txt".into(), b"Hello".to_vec()))),
+            ("a wrong checksum", &|files| files[picture].1[40] ^= 1),
+            ("a library in a pack", &|files| files[1].1 = change_json(&mut files[1].1, |json| json["library"] = json!({}))),
+            ("an unknown word in the manifest", &|files| files[1].1 = change_json(&mut files[1].1, |json| json["later"] = json!(1))),
+            ("a broken manifest", &|files| files[1].1.truncate(20)),
+            ("a listed brush that is not there", &|files| files[1].1 = change_json(&mut files[1].1, |json| json["sets"] = json!([{"id": "0".repeat(32), "name": "A", "tool": "brush", "brushes": ["1".repeat(32)]}]))),
+        ];
+        for (fault, make) in refused {
+            let mut files = whole.clone();
+            make(&mut files);
+            assert_eq!(read(&zip(&files)).unwrap_err(), BrushImportRefusal::DamagedFile, "{fault}");
+        }
+
+        let (damaged, missing, invalid) = (BrushImportRefusal::DamagedFile, BrushImportRefusal::MissingAsset, BrushImportRefusal::InvalidImage);
+        let skipped: [(&str, String, BrushImportRefusal, Fault); 6] = [
+            ("broken text", first.clone(), damaged, &|files| files[at(&whole, &first)].1.truncate(60)),
+            ("a key twice", name(ids[0]), damaged, &|files| {
+                let file = &mut files[at(&whole, &first)].1;
+                *file = String::from_utf8(file.clone()).unwrap().replacen('{', "{\"extra\":{},\"extra\":{},", 1).into_bytes();
+            }),
+            ("an unknown word", name(ids[0]), damaged, &|files| { let file = &mut files[at(&whole, &first)].1; *file = change_json(file, |json| json["parts"][0]["later"] = json!(1)); }),
+            ("a brush that only the app keeps", name(ids[0]), damaged, &|files| { let file = &mut files[at(&whole, &first)].1; *file = change_json(file, |json| json["parts"] = json!([{"id": "main", "engine": "filter"}])); }),
+            ("no picture", name(ids[0]), missing, &|files| { files.retain(|(name, _)| !name.starts_with("images/")); }),
+            ("a texture as a tip", name(ids[0]), invalid, &|files| {
+                let broken = b"\x89PNG".to_vec();
+                let (old, new) = (files[picture].0[7..71].to_owned(), sha256_hex(&broken));
+                files[picture] = (format!("images/{new}.png"), broken);
+                let file = &mut files[at(&whole, &first)].1;
+                *file = String::from_utf8(file.clone()).unwrap().replace(&old, &new).into_bytes();
+            }),
+        ];
+        for (fault, named, why, make) in skipped {
+            let mut files = whole.clone();
+            make(&mut files);
+            let kept = read(&zip(&files)).unwrap_or_else(|why| panic!("{fault}: {why:?}"));
+            assert!(kept.skipped.contains(&(named, why)), "{fault}: {:?}", kept.skipped);
+            assert!(kept.pack.brushes.iter().any(|brush| Some(brush.recipe.id().unwrap()) == tools.own_brush_uid(ids[1])), "{fault}: {second}");
+        }
+
+        let mut newer = whole.clone();
+        let file = &mut newer[at(&whole, &first)].1;
+        let picture = sha256_hex(&texture);
+        *file = change_json(file, |json| (json["version"], json["parts"]) = (json!(9), json!([{"later": {"image": picture}}])));
+        let text = String::from_utf8(file.clone()).unwrap();
+        newer.push((format!("images/{picture}.png"), texture.clone()));
+        let kept = read(&zip(&newer)).unwrap();
+        assert_eq!(kept.skipped, []);
+        assert_eq!(kept.pack.brushes.iter().filter(|brush| brush.recipe.text() == text && brush.name == name(ids[0])).count(), 1);
+        assert_eq!(kept.pictures, BTreeMap::from([(picture, texture)]));
+        let mut copies = ToolMemory::default();
+        BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "later.capybrushes".into(), pack: kept.pack, notes: Vec::new() }], skipped: Vec::new() }
+            .apply(&mut copies, &mut ToolSlotMemory::default(), &loc).unwrap();
+        let old = tools.own_brush_uid(ids[0]).unwrap();
+        let saved = serde_json::to_value(&copies).unwrap();
+        let texts: Vec<_> = copies.own_brush_uids().map(|(id, new)| (new, saved["brushes"][id.to_string()]["recipe"].as_str().unwrap().to_owned())).collect();
+        assert!(texts.iter().any(|(new, copied)| *new != old && *copied == text.replace(&old.to_string(), &new.to_string())), "{texts:?}");
+    }
+
+    #[test]
+    fn a_backup_keeps_brushes_of_a_newer_app_and_names_the_built_ins_it_does_not_know() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let uid = PortableId::random();
+        let newer = json!({"format": "capy.brush", "version": 9, "id": uid.to_string(), "name": "Later", "tool": "brush", "parts": [{"later": 1}]}).to_string();
+        let (own, pencil) = (layer_ui::OWN_BRUSH_FIRST, DefaultBrushPreset::Pencil as u32);
+        let tools: ToolMemory = serde_json::from_value(json!({
+            "brushes": {own.to_string(): {"base": pencil, "name": "Renamed here", "recipe": newer}, (own + 1).to_string(): {"base": pencil, "name": "Old"}},
+            "overrides": {pencil.to_string(): {"size": 24.0}}, "pins": [own, pencil],
+            "eraser_values": {pencil.to_string(): {"size": 77.0}},
+        })).unwrap();
+        let mut file = Vec::new();
+        write_capybrushes(&mut file, &tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap(), |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let mut files = unzip(&file);
+        files[1].1 = change_json(&mut files[1].1, |json| {
+            json["library"]["pins"].as_array_mut().unwrap().insert(0, json!("builtin:FutureInkBrush"));
+            json["library"]["brushes"]["builtin:FutureInkBrush"] = json!({"changes": {"settings": {"size": 3.0}}});
+            json["library"]["brushes"]["builtin:Pencil"]["changes"]["later"] = json!(true);
+        });
+        let read_back = read(&zip(&files)).unwrap();
+        assert_eq!(read_back.skipped, [("Future Ink Brush".to_owned(), BrushImportRefusal::UnsupportedVersion)]);
+        let again = restored(read_back.pack);
+        let id = again.own_brush_uids().find(|(_, id)| *id == uid).unwrap().0;
+        let saved = serde_json::to_value(&again).unwrap();
+        let own = &saved["brushes"][id.to_string()];
+        assert_eq!((&own["name"], &own["recipe"]), (&json!("Renamed here"), &json!(newer)));
+        assert_eq!((&saved["pins"], again.brush(pencil).unwrap().diameter), (&json!([id, pencil]), 24.0));
+        assert_eq!(saved["eraser_values"], json!({pencil.to_string(): {"size": 77.0}}));
+
+        let beta = json!({"format": "capy.brushes", "version": 4, "kind": "backup", "set_order": ["builtin:future_set", "builtin:pencil"],
+            "brushes": [{"uid": PortableId::random(), "base": "builtin:FutureInkBrush", "name": "From later"}, {"uid": uid, "base": "builtin:Pencil", "name": "Mine"}],
+            "members": {"builtin:pencil": ["builtin:FutureInkBrush", "builtin:Pencil", format!("uid:{uid}")]},
+            "overrides": [{"target": "builtin:FutureWash", "settings": {"size": 3.0}}, {"target": "builtin:Pencil", "settings": {"size": 24.0}}],
+            "pins": ["builtin:FutureWash", "builtin:Pencil"]});
+        let read_back = read(&zip(&[("mimetype".into(), BRUSHES_MIMETYPE.to_vec()), ("manifest.json".into(), serde_json::to_vec(&beta).unwrap())])).unwrap();
+        assert_eq!(read_back.skipped.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["From later", "Future Ink Brush", "Future Wash"]);
+        let again = restored(read_back.pack);
+        assert_eq!((&serde_json::to_value(&again).unwrap()["pins"], again.brush(pencil).unwrap().diameter, again.own_brush_uids().count()), (&json!([pencil]), 24.0, 1));
     }
 }

@@ -4454,7 +4454,6 @@ fn brush_library_pack_backup_and_sheets_journey() {
         pack.name = Some("Ink Studio".into());
         pack.brushes.push(PackBrush {
             uid: pack_brush_uid,
-            recipe: None,
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Sumi Wash".into(),
             set: None,
@@ -4500,7 +4499,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             imported_id.is_some()
         }), "{theme:?}: imported brush did not appear in Brushes");
         let imported_id = imported_id.unwrap();
-        assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
+        assert!(roots.papers().join("brush-assets").join(format!("src-{}.png", sha256_hex(&tip_png))).is_file());
 
         app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: imported_id } }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
@@ -4515,7 +4514,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             snap().brush_settings.as_deref().is_some_and(|v| v.page == layer_ui::LibraryPage::Library)
         }), "{theme:?}: Back to Brushes did not return to Library page");
 
-        let abr_bytes = layer_host::brush_files::export_abr(&pack, |kind, id| match (kind, id) {
+        let abr_bytes = layer_host::brush_files::export_abr(&pack.clone().into_pack().unwrap(), |kind, id| match (kind, id) {
             (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
             _ => Err(layer_ui::BrushImportRefusal::MissingAsset),
         }).expect("export abr");
@@ -4559,7 +4558,6 @@ fn brush_library_pack_backup_and_sheets_journey() {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Dry Reed".into(),
             set: Some(PortableSetRef::Own(backup_set_uid)),
-            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
@@ -6004,7 +6002,7 @@ fn write_test_procreate_brushset(path: &std::path::Path) -> String {
             resampled.push((a + (b - a) * ty).clamp(0.0, 255.0).round() as u8);
         }
     }
-    let tip_id = layer_core::tip_masks::tip_identity(256, 256, &resampled);
+    let stored_tip = layer_core::tip_masks::encode_tip_png(256, 256, &resampled).unwrap();
     let tip_png = layer_core::tip_masks::encode_tip_png(32, 32, &tip_pixels).unwrap();
     let oil_archive = synthetic_procreate_archive("Oil Wash", "Studio Capy", None, Some("Stock/Canvas-Weave.png"), true);
     let bristle_archive = synthetic_procreate_archive("Bristle Dry", "Studio Capy", Some("Stock/Bristle-Fan.png"), None, false);
@@ -6032,7 +6030,7 @@ fn write_test_procreate_brushset(path: &std::path::Path) -> String {
     let mut bytes = Vec::new();
     write_archive(&mut bytes, &mut members, 1 << 20).unwrap();
     std::fs::write(path, bytes).unwrap();
-    tip_id
+    layer_ui::paper_library::sha256_hex(&stored_tip)
 }
 
 #[test]
@@ -6064,7 +6062,7 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
         }));
 
         let brushset_path = dir.join("studio-procreate.brushset");
-        let tip_id = write_test_procreate_brushset(&brushset_path);
+        let stored_tip = write_test_procreate_brushset(&brushset_path);
 
         drop_files_on_canvas(&headless, vec![brushset_path]);
         let mut import_notice_id = None;
@@ -6092,7 +6090,7 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
                         && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
                 })
         }), "{theme:?}: Procreate .brushset did not appear in Brushes");
-        let tip_path = roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png"));
+        let tip_path = roots.papers().join("brush-assets").join(format!("src-{stored_tip}.png"));
         assert!(tip_path.is_file());
         let tip_bytes = std::fs::read(&tip_path).unwrap();
         let (tw, th, _) = layer_core::tip_masks::decode_tip_png(&tip_bytes).unwrap();

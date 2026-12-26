@@ -1173,9 +1173,9 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     )));
 
     let pack = s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: orig }, &loc).unwrap();
-    assert_eq!(pack.kind, BrushArchiveKind::Pack);
+    assert!(pack.library.is_none());
     assert_eq!(pack.brushes.len(), 1);
-    assert_eq!(pack.brushes[0].uid, orig_uid);
+    assert_eq!(pack.brushes[0].recipe.id(), Some(orig_uid));
 
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 42.0 }).unwrap();
     let edited_diameter = s.tools.brush(orig).unwrap().diameter;
@@ -1184,7 +1184,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "inks.capybrushes".into(),
-            manifest: pack.clone(),
+            pack: pack.clone(),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -1218,17 +1218,13 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     let draw_uid = PortableId::random();
     let erase_uid = PortableId::random();
     let mixed_pack = BrushArchiveManifest {
-        format: crate::brush_pack::BRUSH_ARCHIVE_FORMAT.into(),
-        version: crate::brush_pack::BRUSH_ARCHIVE_VERSION,
-        kind: BrushArchiveKind::Pack,
         name: Some("Mixed".into()),
-        sets: Vec::new(),
         brushes: vec![
             PackBrush {
                 uid: draw_uid,
                 base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
                 name: "Pack GPen".into(),
-                set: None, recipe: None,
+                set: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: None, second_tip: None, texture: None, brush_type: None, options: None,
                 meta: Some(BrushMeta { maker: Some("Momo".into()), ..Default::default() }),
@@ -1237,18 +1233,17 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
                 uid: erase_uid,
                 base: PortableBrushRef::Builtin(tools::preset(Tool::Eraser.default_preset()).unwrap()),
                 name: "Pack Eraser".into(),
-                set: None, recipe: None,
+                set: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
             },
         ],
-        assets: Vec::new(), set_order: Vec::new(), layouts: Default::default(), family_layouts: Default::default(), members: Default::default(),
-        overrides: Vec::new(), pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
+        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "mixed.capybrushes".into(),
-            manifest: mixed_pack,
+            pack: mixed_pack.into_pack().unwrap(),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -1282,13 +1277,15 @@ fn backup_restore_merge_replace_and_uid_ambiguity() {
     let saved_uid = s.tools.own_brush_uid(brush_a).unwrap();
 
     brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
-        manifest: Box::new(backup.clone()),
+        pack: Box::new(backup.clone()),
         mode: RestoreBackupMode::Merge,
+        skipped: Vec::new(),
     }).unwrap();
     let history_before = s.brush_history.latest_step_id();
     brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
-        manifest: Box::new(backup.clone()),
+        pack: Box::new(backup.clone()),
         mode: RestoreBackupMode::Merge,
+        skipped: Vec::new(),
     }).unwrap();
     assert_eq!(s.brush_history.latest_step_id(), history_before, "repeated idempotent Merge records no extra undo step");
 
@@ -1298,8 +1295,9 @@ fn backup_restore_merge_replace_and_uid_ambiguity() {
     brush_settings(&mut s, BrushSettingsAction::Rename { id: local_extra, name: "Local Extra".into() }).unwrap();
 
     brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
-        manifest: Box::new(backup.clone()),
+        pack: Box::new(backup.clone()),
         mode: RestoreBackupMode::Replace,
+        skipped: Vec::new(),
     }).unwrap();
     assert!(s.tools.exists(local_extra), "Replace must preserve unmatched local own brushes");
     let kept_set = ResolvedLibrary::of(&s.tools).set_of(local_extra).unwrap();
@@ -1319,27 +1317,21 @@ fn backup_restore_merge_replace_and_uid_ambiguity() {
     let snapshot_before_refusal = s.tools.snapshot();
     for mode in [RestoreBackupMode::Merge, RestoreBackupMode::Replace] {
         let err = brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
-            manifest: Box::new(backup.clone()),
+            pack: Box::new(backup.clone()),
             mode,
+            skipped: Vec::new(),
         }).unwrap_err();
         assert_eq!(err, loc.text(MessageId::BRUSH_LIBRARY_AMBIGUOUS_UID).as_ref());
         assert_eq!(*s.tools, snapshot_before_refusal);
     }
-    let mut dup_pack_brush = backup.brushes[0].clone();
-    dup_pack_brush.set = None;
-    let pack_with_dup = crate::brush_pack::BrushArchiveManifest {
-        kind: crate::brush_pack::BrushArchiveKind::Pack,
-        sets: Vec::new(),
-        brushes: vec![dup_pack_brush],
-        set_order: Vec::new(), family_layouts: Default::default(),
-        layouts: Default::default(), members: Default::default(), overrides: Vec::new(),
-        pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
-        ..backup
+    let pack_with_dup = crate::brush_pack::BrushPack {
+        brushes: vec![crate::brush_pack::PackedBrush { set: None, ..backup.brushes[0].clone() }],
+        ..Default::default()
     };
     let pack_err = brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![crate::brush_pack::ImportPackFilePlan {
             source_name: "dup.capybrushes".into(),
-            manifest: pack_with_dup,
+            pack: pack_with_dup,
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -1590,10 +1582,10 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
 
     brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
     let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &s.state.localization).unwrap();
-    assert!(!backup.set_order.is_empty());
+    assert!(!backup.library.as_ref().unwrap().set_order.is_empty());
     let mut fresh = session(Platform::Gtk);
     brush_library(&mut fresh, BrushLibraryAction::OpenLibrary).unwrap();
-    brush_library(&mut fresh, BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(backup), mode: RestoreBackupMode::Replace }).unwrap();
+    brush_library(&mut fresh, BrushLibraryAction::CommitRestoreBackup { pack: Box::new(backup), mode: RestoreBackupMode::Replace, skipped: Vec::new() }).unwrap();
     assert_eq!(
         ResolvedLibrary::of(&fresh.tools).sets_of_family(BrushSetFamily::Drawing),
         ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)
@@ -2186,16 +2178,16 @@ fn direct_import_makes_one_set_per_file_selects_it_and_shows_undo_toast() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(),
-            set: None, recipe: None,
+            set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    };
+    }.into_pack().unwrap();
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![
-            ImportPackFilePlan { source_name: "Inkers.abr".into(), manifest: make_pack("Ink Nib"), notes: Vec::new() },
-            ImportPackFilePlan { source_name: "Washed.brushset".into(), manifest: make_pack("Wet Wash"), notes: Vec::new() },
+            ImportPackFilePlan { source_name: "Inkers.abr".into(), pack: make_pack("Ink Nib"), notes: Vec::new() },
+            ImportPackFilePlan { source_name: "Washed.brushset".into(), pack: make_pack("Wet Wash"), notes: Vec::new() },
         ],
         skipped: Vec::new(),
     }).unwrap();
@@ -2284,13 +2276,14 @@ fn backup_replace_preserves_drawing_sculpt_and_eraser_order_including_mixed_sets
 
     brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
     let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &s.state.localization).unwrap();
-    assert!(!backup.set_order.is_empty());
+    assert!(!backup.library.as_ref().unwrap().set_order.is_empty());
 
     let mut fresh = session(Platform::Gtk);
     brush_library(&mut fresh, BrushLibraryAction::OpenLibrary).unwrap();
     brush_library(&mut fresh, BrushLibraryAction::CommitRestoreBackup {
-        manifest: Box::new(backup),
+        pack: Box::new(backup),
         mode: RestoreBackupMode::Replace,
+        skipped: Vec::new(),
     }).unwrap();
     let after = ResolvedLibrary::of(&fresh.tools);
     assert_eq!(after.sets_of_family(BrushSetFamily::Drawing), expected_drawing.as_slice());
@@ -2314,18 +2307,18 @@ fn direct_import_reports_file_notes_and_skipped_files_with_undo() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(),
-            set: None, recipe: None,
+            set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    };
+    }.into_pack().unwrap();
 
     let note = BrushImportNote::AbrMissingTips { count: 2 };
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "vintage.abr".into(),
-            manifest: make_pack("Vintage Ink"),
+            pack: make_pack("Vintage Ink"),
             notes: vec![note.clone()],
         }],
         skipped: Vec::new(),
@@ -2340,7 +2333,7 @@ fn direct_import_reports_file_notes_and_skipped_files_with_undo() {
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "good.capybrushes".into(),
-            manifest: make_pack("Good Brush"),
+            pack: make_pack("Good Brush"),
             notes: Vec::new(),
         }],
         skipped: vec![ImportPackSkipped {
@@ -2360,6 +2353,31 @@ fn direct_import_reports_file_notes_and_skipped_files_with_undo() {
 }
 
 #[test]
+fn a_brush_that_only_the_app_keeps_is_named_and_left_out_of_a_shared_pack() {
+    use crate::brush_pack::{BrushExportTarget, BrushLibraryHostRequest};
+    use crate::{BrushLibraryAction, HostRequestKind, SetKey};
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let mut editing = s.editing_state();
+    let [pen, blur] = [DefaultBrushPreset::GPen, DefaultBrushPreset::Blur].map(|preset| editing.tools.duplicate(preset as u32, &loc).unwrap());
+    s.restore_editing(editing);
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let set = SetKey::Own(*s.tools.sets.keys().last().unwrap());
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [pen, blur].into(), destination: set, index: None }).unwrap();
+    let named = format!("Can't be shared: {}. To save a copy, use Back Up Brushes.", s.tools.label(blur, &loc).unwrap());
+    let asked = |s: &UiSession<Recorder>| s.state.requests.iter().filter(|r| matches!(&r.kind, HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::Export { .. } })).count();
+
+    assert_eq!(brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::Brush { id: blur } }).unwrap_err(), named);
+    assert_eq!(asked(&s), 0, "no file for a brush that can't be shared");
+    brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::Set { set } }).unwrap();
+    assert_eq!((asked(&s), s.state.notice.as_ref().unwrap().text.to_string()), (1, named));
+    let pack = s.tools.capture_brush_pack(&BrushExportTarget::Set { set }, &loc).unwrap();
+    assert_eq!(pack.brushes.iter().map(|brush| brush.recipe.id()).collect::<Vec<_>>(), [s.tools.own_brush_uid(pen)]);
+    let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+    assert_eq!(backup.brushes.len(), 2);
+}
+
+#[test]
 fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
     use crate::{BrushLibraryAction, BrushSetFamily, NoticeActionId, ResolvedLibrary};
@@ -2370,12 +2388,12 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(base),
             name: name.into(),
-            set: None, recipe: None,
+            set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    };
+    }.into_pack().unwrap();
 
     let mut sketch = session(Platform::Gtk);
     sketch.set_viewport([1280.0, 900.0], [1280, 900]).unwrap();
@@ -2400,7 +2418,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     brush_library(&mut sketch, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "liquify-pack.capybrushes".into(),
-            manifest: make_pack(DefaultBrushPreset::LiquifyPush, "Soft Push"),
+            pack: make_pack(DefaultBrushPreset::LiquifyPush, "Soft Push"),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -2423,7 +2441,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     brush_library(&mut sketch, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "eraser-pack.capybrushes".into(),
-            manifest: make_pack(DefaultBrushPreset::Eraser, "Kneaded Eraser"),
+            pack: make_pack(DefaultBrushPreset::Eraser, "Kneaded Eraser"),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -2438,7 +2456,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     brush_library(&mut closed, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "ink-pack.capybrushes".into(),
-            manifest: make_pack(DefaultBrushPreset::GPen, "Closed Import"),
+            pack: make_pack(DefaultBrushPreset::GPen, "Closed Import"),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -2464,7 +2482,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     brush_library(&mut phone, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "phone-sculpt.capybrushes".into(),
-            manifest: make_pack(DefaultBrushPreset::Smudge, "Phone Blend"),
+            pack: make_pack(DefaultBrushPreset::Smudge, "Phone Blend"),
             notes: Vec::new(),
         }],
         skipped: Vec::new(),
@@ -2631,12 +2649,13 @@ fn backup_always_carries_default_order_across_delete_and_replace() {
     assert!(s.tools.set_order.is_empty());
     brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
     let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
-    assert!(!backup.set_order.is_empty());
+    assert!(!backup.library.as_ref().unwrap().set_order.is_empty());
 
     brush_library(&mut s, BrushLibraryAction::DeleteSet { set: set_a }).unwrap();
     brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
-        manifest: Box::new(backup),
+        pack: Box::new(backup),
         mode: RestoreBackupMode::Replace,
+        skipped: Vec::new(),
     }).unwrap();
 
     let resolved = ResolvedLibrary::of(&s.tools);
@@ -2658,19 +2677,19 @@ fn direct_import_puts_refused_filenames_before_notes_in_first_lines() {
     use crate::{BrushLibraryAction, NoticeActionId};
 
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
-    let manifest = BrushArchiveManifest {
+    let pack = BrushArchiveManifest {
         kind: BrushArchiveKind::Pack,
         name: Some("Noisy Pack".into()),
         brushes: vec![PackBrush {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Imported Brush".into(),
-            set: None, recipe: None,
+            set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    };
+    }.into_pack().unwrap();
     let notes = vec![
         BrushImportNote::AbrMissingTips { count: 3 },
         BrushImportNote::AbrMissingTextures { count: 2 },
@@ -2680,7 +2699,7 @@ fn direct_import_puts_refused_filenames_before_notes_in_first_lines() {
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "noisy.abr".into(),
-            manifest,
+            pack,
             notes,
         }],
         skipped: vec![

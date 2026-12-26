@@ -1610,20 +1610,6 @@ pub(crate) fn is_stored_setting(id: &str) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
         || matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
 }
-pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
-    V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
-        || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
-        || (id == "blend_mode" && value >= 25.0)
-        || (id == "grain_placement" && value >= 3.0)
-        || (id == "grain_mode" && value >= 11.0) || (id == "grain_scale" && value < 0.05)
-        || matches!(id, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width"
-            | "grain_spread_with_pressure" | "grain_repeat_length" | "grain_paper_tooth"
-            | "grain_start_at_stroke_start" | "grain_repeat_across" | "grain_gaps_stay_empty")
-        || dynamic(id).is_some_and(|(_, base, _, sensor)| {
-            value < 0.0 || sensor == BrushSensor::StrokeDiameters
-                || matches!(base, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width")
-        })
-}
 pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
     DEFINITIONS.iter().map(|d| d.id).chain(DYNAMICS.iter().map(|d| d.0)).chain(CHOICES.iter().map(|c| c.id)).chain([TAPER, COLOR_MIXING])
 }
@@ -2941,8 +2927,7 @@ mod tests {
     }
 
     #[test]
-    fn paper_tooth_setting_v4_validation_and_pad_vs_swatch_paper_key() {
-        assert!(is_v4_setting("grain_paper_tooth", 0.65));
+    fn paper_tooth_setting_validation_and_pad_vs_swatch_paper_key() {
         assert!(defined("grain_paper_tooth") && !is_stored_setting("grain_paper_tooth"));
         let mut brush = default_brush(DefaultBrushPreset::Spotter);
         brush.grain = Some(layer_core::BrushGrain::paper(1.0));

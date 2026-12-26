@@ -11619,7 +11619,7 @@ mod tests {
             uid: layer_core::PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
             name: "Backup Pencil".into(),
-            set: None, recipe: None,
+            set: None,
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
@@ -11646,7 +11646,7 @@ mod tests {
         s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone().into()).unwrap();
         s.paper_imported(Some(tex_req), None, vec![tex_entry.clone()], &tex_id, tex_source.clone(), tex_mask.clone()).unwrap();
         s.dispatch_workspace_completion(UiAction::BrushLibrary {
-            action: BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(backup), mode: RestoreBackupMode::Merge },
+            action: BrushLibraryAction::CommitRestoreBackup { pack: Box::new(backup.into_pack().unwrap()), mode: RestoreBackupMode::Merge, skipped: Vec::new() },
         }).unwrap();
 
         assert_eq!(s.state.color_library.palettes.len(), palettes_before);

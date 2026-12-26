@@ -383,19 +383,41 @@ pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live:
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrushFields {
+    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub settings: Overrides,
+    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub colors: ColorOverrides,
+    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub curves: CurveOverrides,
+    #[serde(default, deserialize_with = "saved_tip", skip_serializing_if = "Option::is_none")]
     pub tip: Option<SavedBrushTip>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "saved_tip", skip_serializing_if = "Option::is_none")]
     pub second_tip: Option<SavedBrushTip>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub texture: Option<SavedBrushTexture>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub brush_type: Option<BrushType>,
 }
 
 impl BrushFields {
     pub(crate) fn images(&self) -> SavedBrushImages<'_> {
         SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
+    }
+
+    pub(crate) fn rename_pictures(&mut self, names: &std::collections::BTreeMap<String, String>) {
+        for tip in [&mut self.tip, &mut self.second_tip].into_iter().flatten() {
+            let assets = match tip {
+                SavedBrushTip::Round => &mut [],
+                SavedBrushTip::Image { asset } => std::slice::from_mut(asset),
+                SavedBrushTip::Images { assets, .. } => assets.as_mut_slice(),
+            };
+            for asset in assets {
+                if let Some(name) = layer_core::tip_masks::tip_id_from_asset(asset).and_then(|id| names.get(id)) { *asset = layer_core::tip_masks::tip_asset_id(name); }
+            }
+        }
+        if let Some(SavedBrushTexture::Image { asset }) = &mut self.texture
+            && let Some(name) = layer_core::paper::paper_id_from_asset(asset).and_then(|id| names.get(id))
+        { *asset = layer_core::paper::paper_asset_id(name); }
     }
 }
 

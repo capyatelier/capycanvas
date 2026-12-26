@@ -326,7 +326,12 @@ pub enum BrushLibraryAction {
     },
     SetRestoreBackupMode { id: u32, mode: crate::brush_pack::RestoreBackupMode },
     ConfirmRestoreBackupSheet { id: u32 },
-    CommitRestoreBackup { manifest: Box<crate::brush_pack::BrushArchiveManifest>, mode: crate::brush_pack::RestoreBackupMode },
+    CommitRestoreBackup {
+        pack: Box<crate::brush_pack::BrushPack>,
+        mode: crate::brush_pack::RestoreBackupMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<crate::brush_pack::ImportPackSkipped>,
+    },
 }
 
 impl BrushLibraryAction {
@@ -345,7 +350,7 @@ impl BrushLibraryAction {
             Self::PinBrush { id } => BrushLibraryOp::SetPin { id, pinned: true },
             Self::UnpinBrush { id } => BrushLibraryOp::SetPin { id, pinned: false },
             Self::CommitImportPack { files, skipped } => BrushLibraryOp::ImportPack { files, skipped },
-            Self::CommitRestoreBackup { manifest, mode } => BrushLibraryOp::RestoreBackup { manifest, mode },
+            Self::CommitRestoreBackup { pack, mode, skipped } => BrushLibraryOp::RestoreBackup { pack, mode, skipped },
             other => return Err(other),
         })
     }
@@ -1782,7 +1787,13 @@ pub enum BrushLibraryOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped: Vec<crate::brush_pack::ImportPackSkipped>,
     },
-    RestoreBackup { manifest: Box<crate::brush_pack::BrushArchiveManifest>, mode: crate::brush_pack::RestoreBackupMode },
+    RestoreBackup {
+        #[serde(alias = "manifest", deserialize_with = "crate::brush_pack::waiting_pack")]
+        pack: Box<crate::brush_pack::BrushPack>,
+        mode: crate::brush_pack::RestoreBackupMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<crate::brush_pack::ImportPackSkipped>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2042,9 +2053,7 @@ impl BrushLibraryOp {
                 let label = l.format(MessageId::BRUSH_LIBRARY_STEP_IMPORT, &args);
                 args.set("sets", set_names.join(", "));
                 let mut notice_parts = vec![l.format(MessageId::BRUSH_LIBRARY_NOTICE_IMPORTED, &args)];
-                for item in skipped {
-                    notice_parts.push(format!("{}: {}", item.source_name, item.reason));
-                }
+                notice_parts.extend(skipped.iter().map(ToString::to_string));
                 for file in files {
                     let mut seen_notes = Vec::new();
                     for note in &file.notes {
@@ -2061,13 +2070,14 @@ impl BrushLibraryOp {
                 (r.changed, r.label, r.target_brush, r.target_set) = (true, label, first_brush, first_set);
                 r.effect = BrushOpEffect::Imported { count, first_brush, first_set, notice };
             }
-            Self::RestoreBackup { manifest, mode } => {
-                let restored = crate::brush_pack::apply_restore_backup(tools, manifest, *mode, l)?;
+            Self::RestoreBackup { pack, mode, skipped } => {
+                let restored = crate::brush_pack::apply_restore_backup(tools, pack, *mode, l)?;
                 r.changed = restored.changed;
                 if restored.changed {
                     (touched.bulk_layout, touched.pins, r.label) = (true, restored.touched_pins, l.text(MessageId::BRUSH_LIBRARY_STEP_RESTORE).to_string());
                 }
-                r.effect = BrushOpEffect::RestoredBackup { notice: l.text(MessageId::BRUSH_LIBRARY_NOTICE_RESTORED).to_string() };
+                let restored = l.text(MessageId::BRUSH_LIBRARY_NOTICE_RESTORED).to_string();
+                r.effect = BrushOpEffect::RestoredBackup { notice: std::iter::once(restored).chain(skipped.iter().map(ToString::to_string)).collect::<Vec<_>>().join("\n") };
             }
         }
         if r.changed {

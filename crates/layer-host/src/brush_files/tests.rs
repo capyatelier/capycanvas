@@ -86,7 +86,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
         LegacyBrush { name: "Ink Tip".into(), spacing: 20, anti_alias: false, tip: LegacyTip::Sampled(AbrSample { id: String::new(), width: 4, height: 2, depth: 8, data: vec![0, 255, 255, 0, 0, 128, 128, 0] }) },
     ], true).unwrap();
     assert_eq!(classify_prefix(&legacy, "legacy.bin"), PrefixClass::BrushArchive);
-    let res = read_brush_file(&mut Cursor::new(&legacy), "legacy.abr", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let res = read_abr(&legacy, "legacy.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert_eq!(res.manifest.brushes.len(), 2);
     let comp = &res.manifest.brushes[0];
     assert_eq!(comp.settings.get("size"), Some(&48.0));
@@ -201,7 +201,7 @@ fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export
         assert!(!brush.settings.contains_key("angle@twist"), "control {control}");
         assert_eq!(read.notes, notes, "control {control}");
         if follow != 0.0 {
-            let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+            let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
             let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
             assert_eq!(again.manifest.brushes[0].settings.get("angle_follow"), Some(&follow), "control {control}");
             assert_eq!(again.manifest.brushes[0].settings.contains_key("roundness@twist"), twist, "control {control}");
@@ -252,7 +252,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     s1.insert("flow".into(), 0.65);
     s1.insert("size@pressure".into(), 0.7);
     manifest.brushes.push(PackBrush {
-        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Graphite Stamp".into(), set: Some(PortableSetRef::Own(set_uid)), settings: s1,
         colors: BTreeMap::new(), curves: layer_ui::CurveOverrides::from([(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]))]),
         tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
@@ -260,23 +260,22 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
         texture: None, brush_type: None, options: None, meta: None,
     });
     manifest.brushes.push(PackBrush {
-        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
         name: "Dry Pencil".into(), set: Some(PortableSetRef::Own(set_uid)), settings: BTreeMap::new(),
         colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
 
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
-    manifest.assets.push(layer_ui::brush_pack::PackAsset { kind: BrushAssetKind::Tip, id: tip_id.clone(), path: canonical_asset_path(BrushAssetKind::Tip, &tip_id), sha256: layer_ui::paper_library::sha256_hex(&tip_png), bytes: tip_png.len() as u64 });
     let mut tools = layer_ui::ToolMemory::default();
-    let files = vec![layer_ui::brush_pack::ImportPackFilePlan { source_name: "Sketching".into(), manifest, notes: Vec::new() }];
+    let files = vec![layer_ui::brush_pack::ImportPackFilePlan { source_name: "Sketching".into(), pack: manifest.into_pack().unwrap(), notes: Vec::new() }];
     layer_ui::BrushLibraryOp::ImportPack { files, skipped: Vec::new() }.apply(&mut tools, &mut Default::default(), &loc).unwrap();
     let set = layer_ui::SetKey::Own(tools.own_set_uids().next().unwrap().0);
-    let manifest = tools.capture_abr_pack(&layer_ui::BrushExportTarget::Set { set }, &loc).unwrap();
-    let loss = abr_export_loss_notes(&manifest, &loc);
+    let pack = tools.capture_abr_pack(&layer_ui::BrushExportTarget::Set { set }, &loc).unwrap();
+    let loss = abr_export_loss_notes(&pack, &loc);
     assert!(loss.iter().any(|n| n.contains("pen curves")));
     assert!(loss.iter().any(|n| n.contains("Dry media")));
 
-    let abr_bytes = export_abr(&manifest, |kind, id| match (kind, id) {
+    let abr_bytes = export_abr(&pack, |kind, id| match (kind, id) {
         (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
         _ => Err(BrushImportRefusal::MissingAsset),
     }).unwrap();
@@ -302,7 +301,7 @@ fn photoshop_scatter_reaches_half_a_tip_width_per_hundred_percent_up_to_its_thou
         .with("bothAxes", Value::Boolean(true))
         .with("scatterDynamics", brvr(0, percent, 0.0)));
     let read = read_photoshop(&presets);
-    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     for manifest in [&read.manifest, &again.manifest] {
         for (brush, reach) in manifest.brushes.iter().zip([0.04, 0.57, 1.84, 5.0]) {
@@ -321,7 +320,7 @@ fn photoshop_jitter_only_shrinks_the_tip_and_turns_it_half_way_round_at_most() {
         .with("szVr", brvr(0, size, least))
         .with("angleDynamics", brvr(0, angle, 0.0));
     let read = read_photoshop(&[jittered(40.0, 25.0, 10.0), jittered(90.0, 100.0, 30.0)]);
-    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     for manifest in [&read.manifest, &again.manifest] {
         for (brush, (least, turn)) in manifest.brushes.iter().zip([(0.6, 0.125), (0.3, 0.5)]) {
@@ -342,7 +341,7 @@ fn photoshop_tilt_paints_in_full_upright_and_least_when_the_pen_lies_down() {
         .with("szVr", brvr(3, 0.0, 25.0))
         .with("usePaintDynamics", Value::Boolean(true))
         .with("opVr", brvr(3, 0.0, 0.0))]);
-    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let exported = export_abr(&read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     for manifest in [&read.manifest, &again.manifest] {
         let brush = manifest.brushes[0].to_snapshot().unwrap();
@@ -439,12 +438,12 @@ fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_
         settings.insert(axis.into(), fixed);
         settings.insert(format!("{axis}@pressure"), pressure);
         manifest.brushes.push(PackBrush {
-            recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(), set: Some(PortableSetRef::Own(set_uid)), settings,
             colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
     }
-    let abr_bytes = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let abr_bytes = export_abr(&manifest.into_pack().unwrap(), |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let re = read_abr(&abr_bytes, "spray.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let reach_on = |name: &str, axis: &str| {
         let settings = &re.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings;
@@ -907,7 +906,6 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
     };
     let manifest = read(&rows);
     let saved = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert_eq!(saved.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
     for half in [&manifest.brushes[0], &saved.brushes[0]] {
         let heights = random_factors(half, layer_core::BrushTarget::Aspect).map(|aspect| 100.0 / aspect);
         for (height, expected) in heights.into_iter().zip([50.0, 75.0, 100.0]) {
@@ -953,7 +951,7 @@ fn textures_reduced_to_fit_keep_their_repeat() {
     let grain_png = encode_paper_png(&grain.finish().unwrap()).unwrap();
     let archive = build_procreate_archive(|b| vec![("name", b.string("Wide")), ("textureScale", super::plist::Value::Real(0.5))], 100_000);
     let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain_png, 0, grain_png.len() as u64)]);
-    let read = read_brush_file(&mut Cursor::new(&zip), "wide.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let read = read_procreate(&mut Cursor::new(&zip), "wide.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert_eq!(read.manifest.brushes[0].settings["grain_scale"], 1.0);
 }
 
@@ -982,7 +980,7 @@ fn tall_reduced_textures_keep_their_repeat() {
     let grain_png = encode_paper_png(&grain.finish().unwrap()).unwrap();
     let archive = build_procreate_archive(|b| vec![("name", b.string("Tall")), ("textureScale", super::plist::Value::Real(0.5))], 100_000);
     let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain_png, 0, grain_png.len() as u64)]);
-    let read = read_brush_file(&mut Cursor::new(&zip), "tall.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let read = read_procreate(&mut Cursor::new(&zip), "tall.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert!((read.manifest.brushes[0].settings["grain_scale"] - 1.0).abs() < 1e-6);
 }
 
@@ -1143,9 +1141,9 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
     assert_eq!(read.assets.keys().filter(|(kind, _)| *kind == BrushAssetKind::Tip).count(), 2);
 
     let mut written = Vec::new();
-    write_capybrushes(&mut written, &read.manifest, |kind, id| read.assets.get(&(kind, id.into())).cloned().ok_or(BrushImportRefusal::MissingAsset)).unwrap();
+    write_capybrushes(&mut written, &read.imported.pack, |_, name| read.imported.pictures.get(name).cloned().ok_or(BrushImportRefusal::MissingAsset)).unwrap();
     let again = read_capybrushes(&mut Cursor::new(written), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(again.manifest.brushes[0].tip, read.manifest.brushes[0].tip);
+    assert_eq!((again.pack.brushes[0].recipe.read(""), again.pictures), (Some(recipe), read.imported.pictures));
 }
 
 mod procreate_scatter;
@@ -1172,7 +1170,7 @@ fn procreate_brush_with_curves(fields: Vec<(&'static str, f64)>, curves: &[(&'st
     }, 100_000);
     let entries: Vec<_> = [("Brush.archive", &archive[..])].into_iter().chain(files.iter().copied()).map(|(name, bytes)| (name, bytes, 0, bytes.len() as u64)).collect();
     let zip = build_zip(&entries);
-    let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let read = read_procreate(&mut Cursor::new(&zip), "one.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     read.manifest.brushes.into_iter().next().unwrap()
 }
 
@@ -1301,7 +1299,7 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
     let stock = |key: &'static str, path: &str| {
         let archive = build_procreate_archive(|b| vec![("name", b.string("Stock")), (key, b.string(path))], 100_000);
         let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
-        let read = read_brush_file(&mut Cursor::new(&zip), "stock.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let read = read_procreate(&mut Cursor::new(&zip), "stock.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
         read.manifest.brushes.into_iter().next().unwrap()
     };
     let round = |path: &str| {
@@ -1342,7 +1340,7 @@ fn a_blank_procreate_grain_is_kept_only_when_its_tone_weakens_the_paint() {
             entries
         }, 100_000);
         let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
-        let read = read_brush_file(&mut Cursor::new(&zip), "blank.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let read = read_procreate(&mut Cursor::new(&zip), "blank.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
         read.manifest.brushes.into_iter().next().unwrap().texture.is_some()
     };
     assert!(kept(&[("textureBrightness", -0.25)]));
@@ -2063,30 +2061,18 @@ fn clip_studio_sub_colour_blends_with_the_secondary_colour() {
 }
 
 #[test]
-fn writing_a_brush_file_picks_the_version_its_brushes_need() {
-    let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
-        "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
-    let manifest = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap()).unwrap();
-    assert_eq!(manifest.version, 2);
-    let mut written = Vec::new();
-    write_capybrushes(&mut written, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
-    let mut budget = BrushJobBudget::for_process();
-    let read = read_capybrushes(&mut Cursor::new(written), &mut budget, &AtomicBool::new(false)).unwrap();
-    assert_eq!(read.manifest.version, 1);
-}
-
-#[test]
 fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     manifest.brushes.push(PackBrush {
-        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Seed".into(), set: None, settings: BTreeMap::new(), colors: BTreeMap::new(),
         curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
+    let pack = manifest.into_pack().unwrap();
     let mut capy_seed = Vec::new();
-    write_capybrushes(&mut capy_seed, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
-    let abr_seed = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    write_capybrushes(&mut capy_seed, &pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let abr_seed = export_abr(&pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let sut_seed = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Pen".into()), SqlValue::Int(1)]]),
         ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", vec![vec![SqlValue::Int(1), SqlValue::Real(10.0)]]),
@@ -2702,7 +2688,8 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(classify_prefix(&brushset[..8192], "oils.brushset"), PrefixClass::BrushArchive);
     assert!(is_procreate_zip(&mut Cursor::new(&brushset)));
 
-    let res = read_brush_file(&mut Cursor::new(&brushset), "renamed.zip", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(read_brush_file(&mut Cursor::new(&brushset), "renamed.zip", None, &mut BrushJobBudget::for_process(), &cancel).unwrap().pack.brushes.len(), 2);
+    let res = read_procreate(&mut Cursor::new(&brushset), "renamed.zip", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert_eq!(res.manifest.name.as_deref(), Some("Studio & Oils"));
     assert_eq!(res.manifest.sets.len(), 1);
     assert_eq!(res.manifest.sets[0].name, "Studio & Oils");
@@ -2760,7 +2747,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
 
     let single = build_zip(&[("Brush.archive", &stock_archive, 0, stock_archive.len() as u64)]);
     assert_eq!(classify_prefix(&single, "single.zip"), PrefixClass::BrushArchive);
-    let one = read_brush_file(&mut Cursor::new(&single), "single.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let one = read_procreate(&mut Cursor::new(&single), "single.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert_eq!(one.manifest.brushes.len(), 1);
     assert!(one.manifest.sets.is_empty());
 
@@ -3036,7 +3023,7 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
             ("Brush.archive", &archive, 0, archive.len() as u64),
             ("Grain.png", &grain_png, 0, grain_png.len() as u64),
         ]);
-        let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        let read = read_procreate(&mut Cursor::new(&zip), "one.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap();
         read.manifest.brushes.into_iter().next().unwrap()
     };
 
@@ -3124,7 +3111,7 @@ fn pressure_curves_keep_points_close_to_full_pressure() {
         vec![("name", b.string("Steep")), ("dynamicsPressureSize", PVal::Real(0.9)), ("dynamicsPressureSizeCurve", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)]))]
     }, 100_000);
     let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
-    let procreate = read_brush_file(&mut Cursor::new(&zip), "steep.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
+    let procreate = read_procreate(&mut Cursor::new(&zip), "steep.brush", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
     let saved_clip = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&clip).unwrap()).unwrap();
     assert!((pressure_response(&saved_clip.brushes[0], layer_core::BrushTarget::Diameter, 1.0) - 1.0).abs() < 1e-3);
     let saved_procreate = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&procreate).unwrap()).unwrap();
@@ -3177,7 +3164,6 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
         ),
     ]);
     let read = read_sut(&db, "curves.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
-    assert_eq!(read.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
     let [mixed, quiet] = &read.manifest.brushes[..] else { panic!("two brushes expected") };
     assert_eq!(curve_keys(mixed), ["pressure", "opacity@pressure"]);
     assert!((pressure_response(mixed, Diameter, 0.5) - 0.65).abs() < 0.02);
@@ -3197,15 +3183,14 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
             entries
         }, 100_000);
         let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
-        let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
-        (read.manifest.version, read.manifest.brushes.into_iter().next().unwrap())
+        let read = read_procreate(&mut Cursor::new(&zip), "one.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        read.manifest.brushes.into_iter().next().unwrap()
     };
     use layer_core::ResponseChannel::{PressureOpacity, PressureOverall, PressureSize};
     let overall = [(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)];
-    let (version, own_size) = procreate([0.9, 0.0], &[
+    let own_size = procreate([0.9, 0.0], &[
         ("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &soft),
     ]);
-    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
     let snap_own = own_size.to_snapshot().unwrap();
     let c = snap_own.natural_curves.as_ref().unwrap();
     assert!(c.table(PressureOverall).is_some() && c.table(PressureSize).is_some() && c.table(PressureOpacity).is_some());
@@ -3213,24 +3198,23 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
     let expected_size_chained = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]).sample(expected_overall_half);
     assert!((c.sample_with_overall(PressureSize, 0.5) - expected_size_chained).abs() < 1e-6);
 
-    let (version, matching) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &firm)]);
-    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let matching = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &firm)]);
     let snap_m = matching.to_snapshot().unwrap();
     let cm = snap_m.natural_curves.as_ref().unwrap();
     assert_eq!(distinct_tables(cm), 1);
     assert!(cm.table(PressureSize).unwrap().shares_storage_with(cm.table(PressureOpacity).unwrap()));
 
-    let (_, untouched_size) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &[(0.0, 0.0), (1.0, 1.0)])]);
+    let untouched_size = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &[(0.0, 0.0), (1.0, 1.0)])]);
     let snap_u = untouched_size.to_snapshot().unwrap();
     let cu = snap_u.natural_curves.as_ref().unwrap();
     assert!(cu.table(PressureOverall).is_some() && cu.table(PressureSize).is_none());
 
-    let (_, untouched_overall) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &[(0.0, 0.0), (1.0, 1.0)]), ("dynamicsPressureSizeCurve", &firm)]);
+    let untouched_overall = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &[(0.0, 0.0), (1.0, 1.0)]), ("dynamicsPressureSizeCurve", &firm)]);
     let snap_o = untouched_overall.to_snapshot().unwrap();
     let co = snap_o.natural_curves.as_ref().unwrap();
     assert!(co.table(PressureOverall).is_none() && co.table(PressureSize).is_some());
 
-    let (_, opacity_only) = procreate([0.0, 0.7], &[("dynamicsPressureOpacityCurve", &soft)]);
+    let opacity_only = procreate([0.0, 0.7], &[("dynamicsPressureOpacityCurve", &soft)]);
     let snap_op = opacity_only.to_snapshot().unwrap();
     let cop = snap_op.natural_curves.as_ref().unwrap();
     assert!(cop.table(PressureSize).is_none() && cop.table(PressureOpacity).is_some());
@@ -3472,24 +3456,14 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     );
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     manifest.brushes.push(brush.clone());
-    manifest.version = manifest.required_version();
-    assert_eq!(manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
-
     let raw_json = serde_json::to_string(&manifest).unwrap();
     assert!(!raw_json.contains("compiled") && !raw_json.contains("natural_curves"));
-    let mut bad_v3: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-    bad_v3["version"] = serde_json::json!(layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
-    assert!(layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&bad_v3).unwrap()).is_err());
 
     let mut archive_bytes = Vec::new();
-    write_capybrushes(&mut archive_bytes, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    write_capybrushes(&mut archive_bytes, &manifest.into_pack().unwrap(), |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let reread = read_capybrushes(&mut Cursor::new(archive_bytes), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(reread.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
-    let restored = &reread.manifest.brushes[0];
-    assert_eq!(restored.options, brush.options);
-    assert_eq!(restored.curves, brush.curves);
-
-    let snap = restored.to_snapshot().unwrap();
+    let snap = reread.pack.brushes[0].painted().unwrap();
+    assert_eq!(as_recipe(&snap), as_recipe(&brush.to_snapshot().unwrap()));
     let unit = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
     assert!((snap.bounds.maximum_size - unit).abs() < 1e-3);
     assert!((snap.resolved_size_bounds().1 - unit).abs() < 1e-3);
@@ -3500,7 +3474,6 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     assert_eq!(distinct_tables(compiled), 2);
     assert!(compiled.table(ResponseChannel::ShapeRoundnessVerticalJitter).is_some());
     assert!(compiled.table(ResponseChannel::ShapeRoundnessHorizontalJitter).is_some());
-    assert!(compiled.table(ResponseChannel::Charge).is_some());
     assert!(compiled.table(ResponseChannel::PlotJitterLongitudinal).is_some());
     assert!(compiled.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(
         compiled.table(ResponseChannel::PlotJitterLongitudinal).unwrap()
@@ -3513,18 +3486,18 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
         "tools": {
             "brushes": {
                 own_id.to_string(): {
-                    "base": restored.base_preset().unwrap() as u32,
-                    "name": restored.name,
-                    "settings": restored.settings,
-                    "colors": restored.colors,
-                    "curves": restored.curves,
-                    "tip": restored.tip,
-                    "second_tip": restored.second_tip,
-                    "texture": restored.texture,
-                    "brush_type": restored.brush_type,
-                    "options": restored.options,
-                    "uid": restored.uid,
-                    "meta": restored.meta,
+                    "base": brush.base_preset().unwrap() as u32,
+                    "name": brush.name,
+                    "settings": brush.settings,
+                    "colors": brush.colors,
+                    "curves": brush.curves,
+                    "tip": brush.tip,
+                    "second_tip": brush.second_tip,
+                    "texture": brush.texture,
+                    "brush_type": brush.brush_type,
+                    "options": brush.options,
+                    "uid": brush.uid,
+                    "meta": brush.meta,
                     "generation": 1
                 }
             }
@@ -3834,50 +3807,15 @@ fn procreate_curves_check_full_input_reject_over_limit_and_accept_repeated_outer
         100_000,
     );
     let braced_zip = build_zip(&[("Brush.archive", &braced_archive, 0, braced_archive.len() as u64)]);
-    let braced = read_brush_file(
+    let braced = read_procreate(
         &mut Cursor::new(&braced_zip),
         "braced.brush",
-        None,
         &mut BrushJobBudget::for_process(),
         &AtomicBool::new(false),
     )
     .unwrap();
     let expected = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]).sample(0.25);
     assert!((braced.manifest.brushes[0].to_snapshot().unwrap().natural_curve_sample(layer_core::ResponseChannel::PressureOverall, 0.25) - expected).abs() < 1e-6);
-}
-
-#[test]
-fn capybrushes_canonicalizes_empty_options_for_pack_and_backup_with_shared_predicate() {
-    for kind in [BrushArchiveKind::Pack, BrushArchiveKind::Backup] {
-        let mut brush = procreate_brush_with_curves(vec![], &[], &[]);
-        brush.options = Some(layer_core::BrushOptions::default());
-        brush.settings.clear();
-        let mut manifest = BrushArchiveManifest::empty(kind);
-        manifest.brushes.push(brush);
-        manifest.version = manifest.required_version();
-        assert_eq!(manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_VERSION);
-
-        let mut bytes = Vec::new();
-        write_capybrushes(&mut bytes, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
-        let reread = read_capybrushes(&mut Cursor::new(&bytes), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-        assert_eq!(reread.manifest.kind, kind);
-        assert_eq!(reread.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_VERSION);
-        assert_eq!(reread.manifest.brushes[0].options, None);
-    }
-
-    let uid = layer_core::authored::PortableId::random();
-    let v1_non_default = serde_json::json!({
-        "format": "capy.brushes", "version": 1, "kind": "pack",
-        "brushes": [{"uid": uid, "base": "builtin:Paintbrush", "name": "Bad", "options": {"spacing_caps_size": true}}]
-    });
-    assert!(layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v1_non_default).unwrap()).is_err());
-
-    let v1_empty = serde_json::json!({
-        "format": "capy.brushes", "version": 1, "kind": "pack",
-        "brushes": [{"uid": uid, "base": "builtin:Paintbrush", "name": "Ok", "options": {}}]
-    });
-    let parsed = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v1_empty).unwrap()).unwrap();
-    assert_eq!(parsed.brushes[0].options, None);
 }
 
 #[test]

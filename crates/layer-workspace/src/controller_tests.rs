@@ -3136,7 +3136,6 @@ fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_re
         let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
         manifest.name = Some(set_name.into());
         manifest.brushes.push(PackBrush {
-            recipe: None,
             uid: layer_core::PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
             name: brush_name.into(),
@@ -3153,7 +3152,7 @@ fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_re
         });
         UiAction::BrushLibrary {
             action: BrushLibraryAction::CommitImportPack {
-                files: vec![ImportPackFilePlan { source_name: format!("{set_name}.capybrushes"), manifest, notes: Vec::new() }],
+                files: vec![ImportPackFilePlan { source_name: format!("{set_name}.capybrushes"), pack: manifest.into_pack().unwrap(), notes: Vec::new() }],
                 skipped: Vec::new(),
             },
         }

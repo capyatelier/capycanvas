@@ -1018,31 +1018,52 @@ allocation bounds or host qualification.
 
 ## Brush packages (`.capybrushes`)
 
-Portable brush packs and library backups reuse the canonical ZIP container from
-`layer-core::package::archive` with package identity
-`application/vnd.capycanvas.brushes` as the uncompressed first `mimetype`
-member. `manifest.json` is UTF-8 JSON (stored or deflated, up to 16 MiB) with a
-closed field set and duplicate-key rejection before map decoding. Custom tip and
-texture PNGs are stored uncompressed under `assets/tips/<sha256>.png` and
-`assets/textures/<sha256>.png`, verified by manifest SHA-256 and decoded pixel
-identity.
+A brush pack or a backup of the brush library is a ZIP written with
+`layer-core::package::archive`. Its brushes are
+[recipes](brush-recipe.md), so a pack never refers to a built-in brush.
 
-| Field | Meaning |
+| Member | Contents |
+| --- | --- |
+| `mimetype` | First, not compressed: `application/vnd.capycanvas.brushes`. |
+| `manifest.json` | UTF-8 JSON, up to 16 MiB. The only member that may be compressed. |
+| `brushes/<id>.json` | One recipe. The file name is the recipe's `id`. |
+| `images/<sha256>.png` | One picture, named by the SHA-256 of the file. Built-in pictures are included too. |
+
+What a brush paints with is 8-bit gray. What an imported brush file contained is
+kept byte for byte, up to 32 MiB a picture, and only `source` names it.
+
+| Manifest field | Meaning |
 | --- | --- |
 | `format` | Required literal `capy.brushes`. |
-| `version` | Required integer `1`, `2` or `3`. Version 2 is required, and written only, when any brush or override has a `second_tip`, including an explicit round one, or a `second_*` setting; version 1 rejects both, including `"second_tip": null`. Version 2 rejects unknown `second_*` settings, out-of-range values and unknown `second_tip` fields. Version 3 is required, and written only, when any brush or override has a curve for one setting; versions 1 and 2 reject those keys. |
+| `version` | Required integer `5`. |
 | `kind` | Required `pack` or `backup`. |
 | `name` | Optional pack name. |
-| `sets` | Own sets with portable `uid`, `tool`, `name` and optional `origin`. |
-| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, second tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. `curves` maps a pen input (`pressure`) to the curve every setting driven by that input shares, and a setting's input key (`flow@pressure`) to that setting's own curve. A curve is a list of `[x, y]` points. In `overrides` only, a setting's input key may instead hold `"shared"`, which makes that setting follow the shared curve again although its brush has an own curve. |
-| `assets` | Required asset table (`kind`, content-identity `id`, canonical `path`, PNG `sha256`, `bytes`) covering every custom tip, second tip and texture referenced by the manifest. |
-| `layouts`, `members`, `overrides`, `pins`, `hidden_sets`, `hidden_brushes`, `tiles` | Backup-only library arrangement, live overrides (for built-ins and own brushes), pins, hidden items and per-workspace set tile lists (`pack` leaves these empty except `members`). |
+| `sets` | Sets with `id`, `name`, `tool`, the IDs of their `brushes` in order, and optionally the built-in set whose icon they show (`origin`). |
+| `library` | Required in a backup and refused in a pack: `set_order`, `members`, `pins` and `brushes`. For each own brush, `brushes` gives the built-in it was made from (`base`) and where it came from (`meta`). For own and built-in brushes it gives unsaved `changes`, the settings shown in the tool panel (`panel`) and the size and flow for erasing (`eraser_values`). |
 
-Duplicate brush or set UIDs inside a file, or multiple local items sharing a
-referenced UID on the device, are refused before mutating library state.
-Importing a `pack` always creates independent own brushes and sets with fresh
-UIDs (recording the source UID in `meta`). Restoring a `backup` matches by UID
-(Merge or Replace, keeping unmatched own brushes in "Kept from before restore"
-sets) as one brush-library step, and offers current-workspace toolbar tile
-additions and removals as a separate explicit workspace step.
+The whole file is refused for a member that is there twice, any other member, a
+picture whose checksum is wrong, a broken manifest, a word the manifest doesn't
+know, a listed brush without a recipe, or a limit passed. A file holds up to
+20,000 brushes; a pack up to 1,024 pictures and 256 MiB, a backup up to 4,096
+pictures. A damaged recipe, a missing picture or a picture that can't be used
+skips that brush only, and the notice names it.
 
+- A brush whose recipe needs a newer app travels with its text and its pictures
+  unchanged. Only its ID can change.
+- Brushes of type `filter` stay in the app and its backups. Sharing a set leaves
+  them out and names them.
+- A backup holds the pictures that only an unsaved change uses. An unsaved
+  change to a tip or a texture whose picture is missing is dropped.
+- A built-in brush or set that this version doesn't know is dropped from
+  `library`, and the notice names the brush.
+
+Importing a pack always makes new brushes and sets with new IDs; `meta` keeps the
+old one. Restoring a backup matches brushes and sets by ID, with Merge or
+Replace, as one step of the brush library. Duplicate IDs in a file, or several
+brushes on the device with an ID that the file names, are refused before the
+library changes.
+
+Versions 1 to 4 were written by the 1.2 beta and are only read. Their brushes are
+a built-in with saved settings, and `BrushArchiveManifest::into_pack` turns them
+into recipes. Pictures under `assets/tips/` and `assets/textures/` get the
+checksum of their file as their new name.

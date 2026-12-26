@@ -1939,8 +1939,9 @@ fn managed_brush_export_and_backup_restore() {
     let backup = win.editing().tools.capture_brush_pack(&layer_ui::BrushExportTarget::LibraryBackup, &loc).unwrap();
     win.dispatch(UiAction::BrushLibrary {
         action: BrushLibraryAction::CommitRestoreBackup {
-            manifest: Box::new(backup),
+            pack: Box::new(backup),
             mode: layer_ui::RestoreBackupMode::Replace,
+            skipped: Vec::new(),
         },
     });
     assert!(ResolvedLibrary::of(&win.editing().tools).all_sets().contains(&own_set));

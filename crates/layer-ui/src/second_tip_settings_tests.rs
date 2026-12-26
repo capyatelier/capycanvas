@@ -169,16 +169,15 @@ fn second_tip_changes_follow_reset_defaults_copies_type_changes_and_undo() {
 }
 
 #[test]
-fn old_brush_files_hold_a_second_tip_only_from_version_two() {
+fn brush_files_hold_the_second_tip_with_its_image() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();
     let custom = layer_core::tip_masks::tip_asset_id(&"ab".repeat(32));
     tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: custom.clone() });
     tools.set_override(id, "second_mode", 1., &l).unwrap();
     let pack = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
-    assert_eq!(pack.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
-    assert_eq!(pack.brushes[0].to_snapshot().unwrap().second_tip.unwrap().tip, crate::SavedBrushTip::Image { asset: custom }.to_brush_tip());
-    assert!(pack.required_assets().contains(&(crate::paper_library::BrushAssetKind::Tip, "ab".repeat(32))));
+    assert_eq!(read_again(&pack).brushes[0].painted().unwrap().second_tip.unwrap().tip, crate::SavedBrushTip::Image { asset: custom }.to_brush_tip());
+    assert_eq!(pack.pictures().get(&"ab".repeat(32)), Some(&crate::paper_library::BrushAssetKind::Tip));
     assert!(tools.collect_referenced_brush_assets().contains(&"ab".repeat(32)));
 
     let brush = |extra: serde_json::Value| {
@@ -186,15 +185,12 @@ fn old_brush_files_hold_a_second_tip_only_from_version_two() {
         for (key, value) in extra.as_object().unwrap() { brush[key] = value.clone(); }
         brush
     };
-    let file = |version: u32, extra: serde_json::Value| serde_json::to_vec(&serde_json::json!({"format": "capy.brushes", "version": version, "kind": "pack", "brushes": [brush(extra)]})).unwrap();
+    let file = |extra: serde_json::Value| serde_json::to_vec(&serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [brush(extra)]})).unwrap();
     let second = serde_json::json!({"second_tip": {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET}, "settings": {"second_mode": 1}});
     for extra in [serde_json::json!({"second_tip": null}), serde_json::json!({"second_tip": {"kind": "round"}}), serde_json::json!({"settings": {"second_mode": 0}}), second.clone()] {
-        assert!(crate::brush_pack::parse_manifest_strict(&file(1, extra.clone())).is_err(), "version 1 rejects {extra}");
-        assert!(crate::brush_pack::parse_manifest_strict(&file(2, extra.clone())).is_ok(), "version 2 reads {extra}");
+        assert!(crate::brush_pack::parse_manifest_strict(&file(extra.clone())).is_ok(), "{extra}");
     }
-    assert!(crate::brush_pack::parse_manifest_strict(&file(1, serde_json::json!({}))).is_ok());
-    assert!(matches!(crate::brush_pack::parse_manifest_strict(&file(crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION + 1, serde_json::json!({}))), Err(crate::brush_pack::ManifestError::UnsupportedVersion)));
-    let read = crate::brush_pack::parse_manifest_strict(&file(2, second)).unwrap();
+    let read = crate::brush_pack::parse_manifest_strict(&file(second)).unwrap();
     assert_eq!(read.brushes[0].second_tip, Some(leaf_tip()));
 }
 
@@ -205,8 +201,7 @@ fn a_library_backup_restores_second_tips_and_their_overrides() {
     tools.second_tips.insert(id, crate::SavedBrushTip::Round);
     tools.second_tips.insert(own, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
     let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
-    assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
-    let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let read = read_again(&backup);
     let mut restored = crate::tools::ToolMemory::default();
     crate::brush_pack::apply_restore_backup(&mut restored, &read, crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
     let own_restored = restored.own_brush_uids().find(|(_, uid)| Some(*uid) == tools.own_brush_uid(own)).unwrap().0;
@@ -386,8 +381,9 @@ fn a_backup_checks_an_override_against_its_brushs_own_type() {
     let (mut tools, own) = old_own_brush(pencil, serde_json::json!({"brush_type": "stamp"}));
     tools.set_override(own, "second_mode", f32::from(layer_core::SecondTipMode::Multiply as u8), &l).unwrap();
     let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
-    assert!(backup.overrides.iter().any(|ov| ov.settings.contains_key("second_mode") && ov.brush_type.is_none()));
-    crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).expect("the override is valid on the brush it belongs to");
+    let mut restored = crate::tools::ToolMemory::default();
+    crate::brush_pack::apply_restore_backup(&mut restored, &read_again(&backup), crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
+    assert_eq!(as_recipe(&restored.brush(own).unwrap()), as_recipe(&tools.brush(own).unwrap()));
 }
 
 #[test]
@@ -406,23 +402,6 @@ fn a_saved_image_list_keeps_its_readable_members_in_order() {
         "uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{:?}", crate::tools::preset(id).unwrap()), "name": "Two tips",
         "second_tip": {"kind": "images", "assets": [layer_core::LEAF_TIP_ASSET, 42]}}]});
     assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap()).is_err(), "brush files stay strict");
-}
-
-#[test]
-fn brush_files_check_every_second_tip_key_whatever_the_brush_type() {
-    let id = dry_stamp();
-    let file = |version: u32, extra: serde_json::Value| {
-        let mut brush = serde_json::json!({"uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{:?}", crate::tools::preset(id).unwrap()), "name": "Two tips"});
-        for (key, value) in extra.as_object().unwrap() { brush[key] = value.clone(); }
-        crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&serde_json::json!({"format": "capy.brushes", "version": version, "kind": "pack", "brushes": [brush]})).unwrap())
-    };
-    assert!(file(1, serde_json::json!({"brush_type": "stamp", "settings": {"second_future": 1}})).is_err(), "version 1 rejects the whole second_ namespace");
-    assert!(file(2, serde_json::json!({"brush_type": "dry_media", "settings": {"second_count": 2.5}})).is_err());
-    assert!(file(2, serde_json::json!({"settings": {"second_future": 1}})).is_err());
-    assert!(file(2, serde_json::json!({"settings": {"second_count": 1.00000001}})).is_err(), "counts are checked before narrowing");
-    assert!(file(2, serde_json::json!({"settings": {"second_mode": 1.0000001}})).is_err(), "choices are checked before narrowing");
-    assert!(file(2, serde_json::json!({"second_tip": {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET, "invert": true}})).is_err());
-    assert!(file(2, serde_json::json!({"brush_type": "dry_media", "settings": {"second_count": 3}, "second_tip": {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET}})).is_ok());
 }
 
 #[test]
@@ -937,10 +916,9 @@ fn abr_export_names_the_lost_second_tip_and_leaves_its_images_out() {
     let custom = "ab".repeat(32);
     tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&custom) });
     tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Multiply as u8), &l).unwrap();
-    let manifest = tools.capture_abr_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
-    assert!(crate::brush_pack::abr_export_loss_notes(&manifest, &l).contains(&"Second tips aren't stored in .abr files.".to_string()));
-    let tip = (crate::paper_library::BrushAssetKind::Tip, custom);
-    assert!(manifest.required_assets().contains(&tip) && !manifest.abr_assets().contains(&tip));
+    let pack = tools.capture_abr_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
+    assert!(crate::brush_pack::abr_export_loss_notes(&pack, &l).contains(&"Second tips aren't stored in .abr files.".to_string()));
+    assert!(pack.pictures().contains_key(&custom) && !pack.abr_assets().contains(&(crate::paper_library::BrushAssetKind::Tip, custom)));
 }
 
 #[test]

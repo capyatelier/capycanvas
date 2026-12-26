@@ -110,6 +110,18 @@ fn second_tip(second: &recipe::Second, painted: &BrushSnapshot) -> BrushSecondTi
     }
 }
 
+pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
+    Some(match engine {
+        Engine::Stamp | Engine::Procreate => BrushType::Stamp,
+        Engine::DryMedia => BrushType::DryMedia,
+        Engine::Ink => BrushType::Ink,
+        Engine::Watercolor => BrushType::Watercolor,
+        Engine::Blend | Engine::Filter => BrushType::Blender,
+        Engine::Liquify => BrushType::Liquify,
+        Engine::Retouch => return None,
+    })
+}
+
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
     let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
     let rules: Vec<_> = rule_shapes(recipe).collect();
@@ -174,16 +186,7 @@ impl OwnBrush {
     pub(crate) fn other_type(&self) -> Option<BrushType> {
         let Some(saved) = &self.recipe else { return self.brush_type };
         *self.kept.0.0.get_or_init(|| {
-            let kind = match saved.engine()? {
-                Engine::Stamp | Engine::Procreate => BrushType::Stamp,
-                Engine::DryMedia => BrushType::DryMedia,
-                Engine::Ink => BrushType::Ink,
-                Engine::Watercolor => BrushType::Watercolor,
-                Engine::Blend | Engine::Filter => BrushType::Blender,
-                Engine::Liquify => BrushType::Liquify,
-                Engine::Retouch => return None,
-            };
-            Some(kind).filter(|kind| preset(self.base).is_ok_and(|base| BrushType::of(&defaults(base)) != Some(*kind)))
+            brush_type(saved.engine()?).filter(|kind| preset(self.base).is_ok_and(|base| BrushType::of(&defaults(base)) != Some(*kind)))
         })
     }
 
@@ -193,7 +196,7 @@ impl OwnBrush {
                 Some(saved) => saved.read(&self.name),
                 None => self.converted(number, &BrushFields::default()).ok().map(|old| old.recipe),
             };
-            let saved = |recipe: &Recipe| self.recipe.clone().unwrap_or_else(|| recipe.into());
+            let saved = |recipe: &Recipe| self.recipe.clone().filter(|saved| saved.id().is_some()).unwrap_or_else(|| recipe.into());
             recipe.and_then(|recipe| Look::of(saved(&recipe), &recipe)).unwrap_or_else(|| {
                 let brush = defaults(preset(self.base).unwrap_or(DefaultBrushPreset::Paintbrush));
                 let plain = from_snapshot(&brush, &self.portable_id(number).to_string(), &self.name, recipe_tool(tool(self.base)), &picture_name).recipe;

@@ -80,19 +80,16 @@ fn saved_curves_drop_unknown_settings_and_misplaced_shared_marks_alone() {
 }
 
 #[test]
-fn brush_files_with_a_curve_for_one_setting_need_version_three() {
+fn beta_brush_files_keep_a_curve_for_one_setting() {
     let base = format!("builtin:{:?}", layer_core::DefaultBrushPreset::Paintbrush);
-    let file = |version: u32, curves: serde_json::Value| serde_json::to_vec(&serde_json::json!({
-        "format": "capy.brushes", "version": version, "kind": "pack",
+    let file = |curves: serde_json::Value| serde_json::to_vec(&serde_json::json!({
+        "format": "capy.brushes", "version": 3, "kind": "pack",
         "brushes": [{"uid": layer_core::authored::PortableId::random(), "base": base, "name": "Own flow", "settings": {"flow@pressure": 1}, "curves": curves}],
     })).unwrap();
     let own = serde_json::json!({"pressure": [[0, 0], [0.5, 0.8], [1, 1]], "flow@pressure": [[0, 0], [1, 1]]});
-    let read = crate::brush_pack::parse_manifest_strict(&file(3, own.clone())).unwrap();
-    assert_eq!(read.required_version(), crate::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    let read = crate::brush_pack::parse_manifest_strict(&file(own)).unwrap();
     assert_eq!(read.brushes[0].curves.get(&curve_key("flow@pressure")), Some(&curve_points(&[[0., 0.], [1., 1.]])));
-    assert!(crate::brush_pack::parse_manifest_strict(&file(2, own)).is_err());
-    assert!(crate::brush_pack::parse_manifest_strict(&file(3, serde_json::json!({"flow@pressure": "shared"}))).is_err());
-    assert!(crate::brush_pack::parse_manifest_strict(&file(2, serde_json::json!({"pressure": [[0, 0], [0.5, 0.8], [1, 1]]}))).is_ok());
+    assert!(crate::brush_pack::parse_manifest_strict(&file(serde_json::json!({"flow@pressure": "shared"}))).is_err());
 }
 
 #[test]
@@ -104,8 +101,7 @@ fn a_library_backup_keeps_own_curves_and_rejoined_settings() {
     }));
     tools.use_shared_curve(id, flow).unwrap();
     let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
-    assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
-    let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let read = read_again(&backup);
     let mut restored = crate::tools::ToolMemory::default();
     crate::brush_pack::apply_restore_backup(&mut restored, &read, crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
     let restored_id = restored.own_brush_uids().find(|(_, uid)| Some(*uid) == tools.own_brush_uid(id)).unwrap().0;

@@ -2,16 +2,13 @@ use layer_core::color::source::SourceImage;
 use layer_core::package::session_store::atomic_publish;
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity, BrushAssetKind, PaperCapture,
-    PaperEntry, PaperLibraryError, PaperRequest, PaperResult, paper_identity, valid_paper_id,
+    PaperEntry, PaperLibraryError, PaperRequest, PaperResult, paper_identity, sha256_hex, valid_paper_id,
 };
 pub use layer_ui::paper_library::canonical_source;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Debug)]
-pub struct AdmittedBrushAsset { pub kind: Option<BrushAssetKind>, pub id: String, pub png: Vec<u8> }
 
 type BrushAssetKey = (Option<BrushAssetKind>, String);
 const BRUSH_ASSET_PREFIXES: [(Option<BrushAssetKind>, &str); 3] = [(Some(BrushAssetKind::Tip), "tip"), (Some(BrushAssetKind::Texture), "tex"), (None, "src")];
@@ -25,26 +22,13 @@ fn parse_brush_asset_name(name: &str, separator: char) -> Option<BrushAssetKey> 
     BRUSH_ASSET_PREFIXES.into_iter().find(|(_, known)| *known == prefix).map(|(kind, _)| (kind, id.to_owned()))
 }
 
-fn filter_new_brush_assets<'a>(
-    existing: &HashSet<BrushAssetKey>, used_bytes: u64, assets: &'a [AdmittedBrushAsset],
-) -> Result<Vec<&'a AdmittedBrushAsset>, PaperLibraryError> {
-    let (mut total_bytes, mut seen_new, mut pending) = (used_bytes, HashSet::new(), Vec::new());
-    for asset in assets {
-        if !valid_paper_id(&asset.id) { return Err(PaperLibraryError::Unsupported); }
-        let key = (asset.kind, asset.id.clone());
-        if existing.contains(&key) || !seen_new.insert(key) { continue; }
-        match asset.kind {
-            Some(BrushAssetKind::Tip) => { layer_ui::paper_library::stored_tip(&asset.id, &asset.png)?; }
-            Some(BrushAssetKind::Texture) => { layer_ui::paper_library::stored_paper(&asset.id, &asset.png)?; }
-            None if layer_ui::paper_library::sha256_hex(&asset.png) != asset.id => return Err(PaperLibraryError::Unsupported),
-            None => {}
-        }
-        total_bytes = total_bytes.saturating_add(asset.png.len() as u64);
-        pending.push(asset);
-    }
-    if existing.len().saturating_add(pending.len()) > BRUSH_ASSET_ENTRIES || total_bytes > BRUSH_ASSET_BYTES {
-        return Err(PaperLibraryError::Full);
-    }
+fn new_pictures<'a>(
+    existing: &HashSet<BrushAssetKey>, used_bytes: u64, pictures: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(&'a String, &'a Vec<u8>)>, PaperLibraryError> {
+    let pending: Vec<_> = pictures.iter().filter(|(name, _)| !existing.contains(&(None, (*name).clone()))).collect();
+    if pending.iter().any(|(name, png)| sha256_hex(png) != **name) { return Err(PaperLibraryError::Unsupported); }
+    let total_bytes = pending.iter().fold(used_bytes, |total, (_, png)| total.saturating_add(png.len() as u64));
+    if existing.len() + pending.len() > BRUSH_ASSET_ENTRIES || total_bytes > BRUSH_ASSET_BYTES { return Err(PaperLibraryError::Full); }
     Ok(pending)
 }
 
@@ -98,11 +82,11 @@ pub fn brush_asset_capacity(directory: &Path) -> Result<BrushAssetCapacity, Stri
     Ok(BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES })
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub fn admit_brush_assets(directory: &Path, assets: &[AdmittedBrushAsset]) -> Result<(), PaperLibraryError> {
+pub fn admit_brush_assets(directory: &Path, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
     let (_g, _l) = (LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?, lock_brush_assets(directory).map_err(PaperLibraryError::Failed)?);
     let (existing, used_bytes) = scan_brush_assets(directory).map_err(PaperLibraryError::Failed)?;
-    for asset in filter_new_brush_assets(&existing, used_bytes, assets)? {
-        atomic_publish(&brush_asset_path(directory, asset.kind, &asset.id), |f| std::io::Write::write_all(f, &asset.png).map_err(|e| e.to_string()), || Ok(()))?;
+    for (name, png) in new_pictures(&existing, used_bytes, pictures)? {
+        atomic_publish(&brush_asset_path(directory, None, name), |f| std::io::Write::write_all(f, png).map_err(|e| e.to_string()), || Ok(()))?;
     }
     Ok(())
 }
@@ -345,8 +329,8 @@ impl PaperStore {
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         brush_asset_capacity(&self.directory)
     }
-    pub async fn admit_brush_assets(&self, assets: &[AdmittedBrushAsset]) -> Result<(), PaperLibraryError> {
-        admit_brush_assets(&self.directory, assets)
+    pub async fn admit_brush_assets(&self, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
+        admit_brush_assets(&self.directory, pictures)
     }
     pub async fn sweep_brush_assets(&self, referenced: &BTreeSet<String>) -> Result<usize, String> {
         sweep_brush_assets(&self.directory, referenced)
@@ -380,8 +364,8 @@ impl PaperStore {
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         browser::brush_asset_capacity().await
     }
-    pub async fn admit_brush_assets(&self, assets: &[AdmittedBrushAsset]) -> Result<(), PaperLibraryError> {
-        browser::admit_brush_assets(assets).await
+    pub async fn admit_brush_assets(&self, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
+        browser::admit_brush_assets(pictures).await
     }
     pub async fn sweep_brush_assets(&self, referenced: &BTreeSet<String>) -> Result<usize, String> {
         browser::sweep_brush_assets(referenced).await
@@ -466,12 +450,12 @@ fn work_native(
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::{
-        AdmittedBrushAsset, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity,
+        BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity,
         BrushAssetKey, BrushAssetKind, brush_asset_name, parse_brush_asset_name, MAX_PAPER_BYTES, PaperCapture, PaperEntry, PaperLibraryError,
         PaperRequest, PaperResult, canonical_source, decode_source, paper_identity, valid_paper_id,
     };
     use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::rc::Rc;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
@@ -791,16 +775,16 @@ mod browser {
         Ok(BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES })
     }
 
-    pub(super) async fn admit_brush_assets(assets: &[AdmittedBrushAsset]) -> Result<(), PaperLibraryError> {
-        let owned = assets.to_vec();
+    pub(super) async fn admit_brush_assets(pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
+        let owned = pictures.clone();
         with_paper_lock::<(), PaperLibraryError, _>(async move {
             let db = open_for_write().await.map_err(PaperLibraryError::Failed)?;
             let res = async {
                 let (existing, used_bytes) = scan_brush_assets_in(&db).await.map_err(PaperLibraryError::Failed)?;
-                let pending = super::filter_new_brush_assets(&existing, used_bytes, &owned)?;
+                let pending = super::new_pictures(&existing, used_bytes, &owned)?;
                 if pending.is_empty() { return Ok(()); }
                 let (tx, store) = begin_tx(&db, BRUSH_ASSETS, "readwrite").map_err(PaperLibraryError::Failed)?;
-                for a in pending { store.put_with_key(&js_sys::Uint8Array::from(a.png.as_slice()), &brush_asset_name(a.kind, ':', &a.id).into()).map_err(|e| PaperLibraryError::Failed(describe(e)))?; }
+                for (name, png) in pending { store.put_with_key(&js_sys::Uint8Array::from(png.as_slice()), &brush_asset_name(None, ':', name).into()).map_err(|e| PaperLibraryError::Failed(describe(e)))?; }
                 settle(&tx, "complete", &["abort", "error"]).await.map_err(PaperLibraryError::Failed)
             }.await;
             db.close();
@@ -1290,26 +1274,18 @@ mod tests {
     fn brush_asset_bucket_quota_is_separate_from_picker_and_sweeps_unreferenced() {
         let directory = std::env::temp_dir().join(format!("capy-brush-bucket-{}", layer_core::PortableId::random()));
         let tip_a_pixels = vec![210u8; 16 * 16];
-        let tip_a_id = layer_core::tip_masks::tip_identity(16, 16, &tip_a_pixels);
         let tip_a_png = layer_core::tip_masks::encode_tip_png(16, 16, &tip_a_pixels).unwrap();
 
         let tip_b_pixels = vec![140u8; 16 * 16];
-        let tip_b_id = layer_core::tip_masks::tip_identity(16, 16, &tip_b_pixels);
         let tip_b_png = layer_core::tip_masks::encode_tip_png(16, 16, &tip_b_pixels).unwrap();
 
         let tex_source = layer_ui::paper_library::library_paper(&photo(55), &|| false).unwrap();
-        let tex_id = layer_ui::paper_library::paper_identity(&tex_source).unwrap();
         let tex_png = layer_core::paper::encode_png(&tex_source).unwrap();
+        let [tip_a_id, tip_b_id, tex_id] = [&tip_a_png, &tip_b_png, &tex_png].map(|png| sha256_hex(png));
 
-        admit_brush_assets(
-            &directory,
-            &[
-                AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: tip_a_id.clone(), png: tip_a_png.clone() },
-                AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: tip_b_id.clone(), png: tip_b_png },
-                AdmittedBrushAsset { kind: Some(BrushAssetKind::Texture), id: tex_id.clone(), png: tex_png.clone() },
-            ],
-        )
-        .unwrap();
+        admit_brush_assets(&directory, &BTreeMap::from([
+            (tip_a_id.clone(), tip_a_png.clone()), (tip_b_id.clone(), tip_b_png), (tex_id.clone(), tex_png.clone()),
+        ])).unwrap();
 
         assert!(list_tips(&directory).unwrap().is_empty());
         assert!(list(&directory).unwrap().is_empty());
@@ -1338,19 +1314,16 @@ mod tests {
     #[test]
     fn brush_files_are_named_by_checksum_and_the_cleanup_asks_every_recipe() {
         use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
-        use layer_ui::paper_library::{paper_image_id, sha256_hex};
+        use layer_ui::paper_library::paper_image_id;
         use serde_json::json;
         let directory = std::env::temp_dir().join(format!("capy-brush-files-{}", layer_core::PortableId::random()));
         let png = |value: u8| encode_tip_png(16, 16, &[value; 256]).unwrap();
         let files = [png(10), png(20), png(30), b"what another app saved".to_vec(), png(50)];
         let [tip, second, newer, original, unused] = files.each_ref().map(|file| sha256_hex(file));
         let old = tip_identity(16, 16, &[60; 256]);
-        let by_checksum = |png: &Vec<u8>| AdmittedBrushAsset { kind: None, id: sha256_hex(png), png: png.clone() };
-        let mut admitted: Vec<_> = files.iter().map(by_checksum).collect();
-        admitted.push(AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: old.clone(), png: png(60) });
-        admit_brush_assets(&directory, &admitted).unwrap();
-        let wrong = AdmittedBrushAsset { id: old.clone(), ..by_checksum(&files[0]) };
-        assert_eq!(admit_brush_assets(&directory, &[wrong]), Err(PaperLibraryError::Unsupported), "a file under another file's checksum");
+        admit_brush_assets(&directory, &files.iter().map(|file| (sha256_hex(file), file.clone())).collect()).unwrap();
+        std::fs::write(brush_asset_path(&directory, Some(BrushAssetKind::Tip), &old), png(60)).unwrap();
+        assert_eq!(admit_brush_assets(&directory, &BTreeMap::from([(old.clone(), png(10))])), Err(PaperLibraryError::Unsupported), "a file under another file's checksum");
 
         let part = |id: &str, image: &str| json!({"id": id, "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": image}]}});
         let recipe = |version: u32, parts, source| json!({"format": "capy.brush", "version": version, "id": "0".repeat(32), "name": "A", "tool": "brush", "parts": parts, "source": source}).to_string();

@@ -1,5 +1,5 @@
 use super::{Original, Picture, Recipe};
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::{BTreeMap, HashMap}, sync::LazyLock};
 
 const NAMES: &str = include_str!("../../../../assets/brushes/picture-names.txt");
 
@@ -25,5 +25,15 @@ impl Recipe {
         });
         let originals = self.source.iter().flat_map(|source| std::iter::once(&source.original).chain(&source.second)).flat_map(|Original { images, .. }| images);
         painted.chain(originals.map(|[_, name]| (PictureUse::Original, name.as_str())))
+    }
+
+    pub fn rename_pictures(&mut self, names: &BTreeMap<String, String>) {
+        let renamed = |name: &mut String| if let Some(new) = names.get(name) { name.clone_from(new) };
+        for part in std::iter::once(&mut self.main).chain(self.second.as_mut().map(|second| &mut second.part)) {
+            part.tip.images.iter_mut().map(|image| &mut image.image).chain(part.tip.second_color.as_mut().map(|color| &mut color.image)).for_each(renamed);
+            if let Some(Picture::Image(name)) = part.texture.as_mut().map(|texture| &mut texture.picture) { renamed(name); }
+        }
+        let originals = self.source.iter_mut().flat_map(|source| std::iter::once(&mut source.original).chain(&mut source.second));
+        originals.flat_map(|original| &mut original.images).for_each(|[_, name]| renamed(name));
     }
 }

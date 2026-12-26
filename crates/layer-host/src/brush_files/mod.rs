@@ -18,20 +18,20 @@ use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_id_f
 use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
-    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, ImportedPack, ImportedSet, MAX_BRUSH_JOB_BRUSHES,
-    ManifestError, PackAsset, PackBrush, PackSet, PortableBrushRef, PortableSetRef, canonical_asset_path,
+    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, BrushPack, MAX_BRUSH_JOB_BRUSHES,
+    ManifestError, PackAsset, PackBrush, PackSet, PackedSet, PortableBrushRef, PortableSetRef, canonical_asset_path,
 };
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
 };
 use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, SavedBrushTip, Tool, same_curve_points};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use abr::{export_abr, read_abr};
 pub use layer_ui::brush_pack::abr_export_loss_notes;
-pub use capybrushes::{ReadBrushArchive, read_capybrushes, write_capybrushes};
+pub use capybrushes::{read_capybrushes, write_capybrushes};
 pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format, sqlite_schema_prefix_len};
 pub use procreate::{is_procreate_zip, read_procreate};
 pub use sut::read_sut;
@@ -88,12 +88,17 @@ pub(super) fn manifest_refusal(err: ManifestError) -> BrushImportRefusal {
 
 #[derive(Clone, Debug, Default)]
 pub struct ReadBrushes {
-    pub pack: ImportedPack,
+    pub pack: BrushPack,
     pub pictures: BTreeMap<String, Vec<u8>>,
     pub notes: Vec<BrushImportNote>,
+    pub skipped: Vec<(String, BrushImportRefusal)>,
 }
 
 impl ReadBrushes {
+    fn skip_unknown(&mut self, names: &BTreeSet<String>) {
+        self.skipped.extend(names.iter().map(|name| (name.clone(), BrushImportRefusal::UnsupportedVersion)));
+    }
+
     pub fn add_picture(&mut self, png: Vec<u8>) -> String {
         let name = sha256_hex(&png);
         self.pictures.entry(name.clone()).or_insert(png);
@@ -102,11 +107,11 @@ impl ReadBrushes {
 }
 
 #[derive(Clone, Debug)]
-pub struct StagedBrushFile {
-    pub source_name: String,
+pub struct ReadBrushArchive {
     pub manifest: BrushArchiveManifest,
-    pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    pub assets: Assets,
     pub notes: Vec<BrushImportNote>,
+    pub imported: ReadBrushes,
 }
 
 pub fn read_brush_file<R: Read + Seek>(
@@ -115,7 +120,7 @@ pub fn read_brush_file<R: Read + Seek>(
     document_ppi: Option<f64>,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
-) -> Result<ReadBrushArchive, BrushImportRefusal> {
+) -> Result<ReadBrushes, BrushImportRefusal> {
     check_cancelled(cancelled)?;
     let size = input.seek(SeekFrom::End(0)).map_err(|_| BrushImportRefusal::Unreadable)?;
     if size > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
@@ -123,7 +128,7 @@ pub fn read_brush_file<R: Read + Seek>(
     let mut prefix = vec![0u8; (size as usize).min(8192)];
     input.read_exact(&mut prefix).map_err(|_| BrushImportRefusal::Unreadable)?;
     input.seek(SeekFrom::Start(0)).map_err(|_| BrushImportRefusal::Unreadable)?;
-    match detect_brush_format(&prefix, source_name) {
+    let read = match detect_brush_format(&prefix, source_name) {
         Some(BrushFileFormat::Abr) => {
             let mut bytes = Vec::with_capacity(size as usize);
             input.read_to_end(&mut bytes).map_err(|_| BrushImportRefusal::Unreadable)?;
@@ -138,8 +143,9 @@ pub fn read_brush_file<R: Read + Seek>(
         None if prefix.starts_with(b"PK\x03\x04") && is_procreate_zip(input) => {
             read_procreate(input, source_name, budget, cancelled)
         }
-        _ => read_capybrushes(input, budget, cancelled),
-    }
+        _ => return read_capybrushes(input, budget, cancelled),
+    };
+    read.map(|read| read.imported)
 }
 
 pub(super) fn stamp_brush_base() -> BTreeMap<String, f32> {
@@ -397,7 +403,7 @@ fn source(app: &str, original: Original, second: Option<Original>) -> Option<Sou
 
 fn imported_brush(name: String, settings: BTreeMap<String, f32>, tip: SavedBrushTip) -> PackBrush {
     PackBrush {
-        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name, set: None, recipe: None, settings,
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name, set: None, settings,
         colors: BTreeMap::new(), curves: BTreeMap::new(), tip: Some(tip), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     }
 }
@@ -405,7 +411,6 @@ fn imported_brush(name: String, settings: BTreeMap<String, f32>, tip: SavedBrush
 fn finish_import(
     mut manifest: BrushArchiveManifest, mut assets: Assets, notes: Vec<BrushImportNote>, mut imported: ReadBrushes,
 ) -> Result<ReadBrushArchive, BrushImportRefusal> {
-    manifest.version = manifest.required_version();
     let required = manifest.required_assets();
     assets.retain(|asset, _| required.contains(asset));
     manifest.assets = assets.iter().map(|((kind, id), png)| PackAsset {
@@ -414,7 +419,7 @@ fn finish_import(
     manifest.validate().map_err(manifest_refusal)?;
     imported.notes.clone_from(&notes);
     imported.pack.name.clone_from(&manifest.name);
-    imported.pack.sets = manifest.sets.iter().map(|set| ImportedSet { name: set.name.clone(), tool: set.tool, origin: set.origin }).collect();
+    imported.pack.sets = manifest.sets.iter().map(|set| PackedSet { id: set.uid, name: set.name.clone(), tool: set.tool, origin: set.origin }).collect();
     for (told, brush) in imported.pack.brushes.iter_mut().zip(&manifest.brushes) {
         told.set = manifest.sets.iter().position(|set| brush.set == Some(PortableSetRef::Own(set.uid)));
         told.meta = BrushMeta { source_file: None, ..brush.meta.clone().unwrap_or_default() };

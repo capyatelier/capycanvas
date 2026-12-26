@@ -4,7 +4,6 @@ use super::{
     imported_brush, input_curves, largest_brush_size, normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, start_from_flattest_tip,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
-use layer_core::authored::PortableId;
 use layer_core::paper::paper_id_from_asset;
 use layer_core::recipe::{Join, Original, Recipe, beside};
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
@@ -14,7 +13,7 @@ use layer_core::{
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush, PortableSetRef,
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, BrushPack, PackBrush,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
 use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip};
@@ -714,10 +713,9 @@ fn abr_uuid(seq: usize, key: &str) -> String {
 }
 
 pub fn export_abr(
-    manifest: &BrushArchiveManifest,
+    pack: &BrushPack,
     mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
 ) -> Result<Vec<u8>, BrushImportRefusal> {
-    let set_names: HashMap<PortableId, String> = manifest.sets.iter().map(|s| (s.uid, s.name.clone())).collect();
     let mut samples: Vec<AbrSample> = Vec::new();
     let mut sample_ids: HashMap<String, String> = HashMap::new();
     let mut patterns: Vec<PsdPattern> = Vec::new();
@@ -725,8 +723,8 @@ pub fn export_abr(
     let mut presets: Vec<Descriptor> = Vec::new();
     let mut folders: Vec<Vec<String>> = Vec::new();
 
-    for b in &manifest.brushes {
-        let snap = b.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
+    for b in &pack.brushes {
+        let snap = b.painted().map_err(|_| BrushImportRefusal::DamagedFile)?;
         let roundness = (if snap.aspect > 1.0 { 1.0 / snap.aspect } else { snap.aspect }).clamp(0.01, 1.0);
         let angle_deg = (-snap.angle_radians).to_degrees();
         let tip_asset = match &snap.tip {
@@ -861,11 +859,8 @@ pub fn export_abr(
             .with("smoothingValue", abr_pct(snap.stabilization.strength));
         preset = preset.with("toolOptions", Value::Descriptor(tool_opts));
         presets.push(preset);
-        let folder = match b.set {
-            Some(PortableSetRef::Own(uid)) => set_names.get(&uid).map(|n| n.split(" / ").map(|s| s.trim().chars().take(SET_NAME_LIMIT).collect()).collect()).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        folders.push(folder);
+        let folder = b.set.and_then(|set| pack.sets.get(set)).map(|set| set.name.split(" / ").map(|part| part.trim().chars().take(SET_NAME_LIMIT).collect()).collect());
+        folders.push(folder.unwrap_or_default());
     }
     if presets.is_empty() { return Err(BrushImportRefusal::ExportNoBrushes); }
     write_v6_folders(2, &samples, &patterns, &presets, &folders, true).map_err(psd_refusal)

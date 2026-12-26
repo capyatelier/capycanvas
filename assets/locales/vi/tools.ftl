@@ -785,6 +785,7 @@ brush-library-import-refusal-missing-asset = Tệp cọ này thiếu ảnh đầ
 brush-library-import-refusal-invalid-image = Tệp cọ này chứa ảnh đầu cọ hoặc kết cấu không thể đọc.
 brush-library-import-refusal-no-brushes = Tệp này không chứa cọ nào có thể nhập.
 brush-library-export-refusal-no-brushes = Chọn ít nhất một cọ để xuất.
+brush-library-export-not-shared = Không thể chia sẻ: { $brushes }. Để lưu bản sao, hãy dùng Sao lưu cọ.
 brush-edit-last-stroke-hint = Vẽ trên khung vẽ để thử
 brush-edit-last-stroke-not-available = Không dùng được với { $brush }
 brush-edit-last-stroke-updates-on-release = Cập nhật khi thả tay

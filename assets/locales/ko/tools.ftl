@@ -785,6 +785,7 @@ brush-library-import-refusal-missing-asset = 이 브러시 파일에 브러시 �
 brush-library-import-refusal-invalid-image = 이 브러시 파일에 읽을 수 없는 끝이나 텍스처 이미지가 있습니다.
 brush-library-import-refusal-no-brushes = 이 파일에 가져올 수 있는 브러시가 없습니다.
 brush-library-export-refusal-no-brushes = 내보낼 브러시를 하나 이상 선택하세요.
+brush-library-export-not-shared = 공유할 수 없음: { $brushes }. 사본을 저장하려면 ‘브러시 백업’을 사용하세요.
 brush-edit-last-stroke-hint = 캔버스에 그려 보세요
 brush-edit-last-stroke-not-available = ‘{ $brush }’에서는 사용할 수 없습니다
 brush-edit-last-stroke-updates-on-release = 손을 떼면 반영

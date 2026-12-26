@@ -449,8 +449,7 @@ fn blotty_pen_blots_and_blot_size_edit_save_and_travel_in_brush_files() {
     assert_eq!(restored.tools.brush(blotty).unwrap().contact, Some(contact));
 
     let pack = s.tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id: blotty }, &Localizer::shared(UiLanguage::English)).unwrap();
-    let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&pack).unwrap()).unwrap();
-    assert_eq!(read.brushes[0].to_snapshot().unwrap().contact, Some(contact));
+    assert_eq!(read_again(&pack).brushes[0].painted().unwrap().contact, Some(contact));
 }
 
 #[test]
@@ -3231,12 +3230,11 @@ fn saved_brush_size_above_slider_max_round_trips_through_workspace_and_pack() {
     reopened.restore_editing(restored).unwrap();
     assert_eq!(reopened.state().brush.diameter, 10_000.0);
 
-    let manifest = reopened.tools.capture_brush_pack(
+    let pack = reopened.tools.capture_brush_pack(
         &crate::BrushExportTarget::Brush { id: reopened.state().brush.preset },
         &Localizer::shared(UiLanguage::English),
     ).unwrap();
-    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert_eq!(parsed.brushes[0].to_snapshot().unwrap().diameter, 10_000.0);
+    assert_eq!(read_again(&pack).brushes[0].painted().unwrap().diameter, 10_000.0);
 }
 
 #[test]
@@ -3698,15 +3696,8 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
         m.sensor == layer_core::BrushSensor::StrokeDiameters && m.target == layer_core::BrushTarget::GrainFillGaps
     }));
 
-    let manifest = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-    assert_eq!(manifest.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
-    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let unpacked = parsed.brushes[0].to_snapshot().unwrap();
-    assert_eq!(as_recipe(&unpacked), as_recipe(&edited));
-
-    let mut downgraded = serde_json::to_value(&manifest).unwrap();
-    downgraded["version"] = serde_json::json!(3);
-    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+    let pack = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+    assert_eq!(as_recipe(&read_again(&pack).brushes[0].painted().unwrap()), as_recipe(&edited));
 
     let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
     malformed["tools"]["overrides"][preset.to_string()]["grain_fill_gaps"] = serde_json::json!("bad");
@@ -3795,31 +3786,6 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
     let switched_back = crate::tool_settings::edit_value(&follows_ordered_mode, "grain_placement", 0.0).unwrap();
     assert_eq!(switched_back.grain.as_ref().unwrap().mode, layer_core::GrainBlendMode::Normal);
     assert!((switched_back.grain.as_ref().unwrap().repeat_length - 11.0).abs() < 1e-5);
-
-    let needs_version_four = |brush: serde_json::Value| {
-        let read = |version| old_brush_file(DefaultBrushPreset::Paintbrush, version, brush.clone());
-        assert!(read(3).is_err() && read(4).is_ok(), "{brush}");
-    };
-    for key in ["distance", "grain_fill_gaps@pressure"] {
-        needs_version_four(serde_json::json!({"curves": {key: [[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]}}));
-    }
-    for (key, value) in [
-        ("grain_placement", 3.0_f32),
-        ("grain_mode", 25.0),
-        ("grain_fill_gaps", 1.2),
-        ("grain_interior_streaks", 0.1),
-        ("grain_edge_softness", 0.12),
-        ("grain_texture_width", 1.5),
-        ("grain_spread_with_pressure", 0.5),
-        ("grain_repeat_length", 12.0),
-        ("grain_paper_tooth", 0.65),
-        ("grain_start_at_stroke_start", 1.0),
-        ("grain_repeat_across", 1.0),
-        ("grain_gaps_stay_empty", 1.0),
-        ("size@distance", 0.4),
-    ] {
-        needs_version_four(serde_json::json!({"settings": {key: value}}));
-    }
 }
 
 #[test]
@@ -3875,7 +3841,7 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             uid: crate::PortableId::from_bytes([7 + idx as u8; 16]),
             base: PortableBrushRef::Builtin(grainless),
             name: "Custom marker".into(),
-            set: None, recipe: None,
+            set: None,
             settings: settings.clone(),
             colors: Default::default(),
             curves: Default::default(),
@@ -3886,13 +3852,13 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             options: None,
             meta: None,
         });
-        manifest.version = manifest.required_version();
+        manifest.version = 4;
         let parsed = parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
 
         let mut state = session(Platform::Gtk).editing_state();
         let imported = crate::brush_pack::apply_import_pack(
             &mut state.tools,
-            &[ImportPackFilePlan { source_name: "marker.capybrushes".into(), manifest: parsed, notes: vec![] }],
+            &[ImportPackFilePlan { source_name: "marker.capybrushes".into(), pack: parsed.into_pack().unwrap(), notes: vec![] }],
             &english,
         ).unwrap();
         let own_id = imported.created_brushes[0];

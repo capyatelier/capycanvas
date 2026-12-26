@@ -812,6 +812,7 @@ brush-library-import-refusal-missing-asset = In dieser Pinseldatei fehlt ein Spi
 brush-library-import-refusal-invalid-image = Diese Pinseldatei enthält ein nicht lesbares Spitzen- oder Texturbild.
 brush-library-import-refusal-no-brushes = Diese Datei enthält keine importierbaren Pinsel.
 brush-library-export-refusal-no-brushes = Wähle mindestens einen Pinsel zum Exportieren.
+brush-library-export-not-shared = Kann nicht geteilt werden: { $brushes }. Mit „Pinsel sichern“ speicherst du eine Kopie.
 brush-edit-last-stroke-hint = Auf der Leinwand testen
 brush-edit-last-stroke-not-available = Für { $brush } nicht verfügbar
 brush-edit-last-stroke-updates-on-release = Aktualisierung beim Loslassen

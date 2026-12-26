@@ -42,7 +42,7 @@ fn document() -> layer_core::Document {
 }
 
 fn imported(fields: &[Field], files: &[(&str, &[u8])]) -> BrushArchiveManifest {
-    use super::{BrushJobBudget, build_procreate_archive, build_zip, read_brush_file};
+    use super::{BrushJobBudget, build_procreate_archive, build_zip, read_procreate};
     use std::{io::Cursor, sync::atomic::AtomicBool};
     let archive = build_procreate_archive(|b| {
         let mut args: Vec<_> = source(fields).into_iter().map(|(k,v)| (k, super::super::plist::Value::Real(v))).collect();
@@ -52,7 +52,7 @@ fn imported(fields: &[Field], files: &[(&str, &[u8])]) -> BrushArchiveManifest {
     let members: Vec<_> = [("Brush.archive",archive.as_slice())].into_iter().chain(files.iter().copied())
         .map(|(k,v)| (k,v,0,v.len() as u64)).collect();
     let raw = build_zip(&members);
-    read_brush_file(&mut Cursor::new(&raw), "Card.brush", None,
+    read_procreate(&mut Cursor::new(&raw), "Card.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest
 }
 
@@ -61,7 +61,7 @@ fn library(manifest: BrushArchiveManifest) -> (UiSession<Trace>, u32) {
     let mut memory = ToolMemory::default();
     let mut slots = ToolSlotMemory::default();
     let localizer = Localizer::shared(UiLanguage::English);
-    let files = vec![ImportPackFilePlan { manifest, source_name: "Card.brush".into(), notes: vec![] }];
+    let files = vec![ImportPackFilePlan { pack: manifest.into_pack().unwrap(), source_name: "Card.brush".into(), notes: vec![] }];
     BrushLibraryOp::ImportPack { files, skipped: vec![] }.apply(&mut memory, &mut slots, &localizer).unwrap();
     let id = memory.own_brush_uids().next().unwrap().0;
     let mut session = UiSession::new(Trace::default(), document(), [512,256], Platform::Gtk).unwrap();

@@ -138,7 +138,7 @@ pub use brush_library::{
     MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
 };
 pub use brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushImportNote, BrushImportRefusal,
+    BrushArchiveKind, BrushArchiveManifest, BrushPack, BrushExportTarget, BrushImportNote, BrushImportRefusal,
     BrushLibraryHostRequest, ImportPackFilePlan, PackWorkspaceTiles, RestoreBackupMode,
     StagedBrushBackup,
 };

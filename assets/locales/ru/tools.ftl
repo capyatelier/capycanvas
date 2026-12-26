@@ -828,6 +828,7 @@ brush-library-import-refusal-missing-asset = В этом файле кистей
 brush-library-import-refusal-invalid-image = Этот файл кистей содержит нечитаемое изображение отпечатка или текстуры.
 brush-library-import-refusal-no-brushes = В этом файле нет кистей, которые можно импортировать.
 brush-library-export-refusal-no-brushes = Выберите хотя бы одну кисть для экспорта.
+brush-library-export-not-shared = Нельзя поделиться: { $brushes }. Чтобы сохранить копию, выберите «Создать резервную копию кистей».
 brush-edit-last-stroke-hint = Попробуйте на холсте
 brush-edit-last-stroke-not-available = Недоступно для кисти «{ $brush }»
 brush-edit-last-stroke-updates-on-release = Обновится при отпускании
