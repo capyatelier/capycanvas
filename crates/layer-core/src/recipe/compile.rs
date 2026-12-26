@@ -1,4 +1,4 @@
-use super::laws::LAWS;
+use super::laws::{LAWS, Law};
 use super::needs::View;
 use super::table::{self, CURVES, Field, Setting, Value, contact, dry, grain, options, transport};
 use super::{ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Picture, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
@@ -178,7 +178,8 @@ impl Compiler<'_> {
         let mut rules: Vec<_> = part.rules.iter().collect();
         if part.engine != Engine::Procreate {
             for law in LAWS {
-                let Some((i, amount)) = rules.iter().enumerate().find_map(|(i, rule)| Some((i, law.amount_in(rule)?))) else { continue };
+                let said = |i: usize| law.amount_in(rules[i]).filter(|_| self.paints_the_same(b, &law, i, &rules));
+                let Some((i, amount)) = (0..rules.len()).find_map(|i| Some((i, said(i)?))) else { continue };
                 *(law.place)(b) = amount;
                 rules.remove(i);
             }
@@ -188,6 +189,18 @@ impl Compiler<'_> {
         mappings.sort_by_key(|mapping| mapping.target as u8);
         b.mappings = mappings.into();
         if b.senses(BrushSensor::FadeSteps) { b.path.fade_steps = 1; }
+    }
+
+    fn paints_the_same(&self, b: &BrushSnapshot, law: &Law, i: usize, rules: &[&Rule]) -> bool {
+        let rule = rules[i];
+        let others: Vec<_> = rules.iter().enumerate().filter(|(at, other)| *at != i && other.target == rule.target).map(|(_, other)| *other).collect();
+        let has = |how| others.iter().any(|other| other.how == how);
+        if law.on_the_slider { return !has(How::Replace); }
+        let setting = table::setting_on(self.view.part.engine, rule.target).expect("a rule's setting");
+        let mut b = b.clone();
+        b.mappings = self.slider(&mut b, &setting, &others).into_iter().chain(self.mappings(others.clone(), None)).collect();
+        let (low, high) = b.target_range(setting.target.expect("a rule's target"));
+        high <= setting.max as f32 && if rule.how == How::Multiply { !has(How::Add) } else { low >= setting.min as f32 }
     }
 
     fn slider(&self, b: &mut BrushSnapshot, setting: &Setting, rules: &[&Rule]) -> Option<BrushMapping> {

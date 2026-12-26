@@ -1,4 +1,5 @@
 use super::*;
+use crate::{BrushSnapshot, BrushTarget};
 use serde_json::json;
 
 pub(super) fn recipe_text(name: &str) -> String {
@@ -78,6 +79,53 @@ fn a_mistake_is_named_with_its_place() {
     for refused in ["{\"format\":\"capy.brush\",\"format\":\"capy.brush\"}", "[]", "{}", "{\"format\":\"capy.brush\",\"version\":0}"] {
         assert!(matches!(read(refused.as_bytes()), Reading::Mistakes(_)), "{refused}");
     }
+}
+
+fn with_rules(engine: &str, settings: Json, rules: &[Json]) -> (Recipe, BrushSnapshot) {
+    let recipe = opened(&json!({"format": "capy.brush", "version": 1, "id": "0123456789abcdef0123456789abcdef", "name": "Rules", "tool": if engine == "liquify" { "liquify" } else { "brush" },
+        "parts": [{"id": "main", "engine": engine, "tip": {"shape": "round"}, "settings": settings, "rules": rules}]}).to_string());
+    let brush = compile(&recipe, &|_, name| Some(name.into())).unwrap().brush;
+    (recipe, brush)
+}
+
+#[test]
+fn a_rule_on_charge_means_the_same_whatever_its_numbers_are() {
+    let rule = |how: &str, value: f64| json!({"id": how, "target": "charge", "how": how, "value": value});
+    let charge = |brush: &BrushSnapshot| f64::from(brush.target_range(BrushTarget::Deposit).1 * (0.15 + 0.85 * brush.wet_mix.attack));
+    for (others, expected) in [(vec![], 0.075), (vec![rule("add", 0.2)], 0.275), (vec![rule("add", 0.2), rule("replace", 0.6)], 0.29)] {
+        for factor in [0.15, 0.150000001] {
+            let (recipe, brush) = with_rules("stamp", json!({"charge": 0.5}), &[vec![rule("multiply", factor)], others.clone()].concat());
+            let again = from_snapshot(&brush, &recipe.id, &recipe.name, recipe.tool, &|asset| asset.0.to_string());
+            assert!(again.left_out.is_empty(), "{:?}", again.left_out);
+            for brush in [&brush, &compile(&opened(&write(&again.recipe)), &|_, name| Some(name.into())).unwrap().brush] {
+                assert!((charge(brush) - expected).abs() < 1e-6, "{factor} {others:?} {}", charge(brush));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rule_becomes_a_setting_only_where_the_setting_paints_the_same() {
+    let attack = json!({"id": "a", "target": "charge", "how": "multiply", "value": 0.15});
+    let press = json!({"id": "a", "target": "strength", "how": "multiply", "by": "pressure", "in": [0, 1], "out": [0.6, 1]});
+    let hue = json!({"id": "a", "target": "hue_shift", "how": "add", "by": "stroke_random", "in": [0, 1], "out": [-0.1, 0.1]});
+    type IsSet = fn(&BrushSnapshot) -> bool;
+    let places: [(&str, &Json, IsSet); 3] = [
+        ("stamp", &attack, |b| b.wet_mix.attack == 0.0), ("liquify", &press, |b| b.deform.pressure == 0.4), ("stamp", &hue, |b| b.color_dynamics.stroke_hue_jitter == 0.1),
+    ];
+    for (place, how, value, same) in [
+        (0, "multiply", 0.5, true), (0, "multiply", 3.0, false), (0, "add", 0.2, false), (0, "replace", 0.5, true),
+        (1, "multiply", 3.0, true), (1, "add", 0.2, true), (1, "replace", 0.5, false),
+        (2, "multiply", 3.0, true), (2, "add", 0.5, true), (2, "add", 1.5, false), (2, "replace", 0.5, true),
+    ] {
+        let (engine, rule, is_set) = places[place];
+        let other = json!({"id": "b", "target": rule["target"], "how": how, "value": value});
+        let settings = if engine == "liquify" { json!({}) } else { json!({"charge": 0.5}) };
+        assert_eq!(is_set(&with_rules(engine, settings, &[rule.clone(), other]).1), same, "{rule} {how} {value}");
+    }
+    let (recipe, mut brush) = with_rules("stamp", json!({"charge": 0.5}), &[json!({"id": "b", "target": "charge", "how": "add", "value": 0.2})]);
+    brush.wet_mix.attack = 0.0;
+    assert_eq!(from_snapshot(&brush, &recipe.id, &recipe.name, recipe.tool, &|asset| asset.0.to_string()).left_out, ["attack comes after an addition"]);
 }
 
 #[test]

@@ -41,7 +41,7 @@ pub fn from_snapshot(brush: &BrushSnapshot, id: &str, name: &str, tool: Tool, pi
         let curves = CURVES.iter().filter_map(|curve| Some((curve.id, b.natural_curves.as_ref()?.table(curve.channel)?.knots())));
         part.curves = curves.map(|(id, knots)| (id, knots.into_iter().map(|point| point.map(shortest)).collect())).collect();
     } else {
-        part.rules.extend(said_by_laws(&mut b, engine));
+        part.rules.extend(said_by_laws(&mut b, engine, &mut left_out));
         part.rules.extend(fall_off(&b, &mut left_out));
     }
     if engine == Engine::Stamp && !b.mixes_stamp_paint() { part.rules.retain(|rule| !MIXING.contains(&rule.target)); }
@@ -332,14 +332,16 @@ pub fn pressure_curves(recipe: &Recipe) -> impl Iterator<Item = (ResponseChannel
     })
 }
 
-fn said_by_laws(b: &mut BrushSnapshot, engine: Engine) -> Vec<Rule> {
+fn said_by_laws(b: &mut BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<Rule> {
     let mut said = Vec::new();
     for law in LAWS {
         let rule = (law.rule)(1.0);
-        let is_there = table::setting_on(engine, rule.target).is_some_and(|s| b.grain.is_some() || !s.needs.contains(&table::TEXTURED));
-        if !is_there { continue; }
+        let Some(setting) = table::setting_on(engine, rule.target).filter(|s| b.grain.is_some() || !s.needs.contains(&table::TEXTURED)) else { continue };
         let amount = *(law.place)(b);
-        if amount != law.neutral { said.push((law.rule)(shortest(amount))); }
+        if amount == law.neutral { continue; }
+        let adds = b.mappings.iter().any(|mapping| Some(mapping.target) == setting.target && mapping.combine == BrushCombine::Add);
+        if rule.how == How::Multiply && !law.on_the_slider && adds { left_out.push(format!("{} comes after an addition", rule.id)); }
+        said.push((law.rule)(shortest(amount)));
     }
     said
 }
