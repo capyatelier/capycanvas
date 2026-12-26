@@ -29,7 +29,7 @@ relative to the bubble center. The ctk app presents them.
 | A medium (Pencil, Oil…) in Brushes or a drawer | Medium, 56 px | The medium icon and one dot per brush along the lower edge; the current brush's dot is darker |
 | The color picker | Brush controls, 134 px | A 56 px circle with the color picker icon, Strength on a left arc and Size on a right arc, both shown by default; **Swap sliders** in its hold menu swaps them |
 | Undo or Redo | Undo and redo, 104 × 56 px | A capsule with Undo on the left and Redo on the right; each is a full 56 px circle out to the capsule's end, which answers taps and shows its hover and pressed highlight, and a side is dimmed when there is nothing to undo or redo |
-| Color | Color ring, 136, 216 or 344 px (pinch: 128–352) | The Color panel's wheel on a glass plate, with beads around it |
+| Color | Color ring, 210, 334 or 532 px (pinch: 198–544) | The Color panel's wheel on a glass plate, with beads around it |
 | Layers | Layers card, opened or folded to a 56 px squircle | The current layer's thumbnail with the layer count |
 
 Other commands, panels, sliders, Tool Options, size chips and dividers stay in
@@ -82,7 +82,8 @@ color plate's rim. Two fingers move any
 bubble from anywhere on it, the wheel included, once they travel past the drag
 threshold; while one finger is on a bubble, the second may land up to 90 px
 outside it. Pinching the color ring sets its
-size between 128 and 352 px in one undo step. A finger on the hue ring or disc
+size between 198 and 544 px in one undo step. A ring saved smaller, down to
+128 px, keeps its size, and a pinch can only grow it. A finger on the hue ring or disc
 picks a color at once; once it moves more than a radius outside the wheel, the
 ring lets go of the pick, restores the color and follows the finger by the
 nearest point of its rim, easing to it instead of jumping.
@@ -96,7 +97,7 @@ it is (the chooser's media, the shown medium's name tag and the brush pills, not
 the empty space between them), and they return when it closes. A neighbour
 caught among a chooser's parts is pushed outward from the dial, never into the
 ring, and a neighbour pinned against a wall makes the open bubble give way
-instead, so open parts and other bubbles never overlap; every bubble kind is
+instead, or slides along that wall when the open bubble is pinned too, so open parts and other bubbles never overlap; every bubble kind is
 checked against an open halo and ring in open space and against walls.
 Every open part, including the palette pill below a color ring, stays inside the
 walls. Walls sit 8 px inside the canvas area, below the title bar and clear of docked
@@ -209,7 +210,7 @@ outline and selection ring. 24 px beads orbit it on up to two orbits 28 px
 apart:
 
 - **Recent colors** along the top, newest on the left, eight at most (fewer on a
-  small ring). Slide along them to reach older colors; beads shrink and fade as
+  ring saved under 198 px). Slide along them to reach older colors; beads shrink and fade as
   they turn past either end, so the strip never ends in a jump.
 - **Primary, secondary and transparent.** In SDR these beads have the Color drawer's
   sizes and sit its gap (about 10 px) off the grey rim, and the primary and
@@ -233,8 +234,10 @@ land on the bubble. The hold menu starts with **Undo color change** and **Redo
 color change**.
 
 A new ring is the Medium circle alone. The hold menu turns **Recent colors**,
-**Palette** and **Primary and secondary** on or off and chooses Small (136 px),
-Medium (216 px) or Large (344 px). Putting the ring back remembers its options
+**Palette** and **Primary and secondary** on or off and chooses Small (210 px),
+Medium (334 px) or Large (532 px). Medium's wheel is as large as the one in a
+medium Color drawer (`ContentDrawer::COLOR_WHEEL`). Windows under 600 px wide
+show the ring at Small. Putting the ring back remembers its options
 and size for the next time it is taken.
 
 In HDR drawings, every client keeps the wheel's size and add the Color

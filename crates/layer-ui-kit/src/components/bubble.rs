@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn a_pinched_color_bubble_paints_the_layout_it_commits() {
         for hdr in [false, true] {
-            for (size, pinch) in [(216., 1.6), (216., 0.62), (344., 1.02)] {
+            for (size, pinch) in [(334., 1.6), (334., 0.5), (532., 1.02), (136., 1.5)] {
                 let target = layer_ui::pinched_size(size, pinch);
                 let pinched = drawn_geometry(&color_bubble(size, hdr), Some(target));
                 let committed = drawn_geometry(&color_bubble(target, hdr), None);

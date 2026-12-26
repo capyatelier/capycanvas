@@ -9,9 +9,10 @@ pub const TOOL_BUBBLE: f32 = 56.;
 pub const HISTORY_BUBBLE: [f32; 2] = [104., 56.];
 pub const CONTROL_RINGS: [ToolbarNumericBinding; 2] = [ToolbarNumericBinding::BrushSize, ToolbarNumericBinding::BrushStrength];
 pub const HISTORY_COMMANDS: [CommandId; 2] = [CommandId::Undo, CommandId::Redo];
-pub const COLOR_RING_SIZES: [f32; 3] = [136., 216., 344.];
-pub const COLOR_RING_RANGE: [f32; 2] = [128., 352.];
 pub const RING_RIM: f32 = 7.;
+pub const COLOR_RING_SIZES: [f32; 3] = [210., ContentDrawer::COLOR_WHEEL + 2. * RING_RIM, 532.];
+pub const COLOR_RING_RANGE: [f32; 2] = [198., 544.];
+pub const SAVED_COLOR_RING_RANGE: std::ops::RangeInclusive<f32> = 128. ..=COLOR_RING_RANGE[1];
 pub const BUBBLE_BEAD: f32 = 24.;
 pub const PALETTE_BEAD: f32 = 26.;
 pub const BEAD_STEP: f32 = 28.;
@@ -182,7 +183,7 @@ pub struct ToolBubble {
 }
 
 pub fn pinched_size(size: f32, scale: f32) -> f32 {
-    (size * scale).clamp(COLOR_RING_RANGE[0], COLOR_RING_RANGE[1])
+    (size * scale).clamp(size.min(COLOR_RING_RANGE[0]), COLOR_RING_RANGE[1])
 }
 
 impl ToolBubble {
@@ -289,7 +290,7 @@ impl BubbleLayout {
         self.rings.push(RingSettings { brush, settings });
     }
     pub(crate) fn retain_admitted(&mut self) {
-        let sized = |options: &BubbleOptions| (COLOR_RING_RANGE[0]..=COLOR_RING_RANGE[1]).contains(&options.size);
+        let sized = |options: &BubbleOptions| SAVED_COLOR_RING_RANGE.contains(&options.size);
         self.bubbles.retain(|bubble| bubble.source.validate().is_ok() && bubble.offset.into_iter().all(f32::is_finite) && sized(&bubble.options));
         self.kept.retain(|kept| kept.source.validate().is_ok() && sized(&kept.options));
         self.rings.retain(|ring| tools::is_valid_brush_id(ring.brush));
@@ -304,7 +305,7 @@ impl BubbleLayout {
             if !ids.insert(bubble.id)
                 || sources.contains(&bubble.source)
                 || !bubble.offset.into_iter().all(f32::is_finite)
-                || !(COLOR_RING_RANGE[0]..=COLOR_RING_RANGE[1]).contains(&bubble.options.size)
+                || !SAVED_COLOR_RING_RANGE.contains(&bubble.options.size)
             {
                 return Err("Invalid tool bubble".into());
             }
@@ -313,7 +314,7 @@ impl BubbleLayout {
         let mut kept = Vec::new();
         for k in &self.kept {
             k.source.validate()?;
-            if kept.contains(&k.source) || !(COLOR_RING_RANGE[0]..=COLOR_RING_RANGE[1]).contains(&k.options.size) {
+            if kept.contains(&k.source) || !SAVED_COLOR_RING_RANGE.contains(&k.options.size) {
                 return Err("Invalid kept bubble options".into());
             }
             kept.push(k.source);

@@ -1841,12 +1841,12 @@ fn opening_the_palette_pill_keeps_its_whole_surface_inside_the_work_area() {
 
 #[test]
 fn dragging_an_open_palette_closes_it_and_reopening_at_the_edge_stays_inside() {
-    for viewport in [VIEW,[2200./1.75,1440./1.75]] {
+    for (viewport,scale) in [(VIEW,10.),([2200./1.75,1440./1.75],1.)] {
     let mut s=desk();
     s.set_viewport(viewport,[2200,1440]).unwrap();
     let work=s.layout(viewport).work_area;
     let id=take_ring(&mut s,[600.,350.]);
-    act(&mut s,BubbleAction::Resize {id,scale:10.}).unwrap();
+    act(&mut s,BubbleAction::Resize {id,scale}).unwrap();
     let mut now=settle(&mut s,0);
     tap_bead(&mut s,id,Bead::Palettes);
     now=settle(&mut s,now);
@@ -1878,7 +1878,7 @@ fn dragging_an_open_palette_closes_it_and_reopening_at_the_edge_stays_inside() {
     let bounds=[center[0]+pill.x,center[1]+pill.y,center[0]+pill.x+pill.width,center[1]+pill.y+pill.height];
     assert!(bounds[0]>=work.x+8.-0.5 && bounds[1]>=work.y+8.-0.5
         && bounds[2]<=work.x+work.width-8.+0.5 && bounds[3]<=work.y+work.height-8.+0.5,
-        "Reopening the largest wheel's palette after an edge drop must fit: pill={bounds:?}, work={work:?}");
+        "Reopening the palette of a {} wheel after an edge drop must fit: pill={bounds:?}, work={work:?}",view.diameter);
     assert_eq!(s.state.workspace,moved,"Reopening changes only the desk projection");
     }
 }
@@ -2038,10 +2038,20 @@ fn a_smaller_window_keeps_bubbles_inside_and_corner_bubbles_follow_their_corner(
 #[test]
 fn narrow_windows_open_color_rings_small() {
     let mut s = desk();
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Windows)).unwrap();
     let color = take_control(&mut s, ToolbarControl::Color, [500., 400.]);
     assert_eq!(view(&s, color).diameter, COLOR_RING_SIZES[1]);
-    s.set_viewport([560., 800.], [560, 800]).unwrap();
-    assert_eq!(view(&s, color).diameter, COLOR_RING_SIZES[0]);
+    for [width, height] in [[560, 800], [360, 640], [320, 480]] {
+        let window = [width, height].map(|v| v as f32);
+        s.set_viewport(window, [width, height]).unwrap();
+        let ring = view(&s, color);
+        assert_eq!(ring.diameter, COLOR_RING_SIZES[0]);
+        let center = s.bubble_placements().into_iter().find(|p| p.id == color).unwrap().center;
+        let work = s.layout(window).work_area;
+        let reach = ring.diameter * 0.5 + 8.;
+        assert!(center[0] - reach >= work.x && center[0] + reach <= work.x + work.width && center[1] - reach >= work.y && center[1] + reach <= work.y + work.height,
+            "{window:?}: the ring fits between the walls at {center:?} in {work:?}");
+    }
     assert_eq!(view(&s, color).options.size, COLOR_RING_SIZES[1], "the chosen size returns in a wider window");
 }
 
@@ -2265,7 +2275,7 @@ fn a_drag_out_of_the_wheel_grabs_the_nearest_rim_and_catches_up_smoothly() {
         s.step_bubbles(now);
         path.push(place(&mut s)[0]);
     }
-    assert!(path.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 20.), "it glides toward the finger: {path:?}");
+    assert!(path.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < radius * 0.2), "it glides toward the finger: {path:?}");
     let caught = place(&mut s);
     assert!((caught[0] + radius - finger[0]).abs() < 1., "the nearest rim point ends under the finger: {caught:?}");
     contact(&mut s, grab, ContactPhase::Move, [finger[0] + 40., 400.]).unwrap();

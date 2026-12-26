@@ -193,7 +193,7 @@ fn bubble_wheel_contacts_use_centered_layout_coordinates() {
 
 #[test]
 fn hdr_bubble_contour_keeps_panel_proportions_and_equal_margins() {
-    for size in [128., 136., 216., 280., 344., 352.] {
+    for size in [128., 198., 210., 280., 334., 532., 544.] {
         let layout = ColorBubbleLayout::new(size, true);
         let panel = ColorPanelLayout::with_hdr(layout.stage).unwrap();
         let arc = layout.intensity.unwrap();
@@ -225,7 +225,7 @@ fn hdr_bubble_contour_keeps_panel_proportions_and_equal_margins() {
                 if gap.abs() > 0.002 { assert_eq!(layout.contains(p), gap < 0., "{size}: hit outside the offset outline at {p:?}"); }
             }
         }
-        assert!(layout.contains([0., size * 0.5 + layout.margin()]));
+        for y in 0..=layout.radius_at([0., 1.], 0.) as i32 { assert!(layout.contains([0., y as f32]), "{size}: the plate is one piece at {y}"); }
         assert!(!layout.contains([size * 0.5, size * 0.5]));
         let pair = pair().for_bubble(layout);
         assert_eq!([pair.foreground, pair.background], [panel.foreground[2], panel.background[2]]);
@@ -234,7 +234,7 @@ fn hdr_bubble_contour_keeps_panel_proportions_and_equal_margins() {
 
 #[test]
 fn hdr_bubble_beads_clear_the_contour_and_each_other_at_all_sizes() {
-    for size in [128., 136., 216., 280., 344., 352.] {
+    for size in [128., 198., 210., 280., 334., 532., 544.] {
         let layout = ColorBubbleLayout::new(size, true);
         for (recent, palette, pair_enabled) in [(true, true, true), (false, true, true), (true, false, true), (false, false, true), (true, true, false)] {
             let options = BubbleOptions { size, recent, palette, pair: pair_enabled, ..Default::default() };
@@ -265,7 +265,7 @@ fn color_beads_orbit_the_plate_with_recents_on_top_and_the_palette_below() {
     }
     let recent: Vec<_> = beads.iter().filter(|b| matches!(b.bead, Bead::Recent { .. }) && b.alpha == 1.).collect();
     assert_eq!(recent.len(), RECENT_BEADS);
-    assert!(strip_columns(BeadStrip::Recent, COLOR_RING_SIZES[0]) < RECENT_BEADS, "a small ring shows fewer");
+    assert_eq!([128., COLOR_RING_RANGE[0]].map(|size| strip_columns(BeadStrip::Recent, size)), [6, RECENT_BEADS], "only rings saved under the pinch range show fewer");
     assert!(recent.iter().all(|b| (angle(b.center) - 270.).abs() <= 60.), "recents run along the top");
     assert!(recent.windows(2).all(|w| w[0].center[0] < w[1].center[0]), "the newest is first, on the left");
     let swatches: Vec<_> = beads.iter().filter(|b| matches!(b.bead, Bead::Swatch { .. })).collect();
@@ -310,7 +310,7 @@ fn color_beads_orbit_the_plate_with_recents_on_top_and_the_palette_below() {
 #[test]
 fn color_beads_never_overlap_at_any_size_or_turn() {
     let combos = [(true, true, true), (true, false, true), (false, true, true), (true, true, false), (false, false, true)];
-    for (size, fit) in [128., 136., 216., 280., 344., 352.].into_iter().flat_map(|s| [1600., 1000.].map(|w| (s, PairBeads::for_window(w)))) {
+    for (size, fit) in [128., 198., 210., 280., 334., 532., 544.].into_iter().flat_map(|s| [1600., 1000., 360.].map(|w| (s, PairBeads::for_window(w)))) {
         for (recent, palette, pair) in combos {
             let options = BubbleOptions { size, recent, palette, pair, ..BubbleOptions::default() };
             for scroll in [[0., 0.], [0.3, 0.6], [2.5, 1.5], [3., 4.2]] {
@@ -653,6 +653,41 @@ fn bubbles_keep_their_distance_to_the_nearest_corner() {
 }
 
 #[test]
+fn saved_color_rings_keep_the_size_they_were_given_and_the_rest_open_at_medium() {
+    let source = BubbleSource::Control { control: ToolbarControl::Color };
+    let bubble = serde_json::to_value(ToolBubble::new(1, source, [400., 400.], VIEWPORT)).unwrap();
+    assert!(bubble.get("options").is_none(), "a ring left as it came out saves no size");
+    let read = |options: Option<serde_json::Value>| {
+        let mut saved = serde_json::json!({ "bubbles": [bubble], "kept": [{ "source": source }] });
+        for list in ["bubbles", "kept"] {
+            if let Some(options) = &options { saved[list][0]["options"] = options.clone(); }
+        }
+        let layout: BubbleLayout = serde_json::from_value(saved).unwrap();
+        let mut admitted = layout.clone();
+        admitted.retain_admitted();
+        assert_eq!(admitted == layout, layout.validate(&mut Default::default()).is_ok(), "{options:?}");
+        (admitted.bubbles.first().map(|b| b.options.size), admitted.kept.first().map(|k| k.options.size))
+    };
+    assert_eq!(ColorBubbleLayout::new(COLOR_RING_SIZES[1], false).wheel_size(), ContentDrawer::COLOR_WHEEL);
+    assert_eq!(read(None), (Some(334.), Some(334.)));
+    assert_eq!(read(Some(serde_json::json!({ "palette": true }))), (Some(334.), Some(334.)));
+    for size in [128., 136., 190., 216., 344., 352., 544.] {
+        assert_eq!(read(Some(serde_json::json!({ "size": size, "palette": true }))), (Some(size), Some(size)));
+    }
+    for size in [127., 545.] {
+        assert_eq!(read(Some(serde_json::json!({ "size": size }))), (None, None));
+    }
+}
+
+#[test]
+fn a_pinch_keeps_to_the_range_without_moving_a_smaller_saved_ring() {
+    for (size, scale, expected) in [(334., 0.1, 198.), (334., 10., 544.), (334., 1.5, 501.),
+        (136., 1., 136.), (136., 0.5, 136.), (136., 1.25, 170.), (136., 2., 272.), (136., 10., 544.)] {
+        assert_eq!(pinched_size(size, scale), expected, "{size} x {scale}");
+    }
+}
+
+#[test]
 fn bubble_layout_validation_rejects_duplicates_and_bad_values() {
     let layout = |n: usize| BubbleLayout {
         bubbles: (0..n).map(|i| ToolBubble::new(i as u32 + 1, BubbleSource::Medium { group: ToolGroup::ALL[i] }, [100., 100.], VIEWPORT)).collect(),
@@ -663,7 +698,7 @@ fn bubble_layout_validation_rejects_duplicates_and_bad_values() {
     twice.bubbles[1].source = twice.bubbles[0].source;
     assert!(twice.validate(&mut Default::default()).is_err());
     let mut size = layout(1);
-    size.bubbles[0].options.size = 400.;
+    size.bubbles[0].options.size = 545.;
     assert!(size.validate(&mut Default::default()).is_err());
     let mut point = layout(1);
     point.bubbles[0].offset = [f32::NAN, 2.];
@@ -677,7 +712,7 @@ fn bubble_layout_validation_rejects_duplicates_and_bad_values() {
     rings.set_ring(DefaultBrushPreset::GPen as u32, vec!["hardness".into(), "unknown".into()]);
     assert!(rings.validate(&mut Default::default()).is_err());
     let mut kept = BubbleLayout::default();
-    let options = BubbleOptions { size: 400., ..BubbleOptions::default() };
+    let options = BubbleOptions { size: 545., ..BubbleOptions::default() };
     kept.kept.push(KeptOptions { source: BubbleSource::Control { control: ToolbarControl::Color }, options });
     assert!(kept.validate(&mut Default::default()).is_err(), "kept sizes stay in range");
     let mut taken = std::collections::BTreeSet::from([1]);
@@ -791,7 +826,7 @@ fn faint_dots_show_where_hidden_colors_will_emerge() {
 
 #[test]
 fn the_transparent_bead_keeps_room_from_the_palette_bead() {
-    for size in [128., 136., 216., 280., 344., 352.] {
+    for size in [128., 198., 210., 280., 334., 532., 544.] {
         let beads = color_beads(ColorBubbleLayout::new(size, false), everything(size), pair(), 20, 30, [0.; 2], Bead::Foreground);
         let at = |bead: Bead| beads.iter().find(|b| b.bead == bead).unwrap();
         let (transparent, palette) = (at(Bead::Transparent), at(Bead::Palettes));

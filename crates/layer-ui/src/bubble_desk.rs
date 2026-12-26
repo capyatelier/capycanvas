@@ -341,12 +341,12 @@ impl Desk {
             self.separate();
         }
     }
-    fn walled(&self, body: &Body, direction: [f32; 2]) -> bool {
-        let Some(bounds) = self.bounds else { return false };
+    fn walls(&self, body: &Body, direction: [f32; 2]) -> [bool; 2] {
+        let Some(bounds) = self.bounds else { return [false; 2] };
         let [near, far] = extent(self.shape(body));
         let lo = [bounds.x - near[0], bounds.y - near[1]];
         let hi = [bounds.x + bounds.width - far[0], bounds.y + bounds.height - far[1]];
-        (0..2).any(|axis| (direction[axis] > 0.5 && body.pos[axis] >= hi[axis] - 0.5) || (direction[axis] < -0.5 && body.pos[axis] <= lo[axis] + 0.5))
+        std::array::from_fn(|axis| (direction[axis] > 0.5 && body.pos[axis] >= hi[axis] - 0.5) || (direction[axis] < -0.5 && body.pos[axis] <= lo[axis] + 0.5))
     }
     fn separate(&mut self) {
         let count = self.bodies.len();
@@ -359,7 +359,9 @@ impl Desk {
                 let inward = self.shape(if pa == 2 { &a } else { &b }).len() > 1 && (pa == 2) != (pb == 2) && dot(normal, away) < 0.;
                 let normal = if inward { scale(away, 1. / length(away).max(1e-3)) } else { normal };
                 let still = self.still;
-                let walls = [self.walled(&b, normal), self.walled(&a, scale(normal, -1.))];
+                let walls = [self.walls(&b, normal), self.walls(&a, scale(normal, -1.))];
+                let walled = walls.map(|walls| walls.contains(&true));
+                let slide = |walls: [bool; 2], away: [f32; 2]| std::array::from_fn(|axis| if walls[axis] { 0. } else { sign(away[axis]) });
                 let mut push = |index: usize, direction: [f32; 2], amount: f32, kick: bool| {
                     let body = &mut self.bodies[index];
                     body.pos = add(body.pos, scale(direction, amount));
@@ -370,9 +372,13 @@ impl Desk {
                         body.vel = capped(add(body.vel, scale(direction, amount * PUSH_SPEED)));
                     }
                 };
-                if pa == 2 && pb < 2 && walls[0] {
+                if pa == 2 && pb < 2 && walled == [true; 2] {
+                    push(j, slide(walls[0], away), depth, false);
+                } else if pb == 2 && pa < 2 && walled == [true; 2] {
+                    push(i, slide(walls[1], scale(away, -1.)), depth, false);
+                } else if pa == 2 && pb < 2 && walled[0] {
                     push(i, scale(normal, -1.), depth, false);
-                } else if pb == 2 && pa < 2 && walls[1] {
+                } else if pb == 2 && pa < 2 && walled[1] {
                     push(j, normal, depth, false);
                 } else if pa > pb {
                     push(j, normal, depth, pa != 2);

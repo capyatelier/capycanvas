@@ -26,8 +26,14 @@ impl ColorBubbleArc {
 impl ColorBubbleLayout {
     pub fn new(diameter: f32, hdr: bool) -> Self {
         let stage = ColorPanelLayout::stage_for_wheel(diameter - 2. * RING_RIM).expect("valid bubble diameter");
-        let intensity = hdr.then(|| { let mut arc = HdrIntensityArc::new(stage).unwrap(); arc.center = [0.; 2]; arc });
-        Self { diameter, stage, intensity }
+        let plate = Self { diameter, stage, intensity: None };
+        let intensity = hdr.then(|| {
+            let mut arc = HdrIntensityArc::new(stage).unwrap();
+            let joined = diameter * 0.5 + plate.margin() * 0.75 + arc.width * 0.5;
+            (arc.center, arc.radius) = ([0.; 2], arc.radius.min(joined));
+            arc
+        });
+        Self { intensity, ..plate }
     }
 
     pub fn wheel_size(self) -> f32 { self.diameter - 2. * RING_RIM }
