@@ -430,7 +430,7 @@ impl Host {
     }
 
     fn post_motion(&self, event: MotionEvent) {
-        let finger_down = event.has_finger_down();
+        let finger_down = !crate::motion::is_trackpad_gesture(event.classification) && event.has_finger_down();
         let mut inbox = self.inbox.lock().unwrap();
         if let Some(wake) = inbox.wake.clone()
             && inbox.queue.push_motion(finger_down, |pinned| ShellEvent::Motion(event, pinned))
@@ -796,13 +796,14 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     env: JNIEnv<'local>,
     _: JClass<'local>,
     event: JObject<'local>,
+    classification: jint,
     predicted: jboolean,
     prediction_available: jboolean,
 ) {
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
         let receipt_ns = ctk_runtime::linux::monotonic_ns();
-        if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
+        if let Some(event) = MotionEvent::from_java(&env, &event, classification, receipt_ns, predicted != 0, prediction_available != 0) {
             host.post_motion(event);
         }
     })

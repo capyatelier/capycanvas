@@ -1,6 +1,6 @@
 use ctk::{KeyModifiers, MouseButton};
-use ctk_runtime::router::ScrollMotion;
-use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
+use ctk_runtime::router::{InputTimestamp, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
+use ctk_runtime::state::{GesturePhase, PinnedPresentation, RuntimeCore};
 use std::sync::Arc;
 
 const ACTION_MASK: i32 = 0xff;
@@ -18,6 +18,8 @@ const ACTION_HOVER_EXIT: i32 = 10;
 const ACTION_BUTTON_PRESS: i32 = 11;
 const ACTION_BUTTON_RELEASE: i32 = 12;
 const FLAG_CANCELED: i32 = 0x20;
+pub(crate) const CLASSIFICATION_TWO_FINGER_SWIPE: i32 = 3;
+pub(crate) const CLASSIFICATION_PINCH: i32 = 5;
 const TOOL_TYPE_STYLUS: i32 = 2;
 const TOOL_TYPE_MOUSE: i32 = 3;
 const TOOL_TYPE_ERASER: i32 = 4;
@@ -77,6 +79,120 @@ pub(crate) fn mouse_buttons(contact: Contact, button_state: i32) -> i32 {
 
 pub(crate) fn button_changes(previous: i32, current: i32) -> Vec<(MouseButton, bool)> {
     MOUSE_BUTTONS.iter().filter(|(bit, _)| (previous ^ current) & bit != 0).map(|&(bit, button)| (button, current & bit != 0)).collect()
+}
+
+pub(crate) fn is_trackpad_gesture(classification: i32) -> bool {
+    matches!(classification, CLASSIFICATION_TWO_FINGER_SWIPE | CLASSIFICATION_PINCH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrackpadSample {
+    pub(crate) scroll_logical: [f32; 2],
+    pub(crate) pinch_factor: f32,
+    pub(crate) time_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrackpadMode {
+    PinchPending,
+    Pinch([f32; 2], f32),
+    PinchDone,
+    Swipe([f32; 2]),
+}
+
+#[derive(Default)]
+pub(crate) struct AndroidTrackpadGesture { mode: Option<TrackpadMode> }
+
+impl AndroidTrackpadGesture {
+    pub(crate) fn is_active(&self) -> bool { self.mode.is_some() }
+    pub(crate) fn reset(&mut self) { self.mode = None; }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self, classification: i32, action: i32, flags: i32, anchor: [f32; 2], scale_factor: f32,
+        modifiers: KeyModifiers, samples: &[TrackpadSample], has_active_touches: bool, receipt_ns: u64,
+    ) -> (bool, Vec<RouterInput>) {
+        let masked = action & ACTION_MASK;
+        let canceled = masked == ACTION_CANCEL || (matches!(masked, ACTION_UP | ACTION_POINTER_UP) && flags & FLAG_CANCELED != 0);
+        let last_ns = samples.last().map_or(receipt_ns, |s| s.time_ns.min(receipt_ns));
+        let pinch = |phase, origin_logical, gesture_scale, time_ns| RouterInput::Pinch {
+            phase, origin_logical, delta_logical: [0.0; 2], scale_factor,
+            gesture_scale, rotation_radians: 0.0, time_ns, explicit_end: true,
+        };
+        let mut out = Vec::new();
+        if !is_trackpad_gesture(classification) {
+            if self.mode == Some(TrackpadMode::PinchDone) && matches!(masked, ACTION_UP | ACTION_CANCEL) {
+                self.mode = None;
+                return (true, out);
+            }
+            if matches!(masked, ACTION_DOWN | ACTION_CANCEL)
+                && let Some(TrackpadMode::Pinch(_, scale)) = self.mode.take()
+            {
+                out.push(pinch(GesturePhase::Cancel, None, Some(scale), last_ns));
+            }
+            return (false, out);
+        }
+        let is_pinch = classification == CLASSIFICATION_PINCH;
+        match self.mode {
+            Some(TrackpadMode::Pinch(_, scale)) if !is_pinch => {
+                out.push(pinch(GesturePhase::Cancel, None, Some(scale), last_ns));
+                self.mode = None;
+            }
+            Some(TrackpadMode::Swipe(_)) if is_pinch => self.mode = None,
+            Some(TrackpadMode::PinchPending | TrackpadMode::PinchDone) if !is_pinch => self.mode = None,
+            _ => {}
+        }
+        if self.mode.is_none() && has_active_touches {
+            out.push(RouterInput::TouchCancelAll { scale: scale_factor, time: InputTimestamp::new(last_ns, receipt_ns) });
+        }
+        if is_pinch {
+            match masked {
+                ACTION_DOWN => self.mode = Some(TrackpadMode::PinchPending),
+                ACTION_POINTER_DOWN | ACTION_MOVE if self.mode != Some(TrackpadMode::PinchDone) => {
+                    if !matches!(self.mode, Some(TrackpadMode::Pinch(..))) {
+                        self.mode = Some(TrackpadMode::Pinch(anchor, 1.0));
+                        let t = if masked == ACTION_MOVE { samples.first().map_or(last_ns, |s| s.time_ns.min(receipt_ns)) } else { last_ns };
+                        out.push(pinch(GesturePhase::Begin, Some(anchor), Some(1.0), t));
+                    }
+                    if masked == ACTION_MOVE && let Some(TrackpadMode::Pinch(origin, scale)) = &mut self.mode {
+                        for s in samples.iter().filter(|s| s.pinch_factor.is_finite() && s.pinch_factor > 0.0) {
+                            *scale = (*scale * s.pinch_factor).max(0.01);
+                            out.push(pinch(GesturePhase::Update, Some(*origin), Some(*scale), s.time_ns.min(receipt_ns)));
+                        }
+                    }
+                }
+                ACTION_POINTER_UP | ACTION_UP | ACTION_CANCEL => {
+                    if let Some(TrackpadMode::Pinch(origin, scale)) = self.mode {
+                        out.push(pinch(if canceled { GesturePhase::Cancel } else { GesturePhase::End }, Some(origin), Some(scale), last_ns));
+                        self.mode = Some(TrackpadMode::PinchDone);
+                    }
+                    if matches!(masked, ACTION_UP | ACTION_CANCEL) { self.mode = None; }
+                }
+                _ => {}
+            }
+        } else {
+            let scroll = |origin, delta, phase, time_ns| RouterInput::Scroll {
+                position_logical: Some(origin), scale: scale_factor, modifiers, time_ns,
+                motion: ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels(delta), phase, host_momentum: false },
+            };
+            match masked {
+                ACTION_DOWN => self.mode = Some(TrackpadMode::Swipe(anchor)),
+                ACTION_MOVE => {
+                    let TrackpadMode::Swipe(origin) = *self.mode.get_or_insert(TrackpadMode::Swipe(anchor)) else { unreachable!() };
+                    for s in samples.iter().filter(|s| s.scroll_logical.iter().all(|v| v.is_finite()) && s.scroll_logical != [0.0; 2]) {
+                        out.push(scroll(origin, s.scroll_logical, ScrollPhase::Update, s.time_ns.min(receipt_ns)));
+                    }
+                }
+                ACTION_UP | ACTION_CANCEL => {
+                    if let Some(TrackpadMode::Swipe(origin)) = self.mode.take() {
+                        out.push(scroll(origin, [0.0; 2], if canceled { ScrollPhase::Cancel } else { ScrollPhase::End }, last_ns));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (true, out)
+    }
 }
 
 pub(crate) fn wheel(action: i32, [horizontal, vertical]: [f32; 2]) -> Option<ScrollMotion> {
@@ -209,9 +325,13 @@ mod event {
     const AXIS_ORIENTATION: i32 = 8;
     const AXIS_VSCROLL: i32 = 9;
     const AXIS_HSCROLL: i32 = 10;
+    const AXIS_GESTURE_SCROLL_X_DISTANCE: i32 = 50;
+    const AXIS_GESTURE_SCROLL_Y_DISTANCE: i32 = 51;
+    const AXIS_GESTURE_PINCH_SCALE_FACTOR: i32 = 52;
 
     pub(crate) struct MotionEvent {
         raw: NonNull<ndk_sys::AInputEvent>,
+        pub(crate) classification: i32,
         pub(crate) receipt_ns: u64,
         pub(crate) predicted: bool,
         pub(crate) prediction_available: bool,
@@ -226,9 +346,9 @@ mod event {
     }
 
     impl MotionEvent {
-        pub(crate) fn from_java(env: &jni::JNIEnv, event: &jni::objects::JObject, receipt_ns: u64, predicted: bool, prediction_available: bool) -> Option<Self> {
+        pub(crate) fn from_java(env: &jni::JNIEnv, event: &jni::objects::JObject, classification: i32, receipt_ns: u64, predicted: bool, prediction_available: bool) -> Option<Self> {
             let raw = unsafe { ndk_sys::AMotionEvent_fromJava(env.get_native_interface().cast(), event.as_raw().cast()) };
-            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, receipt_ns, predicted, prediction_available })
+            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, classification, receipt_ns, predicted, prediction_available })
         }
 
         fn ptr(&self) -> *const ndk_sys::AInputEvent {
@@ -315,6 +435,38 @@ mod event {
         pub(crate) fn samples(&self, pointer: usize, contact: super::Contact) -> Vec<Sample> {
             let history = if matches!(contact, super::Contact::Move | super::Contact::Hover) { self.history_size() } else { 0 };
             (0..history).map(Some).chain([None]).map(|h| self.sample(pointer, h)).collect()
+        }
+
+        pub(crate) fn trackpad_anchor_logical(&self, scale: f32) -> [f32; 2] {
+            let count = self.pointer_count();
+            if count == 0 { return [0.0, 0.0]; }
+            let sum = (0..count).fold([0.0f32; 2], |acc, p| {
+                let pos = self.sample(p, None).position;
+                [acc[0] + pos[0], acc[1] + pos[1]]
+            });
+            let denom = count as f32 * scale.max(f32::EPSILON);
+            [sum[0] / denom, sum[1] / denom]
+        }
+
+        pub(crate) fn trackpad_samples(&self, scale: f32) -> Vec<super::TrackpadSample> {
+            if self.pointer_count() == 0 { return Vec::new(); }
+            let (inv, event) = (scale.max(f32::EPSILON).recip(), self.ptr());
+            let history = if (self.action() & super::ACTION_MASK) == super::ACTION_MOVE { self.history_size() } else { 0 };
+            (0..history).map(Some).chain([None]).map(|h| {
+                let axis = |id| unsafe { match h {
+                    Some(h) => ndk_sys::AMotionEvent_getHistoricalAxisValue(event, id, 0, h),
+                    None => ndk_sys::AMotionEvent_getAxisValue(event, id, 0),
+                } };
+                let time = unsafe { match h {
+                    Some(h) => ndk_sys::AMotionEvent_getHistoricalEventTime(event, h),
+                    None => ndk_sys::AMotionEvent_getEventTime(event),
+                } };
+                super::TrackpadSample {
+                    scroll_logical: [axis(AXIS_GESTURE_SCROLL_X_DISTANCE) * inv, axis(AXIS_GESTURE_SCROLL_Y_DISTANCE) * inv],
+                    pinch_factor: axis(AXIS_GESTURE_PINCH_SCALE_FACTOR),
+                    time_ns: time.max(0) as u64,
+                }
+            }).collect()
         }
     }
 }
@@ -547,5 +699,69 @@ mod tests {
         assert_eq!(shared.ui.presentation().1, 3);
         drop(queue.disconnect());
         assert_eq!(shared.ui.presentation().1, 4, "disconnecting with a queued motion must drop its PinnedPresentation and unpin");
+    }
+
+    #[test]
+    fn api34_trackpad_pinch_and_two_finger_swipe_convert_history_once_and_cancel_provisional_touch() {
+        let ms = 1_000_000u64;
+        let mods = KeyModifiers::default();
+        let mut tp = AndroidTrackpadGesture::default();
+        let s = |dx: f32, dy: f32, factor: f32, t_ms: u64| TrackpadSample {
+            scroll_logical: [dx, dy], pinch_factor: factor, time_ns: t_ms * ms,
+        };
+
+        let (consumed, out) = tp.step(CLASSIFICATION_PINCH, ACTION_DOWN, 0, [100., 200.], 2., mods, &[s(0., 0., 1., 10)], true, 10 * ms);
+        assert!(consumed);
+        assert!(matches!(out.as_slice(), [RouterInput::TouchCancelAll { scale: 2., .. }]));
+
+        let (consumed, out) = tp.step(CLASSIFICATION_PINCH, ACTION_POINTER_DOWN | (1 << 8), 0, [200., 200.], 2., mods, &[s(0., 0., 1., 12)], false, 12 * ms);
+        assert!(consumed);
+        assert!(matches!(out.as_slice(), [RouterInput::Pinch {
+            phase: GesturePhase::Begin, origin_logical: Some([200., 200.]), gesture_scale: Some(1.0), time_ns, explicit_end: true, ..
+        }] if *time_ns == 12 * ms));
+
+        let hist = [s(0., 0., 0.8, 40), s(0., 0., 0.75, 60)];
+        let (consumed, out) = tp.step(CLASSIFICATION_PINCH, ACTION_MOVE, 0, [200., 200.], 2., mods, &hist, false, 65 * ms);
+        assert!(consumed);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[0], RouterInput::Pinch { phase: GesturePhase::Update, gesture_scale: Some(g), time_ns, .. } if (g - 0.8).abs() < 1e-6 && time_ns == 40 * ms));
+        assert!(matches!(out[1], RouterInput::Pinch { phase: GesturePhase::Update, gesture_scale: Some(g), time_ns, .. } if (g - 0.6).abs() < 1e-6 && time_ns == 60 * ms));
+
+        let (consumed, out) = tp.step(CLASSIFICATION_PINCH, ACTION_POINTER_UP | (1 << 8), 0, [200., 200.], 2., mods, &[s(0., 0., 1., 80)], false, 80 * ms);
+        assert!(consumed);
+        assert!(matches!(out.as_slice(), [RouterInput::Pinch { phase: GesturePhase::End, gesture_scale: Some(g), time_ns, explicit_end: true, .. }] if (*g - 0.6).abs() < 1e-6 && *time_ns == 80 * ms));
+        let (consumed, out) = tp.step(0, ACTION_UP, 0, [200., 200.], 2., mods, &[s(0., 0., 1., 82)], false, 82 * ms);
+        assert!(consumed && out.is_empty(), "trailing second virtual finger UP must be swallowed");
+        assert!(!tp.is_active());
+
+        let _ = tp.step(CLASSIFICATION_PINCH, ACTION_DOWN, 0, [200., 200.], 2., mods, &[s(0., 0., 1., 100)], false, 100 * ms);
+        let _ = tp.step(CLASSIFICATION_PINCH, ACTION_POINTER_DOWN | (1 << 8), 0, [200., 200.], 2., mods, &[s(0., 0., 1., 102)], false, 102 * ms);
+        let (_, cancel_out) = tp.step(CLASSIFICATION_PINCH, ACTION_POINTER_UP | (1 << 8), FLAG_CANCELED, [200., 200.], 2., mods, &[s(0., 0., 1., 120)], false, 120 * ms);
+        assert!(matches!(cancel_out.as_slice(), [RouterInput::Pinch { phase: GesturePhase::Cancel, .. }]));
+        let _ = tp.step(CLASSIFICATION_PINCH, ACTION_UP, 0, [200., 200.], 2., mods, &[s(0., 0., 1., 122)], false, 122 * ms);
+
+        let (consumed, out) = tp.step(CLASSIFICATION_TWO_FINGER_SWIPE, ACTION_DOWN, 0, [150., 250.], 2., mods, &[s(0., 0., 0., 200)], false, 200 * ms);
+        assert!(consumed && out.is_empty());
+        let (consumed, out) = tp.step(CLASSIFICATION_TWO_FINGER_SWIPE, ACTION_MOVE, 0, [150., 250.], 2., mods, &[s(10., -6., 0., 210), s(5., -4., 0., 220)], false, 225 * ms);
+        assert!(consumed && out.len() == 2);
+        assert!(matches!(out[0], RouterInput::Scroll {
+            position_logical: Some([150., 250.]),
+            motion: ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([10., -6.]), phase: ScrollPhase::Update, host_momentum: false },
+            time_ns, ..
+        } if time_ns == 210 * ms));
+        let (consumed, out) = tp.step(CLASSIFICATION_TWO_FINGER_SWIPE, ACTION_UP, 0, [150., 250.], 2., mods, &[s(0., 0., 0., 240)], false, 240 * ms);
+        assert!(consumed);
+        assert!(matches!(out.as_slice(), [RouterInput::Scroll {
+            motion: ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::End, host_momentum: false },
+            time_ns, ..
+        }] if *time_ns == 240 * ms));
+
+        let _ = tp.step(CLASSIFICATION_TWO_FINGER_SWIPE, ACTION_DOWN, 0, [150., 250.], 2., mods, &[s(0., 0., 0., 300)], false, 300 * ms);
+        let (consumed, out) = tp.step(CLASSIFICATION_TWO_FINGER_SWIPE, ACTION_CANCEL, 0, [150., 250.], 2., mods, &[s(0., 0., 0., 310)], false, 310 * ms);
+        assert!(consumed);
+        assert!(matches!(out.as_slice(), [RouterInput::Scroll {
+            motion: ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::Cancel, host_momentum: false },
+            time_ns, ..
+        }] if *time_ns == 310 * ms), "cancelled two-finger swipe must emit ScrollPhase::Cancel");
     }
 }

@@ -8,7 +8,10 @@ pub use edge::{
     EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE, EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeReach,
     SCROLLING_EDGE_REACH, edge_claim, inward_edge_reach, outward_edge_reach,
 };
-pub use motion::{Axis, PairMotion, Transform};
+pub use motion::{
+    Axis, PairMotion, QUICK_PINCH_IN_MAX, QUICK_PINCH_LIFT_NS, QUICK_PINCH_MAX_NS,
+    QUICK_PINCH_MAX_SIN_TURN, QUICK_PINCH_OUT_MIN, ScaleQuickPinch, Transform,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase { Down, Move, Up, Cancel }
@@ -580,7 +583,8 @@ impl Contacts {
         }
         if chord.peak == 2 && !chord.pair_broken {
             self.completed_pair = chord.pair_at_lift;
-            if first_up.saturating_sub(chord.last_down_ns) <= 300_000_000 && chord.last_ns.saturating_sub(first_up) <= 100_000_000
+            if first_up.saturating_sub(chord.last_down_ns) <= QUICK_PINCH_MAX_NS
+                && chord.last_ns.saturating_sub(first_up) <= QUICK_PINCH_LIFT_NS
                 && let Some(outward) = self.completed_pair.and_then(|pair| pair.quick_pinch(policy.slop)) {
                 return Some(Intent::QuickPinch { outward });
             }

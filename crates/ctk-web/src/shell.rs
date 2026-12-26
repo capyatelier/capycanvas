@@ -168,6 +168,7 @@ struct WebShell {
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
+    gesture_scale: f32,
     wheel_pinch: WebWheelPinch,
     safe_area: Option<[web_sys::HtmlElement; 2]>,
     _listeners: Vec<Listener>,
@@ -255,6 +256,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             services: services.clone(),
             drag: None,
             gesture_rotation: 0.0,
+            gesture_scale: 1.0,
             wheel_pinch: WebWheelPinch::new(crate::browser::browser_wheel_pinch_decoder()),
             safe_area,
             _listeners: listen(&root, &document, &text),
@@ -691,28 +693,50 @@ impl WebShell {
     fn gesture(&mut self, event: web_sys::Event) {
         event.prevent_default();
         let number = |name: &str| js_sys::Reflect::get(&event, &name.into()).ok().and_then(|value| value.as_f64());
-        let (scale, rotation) = (number("scale").unwrap_or(0.0) as f32, number("rotation").unwrap_or(0.0) as f32);
+        let scale = number("scale").map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0);
+        let rotation = number("rotation").map(|v| v as f32);
         let origin_logical = match (number("clientX"), number("clientY")) {
             (Some(x), Some(y)) => logical_from_client([x, y], self.root_origin()),
             _ => None,
         };
-        let (phase, gesture_scale, rotation_radians) = match event.type_().as_str() {
+        let time_ns = crate::pointer::checked_event_ns(event.time_stamp()).unwrap_or_else(now_ns);
+        let mut rot_step = |r: Option<f32>| r.map_or(0.0, |r| {
+            let step = crate::formats::safari_rotation_step(self.gesture_rotation, r);
+            self.gesture_rotation = r;
+            step
+        });
+        let (phase, extra_update) = match event.type_().as_str() {
             "gesturestart" => {
-                self.gesture_rotation = rotation;
-                (GesturePhase::Begin, Some(1.0), 0.0)
+                (self.gesture_rotation, self.gesture_scale) = (rotation.unwrap_or(0.0), scale.unwrap_or(1.0));
+                (GesturePhase::Begin, scale.filter(|s| (*s - 1.0).abs() > 1e-6).map(|s| (Some(s), 0.0)))
             }
             "gesturechange" => {
-                let step = crate::formats::safari_rotation_step(self.gesture_rotation, rotation);
-                self.gesture_rotation = rotation;
-                (GesturePhase::Update, Some(scale), step)
+                if let Some(s) = scale { self.gesture_scale = s; }
+                (GesturePhase::Update, Some((scale.or(Some(0.0)), rot_step(rotation))))
             }
-            _ => (GesturePhase::End, None, 0.0),
+            _ => {
+                let step = rot_step(rotation);
+                let moved = scale.is_some_and(|s| (s - self.gesture_scale).abs() > 1e-6) || step != 0.0;
+                (GesturePhase::End, moved.then_some((scale.or(Some(self.gesture_scale)), step)))
+            }
         };
         let ended = self.wheel_pinch.on_safari_gesture(phase);
         self.finish_wheel_pinch(ended);
-        self.input.route(RouterInput::Pinch {
-            phase, origin_logical, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32, gesture_scale, rotation_radians,
-        });
+        let make = |phase, gesture_scale, rotation_radians| RouterInput::Pinch {
+            phase, origin_logical, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32,
+            gesture_scale, rotation_radians, time_ns, explicit_end: true,
+        };
+        match phase {
+            GesturePhase::Begin => {
+                self.input.route(make(GesturePhase::Begin, Some(1.0), 0.0));
+                if let Some((s, r)) = extra_update { self.input.route(make(GesturePhase::Update, s, r)); }
+            }
+            GesturePhase::Update => if let Some((s, r)) = extra_update { self.input.route(make(GesturePhase::Update, s, r)); },
+            GesturePhase::End | GesturePhase::Cancel => {
+                if let Some((s, r)) = extra_update { self.input.route(make(GesturePhase::Update, s, r)); }
+                self.input.route(make(phase, None, 0.0));
+            }
+        }
     }
 
     fn set_fullscreen(&self, fullscreen: bool) {

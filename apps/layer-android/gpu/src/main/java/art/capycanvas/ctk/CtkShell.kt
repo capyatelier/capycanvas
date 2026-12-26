@@ -532,19 +532,19 @@ object CtkShell {
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
             val predictor = predictorFor(event)
-            nativeMotion(event, false, predictor != null)
+            nativeMotion(event, event.classification, false, predictor != null)
             if (predictor != null) predict(predictor, event)
             return true
         }
 
         override fun onHoverEvent(event: MotionEvent): Boolean {
             if (accessibilityManager.isTouchExplorationEnabled && nativeAccessibilityHover(this, event.action, event.x, event.y)) return true
-            nativeMotion(event, false, false)
+            nativeMotion(event, event.classification, false, false)
             return true
         }
 
         override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-            nativeMotion(event, false, false)
+            nativeMotion(event, event.classification, false, false)
             return true
         }
 
@@ -577,7 +577,7 @@ object CtkShell {
                 if (event.actionMasked != MotionEvent.ACTION_MOVE) return
                 val target = System.nanoTime() + (1_000_000_000 / (display?.refreshRate ?: 60f)).toLong()
                 predictor.predict(target)?.let { predicted ->
-                    try { nativeMotion(predicted, true, true) } finally { predicted.recycle() }
+                    try { nativeMotion(predicted, predicted.classification, true, true) } finally { predicted.recycle() }
                 }
             } catch (_: IllegalArgumentException) {
                 this.predictor = null
@@ -942,7 +942,7 @@ object CtkShell {
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
     @JvmStatic private external fun nativeConfigure(presence: Int, width: Int, height: Int, density: Float, xdpi: Float, ydpi: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int, rotation: Int): Boolean
-    @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
+    @JvmStatic private external fun nativeMotion(event: MotionEvent, classification: Int, predicted: Boolean, predictionAvailable: Boolean)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?
     @JvmStatic private external fun nativeAccessibilityFocus(view: View, focus: Int): AccessibilityNodeInfo?

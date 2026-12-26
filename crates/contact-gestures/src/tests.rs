@@ -792,3 +792,35 @@ fn a_finger_replaced_during_a_tap_only_counts_the_tap_once_every_old_finger_lift
     assert_eq!(held.repeat_deadline(), Some(1_480_000_000), "two new fingers left holding repeat as usual");
     assert_eq!(held.repeat_fingers(), 2);
 }
+
+#[test]
+fn scale_quick_pinch_shares_time_scale_turn_drift_reversal_and_cancel_rules() {
+    let ms = 1_000_000u64;
+    let run = |steps: &[(f32, [f32; 2], f32, u64)], end_ms: u64, cancelled: bool| {
+        let mut p = ScaleQuickPinch::new(100 * ms);
+        for &(scale, delta, rot, t_ms) in steps {
+            p.update(scale, delta, rot, (100 + t_ms) * ms);
+        }
+        p.finish((100 + end_ms) * ms, cancelled, DEFAULT_SLOP)
+    };
+
+    assert_eq!(run(&[(0.74, [0., 0.], 0., 280)], 300, false), Some(false));
+    assert_eq!(run(&[(0.75, [0., 0.], 0., 120)], 140, false), None);
+    assert_eq!(run(&[(0.60, [0., 0.], 0., 301)], 301, false), None);
+    assert_eq!(run(&[(1.34, [0., 0.], 0., 280)], 300, false), Some(true));
+    assert_eq!(run(&[(1.33, [0., 0.], 0., 120)], 140, false), None);
+    assert_eq!(run(&[(1.50, [0., 0.], 0., 250)], 301, false), None);
+    assert_eq!(run(&[(0.60, [0., 0.], 0., 100)], 200, false), Some(false));
+    assert_eq!(run(&[(0.60, [0., 0.], 0., 100)], 201, false), None);
+    assert_eq!(run(&[(0.60, [0., 0.], 0., 100)], 120, true), None);
+    assert_eq!(run(&[(1.01, [0., 0.], 0., 30), (0.62, [0., 0.], 0., 90), (0.63, [0., 0.], 0., 110)], 120, false), Some(false));
+    assert_eq!(run(&[(1.10, [0., 0.], 0., 30), (0.65, [0., 0.], 0., 90)], 110, false), None);
+    assert_eq!(run(&[(0.55, [0., 0.], 0., 60), (0.70, [0., 0.], 0., 100)], 120, false), None);
+    assert_eq!(run(&[(0.90, [0., 0.], 0., 30), (1.45, [0., 0.], 0., 90)], 110, false), None);
+    assert_eq!(run(&[(0.60, [0., 0.], 0.45, 80)], 100, false), Some(false));
+    assert_eq!(run(&[(0.60, [0., 0.], 0.50, 80)], 100, false), None);
+    assert_eq!(run(&[(0.60, [24., 0.], 0., 80)], 100, false), Some(false));
+    assert_eq!(run(&[(0.60, [25., 0.], 0., 80)], 100, false), None);
+    assert_eq!(run(&[(0.60, [0., 0.], 0., 100), (0.55, [0., 0.], 0., 90)], 120, false), None);
+    assert_eq!(run(&[], 50, false), None);
+}

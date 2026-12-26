@@ -127,8 +127,15 @@ pub(super) struct Navigation {
     pub saved: Option<ViewPosition>,
     pub quick_fit: Option<(Camera, layer_render::ViewState)>,
     pub pinch: Option<PinchAnimation>,
+    pub indirect_pinch: Option<IndirectPinch>,
     pub rotation_snap: layer_core::RotationSnap,
     pub free: Option<FreeView>,
+}
+
+pub(super) struct IndirectPinch {
+    before: Camera,
+    last_revision: u64,
+    tracker: contact_gestures::ScaleQuickPinch,
 }
 
 pub(super) struct FreeView {
@@ -479,6 +486,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn quick_pinch(&mut self, outward: bool, start_ns: u64) -> Option<UiChange> {
         let before = self.interaction.gesture_camera.take()?.camera;
+        self.quick_pinch_from(before, outward, start_ns)
+    }
+
+    pub(super) fn quick_pinch_from(&mut self, before: Camera, outward: bool, start_ns: u64) -> Option<UiChange> {
         let document = self.engine.document().composition().size;
         let fit = self.canvas_fit();
         let mut target = self.state.camera.clone();
@@ -510,6 +521,55 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.navigation.pinch = Some(PinchAnimation::new(start_ns, &self.state.camera, target, outward, document, fit));
         }
         Some(self.changed(regions::CAMERA, true))
+    }
+
+    fn indirect_pinch_eligible(&self) -> bool {
+        !self.touch.contacts.active() && !self.workspace_transition && !self.workspace_read_only()
+            && !self.state.settings_open && !self.interaction.facts.popup_open && self.state.command_search.is_none()
+            && self.interaction.pointer.is_none() && self.eyedropper.picking.previous.is_none()
+            && self.navigation_idle() && self.touch_canvas_idle()
+    }
+
+    fn indirect_pinch_unchanged(&self, pinch: &IndirectPinch) -> bool {
+        self.state.camera.viewport == pinch.before.viewport && self.state.camera.revision == pinch.last_revision
+    }
+
+    pub fn begin_indirect_pinch(&mut self, time_ns: u64, explicit_end: bool) {
+        self.navigation.indirect_pinch = None;
+        if explicit_end && self.indirect_pinch_eligible() {
+            if self.navigation.pinch.take().is_some() && let Some((_, fit)) = &mut self.navigation.quick_fit {
+                *fit = self.state.camera.view();
+            }
+            self.navigation.indirect_pinch = Some(IndirectPinch {
+                before: self.state.camera.clone(),
+                last_revision: self.state.camera.revision,
+                tracker: contact_gestures::ScaleQuickPinch::new(time_ns),
+            });
+        }
+        self.begin_view_gesture();
+    }
+
+    pub fn update_indirect_pinch(
+        &mut self, from: [f32; 2], to: [f32; 2], scale_step: f32, cumulative_scale: f32, rotation: f32, time_ns: u64,
+    ) -> Result<UiChange, String> {
+        if self.navigation.indirect_pinch.as_ref().is_some_and(|p| !self.indirect_pinch_unchanged(p)) {
+            self.navigation.indirect_pinch = None;
+        }
+        let change = self.multi_touch_gesture(from, to, scale_step, rotation)?;
+        if !self.indirect_pinch_eligible() {
+            self.navigation.indirect_pinch = None;
+        } else if let Some(pinch) = self.navigation.indirect_pinch.as_mut() {
+            pinch.tracker.update(cumulative_scale, [to[0] - from[0], to[1] - from[1]], rotation, time_ns);
+            pinch.last_revision = self.state.camera.revision;
+        }
+        Ok(change)
+    }
+
+    pub fn finish_indirect_pinch(&mut self, time_ns: u64, start_ns: u64, cancelled: bool) -> Option<UiChange> {
+        let pinch = self.navigation.indirect_pinch.take()?;
+        if cancelled || !self.indirect_pinch_eligible() || !self.indirect_pinch_unchanged(&pinch) { return None; }
+        let outward = pinch.tracker.finish(time_ns, cancelled, self.interaction.touch_policy.slop)?;
+        self.quick_pinch_from(pinch.before, outward, start_ns)
     }
 
     pub fn animating_view(&self) -> bool {

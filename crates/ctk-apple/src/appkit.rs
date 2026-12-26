@@ -588,14 +588,19 @@ impl CtkView {
         let phase = event.phase();
         let stage = if phase.contains(NSEventPhase::Began) {
             GestureStage::Began
-        } else if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        } else if phase.contains(NSEventPhase::Cancelled) {
+            GestureStage::Cancelled
+        } else if phase.contains(NSEventPhase::Ended) {
             GestureStage::Ended
         } else {
             GestureStage::Changed
         };
         let Some(scale_factor) = with_state(|state| state.scale()) else { return };
-        let step = GestureStep { part, stage, factor, rotation_radians, origin_logical: self.location(event), scale_factor };
-        if let Some(pinch) = self.ivars().gesture.borrow_mut().step(step) {
+        let step = GestureStep {
+            part, stage, factor, rotation_radians, origin_logical: self.location(event),
+            scale_factor, time_ns: seconds_to_ns(event.timestamp()), explicit_end: false,
+        };
+        for pinch in self.ivars().gesture.borrow_mut().step(step).into_iter().flatten() {
             with_state(|state| state.route(pinch));
         }
     }

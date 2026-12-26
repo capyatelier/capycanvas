@@ -4116,18 +4116,18 @@ impl OwnerLoopState {
                     self.rt.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Mouse);
                 }
             }
-            OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale, rotation } => match phase {
+            OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale, rotation, time_ns, explicit_end } => match phase {
                 GesturePhase::Begin => {
                     self.rt.stop_pan_momentum();
                     self.rt.pinch_anchor = Some((origin_physical, 1.0));
-                    self.rt.session.begin_view_gesture();
+                    self.rt.session.begin_indirect_pinch(time_ns, explicit_end);
                 }
                 GesturePhase::Update => {
                     if let Some((from, prev_scale)) = self.rt.pinch_anchor {
                         let to = [from[0] + delta_physical[0], from[1] + delta_physical[1]];
                         if scale.is_finite() && scale > 0.0 && prev_scale > 0.0 {
-                            if let Ok(change) = self.rt.session.multi_touch_gesture(
-                                from, to, scale / prev_scale, rotation,
+                            if let Ok(change) = self.rt.session.update_indirect_pinch(
+                                from, to, scale / prev_scale, scale, rotation, time_ns,
                             ) {
                                 self.rt.note_navigation(change);
                             }
@@ -4135,7 +4135,13 @@ impl OwnerLoopState {
                         }
                     }
                 }
-                GesturePhase::End => self.rt.pinch_anchor = None,
+                GesturePhase::End | GesturePhase::Cancel => {
+                    self.rt.pinch_anchor = None;
+                    let start_ns = self.rt.now_ns();
+                    if let Some(change) = self.rt.session.finish_indirect_pinch(time_ns, start_ns, phase == GesturePhase::Cancel) {
+                        self.rt.note_navigation(change);
+                    }
+                }
             },
             OwnerMsg::TrackpadTouch { id, phase, position_physical, time_ns } => {
                 if phase == ContactPhase::Down { self.rt.stop_pan_momentum(); }
@@ -6302,7 +6308,7 @@ mod tests {
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
         owner.settle(64);
-        let pinch = |phase, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical: [0.; 2], scale, rotation: 0. };
+        let pinch = |phase, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical: [0.; 2], scale, rotation: 0., time_ns: 100, explicit_end: false };
         owner.send(pinch(GesturePhase::Begin, 1.));
         owner.send(pinch(GesturePhase::Update, 1.1));
         owner.turn();
@@ -13391,7 +13397,7 @@ mod tests {
     #[test]
     fn browser_frames_admit_every_early_and_late_callback_for_pan_wheel_and_ink() {
         let jitter = |step: u64| if step.is_multiple_of(2) { -400_000 } else { 400_000 };
-        let pinch = |phase, delta_physical, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical, scale, rotation: 0. };
+        let pinch = |phase, delta_physical, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical, scale, rotation: 0., time_ns: 100, explicit_end: false };
         let wheel = |time_ns| OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
             position_physical: [600., 400.], motion: ctk_runtime::router::ScrollMotion::wheel([0, 120]), gesture: ctk::ScrollGesture::Detent, modifiers: ctk::KeyModifiers::default(), time_ns,
         });
@@ -13574,7 +13580,7 @@ mod tests {
                 key: ctk::KeyPress { keysym: 0x20, utf8: " ".into(), modifiers: ctk::KeyModifiers::default() },
                 pressed: true, input_ns: 0, divider: None,
             },
-            OwnerMsg::Pinch { phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0 },
+            OwnerMsg::Pinch { phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0, time_ns: 0, explicit_end: false },
             OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time_ns: 0 },
             OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                 id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
@@ -13721,13 +13727,13 @@ mod tests {
 
         let mut rotated = BrowserOwner::start(16_666_667, true);
         rotated.deliver_at(rotated.now + ms, OwnerMsg::Pinch {
-            phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0,
+            phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0, time_ns: rotated.now + ms, explicit_end: false,
         });
         rotated.deliver_at(rotated.now + 2 * ms, OwnerMsg::Pinch {
-            phase: GesturePhase::Update, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: std::f32::consts::FRAC_PI_4,
+            phase: GesturePhase::Update, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: std::f32::consts::FRAC_PI_4, time_ns: rotated.now + 2 * ms, explicit_end: false,
         });
         rotated.deliver_at(rotated.now + 3 * ms, OwnerMsg::Pinch {
-            phase: GesturePhase::End, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0,
+            phase: GesturePhase::End, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0, time_ns: rotated.now + 3 * ms, explicit_end: false,
         });
         for _ in 0..30 {
             let t = rotated.now + ms;
@@ -17652,6 +17658,8 @@ mod tests {
             scale_factor: 1.0,
             gesture_scale: Some(1.0),
             rotation_radians: 0.0,
+            time_ns: h.owner.clock.now_ns(),
+            explicit_end: false,
         });
         let _ = h.route(RouterInput::Pinch {
             phase: GesturePhase::Update,
@@ -17660,6 +17668,8 @@ mod tests {
             scale_factor: 1.0,
             gesture_scale: Some(1.5),
             rotation_radians: 0.0,
+            time_ns: h.owner.clock.now_ns() + 16_000_000,
+            explicit_end: false,
         });
         let _ = h.route(RouterInput::Pinch {
             phase: GesturePhase::End,
@@ -17668,6 +17678,8 @@ mod tests {
             scale_factor: 1.0,
             gesture_scale: Some(1.5),
             rotation_radians: 0.0,
+            time_ns: h.owner.clock.now_ns() + 32_000_000,
+            explicit_end: false,
         });
         h.settle();
         assert!((h.owner.session().camera().zoom - cam0.zoom).abs() > 0.05, "Pinch must succeed after buffered Up retired on focus loss");
@@ -18948,5 +18960,79 @@ mod tests {
         assert_eq!(strong_guides(&owner), 2, "active straight ruler stroke holds its line");
         touch(&mut owner, 7, ContactPhase::Down, other, 16);
         check_cleared(&mut owner, "second finger on straight ruler");
+    }
+
+    #[test]
+    fn owner_pinch_quick_fits_restores_and_respects_cancel_and_explicit_end() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let ms = 1_000_000u64;
+        let send = |owner: &mut super::fixture::OwnerFixture, phase, scale, time_ns, explicit_end| {
+            owner.send(OwnerMsg::Pinch {
+                phase, origin_physical: [600., 400.], delta_physical: [0.; 2],
+                scale, rotation: 0., time_ns, explicit_end,
+            });
+        };
+
+        owner.app_mut().rt.session.gesture([600., 400.], [520., 360.], 2.5, 0.3).unwrap();
+        let saved = owner.session().camera().view();
+
+        let t0 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t0, true);
+        send(&mut owner, GesturePhase::Update, 0.6, t0 + 80 * ms, true);
+        send(&mut owner, GesturePhase::End, 0.6, t0 + 90 * ms, true);
+        owner.turn();
+        assert!(owner.session().animating_view(), "explicit-end quick pinch starts fit");
+        owner.clock.advance_ms(500);
+        owner.turn();
+        assert!(!owner.session().animating_view());
+        assert_eq!(owner.session().camera().rotation, 0.0);
+        assert_ne!(owner.session().camera().view(), saved);
+
+        let t1 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t1, true);
+        send(&mut owner, GesturePhase::Update, 1.5, t1 + 60 * ms, true);
+        send(&mut owner, GesturePhase::Cancel, 1.5, t1 + 80 * ms, true);
+        owner.turn();
+        assert!(!owner.session().animating_view(), "cancelled pinch stays ordinary zoom");
+        assert_ne!(owner.session().camera().view(), saved);
+
+        owner.app_mut().rt.session.gesture([600., 400.], [600., 400.], 1.0 / 1.5, 0.0).unwrap();
+        let t2 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t2, false);
+        send(&mut owner, GesturePhase::Update, 0.6, t2 + 60 * ms, false);
+        send(&mut owner, GesturePhase::End, 0.6, t2 + 80 * ms, false);
+        owner.turn();
+        assert!(!owner.session().animating_view(), "implicit-end pinch never quick fits");
+
+        let t3 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t3, true);
+        send(&mut owner, GesturePhase::Update, 0.6, t3 + 60 * ms, true);
+        send(&mut owner, GesturePhase::End, 0.6, t3 + 80 * ms, true);
+        owner.turn();
+        owner.clock.advance_ms(500);
+        owner.turn();
+        let pre_restore = owner.session().camera().view();
+        owner.app_mut().rt.session.gesture([600., 400.], [520., 360.], 2.5, 0.3).unwrap();
+        let saved2 = owner.session().camera().view();
+        let t4 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t4, true);
+        send(&mut owner, GesturePhase::Update, 0.6, t4 + 60 * ms, true);
+        send(&mut owner, GesturePhase::End, 0.6, t4 + 80 * ms, true);
+        owner.turn();
+        owner.clock.advance_ms(500);
+        owner.turn();
+        assert_eq!(owner.session().camera().view(), pre_restore);
+        let t5 = owner.clock.now_ns();
+        send(&mut owner, GesturePhase::Begin, 1.0, t5, true);
+        send(&mut owner, GesturePhase::Update, 1.5, t5 + 60 * ms, true);
+        send(&mut owner, GesturePhase::End, 1.5, t5 + 80 * ms, true);
+        owner.turn();
+        owner.clock.advance_ms(500);
+        owner.turn();
+        assert_eq!(owner.session().camera().view(), saved2);
     }
 }

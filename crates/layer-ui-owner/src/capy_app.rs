@@ -1046,6 +1046,8 @@ impl ContentEventSink for CapyContentSink {
                 delta_physical,
                 scale,
                 rotation,
+                time_ns,
+                explicit_end,
             } => {
                 self.owner.send(OwnerMsg::Pinch {
                     phase,
@@ -1053,6 +1055,8 @@ impl ContentEventSink for CapyContentSink {
                     delta_physical,
                     scale,
                     rotation,
+                    time_ns,
+                    explicit_end,
                 });
             }
             RoutedContentEvent::TrackpadTouch { id, phase, position_physical, time_ns } => {
@@ -3130,10 +3134,12 @@ mod tests {
                         scale_factor: scale,
                         gesture_scale: Some(gesture_scale),
                         rotation_radians: 0.0,
+                        time_ns: 100,
+                        explicit_end: false,
                     },
                     |action| { dispatch_content_action(Some(&sink), action); },
                 );
-                let OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale: s, rotation } = inbox.try_recv().unwrap() else {
+                let OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale: s, rotation, .. } = inbox.try_recv().unwrap() else {
                     panic!("expected pinch");
                 };
                 match phase {
@@ -3147,7 +3153,7 @@ mod tests {
                         session.multi_touch_gesture(from, to, s / prev, rotation).unwrap();
                         pinch_anchor = Some((to, s));
                     }
-                    GesturePhase::End => pinch_anchor = None,
+                    GesturePhase::End | GesturePhase::Cancel => pinch_anchor = None,
                 }
             };
             run_pinch(&mut session, GesturePhase::Begin, 1.0);

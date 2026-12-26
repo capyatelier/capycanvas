@@ -258,6 +258,8 @@ pub enum OwnerMsg {
         delta_physical: [f32; 2],
         scale: f32,
         rotation: f32,
+        time_ns: u64,
+        explicit_end: bool,
     },
     TrackpadTouch {
         id: u64,

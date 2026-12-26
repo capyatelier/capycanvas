@@ -188,6 +188,7 @@ struct ShellState {
     pen_normalizer: content_input::ContactNormalizer,
     ime: ImeComposer,
     mouse_buttons: i32,
+    trackpad: motion::AndroidTrackpadGesture,
     last_exclusions: Vec<Rect>,
     last_exclusion_scale: f64,
     services: Arc<AndroidServices>,
@@ -364,6 +365,7 @@ impl ShellState {
                 ShellEvent::Focus(focused) => {
                     let state = crate::lifecycle::presented(self.activity, self.view.visible);
                     if let Some(effective) = self.window_focus.set_focus(focused, state) {
+                        if !effective { self.trackpad.reset(); }
                         let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
                         self.route_input(RouterInput::WindowFocus { focused: effective, scale: self.scale() as f32, time });
                     }
@@ -386,6 +388,17 @@ impl ShellState {
         let action = event.action();
         let flags = event.flags();
         let modifiers = motion::modifiers(event.meta_state());
+        let scale = self.scale() as f32;
+        if motion::is_trackpad_gesture(event.classification) || self.trackpad.is_active() {
+            let anchor = event.trackpad_anchor_logical(scale);
+            let samples = event.trackpad_samples(scale);
+            let (consumed, inputs) = self.trackpad.step(
+                event.classification, action, flags, anchor, scale, modifiers,
+                &samples, self.router.has_active_touches(), event.receipt_ns,
+            );
+            for input in inputs { self.route_input(input); }
+            if consumed { return; }
+        }
         if let Some(motion) = motion::wheel(action, event.scroll_axes()) {
             if let Some(sample) = event.samples(0, Contact::Hover).last() {
                 self.route_wheel(motion, sample, modifiers);
@@ -571,6 +584,7 @@ fn spawn_shell_thread(
                 pen_normalizer: content_input::ContactNormalizer::new(),
                 ime: ImeComposer::default(),
                 mouse_buttons: 0,
+                trackpad: motion::AndroidTrackpadGesture::default(),
                 last_exclusions: Vec::new(),
                 last_exclusion_scale: 0.0,
                 services,

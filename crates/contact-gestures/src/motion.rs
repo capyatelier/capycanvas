@@ -18,6 +18,14 @@ impl Axis {
     }
 }
 
+pub const QUICK_PINCH_MAX_NS: u64 = 300_000_000;
+pub const QUICK_PINCH_LIFT_NS: u64 = 100_000_000;
+pub const QUICK_PINCH_IN_MAX: f32 = 0.75;
+pub const QUICK_PINCH_OUT_MIN: f32 = 1.3333334;
+pub const QUICK_PINCH_MAX_SIN_TURN: f32 = 0.45;
+const QUICK_PINCH_MAX_REVERSAL: f32 = 1.05;
+const QUICK_PINCH_MAX_DRIFT_SLOP: f32 = 3.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PairMotion { pub origins: [Point; 2], pub current: [Point; 2] }
 impl PairMotion {
@@ -36,10 +44,69 @@ impl PairMotion {
         let to = delta(d, c);
         let (before, after) = (length(from), length(to));
         let travel = (before - after).abs();
-        (before >= slop * 4. && travel >= slop * 2. && !(0.75..1.3333334).contains(&(after / before))
+        (before >= slop * 4. && travel >= slop * 2. && !(QUICK_PINCH_IN_MAX..QUICK_PINCH_OUT_MIN).contains(&(after / before))
             && length(delta(center(self.current), center(self.origins))) <= travel * 0.5
-            && (from[0] * to[1] - from[1] * to[0]).abs() <= before * after * 0.45
+            && (from[0] * to[1] - from[1] * to[0]).abs() <= before * after * QUICK_PINCH_MAX_SIN_TURN
             && length(delta(c, a)) >= slop && length(delta(d, b)) >= slop).then_some(after > before)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScaleQuickPinch {
+    start_ns: u64,
+    last_ns: u64,
+    last_move_ns: Option<u64>,
+    scale: f32,
+    min_scale: f32,
+    max_scale: f32,
+    rotation: f32,
+    max_turn: f32,
+    drift: Point,
+    max_drift: f32,
+    rejected: bool,
+}
+
+impl ScaleQuickPinch {
+    pub const fn new(start_ns: u64) -> Self {
+        Self {
+            start_ns, last_ns: start_ns, last_move_ns: None,
+            scale: 1.0, min_scale: 1.0, max_scale: 1.0,
+            rotation: 0.0, max_turn: 0.0, drift: [0.0, 0.0], max_drift: 0.0, rejected: false,
+        }
+    }
+
+    pub fn update(&mut self, scale: f32, delta: Point, rotation: f32, time_ns: u64) {
+        if self.rejected || time_ns < self.last_ns || !scale.is_finite() || scale <= 0.0
+            || !rotation.is_finite() || !delta[0].is_finite() || !delta[1].is_finite()
+        {
+            self.rejected = true;
+            return;
+        }
+        self.last_ns = time_ns;
+        if (scale - self.scale).abs() > 1e-4 { self.last_move_ns = Some(time_ns); }
+        self.scale = scale;
+        (self.min_scale, self.max_scale) = (self.min_scale.min(scale), self.max_scale.max(scale));
+        self.rotation += rotation;
+        self.max_turn = self.max_turn.max(self.rotation.abs());
+        self.drift = [self.drift[0] + delta[0], self.drift[1] + delta[1]];
+        self.max_drift = self.max_drift.max(length(self.drift));
+    }
+
+    pub fn finish(&self, time_ns: u64, cancelled: bool, slop: f32) -> Option<bool> {
+        let last_move = self.last_move_ns?;
+        if cancelled || self.rejected || time_ns < self.last_ns || !slop.is_finite() || slop <= 0.0
+            || time_ns - self.start_ns > QUICK_PINCH_MAX_NS || time_ns - last_move > QUICK_PINCH_LIFT_NS
+            || self.max_turn > QUICK_PINCH_MAX_SIN_TURN.asin() || self.max_drift > slop * QUICK_PINCH_MAX_DRIFT_SLOP
+        {
+            return None;
+        }
+        if self.scale < QUICK_PINCH_IN_MAX {
+            (self.max_scale <= QUICK_PINCH_MAX_REVERSAL && self.scale <= self.min_scale * QUICK_PINCH_MAX_REVERSAL).then_some(false)
+        } else if self.scale >= QUICK_PINCH_OUT_MIN {
+            (self.min_scale * QUICK_PINCH_MAX_REVERSAL >= 1.0 && self.max_scale <= self.scale * QUICK_PINCH_MAX_REVERSAL).then_some(true)
+        } else {
+            None
+        }
     }
 }
 

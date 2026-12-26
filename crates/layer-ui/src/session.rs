@@ -2162,6 +2162,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::ReleaseKeys => reply.change = self.release_keys()?,
             UiInput::Blur => {
+                self.navigation.indirect_pinch = None;
                 let finger_contact = self.finger.has_contact()
                     || self.finger.raw.is_some()
                     || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch);
@@ -6112,6 +6113,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.navigation.pinch = None;
+            self.navigation.indirect_pinch = None;
             self.finish_fill_reveal();
             self.finish_launch_reveal();
         }

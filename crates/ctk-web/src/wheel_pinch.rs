@@ -83,6 +83,7 @@ pub(crate) struct PinchStep {
     pub(crate) origin_logical: Option<[f32; 2]>,
     pub(crate) scale_factor: f32,
     pub(crate) gesture_scale: f32,
+    pub(crate) time_ns: u64,
 }
 
 impl PinchStep {
@@ -94,6 +95,8 @@ impl PinchStep {
             scale_factor: self.scale_factor,
             gesture_scale: Some(self.gesture_scale),
             rotation_radians: 0.0,
+            time_ns: self.time_ns,
+            explicit_end: false,
         }
     }
 }
@@ -127,6 +130,7 @@ struct ActiveWheelPinch {
     anchor: [f32; 2],
     scale: f64,
     scale_factor: f32,
+    last_time_ns: u64,
     deadline_ns: u64,
 }
 
@@ -178,7 +182,7 @@ impl WebWheelPinch {
                 self.finish_active()
             }
             GesturePhase::Update => None,
-            GesturePhase::End => {
+            GesturePhase::End | GesturePhase::Cancel => {
                 self.safari_gesture_active = false;
                 None
             }
@@ -212,6 +216,7 @@ impl WebWheelPinch {
             Some(active) => {
                 active.scale = next_scale;
                 active.scale_factor = event.scale_factor;
+                active.last_time_ns = event.receipt_ns;
                 active.deadline_ns = deadline_ns;
                 active.anchor
             }
@@ -220,6 +225,7 @@ impl WebWheelPinch {
                     anchor: event.position_logical,
                     scale: next_scale,
                     scale_factor: event.scale_factor,
+                    last_time_ns: event.receipt_ns,
                     deadline_ns,
                 });
                 steps.push(PinchStep {
@@ -227,6 +233,7 @@ impl WebWheelPinch {
                     origin_logical: Some(event.position_logical),
                     scale_factor: event.scale_factor,
                     gesture_scale: 1.0,
+                    time_ns: event.receipt_ns,
                 });
                 event.position_logical
             }
@@ -236,6 +243,7 @@ impl WebWheelPinch {
             origin_logical: Some(anchor),
             scale_factor: event.scale_factor,
             gesture_scale: next_scale as f32,
+            time_ns: event.receipt_ns,
         });
         WheelDecision::Pinch(steps)
     }
@@ -247,6 +255,7 @@ impl WebWheelPinch {
             origin_logical: Some(active.anchor),
             scale_factor: active.scale_factor,
             gesture_scale: active.scale as f32,
+            time_ns: active.last_time_ns,
         })
     }
 }

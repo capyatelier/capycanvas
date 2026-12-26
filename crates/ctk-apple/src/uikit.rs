@@ -780,12 +780,16 @@ impl CtkView {
         let stage = match recognizer.state() {
             UIGestureRecognizerState::Began => GestureStage::Began,
             UIGestureRecognizerState::Changed => GestureStage::Changed,
-            _ => GestureStage::Ended,
+            UIGestureRecognizerState::Ended => GestureStage::Ended,
+            _ => GestureStage::Cancelled,
         };
         let Some(scale_factor) = with_state(|state| state.scale()) else { return };
         let point = recognizer.locationInView(Some(self));
-        let step = GestureStep { part, stage, factor, rotation_radians, origin_logical: [point.x as f32, point.y as f32], scale_factor };
-        if let Some(pinch) = self.ivars().gesture.borrow_mut().step(step) {
+        let step = GestureStep {
+            part, stage, factor, rotation_radians, origin_logical: [point.x as f32, point.y as f32],
+            scale_factor, time_ns: uptime_ns(), explicit_end: true,
+        };
+        for pinch in self.ivars().gesture.borrow_mut().step(step).into_iter().flatten() {
             with_state(|state| state.route(pinch));
         }
     }

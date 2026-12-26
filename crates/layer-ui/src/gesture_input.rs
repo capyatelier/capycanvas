@@ -25,7 +25,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    fn touch_canvas_idle(&self) -> bool {
+    pub(super) fn touch_canvas_idle(&self) -> bool {
         !(self.painted_selections.has_contact()
             || self.input_pending
             || self.engine.has_active_stroke()
@@ -43,6 +43,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !indirect;
                 if !indirect && phase == ContactPhase::Down && !known && !self.navigation_idle() && !self.finger.recognizing() && !calibration {
                     return None;
+                }
+                if phase == ContactPhase::Down {
+                    self.navigation.indirect_pinch = None;
                 }
                 if phase == ContactPhase::Down && !self.touch.contacts.active()
                     && self.navigation.pinch.take().is_some()
@@ -75,6 +78,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::Pointer { phase: ContactPhase::Down, .. } => {
                 self.navigation.pinch = None;
+                self.navigation.indirect_pinch = None;
                 self.touch.contacts.cancel();
                 None
             }

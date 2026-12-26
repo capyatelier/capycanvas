@@ -2867,3 +2867,86 @@ fn a_one_finger_canvas_tap_closes_edit_brush_only_while_one_finger_does_not_draw
     assert!(!open(&s));
     assert!(s.state.brush_settings.is_none());
 }
+
+#[test]
+fn indirect_scale_quick_pinch_fits_restores_and_keeps_ambiguous_or_cancelled_gestures_as_zoom() {
+    let ms = 1_000_000u64;
+    let run_pinch = |s: &mut UiSession<Recorder>, scales: &[f32], step_ms: u64, end_delay_ms: u64, explicit_end: bool, cancelled: bool, start_ms: u64| {
+        let mut t = start_ms * ms;
+        s.begin_indirect_pinch(t, explicit_end);
+        let mut prev = 1.0f32;
+        for &scale in scales {
+            t += step_ms * ms;
+            s.update_indirect_pinch([400., 300.], [400., 300.], scale / prev, scale, 0., t).unwrap();
+            prev = scale;
+        }
+        t += end_delay_ms * ms;
+        let finished = s.finish_indirect_pinch(t, t, cancelled);
+        (finished, t)
+    };
+
+    for platform in [Platform::Gtk, Platform::Ios, Platform::Web, Platform::Android] {
+        let mut s = session(platform);
+        invoke(&mut s, CommandId::AddLayer);
+        let layers_before = s.state.layers.len();
+        let checkpoint = s.engine.checkpoint();
+        s.dispatch(UiAction::Invoke { command: CommandId::FlipHorizontal }).unwrap();
+        s.gesture([400., 300.], [330., 260.], 2.4, 0.35).unwrap();
+        let saved = s.state.camera.view();
+
+        let (fit_change, end_ns) = run_pinch(&mut s, &[0.85, 0.65], 50, 20, true, false, 100);
+        assert!(fit_change.is_some(), "{platform:?}: quick inward pinch fits");
+        assert!(s.animating_view());
+        s.frame(end_ns + 500 * ms, end_ns + 500 * ms).unwrap();
+        assert!(!s.animating_view());
+        assert_eq!(s.state.camera.rotation, 0.);
+        assert_eq!(s.state.camera.flipped, [true, false]);
+        let fitted = s.state.camera.view();
+        assert_ne!(fitted, saved);
+
+        let (restore_change, end_ns) = run_pinch(&mut s, &[1.15, 1.50], 50, 20, true, false, 1000);
+        assert!(restore_change.is_some(), "{platform:?}: quick outward pinch restores pre-pinch view");
+        s.frame(end_ns + 500 * ms, end_ns + 500 * ms).unwrap();
+        assert_eq!(s.state.camera.view(), saved);
+        assert_eq!(s.state.layers.len(), layers_before);
+        assert_eq!(s.engine.checkpoint(), checkpoint, "scale pinches never trigger taps, undo, or clear");
+    }
+
+    let mut s = session(Platform::Gtk);
+    s.state.reduced_motion = true;
+    s.gesture([400., 300.], [350., 280.], 2.2, 0.2).unwrap();
+    let saved = s.state.camera.view();
+
+    let (cancelled_fit, _) = run_pinch(&mut s, &[0.60], 80, 10, true, true, 100);
+    assert!(cancelled_fit.is_none());
+    assert!(s.navigation.quick_fit.is_none());
+    let zoomed = s.state.camera.view();
+    assert_ne!(zoomed, saved);
+
+    let (implicit_fit, _) = run_pinch(&mut s, &[0.60], 80, 10, false, false, 500);
+    assert!(implicit_fit.is_none(), "implicit-end sources stay ordinary zoom");
+    assert!(s.navigation.quick_fit.is_none());
+
+    let (slow_fit, _) = run_pinch(&mut s, &[0.60], 320, 10, true, false, 1000);
+    assert!(slow_fit.is_none(), "slow pinch stays ordinary zoom");
+    let (ambiguous, _) = run_pinch(&mut s, &[0.80], 80, 10, true, false, 1500);
+    assert!(ambiguous.is_none(), "ambiguous scale stays ordinary zoom");
+
+    let before_fit = s.state.camera.view();
+    let (instant_fit, _) = run_pinch(&mut s, &[0.60], 80, 10, true, false, 2000);
+    assert!(instant_fit.is_some());
+    assert!(!s.animating_view(), "reduced motion snaps without animating");
+    let fitted = s.state.camera.view();
+    assert_ne!(fitted, before_fit);
+
+    s.gesture([400., 300.], [420., 300.], 1.0, 0.0).unwrap();
+    let (stale_restore, _) = run_pinch(&mut s, &[1.50], 80, 10, true, false, 2500);
+    assert!(stale_restore.is_none(), "intervening navigation invalidates quick restore");
+
+    s.state.settings.quick_pinch_fit = false;
+    assert!(run_pinch(&mut s, &[0.55], 80, 10, true, false, 3000).0.is_none());
+    s.state.settings.quick_pinch_fit = true;
+    s.state.settings.quick_pinch_restore = false;
+    assert!(run_pinch(&mut s, &[0.55], 80, 10, true, false, 3500).0.is_some());
+    assert!(run_pinch(&mut s, &[1.55], 80, 10, true, false, 4000).0.is_none());
+}

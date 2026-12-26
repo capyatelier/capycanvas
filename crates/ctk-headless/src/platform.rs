@@ -1014,6 +1014,8 @@ impl ShellBridge {
                     scale_factor: scale,
                     gesture_scale: Some(gesture_scale),
                     rotation_radians: rotation,
+                    time_ns: now,
+                    explicit_end: false,
                 });
             }
             HeadlessEvent::Key { key } => {

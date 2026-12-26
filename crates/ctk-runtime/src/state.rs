@@ -21,6 +21,7 @@ pub enum GesturePhase {
     Begin,
     Update,
     End,
+    Cancel,
 }
 
 pub use ctk::PopupSlot;
