@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicBool;
 const FULL_SCATTER_DIAMETERS: f32 = 0.5;
 const MAX_ABR_SCATTER: f32 = 10.0;
 const JITTER_ALONE_REACH: f32 = 0.75;
+const WET_EDGES_MIDDLE: f32 = 0.6;
 const FULL_LEAN_OF_PEN_LYING_DOWN: f32 = std::f32::consts::FRAC_2_PI;
 const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
 const PHOTOSHOP_SOFT_ROUND_CORE: f32 = 0.13;
@@ -728,6 +729,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         push_note(&mut notes, BrushImportNote::AbrUnsupportedBlendMode);
                     }
                 }
+            }
+            if settings.contains_key("wet_edge_strength") {
+                *settings.entry("opacity".into()).or_insert(1.0) *= WET_EDGES_MIDDLE;
             }
             let held_second_color_mix = apply_brush_pose(preset, &mut settings, &mut tilt_angle, pixel_size_limit(brsh), &mut notes);
             let raw_name = desc_text(preset, "Nm  ").unwrap_or_default();

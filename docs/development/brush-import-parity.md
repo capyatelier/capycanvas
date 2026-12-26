@@ -43,7 +43,7 @@ the minimum in the file, and the tip turns up to half a turn either way.
 | Color purity | Left off; reported when colour dynamics are on and purity changes by more than 1% | Purity in colour dynamics |
 | Build-up | **Silent.** Becomes flow with timed painting left off, so holding the pen still adds no paint | Map the rate and check the mark at rest |
 | Spacing switched off | **Silent.** The spacing value is read even when spacing is off | Photoshop's spacing when it's off |
-| Wet edges | A 20% wet edge that darkens the rim and leaves the middle alone, so an opaque brush shows none; reported | Photoshop's thinner middle |
+| Wet edges | A 20% wet edge at 60% of the brush's opacity, so the middle is thinner than the rim; reported | Photoshop's wider rim on image tips |
 | Tip noise | Left off; reported | Tip noise |
 | Bristle and erodible tips | Round tips when there is no sampled image; reported for the two recognised tip types | Bristle shape, length, thickness, stiffness and wear |
 | Brush blend modes without a Capy mode | Set to Normal; reported | The missing modes |

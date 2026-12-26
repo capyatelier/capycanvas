@@ -2644,8 +2644,8 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert_eq!(b.settings.get("wetness_jitter"), Some(&0.35));
     assert_eq!(b.settings.get("color_mixing"), Some(&(ColorMixSpace::Classic as u8 as f32)));
     assert_eq!(imported.manifest.brushes[1].settings.get("color_mixing"), None);
-    let edges: Vec<_> = imported.manifest.brushes.iter().map(|b| b.to_snapshot().unwrap().rendering.wet_edge).collect();
-    assert_eq!(edges, [0.2, 0.0]);
+    let edges: Vec<_> = imported.manifest.brushes.iter().map(|b| b.to_snapshot().unwrap()).map(|b| (b.rendering.wet_edge, b.opacity)).collect();
+    assert_eq!(edges, [(0.2, 0.6), (0.0, 1.0)]);
     assert!(imported.notes.contains(&BrushImportNote::AbrWetEdgesApproximate));
     assert!(!imported.notes.contains(&BrushImportNote::AbrTipNoiseLeftOff));
 
