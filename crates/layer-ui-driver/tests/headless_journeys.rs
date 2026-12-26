@@ -6233,8 +6233,11 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         let ([x0, y0], grid) = luma_grid(h, [area[0], area[1], area[2] * cut, area[3]])?;
         let grid: Vec<Vec<f32>> = (x0..).zip(grid)
             .map(|(x, column)| {
-                let ground = (column.first().copied().unwrap_or_default() + column.last().copied().unwrap_or_default()) * 0.5;
-                (y0..).zip(column).map(|(y, luma)| if near_text(text, x, y, 1.0) { 0.0 } else { (luma - ground).abs() }).collect()
+                let (top, bottom, last) = (column.first().copied().unwrap_or_default(), column.last().copied().unwrap_or_default(), column.len().saturating_sub(1).max(1) as f32);
+                (y0..).zip(column).enumerate().map(|(i, (y, luma))| {
+                    let ground = top + (bottom - top) * (i as f32 / last);
+                    if near_text(text, x, y, 1.0) { 0.0 } else { (luma - ground).abs() }
+                }).collect()
             })
             .collect();
         let contrast = grid.iter().flatten().copied().fold(0.0, f32::max);
