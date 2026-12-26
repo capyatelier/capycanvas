@@ -1,13 +1,20 @@
 use layer_color::photo::{DeliveryMetadata, ExportMetadata, MetadataKeep};
-use layer_core::authored::vector::{Cap, FillRule, Join, PaintEntry, PathGeometry, PathItem, Stroke, VectorObject};
-use layer_core::authored::{OccurrenceContent, OccurrenceHandle, SceneIndex, SceneScope, SceneSnapshot, SceneView};
+use layer_core::authored::vector::{Cap, FillRule, Join, PaintEntry, PathGeometry, PathItem, Stroke};
+use layer_core::authored::{OccurrenceContent, OccurrenceHandle, SceneIndex, SceneSnapshot, SceneView, VectorHandle};
 use layer_core::color::{RgbColor, RgbSpace};
-use layer_core::{BlendSpace, EffectKind, ImageResolution, LayerBlend, ResolutionUnit};
-use layer_render_wgpu::snapshot::SnapshotRenderer;
-use layer_ui::{ExportBackground, ExportRecipe, ExportResolution};
+use layer_core::{BlendSpace, EffectKind, ImageResolution, LayerBlend, MemoryBudget, MemoryReservation, ResolutionUnit};
+use layer_render_wgpu::snapshot::{CaptureControl, SnapshotRenderer};
+use layer_ui::{ColorFeatureError, ExportBackground, ExportRecipe, ExportResolution};
 use std::fmt::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
+use web_time::Instant;
+
+const YIELD_SLICE: Duration = Duration::from_millis(4);
+const PATH_YIELD_STEP: usize = 256;
+const FLATTEN_CHUNK_BYTES: usize = 256 * 1024;
 
 pub(crate) fn embedded_png_recipe() -> ExportRecipe {
     ExportRecipe {
@@ -27,21 +34,34 @@ pub(crate) fn embedded_png_metadata() -> DeliveryMetadata {
 
 const STROKE_OUTLINE_TOLERANCE: f64 = 0.25;
 
-fn fmt_num(v: f64) -> String {
+fn write_num(out: &mut String, v: f64) {
     let v = if v.abs() < 1e-4 { 0. } else { v };
     let rounded = (v * 1000.).round() / 1000.;
-    let mut s = format!("{rounded:.3}");
-    while s.ends_with('0') {
-        s.pop();
+    let start = out.len();
+    let _ = write!(out, "{rounded:.3}");
+    while out.len() > start && out.ends_with('0') {
+        out.pop();
     }
-    if s.ends_with('.') {
-        s.pop();
+    if out.len() > start && out.ends_with('.') {
+        out.pop();
     }
-    if s == "-0" || s.is_empty() {
-        "0".into()
-    } else {
-        s
+    if &out[start..] == "-0" || out.len() == start {
+        out.truncate(start);
+        out.push('0');
     }
+}
+
+fn write_pt(out: &mut String, p: [f64; 2]) {
+    out.push(' ');
+    write_num(out, p[0]);
+    out.push(' ');
+    write_num(out, p[1]);
+}
+
+fn fmt_num(v: f64) -> String {
+    let mut s = String::new();
+    write_num(&mut s, v);
+    s
 }
 
 fn fmt_opacity(v: f64) -> String {
@@ -107,67 +127,6 @@ fn fill_rule_attr(rule: FillRule) -> &'static str {
     }
 }
 
-fn geometry_path_d(geometry: &PathGeometry) -> String {
-    let mut d = String::new();
-    for subpath in geometry.subpaths() {
-        if subpath.is_empty() {
-            continue;
-        }
-        if !d.is_empty() {
-            d.push(' ');
-        }
-        let first = subpath.anchor(0).point();
-        let _ = write!(d, "M {} {}", fmt_num(first[0]), fmt_num(first[1]));
-        let seg_count = subpath.segment_count();
-        if seg_count == 0 {
-            let _ = write!(d, " L {} {}", fmt_num(first[0]), fmt_num(first[1]));
-            continue;
-        }
-        for i in 0..seg_count {
-            let seg = subpath.segment(i);
-            let closing = subpath.closed && i + 1 == seg_count;
-            if seg.is_line() {
-                if !closing {
-                    let _ = write!(d, " L {} {}", fmt_num(seg.to[0]), fmt_num(seg.to[1]));
-                }
-            } else {
-                let _ = write!(
-                    d,
-                    " C {} {} {} {} {} {}",
-                    fmt_num(seg.control[0][0]),
-                    fmt_num(seg.control[0][1]),
-                    fmt_num(seg.control[1][0]),
-                    fmt_num(seg.control[1][1]),
-                    fmt_num(seg.to[0]),
-                    fmt_num(seg.to[1]),
-                );
-            }
-        }
-        if subpath.closed {
-            d.push_str(" Z");
-        }
-    }
-    d
-}
-
-fn rings_path_d(rings: &[Vec<[f64; 2]>]) -> String {
-    let mut d = String::new();
-    for ring in rings {
-        if ring.len() < 3 {
-            continue;
-        }
-        if !d.is_empty() {
-            d.push(' ');
-        }
-        let _ = write!(d, "M {} {}", fmt_num(ring[0][0]), fmt_num(ring[0][1]));
-        for p in &ring[1..] {
-            let _ = write!(d, " L {} {}", fmt_num(p[0]), fmt_num(p[1]));
-        }
-        d.push_str(" Z");
-    }
-    d
-}
-
 fn write_stroke_attrs(out: &mut String, stroke: &Stroke, hex: &str, alpha: f64) {
     let _ = write!(out, " stroke=\"{hex}\"");
     if alpha < 0.9999 {
@@ -185,87 +144,31 @@ fn write_stroke_attrs(out: &mut String, stroke: &Stroke, hex: &str, alpha: f64) 
     }
 }
 
-fn emit_path_item(out: &mut String, item: &PathItem) {
-    if item.hidden {
-        return;
-    }
-    let d = geometry_path_d(&item.geometry);
-    if d.is_empty() {
-        return;
-    }
-    if let [PaintEntry::Fill(fill), PaintEntry::Stroke(stroke)] = item.style.entries.as_ref()
-        && stroke.profile.is_none()
-        && stroke.width > 0.
-        && let (Some((f_hex, f_alpha)), Some((s_hex, s_alpha))) = (
-            fill.paint.rgb().and_then(srgb_hex_alpha),
-            stroke.paint.rgb().and_then(srgb_hex_alpha),
-        )
-    {
-        let _ = write!(out, "<path d=\"{d}\" fill=\"{f_hex}\"");
-        if f_alpha < 0.9999 {
-            let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(f_alpha));
-        }
-        let _ = write!(out, " fill-rule=\"{}\"", fill_rule_attr(item.fill_rule));
-        write_stroke_attrs(out, stroke, &s_hex, s_alpha);
-        out.push_str("/>\n");
-        return;
-    }
-    for entry in item.style.entries.iter() {
-        match entry {
-            PaintEntry::Fill(fill) => {
-                let Some((hex, alpha)) = fill.paint.rgb().and_then(srgb_hex_alpha) else { continue };
-                if alpha <= 0. {
-                    continue;
-                }
-                let _ = write!(out, "<path d=\"{d}\" fill=\"{hex}\"");
-                if alpha < 0.9999 {
-                    let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
-                }
-                let _ = writeln!(out, " fill-rule=\"{}\" stroke=\"none\"/>", fill_rule_attr(item.fill_rule));
-            }
-            PaintEntry::Stroke(stroke) if stroke.width > 0. => {
-                let Some((hex, alpha)) = stroke.paint.rgb().and_then(srgb_hex_alpha) else { continue };
-                if alpha <= 0. {
-                    continue;
-                }
-                if stroke.profile.is_some() {
-                    let rings = item.stroke_outline(stroke, STROKE_OUTLINE_TOLERANCE);
-                    let outline_d = rings_path_d(&rings);
-                    if outline_d.is_empty() {
-                        continue;
-                    }
-                    let _ = write!(out, "<path d=\"{outline_d}\" fill=\"{hex}\"");
-                    if alpha < 0.9999 {
-                        let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
-                    }
-                    out.push_str(" fill-rule=\"nonzero\" stroke=\"none\"/>\n");
-                } else {
-                    let _ = write!(out, "<path d=\"{d}\" fill=\"none\"");
-                    write_stroke_attrs(out, stroke, &hex, alpha);
-                    out.push_str("/>\n");
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn emit_vector_layer(out: &mut String, vector: &VectorObject, offset: [f64; 2], opacity: f32, blend: Option<&str>) {
-    out.push_str("<g");
+fn vector_layer_open(offset: [f64; 2], opacity: f32, blend: Option<&str>) -> String {
+    let mut open = String::from("<g");
     if offset[0].abs() > 1e-4 || offset[1].abs() > 1e-4 {
-        let _ = write!(out, " transform=\"translate({},{})\"", fmt_num(offset[0]), fmt_num(offset[1]));
+        let _ = write!(open, " transform=\"translate({},{})\"", fmt_num(offset[0]), fmt_num(offset[1]));
     }
     if opacity < 0.9999 {
-        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
+        let _ = write!(open, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
     }
     if let Some(mode) = blend {
-        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
+        let _ = write!(open, " style=\"mix-blend-mode:{mode}\"");
     }
-    out.push_str(">\n");
-    for (_, item) in vector.paths().rev() {
-        emit_path_item(out, item);
+    open.push_str(">\n");
+    open
+}
+
+fn picture_open(doc_extent: [u32; 2], opacity: f32, blend: Option<&str>) -> String {
+    let mut open = format!("<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
+    if opacity < 0.9999 {
+        let _ = write!(open, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
     }
-    out.push_str("</g>\n");
+    if let Some(mode) = blend {
+        let _ = write!(open, " style=\"mix-blend-mode:{mode}\"");
+    }
+    open.push_str(" href=\"data:image/png;base64,");
+    open
 }
 
 fn collect_subtree_members(scene: SceneView<'_>, root: OccurrenceHandle, out: &mut Vec<OccurrenceHandle>) {
@@ -289,52 +192,59 @@ fn collect_subtree_members(scene: SceneView<'_>, root: OccurrenceHandle, out: &m
     }
 }
 
-fn emit_raster_image(
-    out: &mut String,
-    renderer: &SnapshotRenderer,
-    members: Vec<OccurrenceHandle>,
+pub(crate) fn scoped_picture_scene(
+    base: &Arc<SceneSnapshot>,
     neutralize: Option<OccurrenceHandle>,
-    extents: [[u32; 2]; 2],
-    opacity: f32,
-    blend: Option<&str>,
-) -> Result<(), String> {
-    let [doc_extent, out_extent] = extents;
-    let base = renderer.scene();
-    let scoped_scene = if let Some(target) = neutralize {
-        let mut artwork = base.artwork.clone();
-        if let Some(occ) = artwork.occurrences.get_mut(target) {
-            occ.opacity = 1.0;
-            occ.blend = LayerBlend::Normal;
-        }
-        let index = Arc::new(SceneIndex::build(&artwork)?);
-        let mut snap = SceneSnapshot::new(artwork, index, base.owner, base.revision, base.context.clone());
-        snap.memory = base.memory.clone();
-        Arc::new(snap)
-    } else {
-        base.clone()
+) -> Result<Arc<SceneSnapshot>, String> {
+    let Some(target) = neutralize else {
+        return Ok(base.clone());
     };
-    let mut scoped = renderer
-        .gpu()
-        .capture_scene(scoped_scene, SceneScope::Members(members.into()), renderer.control())
-        .map_err(|e| e.to_string())?;
+    let mut artwork = base.artwork.clone();
+    if let Some(occ) = artwork.occurrences.get_mut(target) {
+        occ.opacity = 1.0;
+        occ.blend = LayerBlend::Normal;
+    }
+    let index = Arc::new(SceneIndex::build(&artwork)?);
+    let mut snap = SceneSnapshot::new(artwork, index, base.owner, base.revision, base.context.clone());
+    snap.memory = base.memory.clone();
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+    let snap = Arc::new(snap);
+    Ok(snap)
+}
+
+pub(crate) fn configure_picture_renderer(
+    scoped: &mut SnapshotRenderer,
+    out_extent: [u32; 2],
+    metadata: DeliveryMetadata,
+) -> Result<(), ColorFeatureError> {
     scoped.set_output_extent(out_extent)?;
-    scoped.set_output_metadata(embedded_png_metadata())?;
+    scoped.set_output_metadata(metadata)?;
     scoped.set_shade_paper(true);
-    let embed = embedded_png_recipe();
-    let mut png = Vec::new();
-    if !scoped.output().write_visible_png(&mut png, &embed.interpretation(), embed.encoding, embed.background.matte())? {
-        return Ok(());
-    }
-    let encoded = crate::base64::encode(&png);
-    let _ = write!(out, "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
-    if opacity < 0.9999 {
-        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
-    }
-    if let Some(mode) = blend {
-        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
-    }
-    let _ = writeln!(out, " href=\"data:image/png;base64,{encoded}\"/>");
     Ok(())
+}
+
+pub(crate) struct SvgPicture {
+    pub(crate) open: String,
+    pub(crate) members: Vec<OccurrenceHandle>,
+    pub(crate) neutralize: Option<OccurrenceHandle>,
+}
+
+pub(crate) enum SvgNode {
+    Markup(String),
+    VectorLayer {
+        open: String,
+        vector: VectorHandle,
+    },
+    Group {
+        open: String,
+        children: Vec<SvgNode>,
+    },
+    Picture(SvgPicture),
+}
+
+pub(crate) struct SvgPlan {
+    pub(crate) header: String,
+    pub(crate) nodes: Vec<SvgNode>,
 }
 
 fn has_visible_modifiers(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
@@ -392,14 +302,11 @@ fn needs_backdrop(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
     false
 }
 
-fn emit_stack(
-    out: &mut String,
-    renderer: &SnapshotRenderer,
+fn plan_stack(
     scene: SceneView<'_>,
     parent: Option<OccurrenceHandle>,
     doc_extent: [u32; 2],
-    out_extent: [u32; 2],
-) -> Result<(), String> {
+) -> Vec<SvgNode> {
     let entries: Vec<OccurrenceHandle> = scene
         .children(parent)
         .iter()
@@ -411,12 +318,17 @@ fn emit_stack(
         })
         .collect();
 
+    let mut nodes = Vec::new();
     let start = if let Some(last) = entries.iter().rposition(|&h| needs_backdrop(scene, h)) {
         let mut members = Vec::new();
         for &h in &entries[..=last] {
             collect_subtree_members(scene, h, &mut members);
         }
-        emit_raster_image(out, renderer, members, None, [doc_extent, out_extent], 1.0, None)?;
+        nodes.push(SvgNode::Picture(SvgPicture {
+            open: picture_open(doc_extent, 1.0, None),
+            members,
+            neutralize: None,
+        }));
         last + 1
     } else {
         0
@@ -431,14 +343,16 @@ fn emit_stack(
                 if !modifiers
                     && scene.artwork().paint.get(ph).is_some_and(|p| p.base.is_none() && p.operations.is_empty() && p.raster.is_empty()) => {}
             OccurrenceContent::Vector(vh) if !modifiers => {
-                if let Some(vector) = scene.artwork().vectors.get(vh) {
-                    emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, css_blend);
+                if scene.artwork().vectors.get(vh).is_some() {
+                    nodes.push(SvgNode::VectorLayer {
+                        open: vector_layer_open(scene.occurrence_offset64(h), occ.opacity, css_blend),
+                        vector: vh,
+                    });
                 }
             }
             OccurrenceContent::Stack(_) if !modifiers => {
-                let mut inner = String::new();
-                emit_stack(&mut inner, renderer, scene, Some(h), doc_extent, out_extent)?;
-                if !inner.is_empty() {
+                let children = plan_stack(scene, Some(h), doc_extent);
+                if !children.is_empty() {
                     let mut styles = Vec::new();
                     if let Some(mode) = css_blend {
                         styles.push(format!("mix-blend-mode:{mode}"));
@@ -446,16 +360,15 @@ fn emit_stack(
                     if occ.blend != LayerBlend::PassThrough {
                         styles.push("isolation:isolate".into());
                     }
-                    out.push_str("<g");
+                    let mut open = String::from("<g");
                     if occ.opacity < 0.9999 {
-                        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
+                        let _ = write!(open, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
                     }
                     if !styles.is_empty() {
-                        let _ = write!(out, " style=\"{}\"", styles.join(";"));
+                        let _ = write!(open, " style=\"{}\"", styles.join(";"));
                     }
-                    out.push_str(">\n");
-                    out.push_str(&inner);
-                    out.push_str("</g>\n");
+                    open.push_str(">\n");
+                    nodes.push(SvgNode::Group { open, children });
                 }
             }
             OccurrenceContent::Effect(_)
@@ -465,28 +378,33 @@ fn emit_stack(
             {
                 let color = scene.effect(h).and_then(|e| e.constant_color()).unwrap();
                 if let Some((hex, alpha)) = srgb_hex_alpha(color) && alpha > 0. {
-                    let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{hex}\"", doc_extent[0], doc_extent[1]);
+                    let mut rect = format!("<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{hex}\"", doc_extent[0], doc_extent[1]);
                     if alpha < 0.9999 {
-                        let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
+                        let _ = write!(rect, " fill-opacity=\"{}\"", fmt_opacity(alpha));
                     }
                     if occ.opacity < 0.9999 {
-                        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
+                        let _ = write!(rect, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
                     }
                     if let Some(mode) = css_blend {
-                        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
+                        let _ = write!(rect, " style=\"mix-blend-mode:{mode}\"");
                     }
-                    out.push_str("/>\n");
+                    rect.push_str("/>\n");
+                    nodes.push(SvgNode::Markup(rect));
                 }
             }
             OccurrenceContent::Selection(_) => {}
             _ => {
                 let mut members = Vec::new();
                 collect_subtree_members(scene, h, &mut members);
-                emit_raster_image(out, renderer, members, Some(h), [doc_extent, out_extent], occ.opacity, css_blend)?;
+                nodes.push(SvgNode::Picture(SvgPicture {
+                    open: picture_open(doc_extent, occ.opacity, css_blend),
+                    members,
+                    neutralize: Some(h),
+                }));
             }
         }
     }
-    Ok(())
+    nodes
 }
 
 fn svg_dimensions(out_extent: [u32; 2], resolution: Option<ImageResolution>) -> (String, String) {
@@ -508,40 +426,310 @@ fn svg_dimensions(out_extent: [u32; 2], resolution: Option<ImageResolution>) -> 
     }
 }
 
+pub(crate) fn plan_svg(
+    scene: SceneView<'_>,
+    out_extent: [u32; 2],
+    resolution: Option<ImageResolution>,
+    recipe: &ExportRecipe,
+) -> SvgPlan {
+    let doc_extent = scene.composition().size;
+    let (width_attr, height_attr) = svg_dimensions(out_extent, resolution);
+    let mut header = String::new();
+    let _ = writeln!(
+        header,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width_attr}\" height=\"{height_attr}\" viewBox=\"0 0 {} {}\">",
+        doc_extent[0], doc_extent[1]
+    );
+    match recipe.background {
+        ExportBackground::White => {
+            let _ = writeln!(header, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>", doc_extent[0], doc_extent[1]);
+        }
+        ExportBackground::Black => {
+            let _ = writeln!(header, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#000000\"/>", doc_extent[0], doc_extent[1]);
+        }
+        ExportBackground::Preserve => {}
+    }
+    let nodes = plan_stack(scene, None, doc_extent);
+    SvgPlan { header, nodes }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_svg(
     renderer: &mut SnapshotRenderer,
     mut output: impl Write,
     recipe: &ExportRecipe,
 ) -> Result<layer_color::OutputStatistics, String> {
     let scene_snap = renderer.scene().clone();
-    let scene = scene_snap.view();
-    let doc_extent = scene.composition().size;
     let out_extent = renderer.output_extent();
-    let resolution = renderer.output_resolution();
-    let (width_attr, height_attr) = svg_dimensions(out_extent, resolution);
-
-    let mut svg = String::new();
-    let _ = writeln!(
-        svg,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width_attr}\" height=\"{height_attr}\" viewBox=\"0 0 {} {}\">",
-        doc_extent[0], doc_extent[1]
-    );
-    match recipe.background {
-        ExportBackground::White => {
-            let _ = writeln!(svg, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>", doc_extent[0], doc_extent[1]);
-        }
-        ExportBackground::Black => {
-            let _ = writeln!(svg, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#000000\"/>", doc_extent[0], doc_extent[1]);
-        }
-        ExportBackground::Preserve => {}
-    }
-    emit_stack(&mut svg, renderer, scene, None, doc_extent, out_extent)?;
-    svg.push_str("</svg>\n");
-    output.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
+    let plan = plan_svg(scene_snap.view(), out_extent, renderer.output_resolution(), recipe);
+    let (embed, embed_metadata, control) = (embedded_png_recipe(), embedded_png_metadata(), renderer.control());
+    let mut step = StepBudget { yield_turn: || std::future::ready(()), slice: None, slice_start: Instant::now() };
+    let buffer = pollster::block_on(emit_plan(&plan, &scene_snap, &control, None, &mut step, async |picture: &SvgPicture| -> Result<Vec<u8>, ColorFeatureError> {
+        let scoped_scene = scoped_picture_scene(&scene_snap, picture.neutralize)?;
+        let mut scoped = renderer.gpu().capture_scene(scoped_scene, layer_core::authored::SceneScope::Members(picture.members.clone().into()), control.clone()).map_err(|e| e.to_string())?;
+        configure_picture_renderer(&mut scoped, out_extent, embed_metadata.clone())?;
+        let mut png = Vec::new();
+        Ok(if scoped.output().write_visible_png(&mut png, &embed.interpretation(), embed.encoding, embed.background.matte())? {
+            crate::base64::encode(&png).into_bytes()
+        } else {
+            Vec::new()
+        })
+    })).map_err(|e| e.diagnostic())?;
+    for chunk in &buffer.chunks { output.write_all(chunk).map_err(|e| e.to_string())?; }
+    if !buffer.current.is_empty() { output.write_all(&buffer.current).map_err(|e| e.to_string())?; }
     Ok(layer_color::OutputStatistics::default())
 }
 
-#[cfg(test)]
+fn too_large() -> ColorFeatureError { layer_ui::DRAWING_MEMORY_EXCEEDED.to_string().into() }
+
+pub(crate) fn check_cancelled(control: &CaptureControl) -> Result<(), ColorFeatureError> {
+    if control.is_cancelled() { Err("Snapshot capture cancelled".into()) } else { Ok(()) }
+}
+
+pub(crate) struct StepBudget<Y> { yield_turn: Y, slice: Option<Duration>, slice_start: Instant }
+impl<Y: AsyncFnMut()> StepBudget<Y> {
+    fn reset(&mut self) { if self.slice.is_some() { self.slice_start = Instant::now(); } }
+    async fn maybe_yield(&mut self, control: &CaptureControl) -> Result<(), ColorFeatureError> {
+        check_cancelled(control)?;
+        if let Some(slice) = self.slice && self.slice_start.elapsed() >= slice {
+            (self.yield_turn)().await;
+            check_cancelled(control)?;
+            self.slice_start = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct SvgBuffer<'a> {
+    budget: Option<&'a MemoryBudget>,
+    chunks: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    current_reserved: u64,
+    reservations: Vec<MemoryReservation>,
+}
+impl<'a> SvgBuffer<'a> {
+    fn new(budget: Option<&'a MemoryBudget>) -> Self {
+        Self { budget, chunks: Vec::new(), current: Vec::new(), current_reserved: 0, reservations: Vec::new() }
+    }
+    fn mark(&self) -> (usize, usize) { (self.chunks.len(), self.current.len()) }
+    fn push_str(&mut self, text: &str) -> Result<(), ColorFeatureError> { self.push_bytes(text.as_bytes()) }
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), ColorFeatureError> {
+        if let Some(budget) = self.budget {
+            let needed = self.current.len().checked_add(bytes.len()).ok_or_else(too_large)? as u64;
+            if needed > self.current_reserved {
+                let exact = needed - self.current_reserved;
+                let grow = needed.checked_next_power_of_two().map_or(exact, |p| p.max(4096).saturating_sub(self.current_reserved)).max(exact);
+                let res = budget.admit_import(grow).or_else(|| budget.admit_import(exact)).ok_or_else(too_large)?;
+                self.current_reserved = self.current_reserved.saturating_add(res.reserved_bytes());
+                self.reservations.push(res);
+            }
+            self.current.try_reserve(bytes.len()).map_err(|_| too_large())?;
+        }
+        self.current.extend_from_slice(bytes);
+        Ok(())
+    }
+    fn push_owned(&mut self, owned: Vec<u8>) -> Result<(), ColorFeatureError> {
+        if owned.is_empty() { return Ok(()); }
+        if let Some(budget) = self.budget {
+            self.reservations.push(budget.admit_import(owned.len() as u64).ok_or_else(too_large)?);
+        }
+        if !self.current.is_empty() {
+            self.chunks.push(std::mem::take(&mut self.current));
+            self.current_reserved = 0;
+        }
+        self.chunks.push(owned);
+        Ok(())
+    }
+    async fn finish<Y: AsyncFnMut()>(
+        mut self, control: &CaptureControl, step: &mut StepBudget<Y>,
+    ) -> Result<(Vec<u8>, Vec<MemoryReservation>), ColorFeatureError> {
+        if self.chunks.is_empty() { return Ok((self.current, self.reservations)); }
+        if !self.current.is_empty() { self.chunks.push(std::mem::take(&mut self.current)); }
+        if self.chunks.len() == 1 { return Ok((self.chunks.pop().unwrap(), self.reservations)); }
+        let total = self.chunks.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len())).ok_or_else(too_large)?;
+        step.maybe_yield(control).await?;
+        let flat_res = self.budget.map(|b| b.admit_import(total as u64).ok_or_else(too_large)).transpose()?;
+        let mut flat = Vec::new();
+        flat.try_reserve_exact(total).map_err(|_| too_large())?;
+        for chunk in self.chunks.drain(..) {
+            for slice in chunk.chunks(FLATTEN_CHUNK_BYTES) {
+                step.maybe_yield(control).await?;
+                flat.extend_from_slice(slice);
+            }
+        }
+        drop(self.reservations);
+        Ok((flat, flat_res.into_iter().collect()))
+    }
+}
+
+async fn geometry_path_d<'a, Y: AsyncFnMut()>(
+    geometry: &PathGeometry, budget: Option<&'a MemoryBudget>, control: &CaptureControl, step: &mut StepBudget<Y>,
+) -> Result<SvgBuffer<'a>, ColorFeatureError> {
+    let (mut d, mut tmp, mut work) = (SvgBuffer::new(budget), String::new(), 0usize);
+    for subpath in geometry.subpaths() {
+        if subpath.is_empty() { continue; }
+        if !d.current.is_empty() || !tmp.is_empty() { tmp.push(' '); }
+        let first = subpath.anchor(0).point();
+        tmp.push('M'); write_pt(&mut tmp, first);
+        let seg_count = subpath.segment_count();
+        if seg_count == 0 { tmp.push_str(" L"); write_pt(&mut tmp, first); continue; }
+        for i in 0..seg_count {
+            let seg = subpath.segment(i);
+            if seg.is_line() {
+                if !(subpath.closed && i + 1 == seg_count) { tmp.push_str(" L"); write_pt(&mut tmp, seg.to); }
+            } else {
+                tmp.push_str(" C"); write_pt(&mut tmp, seg.control[0]); write_pt(&mut tmp, seg.control[1]); write_pt(&mut tmp, seg.to);
+            }
+            work += 1;
+            if work.is_multiple_of(PATH_YIELD_STEP) {
+                d.push_str(&tmp)?; tmp.clear();
+                step.maybe_yield(control).await?;
+            }
+        }
+        if subpath.closed { tmp.push_str(" Z"); }
+    }
+    if !tmp.is_empty() { d.push_str(&tmp)?; }
+    Ok(d)
+}
+
+async fn rings_path_d<'a, Y: AsyncFnMut()>(
+    rings: &[Vec<[f64; 2]>], budget: Option<&'a MemoryBudget>, control: &CaptureControl, step: &mut StepBudget<Y>,
+) -> Result<SvgBuffer<'a>, ColorFeatureError> {
+    let (mut d, mut tmp, mut work) = (SvgBuffer::new(budget), String::new(), 0usize);
+    for ring in rings {
+        if ring.len() < 3 { continue; }
+        if !d.current.is_empty() || !tmp.is_empty() { tmp.push(' '); }
+        tmp.push('M'); write_pt(&mut tmp, ring[0]);
+        for &p in &ring[1..] {
+            tmp.push_str(" L"); write_pt(&mut tmp, p);
+            work += 1;
+            if work.is_multiple_of(PATH_YIELD_STEP) {
+                d.push_str(&tmp)?; tmp.clear();
+                step.maybe_yield(control).await?;
+            }
+        }
+        tmp.push_str(" Z");
+    }
+    if !tmp.is_empty() { d.push_str(&tmp)?; }
+    Ok(d)
+}
+
+async fn emit_path_item<Y: AsyncFnMut()>(
+    out: &mut SvgBuffer<'_>, item: &PathItem, control: &CaptureControl, step: &mut StepBudget<Y>,
+) -> Result<(), ColorFeatureError> {
+    if item.hidden { return Ok(()); }
+    let d = geometry_path_d(&item.geometry, out.budget, control, step).await?;
+    if d.current.is_empty() { return Ok(()); }
+    let mut attrs = String::new();
+    if let [PaintEntry::Fill(fill), PaintEntry::Stroke(stroke)] = item.style.entries.as_ref()
+        && stroke.profile.is_none() && stroke.width > 0.
+        && let (Some((f_hex, f_alpha)), Some((s_hex, s_alpha))) = (fill.paint.rgb().and_then(srgb_hex_alpha), stroke.paint.rgb().and_then(srgb_hex_alpha))
+    {
+        let _ = write!(attrs, "\" fill=\"{f_hex}\"");
+        if f_alpha < 0.9999 { let _ = write!(attrs, " fill-opacity=\"{}\"", fmt_opacity(f_alpha)); }
+        let _ = write!(attrs, " fill-rule=\"{}\"", fill_rule_attr(item.fill_rule));
+        write_stroke_attrs(&mut attrs, stroke, &s_hex, s_alpha);
+        attrs.push_str("/>\n");
+        out.push_str("<path d=\"")?;
+        out.push_bytes(&d.current)?;
+        return out.push_str(&attrs);
+    }
+    for entry in item.style.entries.iter() {
+        step.maybe_yield(control).await?;
+        attrs.clear();
+        match entry {
+            PaintEntry::Fill(fill) => if let Some((hex, alpha)) = fill.paint.rgb().and_then(srgb_hex_alpha) && alpha > 0. {
+                let _ = write!(attrs, "\" fill=\"{hex}\"");
+                if alpha < 0.9999 { let _ = write!(attrs, " fill-opacity=\"{}\"", fmt_opacity(alpha)); }
+                let _ = writeln!(attrs, " fill-rule=\"{}\" stroke=\"none\"/>", fill_rule_attr(item.fill_rule));
+                out.push_str("<path d=\"")?;
+                out.push_bytes(&d.current)?;
+                out.push_str(&attrs)?;
+            },
+            PaintEntry::Stroke(stroke) if stroke.width > 0. => if let Some((hex, alpha)) = stroke.paint.rgb().and_then(srgb_hex_alpha) && alpha > 0. {
+                if stroke.profile.is_some() {
+                    let rings = item.stroke_outline(stroke, STROKE_OUTLINE_TOLERANCE);
+                    step.maybe_yield(control).await?;
+                    let outline_d = rings_path_d(&rings, out.budget, control, step).await?;
+                    if !outline_d.current.is_empty() {
+                        let _ = write!(attrs, "\" fill=\"{hex}\"");
+                        if alpha < 0.9999 { let _ = write!(attrs, " fill-opacity=\"{}\"", fmt_opacity(alpha)); }
+                        attrs.push_str(" fill-rule=\"nonzero\" stroke=\"none\"/>\n");
+                        out.push_str("<path d=\"")?;
+                        out.push_bytes(&outline_d.current)?;
+                        out.push_str(&attrs)?;
+                    }
+                } else {
+                    let _ = write!(attrs, "\" fill=\"none\"");
+                    write_stroke_attrs(&mut attrs, stroke, &hex, alpha);
+                    attrs.push_str("/>\n");
+                    out.push_str("<path d=\"")?;
+                    out.push_bytes(&d.current)?;
+                    out.push_str(&attrs)?;
+                }
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn emit_plan<'p, 'b, R: AsyncFnMut(&'p SvgPicture) -> Result<Vec<u8>, ColorFeatureError>, Y: AsyncFnMut()>(
+    plan: &'p SvgPlan, scene: &Arc<SceneSnapshot>, control: &CaptureControl, budget: Option<&'b MemoryBudget>, step: &mut StepBudget<Y>, mut render_picture: R,
+) -> Result<SvgBuffer<'b>, ColorFeatureError> {
+    enum Frame<'a> { Node(&'a SvgNode), CloseGroup((usize, usize), (usize, usize)) }
+    let mut out = SvgBuffer::new(budget);
+    out.push_str(&plan.header)?;
+    let mut stack: Vec<Frame<'_>> = plan.nodes.iter().rev().map(Frame::Node).collect();
+    while let Some(frame) = stack.pop() {
+        step.maybe_yield(control).await?;
+        match frame {
+            Frame::CloseGroup(before, after) => if out.mark() == after {
+                out.chunks.truncate(before.0);
+                out.current.truncate(before.1);
+            } else {
+                out.push_str("</g>\n")?;
+            },
+            Frame::Node(SvgNode::Markup(text)) => out.push_str(text)?,
+            Frame::Node(SvgNode::VectorLayer { open, vector }) => if let Some(vector) = scene.artwork.vectors.get(*vector) {
+                out.push_str(open)?;
+                for (_, item) in vector.paths().rev() {
+                    step.maybe_yield(control).await?;
+                    emit_path_item(&mut out, item, control, step).await?;
+                }
+                out.push_str("</g>\n")?;
+            },
+            Frame::Node(SvgNode::Group { open, children }) => {
+                let before = out.mark();
+                out.push_str(open)?;
+                stack.push(Frame::CloseGroup(before, out.mark()));
+                stack.extend(children.iter().rev().map(Frame::Node));
+            }
+            Frame::Node(SvgNode::Picture(picture)) => {
+                let encoded = render_picture(picture).await?;
+                step.reset();
+                check_cancelled(control)?;
+                if !encoded.is_empty() {
+                    out.push_str(&picture.open)?;
+                    out.push_owned(encoded)?;
+                    out.push_str("\"/>\n")?;
+                }
+            }
+        }
+    }
+    out.push_str("</svg>\n")?;
+    Ok(out)
+}
+
+pub(crate) async fn emit_plan_async<'p, R: AsyncFnMut(&'p SvgPicture) -> Result<Vec<u8>, ColorFeatureError>, Y: AsyncFnMut()>(
+    plan: &'p SvgPlan, scene: &Arc<SceneSnapshot>, control: &CaptureControl, budget: &MemoryBudget, render_picture: R, yield_turn: Y,
+) -> Result<(Vec<u8>, Vec<MemoryReservation>), ColorFeatureError> {
+    let mut step = StepBudget { yield_turn, slice: Some(YIELD_SLICE), slice_start: Instant::now() };
+    let buffer = emit_plan(plan, scene, control, Some(budget), &mut step, render_picture).await?;
+    buffer.finish(control, &mut step).await
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::{NativeHost, Renderer, export::ExportTask};
@@ -1095,163 +1283,71 @@ mod tests {
 
     #[test]
     fn svg_export_passthrough_folder_composites_against_backdrop() {
-        let mut document = Document::new(
-            layer_core::authored::PortableId::random(),
-            32,
-            32,
-            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        );
-        crate::test_support::composition_mut(&mut document).blend = BlendSpace::Perceptual;
-        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
         let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
-        *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let perceptual = || {
+            let mut doc = Document::new(layer_core::authored::PortableId::random(), 32, 32, DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+            crate::test_support::composition_mut(&mut doc).blend = BlendSpace::Perceptual;
+            doc
+        };
+        let add_vec = |doc: &mut Document, name: &str, color: [f32; 4], blend: LayerBlend| {
+            let vh = doc.artwork.vectors.insert(layer_core::authored::PortableId::random(), solid_rect_object([32., 32.], color)).unwrap();
+            let mut occ = layer_core::Occurrence::new(OccurrenceContent::Vector(vh), name);
+            occ.blend = blend;
+            doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), occ).unwrap()
+        };
+        let add_invert = |doc: &mut Document| {
+            let invert = layer_core::bundled_effect_catalog().get("invert").unwrap().program.clone();
+            let eh = doc.artwork.effects.insert(layer_core::authored::PortableId::random(), layer_core::EffectApplication::new(invert, Vec::new(), [32, 32])).unwrap();
+            doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), layer_core::Occurrence::new(OccurrenceContent::Effect(eh), "Invert")).unwrap()
+        };
+        let add_group = |doc: &mut Document, name: &str, entries: Vec<OccurrenceHandle>, blend: LayerBlend, opacity: f32| {
+            let sh = doc.artwork.stacks.insert(layer_core::authored::PortableId::random(), layer_core::authored::Stack { entries }).unwrap();
+            let mut occ = layer_core::Occurrence::new(OccurrenceContent::Stack(sh), name);
+            (occ.blend, occ.opacity) = (blend, opacity);
+            doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), occ).unwrap()
+        };
+        let mount = |host: &mut NativeHost, mut doc: Document, top: &[OccurrenceHandle]| {
+            let root = doc.artwork.compositions.get(doc.artwork.root).unwrap().result;
+            let entries = &mut doc.artwork.stacks.get_mut(root).unwrap().entries;
+            for &h in top.iter().rev() { entries.insert(0, h); }
+            let doc = Document::from_artwork(doc.artwork).unwrap();
+            let gpu = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+            *host.session = UiSession::new(Renderer(Some(gpu.into())), doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        };
+
+        let mut mult_doc = perceptual();
+        let shape = add_vec(&mut mult_doc, "Shape", [0.25, 0.7, 0.9, 1.0], LayerBlend::Multiply);
+        let group = add_group(&mut mult_doc, "PassMult", vec![shape], LayerBlend::PassThrough, 0.5);
+        mount(&mut host, mult_doc, &[group]);
+        let bottom = host.session.state().layers.iter().find(|l| l.label == "Layer 1").unwrap().id;
+        host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: bottom, extend: false, toggle: false } }).unwrap();
         host.session.import_layer_source("Backdrop", banded_source([32, 32], &[[220, 140, 80, 255]])).unwrap();
-        let mut with_shape = host.session.document_snapshot().unwrap();
-        let (_, edit) = with_shape.create_vector_layer_edit(
-            "Shape",
-            solid_rect_object([32., 32.], [0.25, 0.7, 0.9, 1.0]),
-            None,
-            0,
-        ).unwrap();
-        with_shape.apply(edit).unwrap();
-        let gpu2 = WgpuRasterizer::new_native_headless(with_shape.composition().color).unwrap();
-        *host.session = UiSession::new(Renderer(Some(gpu2.into())), with_shape, [32, 32], layer_ui::Platform::Mac).unwrap();
-        let shape = host.session.state().layers.iter().find(|l| l.label == "Shape").unwrap().id;
-        host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: shape, value: LayerBlend::Multiply as u32 } }).unwrap();
-        host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: shape, extend: false, toggle: false } }).unwrap();
-        host.session.dispatch(UiAction::Layer { action: LayerAction::GroupSelected }).unwrap();
-        let group = host.session.state().layers.iter().find(|l| l.group).unwrap().id;
-        host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: group, value: LayerBlend::PassThrough as u32 } }).unwrap();
-        host.session.dispatch(UiAction::SetLayerOpacity { id: Some(group), opacity: 0.5 }).unwrap();
         assert_svg_matches_png_at(&mut host, 32, [16, 16], "50% PassThrough folder with Multiply shape");
 
-        let mut adj_doc = Document::new(
-            layer_core::authored::PortableId::random(),
-            32,
-            32,
-            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        );
-        crate::test_support::composition_mut(&mut adj_doc).blend = BlendSpace::Perceptual;
-        let invert = layer_core::bundled_effect_catalog().get("invert").unwrap().program.clone();
-        let invert_app = layer_core::EffectApplication::new(invert, Vec::new(), [32, 32]);
-        let invert_eh = adj_doc.artwork.effects.insert(layer_core::authored::PortableId::random(), invert_app).unwrap();
-        let invert_occ = adj_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Effect(invert_eh), "Invert"),
-        ).unwrap();
-        let group_stack = adj_doc.artwork.stacks.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::authored::Stack { entries: vec![invert_occ] },
-        ).unwrap();
-        let mut group_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(group_stack), "PassGroup");
-        group_occ_val.blend = LayerBlend::PassThrough;
-        let group_occ = adj_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), group_occ_val).unwrap();
-        let root_stack = adj_doc.artwork.compositions.get(adj_doc.artwork.root).unwrap().result;
-        adj_doc.artwork.stacks.get_mut(root_stack).unwrap().entries.insert(0, group_occ);
-        let adj_doc = Document::from_artwork(adj_doc.artwork).unwrap();
-
-        let adj_gpu = WgpuRasterizer::new_native_headless(adj_doc.composition().color).unwrap();
-        *host.session = UiSession::new(Renderer(Some(adj_gpu.into())), adj_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let mut adj_doc = perceptual();
+        let invert = add_invert(&mut adj_doc);
+        let group = add_group(&mut adj_doc, "PassGroup", vec![invert], LayerBlend::PassThrough, 1.0);
+        mount(&mut host, adj_doc, &[group]);
         let bottom = host.session.state().layers.iter().find(|l| l.label == "Layer 1").unwrap().id;
         host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: bottom, extend: false, toggle: false } }).unwrap();
         host.session.import_layer_source("Backdrop", banded_source([32, 32], &[[200, 120, 60, 255]])).unwrap();
         assert_svg_matches_png_at(&mut host, 32, [16, 16], "100% PassThrough folder with Invert adjustment");
 
-        let mut iso_doc = Document::new(
-            layer_core::authored::PortableId::random(),
-            32,
-            32,
-            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        );
-        crate::test_support::composition_mut(&mut iso_doc).blend = BlendSpace::Perceptual;
-        let below_vec = iso_doc.artwork.vectors.insert(
-            layer_core::authored::PortableId::random(),
-            solid_rect_object([32., 32.], [0.8, 0.2, 0.2, 1.0]),
-        ).unwrap();
-        let below_occ = iso_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Vector(below_vec), "BelowIso"),
-        ).unwrap();
-        let inner_vec = iso_doc.artwork.vectors.insert(
-            layer_core::authored::PortableId::random(),
-            solid_rect_object([32., 32.], [0.2, 0.8, 0.2, 1.0]),
-        ).unwrap();
-        let inner_occ = iso_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Vector(inner_vec), "Inner"),
-        ).unwrap();
-        let invert = layer_core::bundled_effect_catalog().get("invert").unwrap().program.clone();
-        let invert_eh = iso_doc.artwork.effects.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::EffectApplication::new(invert, Vec::new(), [32, 32]),
-        ).unwrap();
-        let invert_occ = iso_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Effect(invert_eh), "Invert"),
-        ).unwrap();
-        let pass_stack = iso_doc.artwork.stacks.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::authored::Stack { entries: vec![invert_occ] },
-        ).unwrap();
-        let mut pass_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(pass_stack), "PassInsideIso");
-        pass_occ_val.blend = LayerBlend::PassThrough;
-        let pass_occ = iso_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), pass_occ_val).unwrap();
-        let iso_stack = iso_doc.artwork.stacks.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::authored::Stack { entries: vec![pass_occ, inner_occ] },
-        ).unwrap();
-        let iso_occ = iso_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Stack(iso_stack), "Isolated"),
-        ).unwrap();
-        let root_stack = iso_doc.artwork.compositions.get(iso_doc.artwork.root).unwrap().result;
-        let root_entries = &mut iso_doc.artwork.stacks.get_mut(root_stack).unwrap().entries;
-        root_entries.insert(0, below_occ);
-        root_entries.insert(0, iso_occ);
-        let iso_doc = Document::from_artwork(iso_doc.artwork).unwrap();
-        let iso_gpu = WgpuRasterizer::new_native_headless(iso_doc.composition().color).unwrap();
-        *host.session = UiSession::new(Renderer(Some(iso_gpu.into())), iso_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let mut iso_doc = perceptual();
+        let below = add_vec(&mut iso_doc, "BelowIso", [0.8, 0.2, 0.2, 1.0], LayerBlend::Normal);
+        let inner = add_vec(&mut iso_doc, "Inner", [0.2, 0.8, 0.2, 1.0], LayerBlend::Normal);
+        let invert = add_invert(&mut iso_doc);
+        let pass = add_group(&mut iso_doc, "PassInsideIso", vec![invert], LayerBlend::PassThrough, 1.0);
+        let iso = add_group(&mut iso_doc, "Isolated", vec![pass, inner], LayerBlend::Normal, 1.0);
+        mount(&mut host, iso_doc, &[iso, below]);
         let iso_svg = assert_svg_matches_png_at(&mut host, 32, [16, 16], "PassThrough inside isolated folder");
         assert!(iso_svg.contains("<path "), "vector below isolated folder must stay editable:\n{iso_svg}");
 
-        let mut normal_doc = Document::new(
-            layer_core::authored::PortableId::random(),
-            32,
-            32,
-            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        );
-        crate::test_support::composition_mut(&mut normal_doc).blend = BlendSpace::Perceptual;
-        let under_vec = normal_doc.artwork.vectors.insert(
-            layer_core::authored::PortableId::random(),
-            solid_rect_object([32., 32.], [0.85, 0.3, 0.2, 1.0]),
-        ).unwrap();
-        let under_occ = normal_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Vector(under_vec), "Under"),
-        ).unwrap();
-        let over_vec = normal_doc.artwork.vectors.insert(
-            layer_core::authored::PortableId::random(),
-            solid_rect_object([32., 32.], [0.15, 0.45, 0.9, 1.0]),
-        ).unwrap();
-        let over_occ = normal_doc.artwork.occurrences.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::Occurrence::new(OccurrenceContent::Vector(over_vec), "Over"),
-        ).unwrap();
-        let pass_stack = normal_doc.artwork.stacks.insert(
-            layer_core::authored::PortableId::random(),
-            layer_core::authored::Stack { entries: vec![over_occ] },
-        ).unwrap();
-        let mut pass_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(pass_stack), "PassNormal");
-        pass_occ_val.blend = LayerBlend::PassThrough;
-        pass_occ_val.opacity = 0.5;
-        let pass_occ = normal_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), pass_occ_val).unwrap();
-        let root_stack = normal_doc.artwork.compositions.get(normal_doc.artwork.root).unwrap().result;
-        let root_entries = &mut normal_doc.artwork.stacks.get_mut(root_stack).unwrap().entries;
-        root_entries.insert(0, under_occ);
-        root_entries.insert(0, pass_occ);
-        let normal_doc = Document::from_artwork(normal_doc.artwork).unwrap();
-        let normal_gpu = WgpuRasterizer::new_native_headless(normal_doc.composition().color).unwrap();
-        *host.session = UiSession::new(Renderer(Some(normal_gpu.into())), normal_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let mut normal_doc = perceptual();
+        let under = add_vec(&mut normal_doc, "Under", [0.85, 0.3, 0.2, 1.0], LayerBlend::Normal);
+        let over = add_vec(&mut normal_doc, "Over", [0.15, 0.45, 0.9, 1.0], LayerBlend::Normal);
+        let pass = add_group(&mut normal_doc, "PassNormal", vec![over], LayerBlend::PassThrough, 0.5);
+        mount(&mut host, normal_doc, &[pass, under]);
         let normal_svg = assert_svg_matches_png_at(&mut host, 32, [16, 16], "50% PassThrough folder with Normal shape");
         assert_eq!(normal_svg.matches("<path ").count(), 2, "both shapes must stay editable paths:\n{normal_svg}");
         assert!(!normal_svg.contains("<image "), "Normal-only 50% PassThrough folder must emit no PNG:\n{normal_svg}");

@@ -148,8 +148,8 @@ impl HostRequests {
             let lane = self.psd_worker.clone();
             let yielder = self.worker.turn_yielder();
             let localization = session.localization().clone();
-            if lane.is_some() {
-                self.psd_worker_job.set(Some(id));
+            if let Some(lane) = &lane {
+                self.worker_jobs.insert(id, lane.clone());
             }
             self.submit_async(id, move || async move {
                 ResultKind::Clip(ClipResult::Imported(read_images_async(images, sources, lane, true, localization, cancelled, yielder).await, context))

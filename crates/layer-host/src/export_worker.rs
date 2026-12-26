@@ -4,7 +4,7 @@ use layer_core::color::hdr::{LocalToneGuide, SdrRendition};
 use layer_core::color::source::{SourceImage, SourceInterpretation};
 use layer_core::color::{DocumentColor, PixelDescriptor};
 use layer_core::raster::TileBlob;
-use layer_core::{ImageResolution, MemoryReservation};
+use layer_core::{ImageResolution, MemoryBudget, MemoryReservation};
 use layer_psd::{BakedLayerPixels, PsdBakeKey, PsdBaker, PsdExportError, analyze_psd_export};
 use layer_render_wgpu::snapshot::{Band, CaptureControl, OutputPixels, OutputSource, SnapshotGpu, SnapshotRenderer, scoped_source};
 use layer_ui::{ColorFeatureError, ExportFormat, ExportRecipe};
@@ -81,6 +81,7 @@ struct Raster {
     policy: ExportMetadata,
     rendition: Option<SdrRendition>,
     identity: Option<Identity>,
+    svg_embed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,13 +93,32 @@ enum Header {
 pub struct ExportRequest {
     pub bytes: Vec<u8>,
     pub reservations: Vec<MemoryReservation>,
+    budget: MemoryBudget,
+}
+
+pub struct ExportOutput {
+    pub bytes: Vec<u8>,
+    pub reservations: Vec<MemoryReservation>,
+}
+
+impl ExportOutput {
+    pub fn admit(bytes: Vec<u8>) -> Result<Self, ColorFeatureError> {
+        let reservation = layer_core::MemoryBudget::process()
+            .admit_import(bytes.len() as u64)
+            .ok_or_else(too_large)?;
+        Ok(Self { bytes, reservations: vec![reservation] })
+    }
 }
 
 const REQUEST_AND_WORKER_COPY: u64 = 2;
 
 impl ExportRequest {
+    fn new(budget: MemoryBudget) -> Self {
+        Self { bytes: Vec::new(), reservations: Vec::new(), budget }
+    }
+
     fn admit(&mut self, bytes: u64) -> Result<(), ColorFeatureError> {
-        let reservation = layer_core::MemoryBudget::process().admit_import(bytes.saturating_mul(REQUEST_AND_WORKER_COPY)).ok_or_else(too_large)?;
+        let reservation = self.budget.admit_import(bytes.saturating_mul(REQUEST_AND_WORKER_COPY)).ok_or_else(too_large)?;
         self.reservations.push(reservation);
         Ok(())
     }
@@ -136,16 +156,46 @@ pub async fn request(gpu: SnapshotGpu, capture: ArtworkCapture, recipe: ExportRe
 ) -> Result<ExportRequest, ColorFeatureError> {
     recipe.validate()?;
     let mut renderer = prepare_capture_renderer(&gpu, capture.clone(), &recipe, control.clone())?;
-    let mut request = ExportRequest { bytes: Vec::new(), reservations: Vec::new() };
+    let mut request = ExportRequest::new(MemoryBudget::process());
     match recipe.format {
         ExportFormat::Psd => psd_request(&renderer, &capture, &recipe, &mut request, &control).await?,
         ExportFormat::Svg => return Err(ColorFeatureError::ExportCombination),
-        _ => raster_request(&mut renderer, &recipe, &mut request).await?,
+        _ => raster_request(&mut renderer, &recipe, &mut request, false).await?,
     }
     Ok(request)
 }
 
-async fn raster_request(renderer: &mut SnapshotRenderer, recipe: &ExportRecipe, request: &mut ExportRequest) -> Result<(), ColorFeatureError> {
+pub async fn export_svg<Run: AsyncFnMut(Vec<u8>) -> Result<Vec<u8>, ColorFeatureError>, Yield: AsyncFnMut()>(
+    gpu: &SnapshotGpu, capture: ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, run_job: Run, yield_turn: Yield,
+) -> Result<ExportOutput, ColorFeatureError> {
+    export_svg_with_budget(gpu, capture, recipe, control, &MemoryBudget::process(), run_job, yield_turn).await
+}
+
+async fn export_svg_with_budget<Run: AsyncFnMut(Vec<u8>) -> Result<Vec<u8>, ColorFeatureError>, Yield: AsyncFnMut()>(
+    gpu: &SnapshotGpu, capture: ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, budget: &MemoryBudget, mut run_job: Run, yield_turn: Yield,
+) -> Result<ExportOutput, ColorFeatureError> {
+    let composition = capture.composition();
+    recipe.validate_for_composition(composition)?;
+    let out_extent = recipe.output_extent(composition.size)?;
+    let metadata = recipe.delivery_metadata_for_artwork(&capture.artwork)?;
+    let scene = layer_render_wgpu::snapshot::scene_from_capture(capture).map_err(|e| e.to_string())?;
+    let plan = crate::svg_export::plan_svg(scene.view(), out_extent, metadata.resolution, &recipe);
+    let (embed_recipe, embed_metadata) = (crate::svg_export::embedded_png_recipe(), crate::svg_export::embedded_png_metadata());
+    let (bytes, reservations) = crate::svg_export::emit_plan_async(&plan, &scene, &control, budget, async |picture| {
+        crate::svg_export::check_cancelled(&control)?;
+        let scoped_scene = crate::svg_export::scoped_picture_scene(&scene, picture.neutralize)?;
+        let mut scoped = gpu.capture_scene_async(scoped_scene, SceneScope::Members(picture.members.clone().into()), control.clone()).await.map_err(|e| e.to_string())?;
+        crate::svg_export::configure_picture_renderer(&mut scoped, out_extent, embed_metadata.clone())?;
+        let mut req = ExportRequest::new(budget.clone());
+        raster_request(&mut scoped, &embed_recipe, &mut req, true).await?;
+        let encoded = run_job(req.bytes).await;
+        drop(req.reservations);
+        encoded
+    }, yield_turn).await?;
+    Ok(ExportOutput { bytes, reservations })
+}
+
+async fn raster_request(renderer: &mut SnapshotRenderer, recipe: &ExportRecipe, request: &mut ExportRequest, svg_embed: bool) -> Result<(), ColorFeatureError> {
     let mut unread = Bands::default();
     let source = renderer.output_with(&mut unread);
     let exact = matches!(recipe.format, ExportFormat::Png | ExportFormat::Tiff | ExportFormat::Webp)
@@ -166,6 +216,7 @@ async fn raster_request(renderer: &mut SnapshotRenderer, recipe: &ExportRecipe, 
             interpretation: image.interpretation.clone(),
             tiles: image.tiles.iter().map(|(coordinate, tile)| (*coordinate, tile.resource_id(), tile.descriptor)).collect(),
         }),
+        svg_embed,
     };
     request.json(&(recipe, Header::Raster(Box::new(header))))?;
     let guide = match identity {
@@ -332,6 +383,14 @@ fn raster_job(raster: Raster, recipe: &ExportRecipe, input: &mut Input<'_>, outp
         control: CaptureControl::default(),
         pixels: &mut pixels,
     };
+    if raster.svg_embed {
+        let mut png = Vec::new();
+        if source.write_visible_png(&mut png, &recipe.interpretation(), recipe.encoding, recipe.background.matte())? {
+            let encoded = crate::base64::encode(&png);
+            output.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     write_output(&mut source, output, recipe).map(drop).map_err(|e| e.diagnostic())
 }
 
@@ -482,5 +541,352 @@ mod tests {
         let renderer = rasterizer.snapshot_gpu().capture(photo.capture_artwork(Default::default()), Default::default()).unwrap();
         assert!(renderer.identity_source().is_some(), "an untouched photo is copied exactly");
         assert_worker_matches_native(&photo, &[png, psd]);
+    }
+
+    fn svg_base_recipe() -> ExportRecipe {
+        ExportRecipe::web_share().draft_canonical(layer_ui::ExportDraftAction::Format(ExportFormat::Svg)).recipe
+    }
+
+    fn vector_rect(size: [f64; 2], color: [f32; 4], stroke_profile: bool) -> layer_core::authored::vector::VectorObject {
+        use layer_core::authored::vector::{Fill, ItemId, LiveShape, Paint, PaintEntry, PathItem, Record, ShapeKind, Stroke, Style, VectorObject, WidthKnot, WidthProfile};
+        let shape = LiveShape { kind: ShapeKind::Rectangle { radii: [2.; 4] }, center: [size[0] / 2., size[1] / 2.], size, rotation: 0. };
+        let mut entries = vec![PaintEntry::Fill(Fill {
+            paint: Paint::color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, color).unwrap()),
+            unknown: None,
+        })];
+        if stroke_profile {
+            let mut stroke = Stroke::new(Paint::color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.2, 0.3, 1.]).unwrap()), 4.);
+            stroke.profile = Some(Arc::new(WidthProfile::new(vec![
+                WidthKnot::new(0, 0., 0.3, 0.3),
+                WidthKnot::new(0, 0.5, 1., 1.),
+                WidthKnot::new(0, 1., 0.3, 0.3),
+            ]).unwrap()));
+            entries.push(PaintEntry::Stroke(stroke));
+        }
+        VectorObject::from_records(vec![Record::Path(PathItem::new(ItemId(1), Arc::new(shape.geometry().unwrap()), Arc::new(Style::new(entries))))])
+    }
+
+    fn add_paint_layer(doc: &mut layer_core::Document, name: &str, extent: [u32; 2], rgba: [u8; 4]) -> layer_core::authored::OccurrenceHandle {
+        let interp = SourceInterpretation {
+            channels: layer_core::color::source::SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::U8,
+            profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
+            profile_assumed: false,
+        };
+        let mut builder = layer_core::color::source::SourceBuilder::new(extent, interp, 1 << 20).unwrap();
+        let row: Vec<u8> = (0..extent[0]).flat_map(|_| rgba).collect();
+        for _ in 0..extent[1] { builder.push_row(&row).unwrap(); }
+        let paint = layer_core::authored::PaintSource {
+            domain: extent,
+            raster: Default::default(),
+            base: Some(layer_core::authored::PaintBase::new(layer_core::authored::Image::new(Arc::new(builder.finish().unwrap())))),
+            operations: Default::default(),
+        };
+        let ph = doc.artwork.paint.insert(PortableId::random(), paint).unwrap();
+        let occ = doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(ph), name)).unwrap();
+        let root = doc.artwork.compositions.get(doc.artwork.root).unwrap().result;
+        doc.artwork.stacks.get_mut(root).unwrap().entries.insert(0, occ);
+        occ
+    }
+
+    fn assert_svg_worker_matches_native(document: &layer_core::Document, recipes: &[ExportRecipe], expect_jobs: Option<usize>) {
+        let rasterizer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let gpu = rasterizer.snapshot_gpu();
+        let budget = MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(256 << 20), ..Default::default() });
+        for recipe in recipes {
+            let capture = document.capture_artwork(Default::default());
+            let (native, _) = crate::export::write_capture_to_bytes(&gpu, capture.clone(), recipe, Default::default()).unwrap();
+            let control = CaptureControl::with_allocation_tracking();
+            let mut jobs = 0usize;
+            let before_headroom = budget.import_headroom_bytes();
+            let output = pollster::block_on(export_svg_with_budget(
+                &gpu,
+                capture,
+                recipe.clone(),
+                control.clone(),
+                &budget,
+                |bytes| {
+                    jobs += 1;
+                    async move { job(bytes).map_err(ColorFeatureError::from) }
+                },
+                || std::future::ready(()),
+            ))
+            .unwrap();
+            assert!(output.bytes == native, "browser SVG diverged from native for {:?}", recipe);
+            let reserved: u64 = output.reservations.iter().map(MemoryReservation::reserved_bytes).sum();
+            assert!(reserved >= output.bytes.len() as u64, "finished SVG bytes must stay reserved ({reserved} < {})", output.bytes.len());
+            if let Some(expected) = expect_jobs {
+                assert_eq!(jobs, expected, "unexpected worker job count");
+                if expected == 0 {
+                    assert_eq!(control.allocation_peaks().unwrap().allocated_bytes, 0, "shapes-only SVG must not touch GPU");
+                }
+            }
+            drop(output);
+            assert_eq!(budget.import_headroom_bytes(), before_headroom, "all SVG reservations must release on drop");
+        }
+    }
+
+    #[test]
+    fn gpu_worker_svg_matches_native_export() {
+        let base = svg_base_recipe();
+
+        let mut shapes_only = layer_core::Document::new(PortableId::random(), 32, 24, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        crate::test_support::composition_mut(&mut shapes_only).blend = layer_core::BlendSpace::Perceptual;
+        let (_, edit) = shapes_only.create_vector_layer_edit("Vector", vector_rect([20., 14.], [0.2, 0.5, 0.8, 1.], true), None, 0).unwrap();
+        shapes_only.apply(edit).unwrap();
+        assert_svg_worker_matches_native(&shapes_only, &[
+            base.clone(),
+            ExportRecipe { background: ExportBackground::White, ..base.clone() },
+            ExportRecipe { background: ExportBackground::Black, ..base.clone() },
+            ExportRecipe { resolution: layer_ui::ExportResolution::Ppi(144), ..base.clone() },
+            ExportRecipe { resolution: layer_ui::ExportResolution::Omit, ..base.clone() },
+            ExportRecipe { size: layer_ui::ExportSize::Fit { bounds: [16, 16], enlarge: false }, ..base.clone() },
+        ], Some(0));
+
+        let mut cm_doc = shapes_only.clone();
+        crate::test_support::composition_mut(&mut cm_doc).resolution = Some(ImageResolution { unit: layer_core::ResolutionUnit::Centimetre, density: [[32, 1], [32, 1]] });
+        assert_svg_worker_matches_native(&cm_doc, std::slice::from_ref(&base), Some(0));
+
+        let mut rich = layered();
+        crate::test_support::composition_mut(&mut rich).blend = layer_core::BlendSpace::Perceptual;
+        let (_, edit) = rich.create_vector_layer_edit("Shape", vector_rect([18., 12.], [0.9, 0.3, 0.1, 0.8], true), None, 0).unwrap();
+        rich.apply(edit).unwrap();
+        let clip_base = add_paint_layer(&mut rich, "ClipBase", [40, 30], [80, 120, 200, 255]);
+        let clip_top = add_paint_layer(&mut rich, "ClipTop", [40, 30], [220, 40, 90, 255]);
+        rich.artwork.occurrences.get_mut(clip_top).unwrap().attachment = layer_core::Attachment::Clip;
+        let _ = clip_base;
+        let trans_paint = add_paint_layer(&mut rich, "TransparentPaint", [40, 30], [0, 0, 0, 0]);
+        let empty_stack = rich.artwork.stacks.insert(PortableId::random(), layer_core::authored::Stack { entries: vec![trans_paint] }).unwrap();
+        let empty_group = rich.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Stack(empty_stack), "EmptyGroup")).unwrap();
+        let root = rich.artwork.compositions.get(rich.artwork.root).unwrap().result;
+        rich.artwork.stacks.get_mut(root).unwrap().entries.retain(|h| *h != trans_paint);
+        rich.artwork.stacks.get_mut(root).unwrap().entries.insert(0, empty_group);
+        let add_glow = add_paint_layer(&mut rich, "AddGlow", [40, 30], [40, 90, 140, 255]);
+        rich.artwork.occurrences.get_mut(add_glow).unwrap().blend = layer_core::LayerBlend::AddGlow;
+        let rich = layer_core::Document::from_artwork(rich.artwork).unwrap();
+        assert_svg_worker_matches_native(&rich, &[
+            base.clone(),
+            ExportRecipe { size: layer_ui::ExportSize::Fit { bounds: [20, 20], enlarge: false }, ..base.clone() },
+        ], None);
+
+        let mut linear = layer_core::Document::new(PortableId::random(), 24, 24, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        crate::test_support::composition_mut(&mut linear).blend = layer_core::BlendSpace::Linear;
+        let top = add_paint_layer(&mut linear, "Top", [24, 24], [180, 90, 40, 255]);
+        linear.artwork.occurrences.get_mut(top).unwrap().blend = layer_core::LayerBlend::Multiply;
+        let linear = layer_core::Document::from_artwork(linear.artwork).unwrap();
+        assert_svg_worker_matches_native(&linear, std::slice::from_ref(&base), None);
+
+        let mut lit_paper = layer_core::Document::new(PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
+        let paper_occ = lit_paper.bottom_paper().unwrap();
+        let paper_eh = lit_paper.scene().effect_handle(paper_occ).unwrap();
+        let app = lit_paper.artwork.effects.get_mut(paper_eh).unwrap();
+        let mut inst = EffectInstance { program: app.program.clone(), values: app.values.clone() };
+        inst.set("texture", EffectValue::Texture(rough)).unwrap();
+        inst.set(layer_core::paper::RELIEF, EffectValue::Number(150.)).unwrap();
+        app.values = inst.values;
+        let (_, edit) = lit_paper.create_vector_layer_edit("Vector", vector_rect([12., 12.], [0.1, 0.7, 0.3, 1.], false), None, 0).unwrap();
+        lit_paper.apply(edit).unwrap();
+        assert_svg_worker_matches_native(&lit_paper, std::slice::from_ref(&base), Some(1));
+
+        let photo = photo();
+        assert_svg_worker_matches_native(&photo, std::slice::from_ref(&base), Some(1));
+
+        let hdr_interp = SourceInterpretation {
+            channels: layer_core::color::source::SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::F32,
+            profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
+            profile_assumed: false,
+        };
+        let mut hdr_builder = layer_core::color::source::SourceBuilder::new([24, 20], hdr_interp, 1 << 20).unwrap();
+        let px: [u8; 16] = [2.5f32, 0.8, 0.2, 1.0].map(f32::to_le_bytes).as_flattened().try_into().unwrap();
+        let row: Vec<u8> = (0..24).flat_map(|_| px).collect();
+        for _ in 0..20 { hdr_builder.push_row(&row).unwrap(); }
+        let hdr = layer_color::photo_project(hdr_builder.finish().unwrap(), Default::default(), "Hdr".into(), layer_core::color::SampleDepth::F16).unwrap();
+        assert_svg_worker_matches_native(&hdr, &[base], Some(1));
+    }
+
+    #[test]
+    fn gpu_worker_svg_cancels_between_pictures() {
+        let mut doc = layer_core::Document::new(PortableId::random(), 24, 24, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        crate::test_support::composition_mut(&mut doc).blend = layer_core::BlendSpace::Perceptual;
+        add_paint_layer(&mut doc, "A", [24, 24], [200, 40, 40, 255]);
+        add_paint_layer(&mut doc, "B", [24, 24], [40, 200, 40, 255]);
+        add_paint_layer(&mut doc, "C", [24, 24], [40, 40, 200, 255]);
+        let doc = layer_core::Document::from_artwork(doc.artwork).unwrap();
+        let rasterizer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let gpu = rasterizer.snapshot_gpu();
+        let budget = MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(64 << 20), ..Default::default() });
+        let before = budget.import_headroom_bytes();
+        let control = CaptureControl::default();
+        let cancel = control.clone();
+        let mut jobs = 0usize;
+        let result = pollster::block_on(export_svg_with_budget(
+            &gpu,
+            doc.capture_artwork(Default::default()),
+            svg_base_recipe(),
+            control,
+            &budget,
+            |bytes| {
+                jobs += 1;
+                let res = job(bytes).map_err(ColorFeatureError::from);
+                cancel.cancel();
+                async move { res }
+            },
+            || std::future::ready(()),
+        ));
+        assert!(result.is_err(), "cancelled SVG export must fail");
+        assert_eq!(jobs, 1, "cancel must stop after the first picture");
+        assert_eq!(budget.import_headroom_bytes(), before, "cancelled export must not leak reservations");
+    }
+
+    #[test]
+    fn gpu_worker_svg_refuses_when_budget_is_too_small() {
+        let mut painted = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        add_paint_layer(&mut painted, "PaintA", [64, 64], [100, 150, 200, 255]);
+        let top = add_paint_layer(&mut painted, "PaintB", [64, 64], [200, 80, 40, 200]);
+        painted.artwork.occurrences.get_mut(top).unwrap().blend = layer_core::LayerBlend::AddGlow;
+        let painted = layer_core::Document::from_artwork(painted.artwork).unwrap();
+        let rasterizer = WgpuRasterizer::new_native_headless(painted.composition().color).unwrap();
+        let gpu = rasterizer.snapshot_gpu();
+        let budget = MemoryBudget::with_facts(Default::default());
+        let _hold = budget.admit_import(budget.import_headroom_bytes() - 4096).unwrap();
+        let before = budget.import_headroom_bytes();
+        let err = pollster::block_on(export_svg_with_budget(
+            &gpu,
+            painted.capture_artwork(Default::default()),
+            svg_base_recipe(),
+            CaptureControl::default(),
+            &budget,
+            |bytes| async move { job(bytes).map_err(ColorFeatureError::from) },
+            || std::future::ready(()),
+        ))
+        .err()
+        .expect("tight budget must refuse painted SVG");
+        assert_eq!(err.diagnostic(), layer_ui::DRAWING_MEMORY_EXCEEDED);
+        assert_eq!(budget.import_headroom_bytes(), before);
+        drop(_hold);
+
+        let mut vec_doc = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        let (_, edit) = vec_doc.create_vector_layer_edit("Vector", vector_rect([40., 40.], [0.3, 0.5, 0.7, 1.], false), None, 0).unwrap();
+        vec_doc.apply(edit).unwrap();
+        let _hold = budget.admit_import(budget.import_headroom_bytes() - 64).unwrap();
+        let before = budget.import_headroom_bytes();
+        let err = pollster::block_on(export_svg_with_budget(
+            &gpu,
+            vec_doc.capture_artwork(Default::default()),
+            svg_base_recipe(),
+            CaptureControl::default(),
+            &budget,
+            |_| async { panic!("vector-only must not call worker") },
+            || std::future::ready(()),
+        ))
+        .err()
+        .expect("micro budget must refuse vector SVG");
+        assert_eq!(err.diagnostic(), layer_ui::DRAWING_MEMORY_EXCEEDED);
+        assert_eq!(budget.import_headroom_bytes(), before);
+        drop(_hold);
+
+        use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+        let mut big_vec = layer_core::Document::new(PortableId::random(), 1000, 1000, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        let anchors: Vec<Anchor> = (0..10_000).map(|i| Anchor::corner([(i % 1000) as f64, (i / 1000) as f64])).collect();
+        let geom = PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap();
+        let stroke = Stroke::new(Paint::color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.2, 0.3, 1.]).unwrap()), 2.);
+        let item = PathItem::new(ItemId(1), Arc::new(geom), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
+        let (_, edit) = big_vec.create_vector_layer_edit("Big", VectorObject::from_records(vec![Record::Path(item)]), None, 0).unwrap();
+        big_vec.apply(edit).unwrap();
+        let _hold = budget.admit_import(budget.import_headroom_bytes() - 8192).unwrap();
+        let before = budget.import_headroom_bytes();
+        let err = pollster::block_on(export_svg_with_budget(
+            &gpu,
+            big_vec.capture_artwork(Default::default()),
+            svg_base_recipe(),
+            CaptureControl::default(),
+            &budget,
+            |_| async { panic!("vector-only must not call worker") },
+            || std::future::ready(()),
+        ))
+        .err()
+        .expect("8 KiB budget must refuse 10k-anchor path before allocation");
+        assert_eq!(err.diagnostic(), layer_ui::DRAWING_MEMORY_EXCEEDED);
+        assert_eq!(budget.import_headroom_bytes(), before);
+    }
+
+    #[test]
+    fn svg_export_async_steps_stay_within_main_thread_budget() {
+        use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+        let mut doc = layer_core::Document::new(PortableId::random(), 1000, 1000, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        let anchors: Vec<Anchor> = (0..100_000).map(|i| Anchor::corner([(i % 1000) as f64, (i / 1000) as f64])).collect();
+        let geom = PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap();
+        let stroke = Stroke::new(Paint::color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.2, 0.3, 1.]).unwrap()), 2.);
+        let item = PathItem::new(ItemId(1), Arc::new(geom), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
+        let (_, edit) = doc.create_vector_layer_edit("BigPath", VectorObject::from_records(vec![Record::Path(item)]), None, 0).unwrap();
+        doc.apply(edit).unwrap();
+
+        let snap = doc.snapshot();
+        let plan = crate::svg_export::plan_svg(snap.view(), [1000, 1000], None, &svg_base_recipe());
+        let budget = MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(512 << 20), ..Default::default() });
+        let mut yields = 0usize;
+        let mut last = web_time::Instant::now();
+        let mut max_step = std::time::Duration::ZERO;
+        let (bytes, _res) = pollster::block_on(crate::svg_export::emit_plan_async(
+            &plan,
+            &snap,
+            &CaptureControl::default(),
+            &budget,
+            |_| async { Ok(Vec::new()) },
+            || {
+                let elapsed = last.elapsed();
+                if elapsed > max_step { max_step = elapsed; }
+                yields += 1;
+                last = web_time::Instant::now();
+                std::future::ready(())
+            },
+        ))
+        .unwrap();
+        let tail = last.elapsed();
+        if tail > max_step { max_step = tail; }
+        eprintln!("100k anchors: {} bytes, {} yields, max_step={:.2}ms", bytes.len(), yields, max_step.as_secs_f64() * 1000.);
+        assert!(yields > 0, "100k anchors must yield");
+        assert!(max_step < std::time::Duration::from_millis(8), "100k anchors step exceeded 8ms: {max_step:?}");
+
+        let mut pic_doc = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Empty".into(), paper: "Paper".into() });
+        for i in 0..10 {
+            add_paint_layer(&mut pic_doc, &format!("P{i}"), [64, 64], [10 + i as u8, 20, 30, 255]);
+        }
+        let pic_doc = layer_core::Document::from_artwork(pic_doc.artwork).unwrap();
+        let pic_snap = pic_doc.snapshot();
+        let pic_plan = crate::svg_export::plan_svg(pic_snap.view(), [64, 64], None, &svg_base_recipe());
+        let mut worker_replies: std::collections::VecDeque<Vec<u8>> = (0..10).map(|_| vec![b'A'; 4 * 1024 * 1024]).collect();
+        let pic_yields = std::cell::Cell::new(0usize);
+        let pic_last = std::cell::Cell::new(web_time::Instant::now());
+        let pic_max = std::cell::Cell::new(std::time::Duration::ZERO);
+        let record_step = || {
+            let elapsed = pic_last.get().elapsed();
+            if elapsed > pic_max.get() { pic_max.set(elapsed); }
+        };
+        let (pic_bytes, _pic_res) = pollster::block_on(crate::svg_export::emit_plan_async(
+            &pic_plan,
+            &pic_snap,
+            &CaptureControl::default(),
+            &budget,
+            async |_| {
+                record_step();
+                let reply = worker_replies.pop_front().unwrap();
+                pic_last.set(web_time::Instant::now());
+                Ok(reply)
+            },
+            || {
+                record_step();
+                pic_yields.set(pic_yields.get() + 1);
+                pic_last.set(web_time::Instant::now());
+                std::future::ready(())
+            },
+        ))
+        .unwrap();
+        record_step();
+        eprintln!("30MB pictures (40MB base64): {} bytes, {} yields, max_step={:.2}ms", pic_bytes.len(), pic_yields.get(), pic_max.get().as_secs_f64() * 1000.);
+        assert!(pic_bytes.len() > 40 * 1024 * 1024);
+        assert!(pic_max.get() < std::time::Duration::from_millis(8), "30MB pictures step exceeded 8ms: {:?}", pic_max.get());
     }
 }

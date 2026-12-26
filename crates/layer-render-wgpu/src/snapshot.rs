@@ -171,13 +171,7 @@ impl SnapshotGpu {
     /// Run on the file/inspection worker. Cloned handles keep the device alive
     /// through this job even if its canvas closes; loss still fails the job.
     pub fn capture(&self, capture: ArtworkCapture, control: CaptureControl) -> Result<SnapshotRenderer, GpuRasterError> {
-        let index = Arc::new(SceneIndex::build(&capture.artwork).map_err(GpuRasterError::Color)?);
-        let context = capture.artwork.outputs.get(capture.artwork.default_output).ok_or(GpuRasterError::InvalidExtent)?.context.clone();
-        let mut scene = SceneSnapshot::new((*capture.artwork).clone(), index, capture.checkpoint.owner,
-            capture.checkpoint.artwork_generation, context);
-        scene.memory = capture.memory().cloned();
-        let scene = Arc::new(scene);
-        SnapshotRenderer::construct(scene, SceneScope::All, control, self)
+        SnapshotRenderer::construct(scene_from_capture(capture)?, SceneScope::All, control, self)
     }
     pub fn scoped_transfer_artwork(scene:&SceneSnapshot,additional:&[SourceTarget])->layer_core::Artwork {
         let mut required=capture_targets(scene.view(),&scene.scope);
@@ -187,6 +181,20 @@ impl SnapshotGpu {
     pub fn capture_scene(&self, scene: Arc<SceneSnapshot>, scope: SceneScope, control: CaptureControl) -> Result<SnapshotRenderer, GpuRasterError> {
         SnapshotRenderer::construct(scene, scope, control, self)
     }
+    pub async fn capture_scene_async(&self, scene: Arc<SceneSnapshot>, scope: SceneScope, control: CaptureControl) -> Result<SnapshotRenderer, GpuRasterError> {
+        SnapshotRenderer::construct_async(scene, scope, control, self).await
+    }
+}
+
+pub fn scene_from_capture(capture: ArtworkCapture) -> Result<Arc<SceneSnapshot>, GpuRasterError> {
+    let index = Arc::new(SceneIndex::build(&capture.artwork).map_err(GpuRasterError::Color)?);
+    let context = capture.artwork.outputs.get(capture.artwork.default_output).ok_or(GpuRasterError::InvalidExtent)?.context.clone();
+    let mut scene = SceneSnapshot::new((*capture.artwork).clone(), index, capture.checkpoint.owner,
+        capture.checkpoint.artwork_generation, context);
+    scene.memory = capture.memory().cloned();
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+    let scene = Arc::new(scene);
+    Ok(scene)
 }
 
 pub(super) fn capture_targets(scene: SceneView<'_>, scope: &SceneScope) -> Vec<SourceTarget> {

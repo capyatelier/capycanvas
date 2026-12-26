@@ -60,6 +60,7 @@ at 50% zoom, opens on it and applies a flip;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
 closes it with Escape, a press on its owner and a press outside, and checks that
 the UI presents each change;
+`node apps/layer-web-gpu/smoke/svg-export-smoke.mjs` (`--site=DIR` reuses a built site) draws a stroke, exports SVG through File → Export… and checks the saved SVG markup, embedded PNG and `capy-export` worker;
 `node apps/layer-web-gpu/smoke/pen-cursor-smoke.mjs` checks that a pen shows the same arrow over the header that the mouse does;
 `node apps/layer-web-gpu/smoke/modifier-hold-smoke.mjs` checks with other and Apple keyboards that holding Alt samples colour and Alt+Space zooms out until released;
 `node apps/layer-web-gpu/smoke/language-smoke.mjs` (`--site=DIR` reuses a built site) checks that the Language menu draws each endonym from the bundled fonts and that choosing Japanese, Thai and English relabels the UI without a reload;

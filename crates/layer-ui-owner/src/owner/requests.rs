@@ -1,6 +1,6 @@
 use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg};
-use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle, WorkerLane};
+use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle, TurnYielder, WorkerLane};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
@@ -92,6 +92,7 @@ struct StagedExport {
     psd_report: Option<layer_psd::ExportReport>,
     remember: Option<(ExportPresets, ExportPresets)>,
     presets: Option<ExportPresetStore>,
+    reservations: Vec<layer_core::MemoryReservation>,
 }
 
 async fn admit_brush_assets(services: &dyn HostServices, pictures: &BTreeMap<String, Vec<u8>>, loc: &Localizer) -> Result<(), String> {
@@ -356,27 +357,41 @@ fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, _worker: Option<WorkerLane>,
-) -> Result<Vec<u8>, ColorFeatureError> {
-    layer_host::delivery::deliver_bytes(gpu, capture, recipe, control).await.map(|(bytes, _)| bytes)
+async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, _worker: Option<WorkerLane>, _yielder: TurnYielder,
+) -> Result<layer_host::export_worker::ExportOutput, ColorFeatureError> {
+    let (bytes, _) = layer_host::delivery::deliver_bytes(gpu, capture, recipe, control).await?;
+    Ok(layer_host::export_worker::ExportOutput { bytes, reservations: Vec::new() })
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, worker: Option<WorkerLane>,
-) -> Result<Vec<u8>, ColorFeatureError> {
+async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, worker: Option<WorkerLane>, yielder: TurnYielder,
+) -> Result<layer_host::export_worker::ExportOutput, ColorFeatureError> {
+    if recipe.format == ExportFormat::Svg {
+        return layer_host::export_worker::export_svg(&gpu, capture, recipe, control, move |bytes| {
+            let worker = worker.clone();
+            async move {
+                let worker = worker.ok_or("The export worker did not start")?;
+                match worker.call(layer_host::export_worker::job, bytes).await {
+                    Outcome::Done(bytes) => Ok(bytes),
+                    Outcome::Cancelled => Err("Snapshot capture cancelled".into()),
+                    Outcome::Failed(error) => Err(error.into()),
+                }
+            }
+        }, move || yielder.yield_turn()).await;
+    }
     let worker = worker.ok_or("The export worker did not start")?;
-    let layer_host::export_worker::ExportRequest { bytes, reservations } = layer_host::export_worker::request(gpu, capture, recipe, control).await?;
+    let layer_host::export_worker::ExportRequest { bytes, reservations, .. } = layer_host::export_worker::request(gpu, capture, recipe, control).await?;
     let outcome = worker.call(layer_host::export_worker::job, bytes).await;
     drop(reservations);
     match outcome {
-        Outcome::Done(bytes) => Ok(bytes),
+        Outcome::Done(bytes) => layer_host::export_worker::ExportOutput::admit(bytes),
         Outcome::Cancelled => Err("Snapshot capture cancelled".into()),
         Outcome::Failed(error) => Err(error.into()),
     }
 }
 
 async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
-    worker: Option<WorkerLane>,
+    (worker, yielder): (Option<WorkerLane>, TurnYielder),
 ) -> ResultKind {
     let ExportOrder { mut source, context, recipe, remember, .. } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
@@ -393,9 +408,14 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
                     .map_err(|reason| reason.message(&localization))
             }
             SaveTarget::Handle(file) => {
-                match export_bytes(gpu, source.capture, recipe, control.clone(), worker).await {
+                match export_bytes(gpu, source.capture, recipe, control.clone(), worker, yielder).await {
                     Ok(_) if control.is_cancelled() => Err(cancel),
-                    Ok(bytes) => file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string()),
+                    Ok(output) => {
+                        let layer_host::export_worker::ExportOutput { bytes, reservations } = output;
+                        let written = file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string());
+                        drop(reservations);
+                        written
+                    }
                     Err(reason) => Err(reason.message(&localization)),
                 }
             }
@@ -529,8 +549,8 @@ pub(super) struct HostRequests {
     previews: JobLane,
     lane_work: std::sync::Weak<()>,
     psd_worker: Option<WorkerLane>,
-    psd_worker_job: std::cell::Cell<Option<RequestId>>,
     export_worker: Option<WorkerLane>,
+    worker_jobs: HashMap<RequestId, WorkerLane>,
     owner: OwnerSender,
     comp: CompSender,
     services: Arc<dyn HostServices>,
@@ -589,8 +609,8 @@ impl HostRequests {
         platform: Arc<dyn PlatformServices>, memory_budget: layer_core::MemoryBudget) -> Result<Self, String> {
         let lane_work = Arc::new(());
         let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
-        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None),
-            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, owner, comp, services, platform, memory_budget,
+        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(),
+            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, worker_jobs: HashMap::new(), owner, comp, services, platform, memory_budget,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new() })
     }
@@ -709,9 +729,7 @@ impl HostRequests {
     }
 
     fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
-        if self.psd_worker_job.get() == Some(*id) {
-            self.psd_worker_job.set(None);
-        }
+        self.worker_jobs.remove(id);
         self.progress.remove(id);
         self.running.remove(id)
     }
@@ -745,8 +763,8 @@ impl HostRequests {
         let (owner, services) = (self.owner.clone(), self.services.clone());
         let control = match &origin {
             OpenOrigin::Request(batch) => {
-                if cfg!(target_arch = "wasm32") && self.psd_worker.is_some() {
-                    self.psd_worker_job.set(Some(batch.id));
+                if cfg!(target_arch = "wasm32") && let Some(lane) = &self.psd_worker {
+                    self.worker_jobs.insert(batch.id, lane.clone());
                 }
                 self.running.get(&batch.id).cloned().unwrap_or_default()
             }
@@ -884,8 +902,8 @@ impl HostRequests {
                     let lane = self.psd_worker.clone();
                     let yielder = self.worker.turn_yielder();
                     let localization = session.localization().clone();
-                    if lane.is_some() {
-                        self.psd_worker_job.set(Some(id));
+                    if let Some(lane) = &lane {
+                        self.worker_jobs.insert(id, lane.clone());
                     }
                     self.submit_async(id, move || async move {
                         let images = match images.interpret(profile, job.is_cancelled()) {
@@ -1229,11 +1247,14 @@ impl HostRequests {
         let ExportOrder { mut source, context, recipe, remember, psd_report } = self.exports.remove(&id).ok_or("Export was not prepared")?;
         let gpu = session.engine().backend().snapshot_gpu()?;
         let presets = self.services.export_presets()?;
-        let (localization, worker) = (session.localization().clone(), self.export_worker.clone());
+        let (localization, worker, yielder) = (session.localization().clone(), self.export_worker.clone(), self.worker.turn_yielder());
+        if let Some(lane) = &worker {
+            self.worker_jobs.insert(id, lane.clone());
+        }
         self.stage(id, session, chooser, move |job| async move {
             if let Some(context) = context { context.install(&mut source.capture).await?; }
-            let bytes = export_bytes(gpu, source.capture, recipe.clone(), job, worker).await.map_err(|reason| reason.message(&localization))?;
-            Ok((bytes, StagedOutput::Export(Box::new(StagedExport { recipe, psd_report, remember, presets }))))
+            let output = export_bytes(gpu, source.capture, recipe.clone(), job, worker, yielder).await.map_err(|reason| reason.message(&localization))?;
+            Ok((output.bytes, StagedOutput::Export(Box::new(StagedExport { recipe, psd_report, remember, presets, reservations: output.reservations }))))
         });
         Ok(())
     }
@@ -1264,11 +1285,12 @@ impl HostRequests {
                 });
             }
             StagedOutput::Export(export) => {
-                let StagedExport { recipe, psd_report, remember, presets } = *export;
+                let StagedExport { recipe, psd_report, remember, presets, reservations } = *export;
                 admit_export(session, id.request, &recipe, psd_report.as_ref(), &destination)?;
                 self.running.insert(id, CaptureControl::default());
                 self.submit_async(id, move || async move {
                     let written = file.commit_bytes(bytes).await.map(|()| None).map_err(String::from);
+                    drop(reservations);
                     let remembered = remember_presets(&written, remember, presets).await;
                     ResultKind::Exported(written, remembered)
                 });
@@ -1375,7 +1397,11 @@ impl HostRequests {
         self.running.insert(id, job.clone());
         self.track(id, session);
         let worker = self.export_worker.clone();
-        self.submit_async(id, move || write_export(gpu, order, destination.target, job, presets, localization, worker));
+        let yielder = self.worker.turn_yielder();
+        if let Some(lane) = &worker {
+            self.worker_jobs.insert(id, lane.clone());
+        }
+        self.submit_async(id, move || write_export(gpu, order, destination.target, job, presets, localization, (worker, yielder)));
         Ok(())
     }
 
@@ -1663,16 +1689,16 @@ impl HostRequests {
         Ok(0)
     }
 
-    pub(super) fn cancel(&self, job: u64) -> bool {
-        let Some((id, _)) = self.progress.iter().find(|(_, progress)| progress.job == job) else {
+    pub(super) fn cancel(&mut self, job: u64) -> bool {
+        let Some(id) = self.progress.iter().find(|(_, progress)| progress.job == job).map(|(&id, _)| id) else {
             return false;
         };
-        let Some(control) = self.running.get(id) else {
+        let Some(control) = self.running.get(&id) else {
             return false;
         };
         control.cancel();
-        if self.psd_worker_job.get() == Some(*id)
-            && let Some(lane) = &self.psd_worker
+        if let Some(lane) = self.worker_jobs.remove(&id)
+            && !self.worker_jobs.values().any(|other| Arc::ptr_eq(other, &lane))
         {
             lane.cancel();
         }
@@ -3313,5 +3339,34 @@ mod tests {
         }
         assert_eq!(copy.layers(), layers);
         assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn cancelling_one_request_on_a_shared_worker_lane_leaves_other_requests_running() {
+        struct CountingLane(Arc<std::sync::atomic::AtomicUsize>);
+        impl ctk_runtime::platform::WorkerRunner for CountingLane {
+            fn submit(&self, _: ctk_runtime::platform::WorkerJob, _: Vec<u8>, _: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {}
+            fn cancel(&self) { self.0.fetch_add(1, Ordering::Relaxed); }
+        }
+        let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lane: WorkerLane = Arc::new(CountingLane(Arc::clone(&cancels)));
+        let dir = std::env::temp_dir().join(format!("capy-cancel-lane-{}", layer_core::PortableId::random()));
+        let mut owner = Fixture::released(Platform::Mac, layer_host::StorageRoots::within(&dir));
+        let requests = &mut owner.app_mut().rt.requests;
+        let (a, b) = (RequestId { tab: 1, drawing: 1, request: 1 }, RequestId { tab: 1, drawing: 1, request: 2 });
+        let (ca, cb) = (CaptureControl::default(), CaptureControl::default());
+        for (id, job, ctrl) in [(a, 10, &ca), (b, 11, &cb)] {
+            requests.running.insert(id, ctrl.clone());
+            requests.progress.insert(id, Arc::new(RequestProgress { job, title: "Export".into(), cancellable: true }));
+            requests.worker_jobs.insert(id, Arc::clone(&lane));
+        }
+        assert!(requests.cancel(10));
+        assert!(ca.is_cancelled());
+        assert!(!cb.is_cancelled());
+        assert_eq!(cancels.load(Ordering::Relaxed), 0);
+        assert!(requests.cancel(11));
+        assert!(cb.is_cancelled());
+        assert_eq!(cancels.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
