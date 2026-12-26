@@ -544,7 +544,6 @@ pub struct PointerHoverSample {
 pub struct ShellOwned {
     hover: Mutex<Option<PointerHoverSample>>,
     next_input_seq: AtomicU64,
-    pen_recent_until_ns: AtomicU64,
     lifecycle: AtomicU8,
     pub layout: ArcSwap<ShellLayout>,
     pub background: BackgroundFlush,
@@ -574,12 +573,6 @@ impl ShellOwned {
 
     pub(crate) fn alloc_input_seq(&self) -> u64 {
         self.next_input_seq.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub fn set_pen_recent_until(&self, until_ns: u64) { self.pen_recent_until_ns.store(until_ns, Ordering::Release); }
-    pub fn pen_recent_at(&self, now_ns: u64) -> bool {
-        let until = self.pen_recent_until_ns.load(Ordering::Acquire);
-        until == u64::MAX || now_ns < until
     }
 }
 
@@ -912,7 +905,6 @@ impl RuntimeCore {
             shell: ShellOwned {
                 hover: Mutex::new(None),
                 next_input_seq: AtomicU64::new(1),
-                pen_recent_until_ns: AtomicU64::new(0),
                 lifecycle: AtomicU8::new(Lifecycle::Active as u8),
                 layout: ArcSwap::from_pointee(ShellLayout::default()),
                 background: BackgroundFlush::default(),

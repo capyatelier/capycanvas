@@ -59,7 +59,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && (self.eyedropper.picking.previous.is_none() || (calibration
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing())
-                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.gestures_only || self.touch.contacts.active() || !self.object_touch_hit(position));
+                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.navigation_only || self.touch.contacts.active() || !self.object_touch_hit(position));
                 if phase == ContactPhase::Down && eligible && self.eyedropper.picking.previous.is_none() {
                     if !self.touch.contacts.active() {
                         self.capture_gesture_camera(!indirect);
@@ -83,7 +83,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn perform_touch_gesture(&mut self, gesture: TouchGesture, time_ns: u64, reply: &mut InputReply) -> Result<(), String> {
-        let palm_guarded = self.touch.down_pen_recent || self.touch.current_pen_recent;
         let action = match gesture {
             TouchGesture::Drag(_) | TouchGesture::Transform => return Ok(()),
             TouchGesture::Scrub => UiAction::Invoke { command: CommandId::ClearLayer },
@@ -99,7 +98,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::Invoke { command }
             }
             TouchGesture::Tap(1) => {
-                if palm_guarded || self.finger_drawing() || !self.brush_settings.as_ref().is_some_and(|s| s.anchored && s.page == LibraryPage::Brush) {
+                if self.finger_drawing() || !self.brush_settings.as_ref().is_some_and(|s| s.anchored && s.page == LibraryPage::Brush) {
                     return Ok(());
                 }
                 UiAction::Customize { action: CustomizationAction::CloseExpanded }
@@ -111,9 +110,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 *action
             }
         };
-        if palm_guarded && self.action_is_palm_guarded(&action) {
-            return Ok(());
-        }
         reply.handled = true;
         if let Some(snapshot) = self.interaction.gesture_camera.take()
             && let Some(change) = self.restore_gesture_camera(snapshot)
@@ -121,10 +117,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(change);
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
-            let prev = std::mem::replace(&mut self.palm_guarded_dispatch, palm_guarded);
-            let change = self.dispatch(action);
-            self.palm_guarded_dispatch = prev;
-            reply.change = reply.change.merged(change?);
+            reply.change = reply.change.merged(self.dispatch(action)?);
         }
         if matches!(gesture, TouchGesture::Tap(_)) {
             for (id, position) in self.live_touch_contacts() {
@@ -136,7 +129,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {
-        if self.touch.gestures_only || self.touch.contacts.scope() != 0 || self.mode_open() { return None; }
+        if self.touch.navigation_only || self.touch.contacts.scope() != 0 || self.mode_open() { return None; }
         self.touch.contacts.single_hold_contact()
     }
 

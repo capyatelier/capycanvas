@@ -324,10 +324,10 @@ Default policy rules (`PalmPolicy::PenAware`):
   dismiss a popup, or hold a canvas operation open. Canvas navigation is
   undone when every contact that made it ended in a rollback cancel; contacts
   outside the zone cancelled by the pen landing keep their movement.
-- **Palm during pen**: Touch contacts that arrive while Pen is down or actively
-  hovering are suppressed until they lift; they cannot capture UI, clear Pen
-  hover, close tooltips, dismiss open popups or drawers, or start a canvas
-  gesture or stroke.
+- **Palm during pen**: Touch contacts that arrive while Pen is down, or inside
+  the palm zone while it hovers, are suppressed until they lift; they cannot
+  capture UI, clear Pen hover, close tooltips, dismiss open popups or drawers,
+  or start a canvas gesture or stroke.
 - **Touch when no pen is active**: Single-finger UI taps/scrolls/drags and
   multi-finger canvas gestures (pan/pinch/rotate, two-finger Undo, three-finger
   Redo/Scrub) continue to work normally when no Pen is down or hovering, both
@@ -358,7 +358,7 @@ Default policy rules (`PalmPolicy::PenAware`):
 | 13 | Touch Down on canvas -> Pen stroke -> Pen Up -> Pen tap `Paint` | Touch: canvas; Pen: canvas then `Paint` | Idle -> Stroke -> Committing | Before & across pen | Pen stroke, then <= slop tap | Stroke commits, then `Paint` activates and switches | Resting canvas touch stays suppressed until lift | Pen (canvas, then UI) | Held during stroke; Committing -> Idle after Up |
 | 14 | Pen Down -> Touch Down/Move -> Pen Up | Pen: button/tab; Touch: any UI/canvas/nothing | Idle | During pen tap | Pen <= slop | Pen button/tab on Pen Up | Arriving touch suppressed (no capture, hover clear, or dismissal) | Pen keeps capture | No |
 | 15 | Pen Down -> Touch Down/Move -> Pen Move -> Pen Up | Pen: slider or drag source; Touch: any | Drag in progress | During pen drag | Pen > slop | Pen drag completes cleanly | Arriving touch suppressed | Pen keeps capture | No |
-| 16 | Pen Hover -> Touch Down -> Pen Down -> Pen Up | Pen: popup item or button; Touch: outside popup | Popup open | During pen hover | Pen <= slop | Popup item activates on Pen Up (drags scroll tall menus) | Touch suppressed while Pen hovers (popup stays open) | Pen owns hover then popup | No |
+| 16 | Pen Hover -> Touch Down -> Pen Down -> Pen Up | Pen: popup item or button; Touch: outside popup, in the palm zone | Popup open | During pen hover | Pen <= slop | Popup item activates on Pen Up (drags scroll tall menus) | Touch in the palm zone suppressed while Pen hovers (popup stays open) | Pen owns hover then popup | No |
 | 17 | Pen stroke on canvas -> Touch Down/Move -> Pen Up -> Touch Up | Pen: canvas; Touch: canvas or UI | Stroke in progress | During pen stroke | Pen stroke | Stroke completes and commits; UI untouched | Arriving touch suppressed on both canvas and UI | Pen owns canvas stroke | Yes (`ContactHeld`) -> `Committing` -> `Idle` |
 | 18 | Touch Down -> Pen Down -> Touch Up -> Pen Up | Touch: UI or canvas; Pen: button/tab or slider | Idle | Lifted mid-tap | Pen <= slop (or drag) | Pen button/tab activates (or slider finishes) on Pen Up | Only Touch lane ends; Pen capture, pressed target, slop, and hit layout preserved | Pen retains capture across Touch Up | No |
 | 19 | Touch × 2 Down -> Pen Down -> Touch Up × 2 -> Pen Up | Touch: canvas/UI; Pen: button/tab | Idle | Before pen, lifted mid-tap | Pen <= slop | Pen button/tab activates on Pen Up | Touch chord cancelled on Pen Down; lifts ignored | Pen retains capture | No |

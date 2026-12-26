@@ -253,7 +253,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             workspace_drag_tabs:_,workspace_model_revision:_,workspace_content_revision:_,workspace_history:_,
             workspace_transition:_,workspace_access:_,workspace_preview:_,managed_workspace:_,interaction:_,
             cursor:_,next_request:_,layer_interaction:_,layer_preview_revisions:_,effect_catalog:_,
-            tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,color_editor:_,palette_prompt:_,paper_picker:_,new_drawing_order:_,canvas_transition:_,profiles:_,brush_op_queue:_,controls:_,last_phone_sheet_sig:_,last_phone_menu_sig:_,pending_brush_export:_,edit_last_stroke:_,drawer_pickers:_,straight_line:_,palm_guarded_dispatch:_}=self;
+            tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,color_editor:_,palette_prompt:_,paper_picker:_,new_drawing_order:_,canvas_transition:_,profiles:_,brush_op_queue:_,controls:_,last_phone_sheet_sig:_,last_phone_menu_sig:_,pending_brush_export:_,edit_last_stroke:_,drawer_pickers:_,straight_line:_}=self;
         self.require_session_capture()?;
         match self.wet_waits.closing.map(|capture|engine.wet_capture(capture)) {
             Some(None)=>return Err(super::document_files::FileFailure::CanvasOperation.message(self.localization())),

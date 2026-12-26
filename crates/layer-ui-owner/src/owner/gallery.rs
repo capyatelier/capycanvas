@@ -2147,7 +2147,6 @@ impl OwnerRuntime {
                     UiAction::Invoke { command: CommandId::NewDocument },
                     seq,
                     now_ns,
-                    false,
                 );
                 self.flush_batch_snapshot();
             }
@@ -4478,7 +4477,6 @@ impl OwnerRuntime {
             UiAction::SetGalleryAddedFolders { folders: folders.clone() },
             seq,
             now_ns,
-            false,
         );
         self.spawn_apply_added_folders(folders);
     }
@@ -5515,7 +5513,6 @@ impl OwnerRuntime {
                             UiAction::SetGalleryAddedFolders { folders: saved },
                             seq,
                             now_ns,
-                            false,
                         );
                     }
                 }
@@ -19284,7 +19281,6 @@ mod tests {
                 position_physical: pos,
                 time: InputTimestamp::same(ns),
                 route: ContactRoute::Direct,
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             }]));
@@ -19365,7 +19361,6 @@ mod tests {
                 position_physical: pos,
                 time: InputTimestamp::same(ns),
                 route: ContactRoute::Direct,
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             }]));
@@ -19435,7 +19430,6 @@ mod tests {
                     position_physical: [600.0, 400.0],
                     time: InputTimestamp::same(ns),
                     route: ContactRoute::Direct,
-                    gestures_only: false,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
                 }]));
@@ -19689,7 +19683,7 @@ mod tests {
                     if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                         let seq = host.next_action_seq();
                         host.bind_gallery_dispatch_seq(&action, seq);
-                        owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                        owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
                         sent = true;
                     }
                 }
@@ -20203,7 +20197,6 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
-            palm_guarded: false,
         });
         assert!(settle_until(&mut owner, |o| {
             o.runtime().gallery.state.screen == ScreenMode::Canvas
@@ -20231,7 +20224,7 @@ mod tests {
         for op in down.ops {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         now_ns += 16_000_000;
@@ -20239,7 +20232,7 @@ mod tests {
         for op in up.ops {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
@@ -20674,7 +20667,6 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
-            palm_guarded: false,
         });
         assert!(settle_until(&mut owner, |o| {
             o.runtime().gallery.state.screen == ScreenMode::Canvas
@@ -20700,7 +20692,7 @@ mod tests {
         for op in down.ops {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         now_ns += 16_000_000;
@@ -20708,7 +20700,7 @@ mod tests {
         for op in up.ops {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
@@ -20776,7 +20768,6 @@ mod tests {
                 action,
                 seq,
                 accepted_ns: now_ns,
-                palm_guarded: false,
             });
         };
         let vp = [1280.0_f32, 800.0_f32];
@@ -21455,7 +21446,7 @@ mod tests {
         for op in d2.ops.into_iter().chain(u2.ops) {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         assert!(settle_until(&mut owner, |o| {
@@ -21865,7 +21856,7 @@ mod tests {
             for op in ops {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
                     sent = true;
                 }
             }
@@ -22002,7 +21993,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
                     dispatched_seq = Some(seq);
                 }
             }
@@ -22126,7 +22117,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
                 }
             }
         };
@@ -22306,7 +22297,7 @@ mod tests {
 
         backend.set_hold_reads(true);
         for (action, seq, at) in queued {
-            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
         }
         assert!(settle_until(&mut owner, |o| {
             o.runtime().snapshot.acked_action_seq >= open_seq
@@ -22441,7 +22432,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
                     sent = true;
                 }
             }
@@ -22586,7 +22577,6 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
-            palm_guarded: false,
         });
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().snapshot.acked_action_seq >= return_seq));
         let _ = owner.ui_messages();
@@ -22606,7 +22596,7 @@ mod tests {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
                     tap_seq = seq;
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
                 }
             }
         }
@@ -22706,7 +22696,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
                 }
             }
         }
@@ -22890,7 +22880,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
                 }
             }
         }
@@ -23365,7 +23355,7 @@ mod tests {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
                 back_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         let back_seq = back_seq.expect("Back emits OpenScreen");
@@ -23428,7 +23418,7 @@ mod tests {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
                 beta_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         let beta_seq = beta_seq.expect("second Back emits OpenScreen");
@@ -23666,7 +23656,7 @@ mod tests {
             if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                 let seq = host.next_action_seq();
                 back_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
             }
         }
         let back_seq = back_seq.expect("Web Back emits OpenScreen");
@@ -23806,7 +23796,7 @@ mod tests {
                 if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
                 }
             }
         }

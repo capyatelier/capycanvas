@@ -160,7 +160,7 @@ pub enum ContinuousKey {
 
 #[derive(PartialEq, Eq, Hash)]
 pub enum CoalesceKey {
-    Continuous(ContinuousKey, bool),
+    Continuous(ContinuousKey),
     Thumbnails,
     GalleryThumbs,
 }
@@ -313,14 +313,14 @@ impl ModelMsg for OwnerMsg {
 
     fn coalesce(&self) -> Coalesce<CoalesceKey> {
         match self {
-            OwnerMsg::DispatchAsync { action, palm_guarded, .. } => continuous_action_key(action)
+            OwnerMsg::DispatchAsync { action, .. } => continuous_action_key(action)
                 .map_or(Coalesce::Ordered, |key| {
-                    Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key, *palm_guarded))
+                    Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key))
                 }),
             OwnerMsg::DispatchProofAsync {
                 action: ProofAction::Dial { phase: ContactPhase::Move, document_epoch, .. },
                 ..
-            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch), false)),
+            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch))),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
             OwnerMsg::RequestThumbnails { .. } => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
@@ -331,9 +331,9 @@ impl ModelMsg for OwnerMsg {
     fn merge(&mut self, later: Self) {
         match (self, later) {
             (
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded },
-                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns, palm_guarded: next_guarded },
-            ) if *palm_guarded == next_guarded => {
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns },
+                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns },
+            ) => {
                 *action = next;
                 *seq = (*seq).max(next_seq);
                 *accepted_ns = (*accepted_ns).max(next_ns);
@@ -2300,7 +2300,6 @@ impl OwnerRuntime {
         action: layer_ui::UiAction,
         seq: u64,
         accepted_ns: u64,
-        palm_guarded: bool,
     ) {
         if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
             let owner = self.session.engine().backend().proof_owner;
@@ -2335,7 +2334,7 @@ impl OwnerRuntime {
                 ..
             }
         );
-        let result = self.session.dispatch_user_action_with_guard(action, seq, palm_guarded);
+        let result = self.session.dispatch_user_action_with_seq(action, seq);
         self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
         match result {
             Ok(mut change) => {
@@ -2991,7 +2990,6 @@ impl OwnerRuntime {
                 phase: ContactPhase::Cancel,
                 position_physical,
                 time: ctk_runtime::router::InputTimestamp::same(now_ns),
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             });
@@ -4228,8 +4226,8 @@ impl OwnerLoopState {
                 };
                 let _ = reply.send(res);
             }
-            OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded } => {
-                self.rt.handle_dispatch_async(action, seq, accepted_ns, palm_guarded);
+            OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
+                self.rt.handle_dispatch_async(action, seq, accepted_ns);
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -4269,7 +4267,7 @@ impl OwnerLoopState {
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::SystemSettings(settings) => {
                 let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns, false); }
+                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale.factor()));
                 self.rt.system = settings;
@@ -4580,7 +4578,7 @@ impl OwnerLoopState {
                 match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
                     Some(dismiss) => {
                         let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                        self.rt.handle_dispatch_async(dismiss, seq, now_ns, false);
+                        self.rt.handle_dispatch_async(dismiss, seq, now_ns);
                     }
                     None => self.rt.request_window_close(),
                 }
@@ -4773,8 +4771,8 @@ impl OwnerLoopState {
         }
         for msg in coalesce(post_batch) {
             match msg {
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded } => {
-                    self.rt.handle_dispatch_async(action, seq, accepted_ns, palm_guarded);
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns);
                 }
                 OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                     self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -5628,7 +5626,6 @@ mod tests {
             action: UiAction::Invoke { command: layer_ui::CommandId::AddLayer },
             seq: 5,
             accepted_ns: 3_000_000,
-            palm_guarded: false,
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 5);
@@ -5639,7 +5636,6 @@ mod tests {
             action: UiAction::Layer { action: layer_ui::LayerAction::BeginRename { id: layer_id } },
             seq: 6,
             accepted_ns: 4_000_000,
-            palm_guarded: false,
         });
         owner.settle(64);
         assert_eq!(owner.runtime().snapshot.document.layer_tools.rename_layer, Some(layer_id));
@@ -5657,7 +5653,6 @@ mod tests {
             action: UiAction::Layer { action: layer_ui::LayerAction::Rename { id: layer_id, name: "Renamed".into() } },
             seq: 7,
             accepted_ns: 6_500_000,
-            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.action_seq(), 6);
@@ -5920,7 +5915,6 @@ mod tests {
                 },
                 seq: 1,
                 accepted_ns: 100,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5929,7 +5923,6 @@ mod tests {
                 },
                 seq: 2,
                 accepted_ns: 200,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -5944,7 +5937,6 @@ mod tests {
                 },
                 seq: 3,
                 accepted_ns: 250,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5953,7 +5945,6 @@ mod tests {
                 },
                 seq: 4,
                 accepted_ns: 300,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -5968,13 +5959,11 @@ mod tests {
                 },
                 seq: 5,
                 accepted_ns: 350,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SelectLayer { id: 9 },
                 seq: 6,
                 accepted_ns: 400,
-                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5983,7 +5972,6 @@ mod tests {
                 },
                 seq: 7,
                 accepted_ns: 500,
-                palm_guarded: false,
             },
         ];
         let out = coalesce(batch);
@@ -6221,7 +6209,7 @@ mod tests {
         let sample = |seq, scope, phase| OwnerMsg::DispatchAsync {
             action: UiAction::ScopedColorContact { scope, phase, action: matches!(phase, ContactPhase::Down | ContactPhase::Move)
                 .then_some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [seq as f32, 42.], size: 160. }) },
-            seq, accepted_ns: seq, palm_guarded: false,
+            seq, accepted_ns: seq,
         };
         let out = coalesce(vec![
             sample(1, first, ContactPhase::Down), sample(2, first, ContactPhase::Move),
@@ -6243,7 +6231,7 @@ mod tests {
                 request: seq, contact, document_epoch, document_revision: 3, workspace: None,
                 source, target: seq, band: layer_ui::LayerDropBand::Top, surface: layer_ui::LayerDropSurface::Row,
             }},
-            seq, accepted_ns: seq, palm_guarded: false,
+            seq, accepted_ns: seq,
         };
         let messages = coalesce(vec![
             sample(1, 1, 2, 3), sample(2, 1, 2, 3), sample(3, 2, 2, 3),
@@ -6606,7 +6594,6 @@ mod tests {
             },
             seq: 1,
             accepted_ns: 10,
-            palm_guarded: false,
         };
         let step2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6618,7 +6605,6 @@ mod tests {
             },
             seq: 2,
             accepted_ns: 20,
-            palm_guarded: false,
         };
         let curve1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6632,7 +6618,6 @@ mod tests {
             },
             seq: 3,
             accepted_ns: 30,
-            palm_guarded: false,
         };
         let curve2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6646,7 +6631,6 @@ mod tests {
             },
             seq: 4,
             accepted_ns: 40,
-            palm_guarded: false,
         };
         let abs1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6658,7 +6642,6 @@ mod tests {
             },
             seq: 5,
             accepted_ns: 50,
-            palm_guarded: false,
         };
         let abs2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6670,7 +6653,6 @@ mod tests {
             },
             seq: 6,
             accepted_ns: 60,
-            palm_guarded: false,
         };
         let out = coalesce(vec![step1, step2, curve1, curve2, abs1, abs2]);
         assert_eq!(out.len(), 5);
@@ -9002,7 +8984,7 @@ mod tests {
         for (step, (id, phase, position)) in [(1, ContactPhase::Down, first), (2, ContactPhase::Down, second),
             (2, ContactPhase::Move, moved), (2, ContactPhase::Up, moved), (1, ContactPhase::Up, first)].into_iter().enumerate() {
             let ns = (step as u64 + 1) * 16_000_000;
-            let change = session.canvas_touch(id, phase, position, viewport, false, false, ns, layer_ui::TouchCancelReason::Rollback).unwrap().change;
+            let change = session.canvas_touch(id, phase, position, viewport, false, ns, layer_ui::TouchCancelReason::Rollback).unwrap().change;
             snap = snap.publish_session(&mut session, change, 0);
             if classify_snapshot_delivery(change.regions, SnapshotSource::CanvasFrame { external_regions: change.regions },
                 false, session.engine().has_active_stroke(), false) == SnapshotDelivery::SendNow {
@@ -9218,72 +9200,27 @@ mod tests {
     }
 
     #[test]
-    fn phone_sheet_edge_palm_recent_down_stays_out_while_admitted_drag_survives_hover() {
+    fn a_finger_drags_the_phone_sheet_right_after_the_pen_leaves_and_while_it_passes_over() {
         use ctk::PointerPhase::{Down, Move, Up};
         use layer_ui::Panel;
         use layer_ui_app::TargetQuery;
 
-        let mut h = PhoneRouterHarness::new(false, [390, 844]);
-        h.set_finger_drawing(3);
-
-        let sheet = h.open_panel(Panel::Color);
-        let above = [sheet.x + 40.0, sheet.y - 12.0];
-        h.owner.clock.advance_ms(1_000);
-        h.send_pen_hover_leave([350.0, 100.0]);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(0, Down, above)], t, true);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(0, Move, [above[0], above[1] - 40.0])], t, true);
-        h.owner.clock.advance_ms(1_300);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(0, Move, [above[0], above[1] - 90.0])], t, true);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(0, Up, [above[0], above[1] - 90.0])], t, true);
-        let after_recent = h.query(TargetQuery::Drawer).expect("drawer must remain open after recent drag past grace expiry");
-        assert!(h.drawer_open() && (after_recent.height - sheet.height).abs() < 1.0,
-            "recent Direct Down 12 pt outside sheet must neither grab nor dismiss across grace expiry: {sheet:?} -> {after_recent:?}");
-
-        h.owner.clock.advance_ms(2_000);
-        let cam0 = h.owner.session().camera().clone();
-        h.send_pen_hover_leave([350.0, 100.0]);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(1, Down, above)], t, true);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(2, Down, [220.0, 220.0])], t, true);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(1, Move, [above[0] - 40.0, above[1] - 40.0]), (2, Move, [280.0, 140.0])], t, true);
-        h.owner.clock.advance_ms(30);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(1, Up, [above[0] - 40.0, above[1] - 40.0]), (2, Up, [280.0, 140.0])], t, true);
-        let after_pair = h.query(TargetQuery::Drawer).expect("drawer must remain open during recent two-finger navigation");
-        assert!(h.drawer_open() && (after_pair.height - sheet.height).abs() < 1.0,
-            "recent second finger 12 pt outside sheet must neither grab nor dismiss: {sheet:?} -> {after_pair:?}");
-        assert!((h.owner.session().camera().zoom - cam0.zoom).abs() > 0.02,
-            "recent two-finger pinch outside sheet must still navigate camera: before={} after={}", cam0.zoom, h.owner.session().camera().zoom);
-
-        h.owner.clock.advance_ms(2_000);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(3, Down, above)], t, true);
-        h.owner.clock.advance_ms(16);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(3, Move, [above[0], above[1] - 40.0])], t, true);
-        h.owner.clock.advance_ms(16);
-        h.send_pen_hover_leave([350.0, 100.0]);
-        h.owner.clock.advance_ms(16);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(3, Move, [above[0], above[1] - 200.0])], t, true);
-        h.owner.clock.advance_ms(16);
-        let t = h.owner.clock.now_ns();
-        h.send_touch_at(&[(3, Up, [above[0], above[1] - 200.0])], t, true);
-        let grown = h.query(TargetQuery::Drawer).expect("Color stays open after admitted sheet drag across hover");
-        assert!(h.drawer_open() && grown.height > sheet.height + 40.0,
-            "already-admitted sheet drag must survive later pen hover: {sheet:?} -> {grown:?}");
+        for pen_passes_mid_drag in [false, true] {
+            let mut h = PhoneRouterHarness::new(false, [390, 844]);
+            h.set_finger_drawing(3);
+            let sheet = h.open_panel(Panel::Color);
+            let above = [sheet.x + 40.0, sheet.y - 12.0];
+            h.owner.clock.advance_ms(1_000);
+            if !pen_passes_mid_drag { h.send_pen_hover_leave([350.0, 100.0]); }
+            for (phase, y) in [(Down, above[1]), (Move, above[1] - 40.0), (Move, above[1] - 200.0), (Up, above[1] - 200.0)] {
+                h.owner.clock.advance_ms(16);
+                let t = h.owner.clock.now_ns();
+                h.send_touch_at(&[(3, phase, [above[0], y])], t, true);
+                if pen_passes_mid_drag && y == above[1] - 40.0 { h.send_pen_hover_leave([350.0, 100.0]); }
+            }
+            let grown = h.query(TargetQuery::Drawer).expect("Color stays open after a sheet drag");
+            assert!(h.drawer_open() && grown.height > sheet.height + 40.0, "pen passes mid drag {pen_passes_mid_drag}: {sheet:?} -> {grown:?}");
+        }
     }
 
     #[test]
@@ -9294,7 +9231,7 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
-            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false };
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
@@ -11508,7 +11445,6 @@ mod tests {
                             },
                             position_physical: t.position_physical,
                             time: t.time,
-                            gestures_only: t.gestures_only,
                             cancel_reason: match t.cancel_reason {
                                 ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
                                 ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
@@ -12707,7 +12643,6 @@ mod tests {
             action: layer_ui::ControlInput::activate(r1, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
             seq: 1,
             accepted_ns: 1_000_000,
-            palm_guarded: false,
         });
         owner.send(OwnerMsg::Pointer {
             id: 1,
@@ -12720,7 +12655,6 @@ mod tests {
             action: UiAction::SetBrushSize { value: 90.0 },
             seq: 2,
             accepted_ns: 3_000_000,
-            palm_guarded: false,
         });
 
         owner.turn();
@@ -12749,7 +12683,6 @@ mod tests {
             action: layer_ui::ControlInput::activate(r2, UiAction::SetToolSetting { id: "size".into(), value: 25.0 }),
             seq: 3,
             accepted_ns: 6_000_000,
-            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 90.0);
@@ -12806,14 +12739,12 @@ mod tests {
             action: layer_ui::ControlInput::down(r3, cid(5), turn, size_contact(layer_ui::ContactPhase::Down, 33.0)),
             seq: 4,
             accepted_ns: 8_000_000,
-            palm_guarded: false,
         });
         owner.send(OwnerMsg::Contact { batch: pen_down_batch, info });
         owner.send(OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(5), size_contact(layer_ui::ContactPhase::Move, 77.0)),
             seq: 5,
             accepted_ns: 10_000_000,
-            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 33.0);
@@ -12823,19 +12754,16 @@ mod tests {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 12.0)),
             seq: 10,
             accepted_ns: 10,
-            palm_guarded: false,
         };
         let moved_same_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 18.0)),
             seq: 11,
             accepted_ns: 11,
-            palm_guarded: false,
         };
         let moved_other_gesture = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(10), size_contact(layer_ui::ContactPhase::Move, 24.0)),
             seq: 12,
             accepted_ns: 12,
-            palm_guarded: false,
         };
         let merged = ctk_runtime::model::coalesce(vec![moved_same_a, moved_same_b, moved_other_gesture]);
         assert_eq!(merged.len(), 2);
@@ -12856,7 +12784,6 @@ mod tests {
             ),
             seq: 20,
             accepted_ns: 20,
-            palm_guarded: false,
         };
         let curve_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(
@@ -12874,7 +12801,6 @@ mod tests {
             ),
             seq: 21,
             accepted_ns: 21,
-            palm_guarded: false,
         };
         assert_eq!(ctk_runtime::model::coalesce(vec![curve_a, curve_b]).len(), 2);
 
@@ -12885,7 +12811,6 @@ mod tests {
             action: UiAction::SetBrushSize { value: 64.0 },
             seq: 29,
             accepted_ns: 19_000_000,
-            palm_guarded: false,
         })
         .unwrap();
         tx.send(OwnerMsg::Pointer {
@@ -12900,7 +12825,6 @@ mod tests {
             action: UiAction::SetBrushSize { value: 88.0 },
             seq: 30,
             accepted_ns: 21_000_000,
-            palm_guarded: false,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -12916,7 +12840,6 @@ mod tests {
             action: UiAction::SetBrushSize { value: 96.0 },
             seq: 31,
             accepted_ns: 22_000_000,
-            palm_guarded: false,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -14727,7 +14650,7 @@ mod tests {
             let mut seq = 0u64;
             let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
                 seq += 1;
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), palm_guarded: false });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns() });
                 owner.turn();
             };
             dispatch(&mut owner, UiAction::Preferences {
@@ -14757,7 +14680,6 @@ mod tests {
                     position_physical: pos,
                     time: InputTimestamp { event_ns: ns, receipt_ns: ns },
                     route: ContactRoute::Direct,
-                    gestures_only: false,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
                 }]));
@@ -14816,7 +14738,7 @@ mod tests {
         let mut seq = 0u64;
         let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
             seq += 1;
-            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), palm_guarded: false });
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns() });
             owner.turn();
         };
         let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
@@ -14828,7 +14750,6 @@ mod tests {
                 position_physical: pos,
                 time: InputTimestamp { event_ns: ns, receipt_ns: ns },
                 route: ContactRoute::Direct,
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             }]));
@@ -17179,7 +17100,6 @@ mod tests {
                     phase,
                     position_physical: pos,
                     time: t,
-                    gestures_only: false,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
                 }]));
@@ -17267,7 +17187,6 @@ mod tests {
                 phase,
                 position_physical: pos,
                 time: InputTimestamp::same(gallery_owner.clock.now_ns()),
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             }]));
@@ -18562,7 +18481,6 @@ mod tests {
                 position_physical: pos,
                 time: InputTimestamp { event_ns: t, receipt_ns: t },
                 route: ContactRoute::Direct,
-                gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
             }]));

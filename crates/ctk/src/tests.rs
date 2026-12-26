@@ -3828,7 +3828,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     );
 
     let ctk_slop = comps.gesture_policy().slop;
-    let touch_base = 100 + LONG_PRESS_NS + 50 + crate::PEN_RECENT_NS;
+    let touch_base = 100 + LONG_PRESS_NS + 50;
     let _ = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,

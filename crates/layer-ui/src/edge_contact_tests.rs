@@ -243,10 +243,10 @@ fn a_touch_on_a_warp_node_inside_the_work_area_never_holds_for_an_edge() {
         let moved = edge(&mut s, 2, ContactPhase::Move, PointerKind::Touch, [point[0], point[1] - 24.], 20);
         assert!(!moved.edge_hold && !moved.handled);
         let physical = point.map(|v| v * scale);
-        s.canvas_touch(3, ContactPhase::Down, physical, VIEW, true, false, 30_000_000, TouchCancelReason::Rollback).unwrap();
-        let moved = s.canvas_touch(3, ContactPhase::Move, [physical[0], physical[1] - 24. * scale], VIEW, true, false, 40_000_000, TouchCancelReason::Rollback).unwrap();
+        s.canvas_touch(3, ContactPhase::Down, physical, VIEW, true, 30_000_000, TouchCancelReason::Rollback).unwrap();
+        let moved = s.canvas_touch(3, ContactPhase::Move, [physical[0], physical[1] - 24. * scale], VIEW, true, 40_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(moved.edge_cursor.is_none(), "the canvas retains its warp node during real touch routing");
-        s.canvas_touch(3, ContactPhase::Cancel, physical, VIEW, true, false, 50_000_000, TouchCancelReason::Rollback).unwrap();
+        s.canvas_touch(3, ContactPhase::Cancel, physical, VIEW, true, 50_000_000, TouchCancelReason::Rollback).unwrap();
     }
 }
 
@@ -259,7 +259,7 @@ fn a_routed_canvas_touch_drags_the_border_only_after_single_contact_normal_motio
         let start = [divider.bounds.x + divider.bounds.width + 16., 500.];
         assert!(session.layout(VIEW).work_area.contains(start[0], start[1]));
         let sample = |s: &mut UiSession<Recorder>, phase, point: [f32; 2], solo, ms| {
-            s.canvas_touch(3, phase, point.map(|v| v * scale), VIEW, solo, false, ms * 1_000_000_u64, TouchCancelReason::Rollback).unwrap()
+            s.canvas_touch(3, phase, point.map(|v| v * scale), VIEW, solo, ms * 1_000_000_u64, TouchCancelReason::Rollback).unwrap()
         };
         for (dx, dy, eligible, claimed) in [(2., 48., true, false), (48., 0., false, false), (48., 0., true, true)] {
             let before = column_edge(&session).bounds.x;
@@ -340,7 +340,7 @@ fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
 
         let touch_stroke = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
             let time_ns = ms * 1_000_000;
-            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, false, time_ns, TouchCancelReason::Rollback).unwrap();
+            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, time_ns, TouchCancelReason::Rollback).unwrap();
             if reply.paint {
                 let pen = PenEvent {
                     device_id: 1000 + id,
@@ -374,11 +374,11 @@ fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
         let layers_before = after.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         let near_layers = [layers_div.bounds.x - 20., 400.];
         assert!(after.work_area.contains(near_layers[0], near_layers[1]));
-        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, false, 50_000_000, TouchCancelReason::Rollback).unwrap();
+        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, 50_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: drawing finger 20 dp inside canvas must not grab Layers edge");
-        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, false, 60_000_000, TouchCancelReason::Rollback).unwrap();
+        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, 60_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(mv.edge_cursor.is_none(), "{mode:?}: drawing finger swipe from canvas must not resize Layers");
-        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, false, 70_000_000, TouchCancelReason::Rollback).unwrap();
+        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
         let layers_after = s.layout(TABLET_VIEW).groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         assert_eq!(layers_after, layers_before, "{mode:?}: Layers width must not change");
     }
@@ -505,12 +505,12 @@ fn non_drawing_finger_twenty_dp_inside_canvas_still_grabs_layers_edge() {
         let start = [d.bounds.x - 20., 400.];
         assert!(s.layout(TABLET_VIEW).work_area.contains(start[0], start[1]));
         let before = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
-        s.canvas_touch(9, ContactPhase::Down, start, TABLET_VIEW, true, false, 10_000_000, TouchCancelReason::Rollback).unwrap();
+        s.canvas_touch(9, ContactPhase::Down, start, TABLET_VIEW, true, 10_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(s.edge_contacts.pending.is_some(), "{mode:?} pen_seen={pen_seen}: finger 20 dp inside canvas grabs Layers edge");
-        let mv = s.canvas_touch(9, ContactPhase::Move, [start[0] - 40., 400.], TABLET_VIEW, true, false, 20_000_000, TouchCancelReason::Rollback).unwrap();
+        let mv = s.canvas_touch(9, ContactPhase::Move, [start[0] - 40., 400.], TABLET_VIEW, true, 20_000_000, TouchCancelReason::Rollback).unwrap();
         assert_eq!(mv.edge_cursor, Some("col-resize"), "{mode:?} pen_seen={pen_seen}");
         s.frame(250_000_000, 0).unwrap();
-        s.canvas_touch(9, ContactPhase::Up, [start[0] - 40., 400.], TABLET_VIEW, true, false, 260_000_000, TouchCancelReason::Rollback).unwrap();
+        s.canvas_touch(9, ContactPhase::Up, [start[0] - 40., 400.], TABLET_VIEW, true, 260_000_000, TouchCancelReason::Rollback).unwrap();
         let after = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         assert!(after > before + 10., "{mode:?} pen_seen={pen_seen}: Layers resized {before} -> {after}");
     }
@@ -541,270 +541,7 @@ fn saved_workspace_with_tall_top_toolbar_band_loads_at_fitted_height() {
 }
 
 #[test]
-fn gestures_only_canvas_finger_stays_silent_alone_navigates_with_two_and_undoes_on_two_finger_tap() {
-    let mut s = tablet_paint();
-    s.state.settings.finger_drawing = FingerDrawing::On;
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let layers_before = s.state().layers.len();
-    assert!(s.command(CommandId::Undo).enabled);
-
-    let cam0 = s.camera().clone();
-    let down = s.canvas_touch(1, ContactPhase::Down, [400., 400.], TABLET_VIEW, true, true, 10_000_000, TouchCancelReason::Rollback).unwrap();
-    assert!(!down.paint, "gestures_only finger must not paint even with FingerDrawing::On");
-    let mv = s.canvas_touch(1, ContactPhase::Move, [480., 440.], TABLET_VIEW, true, true, 30_000_000, TouchCancelReason::Rollback).unwrap();
-    assert!(!mv.paint);
-    assert_eq!(*s.camera(), cam0, "single gestures_only finger must not pan");
-
-    s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
-    let _ = s.canvas_touch(1, ContactPhase::Move, [520., 460.], TABLET_VIEW, true, true, 40_000_000, TouchCancelReason::Rollback).unwrap();
-    assert_eq!(*s.camera(), cam0, "single gestures_only finger must not pan in MoveCanvas mode");
-
-    let _ = s.canvas_touch(2, ContactPhase::Down, [640., 400.], TABLET_VIEW, false, true, 50_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(1, ContactPhase::Move, [560., 480.], TABLET_VIEW, false, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(2, ContactPhase::Move, [720., 440.], TABLET_VIEW, false, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
-    assert_ne!(*s.camera(), cam0, "adding a second finger must navigate the canvas");
-    let _ = s.canvas_touch(1, ContactPhase::Up, [560., 480.], TABLET_VIEW, false, true, 90_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(2, ContactPhase::Up, [720., 440.], TABLET_VIEW, false, true, 95_000_000, TouchCancelReason::Rollback).unwrap();
-
-    let _ = s.canvas_touch(3, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 200_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(4, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 205_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(3, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 250_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(4, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 255_000_000, TouchCancelReason::Rollback).unwrap();
-    assert_eq!(s.state().layers.len(), layers_before - 1, "two-finger tap must still Undo while pen is recent");
-
-    s.state.settings.gestures.insert("touch.tap.2".into(), CommandId::DeleteLayer.shortcut_id());
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let count_before_guarded_tap = s.state().layers.len();
-    let _ = s.canvas_touch(5, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 400_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(6, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 405_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(5, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 450_000_000, TouchCancelReason::Rollback).unwrap();
-    let _ = s.canvas_touch(6, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 455_000_000, TouchCancelReason::Rollback).unwrap();
-    assert_eq!(s.state().layers.len(), count_before_guarded_tap, "remapped high-risk two-finger tap must be refused while pen is recent");
-
-    s.pen(event(&s, 1, PenPhase::Down, 1.));
-    s.pen(event(&s, 2, PenPhase::Move, 1.));
-    s.pen(event(&s, 3, PenPhase::Up, 1.));
-    s.frame(4, 4).unwrap();
-    let scrub = |s: &mut UiSession<Recorder>, base_id: u64, base_ns: u64, gestures_only: bool| {
-        let pts = |dx: f32| [[300. + dx, 400.], [380. + dx, 400.], [460. + dx, 400.]];
-        for (i, p) in pts(0.).into_iter().enumerate() {
-            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Down, p, TABLET_VIEW, false, gestures_only, base_ns, TouchCancelReason::Rollback).unwrap();
-        }
-        for (step, dx) in [(1u64, 60.), (2, 0.), (3, 60.)] {
-            for (i, p) in pts(dx).into_iter().enumerate() {
-                let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Move, p, TABLET_VIEW, false, gestures_only, base_ns + step * 100_000_000, TouchCancelReason::Rollback).unwrap();
-            }
-        }
-        for (i, p) in pts(60.).into_iter().enumerate() {
-            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Up, p, TABLET_VIEW, false, gestures_only, base_ns + 400_000_000, TouchCancelReason::Rollback).unwrap();
-        }
-    };
-    let checkpoint_before_scrub = s.engine.checkpoint();
-    scrub(&mut s, 10, 600_000_000, true);
-    assert_eq!(s.engine.checkpoint(), checkpoint_before_scrub, "three-finger scrub clear must be refused while pen is recent");
-    scrub(&mut s, 20, 2_000_000_000, false);
-    assert_ne!(s.engine.checkpoint(), checkpoint_before_scrub, "same three-finger scrub clears once pen is not recent");
-
-    s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
-    assert!(s.command(CommandId::Redo).enabled);
-    let ck_before_redo = s.engine.checkpoint();
-    for (i, x) in [320., 400., 480.].into_iter().enumerate() {
-        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 3_000_000_000 + i as u64 * 1_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    for (i, x) in [320., 400., 480.].into_iter().enumerate() {
-        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 3_050_000_000 + i as u64 * 1_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    assert_ne!(s.engine.checkpoint(), ck_before_redo, "three-finger Redo tap must still work while pen is recent");
-}
-
-#[test]
-fn palm_guarded_swatch_remove_and_bake_notice_are_blocked() {
-    let mut s = tablet_paint();
-    let swatch_id = s.state().color_library.active_palette().swatches[0].id;
-    s.dispatch_user_action_with_guard(
-        UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id: swatch_id } } },
-        1,
-        true,
-    ).unwrap();
-    assert!(s.state().color_library.swatch(swatch_id).is_some(), "guarded Color::Library(Remove) must not delete swatch");
-
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
-    let vector_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    s.dispatch(UiAction::Invoke { command: CommandId::MergeDown }).unwrap();
-    let merge_notice = s.state().notice.clone().expect("vector-over-paint Merge Down offers bake notice");
-    s.dispatch_user_action_with_guard(
-        UiAction::Notice { id: merge_notice.id, accept: true, action: Some(NoticeActionId::Merge) },
-        2,
-        true,
-    ).unwrap();
-    assert!(s.state().notice.is_some(), "guarded bake notice must not dismiss or bake");
-    assert!(s.state().layers.iter().any(|l| l.id == vector_id), "vector layer must remain unbaked");
-}
-
-#[test]
-fn palm_guarded_quick_mask_blocks_move_tool_via_command_search_and_allows_unguarded() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    assert!(s.command(CommandId::Move).enabled, "Move must be enabled in Quick Mask");
-    s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Move".into() } }).unwrap();
-    let move_id = s.state().command_search.as_ref().unwrap().results.iter()
-        .find(|d| d.id == "command.move")
-        .expect("command.move in Command Search results")
-        .id.clone();
-    s.dispatch_user_action_with_guard(
-        UiAction::CommandSearch { action: CommandSearchAction::Execute { id: move_id.clone(), value: None } },
-        1,
-        true,
-    ).unwrap();
-    assert!(s.state().command_search.is_some(), "guarded Command Search execute must not dismiss search");
-    assert!(s.state().layer_tools.mask_editing.is_some(), "guarded Command Search Move must not exit Quick Mask");
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: String::new() } }).unwrap();
-    assert!(!s.state().command_search.as_ref().unwrap().results.iter().any(|d| d.id == move_id),
-        "refused guarded Move must not enter Command Search recents");
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Move".into() } }).unwrap();
-    s.dispatch_user_action_with_guard(
-        UiAction::CommandSearch { action: CommandSearchAction::Execute { id: move_id, value: None } },
-        2,
-        false,
-    ).unwrap();
-    assert!(s.state().command_search.is_none(), "unguarded Command Search Move must close search");
-    assert!(s.state().layer_tools.mask_editing.is_none(), "unguarded Move must exit Quick Mask");
-}
-
-#[test]
-fn palm_guarded_quick_mask_keeps_hand_tool() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    s.dispatch_user_action_with_guard(
-        UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } },
-        1,
-        true,
-    ).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    assert_eq!(s.state().layer_tools.tool, LayerCanvasTool::Hand, "Hand tool does not exit Quick Mask and stays allowed");
-}
-
-#[test]
-fn palm_guarded_adjustment_clip_and_raise_lower_block_adjustments_and_allow_paint_reorder() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let paint_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    let curves_id = s.effect_catalog.filters().iter().find(|d| d.program.kind == layer_core::EffectKind::Adjustment).unwrap().id().to_string();
-    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: curves_id.into() } }).unwrap();
-    let adj_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    assert!(s.state().layers.iter().find(|l| l.id == adj_id).unwrap().adjustment_effect);
-    let was_clipped = s.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some();
-    s.state.settings.gestures.insert("touch.tap.2".into(), "layer.clip".into());
-    for (id, x) in [(40, 420.), (41, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    for (id, x) in [(40, 420.), (41, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    assert_eq!(s.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some(), was_clipped,
-        "guarded remapped two-finger layer.clip must not clip/unclip adjustment");
-    let order_before_adj_lower: Vec<u64> = s.state().layers.iter().map(|l| l.id).collect();
-    s.dispatch_user_action_with_guard(UiAction::Invoke { command: CommandId::LowerLayer }, 5, true).unwrap();
-    assert_eq!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), order_before_adj_lower,
-        "guarded LowerLayer on adjustment must be refused");
-    s.dispatch_user_action_with_guard(UiAction::Invoke { command: CommandId::LowerLayer }, 6, false).unwrap();
-    assert_ne!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), order_before_adj_lower,
-        "unguarded LowerLayer on the same adjustment must succeed");
-    s.dispatch(UiAction::Invoke { command: CommandId::RaiseLayer }).unwrap();
-
-    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: paint_id, mask: false } }).unwrap();
-    let order_before_paint_raise: Vec<u64> = s.state().layers.iter().map(|l| l.id).collect();
-    s.dispatch_user_action_with_guard(UiAction::Invoke { command: CommandId::RaiseLayer }, 7, true).unwrap();
-    assert_ne!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), order_before_paint_raise,
-        "ordinary paint layer RaiseLayer must stay allowed during guard");
-}
-
-#[test]
-fn palm_guarded_low_risk_frequency_separation_and_group_expand_work_during_grace() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
-    let group_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let child_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    let _ = s.dispatch(UiAction::Layer { action: LayerAction::Reparent { id: child_id, parent: Some(group_id), index: 0 } }).unwrap();
-    s.dispatch_user_action_with_guard(UiAction::Layer { action: LayerAction::Collapse { id: group_id } }, 7, true).unwrap();
-    assert!(!s.state().layers.iter().find(|l| l.id == group_id).unwrap().collapsed, "collapsing expanded active group must be guarded");
-    s.dispatch(UiAction::Layer { action: LayerAction::Collapse { id: group_id } }).unwrap();
-    assert!(s.state().layers.iter().find(|l| l.id == group_id).unwrap().collapsed);
-    s.dispatch_user_action_with_guard(UiAction::Layer { action: LayerAction::Collapse { id: group_id } }, 8, true).unwrap();
-    assert!(!s.state().layers.iter().find(|l| l.id == group_id).unwrap().collapsed, "expanding already-collapsed active group must stay allowed");
-
-    s.dispatch(UiAction::Invoke { command: CommandId::BlendPerceptual }).unwrap();
-    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: child_id, mask: false } }).unwrap();
-    s.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
-    let sep = s.state().layer_tools.frequency_separation.clone().expect("Frequency Separation open");
-    s.dispatch_user_action_with_guard(
-        UiAction::FrequencySeparation { id: sep.id, action: FrequencySeparationAction::Radius { radius: 8.0 } },
-        9,
-        true,
-    ).unwrap();
-    assert!((s.state().layer_tools.frequency_separation.as_ref().unwrap().radius - 8.0).abs() < 0.01, "Frequency Separation Radius must stay allowed");
-    let count_before_apply = s.state().layers.len();
-    s.dispatch_user_action_with_guard(
-        UiAction::FrequencySeparation { id: sep.id, action: FrequencySeparationAction::Apply },
-        10,
-        true,
-    ).unwrap();
-    assert!(s.state().layer_tools.frequency_separation.is_some() && s.state().layers.len() == count_before_apply, "Frequency Separation Apply must be guarded");
-    s.dispatch_user_action_with_guard(
-        UiAction::FrequencySeparation { id: sep.id, action: FrequencySeparationAction::Cancel },
-        11,
-        true,
-    ).unwrap();
-    assert!(s.state().layer_tools.frequency_separation.is_none(), "Frequency Separation Cancel must stay allowed");
-}
-
-#[test]
-fn palm_guarded_cycle_fill_blocks_lasso_fill_exit_from_quick_mask_and_allows_ordinary_fill() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
-    s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    s.state.settings.gestures.insert("touch.tap.2".into(), "tools.fill".into());
-    for (id, x) in [(50, 420.), (51, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    for (id, x) in [(50, 420.), (51, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000, TouchCancelReason::Rollback).unwrap();
-    }
-    assert!(s.state().layer_tools.mask_editing.is_some(), "guarded two-finger CycleTool(Fill) to LassoFill must not exit Quick Mask");
-
-    s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Fill Tools".into() } }).unwrap();
-    let cycle_id = s.state().command_search.as_ref().unwrap().results.iter()
-        .find(|d| d.id.contains("cycle_tool") && d.id.contains("fill"))
-        .expect("Cycle Fill in Command Search")
-        .id.clone();
-    s.dispatch_user_action_with_guard(
-        UiAction::CommandSearch { action: CommandSearchAction::Execute { id: cycle_id, value: None } },
-        12,
-        true,
-    ).unwrap();
-    assert!(s.state().command_search.is_some() && s.state().layer_tools.mask_editing.is_some(),
-        "guarded Command Search CycleTool(Fill) to LassoFill must keep search open and mask active");
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
-
-    s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    s.dispatch_user_action_with_guard(UiAction::CycleTool { family: crate::ToolFamily::Fill }, 13, true).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_some());
-    assert!(matches!(s.state().layer_tools.tool, LayerCanvasTool::Region { fill: true, .. }),
-        "guarded CycleTool(Fill) advancing to ordinary Fill must stay allowed");
-    s.dispatch_user_action_with_guard(UiAction::CycleTool { family: crate::ToolFamily::Fill }, 14, false).unwrap();
-    assert!(s.state().layer_tools.mask_editing.is_none(), "unguarded CycleTool(Fill) to LassoFill must exit Quick Mask");
-}
-
-#[test]
-fn palm_guarded_cycle_fill_during_eyedropper_resolves_restored_tool_before_guard_and_search() {
+fn fill_tools_from_search_under_the_eyedropper_moves_on_from_the_saved_fill_tool() {
     let mut s = tablet_paint();
     s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
@@ -822,104 +559,33 @@ fn palm_guarded_cycle_fill_during_eyedropper_resolves_restored_tool_before_guard
     assert!(matches!(s.eyedropper.picking.previous, Some(LayerCanvasTool::Region { fill: true, .. })),
         "Eyedropper must hold Fill as its saved tool before Execute");
 
-    s.dispatch_user_action_with_guard(
-        UiAction::CommandSearch { action: CommandSearchAction::Execute { id: cycle.id.clone(), value: None } },
-        20,
-        true,
-    ).unwrap();
-    assert!(s.state().command_search.is_some(), "guarded Fill Tools during Eyedropper must keep Command Search open");
-    assert!(s.state().layer_tools.tool.picks_color()
-        && matches!(s.eyedropper.picking.previous, Some(LayerCanvasTool::Region { fill: true, .. })),
-        "guarded Fill Tools during Eyedropper must keep picker active with Fill saved");
-    assert!(s.state().layer_tools.mask_editing.is_some(),
-        "guarded Fill Tools during Eyedropper must not exit Quick Mask");
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: String::new() } }).unwrap();
-    assert_ne!(
-        s.state().command_search.as_ref().unwrap().results.first().map(|d| d.id.as_str()),
-        Some(cycle.id.as_str()),
-        "guarded Fill Tools during Eyedropper must not record search recent",
-    );
-
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Fill Tools".into() } }).unwrap();
-    s.dispatch_user_action_with_guard(
-        UiAction::CommandSearch { action: CommandSearchAction::Execute { id: cycle.id.clone(), value: None } },
-        21,
-        false,
-    ).unwrap();
-    assert!(s.state().command_search.is_none(), "unguarded Fill Tools must close Command Search");
-    assert!(s.eyedropper.picking.previous.is_none(), "unguarded Fill Tools must cancel Eyedropper");
+    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Execute { id: cycle.id.clone(), value: None } }).unwrap();
+    assert!(s.state().command_search.is_none(), "Fill Tools must close Command Search");
+    assert!(s.eyedropper.picking.previous.is_none(), "Fill Tools must cancel Eyedropper");
     assert_eq!(s.state().layer_tools.tool, LayerCanvasTool::LassoFill,
-        "unguarded Fill Tools after Eyedropper with saved Fill must advance to LassoFill");
+        "Fill Tools after Eyedropper with saved Fill must advance to LassoFill");
     assert!(s.state().layer_tools.mask_editing.is_none(),
-        "unguarded Fill Tools advancing to LassoFill must exit Quick Mask");
+        "Fill Tools advancing to LassoFill must exit Quick Mask");
     s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
     assert_eq!(
         s.state().command_search.as_ref().unwrap().results.first().map(|d| d.id.as_str()),
         Some(cycle.id.as_str()),
-        "unguarded Fill Tools must record search recent",
+        "Fill Tools must record search recent",
     );
     s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
 
     s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
-    s.dispatch_user_action_with_guard(UiAction::CycleTool { family: crate::ToolFamily::Fill }, 22, true).unwrap();
+    s.dispatch(UiAction::CycleTool { family: crate::ToolFamily::Fill }).unwrap();
     assert!(s.eyedropper.picking.previous.is_none());
     assert!(matches!(s.state().layer_tools.tool, LayerCanvasTool::Region { fill: true, .. }),
-        "guarded CycleTool(Fill) with Brush saved under Eyedropper advances to ordinary Fill and stays allowed");
+        "with Brush saved under Eyedropper, Fill Tools goes to ordinary Fill");
     assert!(s.state().layer_tools.mask_editing.is_some());
 }
 
 #[test]
-fn palm_guarded_paint_grip_drop_blocks_selected_adjustment_and_allows_paint_only_reorder() {
-    let mut s = tablet_paint();
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let paint_a = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
-    let paint_b = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    let curves_id = s.effect_catalog.filters().iter().find(|d| d.program.kind == layer_core::EffectKind::Adjustment).unwrap().id().to_string();
-    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: curves_id.into() } }).unwrap();
-    let adj_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
-    s.dispatch(UiAction::Layer { action: LayerAction::ToggleSelection { id: paint_b } }).unwrap();
-    assert!(s.state().layers.iter().find(|l| l.id == adj_id).unwrap().selected);
-    assert!(s.state().layers.iter().find(|l| l.id == paint_b).unwrap().selected);
-    let before: Vec<u64> = s.state().layers.iter().map(|l| l.id).collect();
-
-    s.dispatch_user_action_with_guard(
-        UiAction::Layer { action: LayerAction::Drop { id: paint_b, target: paint_a, fraction: 0.9, surface: LayerDropSurface::Row } },
-        14,
-        true,
-    ).unwrap();
-    assert_eq!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), before,
-        "guarded paint grip drop must be refused when a selected adjustment would move with it");
-    s.dispatch_user_action_with_guard(
-        UiAction::Layer { action: LayerAction::Drop { id: adj_id, target: paint_a, fraction: 0.9, surface: LayerDropSurface::Row } },
-        15,
-        true,
-    ).unwrap();
-    assert_eq!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), before,
-        "guarded adjustment grip drop must also be refused");
-
-    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: paint_b, mask: false } }).unwrap();
-    let paint_only_before: Vec<u64> = s.state().layers.iter().map(|l| l.id).collect();
-    s.dispatch_user_action_with_guard(
-        UiAction::Layer { action: LayerAction::Drop { id: paint_b, target: paint_a, fraction: 0.9, surface: LayerDropSurface::Row } },
-        16,
-        true,
-    ).unwrap();
-    assert_ne!(s.state().layers.iter().map(|l| l.id).collect::<Vec<_>>(), paint_only_before,
-        "guarded paint-only grip drop must still reorder");
-    s.dispatch_user_action_with_guard(
-        UiAction::Layer { action: LayerAction::MoveLayer { id: paint_b } },
-        17,
-        true,
-    ).unwrap();
-    assert_eq!(s.state().layer_tools.tool, LayerCanvasTool::Move,
-        "guarded MoveLayer on ordinary paint layer must stay allowed");
-}
-
-#[test]
-fn claimed_back_handoff_across_grace_expiry_pinches_without_painting() {
+fn a_claimed_back_handoff_pinches_without_painting() {
     let ms = 1_000_000u64;
     let vp = [390.0, 844.0];
     let mut s = session(Platform::Ios);
@@ -927,21 +593,20 @@ fn claimed_back_handoff_across_grace_expiry_pinches_without_painting() {
     s.state.settings.finger_drawing = FingerDrawing::On;
     let cam0 = s.state.camera.clone();
     let seq = [
-        (1u64, ContactPhase::Down, [4.0, 400.0], true, 50 * ms),
-        (1, ContactPhase::Move, [12.0, 400.0], false, 1_200 * ms),
-        (2, ContactPhase::Down, [240.0, 400.0], false, 1_200 * ms),
-        (1, ContactPhase::Move, [22.0, 400.0], false, 1_220 * ms),
-        (2, ContactPhase::Move, [340.0, 400.0], false, 1_224 * ms),
-        (1, ContactPhase::Up, [22.0, 400.0], false, 1_240 * ms),
-        (2, ContactPhase::Up, [340.0, 400.0], false, 1_244 * ms),
+        (1u64, ContactPhase::Down, [4.0, 400.0], 50 * ms),
+        (1, ContactPhase::Move, [12.0, 400.0], 80 * ms),
+        (2, ContactPhase::Down, [240.0, 400.0], 90 * ms),
+        (1, ContactPhase::Move, [22.0, 400.0], 110 * ms),
+        (2, ContactPhase::Move, [340.0, 400.0], 114 * ms),
+        (1, ContactPhase::Up, [22.0, 400.0], 130 * ms),
+        (2, ContactPhase::Up, [340.0, 400.0], 134 * ms),
     ];
-    for (id, phase, pos, gestures_only, t) in seq {
-        let reply = s.canvas_touch(id, phase, pos, vp, false, gestures_only, t, TouchCancelReason::Rollback).unwrap();
-        assert!(!reply.paint, "handoff touch ({id}, {phase:?}, gestures_only={gestures_only}) must not paint");
+    for (id, phase, pos, t) in seq {
+        s.canvas_touch(id, phase, pos, vp, false, t, TouchCancelReason::Rollback).unwrap();
     }
-    assert_eq!(s.engine.metrics().committed_strokes, 0, "handoff pinch across grace expiry must not paint a stroke");
+    assert_eq!(s.engine.metrics().committed_strokes, 0, "handoff pinch must not paint a stroke");
     assert!((s.state.camera.zoom - cam0.zoom).abs() > 0.05,
-        "handoff pinch across grace expiry must zoom camera: before={} after={}", cam0.zoom, s.state.camera.zoom);
+        "handoff pinch must zoom camera: before={} after={}", cam0.zoom, s.state.camera.zoom);
 }
 
 #[test]
@@ -963,7 +628,7 @@ fn fill_with_drawing_off_navigation_only_chord_starts_no_region_request() {
         (2, ContactPhase::Up, [260.0, 260.0], 80 * ms),
     ];
     for (id, phase, pos, t) in seq {
-        let reply = s.canvas_touch_nav(id, phase, pos, vp, false, false, true, t, TouchCancelReason::Rollback).unwrap();
+        let reply = s.canvas_touch_nav(id, phase, pos, vp, false, true, t, TouchCancelReason::Rollback).unwrap();
         assert!(!reply.paint);
     }
     assert!(s.renderer_mut().region_requests.is_empty());

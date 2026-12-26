@@ -41,7 +41,6 @@ pub enum RecordingDelivery { Saved, Cancelled }
 pub struct CanvasTouch {
     pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time: ctk_runtime::router::InputTimestamp,
     pub route: ctk_runtime::router::ContactRoute,
-    pub gestures_only: bool,
     pub cancel_reason: layer_ui::TouchCancelReason,
     pub navigation_only: bool,
 }
@@ -50,16 +49,16 @@ impl CanvasTouch {
     pub(crate) fn apply<R: layer_render::CanvasRenderer>(self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2], scale: f32)
         -> Result<layer_ui::InputReply, String> {
         use ctk_runtime::router::ContactRoute;
-        let Self { id, phase, position_physical, time, route, gestures_only, cancel_reason, navigation_only } = self;
+        let Self { id, phase, position_physical, time, route, cancel_reason, navigation_only } = self;
         let time_ns = time.event_ns;
         match route {
             ContactRoute::SingleGesture(revision) => {
-                let admitted = phase != ContactPhase::Down || (!gestures_only && !navigation_only && session.layout(viewport)
+                let admitted = phase != ContactPhase::Down || (!navigation_only && session.layout(viewport)
                     .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, session.finger_drawing())
                     .is_some_and(|grab| grab.source_revision(session.edge_workspace_revision()) == revision));
-                session.canvas_touch_nav(id, phase, position_physical, viewport, admitted, gestures_only, navigation_only, time_ns, cancel_reason)
+                session.canvas_touch_nav(id, phase, position_physical, viewport, admitted, navigation_only, time_ns, cancel_reason)
             }
-            ContactRoute::Direct => session.canvas_touch_nav(id, phase, position_physical, viewport, false, gestures_only, navigation_only, time_ns, cancel_reason),
+            ContactRoute::Direct => session.canvas_touch_nav(id, phase, position_physical, viewport, false, navigation_only, time_ns, cancel_reason),
         }
     }
 }
@@ -122,7 +121,6 @@ pub enum OwnerMsg {
         action: UiAction,
         seq: u64,
         accepted_ns: u64,
-        palm_guarded: bool,
     },
     DispatchProofAsync {
         action: ProofAction,

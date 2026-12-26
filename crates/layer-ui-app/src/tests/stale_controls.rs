@@ -147,7 +147,7 @@ impl ReproHarness {
         for op in out.ops {
             if let crate::AppOutputOp::Action(cmd) = op {
                 match cmd {
-                    crate::SessionCommand::Ui(_) | crate::SessionCommand::PalmGuardedUi(_) | crate::SessionCommand::Proof(_) => {
+                    crate::SessionCommand::Ui(_) | crate::SessionCommand::Proof(_) => {
                         let seq = self.host.next_action_seq();
                         self.pending.push((seq, cmd));
                         count += 1;
@@ -184,7 +184,7 @@ impl ReproHarness {
         while self.pending.first().is_some_and(|(seq, _)| max_seq.is_none_or(|limit| *seq <= limit)) {
             let (seq, cmd) = self.pending.remove(0);
             match cmd {
-                crate::SessionCommand::Ui(action) | crate::SessionCommand::PalmGuardedUi(action) => {
+                crate::SessionCommand::Ui(action) => {
                     self.dispatch_user(action);
                 }
                 crate::SessionCommand::Proof(action) => {

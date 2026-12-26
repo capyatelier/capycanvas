@@ -238,10 +238,10 @@ fn calibration_loupe_cancel_does_not_leak_gesture_camera_member_into_next_pan() 
 
     let before_pan = s.state.camera.clone();
     let vp = [1000.0, 1000.0];
-    s.canvas_touch(9, ContactPhase::Down, [400., 400.], vp, false, false, 1_500_000_000, TouchCancelReason::Rollback).unwrap();
-    s.canvas_touch(9, ContactPhase::Move, [460., 430.], vp, false, false, 1_520_000_000, TouchCancelReason::Rollback).unwrap();
+    s.canvas_touch(9, ContactPhase::Down, [400., 400.], vp, false, 1_500_000_000, TouchCancelReason::Rollback).unwrap();
+    s.canvas_touch(9, ContactPhase::Move, [460., 430.], vp, false, 1_520_000_000, TouchCancelReason::Rollback).unwrap();
     assert_ne!(s.state.camera.view(), before_pan.view());
-    s.canvas_touch(9, ContactPhase::Cancel, [460., 430.], vp, false, false, 1_540_000_000, TouchCancelReason::Rollback).unwrap();
+    s.canvas_touch(9, ContactPhase::Cancel, [460., 430.], vp, false, 1_540_000_000, TouchCancelReason::Rollback).unwrap();
     assert_eq!(s.state.camera.view(), before_pan.view(),
         "cancelling calibration loupe contact must not leave a stale member blocking next pan rollback");
 }

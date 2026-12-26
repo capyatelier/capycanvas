@@ -2289,13 +2289,6 @@ impl UiAction {
         }
     }
 
-    pub fn is_layer_row_selection(&self) -> bool {
-        match self.unscoped() {
-            Self::SelectLayer { .. } | Self::Layer { action: LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::SelectContent { .. } } => true,
-            Self::Control { input } => input.inner_action().is_some_and(Self::is_layer_row_selection),
-            _ => false,
-        }
-    }
     pub fn same_control(&self, offered: &Self) -> bool {
         use BrushSettingsAction as B;
         use EffectAction as E;

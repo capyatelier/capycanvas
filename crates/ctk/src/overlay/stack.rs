@@ -1200,7 +1200,6 @@ impl<M, A> PopupStack<M, A> {
             self.touch = Some(touch);
         } else if decision == Some(Intent::Tap(1)) {
             let resolved = crate::PalmTouch {
-                pen_recent: touch.palm.pen_recent || (source.is_touch() && palm.pen_recent),
                 controls_ignored: touch.palm.controls_ignored || (source.is_touch() && palm.controls_ignored),
             };
             return match pane {

@@ -43,26 +43,19 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
-        viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, time_ns: u64,
+        viewport: [f32; 2], gesture_candidate: bool, time_ns: u64,
         cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
-        self.canvas_touch_nav(id, phase, position, viewport, gesture_candidate, gestures_only, false, time_ns, cancel_reason)
+        self.canvas_touch_nav(id, phase, position, viewport, gesture_candidate, false, time_ns, cancel_reason)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_touch_nav(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
-        viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, navigation_only: bool, time_ns: u64,
+        viewport: [f32; 2], gesture_candidate: bool, navigation_only: bool, time_ns: u64,
         cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
         if phase == ContactPhase::Down {
-            if !self.touch.contacts.active() {
-                self.touch.gestures_only = gestures_only || navigation_only;
-                self.touch.down_pen_recent = gestures_only;
-            } else {
-                self.touch.gestures_only |= navigation_only;
-                self.touch.down_pen_recent |= gestures_only;
-            }
+            self.touch.navigation_only = navigation_only || (self.touch.navigation_only && self.touch.contacts.active());
         }
-        self.touch.current_pen_recent = gestures_only;
-        let gesture_candidate = gesture_candidate && !self.touch.gestures_only;
+        let gesture_candidate = gesture_candidate && !self.touch.navigation_only;
         let pointer = |phase| UiInput::Pointer { id, phase, kind: PointerKind::Touch, button: PointerButton::Primary, position, time_ns };
         let active = self.edge_contacts.active.is_some_and(|edge| edge.id == id);
         if !gesture_candidate && self.edge_contacts.pending.is_some_and(|edge| edge.id == id) {
@@ -81,13 +74,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 edge.paint_cancelled = cancelled.paint_cancelled;
             }
             if active || edge.handled || edge.edge_hold {
-                self.touch.current_pen_recent = false;
                 return Ok(edge);
             }
         }
-        let out = self.input_inner(pointer(phase), cancel_reason);
-        self.touch.current_pen_recent = false;
-        out
+        self.input_inner(pointer(phase), cancel_reason)
     }
 
     pub fn phone_sheet_edge_revision(&self) -> Option<u64> {

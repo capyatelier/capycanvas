@@ -1030,7 +1030,6 @@ impl ContentEventSink for CapyContentSink {
                     phase: to_contact_phase(contact.phase),
                     position_physical: contact.position_physical,
                     time: contact.time,
-                    gestures_only: contact.gestures_only,
                     cancel_reason: to_touch_cancel_reason(contact.cancel_reason),
                     navigation_only: contact.navigation_only,
                 }).collect()));
@@ -1191,8 +1190,7 @@ impl CapyCtkApp {
         let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
-            SessionCommand::Ui(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded: false } }
-            SessionCommand::PalmGuardedUi(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded: true } }
+            SessionCommand::Ui(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns } }
             SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
@@ -1229,10 +1227,6 @@ impl CtkApp for CapyCtkApp {
             policy: self.host.palm_policy(),
             pen_seen: self.host.pen_seen(),
         }
-    }
-
-    fn sync_pen_recent(&mut self, pen_recent: bool) {
-        self.host.set_external_pen_recent(pen_recent);
     }
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
@@ -1718,7 +1712,7 @@ impl CtkApp for CapyCtkApp {
             .into_iter()
             .map(|action| {
                 let seq = self.host.next_action_seq();
-                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false })
+                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
             }))
             .collect();
         if let Some(drawing) = self.host.snapshot().map(|snap| snap.document.document_file.drawing) {
@@ -2590,7 +2584,7 @@ mod tests {
         assert!(row_point(&last_label).is_some());
         router.handle(wheel(-10_000.0), |_| {});
         sync_ui(&ui_tx);
-        let touch_t = 340 + ctk::PEN_RECENT_NS + 10_000_000;
+        let touch_t = 340u64;
         let touch = |phase, pos: [f32; 2], dt| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(touch_t + dt) }] };
         router.handle(touch(ctk::PointerPhase::Down, point, 0), |_| {});
         let outside = [point[0], -1000.0];

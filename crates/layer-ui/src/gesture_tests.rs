@@ -2213,7 +2213,7 @@ fn direct_touch_navigation_cancel_restores_view_once_across_tools_blur_and_parti
 fn other_hand_opacity_slider_preserves_move_canvas_rollback_and_controls() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
     };
     for (end_phase, reason, expect_restore) in [
         (ContactPhase::Cancel, TouchCancelReason::Rollback, true),
@@ -2265,7 +2265,7 @@ fn other_hand_opacity_slider_preserves_move_canvas_rollback_and_controls() {
 fn workspace_transition_swallowed_cancel_and_up_retire_gesture_camera_member() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
     };
     for (end_phase, expect_restore) in [(ContactPhase::Cancel, true), (ContactPhase::Up, false)] {
         let mut s = painted_session();
@@ -2298,7 +2298,7 @@ fn workspace_transition_swallowed_cancel_and_up_retire_gesture_camera_member() {
 fn direct_touch_cancel_matrix_covers_orders_guards_switch_async_and_android_cases() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
     };
 
     for rollback_first in [true, false] {
@@ -2526,7 +2526,7 @@ fn finger_landing_during_slider_is_ignored_without_panning_or_spoiling_rollback(
             };
             let _ = s.touch(id, pen_phase, pos);
         } else {
-            let _ = s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap();
+            let _ = s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap();
         }
     };
     let slider = |s: &mut UiSession<Recorder>, phase: ContactPhase, opacity: f32| {
@@ -2585,7 +2585,7 @@ fn finger_landing_during_slider_is_ignored_without_panning_or_spoiling_rollback(
 fn queued_alt_eyedropper_hold_settles_after_touch_camera_rollback_and_controls() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
     };
     let send_key = |s: &mut UiSession<Recorder>, name: &str, pressed: bool, modifiers: Modifiers| {
         s.input(UiInput::Key {
@@ -2632,7 +2632,7 @@ fn positionless_cancel_prefers_last_real_position_and_cannot_sample_paint_or_rec
 
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
     };
 
     let mut fill_s = painted_session();
@@ -2689,7 +2689,7 @@ fn positionless_cancel_prefers_last_real_position_and_cannot_sample_paint_or_rec
 fn blur_retains_fill_finger_id_so_finite_cancel_discards_deferred_fill_down() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
     };
 
     let mut s = painted_session();
@@ -2715,7 +2715,7 @@ fn blur_retains_fill_finger_id_so_finite_cancel_discards_deferred_fill_down() {
 fn nonfinite_cancel_cancels_active_fill_gesture_without_blur() {
     let vp = [1000.0, 1000.0];
     let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
-        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
     };
 
     let mut s = painted_session();

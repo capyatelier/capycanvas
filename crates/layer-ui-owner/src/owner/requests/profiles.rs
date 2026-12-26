@@ -112,7 +112,7 @@ impl HostRequests {
             (ProfileTarget::Proof, Ok(profile)) => {
                 let action = UiAction::PrintProof { document_epoch: session.state().document_file.epoch, drawing: Some(id.tab.to_string()),
                     edit: PrintProofEdit::Saved { profile } };
-                self.owner.send(OwnerMsg::DispatchAsync { action, seq: 0, accepted_ns: 0, palm_guarded: false });
+                self.owner.send(OwnerMsg::DispatchAsync { action, seq: 0, accepted_ns: 0 });
                 None
             }
             (ProfileTarget::Proof, Err(error)) => {

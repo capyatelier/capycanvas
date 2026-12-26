@@ -1244,22 +1244,6 @@ fn image_help_describes_pasting_and_copying_images() {
 }
 
 #[test]
-fn palm_guarded_object_refusal_notice_blocks_reveal_mask_before_dismissal() {
-    let (mut s, layer, _) = fixture();
-    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Paint }).unwrap();
-    pen(&mut s, PenPhase::Down, [600., 600.]);
-    pen(&mut s, PenPhase::Up, [600., 600.]);
-    let notice = s.state.notice.clone().expect("object paint refusal notice");
-    s.dispatch_user_action_with_guard(
-        UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::AddMask) },
-        1,
-        true,
-    ).unwrap();
-    assert!(s.state.notice.is_some(), "guarded Add Mask refusal notice must stay open");
-    assert!(s.engine.document().scene().occurrence(layer).unwrap().mask.is_none(), "guarded Add Mask must not add mask or switch target");
-}
-
-#[test]
 fn placement_steps_batch_drag_nudge_turn_flip_original_size_reset_and_refusal() {
     let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(2 << 30), ..Default::default() });
     let document = Document::new(PortableId::random(), 1000, 1000, DocumentNames { paint: "Ink".into(), paper: "Paper".into() })

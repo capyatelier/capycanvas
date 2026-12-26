@@ -1909,7 +1909,7 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
         snapshot().workspace_manager.as_deref().is_some_and(|v| v.page == Some(ManagerPage::Workspaces) && !v.busy)
     }));
     let layers = snapshot().document.layers.len();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0, palm_guarded: false });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
     assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().host.notice.is_some()
@@ -1919,7 +1919,7 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
     assert_eq!(refused.host.host_error, None, "a refusal never asks to restart the canvas");
     assert_eq!(refused.document.layers.len(), layers);
     app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0, palm_guarded: false });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
     assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().document.layers.len() == layers + 1
@@ -1935,7 +1935,7 @@ fn restart_canvas_clears_a_host_failure_and_painting_continues() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1504, 1003])).expect("launch headless app");
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0, palm_guarded: false });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0 });
     assert!(headless.wait_until(Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.host_error.is_some())), "a failed host report is a host failure");
     app.owner.send(OwnerMsg::RestartCanvas);
     let before = headless.wait_idle(Duration::from_secs(10)).expect("Restart canvas clears the failure");
@@ -3489,7 +3489,6 @@ fn a_pen_stroke_on_the_canvas_closes_the_open_drawer_and_paints_while_a_finger_o
                 if pen {
                     headless.pen_stroke(&(0..=10).map(|step| (at(f64::from(step) / 10.), 0.7)).collect::<Vec<_>>(), 8);
                 } else {
-                    headless.advance_ms(ctk::PEN_RECENT_NS / 1_000_000);
                     headless.touch_drag(0, start, at(1.), 10, 8);
                 }
                 let settled = headless.wait_settled(timeout).unwrap();

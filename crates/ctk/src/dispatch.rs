@@ -649,7 +649,6 @@ impl ContactLane {
     }
 }
 
-pub const PEN_RECENT_NS: u64 = 1_000_000_000;
 pub const PALM_ZONE_RADIUS_MM: f32 = 120.0;
 pub const PALM_ZONE_SHORT_SIDE_FRACTION: f32 = 0.4;
 pub const NOMINAL_PT_PER_MM: f32 = 4.4;
@@ -672,12 +671,11 @@ pub struct PalmPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PalmTouch {
-    pub pen_recent: bool,
     pub controls_ignored: bool,
 }
 
 impl PalmTouch {
-    pub const NONE: Self = Self { pen_recent: false, controls_ignored: false };
+    pub const NONE: Self = Self { controls_ignored: false };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -720,7 +718,6 @@ pub struct ContactArbiter {
     active_touches: Vec<u64>,
     suppressed_touches: Vec<u64>,
     anchors: Vec<u64>,
-    last_pen_ns: Option<u64>,
     last_pen: Option<PenPose>,
 }
 
@@ -733,17 +730,6 @@ impl ContactArbiter {
     pub fn pen_active(&self) -> bool { !self.pen_contacts.is_empty() }
     pub fn is_touch_suppressed(&self, id: u64) -> bool { self.suppressed_touches.contains(&id) }
     pub fn controls_ignored(&self) -> bool { self.pen_seen && self.policy.ignore_fingers_on_controls }
-
-    pub fn pen_recent(&self, now_ns: u64) -> bool {
-        self.pen_seen && (self.palm_zone_live()
-            || self.last_pen_ns.is_some_and(|t| now_ns.saturating_sub(t) < PEN_RECENT_NS))
-    }
-
-    pub fn pen_recent_until_ns(&self) -> u64 {
-        if !self.pen_seen { return 0; }
-        if self.palm_zone_live() { return u64::MAX; }
-        self.last_pen_ns.map_or(0, |t| t.saturating_add(PEN_RECENT_NS))
-    }
 
     fn palm_zone_live(&self) -> bool { self.pen_active() || self.pen_hovering || !self.anchors.is_empty() }
 
@@ -763,12 +749,7 @@ impl ContactArbiter {
         }
     }
 
-    fn note_pen_time(&mut self, time_ns: u64) {
-        self.last_pen_ns = Some(self.last_pen_ns.map_or(time_ns, |prev| prev.max(time_ns)));
-    }
-
-    fn record_pen_pose(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, keep_hand: bool, time_ns: u64) {
-        self.note_pen_time(time_ns);
+    fn record_pen_pose(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, keep_hand: bool) {
         let prev = self.last_pen.and_then(|pen| pen.auto_hand);
         let auto_hand = match tilt {
             Some(tilt) if keep_hand => auto_hand_from_tilt(tilt).or(prev),
@@ -799,37 +780,31 @@ impl ContactArbiter {
         actions
     }
 
-    pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64) {
+    pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>) {
         self.pen_seen = true;
         if !self.pen_active() { self.pen_hovering = true; }
-        self.record_pen_pose(pos, tilt, false, time_ns);
+        self.record_pen_pose(pos, tilt, false);
     }
 
-    pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+    pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
         let entry = !self.pen_hovering && !self.pen_active();
-        self.observe_pen_hover(pos, tilt, time_ns);
+        self.observe_pen_hover(pos, tilt);
         if entry { self.classify_active_touches(false, geometry, touches) } else { Vec::new() }
     }
 
-    pub fn on_pen_down(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
-        self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt, time_ns);
+    pub fn on_pen_down(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+        self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt);
         self.classify_active_touches(true, geometry, touches)
     }
 
-    pub fn end_pen_hover(&mut self, time_ns: u64) {
-        if self.pen_hovering { self.pen_hovering = false; self.note_pen_time(time_ns); }
-    }
+    pub fn end_pen_hover(&mut self) { self.pen_hovering = false; }
 
-    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>, time_ns: u64) -> bool {
+    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>) -> bool {
         let ending = matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave);
         let was_active = self.pen_contacts.contains(&tool_id) || self.pen_hovering;
         let real_use = pos.is_some() || !matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) || was_active;
         if real_use { self.pen_seen = true; }
-        if let Some(pos) = pos {
-            self.record_pen_pose(pos, tilt, ending, time_ns);
-        } else if real_use {
-            self.note_pen_time(time_ns);
-        }
+        if let Some(pos) = pos { self.record_pen_pose(pos, tilt, ending); }
         match phase {
             PointerPhase::Down => {
                 self.pen_hovering = false;
@@ -851,11 +826,11 @@ impl ContactArbiter {
         if !self.suppressed_touches.contains(&id) { self.suppressed_touches.push(id); }
     }
 
-    pub fn admit_touch(&mut self, id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, risk: TouchRisk) -> TouchDecision {
+    pub fn admit_touch(&mut self, id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, geometry: PalmGeometry, risk: TouchRisk) -> TouchDecision {
         if self.suppressed_touches.contains(&id) {
             if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
                 self.suppressed_touches.retain(|known| *known != id);
-                if self.anchors.contains(&id) { self.anchors.retain(|known| *known != id); self.note_pen_time(time_ns); }
+                self.anchors.retain(|known| *known != id);
             }
             return TouchDecision::Suppress;
         }
@@ -880,21 +855,13 @@ impl ContactArbiter {
         }
     }
 
-    pub fn cancel_touches(&mut self, time_ns: u64) {
-        if !self.anchors.is_empty() { self.note_pen_time(time_ns); }
-        self.reset_touches();
-    }
-
     pub fn reset_touches(&mut self) {
         self.active_touches.clear();
         self.suppressed_touches.clear();
         self.anchors.clear();
     }
 
-    pub fn end_live_pens(&mut self, time_ns: u64) {
-        if !self.pen_contacts.is_empty() || self.pen_hovering {
-            self.note_pen_time(time_ns);
-        }
+    pub fn end_live_pens(&mut self) {
         self.pen_contacts.clear();
         self.pen_hovering = false;
     }

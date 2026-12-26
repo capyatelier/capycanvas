@@ -644,15 +644,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(chosen, Some(NoticeRun::UndoBrushWindow(_))) {
             self.check_session_gate()?;
         }
-        if self.palm_guarded_dispatch
-            && chosen.as_ref().is_some_and(|run| match run {
-                NoticeRun::Dispatch(action) => self.action_is_palm_guarded(action),
-                NoticeRun::RevealMask(_) | NoticeRun::Bake(_) | NoticeRun::PaintLayerUnder => true,
-                NoticeRun::UndoBrushWindow(_) | NoticeRun::UndoWorkspace { .. } | NoticeRun::ExportPsd(_) => false,
-            })
-        {
-            return Ok(UiChange::default());
-        }
         let copy = self.notices.copy.clone();
         let current = self.notices.owner == self.engine.document().owner && self.notices.epoch == self.state.document_file.epoch;
         self.dismiss_notice();

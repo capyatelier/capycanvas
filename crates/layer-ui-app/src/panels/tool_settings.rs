@@ -5385,7 +5385,7 @@ mod tests {
             ("finger", ctk::PointerSource::Touch { id: 8 }, 0.0_f32),
             ("pen", ctk::PointerSource::Pen { tool_id: 10 }, -14.0_f32),
         ] {
-            t += ctk::PEN_RECENT_NS + 200_000_000;
+            t += 1_200_000_000;
             sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, [
                 UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 },
             ]);

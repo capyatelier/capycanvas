@@ -11397,7 +11397,7 @@ fn phone_preferences_stays_reachable_by_finger_when_controls_ignore_fingers() {
 
     let tap_ignored = |h: &mut PhoneHarness, pt: [f32; 2]| {
         let src = ctk::PointerSource::Touch { id: 77 };
-        let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+        let palm = ctk::PalmTouch { controls_ignored: true };
         let t = h.now;
         h.now += 20_000_000;
         let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, pt, h.viewport, t).with_device_ns(t).with_palm(palm));
@@ -11464,14 +11464,14 @@ fn phone_zen_capy_tile_stays_reachable_by_finger_when_controls_ignore_fingers() 
     let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(pen, ctk::PointerPhase::Up, capy_pt, h.viewport, h.now + 10_000_000).with_device_ns(h.now + 10_000_000));
     h.apply(d.into_ui_actions().chain(u.into_ui_actions()));
     Arc::make_mut(&mut Arc::make_mut(&mut h.snap).settings).settings.pen_seen = true;
-    h.now += ctk::PEN_RECENT_NS + 100_000_000;
+    h.now += 100_000_000;
     h.host.update_snapshot(h.snap.clone(), h.now);
     let _ = h.frame();
     assert!(h.snap.layout.phone.hidden, "pen tap on Capy tile enters Zen");
 
     let zen_capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile)).expect("visible Zen Capy tile"));
     let src = ctk::PointerSource::Touch { id: 78 };
-    let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+    let palm = ctk::PalmTouch { controls_ignored: true };
     let t = h.now;
     let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, zen_capy_pt, h.viewport, t).with_device_ns(t).with_palm(palm));
     let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, zen_capy_pt, h.viewport, t + 10_000_000).with_device_ns(t + 10_000_000).with_palm(palm));

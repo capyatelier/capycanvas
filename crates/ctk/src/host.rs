@@ -881,46 +881,27 @@ pub fn dispatch_timers<C, S, PK, PM>(
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
 where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
-    let (mut out, guarded) = dispatch_timers_split(components, state, now_ns, tooltip_style, false, make_ctx);
-    out.merge_changes(&guarded);
-    out.ops.extend(guarded.ops);
-    out
-}
-
-pub fn dispatch_timers_split<C, S, PK, PM>(
-    components: &mut Components<C>, state: &mut S, now_ns: u64, tooltip_style: &TooltipStyle,
-    touch_pen_recent: bool, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) -> (WindowOutcome<C::Msg>, WindowOutcome<C::Msg>)
-where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
-    let (mut out, mut guarded_out) = (WindowOutcome::default(), WindowOutcome::default());
+    let mut out = WindowOutcome::default();
     let prev_cursor = {
         let shell = state.as_mut();
         if shell.popups.tick_tooltip(now_ns, tooltip_style) { out.popup_changed = true; out.a11y_changed = true; }
         shell.cursor_decision()
     };
     let before = components.interaction_snapshot();
-    let [(upd, tr), (guarded_upd, guarded_tr)] = {
+    let (upd, transition) = {
         let mut ctx = make_ctx(state);
-        let mut split = [(Update::ignored(), CaptureTransition::Unchanged), (Update::ignored(), CaptureTransition::Unchanged)];
-        for lane in ContactLane::PRIORITY {
-            let (u, t, g) = components.tick_gesture_lane(lane, &mut ctx, now_ns);
-            let slot = &mut split[usize::from(lane == ContactLane::Touch && (g || touch_pen_recent))];
-            slot.0.merge(u);
-            if slot.1 == CaptureTransition::Unchanged && t != CaptureTransition::Unchanged { slot.1 = t; }
-        }
-        split[0].0.merge(components.release_idle_scroll(&mut ctx, now_ns));
-        split
+        let (mut upd, transition) = components.tick_gesture(&mut ctx, now_ns);
+        upd.merge(components.release_idle_scroll(&mut ctx, now_ns));
+        (upd, transition)
     };
     let shell = state.as_mut();
-    shell.apply_capture_transition(tr, None, &mut out);
-    shell.apply_capture_transition(guarded_tr, None, &mut guarded_out);
+    shell.apply_capture_transition(transition, None, &mut out);
     shell.invalidate_pointer_paint(components, &before, &mut out);
     shell.apply_update(components, upd, &mut out);
-    shell.apply_update(components, guarded_upd, &mut guarded_out);
     let due = components.take_due(now_ns);
     shell.apply_update(components, due, &mut out);
     if shell.cursor_decision() != prev_cursor { out.cursor_changed = true; }
-    (out, guarded_out)
+    out
 }
 
 pub fn dispatch_secondary_click<C, S, PK, PM>(

@@ -1544,7 +1544,7 @@ fn control_press_stays_eligible_inside_expanded_bounds_and_yields_to_axis_scroll
 fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     use crate::{
         ContactArbiter, DrawingHand, NOMINAL_PT_PER_MM, PALM_ZONE_RADIUS_MM,
-        PALM_ZONE_SHORT_SIDE_FRACTION, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry,
+        PALM_ZONE_SHORT_SIDE_FRACTION, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry,
         TouchDecision, TouchRisk,
     };
 
@@ -1560,7 +1560,7 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     };
 
     let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    right.observe_pen_hover(pen_pos, Some([0.0, 0.0]), 10);
+    right.observe_pen_hover(pen_pos, Some([0.0, 0.0]));
     for deg in [270.0, 275.0, 315.0, 0.0, 29.5] {
         assert!(right.in_palm_zone(at_angle(deg, 100.0), geom), "right hand {deg}° inside");
     }
@@ -1570,7 +1570,7 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     assert!(!right.in_palm_zone(at_angle(315.0, expected_r + 1.0), geom), "beyond radius outside");
 
     let mut left = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Left, ignore_fingers_on_controls: false });
-    left.observe_pen_hover(pen_pos, Some([0.35, 0.0]), 10);
+    left.observe_pen_hover(pen_pos, Some([0.35, 0.0]));
     for deg in [100.5, 180.0, 225.0, 270.0] {
         assert!(left.in_palm_zone(at_angle(deg, 100.0), geom), "left hand {deg}° inside");
     }
@@ -1579,20 +1579,20 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     }
 
     let mut auto = ContactArbiter::default();
-    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 10);
+    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
     assert!(auto.in_palm_zone(at_angle(315.0, 100.0), geom));
     assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(225.0, 100.0), geom));
 
-    auto.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), 15);
-    assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom), "auto keeps side through grace");
+    auto.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]));
+    assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom), "auto keeps the side after a lift");
 
-    auto.observe_pen_hover(pen_pos, Some([-(PEN_TILT_HAND_THRESHOLD_RAD + 0.05), 0.0]), 20);
+    auto.observe_pen_hover(pen_pos, Some([-(PEN_TILT_HAND_THRESHOLD_RAD + 0.05), 0.0]));
     assert!(auto.in_palm_zone(at_angle(225.0, 100.0), geom));
     assert!(auto.in_palm_zone(at_angle(180.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(315.0, 100.0), geom));
 
-    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD * 0.5, 0.4]), 30);
+    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD * 0.5, 0.4]));
     for deg in [210.5, 225.0, 270.0, 315.0, 329.5] {
         assert!(auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand inside at {deg}°");
     }
@@ -1600,24 +1600,23 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
         assert!(!auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand outside at {deg}°");
     }
 
-    auto.observe_pen_hover(pen_pos, Some([0.0, 0.0]), 40);
+    auto.observe_pen_hover(pen_pos, Some([0.0, 0.0]));
     assert!(auto.in_palm_zone(at_angle(270.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(180.0, 100.0), geom), "left Size slider stays free when hand is unknown");
 
     let mut controls = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: true });
-    assert_eq!(controls.admit_touch(1, PointerPhase::Down, Some([50.0, 50.0]), 10, geom, TouchRisk::Standard), TouchDecision::Allow);
-    let _ = controls.admit_touch(1, PointerPhase::Up, Some([50.0, 50.0]), 20, geom, TouchRisk::Standard);
+    assert_eq!(controls.admit_touch(1, PointerPhase::Down, Some([50.0, 50.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
+    let _ = controls.admit_touch(1, PointerPhase::Up, Some([50.0, 50.0]), geom, TouchRisk::Standard);
     controls.set_pen_seen(true);
-    assert_eq!(controls.admit_touch(2, PointerPhase::Down, Some([50.0, 50.0]), 30, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    assert_eq!(controls.admit_touch(3, PointerPhase::Down, Some([50.0, 50.0]), 30, geom, TouchRisk::AlwaysAllowFinger), TouchDecision::Allow);
-    let _ = controls.admit_touch(2, PointerPhase::Up, Some([50.0, 50.0]), 40, geom, TouchRisk::Standard);
-    let _ = controls.admit_touch(3, PointerPhase::Up, Some([50.0, 50.0]), 40, geom, TouchRisk::AlwaysAllowFinger);
-    assert!(!controls.pen_recent(40 + PEN_RECENT_NS));
+    assert_eq!(controls.admit_touch(2, PointerPhase::Down, Some([50.0, 50.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(controls.admit_touch(3, PointerPhase::Down, Some([50.0, 50.0]), geom, TouchRisk::AlwaysAllowFinger), TouchDecision::Allow);
+    let _ = controls.admit_touch(2, PointerPhase::Up, Some([50.0, 50.0]), geom, TouchRisk::Standard);
+    let _ = controls.admit_touch(3, PointerPhase::Up, Some([50.0, 50.0]), geom, TouchRisk::AlwaysAllowFinger);
 }
 
 #[test]
-fn palm_zone_exact_ten_degree_tilt_and_contact_lift_grace() {
-    use crate::{ContactArbiter, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry};
+fn palm_zone_exact_ten_degree_tilt_and_contact_lift() {
+    use crate::{ContactArbiter, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry};
 
     let pen_pos = [600.0, 450.0];
     let geom = PalmGeometry::new([1200.0, 900.0], None);
@@ -1625,167 +1624,140 @@ fn palm_zone_exact_ten_degree_tilt_and_contact_lift_grace() {
         let rad = deg.to_radians();
         [pen_pos[0] + dist * rad.cos(), pen_pos[1] - dist * rad.sin()]
     };
-    let ms = 1_000_000u64;
 
     let mut exact = ContactArbiter::default();
-    exact.observe_pen_hover(pen_pos, Some([10.0_f32.to_radians(), 0.0]), 10 * ms);
+    exact.observe_pen_hover(pen_pos, Some([10.0_f32.to_radians(), 0.0]));
     assert!(!exact.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10 deg tilt must remain unknown");
     assert!(exact.in_palm_zone(at_angle(225.0, 100.0), geom), "independent 10 deg tilt stays in unknown sector");
 
     let mut tilted = ContactArbiter::default();
-    tilted.observe_pen_hover(pen_pos, Some([10.5_f32.to_radians(), 0.0]), 20 * ms);
+    tilted.observe_pen_hover(pen_pos, Some([10.5_f32.to_radians(), 0.0]));
     assert!(tilted.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10.5 deg tilt must resolve Right hand");
     assert!(!tilted.in_palm_zone(at_angle(225.0, 100.0), geom), "Right hand excludes 225 deg");
     assert!((PEN_TILT_HAND_THRESHOLD_RAD - 10.0_f32.to_radians()).abs() < 1e-6);
 
     let mut stroke = ContactArbiter::default();
-    stroke.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 100 * ms);
-    stroke.on_pen_event(7, PointerPhase::Move, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 120 * ms);
-    stroke.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), 150 * ms);
-    assert!(stroke.pen_recent(150 * ms + 500 * ms));
-    assert!(stroke.in_palm_zone(at_angle(0.0, 100.0), geom), "Right hand from Down/Move survives zero-tilt Up through grace");
-    assert!(!stroke.in_palm_zone(at_angle(225.0, 100.0), geom), "Left-down 225 deg stays outside Right sector during grace");
-    assert!(!stroke.pen_recent(150 * ms + PEN_RECENT_NS));
-}
-
-#[test]
-fn mid_gesture_hover_during_move_does_not_guard_later_release() {
-    use crate::{PalmTouch, TouchRisk};
-
-    let ms = 1_000_000u64;
-    let vp = [1200.0, 900.0];
-    let mut comps = crate::Components::<ParentedComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
-    let f = PointerSource::Touch { id: 1 };
-    let ev = |phase, pos, t, recent| PointerEvent::from_source(f, phase, pos, vp, t).with_palm(PalmTouch { pen_recent: recent, controls_ignored: false });
-    let _ = comps.admit_pointer(&ev(PointerPhase::Down, [100.0, 100.0], 10 * ms, false), TouchRisk::Standard);
-    let mv = ev(PointerPhase::Move, [140.0, 100.0], 60 * ms, true);
-    let _ = comps.admit_pointer(&mv, TouchRisk::Standard);
-    let up = ev(PointerPhase::Up, [180.0, 100.0], 1_300 * ms, false);
-    assert!(!comps.touch_is_palm_guarded(&up), "mid-gesture hover during Move must not poison release after grace");
+    stroke.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
+    stroke.on_pen_event(7, PointerPhase::Move, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
+    stroke.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]));
+    assert!(stroke.in_palm_zone(at_angle(0.0, 100.0), geom), "Right hand from Down/Move survives a zero-tilt Up");
+    assert!(!stroke.in_palm_zone(at_angle(225.0, 100.0), geom), "Left-down 225 deg stays outside the Right sector");
 }
 
 #[test]
 fn the_palm_zone_ends_with_the_pen_unless_a_palm_it_caught_still_rests() {
-    use crate::{ContactArbiter, DrawingHand, PEN_RECENT_NS, PalmGeometry, TouchDecision::*, TouchRisk};
+    use crate::{ContactArbiter, DrawingHand, PalmGeometry, TouchDecision::*, TouchRisk};
 
-    let ms = 1_000_000u64;
     let (pen, tilt) = ([600.0, 450.0], Some([0.35, 0.0]));
     let (in_zone, beside, outside) = ([680.0, 520.0], [720.0, 540.0], [200.0, 200.0]);
-    let touch = |a: &mut ContactArbiter, id, phase, pos, at| {
-        a.admit_touch(id, phase, Some(pos), at * ms, PalmGeometry::new([1200.0, 900.0], None), TouchRisk::Standard)
+    let touch = |a: &mut ContactArbiter, id, phase, pos| {
+        a.admit_touch(id, phase, Some(pos), PalmGeometry::new([1200.0, 900.0], None), TouchRisk::Standard)
     };
     for (hovers, ignore_fingers_on_controls) in [(false, false), (true, false), (false, true)] {
         let policy = PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls };
         let stroke = |a: &mut ContactArbiter| {
-            a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt, 100 * ms);
-            a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt, 200 * ms);
-            if hovers { a.observe_pen_hover(pen, tilt, 205 * ms); }
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt);
+            a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt);
+            if hovers { a.observe_pen_hover(pen, tilt); }
         };
         let after_lift = if ignore_fingers_on_controls { Suppress } else { Allow };
 
         let mut a = ContactArbiter::new(policy);
         stroke(&mut a);
         if hovers {
-            assert_eq!(touch(&mut a, 1, PointerPhase::Down, in_zone, 210), Suppress, "the zone holds while the pen hovers");
-            touch(&mut a, 1, PointerPhase::Up, in_zone, 215);
-            a.end_pen_hover(220 * ms);
+            assert_eq!(touch(&mut a, 1, PointerPhase::Down, in_zone), Suppress, "the zone holds while the pen hovers");
+            touch(&mut a, 1, PointerPhase::Up, in_zone);
+            a.end_pen_hover();
         }
         for (id, pos) in [(2, in_zone), (3, beside)] {
-            assert_eq!(touch(&mut a, id, PointerPhase::Down, pos, 230), after_lift, "a two-finger tap works as soon as the pen is away");
+            assert_eq!(touch(&mut a, id, PointerPhase::Down, pos), after_lift, "a two-finger tap works as soon as the pen is away");
         }
         for (id, pos) in [(2, in_zone), (3, beside)] {
-            assert_eq!(touch(&mut a, id, PointerPhase::Up, pos, 300), after_lift);
+            assert_eq!(touch(&mut a, id, PointerPhase::Up, pos), after_lift);
         }
-        assert!(a.pen_recent(1_100 * ms) && !a.pen_recent(1_300 * ms), "risky actions stay guarded for a second");
 
         let mut a = ContactArbiter::new(policy);
-        a.observe_pen_hover(pen, tilt, 50 * ms);
-        assert_eq!(touch(&mut a, 1, PointerPhase::Down, in_zone, 60), Suppress);
+        a.observe_pen_hover(pen, tilt);
+        assert_eq!(touch(&mut a, 1, PointerPhase::Down, in_zone), Suppress);
         stroke(&mut a);
-        a.end_pen_hover(220 * ms);
-        for (id, phase, at) in [
-            (2, PointerPhase::Down, 1_500), (1, PointerPhase::Up, 1_600), (3, PointerPhase::Down, 1_700), (2, PointerPhase::Up, 1_800), (3, PointerPhase::Up, 1_900),
-        ] {
-            assert_eq!(touch(&mut a, id, phase, beside, at), Suppress, "a resting palm that shifts stays rejected");
+        a.end_pen_hover();
+        for (id, phase) in [(2, PointerPhase::Down), (1, PointerPhase::Up), (3, PointerPhase::Down), (2, PointerPhase::Up), (3, PointerPhase::Up)] {
+            assert_eq!(touch(&mut a, id, phase, beside), Suppress, "a resting palm that shifts stays rejected");
         }
-        assert_eq!(a.pen_recent_until_ns(), 1_900 * ms + PEN_RECENT_NS);
-        assert_eq!(touch(&mut a, 4, PointerPhase::Down, in_zone, 1_910), after_lift, "the zone ends with the last of the palm");
+        assert_eq!(touch(&mut a, 4, PointerPhase::Down, in_zone), after_lift, "the zone ends with the last of the palm");
     }
 
     let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt, 100 * ms);
-    assert_eq!(touch(&mut a, 1, PointerPhase::Down, outside, 150), Suppress);
-    a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt, 200 * ms);
-    assert_eq!(a.pen_recent_until_ns(), 200 * ms + PEN_RECENT_NS, "a finger outside the zone is not a palm");
-    assert_eq!(touch(&mut a, 2, PointerPhase::Down, in_zone, 210), Allow);
+    a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt);
+    assert_eq!(touch(&mut a, 1, PointerPhase::Down, outside), Suppress);
+    a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt);
+    assert_eq!(touch(&mut a, 2, PointerPhase::Down, in_zone), Allow, "a finger outside the zone is not a palm");
 }
 
 #[test]
 fn pen_arrival_classifier_anchors_in_zone_preserves_outside_on_hover_and_keeps_view_on_down() {
-    use crate::{ContactArbiter, DrawingHand, PEN_RECENT_NS, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
+    use crate::{ContactArbiter, DrawingHand, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
 
-    let ms = 1_000_000u64;
     let geom = PalmGeometry::new([1200.0, 900.0], None);
 
     let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    assert_eq!(right.admit_touch(1, PointerPhase::Down, Some([680.0, 500.0]), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
-    assert_eq!(right.admit_touch(2, PointerPhase::Down, Some([350.0, 300.0]), 12 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
-    let hover = right.observe_pen_hover_with_touches([600.0, 450.0], Some([0.35, 0.0]), 20 * ms, geom, &[(1, [680.0, 500.0]), (2, [350.0, 300.0])]);
+    assert_eq!(right.admit_touch(1, PointerPhase::Down, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(right.admit_touch(2, PointerPhase::Down, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
+    let hover = right.observe_pen_hover_with_touches([600.0, 450.0], Some([0.35, 0.0]), geom, &[(1, [680.0, 500.0]), (2, [350.0, 300.0])]);
     assert_eq!(hover, vec![(1, PenTouchAction::Cancel), (2, PenTouchAction::Continue)]);
     assert!(right.is_touch_suppressed(1) && !right.is_touch_suppressed(2));
 
-    let hover_move = right.observe_pen_hover_with_touches([300.0, 260.0], Some([0.35, 0.0]), 30 * ms, geom, &[(2, [350.0, 300.0])]);
+    let hover_move = right.observe_pen_hover_with_touches([300.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
     assert!(hover_move.is_empty());
 
-    right.end_pen_hover(40 * ms);
-    assert_eq!(right.pen_recent_until_ns(), u64::MAX, "retrospectively anchored palm must hold recency after hover exit");
-    let reentry = right.observe_pen_hover_with_touches([280.0, 260.0], Some([0.35, 0.0]), 100 * ms, geom, &[(2, [350.0, 300.0])]);
+    right.end_pen_hover();
+    assert_eq!(right.admit_touch(3, PointerPhase::Down, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress, "a palm caught on arrival keeps the zone after hover exit");
+    assert_eq!(right.admit_touch(3, PointerPhase::Up, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    let reentry = right.observe_pen_hover_with_touches([280.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
     assert_eq!(reentry, vec![(2, PenTouchAction::Cancel)], "hover re-entry beside a resting palm must re-evaluate at new pose");
-    assert_eq!(right.admit_touch(1, PointerPhase::Up, Some([680.0, 500.0]), 200 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    assert_eq!(right.admit_touch(2, PointerPhase::Up, Some([350.0, 300.0]), 250 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    right.end_pen_hover(260 * ms);
-    assert_eq!(right.pen_recent_until_ns(), 260 * ms + PEN_RECENT_NS);
+    assert_eq!(right.admit_touch(1, PointerPhase::Up, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(right.admit_touch(2, PointerPhase::Up, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    right.end_pen_hover();
+    assert_eq!(right.admit_touch(4, PointerPhase::Down, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
 
     let mut down = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    assert_eq!(down.admit_touch(10, PointerPhase::Down, Some([680.0, 500.0]), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
-    assert_eq!(down.admit_touch(11, PointerPhase::Down, Some([200.0, 200.0]), 12 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
-    let actions = down.on_pen_down(7, [600.0, 450.0], Some([0.35, 0.0]), 20 * ms, geom, &[(10, [680.0, 500.0]), (11, [200.0, 200.0])]);
+    assert_eq!(down.admit_touch(10, PointerPhase::Down, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(down.admit_touch(11, PointerPhase::Down, Some([200.0, 200.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
+    let actions = down.on_pen_down(7, [600.0, 450.0], Some([0.35, 0.0]), geom, &[(10, [680.0, 500.0]), (11, [200.0, 200.0])]);
     assert_eq!(actions, vec![(10, PenTouchAction::Cancel), (11, PenTouchAction::CancelKeepView)]);
-    down.on_pen_event(7, PointerPhase::Up, Some([600.0, 450.0]), Some([0.35, 0.0]), 40 * ms);
-    assert_eq!(down.pen_recent_until_ns(), u64::MAX, "in-zone Down contact is anchored");
-    assert_eq!(down.admit_touch(10, PointerPhase::Up, Some([680.0, 500.0]), 50 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    assert_eq!(down.pen_recent_until_ns(), 50 * ms + PEN_RECENT_NS, "outside CancelKeepView contact must not anchor");
+    down.on_pen_event(7, PointerPhase::Up, Some([600.0, 450.0]), Some([0.35, 0.0]));
+    assert_eq!(down.admit_touch(12, PointerPhase::Down, Some([690.0, 510.0]), geom, TouchRisk::Standard), TouchDecision::Suppress, "in-zone Down contact is anchored");
+    assert_eq!(down.admit_touch(12, PointerPhase::Up, Some([690.0, 510.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(down.admit_touch(10, PointerPhase::Up, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(down.admit_touch(13, PointerPhase::Down, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Allow, "outside CancelKeepView contact must not anchor");
 
     let mut left = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Left, ignore_fingers_on_controls: false });
-    let left_actions = left.on_pen_down(7, [600.0, 450.0], Some([-0.35, 0.0]), 20 * ms, geom, &[(20, [520.0, 500.0]), (21, [680.0, 500.0])]);
+    let left_actions = left.on_pen_down(7, [600.0, 450.0], Some([-0.35, 0.0]), geom, &[(20, [520.0, 500.0]), (21, [680.0, 500.0])]);
     assert_eq!(left_actions, vec![(20, PenTouchAction::Cancel), (21, PenTouchAction::CancelKeepView)]);
 
     let mut unknown = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
-    let unknown_actions = unknown.on_pen_down(7, [600.0, 450.0], Some([0.0, 0.0]), 20 * ms, geom, &[(30, [600.0, 540.0]), (31, [600.0, 320.0])]);
+    let unknown_actions = unknown.on_pen_down(7, [600.0, 450.0], Some([0.0, 0.0]), geom, &[(30, [600.0, 540.0]), (31, [600.0, 320.0])]);
     assert_eq!(unknown_actions, vec![(30, PenTouchAction::Cancel), (31, PenTouchAction::CancelKeepView)]);
 }
 
 #[test]
 fn focus_loss_end_live_pens_preserves_anchor_across_regain() {
-    use crate::{ContactArbiter, DrawingHand, PEN_RECENT_NS, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
+    use crate::{ContactArbiter, DrawingHand, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
 
-    let ms = 1_000_000u64;
     let pen_pos = [600.0, 450.0];
     let in_zone = [680.0, 500.0];
     let geom = PalmGeometry::new([1200.0, 900.0], None);
 
     let mut anchor = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    assert_eq!(anchor.admit_touch(1, PointerPhase::Down, Some(in_zone), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
-    assert_eq!(anchor.observe_pen_hover_with_touches(pen_pos, Some([0.35, 0.0]), 20 * ms, geom, &[(1, in_zone)]), vec![(1, PenTouchAction::Cancel)]);
-    anchor.end_pen_hover(30 * ms);
-    anchor.end_live_pens(100 * ms);
-    assert_eq!(anchor.pen_recent_until_ns(), u64::MAX, "focus loss must keep held anchor protection and pose");
-    assert_eq!(anchor.admit_touch(2, PointerPhase::Down, Some(in_zone), 1_500 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress,
-        "after focus loss and regain while anchor A rests past 1 s, in-zone B must stay blocked");
-    assert_eq!(anchor.admit_touch(2, PointerPhase::Up, Some(in_zone), 1_550 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    assert_eq!(anchor.admit_touch(1, PointerPhase::Up, Some(in_zone), 1_600 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
-    assert_eq!(anchor.pen_recent_until_ns(), 1_600 * ms + PEN_RECENT_NS, "anchor A release must start a fresh 1 s grace");
-    assert_eq!(anchor.admit_touch(3, PointerPhase::Down, Some(in_zone), 1_700 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(anchor.admit_touch(1, PointerPhase::Down, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(anchor.observe_pen_hover_with_touches(pen_pos, Some([0.35, 0.0]), geom, &[(1, in_zone)]), vec![(1, PenTouchAction::Cancel)]);
+    anchor.end_pen_hover();
+    anchor.end_live_pens();
+    assert_eq!(anchor.admit_touch(2, PointerPhase::Down, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Suppress,
+        "after focus loss and regain while anchor A rests, in-zone B must stay blocked");
+    assert_eq!(anchor.admit_touch(2, PointerPhase::Up, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(anchor.admit_touch(1, PointerPhase::Up, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(anchor.admit_touch(3, PointerPhase::Down, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Allow);
 }
 
 #[test]
@@ -3495,24 +3467,23 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
             out.suppressed
         };
 
-        let guarded = PalmTouch { pen_recent: true, controls_ignored: false };
-        let ignored = PalmTouch { pen_recent: true, controls_ignored: true };
+        let ignored = PalmTouch { controls_ignored: true };
         let moved = [palm_target[0] + drift[0], palm_target[1] + drift[1]];
 
         send(pen, Down, dial_c, ms(100), PalmTouch::NONE);
         if mode == "during_tap1_up" || mode == "during_tap1_cancel" {
-            assert!(send(palm, Down, palm_target, ms(110), guarded), "{mode}: palm Down while pen is down must suppress");
+            assert!(send(palm, Down, palm_target, ms(110), PalmTouch::NONE), "{mode}: palm Down while pen is down must suppress");
         }
         send(pen, Up, dial_c, ms(120), PalmTouch::NONE);
 
         match mode {
             "during_tap1_up" => {
-                assert!(send(palm, Move, moved, ms(150), guarded), "{mode}: suppressed palm Move must stay suppressed");
-                assert!(send(palm, Up, palm_target, ms(170), guarded), "{mode}: suppressed palm Up must stay suppressed");
+                assert!(send(palm, Move, moved, ms(150), PalmTouch::NONE), "{mode}: suppressed palm Move must stay suppressed");
+                assert!(send(palm, Up, palm_target, ms(170), PalmTouch::NONE), "{mode}: suppressed palm Up must stay suppressed");
             }
             "during_tap1_cancel" => {
-                assert!(send(palm, Move, moved, ms(150), guarded), "{mode}: suppressed palm Move must stay suppressed");
-                assert!(send(palm, Cancel, palm_target, ms(170), guarded), "{mode}: suppressed palm Cancel must stay suppressed");
+                assert!(send(palm, Move, moved, ms(150), PalmTouch::NONE), "{mode}: suppressed palm Move must stay suppressed");
+                assert!(send(palm, Cancel, palm_target, ms(170), PalmTouch::NONE), "{mode}: suppressed palm Cancel must stay suppressed");
             }
             "controls_ignored_up" => {
                 assert!(send(palm, Down, palm_target, ms(140), ignored));
@@ -3524,20 +3495,20 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
                 assert!(send(palm, Move, moved, ms(160), ignored));
                 assert!(send(palm, Cancel, palm_target, ms(180), ignored));
             }
-            "palm_guarded_up" => {
-                send(palm, Down, palm_target, ms(140), guarded);
-                send(palm, Move, moved, ms(160), guarded);
-                send(palm, Move, palm_target, ms(170), guarded);
-                send(palm, Up, palm_target, ms(180), guarded);
+            "palm_up" => {
+                send(palm, Down, palm_target, ms(140), PalmTouch::NONE);
+                send(palm, Move, moved, ms(160), PalmTouch::NONE);
+                send(palm, Move, palm_target, ms(170), PalmTouch::NONE);
+                send(palm, Up, palm_target, ms(180), PalmTouch::NONE);
             }
-            "palm_guarded_cancel" => {
-                send(palm, Down, palm_target, ms(140), guarded);
-                send(palm, Move, moved, ms(160), guarded);
-                send(palm, Cancel, palm_target, ms(180), guarded);
+            "palm_cancel" => {
+                send(palm, Down, palm_target, ms(140), PalmTouch::NONE);
+                send(palm, Move, moved, ms(160), PalmTouch::NONE);
+                send(palm, Cancel, palm_target, ms(180), PalmTouch::NONE);
             }
-            "palm_guarded_resting_on_tap2" => {
-                send(palm, Down, palm_target, ms(140), guarded);
-                send(palm, Move, moved, ms(160), guarded);
+            "palm_resting_on_tap2" => {
+                send(palm, Down, palm_target, ms(140), PalmTouch::NONE);
+                send(palm, Move, moved, ms(160), PalmTouch::NONE);
             }
             "same_pen_retires" => {
                 send(pen, Down, palm_target, ms(140), PalmTouch::NONE);
@@ -3550,8 +3521,8 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
 
         send(pen, Down, dial_c, ms(220), PalmTouch::NONE);
         send(pen, Up, dial_c, ms(240), PalmTouch::NONE);
-        if mode == "palm_guarded_resting_on_tap2" {
-            send(palm, Up, moved, ms(260), guarded);
+        if mode == "palm_resting_on_tap2" {
+            send(palm, Up, moved, ms(260), PalmTouch::NONE);
         }
         msgs
     };
@@ -3565,9 +3536,9 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
             "during_tap1_cancel",
             "controls_ignored_up",
             "controls_ignored_cancel",
-            "palm_guarded_up",
-            "palm_guarded_cancel",
-            "palm_guarded_resting_on_tap2",
+            "palm_up",
+            "palm_cancel",
+            "palm_resting_on_tap2",
         ] {
             let msgs = run(mode, pos, drift);
             assert_eq!(
@@ -3586,7 +3557,7 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
 }
 
 #[test]
-fn non_guarded_tap_bound_press_on_other_control_clears_other_lanes_seed() {
+fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_never_does() {
     use crate::{
         Component, ComponentInput, Components, GestureOffers, LeafOffers, MouseButton, OwnedHits, PalmTouch,
         PointerEvent, PointerPhase, PointerSource, RoutedHit, TapBinding, Update, WindowShell,
@@ -3690,11 +3661,10 @@ fn non_guarded_tap_bound_press_on_other_control_clears_other_lanes_seed() {
         assert_eq!(saw_double, expect_double, "{label}: msgs={msgs:?}");
     };
 
-    run(finger, center(dial_b), PalmTouch::NONE, false, "non-guarded finger on other tap-bound control clears pen seed");
+    run(finger, center(dial_b), PalmTouch::NONE, true, "a finger on another tap-bound control leaves the pen seed");
     run(mouse, center(dial_b), PalmTouch::NONE, false, "mouse on other tap-bound control clears pen seed");
-    run(finger, center(dial_b), PalmTouch { pen_recent: true, controls_ignored: false }, true, "guarded pen_recent finger must not clear pen seed");
-    run(finger, center(dial_b), PalmTouch { pen_recent: true, controls_ignored: true }, true, "suppressed controls_ignored finger must not clear pen seed");
-    run(finger, center(plain), PalmTouch::NONE, true, "non-guarded finger on no-binding control must not clear pen seed");
+    run(finger, center(dial_b), PalmTouch { controls_ignored: true }, true, "suppressed controls_ignored finger must not clear pen seed");
+    run(finger, center(plain), PalmTouch::NONE, true, "a finger on a control without a tap binding leaves the pen seed");
 
     let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(CrossLaneComp);
@@ -3704,7 +3674,7 @@ fn non_guarded_tap_bound_press_on_other_control_clears_other_lanes_seed() {
         dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
     };
     let reused = PointerSource::Touch { id: 42 };
-    let ignored = PalmTouch { pen_recent: true, controls_ignored: true };
+    let ignored = PalmTouch { controls_ignored: true };
     assert!(send(&mut c, &mut shell, reused, Down, center(dial_b), ms(10), ignored).suppressed);
     assert!(send(&mut c, &mut shell, reused, Move, [center(dial_b)[0] + 12.0, center(dial_b)[1]], ms(20), ignored).suppressed);
     let _ = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(100), PalmTouch::NONE);
@@ -3714,5 +3684,5 @@ fn non_guarded_tap_bound_press_on_other_control_clears_other_lanes_seed() {
     let fresh_up = send(&mut c, &mut shell, reused, Up, center(dial_b), ms(170), PalmTouch::NONE);
     assert_eq!(fresh_up.intents_vec(), vec![Msg::Tap(Target::DialB, Up, 1)]);
     let pen_d2 = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(220), PalmTouch::NONE);
-    assert!(pen_d2.intents_vec().is_empty(), "reused non-guarded Down on other tap-bound control clears pen seed");
+    assert_eq!(pen_d2.intents_vec(), vec![Msg::Tap(Target::DialA, Down, 2)]);
 }

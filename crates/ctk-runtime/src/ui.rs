@@ -293,8 +293,6 @@ pub trait CtkApp: MaybeSend + 'static {
         crate::state::PresentedPalm::default()
     }
 
-    fn sync_pen_recent(&mut self, _pen_recent: bool) {}
-
     fn register_render_nodes(
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
@@ -1156,7 +1154,6 @@ impl<App: CtkApp> UiLoop<App> {
         if let Some(deadline_ns) = self.app.next_timer_ns()
             && now_ns >= deadline_ns
         {
-            self.app.sync_pen_recent(self.shared.shell.pen_recent_at(now_ns));
             let out = self.app.handle_input(AppInput::TimerTick { now_ns });
             self.dispatch_input_outcome(out, now_ns, 0);
             true

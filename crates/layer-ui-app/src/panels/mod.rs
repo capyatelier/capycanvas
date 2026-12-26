@@ -41,7 +41,7 @@ pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 
 #[derive(Debug)]
 pub enum SessionCommand {
-    Ui(UiAction), PalmGuardedUi(UiAction), Proof(ProofAction),
+    Ui(UiAction), Proof(ProofAction),
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
@@ -783,17 +783,6 @@ impl PanelRegistry {
             PanelBody::Layers(layers) => layers.arm_rename_ack(target, ack_floor),
             _ => false,
         })
-    }
-
-    pub(crate) fn pulse_active_layer_row(&mut self, document: u64, layer_id: u64) -> bool {
-        let mut pulsed = false;
-        for instance in self.instances.values_mut() {
-            if let PanelBody::Layers(layers) = &mut instance.body {
-                layers.pulse_active_row(document, layer_id);
-                pulsed = true;
-            }
-        }
-        pulsed
     }
 
     fn select_rename_owner(&mut self, preferred: Option<MountId>) -> Option<MountId> {

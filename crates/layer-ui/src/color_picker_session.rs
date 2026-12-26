@@ -257,9 +257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let down_ns = self.touch.contacts.first_down_ns();
         self.cancel_picker();
         self.eyedropper.picking.consumed.retain(|&contact| contact != (PointerKind::Touch, held));
-        let (down_recent, current_recent) = (self.touch.down_pen_recent, self.touch.current_pen_recent);
         self.touch.clear();
-        (self.touch.down_pen_recent, self.touch.current_pen_recent) = (down_recent, current_recent);
         self.touch.sample(held, ContactPhase::Down, position, down_ns, self.interaction.touch_policy, true);
         self.capture_gesture_camera(true);
         self.add_gesture_camera_member(held, position);

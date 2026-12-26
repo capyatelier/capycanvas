@@ -1705,9 +1705,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.state.command_search.as_mut().unwrap().parameter = Some(descriptor);
                 } else {
                     match self.resolve_catalog_action(&id, value).map(|action| self.resolve_cycle_tool(action)) {
-                        Ok(action) if self.palm_guarded_dispatch && self.action_is_palm_guarded(&action) => {
-                            return Ok(UiChange::default());
-                        }
                         Ok(action) => {
                             let previous = self.state.command_search.take();
                             match self.dispatch(action) {

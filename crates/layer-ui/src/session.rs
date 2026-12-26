@@ -414,7 +414,6 @@ pub struct UiSession<R: CanvasRenderer> {
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     active_dispatch_seq: Option<u64>,
-    palm_guarded_dispatch: bool,
     wet_waits: deferred_edits::WetWaits,
     switch_contacts: deferred_edits::SwitchContacts,
     selection_masks: selection_masks::SelectionMasks,
@@ -795,7 +794,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_drag_tabs: Default::default(),
             workspace_model_revision: 0,
             workspace_content_revision: 0,
-            palm_guarded_dispatch: false,
             workspace_history,
             workspace_transition: false,
             workspace_access: WorkspaceAccess::Writable,
@@ -1463,7 +1461,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
-        let silent_touch = self.touch.gestures_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
+        let silent_touch = self.touch.navigation_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
         if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, position, .. } = &input {
             if self.state.customization.header_editing {
                 reply.handled = true;
@@ -1499,8 +1497,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut reply = self.route_recognized_input(input, silent_touch, gesture, touch_end, &mut settled, reply)?;
         self.complete_recognized_touch(touch_end, &mut settled, &mut reply);
         if !self.touch.contacts.active() {
-            self.touch.gestures_only = false;
-            self.touch.down_pen_recent = false;
+            self.touch.navigation_only = false;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         Ok(reply)
@@ -3772,82 +3769,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    fn moving_roots_include_effect(&self, dragged: Option<u64>) -> bool {
-        let doc = self.engine.document();
-        let roots = match dragged {
-            Some(id) => {
-                let Ok(handle) = occurrence_handle(id) else { return false };
-                if self.selected_layers().contains(&handle) { doc.layer_roots(self.selected_layers()) } else { vec![handle] }
-            }
-            None => doc.layer_roots(self.selected_layers()),
-        };
-        roots.into_iter().any(|h| doc.scene().effect(h).is_some())
-    }
-
-    pub(crate) fn action_is_palm_guarded(&self, action: &UiAction) -> bool {
-        use {BrushLibraryAction as BL, BrushSettingsAction as BS, CommandId as C, EffectAction as E, LayerAction as L, PaletteCommand as P, SelectionAction as S};
-        let mask_editing = self.selection_masks.target().is_some();
-        match action.unscoped() {
-            UiAction::Control { input } => input.inner_action().is_some_and(|a| self.action_is_palm_guarded(a)),
-            UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } } => self.action_is_palm_guarded(action),
-            UiAction::CycleTool { family } => self.action_is_palm_guarded(&UiAction::Invoke { command: self.next_cycle_tool_command(*family) }),
-            UiAction::SelectLayer { .. } | UiAction::LayerGesture { .. } | UiAction::LayerContextMenu { .. } | UiAction::Tonal { .. }
-            | UiAction::FrequencySeparation { action: FrequencySeparationAction::Apply, .. } => true,
-            UiAction::Selection { action } => !matches!(action, S::ResizeRadius { .. } | S::CancelResize { .. }),
-            UiAction::Layer { action } => match action {
-                L::Select { .. } | L::SelectContent { .. } | L::SelectRow { .. } | L::ToggleSelection { .. } | L::SelectAllLayers { .. }
-                | L::Deselect | L::InvertSelection | L::SelectAdjacent { .. } | L::Context { .. } | L::Lock { .. } | L::AlphaLock { .. }
-                | L::ToggleAlphaLock { .. } | L::ToggleActiveAlphaLock | L::Reference { .. } | L::ReferenceSelection | L::GroupSelected
-                | L::Ungroup { .. } | L::New { .. } | L::NewVector | L::NewBelow | L::Duplicate { .. } | L::DuplicateSelected
-                | L::Delete { .. } | L::DeleteSelected | L::AddMask { .. } | L::PasteMask { .. } | L::ShowMask { .. } | L::ApplyMask { .. }
-                | L::DeleteMask { .. } | L::MaskSelection { .. } | L::InvertMask { .. } | L::ClearMask { .. } | L::FillSelection
-                | L::Clear { .. } | L::Flatten | L::RasterizeSource { .. } | L::AttachEffect { .. } => true,
-                L::Collapse { id } => occurrence_handle(*id).is_ok_and(|group| {
-                    let scene = self.engine.document().scene();
-                    !self.layer_interaction.collapsed.contains(&group)
-                        && self.engine.document().working.occurrence.is_some_and(|mut cur| loop {
-                            if cur == group { break true; }
-                            let Some(parent) = scene.parent(cur) else { break false; };
-                            cur = parent;
-                        })
-                }),
-                L::ToggleActiveClip => self.active_clip_action().is_some_and(|resolved| self.action_is_palm_guarded(&UiAction::Layer { action: resolved })),
-                L::Clip { id, .. } | L::Reparent { id, .. } => occurrence_handle(*id).is_ok_and(|h| self.engine.document().scene().effect(h).is_some()),
-                L::Drop { id, .. } => self.moving_roots_include_effect(Some(*id)),
-                L::Tool { tool } => mask_editing && tool.returns_to_artwork(),
-                _ => false,
-            },
-            UiAction::Effect { action } => matches!(action, E::Insert { .. } | E::InsertAttached { .. } | E::TryFilter { .. } | E::ApplyTrial { .. } | E::DiscardTrial { .. } | E::DeletePaper { .. }),
-            UiAction::BrushSettings { action } => matches!(action, BS::Delete | BS::ResetAll | BS::Menu { action: crate::brush_settings::BrushMenuAction::Delete, .. }),
-            UiAction::BrushLibrary { action } => matches!(action, BL::DeleteSet { .. }),
-            UiAction::PaletteCommand { command, .. } => matches!(command, P::RemovePalette { .. } | P::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } }),
-            UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } } }
-            | UiAction::ColorEdit { action: ColorAction::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } }, .. } => true,
-            UiAction::Invoke { command: C::RaiseLayer | C::LowerLayer } => self.moving_roots_include_effect(None),
-            UiAction::Invoke { command } => matches!(
-                command,
-                C::AddLayer | C::NewVectorLayer | C::DeleteLayer | C::NewDodgeBurnLayer | C::EditLayerMask | C::EditLayerContent
-                | C::MaskSelection | C::ApplyLayerMask | C::InvertLayerMask | C::UseReferenceBelow | C::SelectionReference
-                | C::SelectionVisible | C::SelectionEditing | C::ImportImage | C::PasteImage | C::PasteInPlace | C::PasteAtView
-                | C::PasteAtCursor | C::PasteInto | C::CopySelectionToLayer | C::CutSelectionToLayer | C::ConvertToObject
-                | C::QuickMask | C::ReturnToArtwork | C::NewSelectionLayer | C::SaveSelectionLayer | C::LoadSelectionLayer
-                | C::InvertSelectionLayer | C::TonalSelect | C::Reselect | C::FillSelectionMask | C::ClearSelectionMask
-                | C::SelectAll | C::Deselect | C::InvertSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection
-                | C::BorderSelection | C::SmoothSelection | C::TransformSelectionOutline | C::FillSelection | C::ClearSelected
-                | C::ClearOutside | C::CompleteSelection | C::CancelSelection | C::RemoveSelectionPoint | C::CropCanvasToSelection
-                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::NewPerspectiveRuler | C::DeleteRuler | C::ClearLayer | C::Cut
-                | C::DiscardPaintEdits | C::RasterizeSource | C::RasterizeLayer | C::MergeDown | C::MergeVisible | C::FlattenImage
-                | C::StampVisible | C::MergeGroup | C::Trim | C::LiquifyReset
-            ) || (mask_editing && self.command_canvas_tool(*command).is_some_and(LayerCanvasTool::returns_to_artwork)),
-            _ => false,
-        }
-    }
-
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
         let action = if self.defers(&action) { action } else { self.resolve_cycle_tool(action) };
-        if self.palm_guarded_dispatch && self.action_is_palm_guarded(&action) {
-            return Ok(UiChange::default());
-        }
         if self.stale_layer_edit(&action) {
             return Ok(UiChange::default());
         }
@@ -3888,14 +3811,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch_user_action_with_seq(&mut self, action: UiAction, seq: u64) -> Result<UiChange, String> {
-        self.dispatch_user_action_with_guard(action, seq, false)
-    }
-
-    pub fn dispatch_user_action_with_guard(&mut self, action: UiAction, seq: u64, palm_guarded: bool) -> Result<UiChange, String> {
         let previous = std::mem::replace(&mut self.active_dispatch_seq, (seq > 0).then_some(seq));
-        let prev_guard = std::mem::replace(&mut self.palm_guarded_dispatch, palm_guarded);
         let result = self.dispatch_user_action(action);
-        self.palm_guarded_dispatch = prev_guard;
         self.active_dispatch_seq = previous;
         result
     }
@@ -6493,7 +6410,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !idle {
             return self.changed(0, false);
         }
-        let single_pan = !self.touch.gestures_only
+        let single_pan = !self.touch.navigation_only
             && (self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas);
         self.prepare_gesture_camera_motion();
         let revision_before = self.state.camera.revision;

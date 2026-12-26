@@ -236,12 +236,6 @@ pub(crate) fn point_in_expanded_bounds(rect: Rect, mask: Option<ctk_scene::HitMa
     point_in_expanded_rect(rect, pos, slop) && mask.is_none_or(|m| m.contains_expanded(rect, pos, slop))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchGuard {
-    Guarded,
-    Suppressed,
-}
-
 #[derive(Clone, Copy)]
 struct PressRecord {
     rect: Rect, mask: Option<ctk_scene::HitMask>, slop: f32,
@@ -515,7 +509,7 @@ pub struct Components<C: Component> {
     gestures: [Option<gestures::MountedContacts<C>>; ContactLane::COUNT],
     captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
     pen_down: Vec<u64>,
-    touch_guards: Vec<(u64, TouchGuard)>,
+    suppressed_touches: Vec<u64>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     held_pointer: Option<(u64, PointerEvent)>,
     precise_scroll: Option<PreciseScrollOwner<C::Target, C::Key>>,
@@ -535,7 +529,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), touch_guards: Vec::new(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, last_transforms: Vec::new(), corner_curve,
         }
@@ -569,52 +563,20 @@ impl<C: Component> Components<C> {
         }
     }
 
-    fn touch_guard(&self, id: u64) -> Option<TouchGuard> {
-        self.touch_guards.iter().find_map(|&(k, guard)| (k == id).then_some(guard))
-    }
-
-    pub fn touch_is_palm_guarded(&self, event: &PointerEvent) -> bool {
-        let PointerSource::Touch { id } = event.source else { return false };
-        self.gestures[ContactLane::Touch.index()].as_ref().is_some_and(|g| g.palm_guarded)
-            || self.touch_guard(id) == Some(TouchGuard::Guarded)
-            || event.palm().pen_recent
-    }
-
     pub(crate) fn admit_pointer(&mut self, event: &PointerEvent, risk: TouchRisk) -> PointerAdmission {
         match event.source {
-            PointerSource::Touch { id } => match event.phase {
-                PointerPhase::Down => {
-                    self.touch_guards.retain(|&(k, _)| k != id);
-                    if !self.pen_down.is_empty() || (event.palm().controls_ignored && risk != TouchRisk::AlwaysAllowFinger) {
-                        self.touch_guards.push((id, TouchGuard::Suppressed));
-                        return PointerAdmission::Suppress;
-                    }
-                    if event.palm().pen_recent {
-                        self.touch_guards.push((id, TouchGuard::Guarded));
-                    }
-                    PointerAdmission::Allow
+            PointerSource::Touch { id } => {
+                let mut suppressed = self.suppressed_touches.contains(&id);
+                if event.phase != PointerPhase::Move { self.suppressed_touches.retain(|&k| k != id); }
+                if event.phase == PointerPhase::Down {
+                    suppressed = !self.pen_down.is_empty() || (event.palm().controls_ignored && risk != TouchRisk::AlwaysAllowFinger);
+                    if suppressed { self.suppressed_touches.push(id); }
                 }
-                PointerPhase::Move => {
-                    if self.touch_guard(id) == Some(TouchGuard::Suppressed) {
-                        PointerAdmission::Suppress
-                    } else {
-                        PointerAdmission::Allow
-                    }
-                }
-                _ => {
-                    if let Some(pos) = self.touch_guards.iter().position(|&(k, _)| k == id) {
-                        let (_, guard) = self.touch_guards.swap_remove(pos);
-                        if guard == TouchGuard::Suppressed {
-                            return PointerAdmission::Suppress;
-                        }
-                    }
-                    PointerAdmission::Allow
-                }
-            },
+                if suppressed { PointerAdmission::Suppress } else { PointerAdmission::Allow }
+            }
             PointerSource::Pen { tool_id } => match event.phase {
                 PointerPhase::Down => {
                     if !self.pen_down.contains(&tool_id) { self.pen_down.push(tool_id); }
-                    self.touch_guards.retain(|&(_, guard)| guard != TouchGuard::Guarded);
                     PointerAdmission::PenCancelTouch
                 }
                 PointerPhase::Move => { if !self.pen_down.contains(&tool_id) { self.pen_down.push(tool_id); } PointerAdmission::Allow }
@@ -1601,7 +1563,7 @@ impl<C: Component> Components<C> {
                     }
                 }
                 let key = TapTarget { owner: leaf.owner.clone(), target: leaf.target.clone(), key: binding.key, role: binding.role };
-                if !self.touch_is_palm_guarded(&event) {
+                if lane != ContactLane::Touch {
                     for other in ContactLane::ALL {
                         if other != lane
                             && self.interaction.clicks[other.index()].seed_key().is_some_and(|s| *s != key)
