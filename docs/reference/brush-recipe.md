@@ -2,7 +2,7 @@
 
 [Technical documentation](../README.md)
 
-This format is not finished. It may change until Capy Canvas 1.2.0.
+Version 1 is final: its settings, defaults and rules never change. A new setting raises the version.
 
 Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. The [JSON Schema](brush-recipe.schema.json) comes from the same table.
 

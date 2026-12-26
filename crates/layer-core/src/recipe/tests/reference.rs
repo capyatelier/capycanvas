@@ -69,7 +69,7 @@ fn plain(rows: &[Setting]) -> String {
 
 fn page() -> String {
     let mut out = format!(
-        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nThis format is not finished. It may change until Capy Canvas 1.2.0.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
+        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nVersion {KNOWN_VERSION} is final: its settings, defaults and rules never change. A new setting raises the version.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
         The [JSON Schema](brush-recipe.schema.json) comes from the same table.\n\n\
         - A recipe lists the settings that differ from the default. A default never changes.\n\
         - *Per stamp*: a rule can change the setting for each stamp. *Per print*: a rule of one tip image can change it too.\n\
