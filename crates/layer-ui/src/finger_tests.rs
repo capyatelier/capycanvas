@@ -910,6 +910,48 @@ fn a_pinch_keeps_the_stroke_that_is_still_being_stored() {
     assert!(!s.engine.document().target_raster(target).unwrap().try_data().unwrap().unwrap().tiles.is_empty());
 }
 
+fn pen_stroke_then_fingers(fingers: &[(u64, ContactPhase, [f32; 2], u64)]) -> UiSession<Recorder> {
+    let mut s = session(Platform::Gtk);
+    edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(2));
+    let (mut next, mut sequence) = (0, 0);
+    for start in [0, 1000] {
+        for (phase, x, ms) in [(ContactPhase::Down, 260., 0), (ContactPhase::Move, 340., 15), (ContactPhase::Up, 380., 30)] {
+            let time_ns = 1_000_000_000 + (start + ms) * 1_000_000;
+            assert!(s.input(pointer_input(1, phase, PointerKind::Pen, PointerButton::Primary, [x, 300.], time_ns)).unwrap().paint);
+            sequence += 1;
+            s.pen(PenEvent { surface_position: Point { x, y: 300. }, timestamp_ns: time_ns, ..event(&s, sequence, pen_phase(phase), 1.) });
+            s.frame(time_ns, time_ns).unwrap();
+        }
+        if start == 0 { for ms in (40..400).step_by(40) { finger_frames(&mut s, ms); } }
+    }
+    for ms in (1032..1400).step_by(8) {
+        s.renderer_mut().settling = ms < 1200;
+        while let Some(&(id, phase, position, at)) = fingers.get(next).filter(|finger| finger.3 <= ms) {
+            assert!(phase != ContactPhase::Down || s.engine.has_active_stroke());
+            finger_sample(&mut s, id, phase, position, at);
+            next += 1;
+        }
+        finger_frames(&mut s, ms);
+    }
+    s
+}
+
+#[test]
+fn fingers_work_as_soon_as_the_pen_lifts_from_a_stroke_that_is_still_being_finished() {
+    use ContactPhase::{Down, Move, Up};
+    let mut alone = pen_stroke_then_fingers(&[]);
+    assert_eq!(alone.engine.undo_len(), 2);
+
+    let mut pinch = pen_stroke_then_fingers(&[(11, Down, [300., 400.], 1040), (12, Down, [380., 400.], 1041), (12, Move, [430., 400.], 1060),
+        (12, Move, [480., 400.], 1080), (11, Up, [300., 400.], 1120), (12, Up, [480., 400.], 1121)]);
+    assert_ne!(pinch.state.camera.view(), alone.state.camera.view());
+    assert_eq!(pinch.engine.undo_len(), 2);
+    assert_eq!(pinch.renderer_mut().recorded_dabs, alone.renderer_mut().recorded_dabs);
+
+    let tap = pen_stroke_then_fingers(&[(11, Down, [300., 400.], 1040), (12, Down, [380., 400.], 1041), (11, Up, [300., 400.], 1080), (12, Up, [380., 400.], 1081)]);
+    assert_eq!((tap.engine.undo_len(), tap.engine.can_redo()), (1, true));
+}
+
 #[test]
 fn painting_finger_withdrawn_by_pair_then_third_finger_restores_view_and_scrubs() {
     let mut s = finger_session();

@@ -9076,7 +9076,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         !self.paint_contact_busy() && self.canvas_contact_idle()
     }
     fn canvas_contact_idle(&self) -> bool { self.contact_idle(false) }
-    fn navigation_idle(&self) -> bool { !self.paint_contact_busy() && self.contact_idle(true) }
+    fn navigation_idle(&self) -> bool { self.contact_idle(true) }
     fn contact_idle(&self, navigation: bool) -> bool {
         !self.painted_selections.has_contact()
             && !self.straight_line_active()

@@ -27,8 +27,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn touch_canvas_idle(&self) -> bool {
         !(self.painted_selections.has_contact()
-            || self.input_pending
-            || self.engine.has_active_stroke()
+            || self.deferred_contact().unwrap_or(self.pen_contact)
             || !self.path_allows_navigation())
     }
 
