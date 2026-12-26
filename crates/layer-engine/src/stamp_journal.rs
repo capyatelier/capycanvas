@@ -7,7 +7,6 @@ pub(crate) struct StampJournalEntry {
     pub closing: bool,
     pub sealed: bool,
     pub expected_owner: u64,
-    pub expected_revision: u64,
     pub predecessor: Option<RasterRevision>,
     pub publication: Option<RasterRevision>,
     pub paint_color: Option<RgbColor>,
@@ -63,7 +62,6 @@ impl StampJournal {
             closing: false,
             sealed: false,
             expected_owner: 0,
-            expected_revision: 0,
             predecessor,
             publication: None,
             paint_color: None,
@@ -77,7 +75,6 @@ impl StampJournal {
         stroke_id: StrokeId,
         publication: Option<RasterRevision>,
         expected_owner: u64,
-        expected_revision: u64,
         paint_color: Option<RgbColor>,
         persistent_started: bool,
     ) -> bool {
@@ -92,7 +89,6 @@ impl StampJournal {
         };
         entry.closing = true;
         entry.expected_owner = expected_owner;
-        entry.expected_revision = expected_revision;
         entry.publication = publication;
         entry.paint_color = paint_color;
         entry.persistent_started = persistent_started;
@@ -202,7 +198,6 @@ mod tests {
             StrokeId(1),
             Some(pub1),
             1,
-            10,
             None,
             true,
         ));
@@ -238,7 +233,7 @@ mod tests {
         );
 
         assert!(journal.begin(StrokeId(1), target, Some(before)));
-        assert!(journal.mark_closing(StrokeId(1), Some(pub1.clone()), 1, 10, None, true));
+        assert!(journal.mark_closing(StrokeId(1), Some(pub1.clone()), 1, None, true));
         assert!(journal.finalize_seal(StrokeId(1)));
         assert!(!journal.can_admit_next());
 
@@ -256,13 +251,13 @@ mod tests {
 
         assert!(journal.begin(StrokeId(2), target, Some(pub1.clone())));
         assert!(!journal.can_admit_next());
-        assert!(!journal.mark_closing(StrokeId(2), None, 1, 11, None, true));
+        assert!(!journal.mark_closing(StrokeId(2), None, 1, None, true));
         assert_eq!(journal.pending_stroke_id(), Some(StrokeId(1)));
 
         let closed = journal.take_closed().unwrap();
         assert_eq!(closed.stroke_id, StrokeId(1));
         assert!(!journal.has_unpublished());
-        assert!(journal.mark_closing(StrokeId(2), None, 1, 11, None, true));
+        assert!(journal.mark_closing(StrokeId(2), None, 1, None, true));
         assert_eq!(journal.pending_stroke_id(), Some(StrokeId(2)));
     }
 }

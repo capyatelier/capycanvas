@@ -2105,10 +2105,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let target = head.target;
         let expected_owner = head.expected_owner;
-        let expected_revision = head.expected_revision;
         let expected_pred = head.predecessor.clone();
         let matches_doc = self.document().owner == expected_owner
-            && self.document().revision == expected_revision
             && expected_pred
                 .as_ref()
                 .is_some_and(|pred| self.document().target_raster(target) == Some(pred));
@@ -5606,14 +5604,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let stroke_drawn_complete = !active.room.refused && active.persistent_started;
         if is_stamp {
             let expected_owner = self.document().owner;
-            let expected_revision = self.document().revision;
             let publication = layer_core::raster::RasterRevision::pending();
             publication.bound_pending_tiles(tile_bound);
             self.stamp_journal.mark_closing(
                 active.id,
                 Some(publication.clone()),
                 expected_owner,
-                expected_revision,
                 active.paint_color,
                 active.persistent_started,
             );

@@ -883,6 +883,34 @@ fn painting_finger_across_queued_up_stays_in_three_finger_tap_pinch_and_hold() {
 }
 
 #[test]
+fn a_pinch_keeps_the_stroke_that_is_still_being_stored() {
+    let mut s = finger_session();
+    s.engine.set_brush(layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush)).unwrap();
+    s.renderer_mut().hold_captures = true;
+    finger_sample(&mut s, 1, ContactPhase::Down, [260., 300.], 0);
+    finger_sample(&mut s, 1, ContactPhase::Move, [340., 300.], 15);
+    finger_sample(&mut s, 1, ContactPhase::Up, [340., 300.], 30);
+    finger_frames(&mut s, 100);
+    assert!(s.engine.raster_backing_pending() && !s.engine.can_undo());
+
+    let camera = s.state.camera.view();
+    assert!(finger_sample(&mut s, 1, ContactPhase::Down, [300., 400.], 200).paint);
+    assert!(finger_sample(&mut s, 2, ContactPhase::Down, [380., 400.], 205).cancel_paint);
+    finger_frames(&mut s, 210);
+    finger_sample(&mut s, 2, ContactPhase::Move, [480., 400.], 240);
+    s.renderer_mut().hold_captures = false;
+    finger_frames(&mut s, 250);
+    finger_sample(&mut s, 1, ContactPhase::Up, [300., 400.], 270);
+    finger_sample(&mut s, 2, ContactPhase::Up, [480., 400.], 275);
+    finger_frames(&mut s, 280);
+
+    assert_ne!(s.state.camera.view(), camera);
+    assert!(s.engine.can_undo() && s.state.notice.is_none());
+    let target = s.engine.document().working.target.unwrap();
+    assert!(!s.engine.document().target_raster(target).unwrap().try_data().unwrap().unwrap().tiles.is_empty());
+}
+
+#[test]
 fn painting_finger_withdrawn_by_pair_then_third_finger_restores_view_and_scrubs() {
     let mut s = finger_session();
     assert!(finger_sample(&mut s, 1, ContactPhase::Down, [260., 300.], 0).paint);
