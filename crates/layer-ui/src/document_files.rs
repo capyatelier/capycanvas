@@ -1188,11 +1188,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             .with_memory(doc.memory().clone());
         preview.owner = doc.owner;
         preview.revision = doc.revision;
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let scene = std::sync::Arc::new(preview.scene().snapshot());
         self.claim_scene_preview(
             super::filter_trial::ScenePreviewOwner::ImportCompare,
             layer_engine::ScenePreview {
                 above: occ_handle,
-                scene: std::sync::Arc::new(preview.scene().snapshot()),
+                scene,
                 full_replace: true,
             },
         );

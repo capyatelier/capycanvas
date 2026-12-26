@@ -538,7 +538,7 @@ fn selected_targets(gallery: &GalleryView) -> Vec<GalleryRef> {
 }
 
 fn aspect_of([width, height]: [u32; 2]) -> Option<f32> {
-    (width > 0 && height > 0).then(|| width as f32 / height as f32)
+    if width > 0 && height > 0 { Some(width as f32 / height as f32) } else { None }
 }
 
 pub(crate) fn gallery_safe_area(

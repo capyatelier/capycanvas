@@ -1810,6 +1810,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             match self.last_published_backdrop.as_ref() {
                 Some(prev) if **prev == next => Arc::clone(prev),
                 _ => {
+                    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ChromeBackdrop uses Arc across native threads while Wasm textures are single-threaded"))]
                     let next = Arc::new(next);
                     self.last_published_backdrop = Some(Arc::clone(&next));
                     next
@@ -2009,6 +2010,7 @@ pub fn menu_frame_visual(scene: &SceneTransaction) -> Option<crate::state::MenuF
     })
 }
 
+#[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "RequestFeedback uses Arc across native threads while Wasm callbacks are single-threaded"))]
 fn request_until_presented(telemetry: &Arc<SharedTelemetry>, request: Arc<dyn ctk_render::RequestFeedback>) -> Arc<dyn ctk_render::RequestFeedback> {
     let telemetry = Arc::clone(telemetry);
     Arc::new(move |seq| {

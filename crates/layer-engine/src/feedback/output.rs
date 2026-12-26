@@ -17,89 +17,6 @@ pub(super) struct Output {
     corrections: Option<CorrectionField>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::feedback::test_support::{IDENTITY, point};
-
-    fn line(now: u32, y: f32, transform: [f32; 6]) -> Output {
-        let real: Vec<_> = (0..=now / 4_000)
-            .map(|i| point(i as f32 * 9.6, y, i * 4_000))
-            .collect();
-        Output::new(
-            MotionFit::fit(&real, transform, 1).unwrap(),
-            24_000,
-            transform,
-            96.,
-        )
-    }
-
-    #[test]
-    fn latent_forecast_memory_does_not_retain_display_distance_clipping() {
-        let mut field = None;
-        for now in (200_000..400_000).step_by(8_000) {
-            let raw = line(now, 0., IDENTITY);
-            let expected = raw.point_at(24_000);
-            let (filtered, next) = raw.smooth_corrections(field.as_ref(), now, 1.);
-            assert!(
-                surface_distance(
-                    filtered.point_at(24_000).position,
-                    expected.position,
-                    IDENTITY
-                ) < 0.002
-            );
-            assert_eq!(filtered.point_at(0).position, filtered.anchor.position);
-            field = Some(next);
-        }
-    }
-
-    #[test]
-    fn correction_field_is_bounded_idempotent_and_preserves_the_measured_anchor() {
-        let (_, prior) = line(200_000, 0., IDENTITY).smooth_corrections(None, 200_000, 1.);
-        let raw = line(208_000, 40., IDENTITY);
-        let (filtered, field) = raw.clone().smooth_corrections(Some(&prior), 208_000, 1.);
-        let (repeated, _) = raw.clone().smooth_corrections(Some(&field), 208_000, 1.);
-        assert_eq!(filtered.point_at(0), raw.point_at(0));
-        for time in (0..=64_000).step_by(500) {
-            let a = raw.point_at(time);
-            let b = filtered.point_at(time);
-            assert!(surface_distance(a.position, b.position, IDENTITY) <= 8.001);
-            assert_eq!(b, repeated.point_at(time));
-            assert_eq!(
-                (a.pressure, a.tilt, a.twist, a.elapsed_micros),
-                (b.pressure, b.tilt, b.twist, b.elapsed_micros)
-            );
-        }
-        for (now, m) in [(248_000, IDENTITY), (208_000, [2., 0., 0., 2., 0., 0.])] {
-            let raw = line(now, 40., m);
-            let (filtered, _) = raw.clone().smooth_corrections(Some(&field), now, 1.);
-            assert_eq!(raw.point_at(24_000), filtered.point_at(24_000));
-        }
-    }
-
-    #[test]
-    fn cropping_preview_length_preserves_the_remaining_curve() {
-        let mut real: Vec<_> = (0..=50)
-            .map(|i| point(i as f32 * 9.6, 0.3 * (i as f32).sin(), i * 4000))
-            .collect();
-        real.last_mut().unwrap().position.y += 0.5;
-        let motion = MotionFit::fit(&real, IDENTITY, 1000).unwrap();
-        let config = InstantFeedbackConfig {
-            prediction_horizon_micros: 24_000,
-            ..Default::default()
-        };
-        let full = Output::new(motion, 24_000, IDENTITY, 96.)
-            .with_local_motion(&real, config, 0, None, None, 0.);
-        let mut cropped = full.clone();
-        cropped.horizon = 4000;
-        assert_eq!(
-            full.point_at(4000),
-            cropped.point_at(4000),
-            "visibility cannot change the curve's anchor join"
-        );
-    }
-}
-
 /// Fixed-size, disposable forecast in document coordinates. Its knots are
 /// absolute future times: transporting it never adds a pen-motion delay.
 #[derive(Clone, Debug)]
@@ -297,5 +214,88 @@ impl Output {
 
     pub fn local_motion(&self) -> Option<LocalMotion> {
         self.local.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feedback::test_support::{IDENTITY, point};
+
+    fn line(now: u32, y: f32, transform: [f32; 6]) -> Output {
+        let real: Vec<_> = (0..=now / 4_000)
+            .map(|i| point(i as f32 * 9.6, y, i * 4_000))
+            .collect();
+        Output::new(
+            MotionFit::fit(&real, transform, 1).unwrap(),
+            24_000,
+            transform,
+            96.,
+        )
+    }
+
+    #[test]
+    fn latent_forecast_memory_does_not_retain_display_distance_clipping() {
+        let mut field = None;
+        for now in (200_000..400_000).step_by(8_000) {
+            let raw = line(now, 0., IDENTITY);
+            let expected = raw.point_at(24_000);
+            let (filtered, next) = raw.smooth_corrections(field.as_ref(), now, 1.);
+            assert!(
+                surface_distance(
+                    filtered.point_at(24_000).position,
+                    expected.position,
+                    IDENTITY
+                ) < 0.002
+            );
+            assert_eq!(filtered.point_at(0).position, filtered.anchor.position);
+            field = Some(next);
+        }
+    }
+
+    #[test]
+    fn correction_field_is_bounded_idempotent_and_preserves_the_measured_anchor() {
+        let (_, prior) = line(200_000, 0., IDENTITY).smooth_corrections(None, 200_000, 1.);
+        let raw = line(208_000, 40., IDENTITY);
+        let (filtered, field) = raw.clone().smooth_corrections(Some(&prior), 208_000, 1.);
+        let (repeated, _) = raw.clone().smooth_corrections(Some(&field), 208_000, 1.);
+        assert_eq!(filtered.point_at(0), raw.point_at(0));
+        for time in (0..=64_000).step_by(500) {
+            let a = raw.point_at(time);
+            let b = filtered.point_at(time);
+            assert!(surface_distance(a.position, b.position, IDENTITY) <= 8.001);
+            assert_eq!(b, repeated.point_at(time));
+            assert_eq!(
+                (a.pressure, a.tilt, a.twist, a.elapsed_micros),
+                (b.pressure, b.tilt, b.twist, b.elapsed_micros)
+            );
+        }
+        for (now, m) in [(248_000, IDENTITY), (208_000, [2., 0., 0., 2., 0., 0.])] {
+            let raw = line(now, 40., m);
+            let (filtered, _) = raw.clone().smooth_corrections(Some(&field), now, 1.);
+            assert_eq!(raw.point_at(24_000), filtered.point_at(24_000));
+        }
+    }
+
+    #[test]
+    fn cropping_preview_length_preserves_the_remaining_curve() {
+        let mut real: Vec<_> = (0..=50)
+            .map(|i| point(i as f32 * 9.6, 0.3 * (i as f32).sin(), i * 4000))
+            .collect();
+        real.last_mut().unwrap().position.y += 0.5;
+        let motion = MotionFit::fit(&real, IDENTITY, 1000).unwrap();
+        let config = InstantFeedbackConfig {
+            prediction_horizon_micros: 24_000,
+            ..Default::default()
+        };
+        let full = Output::new(motion, 24_000, IDENTITY, 96.)
+            .with_local_motion(&real, config, 0, None, None, 0.);
+        let mut cropped = full.clone();
+        cropped.horizon = 4000;
+        assert_eq!(
+            full.point_at(4000),
+            cropped.point_at(4000),
+            "visibility cannot change the curve's anchor join"
+        );
     }
 }

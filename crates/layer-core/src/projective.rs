@@ -29,7 +29,7 @@ impl Projective {
     /// The same map when it has no perspective.
     pub fn as_affine(self) -> Option<Affine> {
         let [a, b, c, d, e, f, g, h, i] = self.0;
-        (g == 0. && h == 0. && i > 0.).then(|| Affine([a / i, d / i, b / i, e / i, c / i, f / i]))
+        if g == 0. && h == 0. && i > 0. { Some(Affine([a / i, d / i, b / i, e / i, c / i, f / i])) } else { None }
     }
     /// The map taking `rect`'s top-left, top-right, bottom-right and bottom-left
     /// corners to `quad`. None unless the quad is convex, unfolded and finite.

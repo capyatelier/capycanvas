@@ -135,6 +135,7 @@ impl SessionStores {
         Self::with_opener(root,Arc::new(layer_core::package::session_store::NativeStoreOpener),execute,wake,native_now_ms,CompactionActivity::default())
     }
     pub fn with_opener(root:PathBuf,opener:Arc<dyn StoreOpener>,execute:StoreExecutor,wake:Arc<dyn Fn()+Send+Sync>,clock:fn()->u64,activity:CompactionActivity)->Self {
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let stores=Self(Arc::new(Inner {assets:Default::default(),resolver:Default::default(),root,opener:Arc::new(LeasedOpener {opener,lease:Default::default()}),clock,activity,state:Mutex::new(State {drawings:BTreeMap::new(),aliases:BTreeMap::new(),next_compaction:0}),execute,wake:Mutex::new(wake),pressure:Mutex::new(None),trims:Mutex::new(TrimRequests::default())}));
         stores.0.resolver.set(stores.create_asset_resolver()).unwrap_or_else(|_|unreachable!());
         stores.0.assets.attach(stores.asset_resolver()).expect("new store registration");stores
@@ -182,6 +183,7 @@ impl SessionStores {
     }
     pub fn asset_writer(&self,id:u64)->Result<layer_ui::AssetWriter,String> {self.0.assets.writer().for_binding(self.bind(id,None)?)}
     fn asset_resolver(&self)->layer_ui::AssetResolver {self.0.resolver.get().unwrap().clone()}
+    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     fn create_asset_resolver(&self)->layer_ui::AssetResolver {
         let weak=Arc::downgrade(&self.0);
         layer_ui::AssetResolver::new(self.0.root.clone(),Arc::new(move |binding| {
@@ -368,6 +370,7 @@ impl SessionStores {
         let mut watched=self.0.pressure.lock().unwrap();
         if watched.as_ref().is_some_and(|(current,generation)|current.same_source(&source) && current.is_current(*generation)) {return;}
         let weak=Arc::downgrade(&self.0);
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let generation=source.subscribe(Arc::new(move || {
             if let Some(inner)=weak.upgrade() {
                 let stores=SessionStores(inner);let watched=stores.0.pressure.lock().unwrap().clone();

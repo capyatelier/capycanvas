@@ -2284,7 +2284,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if self.state.customization.drawer.as_ref().is_some_and(&mut drawer_changed)
             || self.state.customization.column_drawers.iter().any(&mut drawer_changed)
-            || self.state.customization.expanded.is_some_and(&mut changed)
+            || self.state.customization.expanded.is_some_and(changed)
         {
             return true;
         }

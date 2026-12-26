@@ -110,7 +110,6 @@ struct StrokeTarget {
 #[derive(Clone, Debug)]
 pub struct LiquifyMember {
     pub target: SourceTarget,
-    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     pub context: Arc<layer_core::liquify::Context>,
     pub alpha_locked: bool,
 }
@@ -933,7 +932,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             match dabs_result {
                 Ok((dabs, bounds)) => {
                     if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                        (preview.prepared, preview.visible_bounds, preview.needs_submit) = (Some(Arc::new((style, dabs, bounds))), bounds, true);
+                        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
+                        let prepared = Arc::new((style, dabs, bounds));
+                        (preview.prepared, preview.visible_bounds, preview.needs_submit) = (Some(prepared), bounds, true);
                     }
                 }
                 Err(notice) => {

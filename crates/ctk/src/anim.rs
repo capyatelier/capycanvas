@@ -122,7 +122,7 @@ impl Curve {
         let solution = self.spring_solution(displacement, velocity)?;
         if displacement == 0.0 { return Some(0.0); }
         match solution {
-            SpringSolution::Critical { d, b, .. } => ((d > 0.0 && b < 0.0) || (d < 0.0 && b > 0.0)).then(|| -d / b),
+            SpringSolution::Critical { d, b, .. } => if (d > 0.0 && b < 0.0) || (d < 0.0 && b > 0.0) { Some(-d / b) } else { None },
             SpringSolution::Underdamped { wd, d, b, .. } => {
                 let angle = if b == 0.0 {
                     std::f32::consts::FRAC_PI_2

@@ -26,7 +26,7 @@ class RustVersionGateTest(unittest.TestCase):
                               timeout=10)
 
     def test_minimum_and_newer_rust_pass(self):
-        for version in ['1.99.0', '1.100.0']:
+        for version in ['1.101.0', '1.102.0']:
             with self.subTest(version=version):
                 result = self.run_with_version(version, [sys.executable, str(CHECK)])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -38,7 +38,7 @@ class RustVersionGateTest(unittest.TestCase):
         self.assertTrue(metadata['packages'])
         for package in metadata['packages']:
             with self.subTest(package=package['name']):
-                self.assertEqual(package['rust_version'], '1.99.0')
+                self.assertEqual(package['rust_version'], '1.101.0')
 
 
 if __name__ == '__main__':

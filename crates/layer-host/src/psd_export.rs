@@ -225,7 +225,9 @@ fn snapshot_for_temp_artwork(
         base.context.clone(),
     );
     snap.memory = base.memory.clone();
-    Ok(Arc::new(snap))
+    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+    let snap = Arc::new(snap);
+    Ok(snap)
 }
 
 type SupportWindow = ([i64; 2], [u32; 2]);

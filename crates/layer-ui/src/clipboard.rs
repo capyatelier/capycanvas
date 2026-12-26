@@ -62,7 +62,9 @@ impl PixelClip {
         }
         let mut scene = document.snapshot();
         Arc::make_mut(&mut scene).context = layers.scene.context.clone();
-        self.layers = Some(Arc::new(LayerClip { scene, roots: layers.roots.clone(), paths: layers.paths }));
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let layers = Arc::new(LayerClip { scene, roots: layers.roots.clone(), paths: layers.paths });
+        self.layers = Some(layers);
         Ok(())
     }
     pub fn document(&self, localization: &Localizer) -> Result<layer_core::Document, String> {
@@ -496,7 +498,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let color = &mut mask_scene.artwork.compositions.get_mut(mask_scene.artwork.root).unwrap().color;
                 color.space = layer_core::color::RgbSpace::Srgb;
                 color.depth = color.depth.coverage();
-                return Ok(self.pixel_capture(Arc::new(mask_scene), SceneScope::Raw(target), crop, coverage, None,
+                #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+                let mask_scene = Arc::new(mask_scene);
+                return Ok(self.pixel_capture(mask_scene, SceneScope::Raw(target), crop, coverage, None,
                     PaintBasePolicy::WorkingPixels, occurrence.name.to_string()));
             }
             if document.scene().holds_objects(active) {
@@ -549,7 +553,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let paths = layer_core::authored::vector::VectorObject::from_records(object.selected(&selection.items).into_iter().map(layer_core::authored::vector::Record::Path).collect());
         let mut scene = (*self.engine.scene_snapshot()).clone();
         *scene.artwork.vectors.get_mut(handle).ok_or("The vector layer was removed")? = paths;
-        self.capture_layer_clip(cut, vec![selection.layer], Arc::new(scene), true)
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let scene = Arc::new(scene);
+        self.capture_layer_clip(cut, vec![selection.layer], scene, true)
     }
     fn copies_layers(&self, command: CommandId) -> bool {
         matches!(command, CommandId::Copy | CommandId::Cut)
@@ -579,6 +585,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn capture_layer_clip(&mut self, cut: bool, roots: Vec<OccurrenceHandle>, scene: Arc<SceneSnapshot>, paths: bool) -> Result<ClipboardCapture, String> {
         self.require_raster_snapshot()?;
         let document = self.engine.document();
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
         let layers = Arc::new(LayerClip { scene: scene.clone(), roots: roots.clone(), paths });
         let mut members = document.layer_subtrees(&roots);
         let mut public = (*scene).clone();
@@ -612,7 +619,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 clipboard_pixel_layer(document.scene(), id)).collect();
             if let Some(cut) = &mut self.files.cut { cut.layers.clear(); cut.pixels = pixels.clone(); }
             let crop = self.clipboard_crop()?;
-            let mut capture = self.pixel_capture(Arc::new(public), scope, crop, Some(Arc::new(selection)), None,
+            #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+            let public = Arc::new(public);
+            let mut capture = self.pixel_capture(public, scope, crop, Some(Arc::new(selection)), None,
                 PaintBasePolicy::WorkingPixels, name);
             capture.layers = Some(layers); capture.regions = pixels;
             capture.large |= u64::from(crop[2]) * u64::from(crop[3]) * capture.regions.len() as u64 > LARGE_CLIP_PIXELS;
@@ -626,7 +635,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if extent.iter().any(|v| *v > layer_core::MAX_EXTENT) || !layer_core::offsets::admitted(origin) {
             return Err(self.localization().text(MessageId::COMMANDS_COPY_PIXELS_TOO_LARGE).to_string());
         }
-        let mut capture = self.pixel_capture(Arc::new(public), scope,
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let public = Arc::new(public);
+        let mut capture = self.pixel_capture(public, scope,
             [0, 0, extent[0], extent[1]], None, None, PaintBasePolicy::WorkingPixels, name);
         capture.origin = origin; capture.window = Some((origin, extent)); capture.layers = Some(layers);
         Ok(capture)

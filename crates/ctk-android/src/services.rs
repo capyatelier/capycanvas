@@ -175,11 +175,15 @@ pub(crate) fn normalize_touch_settings(
     long_press_ms: i32,
     double_tap_ms: i32,
 ) -> TouchSettingsSnapshot {
-    let touch_slop_pt = (scaled_touch_slop_px.is_finite()
+    let touch_slop_pt = if scaled_touch_slop_px.is_finite()
         && scaled_touch_slop_px > 0.0
         && density.is_finite()
-        && density > 0.0)
-        .then(|| scaled_touch_slop_px / density)
+        && density > 0.0
+    {
+        Some(scaled_touch_slop_px / density)
+    } else {
+        None
+    }
         .filter(|pt| pt.is_finite() && *pt > 0.0);
     let long_press_ms = u32::try_from(long_press_ms).ok().filter(|&ms| ms > 0);
     let double_tap_ms = u32::try_from(double_tap_ms)

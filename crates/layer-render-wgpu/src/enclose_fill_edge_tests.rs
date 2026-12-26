@@ -340,7 +340,7 @@ fn fill_fraction_cpu(pixel:[f32;4],seed:[f32;4],neighbour:[f32;4],half:bool)->Op
         if c>0 && greater(upper,(d,c)) {upper=(d,c);}
         if c<0 && greater((-d,-c),lower) {lower=(-d,-c);}
     }
-    (!greater(lower,upper)).then(||0.5*(lower.0 as f32/lower.1 as f32+upper.0 as f32/upper.1 as f32))
+    if !greater(lower,upper) {Some(0.5*(lower.0 as f32/lower.1 as f32+upper.0 as f32/upper.1 as f32))} else {None}
 }
 fn fill_equal_cpu(a:[f32;4],b:[f32;4],half:bool)->bool {fill_fraction_cpu(a,b,b,half).is_some()}
 fn seed_limit(pixel:[f32;4],seed:[f32;4])->f32 {

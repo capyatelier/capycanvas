@@ -40,6 +40,7 @@ pub struct AssetStore(Arc<Registration>);
 impl Default for AssetStore {
     fn default()->Self {
         static NEXT:AtomicU64=AtomicU64::new(1);
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let state=Arc::new(Registration {id:NEXT.fetch_add(1,Ordering::Relaxed),resolver:Mutex::new(Ok(None)),documents:Default::default()});
         registrations(|sink| {sink.insert(state.id,Arc::downgrade(&state));});Self(state)
     }

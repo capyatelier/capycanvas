@@ -24,7 +24,7 @@ and follow the rules in [`AGENTS.md`](../../AGENTS.md) and the
 ## Build a client
 
 Run commands from the repository root unless a guide says otherwise. Use Rust
-1.99.0 or newer; the workspace uses Rust 2024. Pass `--locked` and keep
+1.101.0 or newer; the workspace uses Rust 2024. Pass `--locked` and keep
 `Cargo.lock` intact.
 
 | Platform | Guide |

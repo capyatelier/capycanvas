@@ -14,11 +14,11 @@ fn poll<F:Future>(future:Pin<&mut F>,signal:&Arc<Signal>)->Poll<F::Output> {
 #[test]
 fn queued_writers_acquire_fifo_and_release_without_holding_the_state_lock() {
     let slot=Mutex::new(WriterSlot::default());let signal=Arc::new(Signal::default());
-    let mut first=Box::pin(WriterLease::take(&slot));
+    let mut first=std::pin::pin!(WriterLease::take(&slot));
     let Poll::Ready(Ok(first))=poll(first.as_mut(),&signal) else {panic!("first writer unavailable")};
     assert!(slot.try_lock().is_ok());
     let second_signal=Arc::new(Signal::default());let third_signal=Arc::new(Signal::default());
-    let mut second=Box::pin(WriterLease::take(&slot));let mut third=Box::pin(WriterLease::take(&slot));
+    let mut second=std::pin::pin!(WriterLease::take(&slot));let mut third=std::pin::pin!(WriterLease::take(&slot));
     assert!(poll(second.as_mut(),&second_signal).is_pending());
     assert!(poll(third.as_mut(),&third_signal).is_pending());
     drop(first);assert_eq!(second_signal.0.load(Ordering::SeqCst),1);assert_eq!(third_signal.0.load(Ordering::SeqCst),0);
@@ -33,9 +33,9 @@ fn queued_writers_acquire_fifo_and_release_without_holding_the_state_lock() {
 #[test]
 fn cancelling_the_notified_front_writer_wakes_the_next_waiter() {
     let slot=Mutex::new(WriterSlot::default());let signal=Arc::new(Signal::default());
-    let mut first=Box::pin(WriterLease::take(&slot));
+    let mut first=std::pin::pin!(WriterLease::take(&slot));
     let Poll::Ready(Ok(first))=poll(first.as_mut(),&signal) else {panic!("first writer unavailable")};
-    let mut cancelled=Box::pin(WriterLease::take(&slot));let mut next=Box::pin(WriterLease::take(&slot));
+    let mut cancelled=Box::pin(WriterLease::take(&slot));let mut next=std::pin::pin!(WriterLease::take(&slot));
     assert!(poll(cancelled.as_mut(),&signal).is_pending());assert!(poll(next.as_mut(),&signal).is_pending());
     drop(first);let notified=signal.0.load(Ordering::SeqCst);drop(cancelled);
     assert_eq!(signal.0.load(Ordering::SeqCst),notified+1);
@@ -46,9 +46,9 @@ fn cancelling_the_notified_front_writer_wakes_the_next_waiter() {
 #[test]
 fn cancelling_queued_writers_keeps_the_remaining_order() {
     let slot=Mutex::new(WriterSlot::default());let signal=Arc::new(Signal::default());
-    let mut first=Box::pin(WriterLease::take(&slot));
+    let mut first=std::pin::pin!(WriterLease::take(&slot));
     let Poll::Ready(Ok(first))=poll(first.as_mut(),&signal) else {panic!("first writer unavailable")};
-    let mut second=Box::pin(WriterLease::take(&slot));let mut cancelled=Box::pin(WriterLease::take(&slot));let mut last=Box::pin(WriterLease::take(&slot));
+    let mut second=std::pin::pin!(WriterLease::take(&slot));let mut cancelled=Box::pin(WriterLease::take(&slot));let mut last=std::pin::pin!(WriterLease::take(&slot));
     assert!(poll(second.as_mut(),&signal).is_pending());assert!(poll(cancelled.as_mut(),&signal).is_pending());assert!(poll(last.as_mut(),&signal).is_pending());
     drop(cancelled);drop(first);assert!(poll(last.as_mut(),&signal).is_pending());
     let Poll::Ready(Ok(second))=poll(second.as_mut(),&signal) else {panic!("second writer unavailable")};drop(second);

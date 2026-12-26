@@ -37,15 +37,6 @@ pub fn content_id(bytes: &[u8]) -> String {
     text
 }
 
-#[cfg(test)]
-mod content_id_tests {
-    #[test]
-    fn stored_content_ids_remain_lowercase_sha256() {
-        assert_eq!(super::content_id(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(super::content_id(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NamePolicy {
     #[default]
@@ -525,4 +516,13 @@ pub enum StoreResponse {
         notes: Vec<String>,
     },
     Done,
+}
+
+#[cfg(test)]
+mod content_id_tests {
+    #[test]
+    fn stored_content_ids_remain_lowercase_sha256() {
+        assert_eq!(super::content_id(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(super::content_id(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
 }

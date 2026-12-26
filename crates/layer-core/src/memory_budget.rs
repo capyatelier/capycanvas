@@ -1478,7 +1478,7 @@ mod tests {
             let declines=wake.is_some();
             let (_budget,_cache,token)=import_beside_a_warm_owner(wake);
             let cancel=AtomicBool::new(false);
-            let mut waiting=Box::pin(token.covering(&cancel));
+            let mut waiting=std::pin::pin!(token.covering(&cancel));
             assert_eq!(waiting.as_mut().poll(&mut Context::from_waker(Waker::noop())),Poll::Ready(Err(CoverageFailure::Refused)),
                 "an import waiting on a warm owner that cannot answer must be refused, not wait forever (owner declines: {declines})");
         }
@@ -1491,7 +1491,7 @@ mod tests {
         let asked=requests.load(Ordering::SeqCst);
         let cancel=AtomicBool::new(false);let read=AtomicBool::new(false);
         let physical=||budget.snapshot().ram_physical_bytes+if read.load(Ordering::SeqCst) {700*MIB}else {0};
-        let mut import=Box::pin(async {let covered=token.covering(&cancel).await;read.store(covered.is_ok(),Ordering::SeqCst);covered});
+        let mut import=std::pin::pin!(async {let covered=token.covering(&cancel).await;read.store(covered.is_ok(),Ordering::SeqCst);covered});
         let (wakes,waker)=counted();let mut context=Context::from_waker(&waker);
         assert!(import.as_mut().poll(&mut context).is_pending());
         assert_eq!(requests.load(Ordering::SeqCst),asked+1,"the waiting import asks the warm owner to reclaim");
@@ -1508,7 +1508,7 @@ mod tests {
         let (_budget,cache,token)=import_beside_a_warm_owner(accepting(&requests));
         let earlier=cache.reclaim_epoch();
         let cancel=AtomicBool::new(false);
-        let mut waiting=Box::pin(token.covering(&cancel));
+        let mut waiting=std::pin::pin!(token.covering(&cancel));
         let (wakes,waker)=counted();let mut context=Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         cache.report(MemoryReport {ram_bytes:500*MIB,demand_ram_bytes:900*MIB,..Default::default()});
@@ -1527,7 +1527,7 @@ mod tests {
         let (budget,cache,token)=import_beside_a_warm_owner(accepting(&requests));
         let disposing=budget.register_owner(MemoryOwnerKind::Other,MemoryClass::Pinned,None);
         let cancel=AtomicBool::new(false);
-        let mut waiting=Box::pin(token.covering(&cancel));
+        let mut waiting=std::pin::pin!(token.covering(&cancel));
         let (_wakes,waker)=counted();let mut context=Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         disposing.report(MemoryReport {ram_bytes:600*MIB,pinned_ram_bytes:600*MIB,..Default::default()});
@@ -1542,7 +1542,7 @@ mod tests {
         let requests=Arc::new(AtomicU64::new(0));
         let (_budget,_cache,token)=import_beside_a_warm_owner(accepting(&requests));
         let cancel=AtomicBool::new(false);
-        let mut waiting=Box::pin(token.covering(&cancel));
+        let mut waiting=std::pin::pin!(token.covering(&cancel));
         let (wakes,waker)=counted();let mut context=Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         let woken=wakes.get();
@@ -1567,7 +1567,7 @@ mod tests {
             let cancel=AtomicBool::new(false);
             let reentering=Arc::new(Reentering {cache:cache.clone(),wakes:AtomicU64::new(0)});
             let waker=Waker::from(reentering.clone());
-            let mut waiting=Box::pin(token.covering(&cancel));
+            let mut waiting=std::pin::pin!(token.covering(&cancel));
             assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
             assert!(cache.publish(MemoryReport {ram_bytes:850*MIB,demand_ram_bytes:900*MIB,..Default::default()}));
             done.send(reentering.wakes.load(Ordering::SeqCst)).unwrap();

@@ -61,7 +61,7 @@ accesskit_windows = { path = "vendor/accesskit_windows" }
 [workspace.package]
 version = "1.2.0"
 edition = "2024"
-rust-version = "1.99.0"
+rust-version = "1.101.0"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]

@@ -706,8 +706,8 @@ mod tests {
 
     fn drive_pair<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb: FB) -> (A, B) {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fa = Box::pin(fa);
-        let mut fb = Box::pin(fb);
+        let mut fa = std::pin::pin!(fa);
+        let mut fb = std::pin::pin!(fb);
         let mut out_a = None;
         let mut out_b = None;
         for _ in 0..256 {
@@ -738,9 +738,9 @@ mod tests {
         fc: FC,
     ) -> (A, B, C) {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fa = Box::pin(fa);
-        let mut fb = Box::pin(fb);
-        let mut fc = Box::pin(fc);
+        let mut fa = std::pin::pin!(fa);
+        let mut fb = std::pin::pin!(fb);
+        let mut fc = std::pin::pin!(fc);
         let mut out_a = None;
         let mut out_b = None;
         let mut out_c = None;
@@ -816,8 +816,8 @@ mod tests {
 
         let list_gate = ManualGate::<Result<Vec<String>, ()>>::new();
         let begin_gate = ManualGate::<Result<Vec<String>, ()>>::new();
-        let mut list_fut = Box::pin(cache.get_or_fetch(|| list_gate.wait()));
-        let mut begin_fut = Box::pin(cache.begin_with(|| begin_gate.wait()));
+        let mut list_fut = std::pin::pin!(cache.get_or_fetch(|| list_gate.wait()));
+        let mut begin_fut = std::pin::pin!(cache.begin_with(|| begin_gate.wait()));
 
         assert!(matches!(list_fut.as_mut().poll(&mut cx), Poll::Pending));
         assert!(matches!(begin_fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -826,17 +826,17 @@ mod tests {
         assert!(matches!(begin_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
 
         let second_begin_gate = ManualGate::<Result<Vec<String>, ()>>::new();
-        let mut second_begin_fut = Box::pin(cache.begin_with(|| second_begin_gate.wait()));
+        let mut second_begin_fut = std::pin::pin!(cache.begin_with(|| second_begin_gate.wait()));
         assert!(matches!(second_begin_fut.as_mut().poll(&mut cx), Poll::Pending));
 
-        let mut hit_fut = Box::pin(cache.get_or_fetch(|| async { panic!("cached scan must not refetch") }));
+        let mut hit_fut = std::pin::pin!(cache.get_or_fetch(|| async { panic!("cached scan must not refetch") }));
         assert_eq!(hit_fut.as_mut().poll(&mut cx), Poll::Ready(Ok::<_, ()>(vec!["Seed A.capy".into()])));
 
         second_begin_gate.release(Ok(vec!["Seed A.capy".into(), "Seed A (Web).capy".into()]));
         assert!(matches!(second_begin_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
 
         cache.end();
-        let mut still_cached = Box::pin(cache.get_or_fetch(|| async { panic!("overlapping sibling scan must stay cached") }));
+        let mut still_cached = std::pin::pin!(cache.get_or_fetch(|| async { panic!("overlapping sibling scan must stay cached") }));
         assert_eq!(
             still_cached.as_mut().poll(&mut cx),
             Poll::Ready(Ok::<_, ()>(vec!["Seed A.capy".into(), "Seed A (Web).capy".into()]))
@@ -844,7 +844,7 @@ mod tests {
 
         cache.invalidate();
         let fresh_gate = ManualGate::<Result<Vec<String>, ()>>::new();
-        let mut after_invalidate = Box::pin(cache.get_or_fetch(|| fresh_gate.wait()));
+        let mut after_invalidate = std::pin::pin!(cache.get_or_fetch(|| fresh_gate.wait()));
         assert!(matches!(after_invalidate.as_mut().poll(&mut cx), Poll::Pending));
         fresh_gate.release(Ok(vec!["Fresh.capy".into()]));
         assert_eq!(after_invalidate.as_mut().poll(&mut cx), Poll::Ready(Ok(vec!["Fresh.capy".into()])));

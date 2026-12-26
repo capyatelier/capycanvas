@@ -1257,6 +1257,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.app.on_scene_submitted(self.scene_seq);
             let platform = self.capture_platform(sc);
             let _ = self.comp_tx.send(CompMsg::Scene {
+                #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Frame uses Arc across native threads while Wasm chrome handles are single-threaded"))]
                 frame: Arc::new(crate::state::Frame {
                     content_gesture: built.content_gesture,
                     editor_edge_back: self.app.editor_edge_back(),

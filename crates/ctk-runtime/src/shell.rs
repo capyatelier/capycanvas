@@ -154,6 +154,7 @@ pub struct AccessibilitySource {
 }
 
 impl AccessibilitySource {
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Accessibility callbacks use Arc across native threads while Wasm callbacks are single-threaded"))]
     pub fn new(initial: TreeUpdate, activated: AccessibilityActivated) -> Self {
         Self { latest: Arc::new(Mutex::new(initial)), active: Arc::default(), activated: Arc::new(activated) }
     }
@@ -187,6 +188,7 @@ impl DeactivationHandler for AccessibilitySource {
 pub struct AccessibilityActions(Arc<AccessibilityAction>);
 
 impl AccessibilityActions {
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Accessibility callbacks use Arc across native threads while Wasm callbacks are single-threaded"))]
     pub fn new(action: AccessibilityAction) -> Self {
         Self(Arc::new(action))
     }

@@ -51,9 +51,11 @@ impl Default for DocumentMemory {
 impl DocumentMemory {
     pub fn new(budget: MemoryBudget, reservation: Option<MemoryReservation>) -> Self {
         static NEXT:AtomicU64=AtomicU64::new(1);
-        Self { _capture: None, owner: Arc::new(Owner {storage_identity:NEXT.fetch_add(1,Ordering::Relaxed), inventories:Default::default(), published:Default::default(), memory: budget.register_owner(MemoryOwnerKind::Authored, MemoryClass::Pinned, None),
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
+        let owner = Arc::new(Owner {storage_identity:NEXT.fetch_add(1,Ordering::Relaxed), inventories:Default::default(), published:Default::default(), memory: budget.register_owner(MemoryOwnerKind::Authored, MemoryClass::Pinned, None),
             history: budget.register_owner(MemoryOwnerKind::History, MemoryClass::Pinned, None), budget,
-            initialized: AtomicBool::new(false),package:AtomicBool::new(false),package_pending:AtomicBool::new(false),presented:AtomicBool::new(false),storage:Default::default() }), reservation, preview_inventory: None }
+            initialized: AtomicBool::new(false),package:AtomicBool::new(false),package_pending:AtomicBool::new(false),presented:AtomicBool::new(false),storage:Default::default() });
+        Self { _capture: None, owner, reservation, preview_inventory: None }
     }
     pub fn package_failure(&self)->Option<String> {
         if !self.has_package() {return None;}
@@ -94,6 +96,7 @@ impl DocumentMemory {
         let mut inventories=self.owner.inventories.lock().unwrap();
         inventories.captures.retain(|capture| capture.strong_count() != 0);
         let inventory=self.preview_inventory.clone().unwrap_or_else(||inventories.current.clone());
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let capture=Arc::new(CaptureMemory {inventory,owner:self.weak(),reservation:self.reservation.clone()});
         inventories.captures.push(Arc::downgrade(&capture));
         drop(inventories);
@@ -101,17 +104,20 @@ impl DocumentMemory {
     }
     pub(crate) fn capture(&self, document: &crate::Document) -> Self {
         let editor=crate::Editor {document:document.clone(),undo:Vec::new(),redo:Vec::new(),checkpoint:0,next_checkpoint:1,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let capture=Arc::new(CaptureMemory {inventory:Arc::new(editor.retained_tiles()),owner:self.weak(),reservation:self.reservation.clone()});
         self.owner.inventories.lock().unwrap().captures.push(Arc::downgrade(&capture));
         self.owner.refresh();
         Self {owner:self.owner.clone(),reservation:self.reservation.clone(),preview_inventory:self.preview_inventory.clone(),_capture:Some(capture)}
     }
+    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     pub(crate) fn cache_preview(&mut self, inventory: RetainedTiles) {
         self.preview_inventory=Some(Arc::new(inventory));
     }
     pub(crate) fn report(&mut self, inventory: RetainedTiles) {
         if !self.owner.initialized.load(Ordering::Relaxed) && inventory.try_blobs().ok().flatten().is_some_and(|blobs|blobs.iter().any(|blob|blob.has_package_origin())) {self.owner.package.store(true,Ordering::Release);self.owner.package_pending.store(true,Ordering::Release);}
         let reservation=self.reservation.take().filter(MemoryReservation::active);
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let (snapshot,_replaced)=self.owner.snapshot(|inventories|(std::mem::replace(&mut inventories.current,Arc::new(inventory)),
             reservation.and_then(|reservation|inventories.reservation.replace(reservation))));
         self.preview_inventory=None;
@@ -173,6 +179,7 @@ impl Owner {
     pub(crate) fn refresh(&self) {
         self.publish(self.snapshot(|_|()).0,None);
     }
+    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     pub(crate) fn park(&self, parked: bool, inventory: &RetainedTiles, tabs: &MemoryOwner, report: MemoryReport) {
         let (snapshot,_replaced)=self.snapshot(|inventories|parked.then(||std::mem::replace(&mut inventories.current,Arc::new(inventory.clone()))));
         self.publish(snapshot,Some((parked,tabs,report)));
@@ -184,7 +191,9 @@ impl crate::Document {
         context.retain_effects(&self.artwork);
         let mut artwork = self.artwork.clone();
         artwork.outputs.get_mut(artwork.default_output).expect("Admitted output").context = context;
-        crate::authored::ArtworkCapture { artwork: Arc::new(artwork), checkpoint: crate::authored::CaptureCheckpoint {
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared artwork ownership includes single-threaded Wasm Liquify fields"))]
+        let artwork = Arc::new(artwork);
+        crate::authored::ArtworkCapture { artwork, checkpoint: crate::authored::CaptureCheckpoint {
             owner: self.owner, document: self.artwork.id, session_generation: 0,
             artwork_generation: self.revision, working_generation: self.working.generation, edit_checkpoint: 0,
         }, memory: Some(self.memory.capture(self)) }

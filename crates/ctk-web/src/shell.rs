@@ -139,6 +139,8 @@ impl WebEmbedded {
     }
 }
 
+type AnimationFrameCallback = (i32, Closure<dyn FnMut(f64)>);
+
 struct WebShell {
     root: web_sys::HtmlElement,
     layers: [web_sys::HtmlCanvasElement; 2],
@@ -150,7 +152,7 @@ struct WebShell {
     pointer_down_kind: SurfacePointerKind,
     rotation: Option<DisplayRotation>,
     published: Option<LayoutPublishKey>,
-    layout_frame: Option<(i32, Closure<dyn FnMut(f64)>)>,
+    layout_frame: Option<AnimationFrameCallback>,
     serial: u32,
     pointers: WebPointerNormalizer,
     has_coalesced: bool,

@@ -1144,7 +1144,7 @@ mod tests {
         let store=crate::AssetStore::default();let writer=store.writer();
         let document=layer_core::Document::new(layer_core::PortableId::random(),256,256,
             layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
-        let mut storing=Box::pin(writer.store_document(&document));
+        let mut storing=std::pin::pin!(writer.store_document(&document));
         assert!(matches!(storing.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())),std::task::Poll::Ready(Ok(()))));
         assert!(document.memory().storage().is_none());assert!(writer.resolve().unwrap().is_none());
     }

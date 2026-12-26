@@ -520,6 +520,7 @@ impl Drop for DrainingLane {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Lanes without threads share the loop's thread"))]
 pub fn notify_when_drained(lane: JobLane, drained: impl FnOnce() + MaybeSend + 'static) -> JobLane {
     Arc::new(DrainingLane { lane, notice: Mutex::new(DrainNotice(Some(Box::new(drained)))) })
 }

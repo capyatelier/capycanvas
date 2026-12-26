@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: "1.99.0"
+  RUST_VERSION: "1.101.0"
   SIGNED: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
   CAPY_PUBLIC_RELEASE: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
 jobs:

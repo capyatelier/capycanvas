@@ -1942,7 +1942,7 @@ fn an_import_s_reclaim_is_answered_only_once_the_pass_that_served_it_has_release
     let ledger = budget.snapshot();
     let import = budget.admit_import(ledger.ram_limit_bytes - ledger.ram_physical_bytes + MIB).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let mut waiting = Box::pin(import.covering(&cancel));
+    let mut waiting = std::pin::pin!(import.covering(&cancel));
     let mut context = Context::from_waker(Waker::noop());
     assert!(waiting.as_mut().poll(&mut context).is_pending(), "the import waits on the display's reclaim");
     assert!(r.memory.reclaim_unanswered(), "the import asks the display to reclaim");

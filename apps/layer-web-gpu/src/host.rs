@@ -141,6 +141,7 @@ impl HostServices for WebHostServices {
         &self,
         _roots: Option<&layer_host::StorageRoots>,
     ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+        #[expect(clippy::arc_with_non_send_sync, reason = "GalleryBackend trait requires Arc across hosts while OPFS backend is single-threaded on Wasm")]
         Some(Arc::new(layer_host::gallery::OpfsGalleryBackend::new()))
     }
 

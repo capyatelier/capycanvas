@@ -73,9 +73,9 @@ struct Film { app: HeadlessApp, pictures: PngFrames }
 
 fn main() {
     let args: Vec<f64> = std::env::args().skip(1).filter_map(|word| word.parse().ok()).collect();
-    let (size, scale, hz) = match args.as_slice() {
-        &[width, height, scale] => ([width as u32, height as u32], scale, 60.),
-        &[width, height, scale, hz] => ([width as u32, height as u32], scale, hz),
+    let (size, scale, hz) = match *args.as_slice() {
+        [width, height, scale] => ([width as u32, height as u32], scale, 60.),
+        [width, height, scale, hz] => ([width as u32, height as u32], scale, hz),
         _ => { eprintln!("{USAGE}"); std::process::exit(2); }
     };
     let config = HeadlessAppConfig::default().with_initial_size(size).with_scale(scale).with_refresh_hz(hz).with_stepped_loops();

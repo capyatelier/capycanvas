@@ -1355,10 +1355,9 @@ impl OwnerRuntime {
         let watcher = if saved_added.is_empty() {
             let watch_roots = backend.local_watch_roots();
             let watch_owner = owner_tx.clone();
-            self.services.watch_gallery(
-                &watch_roots,
-                Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
-            )
+            #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Gallery watcher callbacks use Arc across native threads while Wasm channels are single-threaded"))]
+            let on_watch = Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched));
+            self.services.watch_gallery(&watch_roots, on_watch)
         } else {
             None
         };
@@ -5486,10 +5485,9 @@ impl OwnerRuntime {
                     return;
                 }
                 let watch_owner = self.gallery.owner.clone();
-                self.gallery._watcher = self.services.watch_gallery(
-                    &watch_roots,
-                    Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
-                );
+                #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Gallery watcher callbacks use Arc across native threads while Wasm channels are single-threaded"))]
+                let on_watch = Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched));
+                self.gallery._watcher = self.services.watch_gallery(&watch_roots, on_watch);
                 if !refreshed_tokens.is_empty() {
                     let mut saved = self.session.state().settings.gallery_added_folders.clone();
                     let mut changed = false;
@@ -6963,7 +6961,7 @@ async fn import_capy_file_with_prefetched(
                 runtime
                     .memory_budget
                     .admit_import(known_len)
-                    .ok_or_else(&too_large)?,
+                    .ok_or_else(too_large)?,
             );
             pre_storage = budget
                 .reserve(known_len, desired_name)?
@@ -7004,7 +7002,7 @@ async fn import_capy_file_with_prefetched(
             let (prefix, mut reader) = open_zip_stream(file, prefetched, cancelled, &damaged, |len| {
                 spool.preflight_len(len).map_err(|err| map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io))?;
                 if pre_memory.is_none() {
-                    pre_memory = Some(runtime.memory_budget.admit_import(len).ok_or_else(&too_large)?);
+                    pre_memory = Some(runtime.memory_budget.admit_import(len).ok_or_else(too_large)?);
                 }
                 spool.set_limit(len);
                 Ok(())
@@ -7018,7 +7016,7 @@ async fn import_capy_file_with_prefetched(
             let outcome = async {
                 let _memory_reservation = match pre_memory {
                     Some(reservation) if reservation.reserved_bytes() >= total => reservation,
-                    other => { drop(other); runtime.memory_budget.admit_import(total).ok_or_else(&too_large)? }
+                    other => { drop(other); runtime.memory_budget.admit_import(total).ok_or_else(too_large)? }
                 };
                 let chunks = chunk_writer.finish();
                 let backing = ImmutableBacking::new(Arc::new(psd_worker::WorkerChunkedSource::new(chunks.clone()).map_err(|_| damaged())?))

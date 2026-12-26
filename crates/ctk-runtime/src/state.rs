@@ -923,6 +923,7 @@ impl RuntimeCore {
             },
             canvas_geometry: Arc::new(CanvasGeometryGate::default()),
             composed_chrome: Arc::default(),
+            #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "SharedTelemetry uses Arc across native threads while Wasm feedback callbacks are single-threaded"))]
             telemetry: Arc::new(SharedTelemetry::default()),
         }
     }
@@ -1016,6 +1017,7 @@ impl<S: MaybeSend + MaybeSync + 'static> SharedState<S> {
         ui_clock: Arc<dyn PresentationClock>,
     ) -> Self {
         Self {
+            #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "RuntimeCore uses Arc across native threads while Wasm runtime handles are single-threaded"))]
             core: Arc::new(RuntimeCore::with_clocks(clock, ui_clock)),
             model: ModelOwned { snapshot: ArcSwap::from_pointee(None) },
         }

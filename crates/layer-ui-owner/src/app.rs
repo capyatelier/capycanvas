@@ -178,10 +178,12 @@ impl GpuApp {
         let non_canvas_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (owner, owner_rx) = owner_channel(owner_slot.waker.clone());
         let chrome = Arc::default();
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "CapyActionSink uses Arc across native threads while Wasm channels are single-threaded"))]
+        let action_sink = Arc::new(CapyActionSink::new(owner.clone()));
         let (mut host, embedded) = CtkAppHost::launch(
             config,
             CapyCtkApp::new(Arc::clone(&non_canvas_focus), owner.clone(), Arc::clone(&chrome)),
-            Arc::new(CapyActionSink::new(owner.clone())),
+            action_sink,
             Arc::new(CapyGpuFactory(canvas_platform)),
             ui_clock,
             thread_cpu_ms,
@@ -214,7 +216,9 @@ impl GpuApp {
             host.comp_tx.clone(),
         )?;
 
-        host.bind_content_sink(Arc::new(CapyContentSink::new(owner.clone(), canvas_init.pen_info_fn)));
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "CapyContentSink uses Arc across native threads while Wasm channels are single-threaded"))]
+        let content_sink = Arc::new(CapyContentSink::new(owner.clone(), canvas_init.pen_info_fn));
+        host.bind_content_sink(content_sink);
 
         lease.disarm();
         let shared = host.shared.clone();

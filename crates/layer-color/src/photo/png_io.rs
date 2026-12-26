@@ -45,7 +45,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
         png::Limits { bytes: limits.codec_bytes },
     );
     decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info().map_err(&io_err)?;
+    let mut reader = decoder.read_info().map_err(io_err)?;
     let info = reader.info();
     if scan.has_icc && info.icc_profile.is_none() && info.coding_independent_code_points.is_none() {
         return Err("The PNG declares an unreadable ICC profile".into());
@@ -67,7 +67,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
         let size = reader.output_buffer_size().filter(|n| *n <= limits.codec_bytes)
             .ok_or("Interlaced PNG exceeds the decoded-image budget")?;
         let mut frame = allocate_cancellable(size, cancelled)?;
-        reader.next_frame(&mut frame).map_err(&io_err)?;
+        reader.next_frame(&mut frame).map_err(io_err)?;
         for (y, row) in frame.chunks_exact_mut(row_bytes).enumerate() {
             if y & 15 == 0 { check_cancel(cancelled)?; }
             if depth == SampleDepth::U16 { swap_u16(row); }
@@ -75,7 +75,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
         }
     } else {
         let mut converted = Vec::new();
-        while let Some(row) = reader.next_row().map_err(&io_err)? {
+        while let Some(row) = reader.next_row().map_err(io_err)? {
             check_cancel(cancelled)?;
             if depth == SampleDepth::U16 {
                 converted.clear();
@@ -87,7 +87,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
             }
         }
     }
-    reader.finish().map_err(&io_err)?;
+    reader.finish().map_err(io_err)?;
     Ok((sink.finish(builder, exif.resolution, exif.orientation, |_| limits.source_bytes)?, photo, false))
 }
 
@@ -239,7 +239,7 @@ fn decode_apng_frame<R: BufRead + Seek>(
     let extent_w = extent[0] as usize;
     let sub_row_bytes = fw * pixel_bytes;
     if interlaced {
-        let out = reader.next_frame(frame_buf).map_err(&io_err)?;
+        let out = reader.next_frame(frame_buf).map_err(io_err)?;
         check_cancel(cancelled)?;
         if out.width != fc.width || out.height != fc.height {
             return Err("Inconsistent APNG frame dimensions".into());
@@ -258,14 +258,14 @@ fn decode_apng_frame<R: BufRead + Seek>(
             if y & 15 == 0 {
                 check_cancel(cancelled)?;
             }
-            let row = reader.next_row().map_err(&io_err)?.ok_or("Incomplete APNG frame")?;
+            let row = reader.next_row().map_err(io_err)?.ok_or("Incomplete APNG frame")?;
             if row.data().len() != sub_row_bytes {
                 return Err("Inconsistent APNG frame dimensions".into());
             }
             let dst_start = ((fy + y) * extent_w + fx) * pixel_bytes;
             composite_apng_row(&mut canvas[dst_start..dst_start + sub_row_bytes], row.data(), fc.blend_op, is_u16, pixel_bytes);
         }
-        if reader.next_row().map_err(&io_err)?.is_some() {
+        if reader.next_row().map_err(io_err)?.is_some() {
             return Err("Inconsistent APNG frame dimensions".into());
         }
     }
@@ -321,9 +321,9 @@ fn read_apng(
     for index in 0..target_frames {
         check_cancel(cancelled)?;
         let fc = if index == 0 {
-            match reader.info().frame_control { Some(fc) => fc, None => *reader.next_frame_info().map_err(&io_err)? }
+            match reader.info().frame_control { Some(fc) => fc, None => *reader.next_frame_info().map_err(io_err)? }
         } else {
-            *reader.next_frame_info().map_err(&io_err)?
+            *reader.next_frame_info().map_err(io_err)?
         };
         let [fx, fy, fw, fh] = apng_frame_rect(&fc, meta.extent)?;
         let has_next = index + 1 < target_frames;

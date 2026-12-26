@@ -2154,7 +2154,7 @@ impl DabGenerator {
                 let (b0, b1) = (o.bleed[0], (o.bleed[1] * reach(Tc::Bleed)).clamp(0.0, 1.0));
                 let bp = taper_hit.filter(|h| h.fading)
                     .map_or(point.response_lanes[2], |h| point.response_lanes[2] * h.k).clamp(0.0, 1.0);
-                let bleed = (brush.is_stamp() && b0 + b1 > 0.0).then(|| (b0 + b1, (b0 * bp + b1) / (b0 + b1)));
+                let bleed = if brush.is_stamp() && b0 + b1 > 0.0 { Some((b0 + b1, (b0 * bp + b1) / (b0 + b1))) } else { None };
                 let gt = if o.tilt_enabled(Tc::GrainDepth) { reach(Tc::GrainDepth) } else { 0.0 };
                 (alpha.clamp(0.0, 1.0), opacity, reach(Tc::Gradation), gt, bleed)
             } else {

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       rust-version:
-        default: '1.99.0'
+        default: '1.101.0'
         required: true
         type: string
       windows-only:

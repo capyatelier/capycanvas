@@ -11,7 +11,7 @@ For the Flatpak runtime, signed downloads and update repository, see
 
 ## Prerequisites
 
-Install Rust 1.99.0 or newer, Python 3, a C/C++ toolchain, `pkg-config`, and
+Install Rust 1.101.0 or newer, Python 3, a C/C++ toolchain, `pkg-config`, and
 the Wayland and xkbcommon development packages. On Arch Linux or Omarchy,
 `bash tools/build/arch-setup.sh` updates the system and installs the complete
 dependency set plus the private-display test tools; pacman shows the transaction

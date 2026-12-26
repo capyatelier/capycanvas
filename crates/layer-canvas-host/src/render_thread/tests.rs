@@ -1033,7 +1033,7 @@ fn switch_transition_parent_release_wakes_its_async_retirement() {
     let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(wake.clone());
     let mut context = Context::from_waker(&waker);
-    let mut wait = Box::pin(released.wait());
+    let mut wait = std::pin::pin!(released.wait());
     assert_eq!(wait.as_mut().poll(&mut context), Poll::Pending);
     drop(parent);
     assert_eq!(wake.0.load(Ordering::Acquire), 1);

@@ -5069,8 +5069,8 @@ impl WgpuRasterizer {
         if !prepared_chunks.is_empty() {
             let empty_pool = || self.preview_buf("stamp wet empty pool", 16, wgpu::BufferUsages::STORAGE);
             let pools = if preview { &self.stamp.preview_pools } else { &self.stamp.pools };
-            let pool_buf = pools[storage.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
-            let amount_buf = pools[StorageMode::Scalar.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
+            let pool_buf = pools[storage.index()].as_ref().map_or_else(empty_pool, |p| p.buffer().clone());
+            let amount_buf = pools[StorageMode::Scalar.index()].as_ref().map_or_else(empty_pool, |p| p.buffer().clone());
             let pt = paper_tooth_binding(&paper_tooth, &style, [1.0, 1.0, 0.0, 0.0]);
             self.dispatch_wet_microbatches(
                 encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, pt, &tip.view, second_view.as_ref(), &selection,

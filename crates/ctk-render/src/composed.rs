@@ -544,7 +544,8 @@ impl ComposedChrome {
         let (generation, mut frame) = slots.frame.clone()?;
         if let Some(slot) = slots.newest.filter(|_| generation == slots.generation) {
             slots.leased[slot] += 1;
-            frame.lease = Some(Arc::new(ChromeLease { slots: Arc::clone(&self.slots), generation, slot }));
+            #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Composed chrome leases share Arc across native threads while Wasm GPU handles are single-threaded"))]
+            { frame.lease = Some(Arc::new(ChromeLease { slots: Arc::clone(&self.slots), generation, slot })); }
         }
         Some(frame)
     }

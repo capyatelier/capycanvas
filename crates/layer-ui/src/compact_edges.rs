@@ -414,8 +414,8 @@ impl DockLayout {
         let (pointer_distance, pointer_edge) = nearest_edge(bounds, point[0], point[1]);
         let edge = preview
             .filter(|_| pointer_distance > WORKSPACE_SPACING * 4.)
-            .map_or_else(
-                || pointer_edge,
+            .map_or(
+                pointer_edge,
                 |b| {
                     [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
                         .into_iter()

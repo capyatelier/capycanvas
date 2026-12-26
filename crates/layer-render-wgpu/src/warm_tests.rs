@@ -66,7 +66,7 @@ fn an_import_beside_a_parked_drawing_over_its_warm_grant_settles_without_a_frame
     assert!(parked.gpu_bytes > display.grant().gpu_bytes, "the parked display holds {} bytes over its {} byte warm grant",
         parked.gpu_bytes, display.grant().gpu_bytes);
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let mut waiting = Box::pin(import.covering(&cancel));
+    let mut waiting = std::pin::pin!(import.covering(&cancel));
     assert!(waiting.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready(), "an import beside a parked drawing that draws no frame must settle");
 }
 

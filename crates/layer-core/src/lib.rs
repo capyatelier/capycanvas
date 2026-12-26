@@ -2492,7 +2492,6 @@ impl Document {
         self.snapshot_with_context(self.output().context.clone())
     }
     pub fn snapshot_with_context(&self, context: EvaluationContext) -> Arc<SceneSnapshot> {
-        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
         let mut snapshot = SceneSnapshot::new(
             self.artwork.clone(),
             self.scene_index.clone(),
@@ -2501,6 +2500,7 @@ impl Document {
             context,
         );
         snapshot.memory = Some(self.memory.capture_current());
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
         Arc::new(snapshot)
     }
     pub fn has_animated_effects(&self) -> bool {

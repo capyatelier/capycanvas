@@ -316,7 +316,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .map(|(target, operation)| (MASK_PREVIEW_TAG | trial.plan_generation, target, operation))
                 })
                 .flatten();
-            (trial.plan.occurrence, Arc::new(trial.candidate.scene().snapshot()), mask_preview)
+            #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+            let scene = Arc::new(trial.candidate.scene().snapshot());
+            (trial.plan.occurrence, scene, mask_preview)
         };
         self.claim_scene_preview(
             ScenePreviewOwner::FilterTrial,

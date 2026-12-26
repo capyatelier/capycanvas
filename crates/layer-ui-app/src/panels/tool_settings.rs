@@ -1708,7 +1708,7 @@ mod tests {
                         let raw = snapshot.application_menu(layer_ui::ApplicationMenu::Select).unwrap();
                         assert!(parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. }
                             if model.title == raw.title && raw.sections.iter().flatten().all(|item| {
-                                let want = item.enabled.then(|| item.action.as_ref().and_then(&scoped)).flatten();
+                                let want = item.enabled.then(|| item.action.as_ref().and_then(scoped)).flatten();
                                 model.sections.iter().flatten().any(|m| m.label == item.label && m.action == want)
                             }))), "{command:?}: Select menu");
                     }

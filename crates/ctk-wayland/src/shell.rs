@@ -3547,7 +3547,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
             wl_keyboard::Event::Key { serial, time, key, state: WEnum::Value(phase) } => {
                 let kc = xkb::Keycode::new(key + 8);
                 let kb = state.xkb_state.as_ref();
-                let keysym = kb.map_or_else(|| match key {
+                let keysym = kb.map_or(match key {
                     1 => ctk::text_edit::KEYSYM_ESCAPE, 14 => ctk::text_edit::KEYSYM_BACKSPACE,
                     28 => ctk::text_edit::KEYSYM_RETURN, _ => 0,
                 }, |kb| shortcut_keysym(kb, kc));

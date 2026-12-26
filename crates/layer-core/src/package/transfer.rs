@@ -447,7 +447,7 @@ mod tests {
         let cache=budget.register_owner(crate::MemoryOwnerKind::Other,crate::MemoryClass::Warm,None);cache.set_wake(Arc::new(||true));
         cache.report(crate::MemoryReport {ram_bytes:limit,demand_ram_bytes:limit,..Default::default()});
         let physical=|allocated:bool|budget.snapshot().ram_physical_bytes+if allocated {total}else {0};
-        let mut receiving=Box::pin(TransferReceiver::receive(prepared.descriptor.clone(),ProjectLimits::default(),|_|Err("No backing".into()),budget.clone()));
+        let mut receiving=std::pin::pin!(TransferReceiver::receive(prepared.descriptor.clone(),ProjectLimits::default(),|_|Err("No backing".into()),budget.clone()));
         let mut context=Context::from_waker(Waker::noop());
         let first=receiving.as_mut().poll(&mut context);
         assert!(physical(first.is_ready())<=limit,"the receiver allocated into room another owner still holds: {} > {limit}",physical(first.is_ready()));

@@ -192,6 +192,7 @@ impl CapyChrome {
             return latest.composed.clone();
         }
         let revision = latest.revision.wrapping_add(1).max(1);
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ChromeBackdrop uses Arc across native threads while Wasm textures are single-threaded"))]
         let composed = Arc::new(ctk_render::ChromeBackdrop {
             revision,
             document: style.document,
@@ -203,11 +204,13 @@ impl CapyChrome {
             still: None,
             blurs_artwork: style.blurs_artwork,
         });
-        self.latest.store(Arc::new(ChromeRequest {
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ChromeRequest uses Arc across native threads while Wasm textures are single-threaded"))]
+        let request = Arc::new(ChromeRequest {
             revision,
             style: Some(style),
             composed: Some(Arc::clone(&composed)),
-        }));
+        });
+        self.latest.store(request);
         Some(composed)
     }
 }
@@ -650,6 +653,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                 if let Some(cached) = guard.as_ref() && Arc::ptr_eq(&cached.backdrop, b) {
                     return Arc::clone(&cached.state);
                 }
+                #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ComposedChromeState uses Arc across native threads while Wasm textures are single-threaded"))]
                 let state = Arc::new(layer_canvas_host::composed::ComposedChromeState {
                     revision: b.revision,
                     surround: b.surround,
@@ -690,6 +694,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                 corner_radius: frame.corner_radius,
                 revision: frame.revision,
                 feedback: frame.feedback,
+                #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Composed frame leases use Arc across native threads while Wasm textures are single-threaded"))]
                 lease: Some(Arc::new(frame)),
             }
         })
@@ -709,6 +714,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
         self.chrome.request_feedback(frame.feedback);
     }
 
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Present callbacks use Arc across native threads while Wasm callbacks are single-threaded"))]
     fn present_with(&self, present: Arc<dyn layer_canvas_host::composed::PresentLayer>) {
         self.chrome.present_with(Arc::new(move || present()));
     }

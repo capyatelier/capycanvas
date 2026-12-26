@@ -22,6 +22,7 @@ impl WebServices {
             .collect();
         let mut initial = SystemSettings { languages, ..SystemSettings::default() };
         for (query, apply) in &queries { apply(&mut initial, query.matches()); }
+        #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
         let settings = Arc::new(SystemSettingsSource::new(initial));
         for (query, apply) in queries { follow_media_preference(query, apply, &settings); }
         Self { settings, app_types: Mutex::default() }

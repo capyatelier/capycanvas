@@ -532,6 +532,7 @@ fn session_touch_policy(settings: &ctk_runtime::services::SystemSettings, scale:
     TouchPolicy::from(resolved_gesture_policy(settings).scaled(scale))
 }
 
+#[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "System settings subscriptions use Arc across native threads while Wasm channels are single-threaded"))]
 fn follow_system_settings(platform: &Arc<dyn ctk_runtime::services::PlatformServices>, owner: OwnerSender) {
     let source = Arc::downgrade(platform);
     platform.system_settings().subscribe(Arc::new(move || {
@@ -1338,6 +1339,8 @@ impl WorkerSpawnEnv<'_> {
             self.all_stats.lock().unwrap().push(renderer.stats.clone());
             return Ok(renderer);
         }
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ComposedUi uses Arc across native threads while Wasm chrome handles are single-threaded"))]
+        let composed_ui = Arc::new(ComposedUi::new(Arc::clone(self.chrome)));
         let renderer = RenderWorker::new_with_host(
             start.host(self.loop_host.clone()).as_ref(),
             CONTENT_STAGE,
@@ -1348,7 +1351,7 @@ impl WorkerSpawnEnv<'_> {
             color,
             self.localization.clone(),
             transition,
-            Some(Arc::new(ComposedUi::new(Arc::clone(self.chrome)))),
+            Some(composed_ui),
         )?;
         renderer.clock.set_dedicated_owner(true);
         renderer.set_recorder(self.recorder.clone());
@@ -3664,6 +3667,8 @@ impl OwnerRuntime {
     ) -> Result<Box<Self>, String> {
         let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization, init.memory_budget.clone())?;
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ComposedUi uses Arc across native threads while Wasm chrome handles are single-threaded"))]
+        let composed_ui = Arc::new(ComposedUi::new(Arc::clone(&shared.composed_chrome)));
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
             CONTENT_STAGE,
@@ -3674,7 +3679,7 @@ impl OwnerRuntime {
             startup_doc.composition().color,
             localization.clone(),
             None,
-            Some(Arc::new(ComposedUi::new(Arc::clone(&shared.composed_chrome)))),
+            Some(composed_ui),
         )?;
         Self::with_renderer(init, shared, owner_tx, wake, signals, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
     }
@@ -3697,6 +3702,7 @@ impl OwnerRuntime {
         let recorder = recorder.map(Arc::new);
         renderer.clock.set_dedicated_owner(true);
         renderer.set_recorder(recorder.clone());
+        #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "SharedHostTextures uses Arc across native threads while Wasm textures are single-threaded"))]
         let host_textures = Arc::new(SharedHostTextures::new(renderer.navigator_handle()));
         let _ = comp_tx.send(CompMsg::SetHostTextures(host_textures.clone()));
         #[cfg(any(test, feature = "test-support"))]

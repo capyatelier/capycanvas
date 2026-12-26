@@ -228,9 +228,13 @@ impl ReadCache {
     fn publish(&self, state: &State) {self.0.pending_reads.store(state.queued.len()+state.running.len(),Ordering::Release);self.0.physical.store(state.physical,Ordering::Release);self.0.pinned.store(state.pinned,Ordering::Release);self.0.owner.publish(Self::report(state));}
     fn schedule(&self) {
         if self.0.scheduled.swap(true,Ordering::AcqRel) {return;}
-        if let Some(schedule)=self.0.scheduler.get() {schedule(self.clone());return;}
-        #[cfg(not(target_arch="wasm32"))]
-        workers::schedule(self.clone());
+        match self.0.scheduler.get() {
+            Some(schedule)=>schedule(self.clone()),
+            #[cfg(not(target_arch="wasm32"))]
+            None=>workers::schedule(self.clone()),
+            #[cfg(target_arch="wasm32")]
+            None=>{}
+        }
     }
     fn trim(&self,state:&mut State,limit:u64,expired:bool)->Vec<ByteRange> {
         let mut retired=Vec::new();
@@ -685,7 +689,7 @@ mod tests {
             }
         }
         let (budget,cache,_,_)=setup();let source=cache.source(128,Arc::new(Filtered));
-        let mut wait=Box::pin(source.wait(0,64).unwrap());let _waiting=source.wait(64,64).unwrap();cache.drive_inner();
+        let mut wait=std::pin::pin!(source.wait(0,64).unwrap());let _waiting=source.wait(64,64).unwrap();cache.drive_inner();
         let Poll::Ready(Ok(bytes))=std::future::Future::poll(wait.as_mut(),&mut Context::from_waker(Waker::noop())) else {panic!("filtered input completed")};
         let pooled=cache.0.state.lock().unwrap().pooled;
         assert_eq!(&*bytes,&[17u8;192]);assert_eq!(bytes.retained_bytes(),192);assert_eq!(pooled,4096,"a waiting read keeps the filtered input for reuse");
@@ -705,7 +709,7 @@ mod tests {
         let (budget,cache,_,_)=setup();let _other=allowance(&budget,4096);let reader=Arc::new(Pooled(Default::default()));let source=cache.source(128,reader.clone());
         let allocations=READ_ALLOCATIONS.get();
         for offset in [0,64] {
-            let mut wait=Box::pin(source.wait(offset,64).unwrap());cache.drive_inner();
+            let mut wait=std::pin::pin!(source.wait(offset,64).unwrap());cache.drive_inner();
             let Poll::Ready(Ok(bytes))=std::future::Future::poll(wait.as_mut(),&mut Context::from_waker(Waker::noop())) else {panic!("replacement read completed")};
             assert_eq!(&*bytes,&[71;64]);assert_eq!(cache.0.state.lock().unwrap().physical,4096);
         }
@@ -998,7 +1002,7 @@ mod tests {
         let opened=(2*REUSE_ALLOWANCE_BYTES) as usize/RANGE+8;
         let mut context=Context::from_waker(Waker::noop());
         let mut leases=(0..opened).map(|index| {
-            let mut wait=Box::pin(source.wait((index*RANGE) as u64,RANGE).unwrap());
+            let mut wait=std::pin::pin!(source.wait((index*RANGE) as u64,RANGE).unwrap());
             assert!(std::future::Future::poll(wait.as_mut(),&mut context).is_pending());
             cache.drive_inner();reader.finish(index as u8);
             let Poll::Ready(Ok(bytes))=std::future::Future::poll(wait.as_mut(),&mut context) else {panic!("opened range")};bytes
@@ -1031,7 +1035,7 @@ mod tests {
         };
         let read=|index:usize| {
             let offset=(index*RANGE) as u64;let mut context=Context::from_waker(Waker::noop());
-            let mut wait=Box::pin(source.wait(offset,RANGE).unwrap());
+            let mut wait=std::pin::pin!(source.wait(offset,RANGE).unwrap());
             assert!(std::future::Future::poll(wait.as_mut(),&mut context).is_pending());cache.drive_inner();complete(offset);
             let Poll::Ready(Ok(bytes))=std::future::Future::poll(wait.as_mut(),&mut context) else {panic!("completed range")};bytes
         };

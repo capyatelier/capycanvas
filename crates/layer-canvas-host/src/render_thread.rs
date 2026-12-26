@@ -2728,12 +2728,14 @@ impl CanvasRenderer for RenderWorker {
         let input_order = if self.present_frames {
             input_frame_order(&mut self.input_order, packet.dabs.len(), packet.dab_batches.iter().any(|batch| batch.stroke_end))
         } else { 0 };
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let scene = Arc::new(packet.scene.snapshot());
         let frame = Frame {
             overlays: self.overlays.clone(),
             time_seconds: packet.time_seconds,
             view: packet.view,
             extent: packet.document_extent,
-            scene: Arc::new(packet.scene.snapshot()),
+            scene,
             inspect_mask: packet.inspect_mask,
             transform_preview: self.transform_preview.clone(),
             fill_preview: self.fill_preview.clone(),

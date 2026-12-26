@@ -1596,8 +1596,8 @@ mod tests {
             }
         }
         let lane: WorkerLane = Arc::new(QueuedLane::default());
-        let mut opening = Box::pin(lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(&file)));
-        let mut dropped = Box::pin(classify_files(vec![file], Some(&lane)));
+        let mut opening = std::pin::pin!(lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(&file)));
+        let mut dropped = std::pin::pin!(classify_files(vec![file], Some(&lane)));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(opening.as_mut().poll(&mut cx).is_pending());
         assert!(dropped.as_mut().poll(&mut cx).is_pending());
@@ -1878,7 +1878,7 @@ mod tests {
             panic!("expected open output");
         };
         let cancel = CaptureControl::default();
-        let mut fut = Box::pin(decode_open_response_async(
+        let mut fut = std::pin::pin!(decode_open_response_async(
             out,
             "big.psd".into(),
             cancel.clone(),

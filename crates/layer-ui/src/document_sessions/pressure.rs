@@ -32,6 +32,7 @@ impl Pressure {
 pub type TrimCandidates = Vec<(u64,u64,RetainedTiles)>;
 impl StoragePressure {
     pub(super) fn new(owner:MemoryOwner,memory:MemoryBudget)->Self {
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
         let pressure=Self(Arc::new(Pressure {owner:owner.clone(),memory,state:Mutex::new(PressureState {candidates:Vec::new(),resident:0,limit:usize::MAX,revision:0,generation:0,running:false,reclaim:0,wait:None,error:None,wake:None})}));
         #[cfg(not(target_arch="wasm32"))]
         {let weak=Arc::downgrade(&pressure.0);owner.set_wake(Arc::new(move ||Self::notify(&weak)));}
@@ -168,7 +169,7 @@ mod tests {
         let import=budget.admit_import(budget.ram_limit_bytes()-resident as u64/2).unwrap();
         assert!(source.request(generation).is_some());
         let cancel=std::sync::atomic::AtomicBool::new(false);
-        let mut waiting=Box::pin(import.covering(&cancel));
+        let mut waiting=std::pin::pin!(import.covering(&cancel));
         let mut context=Context::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         source.completed(generation,Err("Disk full".into()));

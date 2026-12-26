@@ -183,7 +183,7 @@ fn read_gif(
     options.set_memory_limit(gif::MemoryLimit::Bytes(
         std::num::NonZeroU64::new(working_limit as u64).ok_or("The GIF codec budget is empty")?,
     ));
-    let mut decoder = options.read_info(input).map_err(&io_err)?;
+    let mut decoder = options.read_info(input).map_err(io_err)?;
     check_cancel(cancelled)?;
     if [u32::from(decoder.width()), u32::from(decoder.height())] != extent {
         return Err("Invalid GIF logical screen".into());
@@ -209,7 +209,7 @@ fn read_gif(
     let mut screen_bg = [0u8; 4];
 
     if mode == PhotoReadMode::Single {
-        let info = decoder.next_frame_info().map_err(&io_err)?.ok_or("Incomplete GIF animation")?;
+        let info = decoder.next_frame_info().map_err(io_err)?.ok_or("Incomplete GIF animation")?;
         check_cancel(cancelled)?;
         let (left, top, width, height) = (info.left as usize, info.top as usize, info.width as usize, info.height as usize);
         let pixels = width.checked_mul(height).ok_or("Image size overflow")?;
@@ -227,11 +227,11 @@ fn read_gif(
                 chunk.as_chunks_mut::<4>().0.fill(screen_bg);
             }
         }
-        if !decoder.fill_buffer(&mut index_buf[..pixels]).map_err(&io_err)? {
+        if !decoder.fill_buffer(&mut index_buf[..pixels]).map_err(io_err)? {
             return Err("Incomplete GIF frame".into());
         }
         check_cancel(cancelled)?;
-        let palette = decoder.palette().map_err(&io_err)?;
+        let palette = decoder.palette().map_err(io_err)?;
         composite_indexed(&mut canvas, extent_w, [left, top, width, height], interlaced, transparent, true, palette, &index_buf[..pixels], cancelled)?;
         drop((prev_buf, index_buf, decoder));
         let payload_limit = limits.source_bytes.min(combined_limit.saturating_sub(single_pack_base));
@@ -251,7 +251,7 @@ fn read_gif(
 
     for index in 0..target_frames {
         check_cancel(cancelled)?;
-        let info = decoder.next_frame_info().map_err(&io_err)?.ok_or("Incomplete GIF animation")?;
+        let info = decoder.next_frame_info().map_err(io_err)?.ok_or("Incomplete GIF animation")?;
         check_cancel(cancelled)?;
         let (left, top, width, height) = (info.left as usize, info.top as usize, info.width as usize, info.height as usize);
         let pixels = width.checked_mul(height).ok_or("Image size overflow")?;
@@ -283,12 +283,12 @@ fn read_gif(
             }
         }
 
-        if !decoder.fill_buffer(&mut index_buf[..pixels]).map_err(&io_err)? {
+        if !decoder.fill_buffer(&mut index_buf[..pixels]).map_err(io_err)? {
             return Err("Incomplete GIF frame".into());
         }
         check_cancel(cancelled)?;
 
-        let palette = decoder.palette().map_err(&io_err)?;
+        let palette = decoder.palette().map_err(io_err)?;
         composite_indexed(&mut canvas, extent_w, [left, top, width, height], interlaced, transparent, index == 0, palette, &index_buf[..pixels], cancelled)?;
 
         used_save_tiles = used_save_tiles.checked_add(tiles_per_frame).filter(|n| *n <= max_save_tiles).ok_or(layer_core::SAVE_CAPACITY_EXCEEDED)?;
@@ -328,7 +328,7 @@ fn read_gif(
     }
 
     check_cancel(cancelled)?;
-    if decoder.next_frame_info().map_err(&io_err)?.is_some() {
+    if decoder.next_frame_info().map_err(io_err)?.is_some() {
         return Err("Unexpected trailing GIF frame".into());
     }
 

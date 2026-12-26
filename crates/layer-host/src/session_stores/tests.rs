@@ -785,7 +785,7 @@ fn imports_captured_before_storage_installation_keep_ram_and_use_one_stable_bind
     assert_ne!(derived.key(),binding.key());assert_eq!(derived.path().parent(),Some(fixture.root.as_path()));
     assert_eq!(fork.resolve().unwrap().unwrap().store.path(),derived.path());
     assert_eq!(captured.resolve().unwrap().unwrap().store.path(),binding.path());
-    let mut write=Box::pin(captured.store_document(session.engine().document()));
+    let mut write=std::pin::pin!(captured.store_document(session.engine().document()));
     assert!(write.as_mut().poll(&mut context).is_pending());fixture.run();
     assert!(matches!(write.as_mut().poll(&mut context),Poll::Ready(Ok(()))));
     assert_eq!(session.engine().document().memory().storage().unwrap().path(),binding.path());
@@ -903,7 +903,7 @@ fn startup_claim_retry_replaces_registration_without_reviving_failed_captures() 
     assert!(matches!(captured.resolve(),Err(error) if error=="Drawing storage owner closed"));
     assert!(matches!(fork.resolve(),Err(error) if error=="Drawing storage owner closed"));
     assert!(!fixture.root.exists());assert!(fixture.queue.lock().unwrap().is_empty());
-    let mut writing=Box::pin(writer.store_document(session.engine().document()));let mut context=Context::from_waker(Waker::noop());
+    let mut writing=std::pin::pin!(writer.store_document(session.engine().document()));let mut context=Context::from_waker(Waker::noop());
     assert!(writing.as_mut().poll(&mut context).is_pending());fixture.run();
     assert!(matches!(writing.as_mut().poll(&mut context),Poll::Ready(Ok(()))));
     assert_eq!(writer.resolve().unwrap().unwrap().store.path(),binding.path());
@@ -995,7 +995,7 @@ fn imported_payload_ram_plateaus_with_one_decode_ahead_and_reuses_42_durable_ima
         images.append(format!("Photo {index}"),source,false).unwrap();
         assert!(tiles.iter().filter(|tile|tile.resident_bytes()>0).count()<=2);
         assert!(budget.snapshot().reserved_bytes<MIB/2);
-        let mut write=Box::pin(images.write_prepared());let mut context=Context::from_waker(Waker::noop());
+        let mut write=std::pin::pin!(images.write_prepared());let mut context=Context::from_waker(Waker::noop());
         if index!=0 {assert!(write.as_mut().poll(&mut context).is_pending());fixture.run();}
         assert!(matches!(write.as_mut().poll(&mut context),Poll::Ready(Ok(()))));
         assert_eq!(fixture.queue.lock().unwrap().len(),1);

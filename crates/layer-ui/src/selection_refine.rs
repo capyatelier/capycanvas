@@ -246,7 +246,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let modify = SelectionModify {
             selection: draft.original.clone(),
             steps: draft.view.kind.steps(draft.view.radius),
-            preview: (!exact).then(|| 1. / self.state.camera.zoom),
+            preview: if !exact { Some(1. / self.state.camera.zoom) } else { None },
         };
         draft.job = Some((draft.view.radius, exact));
         self.queue_refine_region(RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
