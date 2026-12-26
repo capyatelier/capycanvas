@@ -513,6 +513,15 @@ Play open-testing option, and dispatches `release.yml` on that tag with
 - iPad and Mac upload to TestFlight and run `apps/layer-apple-gpu/testflight.py`
   to wait for processing, set `en-US` What's New notes, attach beta groups, and
   submit for external beta review when needed.
+- Linux exports the `beta` branch (`art.capycanvas.CapyCanvas//beta`) into an
+  empty single-build repository and publishes it to
+  `https://flatpak-beta.capycanvas.art` (`capycanvas-beta.flatpakref`, remote
+  `capycanvas-beta`, R2 large files under `flatpak-beta/`). Testers switch back
+  to stable with `flatpak make-current art.capycanvas.CapyCanvas stable`.
+- Windows builds signed x64 and ARM64 NSIS installers named with the beta label
+  (file version `X.Y.Z.N`, `DisplayVersion` `X.Y.Z-beta.N`, skipping MSIX and
+  the portable ZIP) and publishes them under
+  `downloads.capycanvas.art/beta-downloads/windows/index.html`.
 - Web stays on its own **Deploy beta** workflow in `capycanvas-release`.
 - Betas skip the saved-data fixture gate and are use at your own risk; workspace
   store version copies are taken before each new beta or release writes (up to

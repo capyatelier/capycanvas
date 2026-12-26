@@ -15,7 +15,33 @@ rm -rf "$output"
 mkdir -p "$output"
 touch "$output/.capy-flatpak-package"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-url=${CAPY_FLATPAK_REPO_URL:-https://flatpak.capycanvas.art}
+if [[ -n "${CAPY_BETA_VERSION:-}" ]]; then
+    python3 tools/build/build_number.py "$CAPY_BETA_VERSION" > /dev/null
+    if [[ "$CAPY_BETA_VERSION" != "$version-beta."* ]]; then
+        echo "CAPY_BETA_VERSION ($CAPY_BETA_VERSION) must match Cargo.toml ($version)" >&2
+        exit 1
+    fi
+    label=$CAPY_BETA_VERSION
+    branch=beta
+    collection_id=art.capycanvas.Beta
+    repo_title='Capy Canvas Beta'
+    ref_title='Capy Canvas (Beta)'
+    remote_name=capycanvas-beta
+    ref_name=capycanvas-beta.flatpakref
+    url=${CAPY_FLATPAK_REPO_URL:-https://flatpak-beta.capycanvas.art}
+    prune=()
+    rm -rf "$state/repository"
+else
+    label=$version
+    branch=stable
+    collection_id=art.capycanvas.Stable
+    repo_title='Capy Canvas'
+    ref_title='Capy Canvas'
+    remote_name=capycanvas
+    ref_name=capycanvas.flatpakref
+    url=${CAPY_FLATPAK_REPO_URL:-https://flatpak.capycanvas.art}
+    prune=(--prune --prune-depth=2)
+fi
 key="$state/release-key.gpg"
 gpg --batch --yes --dearmor --output "$key" packaging/flatpak/release-key.asc
 sign=()
@@ -35,12 +61,12 @@ if [[ ${SIGNED:-false} == true ]]; then
     sign=(--gpg-homedir="$signing_home" --gpg-sign="$FLATPAK_GPG_FINGERPRINT")
     origin=(--repo-url="$url" --gpg-keys="$key")
 fi
-flatpak build-export "${sign[@]}" --collection-id=art.capycanvas.Stable "$state/repository" "$state/app" stable
-flatpak build-update-repo "${sign[@]}" --title='Capy Canvas' --default-branch=stable \
-    --generate-static-deltas --prune --prune-depth=2 "$state/repository"
+flatpak build-export "${sign[@]}" --collection-id="$collection_id" "$state/repository" "$state/app" "$branch"
+flatpak build-update-repo "${sign[@]}" --title="$repo_title" --default-branch="$branch" \
+    --generate-static-deltas "${prune[@]}" "$state/repository"
 flatpak build-bundle "${origin[@]}" --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-    "$state/repository" "$output/capycanvas-$version-linux-x86_64.flatpak" art.capycanvas.CapyCanvas stable
+    "$state/repository" "$output/capycanvas-$label-linux-x86_64.flatpak" art.capycanvas.CapyCanvas "$branch"
 if [[ ${SIGNED:-false} == true ]]; then
-    python3 packaging/flatpak/flatpakref.py "$key" "$url" "$output/capycanvas.flatpakref"
-    tar --zstd -cf "$output/capycanvas-$version-flatpak-repository.tar.zst" -C "$state" repository
+    python3 packaging/flatpak/flatpakref.py "$key" "$url" "$output/$ref_name" "$branch" "$ref_title" "$remote_name"
+    tar --zstd -cf "$output/capycanvas-$label-flatpak-repository.tar.zst" -C "$state" repository
 fi

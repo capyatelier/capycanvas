@@ -462,9 +462,42 @@ jobs:
           LABEL: ${{ needs.version.outputs.label }}
         run: node tools/build/publish_beta_downloads.mjs windows "$LABEL" dist/windows/*.exe
 
+  flatpak-beta-publish:
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && needs.version.outputs.has_linux == 'true' && needs.flatpak.result == 'success' }}
+    needs: [version, flatpak]
+    runs-on: ubuntu-24.04
+    environment: cloudflare
+    concurrency:
+      group: cloudflare-downloads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/capycanvas-web
+          path: target/capycanvas-web
+          persist-credentials: false
+          sparse-checkout: site/scripts/allow-downloads.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-package
+          path: dist/flatpak
+      - name: Publish the Flatpak beta repository
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
+        run: bash packaging/flatpak/publish.sh --beta dist/flatpak
+
   summary:
     if: ${{ always() }}
-    needs: [version, flatpak, web, android, windows, apple, android-publish, apple-publish, beta-downloads]
+    needs: [version, flatpak, web, android, windows, apple, android-publish, apple-publish, beta-downloads, flatpak-beta-publish]
     runs-on: ubuntu-24.04
     steps:
       - name: Record every job and the tested revision

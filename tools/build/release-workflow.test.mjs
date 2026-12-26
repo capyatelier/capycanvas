@@ -100,7 +100,7 @@ test("a failed store upload never skips the GitHub Release once the package gate
   assert.equal(evalExpr(gate, ctx("success")), true);
   for (const summary of ["failure", "cancelled", "skipped"]) assert.equal(evalExpr(gate, ctx(summary)), false, summary);
   assert.equal(evalExpr(gate, ctx("success", true)), false, "cancelled run");
-  assert.match(job(release, "summary"), /^    needs: \[.*android-publish, apple-publish, beta-downloads\]$/m);
+  assert.match(job(release, "summary"), /^    needs: \[.*android-publish, apple-publish, beta-downloads, flatpak-beta-publish\]$/m);
 });
 
 test("a release or beta tag may sit on main or on its release branch", () => {
@@ -206,14 +206,14 @@ test("the summary gate checks only selected packages and never waits on store up
   const gate = job(release, "summary").split("      - name: Require successful packages")[1]
     .match(/python3 - <<'PYCODE'\n([\s\S]*?)\n          PYCODE/)[1].replace(/^          /gm, "");
   const all = ["android", "ipad", "mac", "linux", "windows"];
-  const results = Object.fromEntries(["version", ...platforms, "android-publish", "apple-publish", "beta-downloads"].map(name => [name, { result: "success" }]));
+  const results = Object.fromEntries(["version", ...platforms, "android-publish", "apple-publish", "beta-downloads", "flatpak-beta-publish"].map(name => [name, { result: "success" }]));
   const run = (selected, hasWeb, windowsOnly = false) => spawnSync(process.env.PYTHON ?? "python3", ["-c", gate], {
     env: { ...process.env, PLATFORMS: JSON.stringify(selected), HAS_WEB: String(hasWeb), WINDOWS_PACKAGES_ONLY: String(windowsOnly), RESULTS: JSON.stringify(results) },
     encoding: "utf8",
   });
   assert.equal(run(all, true).status, 0);
   for (const result of ["failure", "cancelled", "skipped"]) {
-    results["android-publish"].result = results["apple-publish"].result = results["beta-downloads"].result = result;
+    results["android-publish"].result = results["apple-publish"].result = results["beta-downloads"].result = results["flatpak-beta-publish"].result = result;
     assert.equal(run(all, true).status, 0, `store uploads ${result}`);
   }
   for (const result of ["failure", "cancelled", "skipped"]) {
@@ -288,4 +288,43 @@ test("beta downloads publisher uploads, allows, swaps index, prunes stale keys, 
   });
   assert.equal(firstEvents.filter(([op]) => op === "allow").length, 2, "first push runs final allowDownloads even with zero stale keys");
   assert.match(renderIndexHtml("windows", "1.2.0-beta.1", ["a.exe"]), /Windows beta/);
+});
+
+test("flatpak-beta-publish runs only on signed Linux betas and uses the cloudflare queue", () => {
+  const fp = job(release, "flatpak-beta-publish");
+  assert.match(fp, /^    needs: \[version, flatpak\]$/m);
+  assert.match(fp, /^    environment: cloudflare$/m);
+  assert.match(fp, /^    concurrency:\n      group: cloudflare-downloads\n      cancel-in-progress: false$/m);
+  assert.match(fp, /bash packaging\/flatpak\/publish\.sh --beta dist\/flatpak/);
+  const gate = fp.match(/^    if: (.+)$/m)[1];
+  const ctx = (outputs = {}, flatpakResult = "success", cancelled = false) => ({
+    needs: {
+      version: { outputs: { publish: "true", beta: "true", has_linux: "true", ...outputs } },
+      flatpak: { result: flatpakResult },
+    },
+    cancelled,
+  });
+  assert.equal(evalExpr(gate, ctx()), true, "signed Linux beta");
+  assert.equal(evalExpr(gate, ctx({ beta: "false" })), false, "release skips flatpak-beta-publish");
+  assert.equal(evalExpr(gate, ctx({ publish: "false" })), false, "dry run skips flatpak-beta-publish");
+  assert.equal(evalExpr(gate, ctx({ has_linux: "false" })), false, "non-Linux beta skips flatpak-beta-publish");
+  assert.equal(evalExpr(gate, ctx({}, "failure")), false, "failed flatpak build skips publish");
+  assert.equal(evalExpr(gate, ctx({}, "success", true)), false, "cancelled run skips publish");
+
+  const wranglerBeta = JSON.parse(readFileSync(join(root, "packaging/flatpak/cloudflare/wrangler-beta.jsonc"), "utf8"));
+  assert.equal(wranglerBeta.name, "capycanvas-flatpak-beta");
+  assert.equal(wranglerBeta.routes[0].pattern, "flatpak-beta.capycanvas.art");
+  assert.equal(wranglerBeta.routes[0].custom_domain, true);
+});
+
+test("Windows beta installer separates numeric VIProductVersion from DisplayVersion", () => {
+  const pkg = readFileSync(join(root, "apps/layer-windows-gpu/packaging/package-installer.ps1"), "utf8");
+  const nsi = readFileSync(join(root, "apps/layer-windows-gpu/packaging/installer.nsi"), "utf8");
+  const verify = readFileSync(join(root, "apps/layer-windows-gpu/packaging/test-installer.ps1"), "utf8");
+  assert.match(pkg, /\$BetaVersion=\$env:CAPY_BETA_VERSION/);
+  assert.match(pkg, /"-DDISPLAY_VERSION=\$DisplayVersion"/);
+  assert.match(pkg, /display_version=\$DisplayVersion/);
+  assert.match(nsi, /VIProductVersion "\$\{VERSION\}"/);
+  assert.match(nsi, /WriteRegStr HKCU "\$\{UNINSTALL\}" "DisplayVersion" "\$\{DISPLAY_VERSION\}"/);
+  assert.match(verify, /\$result\.display_version/);
 });
