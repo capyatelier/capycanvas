@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$PortableResultFile,
+    [string]$BetaVersion=$env:CAPY_BETA_VERSION,
     [switch]$TestIdentity,
     [switch]$AllowDirty,
     [string[]]$SignArguments
@@ -12,7 +13,17 @@ $packager=Get-PackagingSource $repo @('apps/layer-windows-gpu/packaging/package-
 $identity=if($TestIdentity){@{name='Capy Canvas Installer Test';key='CapyCanvasInstallerTest';progid='CapyAtelier.CapyCanvas.InstallerTest.capy'}}else{@{name='Capy Canvas';key='CapyCanvas';progid='CapyAtelier.CapyCanvas.capy'}}
 $portable=Read-PortablePackage $PortableResultFile
 $manifest=$portable.manifest
-$Version=$manifest.version+'.0'
+if($BetaVersion){
+    $match=[regex]::Match($BetaVersion,'^'+[regex]::Escape($manifest.version)+'-beta\.([1-9][0-9]*)$')
+    if(!$match.Success -or [int]$match.Groups[1].Value -gt 989){throw "Invalid beta version $BetaVersion for package version $($manifest.version)."}
+    $Version=$manifest.version+'.'+$match.Groups[1].Value
+    $DisplayVersion=$BetaVersion
+    $versionTag=$BetaVersion
+}else{
+    $Version=$manifest.version+'.0'
+    $DisplayVersion=$Version
+    $versionTag=$manifest.version
+}
 
 $nsisVersion='3.11'
 $nsisArchive=Join-Path $repo "artifacts/windows/tools/nsis-$nsisVersion.zip"
@@ -40,18 +51,18 @@ AppData\Local\CapyAtelier\CapyCanvas; uninstalling the app keeps them.
 See Notices for project, branding, dependency and runtime terms. See
 package-manifest.json for the source commit and payload hashes.
 '@
-$packaging=[ordered]@{format='installer';source_commit=$packager.commit;development=$packager.dirty;payload_development=$manifest.development;installer='nsis-'+$nsisVersion;identity=$identity.key;version=$Version;test_identity=[bool]$TestIdentity;generators=$packager.generators}
+$packaging=[ordered]@{format='installer';source_commit=$packager.commit;development=$packager.dirty;payload_development=$manifest.development;installer='nsis-'+$nsisVersion;identity=$identity.key;version=$Version;display_version=$DisplayVersion;test_identity=[bool]$TestIdentity;generators=$packager.generators}
 Write-PackagedPayload $portable.source $payload $manifest $packaging {
     param($payload)
     & (Join-Path $PSScriptRoot 'package-logos.ps1') -Destination (Join-Path $run 'logos') -Icon (Join-Path $payload 'CapyCanvas.ico')
     [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),$readme.Replace(([string][char]13+[char]10),$lf)+$lf,$utf8)
 }
-$label='capycanvas-'+$manifest.version+'-windows-'+$manifest.architecture+$(if($TestIdentity){'-installer-test'}else{'-setup'})
+$label='capycanvas-'+$versionTag+'-windows-'+$manifest.architecture+$(if($TestIdentity){'-installer-test'}else{'-setup'})
 if($manifest.development){$label+='-development'}
 $installer=Join-Path $run ($label+'.exe');$repeat=Join-Path $run 'repeat.exe'
 $identityDefines=@(if($TestIdentity){'-DTEST_IDENTITY'})
 function Build-Installer([string]$Path,[string[]]$Defines){
-    & $makensis -V2 -NOCD "-DARCHITECTURE=$($manifest.architecture)" "-DPAYLOAD=$payload" "-DOUTFILE=$Path" "-DVERSION=$Version" "-DNAME=$($identity.name)" "-DKEY=$($identity.key)" "-DPROGID=$($identity.progid)" @identityDefines @Defines (Join-Path $PSScriptRoot 'installer.nsi') *> (Join-Path $run ([IO.Path]::GetFileName($Path)+'.log'))
+    & $makensis -V2 -NOCD "-DARCHITECTURE=$($manifest.architecture)" "-DPAYLOAD=$payload" "-DOUTFILE=$Path" "-DVERSION=$Version" "-DDISPLAY_VERSION=$DisplayVersion" "-DNAME=$($identity.name)" "-DKEY=$($identity.key)" "-DPROGID=$($identity.progid)" @identityDefines @Defines (Join-Path $PSScriptRoot 'installer.nsi') *> (Join-Path $run ([IO.Path]::GetFileName($Path)+'.log'))
     if($LASTEXITCODE -ne 0){throw "NSIS failed; inspect $run"}
 }
 foreach($path in @($installer,$repeat)){Build-Installer $path @()}
@@ -67,7 +78,7 @@ if($SignArguments){
     if($LASTEXITCODE -ne 0){throw 'Signing the setup program failed.'}
     $hash=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
 }
-$report=[ordered]@{installer=$installer;sha256=$hash;payload=$payload;source_commit=$manifest.source_commit;development=$manifest.development;packaging_source_commit=$packager.commit;name=$identity.name;key=$identity.key;progid=$identity.progid;version=$Version;test_identity=[bool]$TestIdentity;signed=[bool]$SignArguments;repeat_installer='passed'}
+$report=[ordered]@{installer=$installer;sha256=$hash;payload=$payload;source_commit=$manifest.source_commit;development=$manifest.development;packaging_source_commit=$packager.commit;name=$identity.name;key=$identity.key;progid=$identity.progid;version=$Version;display_version=$DisplayVersion;test_identity=[bool]$TestIdentity;signed=[bool]$SignArguments;repeat_installer='passed'}
 [IO.File]::WriteAllText(($installer+'.sha256'),$hash+'  '+[IO.Path]::GetFileName($installer)+$lf,$utf8)
 [IO.File]::WriteAllText((Join-Path $run 'result.json'),($report|ConvertTo-Json)+$lf,$utf8)
 $report|ConvertTo-Json

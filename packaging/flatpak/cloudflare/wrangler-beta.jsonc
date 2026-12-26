@@ -1,0 +1,8 @@
+{
+  "name": "capycanvas-flatpak-beta",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "../../../target/flatpak-publish/assets" },
+  "routes": [{ "pattern": "flatpak-beta.capycanvas.art", "zone_name": "capycanvas.art", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false
+}

@@ -7,13 +7,16 @@ OutFile "${OUTFILE}"
 !ifdef SIGNER
 !uninstfinalize '"${SIGNER}" "%1"' = 0
 !endif
-BrandingText "${NAME} ${VERSION}"
+!ifndef DISPLAY_VERSION
+!define DISPLAY_VERSION "${VERSION}"
+!endif
+BrandingText "${NAME} ${DISPLAY_VERSION}"
 VIProductVersion "${VERSION}"
 VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "CompanyName" "Capy Atelier"
 VIAddVersionKey "FileDescription" "${NAME} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${DISPLAY_VERSION}"
 VIAddVersionKey "LegalCopyright" "Capy Atelier"
 
 !include "MUI2.nsh"
@@ -73,7 +76,7 @@ Section
     WriteRegStr HKCU "Software\Classes\${PROGID}\DefaultIcon" "" "$INSTDIR\CapyCanvas.ico"
     WriteRegStr HKCU "Software\Classes\${PROGID}\shell\open\command" "" '"$INSTDIR\CapyCanvas.exe" "%1"'
     WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "${NAME}"
-    WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${DISPLAY_VERSION}"
     WriteRegStr HKCU "${UNINSTALL}" "Publisher" "Capy Atelier"
     WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\CapyCanvas.ico"
     WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
