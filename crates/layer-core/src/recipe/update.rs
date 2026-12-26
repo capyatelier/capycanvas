@@ -1,4 +1,4 @@
-use super::{Converted, Effect, Part, Recipe, Rule, from_snapshot};
+use super::{Converted, Effect, Part, Recipe, Rule, Tip, TipImage, TipOrder, from_snapshot};
 use crate::{AssetId, BrushSnapshot};
 use std::collections::BTreeMap;
 
@@ -37,13 +37,41 @@ fn put_part(out: &mut Part, old: Part, new: Part) {
         put_changes(&mut out.curves, &old.curves, &new.curves);
         if old.texture != new.texture { out.texture = new.texture; }
         put_rules(&mut out.rules, &old.rules, &new.rules);
-        let (old, new) = (old.tip, new.tip);
-        if old.second_color != new.second_color { out.tip.second_color = new.second_color; }
-        if (old.shape, old.order, &old.images) != (new.shape, new.order, &new.images) {
-            (out.tip.shape, out.tip.order, out.tip.images) = (new.shape, new.order, new.images);
-        }
+        put_tip(&mut out.tip, old.tip, new.tip);
     } else {
         *out = Part { id: out.id.clone(), ..new };
+    }
+}
+
+fn put_tip(out: &mut Tip, old: Tip, new: Tip) {
+    if old.second_color != new.second_color { out.second_color = new.second_color; }
+    if old.shape != new.shape { out.shape = new.shape; }
+    if old.order != new.order { out.order = new.order; }
+    if old.images != new.images {
+        let mut kept = std::mem::take(&mut out.images);
+        let matched: Vec<Result<TipImage, TipImage>> = new.images.into_iter().map(|added| {
+            match kept.iter().position(|existing| existing.image == added.image) {
+                Some(at) => Ok(kept.remove(at)),
+                None => Err(added),
+            }
+        }).collect();
+        let mut used: Vec<String> = matched.iter().filter_map(|item| item.as_ref().ok().map(|image| image.id.clone())).collect();
+        out.images = matched.into_iter().map(|item| match item {
+            Ok(image) => image,
+            Err(mut added) => {
+                let id = std::iter::once(added.id.clone())
+                    .chain((1..).map(|n| format!("tip-{n}")))
+                    .find(|id| !used.contains(id))
+                    .unwrap_or_default();
+                used.push(id.clone());
+                added.id = id;
+                added
+            }
+        }).collect();
+    }
+    if out.images.len() < 2 { out.order = None; }
+    if out.order != Some(TipOrder::Random) {
+        for image in &mut out.images { image.weight = None; }
     }
 }
 

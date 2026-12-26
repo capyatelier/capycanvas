@@ -107,3 +107,105 @@ fn a_second_brush_keeps_its_part_id_rules_and_image_conditions_across_updates() 
     assert_eq!(dropped.recipe.second, None);
     assert!(differences(&recipe, &dropped.recipe).iter().any(|d| d == "second brush"));
 }
+
+#[test]
+fn changing_tip_order_or_editing_the_image_list_keeps_retained_image_metadata_and_rules() {
+    let (mut recipe, _) = sumi();
+    let half = Rule {
+        id: "half".into(),
+        target: "size",
+        how: How::Multiply,
+        effect: Effect::Value(0.5),
+        when: When::new(),
+        scale: None,
+    };
+    recipe.main.tip.images[0].id = "light".into();
+    recipe.main.tip.images[0].when.insert(Input::Pressure, [Some(0.0), Some(0.4)]);
+    recipe.main.tip.images[0].rules.push(half.clone());
+    let recipe = recipe.canonical();
+    let before = compile(&recipe, &|kind, name| {
+        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
+    }).unwrap().brush;
+
+    let mut reordered_order = before.clone();
+    if let BrushTip::Masks { order, .. } = &mut reordered_order.tip {
+        *order = crate::BrushTipOrder::Repeat;
+    }
+    let after_order = updated(&recipe, &before, &reordered_order, &picture);
+    assert_eq!(after_order.left_out, [""; 0]);
+    assert_eq!(opened(&write(&after_order.recipe)), after_order.recipe);
+    assert_eq!(after_order.recipe.main.tip.order, None);
+    assert_eq!(after_order.recipe.main.tip.images, recipe.main.tip.images);
+
+    let mut random_recipe = recipe.clone();
+    random_recipe.main.tip.order = Some(TipOrder::Random);
+    random_recipe.main.tip.images[0].weight = Some(2.5);
+    random_recipe.main.tip.images[1].id = "tip-1".into();
+    random_recipe.main.tip.images[1].weight = Some(0.5);
+    let random_before = compile(&random_recipe, &|kind, name| {
+        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
+    }).unwrap().brush;
+    let mut edited_list = random_before.clone();
+    let added_asset = AssetId::from("builtin:brush-tip/dry-ink-sweep-v1");
+    edited_list.tip = BrushTip::Masks {
+        assets: [random_before.tip.assets()[1].clone(), random_before.tip.assets()[0].clone(), added_asset.clone()].into(),
+        order: crate::BrushTipOrder::Random,
+    };
+    let after_list = updated(&random_recipe, &random_before, &edited_list, &picture);
+    assert_eq!(after_list.left_out, [""; 0]);
+    assert_eq!(opened(&write(&after_list.recipe)), after_list.recipe);
+    assert_eq!(after_list.recipe.main.tip.images.len(), 3);
+    assert_eq!(after_list.recipe.main.tip.images[0], random_recipe.main.tip.images[1]);
+    assert_eq!(after_list.recipe.main.tip.images[1], random_recipe.main.tip.images[0]);
+    assert_eq!(after_list.recipe.main.tip.images[2].image, picture(&added_asset));
+    assert_ne!(after_list.recipe.main.tip.images[2].id, after_list.recipe.main.tip.images[0].id);
+    assert_ne!(after_list.recipe.main.tip.images[2].id, after_list.recipe.main.tip.images[1].id);
+}
+
+#[test]
+fn second_brush_tip_order_and_image_list_edits_keep_retained_image_metadata_and_rules() {
+    let mut recipe = opened(include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json"));
+    let second = recipe.second.as_mut().unwrap();
+    second.part.tip.order = Some(TipOrder::Random);
+    second.part.tip.images[0].id = "speck-a".into();
+    second.part.tip.images[0].weight = Some(2.0);
+    second.part.tip.images[0].rules.push(Rule {
+        id: "shrink".into(),
+        target: "size",
+        how: How::Multiply,
+        effect: Effect::Value(0.6),
+        when: When::new(),
+        scale: None,
+    });
+    let before = compile(&recipe, &|_, name| Some(AssetId::from(name))).unwrap().brush;
+
+    let mut list_edited = before.clone();
+    let extra = AssetId::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let orig_assets = before.second_brush.as_ref().unwrap().brush.tip.assets();
+    list_edited.second_brush.as_mut().unwrap().brush.tip = BrushTip::Masks {
+        assets: [orig_assets[0].clone(), extra.clone()].into(),
+        order: crate::BrushTipOrder::Random,
+    };
+    let after_list = updated(&recipe, &before, &list_edited, &|asset| asset.0.to_string());
+    assert_eq!(after_list.left_out, [""; 0]);
+    assert_eq!(opened(&write(&after_list.recipe)), after_list.recipe);
+    let out_second = after_list.recipe.second.as_ref().unwrap();
+    assert_eq!(out_second.part.tip.images[0], recipe.second.as_ref().unwrap().part.tip.images[0]);
+    assert_eq!(out_second.part.tip.images[1].image, extra.0.as_ref());
+
+    let mut order_edited = before.clone();
+    if let BrushTip::Masks { order, .. } = &mut order_edited.second_brush.as_mut().unwrap().brush.tip {
+        *order = crate::BrushTipOrder::Once;
+    }
+    let after_order = updated(&recipe, &before, &order_edited, &|asset| asset.0.to_string());
+    assert_eq!(after_order.left_out, [""; 0]);
+    assert_eq!(opened(&write(&after_order.recipe)), after_order.recipe);
+    let out_order = after_order.recipe.second.as_ref().unwrap();
+    assert_eq!(out_order.part.tip.order, Some(TipOrder::Once));
+    assert_eq!(out_order.part.tip.images[0].id, "speck-a");
+    assert_eq!(out_order.part.tip.images[0].rules, recipe.second.as_ref().unwrap().part.tip.images[0].rules);
+    assert_eq!(out_order.part.tip.images[0].weight, None);
+    assert_eq!(out_order.part.tip.images[1].when, recipe.second.as_ref().unwrap().part.tip.images[1].when);
+}
