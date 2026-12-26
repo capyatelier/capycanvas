@@ -672,7 +672,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
         ("size", true), ("figure_points", true), ("figure_inner_radius", false), ("opacity", false),
     ]),
-    ("ruler", &[("snap_rulers", true), ("figure_square", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
+    ("ruler", &[("snap_rulers", true), ("ellipse-circle", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
         ("perspective-face", false),
         ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false),
         ("perspective-grid", false), ("ruler_grid_size", false), ("perspective-grid-snap", false), ("perspective-grid-square", false),
@@ -837,7 +837,7 @@ pub fn option_setting_id(option: &ToolOption) -> Option<&'static str> {
 pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
     match id {
         "selection-source" => CanvasBarFace::ChoiceIcon,
-        "close-gaps" => CanvasBarFace::Toggle,
+        "close-gaps" | "ellipse-circle" => CanvasBarFace::Toggle,
         "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" => CanvasBarFace::ChoiceWord,
         "figure-mode" | "vector-eraser-mode" | "selection-mode" => CanvasBarFace::ChoiceMode,
         "tonal-tones" => CanvasBarFace::ToneStrip,
@@ -881,7 +881,11 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
         ToolOption::Button { item, .. } => (!item.icon.is_empty()).then_some(item.icon).or_else(|| (id == "perspective-grid-square").then_some("ruler-perspective")),
         ToolOption::Numeric(field) => Some(tool_setting_icon(field.id)),
         ToolOption::Range { bounds, .. } => Some(tool_setting_icon(bounds[0].id)),
-        ToolOption::Checklist { .. } => Some(if id == "perspective-grid-snap" { "ruler-snap" } else { "reference" }),
+        ToolOption::Checklist { .. } => Some(match id {
+            "perspective-grid-snap" => "ruler-snap",
+            "ellipse-circle" => "aspect-ratio",
+            _ => "reference",
+        }),
         ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,
     }
 }
@@ -1019,7 +1023,13 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
             (icon, icon_only, label.clone())
         }
         ToolOption::Numeric(field) => (icon, false, field.label.clone()),
-        ToolOption::Range { label, .. } | ToolOption::Checklist { label, .. } => (icon, false, label.clone()),
+        ToolOption::Range { label, .. } => (icon, false, label.clone()),
+        ToolOption::Checklist { label, items, .. } => {
+            if label.is_empty() && items.len() == 1 {
+                *label = items[0].label.clone();
+            }
+            (icon, false, label.clone())
+        }
         ToolOption::Button { item, .. } => (icon, false, item.label.clone()),
         ToolOption::Gradient(control) => (Some("gradient"), false, control.label.as_str().into()),
         ToolOption::Property { .. } | ToolOption::Levels { .. } => unreachable!("tool settings never bind filter properties"),

@@ -542,6 +542,7 @@ pub(super) struct CanvasBarKey {
     symmetry: Option<(layer_core::SymmetryMode, u8)>,
     perspective: Option<layer_core::PerspectivePreset>,
     perspective_pick: Option<PerspectivePick>,
+    ellipse_circle: bool,
     snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
@@ -753,7 +754,7 @@ enum PlanItem {
     Menu(CanvasBarMenu),
     /// A command shown as a plain button with its own label.
     Button(CommandId, MessageId),
-    /// Separates the items before it from the items after it.
+    RulerToggle(&'static str, MessageId, RulerAction, bool),
     Divider,
 }
 impl PlanItem {
@@ -762,7 +763,7 @@ impl PlanItem {
         let (primary, shown) = match self {
             Self::Command(id) | Self::Button(id, _) => (Some(id), &[][..]),
             Self::Menu(menu) => (menu.primary(), menu.shown()),
-            Self::Divider => (None, &[][..]),
+            Self::RulerToggle(..) | Self::Divider => (None, &[][..]),
         };
         primary.into_iter().chain(shown.iter().copied())
     }
@@ -892,7 +893,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             RulerKind::Straight => Some(PlanItem::Command(CommandId::StraightenToGuide)),
             RulerKind::Symmetry => Some(PlanItem::Menu(CanvasBarMenu::Symmetry)),
             RulerKind::Perspective => Some(PlanItem::Menu(CanvasBarMenu::Perspective)),
-            RulerKind::Ellipse => Some(PlanItem::Command(CommandId::FigureSquare)),
+            RulerKind::Ellipse => Some(PlanItem::RulerToggle("ellipse-circle", MessageId::TOOLBAR_1_1, RulerAction::ToggleEllipseCircle, self.rulers.ellipse_circle)),
             RulerKind::Parallel | RulerKind::Radial => None,
         };
         Some(Plan {
@@ -1398,6 +1399,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     fisheye: p.fisheye_active(),
                 }
             }),
+            ellipse_circle: plan.kind == CanvasBarKind::Guide
+                && self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse)
+                && self.rulers.ellipse_circle,
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),
@@ -1438,7 +1442,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     continue;
                 }
                 PlanItem::Command(id) => id,
-                PlanItem::Menu(_) | PlanItem::Button(..) => {
+                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) => {
                     items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..self.canvas_bar_item(entry) });
                     continue;
                 }
@@ -1743,12 +1747,31 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn canvas_bar_item(&self, item: PlanItem) -> CanvasBarItem {
         let (id, label) = match item {
             PlanItem::Menu(menu) => return self.canvas_bar_menu_item(menu),
+            PlanItem::RulerToggle(id, label, action, selected) => {
+                return CanvasBarItem::from_item(
+                    id,
+                    ToolSetItem {
+                        label: self.localization().text(label),
+                        icon: "",
+                        action: UiAction::Ruler { action },
+                        tap_action: None,
+                        selected,
+                        enabled: true,
+                        disabled_reason: None,
+                        tooltip: None,
+                        preview: None,
+                        changed: false,
+                    },
+                    false,
+                    false,
+                );
+            }
             PlanItem::Command(id) => (id, self.bar_label(id)),
             PlanItem::Button(id, label) => (id, self.localization().text(label)),
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
         let mut state = self.published_command(id).into_owned();
-        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE) | PlanItem::Command(CommandId::FigureSquare)) {
+        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)) {
             state.icon = None;
         }
         CanvasBarItem {
@@ -2378,6 +2401,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     enabled: item.enabled && action.is_some(),
                     action,
                     ..ContextMenuItem::submenu(item.label.as_ref(), Vec::new())
+                }]
+            }
+            (ToolOption::Choice { segmented: true, items, .. }, None) if items.len() == 1 => {
+                let choice = &items[0];
+                let action = choice.enabled.then(|| wrap(choice.action.clone())).flatten();
+                vec![ContextMenuItem {
+                    selected: Some(choice.selected),
+                    enabled: choice.enabled && action.is_some(),
+                    action,
+                    ..ContextMenuItem::submenu(choice.label.as_ref(), Vec::new())
                 }]
             }
             (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }, None) => {

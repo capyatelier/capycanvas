@@ -1059,7 +1059,14 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             if spec.lone_slider { base.max(240.0 + extra_clearance).ceil() } else { base.ceil() }
         }
         ToolOption::Gradient(_) => (150.0 + clearance * 2.0).ceil(),
-        ToolOption::Checklist { label, .. } => {
+        ToolOption::Checklist { label, items, .. } => {
+            if face == Some(layer_ui::CanvasBarFace::Toggle) && items.len() == 1 {
+                let caption = if spec.label.is_empty() { items[0].label.as_ref() } else { spec.label };
+                if !spec.icon_only && text_w(caption) + m.spacing.sm * 2.0 <= spec.tile_size {
+                    return spec.tile_size;
+                }
+                return ((text_w(caption) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil();
+            }
             let icon_w = if spec.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
             dropdown_w(text_w(label) + icon_w)
         }

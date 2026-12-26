@@ -54,6 +54,7 @@ pub enum RulerAction {
     StartAddLine { slot: u8 },
     DeletePerspectiveLine { index: u8 },
     DeletePerspectivePoint { slot: u8 },
+    ToggleEllipseCircle,
     Select { guide: PortableId },
     Layer { layer: Option<PortableId> },
     Color { color: HexColor },
@@ -322,6 +323,7 @@ pub(super) struct RulerInteraction {
     pub(super) selected_line: Option<usize>,
     pub(super) face: Option<PerspectiveFace>,
     pub(super) station_point: bool,
+    pub(super) ellipse_circle: bool,
     pub visible: bool,
     pub snapping: bool,
     pub(super) preview: Option<Ruler>,
@@ -342,6 +344,7 @@ impl Default for RulerInteraction {
             selected_line: None,
             face: None,
             station_point: false,
+            ellipse_circle: false,
             visible: true,
             snapping: true,
             preview: None,
@@ -487,6 +490,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 if self.rulers.edge_target == Some(slot) { self.rulers.edge_target = None; }
                 self.rulers.selected_line = None;
             }
+            RulerAction::ToggleEllipseCircle => self.rulers.ellipse_circle = !self.rulers.ellipse_circle,
             RulerAction::Select { guide } => {
                 let ruler = self.engine.document().rulers().find(|r| r.id == guide).ok_or("Select a guide first")?;
                 self.select_ruler(ruler);
@@ -827,9 +831,28 @@ impl<B: CanvasRenderer> UiSession<B> {
             .chain(self.perspective_directions())
             .chain(ruler.then(|| self.perspective_edge_sets()).flatten())
             .chain(ruler.then(|| self.perspective_grid_options()).into_iter().flatten())
+            .chain(self.ellipse_circle_option())
             .chain(self.guide_layers())
             .chain(ruler.then(|| self.guide_colors()))
             .collect()
+    }
+    fn ellipse_circle_option(&self) -> Option<ToolOption> {
+        let ellipse = self.layer_interaction.tool == LayerCanvasTool::Ruler { kind: RulerKind::Ellipse }
+            || (matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. })
+                && self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse));
+        if !ellipse { return None; }
+        Some(ToolOption::Checklist {
+            id: "ellipse-circle",
+            label: std::sync::Arc::from(""),
+            before: Some(GUIDE_OPACITY),
+            items: vec![ToolSetItem {
+                enabled: true, disabled_reason: None, tooltip: None,
+                label: self.localization().text(MessageId::TOOLBAR_1_1), icon: "",
+                selected: self.rulers.ellipse_circle,
+                action: UiAction::Ruler { action: RulerAction::ToggleEllipseCircle },
+                tap_action: None, preview: None, changed: false,
+            }],
+        })
     }
     pub(super) fn guide_layers(&self) -> Option<ToolOption> {
         let chosen = self.selected_ruler()?.layer;

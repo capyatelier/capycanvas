@@ -191,7 +191,6 @@ impl UiState {
         let mut taper_emitted = taper_option.is_none();
         let mut group = "";
         let mut grid = None;
-        let mut placed_actions = Vec::new();
         for entry in entries {
             let control = match entry {
                 SettingEntry::Range { id, label, bounds: [lower, upper] } => {
@@ -222,13 +221,6 @@ impl UiState {
                     _ => false,
                 });
                 if group.is_empty() {
-                    for &(action, state) in &joined {
-                        if action.before == Some(control.id) {
-                            placed_actions.push(action.command);
-                            let item = command(action, state, caption(state));
-                            rows.push(if action.checkable { ToolPanelRow::Check(item) } else { ToolPanelRow::Button(item) });
-                        }
-                    }
                     rows.extend(opening(false).map(option));
                 }
                 for choice in opening(true) {
@@ -264,7 +256,6 @@ impl UiState {
         let mut dropdowns = Vec::new();
         let mut open_row = None;
         for &(action, state) in &joined {
-            if placed_actions.contains(&action.command) { continue; }
             if let Some(group) = action.group() {
                 if top_mode(group) { continue; }
                 if action.checkable {

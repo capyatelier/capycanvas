@@ -342,11 +342,12 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn shape_drag_square(&self) -> bool {
         match self.layer_interaction.tool {
-            LayerCanvasTool::Figure { .. } | LayerCanvasTool::Ruler { kind: RulerKind::Ellipse } => {
-                self.figure_options.square || self.interaction.modifiers.shift
+            LayerCanvasTool::Figure { .. } => self.figure_options.square || self.interaction.modifiers.shift,
+            LayerCanvasTool::Ruler { kind: RulerKind::Ellipse } => {
+                self.rulers.ellipse_circle || self.interaction.modifiers.shift
             }
             LayerCanvasTool::Ruler { .. } | LayerCanvasTool::Move => {
-                (self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse) && self.figure_options.square)
+                (self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse) && self.rulers.ellipse_circle)
                     || self.interaction.modifiers.shift
             }
             LayerCanvasTool::Selection { .. } => {

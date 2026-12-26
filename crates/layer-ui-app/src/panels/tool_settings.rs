@@ -139,6 +139,9 @@ fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option
         (Some(CanvasBarFace::Action), ToolOption::Choice { items, .. }) if items.len() == 1 => {
             Some((ToolChoiceItem::Choice(&items[0]), items[0].disabled_reason.as_deref(), false))
         }
+        (Some(CanvasBarFace::Toggle), ToolOption::Checklist { items, .. }) if items.len() == 1 => {
+            Some((ToolChoiceItem::Choice(&items[0]), items[0].disabled_reason.as_deref(), true))
+        }
         (_, ToolOption::Button { item, .. }) => {
             Some((ToolChoiceItem::Choice(item), item.disabled_reason.as_deref(), false))
         }
@@ -152,7 +155,8 @@ fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option
 fn bar_item_name(item: &CanvasBarItem) -> &str {
     match &item.option {
         ToolOption::Numeric(s) => &s.label,
-        ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } | ToolOption::Checklist { label, .. } => label,
+        ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } => label,
+        ToolOption::Checklist { label, items, .. } => if label.is_empty() { items.first().map_or(label.as_ref(), |i| i.label.as_ref()) } else { label.as_ref() },
         ToolOption::Button { item, .. } => &item.label,
         ToolOption::Gradient(c) => &c.label,
         ToolOption::Property { control, .. } => &control.label,

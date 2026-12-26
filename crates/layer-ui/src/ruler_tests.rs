@@ -4212,7 +4212,7 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     pick_ruler(&mut s, RulerKind::Ellipse);
     let check_square_pos = |s: &UiSession<Recorder>, after_angle: bool| {
         let rows = s.state.tool_settings_panel().rows;
-        let sq = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Check(c) if c.command == CommandId::FigureSquare)).expect("1:1 in tool panel");
+        let sq = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Option(ToolOption::Checklist { id: "ellipse-circle", .. }, _))).expect("1:1 in tool panel");
         let look = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Heading { id, .. } if *id == rulers::GUIDE_COLOR)).expect("appearance heading");
         assert!(sq < look, "1:1 sits before Appearance, not at the bottom: sq={sq} look={look}");
         if after_angle {
@@ -4225,8 +4225,10 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     check_square_pos(&s, true);
     let guide_bar = s.state.canvas_bar.as_ref().expect("guide bar");
     let bar_cmds: Vec<_> = guide_bar.items.iter().filter_map(|i| match &i.option { ToolOption::Action { state, .. } => Some(state.id), _ => None }).collect();
-    assert_eq!(bar_cmds, [CommandId::SnapRulers, CommandId::FigureSquare, CommandId::DeleteRuler]);
-    assert!(guide_bar.items.iter().all(|i| !matches!(&i.option, ToolOption::Action { state, .. } if state.id == CommandId::FigureSquare && state.icon.is_some())), "the 1:1 button shows only its ratio");
+    assert_eq!(bar_cmds, [CommandId::SnapRulers, CommandId::DeleteRuler]);
+    let bar_circle = guide_bar.items.iter().find(|i| matches!(&i.option, ToolOption::Choice { id: "ellipse-circle", segmented: true, .. })).expect("1:1 toggle on guide bar");
+    assert_eq!(bar_circle.label.as_ref(), "1:1");
+    assert!(bar_circle.icon.is_none(), "the 1:1 button shows only its ratio");
     let (center, axis_a, axis_b) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
     assert!((center.x - 320.).abs() < 0.5 && (center.y - 280.).abs() < 0.5);
     assert!((axis_a.x.hypot(axis_a.y) - 120.).abs() < 0.5 && (axis_b.x.hypot(axis_b.y) - 60.).abs() < 0.5);
@@ -4243,8 +4245,15 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     assert!(len_a2 > 155. && (len_b2 - 60.).abs() < 1. && (a2.x * b2.x + a2.y * b2.y).abs() < 1e-2 * len_a2 * len_b2);
     assert!(a2.y.atan2(a2.x).abs() > 0.15, "axis end turns the oval");
 
-    invoke(&mut s, CommandId::FigureSquare);
-    assert!(s.command(CommandId::FigureSquare).selected);
+    let toggle_circle = |s: &mut UiSession<Recorder>| s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseCircle }).unwrap();
+    let circle_on = |s: &UiSession<Recorder>| {
+        s.state.canvas_bar.as_ref().and_then(|b| b.items.iter().find_map(|i| match &i.option {
+            ToolOption::Choice { id: "ellipse-circle", items, .. } => items.first().map(|c| c.selected),
+            _ => None,
+        })) == Some(true)
+    };
+    toggle_circle(&mut s);
+    assert!(circle_on(&s));
     let handle_end = Point { x: c2.x + a2.x, y: c2.y + a2.y };
     let ratio_before = len_b2 / len_a2;
     guide_drag(&mut s, &[[handle_end.x, handle_end.y], [c2.x + a2.x * 1.5, c2.y + a2.y * 1.5]]);
@@ -4256,7 +4265,8 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     guide_drag(&mut s, &[[50., 50.], [210., 120.]]);
     let (_, sq_a, sq_b) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
     assert!((sq_a.x.hypot(sq_a.y) - sq_b.x.hypot(sq_b.y)).abs() < 0.5, "1:1 creation locks circle");
-    invoke(&mut s, CommandId::FigureSquare);
+    toggle_circle(&mut s);
+    assert!(!circle_on(&s));
     invoke(&mut s, CommandId::DeleteRuler);
     s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: first_id } }).unwrap();
     invoke(&mut s, CommandId::DeleteRuler);
@@ -4285,13 +4295,13 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     let persp_id = s.selected_ruler().unwrap().id;
     pick_ruler(&mut s, RulerKind::Ellipse);
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
-    invoke(&mut s, CommandId::FigureSquare);
+    toggle_circle(&mut s);
     guide_drag(&mut s, &[[mid.x - 60., mid.y + 80.], [mid.x + 60., mid.y + 180.]]);
     let face_ellipse = s.selected_ruler().unwrap();
     let (_, fa, fb) = face_ellipse.geometry.ellipse().unwrap();
     assert!(fa.x.hypot(fa.y) > 10. && fb.x.hypot(fb.y) > 5.);
     assert!((fa.x.hypot(fa.y) - fb.x.hypot(fb.y)).abs() > 5., "perspective floor wheel foreshortens into an oval: {fa:?} {fb:?}");
-    invoke(&mut s, CommandId::FigureSquare);
+    toggle_circle(&mut s);
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: None } }).unwrap();
 
     s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: persp_id } }).unwrap();
@@ -4620,4 +4630,49 @@ fn perspective_fisheye_strokes_rim_stop_rechoose_and_bent_shapes_and_selections(
         seq += 1;
         assert!(s.engine.document().working.selection.is_some(), "{sel_kind:?} selection committed");
     }
+}
+
+#[test]
+fn ellipse_ruler_one_to_one_is_independent_from_figure_tools() {
+    let mut s = sketch_session();
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseCircle }).unwrap();
+    assert!(!s.command(CommandId::FigureSquare).selected);
+
+    let bar = s.state.settings_bar.as_ref().expect("ruler settings bar");
+    let circle_entry = bar.items.iter().find(|i| i.setting_id() == Some("ellipse-circle")).expect("ellipse-circle in settings bar");
+    assert_eq!(circle_entry.setting.as_ref().map(|x| x.face), Some(CanvasBarFace::Toggle));
+    assert_eq!(circle_entry.label.as_ref(), "1:1");
+    let ToolOption::Checklist { items, .. } = &circle_entry.option else { panic!("expected Checklist") };
+    assert!(items.len() == 1 && items[0].selected);
+
+    guide_drag(&mut s, &[[100., 100.], [260., 180.]]);
+    let (_, a, b) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((a.x.hypot(a.y) - b.x.hypot(b.y)).abs() < 0.5, "Ellipse 1:1 makes a circle");
+
+    let guide_bar = s.state.canvas_bar.as_ref().expect("guide bar");
+    let overflow = s.canvas_bar_menu(guide_bar.context, 0).expect("overflow menu");
+    let circle_menu = overflow.sections[0].iter().find(|i| i.label == "1:1").expect("1:1 in overflow menu");
+    assert_eq!(circle_menu.selected, Some(true));
+    assert!(circle_menu.sections.is_empty(), "1:1 overflows as a direct check item");
+
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert!(!s.command(CommandId::FigureSquare).selected, "Ellipse 1:1 does not turn on Rectangle 1:1");
+    shape_pen_at(&mut s, 1, PenPhase::Down, [200., 200.], 10_000_000);
+    shape_pen_at(&mut s, 2, PenPhase::Move, [360., 260.], 11_000_000);
+    let rect = s.current_figure().unwrap();
+    assert!(((rect.end.x - rect.start.x).abs() - (rect.end.y - rect.start.y).abs()).abs() > 50., "Rectangle stays unconstrained");
+    shape_pen_at(&mut s, 3, PenPhase::Cancel, [360., 260.], 12_000_000);
+
+    invoke(&mut s, CommandId::FigureSquare);
+    assert!(s.command(CommandId::FigureSquare).selected);
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseCircle }).unwrap();
+    assert!(s.command(CommandId::FigureSquare).selected, "turning off Ellipse 1:1 keeps Rectangle 1:1 on");
+    guide_drag(&mut s, &[[300., 200.], [540., 300.]]);
+    let (_, oa, ob) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((oa.x.hypot(oa.y) - ob.x.hypot(ob.y)).abs() > 50., "Rectangle 1:1 does not lock Ellipse ruler");
 }
