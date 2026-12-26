@@ -1846,7 +1846,7 @@ pub(crate) fn build_scene_inner(
     }
     let scroll_bindings = assembly.scroll_bindings(|hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
-    state.panels.sync_pending_reveals();
+    state.panels.sync_pending_reveals(|owner| state.phone.sheet.motion(owner, now_ns));
     let revealed = state.command_search.sync_reveal();
     state.apply_update(components, revealed, &mut unmount_out);
     let mut tile_keys = std::collections::HashSet::new();
@@ -1864,7 +1864,7 @@ pub(crate) fn build_scene_inner(
                 state.panels.shared.desired_waveform_key = Some(source.revision);
             }
         }
-        state.brush_settings.library.flush_reveals();
+        state.brush_settings.library.flush_reveals(state.phone.sheet.motion(ComponentKey::BrushSettings, now_ns));
         for (&key, b, hit) in scroll_bindings.iter_routed() {
             let phase = state.phone.sheet.layout_phase(hit.owner, now_ns);
             let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b, phase); view.shown_offset_y() });

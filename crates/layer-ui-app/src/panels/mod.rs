@@ -943,11 +943,12 @@ impl PanelRegistry {
                 || i.body.scroll().is_some_and(ScrollView::has_active_drag)
         })
     }
-    pub(crate) fn sync_pending_reveals(&mut self) {
+    pub(crate) fn sync_pending_reveals(&mut self, motion: impl Fn(ComponentKey) -> crate::drawers::SheetMotion) {
         for instance in self.instances.values_mut() {
+            let motion = motion(ComponentKey::Panel(instance.slot, instance.panel));
             match &mut instance.body {
-                PanelBody::ToolSet(panel) => panel.sync_pending_reveal(),
-                PanelBody::Layers(panel) => panel.sync_pending_reveal(),
+                PanelBody::ToolSet(panel) => panel.sync_pending_reveal(motion),
+                PanelBody::Layers(panel) => panel.sync_pending_reveal(motion),
                 _ => {}
             }
         }

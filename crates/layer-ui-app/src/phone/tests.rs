@@ -19867,3 +19867,112 @@ fn a_quick_swipe_on_the_list_of_an_opening_drawer_scrolls_the_list_and_lets_the_
             "pressed at {press}: the drawer caught at {held} finishes opening to its stop {first}: {:?}", sheet_extent(&h));
     }
 }
+
+fn replace_the_longest_menu_page_with(h: &mut PhoneHarness, open: UiAction) -> f32 {
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let longest = h.snap.phone_menu.as_deref().expect("menu open").pages.iter()
+        .max_by_key(|p| p.sections.iter().flatten().count())
+        .map(|p| p.id.clone())
+        .expect("a menu page");
+    h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: longest, menu: None } }]);
+    settle_phone_sheet(h);
+    let menu = sheet_extent(h).expect("the menu opens");
+    h.apply([open]);
+    menu
+}
+
+fn layers_replacing_the_menu(selected: usize) -> (PhoneHarness, f32, u64) {
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 868.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    while h.snap.document.layers.len() < 14 {
+        h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+    }
+    let id = h.snap.document.layers[selected].id;
+    h.apply([UiAction::Layer { action: layer_ui::LayerAction::Select { id, mask: false } }]);
+    let menu = replace_the_longest_menu_page_with(&mut h, UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } });
+    (h, menu, id)
+}
+
+fn assert_centred(h: &PhoneHarness, key: ScrollAreaKey, row: Option<ctk_scene::Rect>, what: &str) {
+    let view = *h.host.latest_layout().scroll_bindings.get(&key).expect("the list scrolls");
+    let row = row.unwrap_or_else(|| panic!("{what} is shown"));
+    let gap = row.y + 0.5 * row.height - (view.viewport_rect.y + 0.5 * view.viewport_rect.height);
+    assert!(gap.abs() <= 0.5 * row.height, "{what} sits {gap} from the centre of the list shown at {:?}, offset {} of {}", view.viewport_rect, h.host.scroll_offset(key), view.max_scroll_y);
+}
+
+#[test]
+fn a_drawer_opened_from_the_menu_centres_its_selected_rows_at_the_stop_it_opens_to() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::panel_ctx::scroll_keys::{LAYERS, OverlayScroll};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let (mut h, menu, id) = layers_replacing_the_menu(9);
+    settle_phone_sheet(&mut h);
+    let stop = sheet_extent(&h).expect("Layers replaces the menu");
+    assert!(stop < menu - 40.0, "Layers opens to a stop below the menu it replaces: {stop} vs {menu}");
+    let layer = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.with_panel(*hit, |panel, p| panel == Panel::Layers && matches!(p, crate::panels::PanelPart::LayerRow { id: row, .. } if *row == id))
+            .filter(|&ok| ok).map(|_| *r)
+    });
+    assert_centred(&h, LAYERS, layer, "the selected layer");
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 868.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let brushes = UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } };
+    h.apply([brushes.clone()]);
+    settle_phone_sheet(&mut h);
+    let library = |h: &PhoneHarness| h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).cloned().expect("brush library");
+    let set = library(&h).sets[library(&h).sets.len() / 2].key;
+    h.apply([UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::SelectSet { set } }]);
+    let lib = library(&h);
+    let brush = lib.brushes[lib.brushes.len() / 2].id;
+    h.apply([UiAction::SelectBrush { id: brush }, UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+    settle_phone_sheet(&mut h);
+    let menu = replace_the_longest_menu_page_with(&mut h, brushes);
+    settle_phone_sheet(&mut h);
+    assert!(sheet_extent(&h).is_some_and(|stop| stop < menu - 40.0), "Brushes opens to a stop below the menu it replaces: {:?} vs {menu}", sheet_extent(&h));
+    let form_rect = |item: LibraryItem| h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.form_part(*hit)
+            .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(item)) && p.target == FormTarget::Activate)
+            .map(|_| *r)
+    });
+    assert_centred(&h, OverlayScroll::BrushLibrarySets.key(), form_rect(LibraryItem::Set(set)), "the selected category");
+    assert_centred(&h, OverlayScroll::BrushLibraryRows.key(), form_rect(LibraryItem::Brush(brush)), "the selected brush");
+}
+
+#[test]
+fn holding_the_drawer_while_it_replaces_the_menu_stops_centring_its_list() {
+    use crate::panel_ctx::scroll_keys::LAYERS;
+    let (mut h, _, _) = layers_replacing_the_menu(9);
+    let grip = PhoneHarness::center(*sheet_grip_rects(&h).first().expect("the Layers grip"));
+    let caught = h.host.scroll_offset(LAYERS);
+    let _ = h.touch(11, PointerPhase::Down, grip, 2);
+    for step in 1..=6 {
+        let _ = h.touch(11, PointerPhase::Move, [grip[0], grip[1] + 6.0 * step as f32], 8);
+        let _ = h.frame();
+        assert_eq!(h.host.scroll_offset(LAYERS), caught, "the list stays where the painter caught it while the drawer is held");
+    }
+    let acts: Vec<UiAction> = h.touch(11, PointerPhase::Up, [grip[0], grip[1] + 36.0], 8).into_ui_actions().collect();
+    h.apply(acts);
+    settle_phone_sheet(&mut h);
+    assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "the drawer stays open");
+    let max = h.host.latest_layout().scroll_bindings.get(&LAYERS).expect("the list scrolls").max_scroll_y;
+    assert!((h.host.scroll_offset(LAYERS) - caught.min(max)).abs() < 0.5, "the list stays where it was caught, within the range at the drawer's stop: {} vs {caught} of {max}", h.host.scroll_offset(LAYERS));
+}
+
+#[test]
+fn a_list_swipe_while_the_drawer_replaces_the_menu_keeps_the_painters_position() {
+    use crate::panel_ctx::scroll_keys::LAYERS;
+    let (mut h, _, _) = layers_replacing_the_menu(9);
+    let revealed = h.host.scroll_offset(LAYERS);
+    assert!(revealed > 60.0, "the reveal has scrolled the list: {revealed}");
+    let (_, acts, _) = drag_list_down(&mut h, LAYERS, 12, &[40.0], 4, 2);
+    let left = h.host.requested_scroll_offset(LAYERS);
+    assert!(left < revealed - 30.0, "the swipe scrolls the list from {revealed}: {left}");
+    h.apply(acts);
+    settle_phone_sheet(&mut h);
+    assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "the drawer stays open");
+    assert!((h.host.scroll_offset(LAYERS) - left).abs() < 0.5, "the drawer settles with the list where the swipe left it: {} vs {left}", h.host.scroll_offset(LAYERS));
+}

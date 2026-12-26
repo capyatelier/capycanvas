@@ -42,6 +42,7 @@ use layer_ui_kit::{CapyClass, CapyTextInput, CapyTheme};
 use crate::brush_settings::BrushItem;
 use crate::dialogs::DialogItem;
 use crate::hit::ComponentKey;
+use crate::drawers::{ListReveal, SheetMotion};
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::panels::{AppIntent, PanelPart};
@@ -157,12 +158,9 @@ pub(crate) struct BrushLibraryHost {
     narrow_chips: RefCell<Option<NarrowChipCache>>,
     panel_bounds: Cell<Rect>,
     list_bounds: Cell<Rect>,
-    pending_chip_reveal: Cell<bool>,
-    revealed_chip_offset: Cell<Option<(f32, f32)>>,
-    pending_set_reveal: Cell<Option<(SetKey, RevealAlign)>>,
-    revealed_set_offset: Cell<Option<(f32, f32)>>,
-    pending_row_reveal: Cell<Option<RevealAlign>>,
-    revealed_row_offset: Cell<Option<(f32, f32)>>,
+    chip_reveal: ListReveal<()>,
+    set_reveal: ListReveal<SetKey>,
+    row_reveal: ListReveal<()>,
     mount: Cell<Option<MountId>>,
     scroll_by_source: HashMap<LibrarySource, f32>,
     picker_scroll: HashMap<(DrawerPicker, DrawerPickerSource), f32>,
@@ -191,12 +189,9 @@ impl Default for BrushLibraryHost {
             narrow_chips: RefCell::new(None),
             panel_bounds: Cell::new(Rect::ZERO),
             list_bounds: Cell::new(Rect::ZERO),
-            pending_chip_reveal: Cell::new(false),
-            revealed_chip_offset: Cell::new(None),
-            pending_set_reveal: Cell::new(None),
-            revealed_set_offset: Cell::new(None),
-            pending_row_reveal: Cell::new(None),
-            revealed_row_offset: Cell::new(None),
+            chip_reveal: ListReveal::default(),
+            set_reveal: ListReveal::default(),
+            row_reveal: ListReveal::default(),
             mount: Cell::new(None),
             scroll_by_source: HashMap::new(),
             picker_scroll: HashMap::new(),
@@ -213,19 +208,13 @@ impl Default for BrushLibraryHost {
 impl BrushLibraryHost {
     pub(crate) fn scroll_views(&self) -> [&ScrollView; 3] { [&self.sets_scroll, &self.rows_scroll, &self.chips_scroll] }
     pub(crate) fn scroll_views_mut(&mut self) -> [&mut ScrollView; 3] {
-        self.flush_reveals();
+        self.flush_reveals(SheetMotion::Settling);
         [&mut self.sets_scroll, &mut self.rows_scroll, &mut self.chips_scroll]
     }
-    pub(crate) fn flush_reveals(&mut self) {
-        if let Some((offset, max)) = self.revealed_chip_offset.take() {
-            self.chips_scroll.sync_offset(offset, Some(max));
-        }
-        if let Some((offset, max)) = self.revealed_set_offset.take() {
-            self.sets_scroll.sync_offset(offset, Some(max));
-        }
-        if let Some((offset, max)) = self.revealed_row_offset.take() {
-            self.rows_scroll.sync_offset(offset, Some(max));
-        }
+    pub(crate) fn flush_reveals(&mut self, motion: SheetMotion) {
+        self.chip_reveal.commit(&mut self.chips_scroll, motion);
+        self.set_reveal.commit(&mut self.sets_scroll, motion);
+        self.row_reveal.commit(&mut self.rows_scroll, motion);
     }
     pub(crate) fn has_active_drag(&self) -> bool { self.drag.is_some() }
     pub(crate) fn search_field(&self) -> &TextField { &self.search }
@@ -276,7 +265,7 @@ impl BrushLibraryHost {
     }
 
     pub(crate) fn sync(&mut self, view: Option<&BrushSettingsView>, focused: Option<NodeId>, font_size: f32, scale: f32) {
-        self.flush_reveals();
+        self.flush_reveals(SheetMotion::Settling);
         let Some(view) = view else {
             self.save_picker_scroll();
             self.open_picker = None;
@@ -285,12 +274,9 @@ impl BrushLibraryHost {
             self.sets_scroll.sync_offset(0.0, None);
             self.rows_scroll.sync_offset(0.0, None);
             self.chips_scroll.sync_offset(0.0, None);
-            self.pending_chip_reveal.set(false);
-            self.revealed_chip_offset.set(None);
-            self.pending_set_reveal.set(None);
-            self.revealed_set_offset.set(None);
-            self.pending_row_reveal.set(None);
-            self.revealed_row_offset.set(None);
+            self.chip_reveal.clear();
+            self.set_reveal.clear();
+            self.row_reveal.clear();
             self.panel_bounds.set(Rect::ZERO);
             self.list_bounds.set(Rect::ZERO);
             self.close_fields();
@@ -324,8 +310,11 @@ impl BrushLibraryHost {
                 self.last_picker = Some(state_key);
             }
             if reveal {
-                self.pending_chip_reveal.set(!(remember_phone_filters && view.narrow && self.picker_chips_scroll.contains_key(&tp.picker)));
-                self.pending_row_reveal.set((!(remember_phone_filters && remembered_rows.is_some())).then_some(RevealAlign::Nearest));
+                let chips = !(remember_phone_filters && view.narrow && self.picker_chips_scroll.contains_key(&tp.picker));
+                let rows = !(remember_phone_filters && remembered_rows.is_some());
+                for (list, wanted) in [(&self.chip_reveal, chips), (&self.row_reveal, rows)] {
+                    if wanted { list.request((), RevealAlign::Nearest) } else { list.clear() }
+                }
             }
             return;
         }
@@ -369,14 +358,14 @@ impl BrushLibraryHost {
         if reveal {
             let align = crate::drawers::open_reveal_align(view.phone);
             if let Some(selected) = lib.sets.iter().find(|s| s.selected) {
-                self.pending_set_reveal.set(Some((selected.key, align)));
+                self.set_reveal.request(selected.key, align);
             }
-            self.pending_chip_reveal.set(true);
-            self.pending_row_reveal.set(Some(align));
+            self.chip_reveal.request((), RevealAlign::Nearest);
+            self.row_reveal.request((), align);
         }
         if let Some(set) = started_rename {
-            self.pending_set_reveal.set(Some((set, RevealAlign::Nearest)));
-            self.pending_chip_reveal.set(true);
+            self.set_reveal.request(set, RevealAlign::Nearest);
+            self.chip_reveal.request((), RevealAlign::Nearest);
         }
         self.brush_swipe.close_unless(|id, _| lib.brushes.iter().any(|b| b.id == *id));
         self.set_swipe.close_unless(|set, _| lib.sets.iter().any(|s| s.key == *set));
@@ -514,8 +503,8 @@ impl BrushLibraryHost {
         bottom_extra: f32,
     ) {
         self.list_bounds.set(vp);
-        self.pending_chip_reveal.set(false);
-        self.pending_set_reveal.set(None);
+        self.chip_reveal.clear();
+        self.set_reveal.clear();
         let (owner, dialog) = (mount.owner(), mount.dialog());
         let list_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "brush-library-list");
         if out.declares_a11y() {
@@ -525,11 +514,10 @@ impl BrushLibraryHost {
         }
         let layout = SingleColumnPickerLayout::compute(&tp.rows, &theme.metrics);
         let content_h = layout.content_height + bottom_extra;
-        let target = self.pending_row_reveal.replace(None).and_then(|align| {
+        let offset_y = reveal_scroll(&self.row_reveal, self.rows_scroll.offset_y(), vp.height, content_h, |_| {
             let idx = tp.rows.iter().position(|r| r.item.selected)?;
-            layout.row_y.get(idx).map(|&y| (y, layout.row_height, align))
+            layout.row_y.get(idx).map(|&y| (y, layout.row_height))
         });
-        let offset_y = reveal_scroll(&self.revealed_row_offset, self.rows_scroll.offset_y(), vp.height, content_h, target);
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
         let pad = theme.metrics.drawer.padding;
@@ -575,7 +563,7 @@ impl BrushLibraryHost {
         let (pad, row_h, stride) = (dr.padding, dr.set_row_height, dr.set_row_height + dr.set_row_gap);
         let content_h = padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra;
         let oy = if vp.height > 0.0 { self.sets_scroll.offset_y().clamp(0.0, (content_h - vp.height).max(0.0)) } else { self.sets_scroll.offset_y() };
-        self.pending_chip_reveal.set(false);
+        self.chip_reveal.clear();
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         self.sets_scroll.paint_at(out, theme, area, oy, scroll_hit, |out, _| {
@@ -661,14 +649,12 @@ impl BrushLibraryHost {
         let sets_rel_y = top_pad + (fixed + 1) as f32 * stride;
         let new_rel_y = top_pad + (lib.sets.len() + 1) as f32 * stride + row_gap;
         let content_h = new_rel_y + row_h + m.drawer.padding + bottom_extra;
-        self.pending_chip_reveal.set(false);
-        let target = self.pending_set_reveal.take()
-            .and_then(|(t, align)| Some((lib.sets.iter().position(|s| s.key == t)?, align)))
-            .map(|(idx, align)| {
-                let slot = if idx < fixed { idx } else { idx + 1 };
-                (top_pad + slot as f32 * stride, row_h, align)
-            });
-        let offset_y = reveal_scroll(&self.revealed_set_offset, self.sets_scroll.offset_y(), vp.height, content_h, target);
+        self.chip_reveal.clear();
+        let offset_y = reveal_scroll(&self.set_reveal, self.sets_scroll.offset_y(), vp.height, content_h, |t| {
+            let idx = lib.sets.iter().position(|s| s.key == *t)?;
+            let slot = if idx < fixed { idx } else { idx + 1 };
+            Some((top_pad + slot as f32 * stride, row_h))
+        });
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         let (owner, dialog) = (mount.owner(), mount.dialog());
@@ -820,14 +806,13 @@ impl BrushLibraryHost {
     ) {
         let dr = &theme.metrics.drawer;
         let chips = self.narrow_chip_metrics(out, theme, recent.map(|(l, _)| l), fixed, plus_label.is_some(), items);
-        self.pending_set_reveal.set(None);
+        self.set_reveal.clear();
         let target = if recent.is_some_and(|(_, sel)| sel) {
             chips.recent
         } else {
             items.iter().position(|c| c.selected).and_then(|i| chips.spans.get(i).copied())
         };
-        let target = target.filter(|_| self.pending_chip_reveal.replace(false)).map(|(x, w)| (x, w, RevealAlign::Nearest));
-        let offset_x = reveal_scroll(&self.revealed_chip_offset, self.chips_scroll.offset_y(), vp.width, chips.total_width, target);
+        let offset_x = reveal_scroll(&self.chip_reveal, self.chips_scroll.offset_y(), vp.width, chips.total_width, |_| target);
         let (vis_min, vis_max) = (offset_x - dr.chip_gap, offset_x + vp.width + dr.chip_gap);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryChips.key()));
         let guard = out.begin_scroll(
@@ -906,9 +891,9 @@ impl BrushLibraryHost {
             out.a11y_owned(Some(dialog), list_node, owner, || container_node(Role::List, "brush-library-list", title, ak_rect(vp), Vec::new()));
         }
         let content_h = padded_stacked_height(count, row_h, row_gap, pad) + bottom_extra;
-        let target = self.pending_row_reveal.replace(None)
-            .and_then(|align| selected_index.map(|i| (pad + i as f32 * (row_h + row_gap), row_h, align)));
-        let offset_y = reveal_scroll(&self.revealed_row_offset, self.rows_scroll.offset_y(), vp.height, content_h, target);
+        let offset_y = reveal_scroll(&self.row_reveal, self.rows_scroll.offset_y(), vp.height, content_h, |_| {
+            selected_index.map(|i| (pad + i as f32 * (row_h + row_gap), row_h))
+        });
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
         self.rows_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
@@ -1043,13 +1028,9 @@ fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rec
     DialogScrollArea { pool: &frame_ctx.state().allocator, key: PropertyTarget::Scroll(key.key()), class: CapyClass, viewport, content_height, scrollbars: frame_ctx.frame().scrollbars }
 }
 
-fn reveal_scroll(out: &Cell<Option<(f32, f32)>>, offset: f32, viewport: f32, content: f32, target: Option<(f32, f32, RevealAlign)>) -> f32 {
+fn reveal_scroll<T>(reveal: &ListReveal<T>, offset: f32, viewport: f32, content: f32, locate: impl FnOnce(&T) -> Option<(f32, f32)>) -> f32 {
     if viewport <= 0.0 { return offset; }
-    let max = (content - viewport).max(0.0);
-    let Some((pos, len, align)) = target else { return offset.clamp(0.0, max) };
-    let next = crate::drawers::revealed_offset(offset, max, viewport, (pos, len), align);
-    out.set(Some((next, max)));
-    next
+    reveal.place(offset, viewport, content, locate).unwrap_or_else(|| offset.clamp(0.0, (content - viewport).max(0.0)))
 }
 
 #[allow(clippy::too_many_arguments)]

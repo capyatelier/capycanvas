@@ -31,9 +31,47 @@ pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDra
 pub(crate) fn open_reveal_align(phone: bool) -> ctk::widget::RevealAlign {
     if phone { ctk::widget::RevealAlign::Center } else { ctk::widget::RevealAlign::Nearest }
 }
-pub(crate) fn revealed_offset(offset: f32, max: f32, viewport: f32, (start, size): (f32, f32), align: ctk::widget::RevealAlign) -> f32 {
-    let clamped = offset.clamp(0.0, max);
-    (clamped + ctk::widget::reveal_delta(start, size, clamped, viewport, align)).clamp(0.0, max)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SheetMotion { Still, Settling, Held }
+
+pub(crate) struct ListReveal<T> {
+    request: std::cell::Cell<Option<(T, ctk::widget::RevealAlign)>>,
+    placed: std::cell::Cell<Option<(f32, f32)>>,
+    committed: std::cell::Cell<Option<f32>>,
+}
+impl<T> Default for ListReveal<T> {
+    fn default() -> Self { Self { request: Default::default(), placed: Default::default(), committed: Default::default() } }
+}
+impl<T> ListReveal<T> {
+    pub(crate) fn request(&self, target: T, align: ctk::widget::RevealAlign) {
+        self.request.set(Some((target, align)));
+        self.committed.set(None);
+    }
+    pub(crate) fn clear(&self) {
+        self.request.set(None);
+        self.placed.set(None);
+        self.committed.set(None);
+    }
+    pub(crate) fn place(&self, offset: f32, viewport: f32, content: f32, locate: impl FnOnce(&T) -> Option<(f32, f32)>) -> Option<f32> {
+        if viewport <= 0.0 { return None; }
+        if self.committed.get().is_some_and(|at| (at - offset).abs() > 0.5) { self.clear(); }
+        let request = self.request.take();
+        let ((start, size), align) = request.as_ref().and_then(|(target, align)| Some((locate(target)?, *align)))?;
+        self.request.set(request);
+        let max = (content - viewport).max(0.0);
+        let clamped = offset.clamp(0.0, max);
+        let next = (clamped + ctk::widget::reveal_delta(start, size, clamped, viewport, align)).clamp(0.0, max);
+        self.placed.set(Some((next, max)));
+        Some(next)
+    }
+    pub(crate) fn commit(&self, scroll: &mut ctk::ScrollView, motion: SheetMotion) {
+        let placed = self.placed.take().filter(|_| motion != SheetMotion::Held || self.committed.get().is_none());
+        if let Some((offset, max)) = placed {
+            scroll.sync_offset(offset, Some(max));
+            self.committed.set(Some(scroll.offset_y()));
+        }
+        if motion != SheetMotion::Settling && self.committed.get().is_some() { self.clear(); }
+    }
 }
 pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDrawer> {
     all_drawers(snap).find(|d| DrawerId::from_anchor(d.anchor) == id)

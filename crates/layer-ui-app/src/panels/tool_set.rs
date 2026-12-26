@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use accesskit::NodeId;
@@ -46,8 +46,7 @@ pub struct ToolSetPanel {
     pub(crate) scroll: ScrollView,
     press: Option<Box<ChoicePress>>,
     last_selected: Option<UiAction>,
-    pending_reveal: RefCell<Option<UiAction>>,
-    reveal_offset: Cell<Option<(f32, f32)>>,
+    reveal: crate::drawers::ListReveal<UiAction>,
     chip_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
 }
 
@@ -58,8 +57,7 @@ impl ToolSetPanel {
             scroll: ScrollView::new(scroll_key),
             press: None,
             last_selected: None,
-            pending_reveal: RefCell::new(None),
-            reveal_offset: Cell::new(None),
+            reveal: Default::default(),
             chip_rects: RefCell::new(Vec::new()),
         }
     }
@@ -67,10 +65,8 @@ impl ToolSetPanel {
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
     }
-    pub(super) fn sync_pending_reveal(&mut self) {
-        if let Some((offset, max_scroll)) = self.reveal_offset.take() {
-            self.scroll.sync_offset(offset, Some(max_scroll));
-        }
+    pub(super) fn sync_pending_reveal(&mut self, motion: crate::drawers::SheetMotion) {
+        self.reveal.commit(&mut self.scroll, motion);
     }
 }
 
@@ -136,21 +132,10 @@ impl PanelModule for ToolSetPanel {
         };
         if let Some(viewport) = mounted.viewport {
             let content_height = mounted.content_height();
-            let mut offset_override = None;
-            if let Some(target) = self.pending_reveal.borrow_mut().take()
-                && viewport.height > 0.0
-                && let Some(index) = view.subtools.iter().position(|item| item.action == target)
-                && let Some(rect) = mounted.subtool_rect(index)
-            {
-                let max_scroll = (content_height - viewport.height).max(0.0);
-                let shown = self.scroll.offset_y().clamp(0.0, max_scroll);
-                let delta = ctk::widget::reveal_delta(rect.y - viewport.y, rect.height, shown, viewport.height, ctk::widget::RevealAlign::Nearest);
-                if delta != 0.0 {
-                    let target = (shown + delta).clamp(0.0, max_scroll);
-                    self.reveal_offset.set(Some((target, max_scroll)));
-                    offset_override = Some(target);
-                }
-            }
+            let offset_override = self.reveal.place(self.scroll.offset_y(), viewport.height, content_height, |target| {
+                let index = view.subtools.iter().position(|item| item.action == *target)?;
+                mounted.subtool_rect(index).map(|rect| (rect.y - viewport.y, rect.height))
+            });
             ctx.with_scroll_at(viewport, content_height, offset_override, |ctx, scope| draw(ctx, scope.offset_y));
         } else { draw(ctx, 0.); }
         if let Some(press) = self.press.as_ref().filter(|p| p.internal_drag) {
@@ -283,8 +268,8 @@ impl PanelModule for ToolSetPanel {
                 let next = view.subtools.iter().find(|item| item.selected).map(|item| item.action.clone());
                 let changed = next != self.last_selected;
                 self.last_selected = next.clone();
-                if changed && next.is_some() {
-                    *self.pending_reveal.borrow_mut() = next;
+                if changed && let Some(next) = next {
+                    self.reveal.request(next, ctk::widget::RevealAlign::Nearest);
                     return Update::consumed().with_rebuild();
                 }
                 Update::ignored()

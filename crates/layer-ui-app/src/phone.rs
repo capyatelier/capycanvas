@@ -46,6 +46,7 @@ use layer_ui_kit::components::phone_sheet::{
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 
 use crate::hit::ComponentKey;
+use crate::drawers::SheetMotion;
 use crate::host::{CapyCtx, CapyEventCtx, HostState, LayoutTree};
 use crate::overlays::OverlayPart;
 use crate::panel_ctx::{resolve_slider_fill_and_text, scroll_keys::OverlayScroll};
@@ -287,12 +288,19 @@ impl PhoneSheetHost {
     pub(crate) fn owns(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> bool {
         self.active.or_else(|| self.retiring_kind()).is_some_and(pred)
     }
-    pub(crate) fn layout_phase(&self, owner: ComponentKey, now_ns: u64) -> ctk::LayoutPhase {
-        if (self.track.is_held() || self.has_motion(now_ns)) && self.owns(|kind| sheet_owns(kind, owner)) {
-            ctk::LayoutPhase::Transient
+    pub(crate) fn motion(&self, owner: ComponentKey, now_ns: u64) -> SheetMotion {
+        if !self.owns(|kind| sheet_owns(kind, owner)) {
+            SheetMotion::Still
+        } else if self.track.is_held() {
+            SheetMotion::Held
+        } else if self.has_motion(now_ns) {
+            SheetMotion::Settling
         } else {
-            ctk::LayoutPhase::Stable
+            SheetMotion::Still
         }
+    }
+    pub(crate) fn layout_phase(&self, owner: ComponentKey, now_ns: u64) -> ctk::LayoutPhase {
+        if self.motion(owner, now_ns) == SheetMotion::Still { ctk::LayoutPhase::Stable } else { ctk::LayoutPhase::Transient }
     }
     pub(crate) fn retiring_snapshot(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> Option<&UiSnapshot> {
         self.retiring.as_ref().filter(|(k, _)| pred(*k)).map(|(_, snap)| snap.as_ref())
