@@ -1861,6 +1861,17 @@ impl crate::Device for super::Device {
         desc: &crate::ShaderModuleDescriptor,
         shader: crate::ShaderInput,
     ) -> Result<super::ShaderModule, crate::ShaderError> {
+        let shader = match shader {
+            crate::ShaderInput::Naga(naga_shader)
+                if self
+                    .shared
+                    .workarounds
+                    .contains(super::Workarounds::BIND_HANDLE_ARGUMENTS) =>
+            {
+                crate::ShaderInput::Naga(super::handle_arguments::bind(naga_shader)?)
+            }
+            shader => shader,
+        };
         let shader_module = match shader {
             crate::ShaderInput::Naga(naga_shader)
                 if self

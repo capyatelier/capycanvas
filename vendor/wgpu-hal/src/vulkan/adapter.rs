@@ -2331,6 +2331,12 @@ impl super::Instance {
                     .driver
                     .is_some_and(|driver| driver.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY),
             );
+            workarounds.set(
+                super::Workarounds::BIND_HANDLE_ARGUMENTS,
+                phd_capabilities
+                    .driver
+                    .is_some_and(|driver| driver.driver_id == vk::DriverId::ARM_PROPRIETARY),
+            );
         };
 
         if let Some(driver) = phd_capabilities.driver {

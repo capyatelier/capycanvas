@@ -303,6 +303,20 @@ cargo test --offline --manifest-path vendor/wgpu-hal/Cargo.toml --features vulka
   --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
 ```
 
+`wgpu-arm-handle-arguments.patch` passes no textures or samplers to functions on
+Arm's proprietary Vulkan driver (`VK_DRIVER_ID_ARM_PROPRIETARY`). On a Mali-G715
+with driver r54p3, pipeline creation dereferences null when a shader fetches a
+texel from, or queries the levels of, a texture that a function took as an
+argument. Each function that takes textures or samplers is instead copied once
+for each set of bindings its callers pass. Other drivers compile the original
+functions. The tests run without a GPU:
+
+```sh
+cargo test --offline --manifest-path vendor/wgpu-hal/Cargo.toml --features vulkan \
+  --lib vulkan::handle_arguments::tests \
+  --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
+```
+
 `wgpu-dx12-allocation-report.patch` returns no allocator report when D3D12
 suballocation is disabled. Committed resources are absent from the suballocator
 report, so reporting its empty allocation list would misrepresent live resources.

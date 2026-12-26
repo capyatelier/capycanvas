@@ -30,6 +30,7 @@ pub mod conv;
 mod descriptor;
 mod device;
 mod drm;
+mod handle_arguments;
 mod instance;
 #[cfg(any(target_os = "android", test))]
 mod pool_retirement;
@@ -517,6 +518,7 @@ bitflags::bitflags!(
         /// if they cover a range of 4096 bytes or more.
         const FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16 = 0x4;
         const CLEAR_BUFFERS_BY_ZERO_COPY = 0x8;
+        const BIND_HANDLE_ARGUMENTS = 0x10;
     }
 );
 
