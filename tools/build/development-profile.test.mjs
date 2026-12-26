@@ -22,23 +22,36 @@ path = "main.rs"
 [dependencies]
 layer-build-info = { path = ${JSON.stringify(join(root, "crates/layer-build-info"))} }
 `);
-  writeFileSync(join(dir, "main.rs"), 'fn main() { print!("{}", layer_build_info::revision()) }');
+  writeFileSync(join(dir, "main.rs"), 'fn main() { print!("{}|{}|{}", layer_build_info::VERSION, layer_build_info::beta_version(), layer_build_info::revision()) }');
   const env = { ...process.env, CARGO_TARGET_DIR: join(dir, "target") };
   delete env.CAPY_SOURCE_REVISION;
   delete env.CAPY_PUBLIC_RELEASE;
-  function revision(overrides) {
-    const result = spawnSync("cargo", ["run", "--offline", "--quiet"], {
+  delete env.CAPY_BETA_VERSION;
+  const packageVersion = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "([^"]+)"$/m)[1];
+  function runBuild(overrides) {
+    return spawnSync("cargo", ["run", "--offline", "--quiet"], {
       cwd: dir, env: { ...env, ...overrides }, encoding: "utf8",
     });
+  }
+  function info(overrides) {
+    const result = runBuild(overrides);
     assert.equal(result.status, 0, result.stderr);
-    return result.stdout;
+    const [version, beta, revision] = result.stdout.split("|");
+    return { version, beta, revision };
   }
   const checkout = spawnSync("sh", [join(root, "tools/build/source-revision.sh")], { encoding: "utf8" });
   assert.equal(checkout.status, 0, checkout.stderr);
-  assert.equal(revision({}), checkout.stdout.trim());
-  assert.equal(revision({ CAPY_SOURCE_REVISION: "123456789*" }), "123456789*");
-  assert.equal(revision({ CAPY_SOURCE_REVISION: "123456789*", CAPY_PUBLIC_RELEASE: "true" }), "");
-  assert.equal(revision({}), checkout.stdout.trim());
+  assert.deepEqual(info({}), { version: packageVersion, beta: "", revision: checkout.stdout.trim() });
+  assert.deepEqual(info({ CAPY_SOURCE_REVISION: "123456789*" }), { version: packageVersion, beta: "", revision: "123456789*" });
+  assert.deepEqual(info({ CAPY_SOURCE_REVISION: "123456789*", CAPY_PUBLIC_RELEASE: "true" }), { version: packageVersion, beta: "", revision: "" });
+  const betaLabel = `${packageVersion}-beta.37`;
+  assert.deepEqual(info({ CAPY_SOURCE_REVISION: "123456789*", CAPY_BETA_VERSION: betaLabel }), { version: betaLabel, beta: betaLabel, revision: "" });
+  assert.deepEqual(info({ CAPY_PUBLIC_RELEASE: "true", CAPY_BETA_VERSION: betaLabel }), { version: betaLabel, beta: betaLabel, revision: "" });
+  for (const bad of [`${packageVersion}-beta.0`, `${packageVersion}-beta.990`, "9.9.9-beta.1", `${packageVersion}-alpha.1`]) {
+    const failed = runBuild({ CAPY_BETA_VERSION: bad });
+    assert.notEqual(failed.status, 0, `expected invalid CAPY_BETA_VERSION ${bad} to fail`);
+  }
+  assert.deepEqual(info({}), { version: packageVersion, beta: "", revision: checkout.stdout.trim() });
 });
 
 let defaultLinuxTarget;

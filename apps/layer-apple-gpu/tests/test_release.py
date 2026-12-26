@@ -130,7 +130,7 @@ class ReleaseTests(unittest.TestCase):
             path.chmod(0o755)
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.startswith("CAPY_APPLE_")
-                            and key not in ("CARGO_TARGET_DIR", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET")}
+                            and key not in ("CARGO_TARGET_DIR", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "CAPY_BETA_VERSION")}
         self.environment.update(PATH=str(tools) + os.pathsep + os.environ["PATH"],
                                 CAPY_TEST_LOG=str(self.logs["xcode"]), CAPY_TEST_DMG_LOG=str(self.logs["dmg"]),
                                 CAPY_TEST_CARGO_LOG=str(self.logs["cargo"]), CAPY_TEST_CODESIGN_LOG=str(self.logs["codesign"]),
@@ -171,7 +171,7 @@ class ReleaseTests(unittest.TestCase):
                                                      "BuildMachineOSBuild", "MinimumOSVersion", "UIDeviceFamily", "FixtureActool")},
                          {"CFBundleIdentifier": "art.capycanvas.CapyCanvas", "CFBundleName": "Capy Canvas",
                           "CFBundleDisplayName": "Capy Canvas", "CFBundleExecutable": "layer-apple-gpu",
-                          "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "1002003",
+                          "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "10203990",
                           "ITSAppUsesNonExemptEncryption": False, "CFBundleSupportedPlatforms": ["iPhoneOS"],
                           "DTPlatformName": "iphoneos", "DTSDKName": "iphoneos27.2", "DTXcode": "2720", "DTXcodeBuild": "27B52",
                           "BuildMachineOSBuild": "25G83", "MinimumOSVersion": "17.5", "UIDeviceFamily": [1, 2],
@@ -186,7 +186,7 @@ class ReleaseTests(unittest.TestCase):
         archive = plistlib.loads((self.archive("ipad") / "Info.plist").read_bytes())
         self.assertEqual(archive["ApplicationProperties"], {"ApplicationPath": "Applications/Capy Canvas.app", "Architectures": ["arm64"],
                                                             "CFBundleIdentifier": "art.capycanvas.CapyCanvas",
-                                                            "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "1002003"})
+                                                            "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "10203990"})
         self.assertEqual(self.log("codesign")[-2:], [["--force", "--sign", "-", str(app)], ["--verify", "--strict", "--verbose=2", str(app)]])
         self.assertFalse(self.logs["xcode"].exists())
 
@@ -261,8 +261,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([call[0] for call in self.log("dmg")], ["info", "create", "verify"])
         self.assertEqual((self.root / "dist/capycanvas-1.2.3-macos-arm64.dmg").read_bytes(), b"fixture DMG")
         staged = self.root / "dist/apple-mac/dmg/Capy Canvas.app/Contents"
-        self.assertEqual(plistlib.loads((staged / "Info.plist").read_bytes())["CFBundleVersion"], "1002003")
+        self.assertEqual(plistlib.loads((staged / "Info.plist").read_bytes())["CFBundleVersion"], "10203990")
         self.assertEqual(self.log("codesign")[-2][:3], ["--force", "--sign", "-"])
+
+    def test_beta_archive_uses_beta_build_number_with_base_short_version(self):
+        self.environment["CAPY_BETA_VERSION"] = "1.2.3-beta.4"
+        result = self.run_release("ipad")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        app = self.archive("ipad") / "Products/Applications/Capy Canvas.app"
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")
+        self.assertEqual(info["CFBundleVersion"], "10203004")
+        archive = plistlib.loads((self.archive("ipad") / "Info.plist").read_bytes())["ApplicationProperties"]
+        self.assertEqual(archive["CFBundleShortVersionString"], "1.2.3")
+        self.assertEqual(archive["CFBundleVersion"], "10203004")
 
     def test_failed_disk_image_preserves_diagnostics_and_stops_before_verification(self):
         self.environment["CAPY_TEST_DMG_STATUS"] = "17"

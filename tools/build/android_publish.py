@@ -9,7 +9,8 @@ import sys
 import urllib.error
 import urllib.request
 
-from android_apk import PACKAGE, version_code
+from android_apk import PACKAGE
+from build_number import build_number
 
 
 class Play:
@@ -62,7 +63,7 @@ def validate_notes(notes):
 
 def upload(play, version, bundle, notes):
     validate_notes(notes)
-    code = str(version_code(version))
+    code = str(build_number(version))
     data = bundle.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     with editing(play) as path:
@@ -90,7 +91,7 @@ def promote(play, version, tracks):
     tracks = list(dict.fromkeys(tracks))
     if not tracks or any(track not in TRACKS for track in tracks):
         raise ValueError("Choose tracks from internal, alpha (closed testing), beta (open testing) and production")
-    code = str(version_code(version))
+    code = str(build_number(version))
     with editing(play) as path:
         source = play.request("GET", f"{path}/tracks/internal")
         targets = {track: source if track == "internal" else play.request("GET", f"{path}/tracks/{track}")

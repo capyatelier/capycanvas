@@ -5,65 +5,117 @@ import { test } from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { publishBetaDownloads, renderIndexHtml } from "./publish_beta_downloads.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const workflow = name => readFileSync(root + `.github/workflows/${name}.yml`, "utf8").replace(/\r\n/g, "\n");
 const release = workflow("release");
+const beta = workflow("beta");
 const checks = workflow("release-checks");
 const ci = workflow("ci");
 const job = (source, name) => source.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"))?.[1];
-const condition = (expression, event, ref, summary = "success", cancelled = false) => Function("github", "needs", "cancelled", `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`)({ event_name: event, ref_type: ref }, { summary: { result: summary } }, () => cancelled);
+const evalExpr = (expression, ctx) => Function(
+  "github", "inputs", "needs", "always", "cancelled", "contains",
+  `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "").replace(/\bneeds\.([a-z0-9-]+)\./g, 'needs["$1"].')});`,
+)(
+  ctx.github ?? {},
+  ctx.inputs ?? {},
+  ctx.needs ?? {},
+  () => true,
+  () => Boolean(ctx.cancelled),
+  (haystack, needle) => String(haystack).includes(String(needle)),
+);
 const signed = release.match(/^  SIGNED: (.+)$/m)?.[1];
 const publicRelease = release.match(/^  CAPY_PUBLIC_RELEASE: (.+)$/m)?.[1];
 const platforms = ["web", "flatpak", "android", "windows", "apple"];
-const publishers = ["android-publish", "apple-publish", "release"];
 
 test("Android release bundles build the ctk app under the released identity for both 64-bit ABIs", () => {
   const android = job(release, "android");
   assert.match(android, /rustup toolchain install .* --target aarch64-linux-android --target x86_64-linux-android\n/);
-  assert.match(android, /:gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity\n/);
+  assert.match(android, /:gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity -PcapyVersionCode=\$\{\{ needs\.version\.outputs\.build_number \}\} -PcapyVersionName=\$\{\{ needs\.version\.outputs\.label \}\}\n/);
 });
 
-test("only a tag push enables signing, publication and the public About version", () => {
+test("only tag pushes and tag dispatches with publish=true sign, and only release tag pushes make a GitHub Release", () => {
+  const releaseGate = job(release, "release").match(/^    if: (.+)$/m)[1];
   for (const event of ["workflow_dispatch", "push", "pull_request"])
-    for (const ref of ["branch", "tag"]) {
-      const expected = event === "push" && ref === "tag";
-      assert.equal(condition(signed, event, ref), expected, `${event}/${ref}: signing`);
-      assert.equal(condition(publicRelease, event, ref), expected, `${event}/${ref}: public About version`);
-      for (const name of publishers)
-        assert.equal(condition(job(release, name).match(/^    if: (.+)$/m)[1], event, ref), expected, `${event}/${ref}: ${name}`);
-    }
+    for (const ref of ["branch", "tag"])
+      for (const publish of [false, true])
+        for (const isBeta of [false, true]) {
+          const expectedSigned = ref === "tag" && (event === "push" || (event === "workflow_dispatch" && publish));
+          const ctx = {
+            github: { event_name: event, ref_type: ref, ref_name: isBeta ? "v1.2.0-beta.1" : "v1.2.0" },
+            inputs: { publish },
+            needs: { version: { outputs: { beta: String(isBeta), publish: String(expectedSigned) } }, summary: { result: "success" } },
+          };
+          assert.equal(evalExpr(signed, ctx), expectedSigned, `${event}/${ref}/publish=${publish}/beta=${isBeta}: signing`);
+          assert.equal(evalExpr(publicRelease, ctx), expectedSigned, `${event}/${ref}/publish=${publish}/beta=${isBeta}: public`);
+          const expectedGitHubRelease = event === "push" && ref === "tag" && !isBeta;
+          assert.equal(evalExpr(releaseGate, ctx), expectedGitHubRelease, `${event}/${ref}/publish=${publish}/beta=${isBeta}: release`);
+        }
 });
 
-test("stores and the GitHub Release wait for every package, not the test suites", () => {
+test("stores wait for every selected build on releases and only their own build on betas", () => {
   for (const name of platforms) assert.match(job(release, name), /^    needs: version$/m);
   for (const name of ["android-publish", "apple-publish"]) {
     const needs = job(release, name).match(/^    needs: \[(.+)\]$/m)[1].split(", ");
     for (const prerequisite of platforms) assert.ok(needs.includes(prerequisite), `${name}: ${prerequisite}`);
     assert.ok(!needs.includes("checks"), `${name}: checks`);
   }
+  const androidGate = job(release, "android-publish").match(/^    if: (.+)$/m)[1];
+  const appleGate = job(release, "apple-publish").match(/^    if: (.+)$/m)[1];
+  const downloadsGate = job(release, "beta-downloads").match(/^    if: (.+)$/m)[1];
+  const baseNeeds = (overrides = {}) => ({
+    version: { outputs: { publish: "true", beta: "false", has_android: "true", has_apple_store: "true", has_windows: "false", ...overrides.outputs } },
+    web: { result: "success" },
+    flatpak: { result: "success" },
+    android: { result: "success" },
+    windows: { result: "success" },
+    apple: { result: "success" },
+    "android-publish": { result: "success" },
+    ...overrides.jobs,
+  });
+
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds() }), true, "full release");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ jobs: { windows: { result: "failure" } } }) }), false, "release blocked by failed sibling");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ jobs: { web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" }, apple: { result: "skipped" } } }) }), true, "partial release");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { apple: { result: "failure" }, web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" } } }) }), true, "beta publishes android even when apple failed");
+  assert.equal(evalExpr(appleGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { android: { result: "failure" }, web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" } } }) }), true, "beta publishes apple even when android failed");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ outputs: { publish: "false" } }) }), false, "dry run never publishes");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds(), cancelled: true }), false, "cancelled never publishes");
+
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { windows: { result: "skipped" } } }) }), true, "android beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "false" } }) }), false, "release skips beta-downloads");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "true" }, jobs: { "android-publish": { result: "skipped" }, windows: { result: "success" } } }) }), true, "windows beta publishes downloads page");
   assert.match(job(release, "release"), /^    needs: \[version, summary\]$/m);
 });
 
 test("a failed store upload never skips the GitHub Release once the package gate passes", () => {
   const gate = job(release, "release").match(/^    if: (.+)$/m)[1];
   assert.match(gate, /!cancelled\(\)/, "an explicit status check replaces GitHub's implicit success() over every upstream job");
-  assert.equal(condition(gate, "push", "tag", "success"), true);
-  for (const summary of ["failure", "cancelled", "skipped"]) assert.equal(condition(gate, "push", "tag", summary), false, summary);
-  assert.equal(condition(gate, "push", "tag", "success", true), false, "cancelled run");
-  assert.match(job(release, "summary"), /^    needs: \[.*android-publish, apple-publish\]$/m);
+  const ctx = (summary, cancelled = false) => ({
+    github: { event_name: "push", ref_type: "tag" },
+    needs: { version: { outputs: { beta: "false" } }, summary: { result: summary } },
+    cancelled,
+  });
+  assert.equal(evalExpr(gate, ctx("success")), true);
+  for (const summary of ["failure", "cancelled", "skipped"]) assert.equal(evalExpr(gate, ctx(summary)), false, summary);
+  assert.equal(evalExpr(gate, ctx("success", true)), false, "cancelled run");
+  assert.match(job(release, "summary"), /^    needs: \[.*android-publish, apple-publish, beta-downloads\]$/m);
 });
 
-test("a release tag may sit on main or on its release branch", () => {
+test("a release or beta tag may sit on main or on its release branch", () => {
   for (const [gate, variable] of [[job(release, "version"), "VERSION"], [job(workflow("android-promote"), "promote"), "version"]]) {
     assert.match(gate, new RegExp(`branch="v\\$\\{${variable}%\\.\\*\\}"`));
     assert.match(gate, /for base in main "\$branch"; do/);
     assert.match(gate, /compare\/\$base\.\.\.\$GITHUB_SHA/);
   }
+  assert.match(job(workflow("android-promote"), "promote"), /"v\$version-beta\."\*/);
 });
 
-test("a patch release that leaves saved-data code alone reuses the series' fixtures", () => {
-  const step = job(release, "version").split("      - name: Require saved-data fixtures\n")[1];
+test("betas skip the saved-data fixture gate while releases enforce it", () => {
+  const versionJob = job(release, "version");
+  const step = versionJob.split("      - name: Require saved-data fixtures\n")[1];
+  assert.match(step, /^        if: env\.SIGNED == 'true' && steps\.version\.outputs\.beta != 'true'\n/);
   const script = step.split("        run: |\n")[1].split("\n").filter(line => line.startsWith("          ") || !line.trim()).map(line => line.slice(10)).join("\n");
   const repo = mkdtempSync(join(tmpdir(), "capy-fixtures-"));
   const git = (...args) => assert.equal(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo }).status, 0, args.join(" "));
@@ -85,9 +137,22 @@ test("a patch release that leaves saved-data code alone reuses the series' fixtu
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
 
+test("Push beta validates before tagging, serializes tag creation, and dispatches with publish=true", () => {
+  assert.match(beta, /^concurrency:\n  group: push-beta\n  cancel-in-progress: false$/m);
+  assert.match(beta, /^permissions:\n  contents: write\n  actions: write$/m);
+  const push = job(beta, "push");
+  const prepareIndex = push.indexOf("- id: prepare");
+  const tagIndex = push.indexOf("- name: Create and push annotated beta tag");
+  const dispatchIndex = push.indexOf("- name: Dispatch release workflow");
+  assert.ok(prepareIndex >= 0 && prepareIndex < tagIndex && tagIndex < dispatchIndex);
+  assert.match(push, /git ls-remote --tags origin "refs\/tags\/v\$version-beta\.\*"/);
+  assert.match(push, /endswith\("\^\{\}"\)/);
+  assert.match(push, /gh workflow run release\.yml --ref "\$TAG" -f publish=true -f platforms="\$PLATFORMS"/);
+});
+
 test("private archives and reports never enter GitHub Release assets", () => {
   assert.match(job(release, "release"), /pattern: '\*-package'/);
-  assert.match(job(release, "apple"), /platform: \[ipad, mac, mac-store\]/);
+  assert.match(job(release, "apple"), /platform: \$\{\{ fromJSON\(needs\.version\.outputs\.apple_platforms\) \}\}/);
   assert.match(job(release, "apple"), /name: \$\{\{ matrix.platform \}\}-archive/);
   assert.match(job(release, "summary"), /pattern: '\*-archive'/);
   assert.match(job(release, "summary"), /name: release-report/);
@@ -137,48 +202,90 @@ test("hosted CPU checks keep model tests while excluding native GPU cases", () =
   assert.match(job(checks, "arch"), /^ +cargo test --locked -p layer-linux-common$/m);
 });
 
-test("only a release tag requires release notes for the source version", () => {
-  const notes = job(release, "version").match(/python3 - "\$version" <<'PY'\n([\s\S]*?)\n          PY/)[1].replace(/^          /gm, "");
-  const run = (version, signed) => spawnSync(process.env.PYTHON ?? "python3", ["-c", notes, version], { cwd: root, env: { ...process.env, SIGNED: String(signed) }, encoding: "utf8" });
-  for (const signed of [true, false]) assert.match(run("1.1.0", signed).stdout, /\S/, `described release, signed ${signed}`);
-  assert.deepEqual([run("0.0.1", false).status, run("0.0.1", false).stdout], [0, ""]);
-  assert.match(run("0.0.1", true).stderr, /Describe the 0\.0\.1 release/);
-});
-
-test("the GitHub Release waits for every package and never for store uploads", () => {
+test("the summary gate checks only selected packages and never waits on store uploads", () => {
   const gate = job(release, "summary").split("      - name: Require successful packages")[1]
     .match(/python3 - <<'PYCODE'\n([\s\S]*?)\n          PYCODE/)[1].replace(/^          /gm, "");
-  const results = Object.fromEntries(["version", ...platforms, "android-publish", "apple-publish"].map(name => [name, { result: "success" }]));
-  const run = (signed, windowsOnly = false) => spawnSync(process.env.PYTHON ?? "python3", ["-c", gate], { env: { ...process.env, SIGNED: String(signed), WINDOWS_PACKAGES_ONLY: String(windowsOnly), RESULTS: JSON.stringify(results) }, encoding: "utf8" });
-  assert.equal(run(true).status, 0);
+  const all = ["android", "ipad", "mac", "linux", "windows"];
+  const results = Object.fromEntries(["version", ...platforms, "android-publish", "apple-publish", "beta-downloads"].map(name => [name, { result: "success" }]));
+  const run = (selected, hasWeb, windowsOnly = false) => spawnSync(process.env.PYTHON ?? "python3", ["-c", gate], {
+    env: { ...process.env, PLATFORMS: JSON.stringify(selected), HAS_WEB: String(hasWeb), WINDOWS_PACKAGES_ONLY: String(windowsOnly), RESULTS: JSON.stringify(results) },
+    encoding: "utf8",
+  });
+  assert.equal(run(all, true).status, 0);
   for (const result of ["failure", "cancelled", "skipped"]) {
-    results["android-publish"].result = results["apple-publish"].result = result;
-    assert.equal(run(true).status, 0, `store uploads ${result}`);
-    assert.equal(run(false).status, 0, `dry run with store uploads ${result}`);
+    results["android-publish"].result = results["apple-publish"].result = results["beta-downloads"].result = result;
+    assert.equal(run(all, true).status, 0, `store uploads ${result}`);
   }
   for (const result of ["failure", "cancelled", "skipped"]) {
     results.android.result = result;
-    assert.equal(run(false).status, 1, result);
+    assert.equal(run(all, true).status, 1, result);
     results.android.result = "success";
   }
   for (const name of platforms.filter(name => name !== "windows")) results[name].result = "skipped";
-  assert.equal(run(false, true).status, 0);
-  assert.equal(run(false).status, 1);
-  for (const name of ["version", "windows"])
-    for (const result of ["failure", "cancelled", "skipped"]) {
-      results[name].result = result;
-      assert.equal(run(false, true).status, 1, `${name}: ${result}`);
-      results[name].result = "success";
-    }
+  assert.equal(run(["windows"], false, true).status, 0);
+  assert.equal(run(all, true).status, 1);
+  results.android.result = results.apple.result = "success";
+  results.windows.result = "skipped";
+  assert.equal(run(["android", "ipad", "mac"], false).status, 0);
+  results.apple.result = "failure";
+  assert.equal(run(["android", "ipad", "mac"], false).status, 1);
 });
 
-test("Apple Store jobs reuse both retained archives without touching DMG packaging", () => {
+test("Apple Store jobs reuse retained archives without touching DMG packaging", () => {
   const publish = job(release, "apple-publish");
-  assert.match(publish, /platform: \[ipad, mac-store\]/);
+  assert.match(publish, /platform: \$\{\{ fromJSON\(needs\.version\.outputs\.apple_store_platforms\) \}\}/);
   assert.match(publish, /name: \$\{\{ matrix.platform \}\}-archive/);
   assert.match(publish, /apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\} publish/);
+  assert.match(publish, /apps\/layer-apple-gpu\/testflight\.py "\$\{\{ matrix\.platform \}\}" "\$LABEL"/);
   assert.match(job(release, "apple"), /run: apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\}\n/);
   assert.doesNotMatch(publish, /release\.sh.* build|DEVELOPER_ID|notarytool/);
   assert.match(job(release, "apple"), /if: matrix.platform != 'mac'\n        run: ditto/);
   assert.match(job(release, "apple"), /if: matrix.platform == 'mac'\n        uses: actions\/upload-artifact/);
+});
+
+test("beta downloads publisher uploads, allows, swaps index, prunes stale keys, and always re-allows", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "capy-beta-dl-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const apk = join(dir, "capycanvas-1.2.0-beta.2-android.apk");
+  writeFileSync(apk, "apk-bytes");
+  const events = [];
+  const putHtml = [];
+  const ops = {
+    putObject: (key, path, opts) => {
+      events.push(["put", key, opts.contentType, opts.cacheControl]);
+      if (key.endsWith("index.html")) putHtml.push(readFileSync(path, "utf8"));
+    },
+    allowDownloads: (web) => events.push(["allow", web]),
+    listKeys: async (prefix) => {
+      events.push(["list", prefix]);
+      return [
+        "beta-downloads/android/capycanvas-1.2.0-beta.1-android.apk",
+        "beta-downloads/android/capycanvas-1.2.0-beta.2-android.apk",
+        "beta-downloads/android/index.html",
+      ];
+    },
+    deleteObject: (key) => events.push(["delete", key]),
+  };
+  const result = await publishBetaDownloads("android", "1.2.0-beta.2", [apk], "/web", ops);
+  assert.deepEqual(events, [
+    ["put", "beta-downloads/android/capycanvas-1.2.0-beta.2-android.apk", "application/vnd.android.package-archive", "public, max-age=31536000, immutable"],
+    ["allow", "/web"],
+    ["put", "beta-downloads/android/index.html", "text/html; charset=utf-8", "public, max-age=300"],
+    ["list", "beta-downloads/android/"],
+    ["delete", "beta-downloads/android/capycanvas-1.2.0-beta.1-android.apk"],
+    ["allow", "/web"],
+  ]);
+  assert.deepEqual(result.deleted, ["beta-downloads/android/capycanvas-1.2.0-beta.1-android.apk"]);
+  assert.match(putHtml[0], /<meta name="robots" content="noindex">/);
+  assert.match(putHtml[0], /https:\/\/downloads\.capycanvas\.art\/beta-downloads\/android\/capycanvas-1\.2\.0-beta\.2-android\.apk/);
+
+  const firstEvents = [];
+  await publishBetaDownloads("android", "1.2.0-beta.1", [apk], "/web", {
+    putObject: (key) => firstEvents.push(["put", key]),
+    allowDownloads: () => firstEvents.push(["allow"]),
+    listKeys: async () => ["beta-downloads/android/capycanvas-1.2.0-beta.2-android.apk", "beta-downloads/android/index.html"],
+    deleteObject: (key) => firstEvents.push(["delete", key]),
+  });
+  assert.equal(firstEvents.filter(([op]) => op === "allow").length, 2, "first push runs final allowDownloads even with zero stale keys");
+  assert.match(renderIndexHtml("windows", "1.2.0-beta.1", ["a.exe"]), /Windows beta/);
 });

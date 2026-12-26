@@ -12,7 +12,7 @@ import android_apk
 
 
 VERSION = "1.0.9"
-BADGING = """package: name='art.capycanvas.editor' versionCode='1000009' versionName='1.0.9' platformBuildVersionName='17'
+BADGING = """package: name='art.capycanvas.editor' versionCode='10009990' versionName='1.0.9' platformBuildVersionName='17'
 minSdkVersion:'31'
 targetSdkVersion:'37'
 native-code: 'arm64-v8a' 'x86_64'
@@ -115,7 +115,7 @@ class AndroidApkTests(unittest.TestCase):
                     self.verify()
 
     def test_rejects_wrong_version_package_or_device_coverage(self):
-        for badging in (BADGING.replace("1000009", "1000008"), BADGING.replace("1.0.9", "1.0.8"),
+        for badging in (BADGING.replace("10009990", "10008990"), BADGING.replace("1.0.9", "1.0.8"),
                         BADGING.replace("art.capycanvas.editor", "art.capycanvas.dev"),
                         BADGING.replace("minSdkVersion:'31'", "minSdkVersion:'37'"),
                         BADGING + "maxSdkVersion:'36'\n"):
@@ -123,6 +123,10 @@ class AndroidApkTests(unittest.TestCase):
                 self.badging = badging
                 with self.assertRaises(ValueError):
                     self.verify()
+
+    def test_accepts_beta_label_and_beta_version_code(self):
+        self.badging = BADGING.replace("10009990", "10200037").replace("1.0.9", "1.2.0-beta.37")
+        android_apk.verify_apk(self.apk, "1.2.0-beta.37", self.tools)
 
     def test_rejects_split_base_and_config_apks(self):
         for manifest in (MANIFEST + "E: uses-split", MANIFEST + "A: android:isSplitRequired(0x1)=true"):

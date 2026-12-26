@@ -11,18 +11,13 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from build_number import build_number
+
 
 PACKAGE = "art.capycanvas.editor"
 SIGNING_CERTIFICATE = "f48d1c0671a19f2637f43c9140ca61a0c33e82a1792bd6b4e77a774f33521b73"
 PLAY_MARKERS = ("com.pairip", "com.android.vending.CHECK_LICENSE", "com.android.vending.licensing")
 GOOGLE_TYPES = (b"Lcom/google/android/gms/", b"Lcom/google/firebase/")
-
-
-def version_code(version):
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise ValueError(f"Invalid Android version: {version}")
-    major, minor, patch = map(int, version.split("."))
-    return major * 1_000_000 + minor * 1_000 + patch
 
 
 def candidates(metadata):
@@ -45,7 +40,7 @@ def verify_apk(apk, version, build_tools, package=PACKAGE, certificate=SIGNING_C
     for marker in PLAY_MARKERS:
         if marker in manifest:
             raise ValueError(f"APK requires Google Play: {marker}")
-    identity = f"package: name='{package}' versionCode='{version_code(version)}' versionName='{version}'"
+    identity = f"package: name='{package}' versionCode='{build_number(version)}' versionName='{version}'"
     if not badging.startswith(identity + " ") and not badging.startswith(identity + "\n"):
         raise ValueError("APK package or version does not match the release")
     if "minSdkVersion:'31'\n" not in badging or "maxSdkVersion:" in badging:
@@ -87,7 +82,7 @@ def fetch(url, token):
 
 
 def download_apk(version, output, build_tools, token):
-    api = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE}/generatedApks/{version_code(version)}"
+    api = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE}/generatedApks/{build_number(version)}"
     output.parent.mkdir(parents=True, exist_ok=True)
     rejected = {}
     with tempfile.TemporaryDirectory(prefix=".android-apk-", dir=output.parent) as directory:

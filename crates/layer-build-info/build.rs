@@ -1,9 +1,27 @@
 use std::{env, path::PathBuf, process::Command};
 
-fn source_revision() -> String {
+fn beta_version() -> String {
+    println!("cargo:rerun-if-env-changed=CAPY_BETA_VERSION");
+    let Ok(value) = env::var("CAPY_BETA_VERSION") else { return String::new(); };
+    if value.is_empty() { return String::new(); }
+    let package = env!("CARGO_PKG_VERSION");
+    let prefix = format!("{package}-beta.");
+    let valid = value.strip_prefix(&prefix).is_some_and(|number| {
+        !number.is_empty()
+            && !number.starts_with('0')
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.parse::<u16>().is_ok_and(|n| (1..=989).contains(&n))
+    });
+    assert!(valid, "Invalid CAPY_BETA_VERSION {value:?} for package version {package}");
+    value
+}
+
+fn source_revision(beta: &str) -> String {
     println!("cargo:rerun-if-env-changed=CAPY_PUBLIC_RELEASE");
     println!("cargo:rerun-if-env-changed=CAPY_SOURCE_REVISION");
-    if env::var("CAPY_PUBLIC_RELEASE").is_ok_and(|public| public == "true") { return String::new(); }
+    if !beta.is_empty() || env::var("CAPY_PUBLIC_RELEASE").is_ok_and(|public| public == "true") {
+        return String::new();
+    }
     if let Ok(revision) = env::var("CAPY_SOURCE_REVISION") { return revision; }
     let run = |directory: &PathBuf, args: &[&str]| Command::new("git").arg("-C").arg(directory).args(args).output().ok()
         .filter(|output| output.status.success()).map(|output| String::from_utf8(output.stdout).unwrap().trim_end().to_owned());
@@ -25,5 +43,9 @@ fn source_revision() -> String {
 }
 
 fn main() {
-    println!("cargo:rustc-env=CAPY_BUILD_REVISION={}", source_revision());
+    let beta = beta_version();
+    let version = if beta.is_empty() { env!("CARGO_PKG_VERSION") } else { &beta };
+    println!("cargo:rustc-env=CAPY_BUILD_BETA_VERSION={beta}");
+    println!("cargo:rustc-env=CAPY_BUILD_VERSION={version}");
+    println!("cargo:rustc-env=CAPY_BUILD_REVISION={}", source_revision(&beta));
 }

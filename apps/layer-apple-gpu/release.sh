@@ -12,6 +12,7 @@ esac
 CAPY_ACTION=${2:-build}
 [[ $CAPY_ACTION == build || $CAPY_ACTION == export || $CAPY_ACTION == publish ]] || { echo 'Expected build, export or publish' >&2; exit 1; }
 CAPY_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$CAPY_ROOT/Cargo.toml")
+CAPY_LABEL=${CAPY_BETA_VERSION:-$CAPY_VERSION}
 CAPY_OUT="$CAPY_ROOT/dist/apple-$1"
 CAPY_ARCHIVE="$CAPY_OUT/CapyCanvas.xcarchive"
 CAPY_APP_BUNDLE="$CAPY_ARCHIVE/Products/Applications/Capy Canvas.app"
@@ -43,7 +44,7 @@ CAPY_BINARY="${CARGO_TARGET_DIR:-$CAPY_ROOT/target}/$CAPY_RUST_TARGET/release/la
 sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" art.capycanvas.CapyCanvas
 mkdir "$CAPY_ARCHIVE/dSYMs"
 cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/Capy Canvas.app.dSYM"
-python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_VERSION" 2>&1 | tee "$CAPY_OUT/bundle.log"
+python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_LABEL" 2>&1 | tee "$CAPY_OUT/bundle.log"
 node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/licenses" "$CAPY_RUST_TARGET"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then
   CAPY_SIGNING=(--sign -)

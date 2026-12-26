@@ -18,7 +18,14 @@ check(!(capyBench && capyUploadKeystore.isPresent)) { "A bench build is signed w
 val capyVersion = Regex("^version = \"(\\d+)\\.(\\d+)\\.(\\d+)\"$", RegexOption.MULTILINE)
     .find(providers.fileContents(rootProject.layout.projectDirectory.file("../../Cargo.toml")).asText.get())!!
     .groupValues.drop(1).map(String::toInt)
-val capyVersionCode = capyVersion[0] * 1_000_000 + capyVersion[1] * 1_000 + capyVersion[2]
+check(capyVersion[0] in 1..209 && capyVersion[1] in 0..99 && capyVersion[2] in 0..99) {
+    "Version ${capyVersion.joinToString(".")} exceeds build-number bounds"
+}
+val capyDefaultVersionCode = capyVersion[0] * 10_000_000 + capyVersion[1] * 100_000 + capyVersion[2] * 1_000 + 990
+val capyVersionCode = providers.gradleProperty("capyVersionCode").map(String::toInt).getOrElse(capyDefaultVersionCode)
+val capyVersionName = providers.gradleProperty("capyVersionName").getOrElse(capyVersion.joinToString("."))
+val capyBetaVersion = providers.environmentVariable("CAPY_BETA_VERSION").getOrElse("")
+val capyPublicRelease = providers.environmentVariable("CAPY_PUBLIC_RELEASE").getOrElse("")
 val capyLastJetpackVersionCode = 1_001_003
 val capyLaunchers = listOf("zen-looking-up", "zen-facing-forward", "zen-bathing", "zen-sleeping")
 
@@ -39,7 +46,7 @@ android {
         minSdk = capyMinSdk
         targetSdk = 37
         versionCode = capyVersionCode
-        versionName = capyVersion.joinToString(".")
+        versionName = capyVersionName
         ndk.abiFilters.addAll(capyAbis)
     }
     buildTypes {
@@ -75,6 +82,8 @@ androidComponents.onVariants { variant ->
         jniDirectory.set(layout.buildDirectory.dir("rustJniLibs/${variant.name}"))
         workingDir = rootDir.resolve("../..")
         environment("ANDROID_NDK_HOME", "${System.getenv("ANDROID_HOME") ?: System.getProperty("user.home") + "/Android/Sdk"}/ndk/29.0.14206865")
+        environment("CAPY_BETA_VERSION", capyBetaVersion)
+        environment("CAPY_PUBLIC_RELEASE", capyPublicRelease)
         commandLine(listOf("cargo", "ndk") + capyAbis.flatMap { listOf("-t", it) } +
             listOf("--platform", "$capyMinSdk", "-o", jniDirectory.get().asFile.absolutePath,
                 "build", "--locked", "--profile", profile, "-p", "layer-android-gpu") +
@@ -89,6 +98,8 @@ androidComponents.onVariants { variant ->
         inputs.property("profile", profile)
         inputs.property("releaseIdentity", capyReleaseIdentity)
         inputs.property("bench", capyBench)
+        inputs.property("betaVersion", capyBetaVersion)
+        inputs.property("publicRelease", capyPublicRelease)
     }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(rustBuild) { it.jniDirectory }
 }
