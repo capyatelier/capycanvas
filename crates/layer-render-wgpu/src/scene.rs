@@ -2217,6 +2217,9 @@ impl Scene {
     pub(super) fn object_content_bounds(layers:SceneView<'_>,owner:OccurrenceHandle)->DocRect {
         object_spatial::SpatialIndex::default().content(layers,owner).map_or_else(DocRect::default,|content|content.bounds_at(0))
     }
+    pub(super) fn vector_content_bounds(layers: SceneView<'_>, owner: OccurrenceHandle) -> DocRect {
+        vectors::Vectors::bounds(layers, owner)
+    }
     pub(super) fn capture_window(layers: SceneView<'_>, region: PixelRect, extent: [u32; 2]) -> DocRect {
         if matches!(layers.scope(),Some(layer_core::SceneScope::Raw(_) | layer_core::SceneScope::RawObjects(_))) {region.into()}
         else {images::capture_window(layers, region, extent)}

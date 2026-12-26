@@ -198,3 +198,39 @@ fn snapshot_bounds_preserve_clipped_fills_when_the_capture_domain_expands() {
     assert_eq!(document.scene().clipping_base(fill), Some(base));
     assert_eq!(bounds(&document,layer_core::ContentScope::PlacedTarget(group)),expected);
 }
+
+#[test]
+fn snapshot_bounds_measure_vector_layers_with_offsets_strokes_and_groups() {
+    use layer_core::authored::vector::{Fill, ItemId, LiveShape, Paint, PaintEntry, PathItem, Record, ShapeKind, Stroke, Style, VectorObject};
+    let mut document = Document::new(PortableId::random(), 128, 128,
+        layer_core::DocumentNames { paint: "Layer".into(), paper: "Paper".into() });
+    hide_paper(&mut document);
+    let shape = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [20., 30.], size: [20., 16.], rotation: 0. };
+    let color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.3, 0.8, 1.]).unwrap();
+    let style = Style::new(vec![
+        PaintEntry::Fill(Fill { paint: Paint::color(color), unknown: None }),
+        PaintEntry::Stroke(Stroke::new(Paint::color(color), 6.)),
+    ]);
+    let item = PathItem::new(ItemId(1), Arc::new(shape.geometry().unwrap()), Arc::new(style));
+    let (_, edit) = document.create_vector_layer_edit("Vector", VectorObject::from_records(vec![Record::Path(item)]), None, 0).unwrap();
+    document.apply(edit).unwrap();
+    let vec_occ = document.scene().order().iter().copied().find(|&h| document.scene().vector_layer(h).is_some()).unwrap();
+    document.artwork.occurrences.get_mut(vec_occ).unwrap().offset = [-15, 10];
+    let group = add_group(&mut document, vec![vec_occ], 0);
+    document.artwork.occurrences.get_mut(group).unwrap().offset = [5, -4];
+    refresh(&mut document);
+
+    let expected = layer_core::Rect { min: Point { x: -3., y: 25. }, max: Point { x: 24., y: 48. } };
+    let bounds = |doc: &Document, scope| pollster::block_on(gpu().content_bounds(
+        layer_core::ContentBoundsRequest::new(doc, scope), Default::default())).unwrap();
+    assert_eq!(bounds(&document, layer_core::ContentScope::Visible), expected);
+    assert_eq!(bounds(&document, layer_core::ContentScope::PlacedTarget(vec_occ)), expected);
+    assert_eq!(bounds(&document, layer_core::ContentScope::PlacedTarget(group)), expected);
+
+    let vh = document.scene().vector_handle(vec_occ).unwrap();
+    let mut hidden_item = document.artwork.vectors.get(vh).unwrap().paths().next().unwrap().1.clone();
+    hidden_item.hidden = true;
+    *document.artwork.vectors.get_mut(vh).unwrap() = VectorObject::from_records(vec![Record::Path(hidden_item)]);
+    refresh(&mut document);
+    assert!(bounds(&document, layer_core::ContentScope::PlacedTarget(vec_occ)).is_empty());
+}

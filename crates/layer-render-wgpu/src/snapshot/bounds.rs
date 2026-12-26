@@ -89,6 +89,7 @@ impl SnapshotGpu {
                             .outset(watercolor.map_or(0., |style| 2. * style.edge_width.clamp(1.,16.)))
                     },
                     OccurrenceContent::Objects(_) => scene::Scene::object_content_bounds(view,handle).to_rect(),
+                    OccurrenceContent::Vector(_) => scene::Scene::vector_content_bounds(view, handle).to_rect(),
                     OccurrenceContent::Effect(_) if view.effect(handle).is_some_and(|e| e.program.kind == layer_core::EffectKind::Generator) => Rect::from_extent(original_extent), _ => Rect::EMPTY,
                 };
                 if !next.is_empty() { candidates.push(next); }

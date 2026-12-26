@@ -248,6 +248,7 @@ impl DocRect {
         DocRect::from(PixelRect::full(extent)).local(self)
     }
     pub fn to_rect(self) -> layer_core::Rect {
+        if self.is_empty() { return layer_core::Rect::EMPTY; }
         let lower = |value:i64| {let rounded=value as f32;if rounded as i128>i128::from(value) {rounded.next_down()} else {rounded}};
         let upper = |value:i64| {let rounded=value as f32;if (rounded as i128)<i128::from(value) {rounded.next_up()} else {rounded}};
         layer_core::Rect { min: layer_core::Point { x: lower(self.min[0]), y: lower(self.min[1]) }, max: layer_core::Point { x: upper(self.max[0]), y: upper(self.max[1]) } }
