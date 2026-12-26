@@ -1901,7 +1901,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.handled = true;
                     return Ok(reply);
                 }
-                if pressed && !editing && self.state.preferences.capture.is_none() && (self.selection_key(&key)? || self.vector_path_key(&key)?) {
+                if pressed && !editing && self.state.preferences.capture.is_none() && (self.selection_key(&key)? || self.vector_path_key(&key)? || self.match_picture_key(&key)?) {
                     self.refresh_commands();
                     reply.change = reply.change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
                     reply.handled = true;
@@ -3003,6 +3003,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
+        } else if self.rulers.matching.is_some() && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
+            self.state.localization.text(if id == CommandId::ApplyTransform { MessageId::COMMON_DONE } else { MessageId::TOOLBAR_CANCEL })
         } else if self.cropping() && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform) {
             match id {
                 CommandId::ApplyTransform => self.state.localization.text(MessageId::COMMAND_APPLY_CROP),
@@ -3386,9 +3388,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::PlacementOriginalSize => false,
             CommandId::ApplyTransform => {
-                idle && self.operation.active() && !self.region_tools.applying_transform() && !self.content_bounds.baking()
+                idle && ((self.operation.active() && !self.region_tools.applying_transform() && !self.content_bounds.baking()) || self.match_can_done())
             }
-            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy()),
+            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some()),
             CommandId::ResetTransform => idle && self.operation.active(),
             CommandId::TransformFlipHorizontal
             | CommandId::TransformFlipVertical
@@ -3455,7 +3457,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::CloneFlipVertical
             | CommandId::CloneResetOffset => self.clone_command_enabled(id),
             CommandId::Undo => {
-                if self.filter_trial.is_none()
+                if self.rulers.matching.is_some() {
+                    self.canvas_contact_idle() && self.rulers.matching.as_ref().is_some_and(|m| !m.history.is_empty())
+                } else if self.filter_trial.is_none()
                     && let Some(local) = self.local_transform_history(false)
                 {
                     self.canvas_contact_idle() && !matches!(local, transform_steps::LocalStepHistory::Disabled)
@@ -3471,7 +3475,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             CommandId::Redo => {
-                if self.filter_trial.is_none()
+                if self.rulers.matching.is_some() {
+                    false
+                } else if self.filter_trial.is_none()
                     && let Some(local) = self.local_transform_history(true)
                 {
                     self.canvas_contact_idle() && matches!(local, transform_steps::LocalStepHistory::Redo)
@@ -7062,6 +7068,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_tools();
             return Ok((DOCUMENT | BRUSH | COMMANDS, true));
         }
+        if self.rulers.matching.is_some() && matches!(command, CommandId::ApplyTransform | CommandId::CancelTransform) {
+            self.finish_match_picture(command == CommandId::ApplyTransform)?;
+            self.refresh_tools();
+            return Ok((BRUSH | DOCUMENT | COMMANDS, true));
+        }
         if self.objects.placing() && matches!(command, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform) {
             if command == CommandId::ResetTransform { self.reset_object_session()?; }
             else { self.finish_object_placement(command == CommandId::ApplyTransform)?; }
@@ -7604,6 +7615,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::Undo | CommandId::Redo => {
                 let redo = command == CommandId::Redo;
+                if !redo && self.rulers.matching.is_some() {
+                    self.undo_match_edge();
+                    return Ok((BRUSH | DOCUMENT | COMMANDS, true));
+                }
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if !redo && self.undo_ruler_preview() { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if let Some(local) = self.local_transform_history(redo) {

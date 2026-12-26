@@ -2384,6 +2384,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
+        let matching = self.cancel_match_picture();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
         let region = self.region_tools.cancellable();
@@ -2391,7 +2392,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr || shape_drag);
+            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr || matching || shape_drag);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine

@@ -3,9 +3,10 @@ use super::rulers::{AWAY_INSET, AWAY_MARK, AWAY_OPACITY, Grab, HIT_DISTANCE, awa
 use layer_core::{
     Affine, PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveFace, PerspectiveOff, PerspectivePoints,
     PerspectivePreset, PerspectiveTarget, Point, Projective, Rect, Ruler, RulerConstraint,
-    RulerGeometry,
+    RulerGeometry, match_edges_coincide, match_pair,
 };
 use layer_core::authored::PortableId;
+use layer_engine::{PenEvent, PenPhase};
 use layer_render::{CanvasRenderer, CursorSegment};
 use super::ruler_choosing::{RECHOOSE_REST_PX, ReturnToStart};
 
@@ -15,6 +16,69 @@ pub(super) const PERSPECTIVE_CATCH_PX: f32 = 9.;
 pub(super) const PERSPECTIVE_POINT_SLOP: f32 = 4.;
 const BEND_LEG_PX: f32 = 24.;
 const BEND_BAND_PX: f32 = 6.;
+const STATION_UPRIGHT_CLEAR: f32 = 28.;
+const STATION_AWAY_OFFSET: f32 = 14.;
+const MATCH_MIN_EDGE_PX: f32 = 12.;
+const MATCH_COINCIDE_PX: f32 = 8.;
+const MATCH_HANDLE_INSET_PX: f32 = 32.;
+
+fn match_edge_valid(other: Option<[Point; 2]>, cand: [Point; 2], unit: f32) -> bool {
+    cand[0].distance(cand[1]) >= MATCH_MIN_EDGE_PX * unit
+        && !other.is_some_and(|prev| match_edges_coincide(prev, cand, MATCH_COINCIDE_PX * unit))
+}
+
+fn match_handle_pos(edge: [Point; 2], end_index: usize, inset: f32) -> Point {
+    let (a, b) = (edge[end_index], edge[1 - end_index]);
+    let len = a.distance(b);
+    if len <= 1e-6 || inset <= 0. { return a; }
+    let t = (inset.min(len / 3.)) / len;
+    Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+pub(super) fn perspective_point_reach(reach: f32) -> f32 {
+    reach * (PERSPECTIVE_POINT_REACH / HIT_DISTANCE)
+}
+
+#[derive(Clone, Copy)]
+enum MatchDrag {
+    New { start: Point, end: Point },
+    End { edge: usize, end_index: usize, press: Point, current: Point },
+}
+
+#[derive(Clone)]
+pub(super) struct PerspectiveMatch {
+    pub(super) ruler: Ruler,
+    pub(super) target: Option<usize>,
+    pub(super) edges: Vec<[Point; 2]>,
+    pub(super) history: Vec<Vec<[Point; 2]>>,
+    pub(super) active_pair: usize,
+    slots: [Option<usize>; 3],
+    drag: Option<MatchDrag>,
+}
+impl PerspectiveMatch {
+    fn max_edges(&self) -> usize { if self.target.is_some() { 2 } else { 6 } }
+    fn edge_is_finished(&self, index: usize) -> bool {
+        index < (self.edges.len() / 2) * 2
+    }
+    fn draft_edges(&self, unit: f32) -> Option<Vec<[Point; 2]>> {
+        match self.drag? {
+            MatchDrag::New { start, end } => {
+                let cand = [start, end];
+                match_edge_valid(self.edges.last().copied(), cand, unit).then(|| {
+                    let mut next = self.edges.clone();
+                    next.push(cand);
+                    next
+                })
+            }
+            MatchDrag::End { edge, end_index, press, current } => {
+                let mut next = self.edges.clone();
+                let orig = next[edge][end_index];
+                next[edge][end_index] = Point { x: orig.x + (current.x - press.x), y: orig.y + (current.y - press.y) };
+                match_edge_valid(next.get(edge ^ 1).copied(), next[edge], unit).then_some(next)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 enum FaceBend {
@@ -38,9 +102,31 @@ pub(super) struct ShapeDrag {
     back: ReturnToStart,
 }
 
+pub(super) struct StationMark {
+    pub(super) ruler: Ruler,
+    pub(super) at: Point,
+    pub(super) away: Option<[[Point; 2]; 2]>,
+}
+
+fn away_mark_on_ray(from: Point, to: Point, view: Rect, covers: &[Bounds]) -> Option<(Point, [[Point; 2]; 2])> {
+    let mut ray = RulerConstraint::single(from, None);
+    ray.resolve(to);
+    let [a, b] = ray.clipped(view)?;
+    let (span, len) = (a.distance(b), to.distance(from));
+    if len <= 1e-6 { return None; }
+    let dir = Point { x: (to.x - from.x) / len, y: (to.y - from.y) / len };
+    let tip_at = |d: f32| Point { x: b.x - dir.x * d, y: b.y - dir.y * d };
+    let mut back = AWAY_INSET.min(span);
+    while back < span && covers.iter().any(|c| c.distance_to([tip_at(back).x, tip_at(back).y]) < AWAY_INSET) {
+        back = (back + AWAY_MARK).min(span);
+    }
+    let tip = tip_at(back);
+    Some((tip, away_chevron(tip, dir)))
+}
+
 pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
     let targets = perspective.targets();
-    let point_reach = if handles_only { reach } else { reach * (PERSPECTIVE_POINT_REACH / HIT_DISTANCE) };
+    let point_reach = if handles_only { reach } else { perspective_point_reach(reach) };
     let point = perspective.settable().iter().copied().filter_map(|slot| match targets[slot] {
         PerspectiveTarget::Point(pt) => (pt.distance(p) <= point_reach).then_some((pt, Grab::PerspectivePoint(slot))),
         _ => None,
@@ -97,10 +183,15 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn perspective_menu(&self) -> Vec<Vec<ContextMenuItem>> {
         let Some(guide) = self.selected_ruler().and_then(|r| r.geometry.perspective()) else { return Vec::new() };
         let active = guide.active_preset();
-        vec![[PerspectivePreset::OnePoint, PerspectivePreset::TwoPoint, PerspectivePreset::ThreePoint, PerspectivePreset::Isometric]
+        let presets = [PerspectivePreset::OnePoint, PerspectivePreset::TwoPoint, PerspectivePreset::ThreePoint, PerspectivePreset::Isometric]
             .into_iter()
             .map(|preset| ContextMenuItem::command(self.perspective_label(preset).as_ref(), UiAction::Ruler { action: RulerAction::PerspectivePreset { preset } }).radio(active == preset))
-            .collect()]
+            .collect();
+        let match_item = ContextMenuItem::command(
+            self.localization().text(MessageId::TOOL_PERSPECTIVE_MATCH_PICTURE).as_ref(),
+            UiAction::Ruler { action: RulerAction::StartMatchPicture },
+        );
+        vec![presets, vec![match_item]]
     }
     fn perspective_direction_labels(&self, p: Perspective) -> [std::sync::Arc<str>; 3] {
         let l = self.localization();
@@ -326,40 +417,275 @@ impl<B: CanvasRenderer> UiSession<B> {
             let PerspectiveTarget::Point(pt) = targets[slot] else { return None };
             let at = to_pt(pt);
             if (view.min.x..=view.max.x).contains(&at.x) && (view.min.y..=view.max.y).contains(&at.y) { return None; }
-            if slot < 2 {
-                let mut ray = RulerConstraint::single(o, None);
-                ray.resolve(at);
-                if let Some([a, b]) = ray.clipped(view) {
-                    let (span, len) = (a.distance(b), at.distance(o));
-                    let dir = Point { x: (at.x - o.x) / len, y: (at.y - o.y) / len };
-                    let tip_at = |d: f32| Point { x: b.x - dir.x * d, y: b.y - dir.y * d };
-                    let mut back = AWAY_INSET.min(span);
-                    while back < span && covers.iter().any(|c| c.distance_to([tip_at(back).x, tip_at(back).y]) < AWAY_INSET) {
-                        back = (back + AWAY_MARK).min(span);
-                    }
-                    let tip = tip_at(back);
-                    return Some((slot, tip, away_chevron(tip, dir)));
-                }
+            if slot < 2 && let Some((tip, away)) = away_mark_on_ray(o, at, view, &covers) {
+                return Some((slot, tip, away));
             }
             let away = away_mark(&[[at; 2]], view, || covers.clone())?;
             Some((slot, away[0][1], away))
         }).collect()
     }
-    pub(super) fn perspective_away_hit(&self, p: Point) -> Option<(Ruler, usize)> {
+    pub(super) fn station_mark(&self) -> Option<StationMark> {
+        if self.rulers.matching.is_some()
+            || !self.rulers.station_point
+            || !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. })
+        {
+            return None;
+        }
+        let ruler = self.selected_ruler()?;
+        let guide = ruler.geometry.perspective()?;
+        let page_w = self.page_size().x;
+        let (cam, sp) = (guide.camera(page_w)?, guide.station_point(page_w)?);
+        let (view, map) = (self.logical_work_area(), self.document_to_logical());
+        let to_pt = |pt: Point| { let [x, y] = map(pt); Point { x, y } };
+        let at = to_pt(sp);
+        if (view.min.x..=view.max.x).contains(&at.x) && (view.min.y..=view.max.y).contains(&at.y) {
+            return Some(StationMark { ruler, at: sp, away: None });
+        }
+        let (from, mut covers) = (to_pt(guide.place.map(Point { x: cam.center.x, y: 0. })), self.canvas_covers());
+        if let Some((_, up_tip, _)) = self.perspective_away_marks(guide).into_iter().find(|(slot, _, _)| *slot == 2) {
+            let half = (STATION_UPRIGHT_CLEAR - AWAY_INSET).max(0.);
+            covers.push(Bounds { x: up_tip.x - half, y: up_tip.y - half, width: 2. * half, height: 2. * half });
+        }
+        let (tip, away) = away_mark_on_ray(from, at, view, &covers)
+            .or_else(|| away_mark(&[[at; 2]], view, || covers).map(|away| (away[0][1], away)))?;
+        let mid = Point { x: (away[0][0].x + away[1][0].x) * 0.5, y: (away[0][0].y + away[1][0].y) * 0.5 };
+        let dir = Point { x: (tip.x - mid.x) / AWAY_MARK, y: (tip.y - mid.y) / AWAY_MARK };
+        let cross = Point { x: tip.x - dir.x * STATION_AWAY_OFFSET, y: tip.y - dir.y * STATION_AWAY_OFFSET };
+        let dpi = self.surface_scale();
+        let at_doc = self.state.camera.input_transform().map(Point { x: cross.x * dpi, y: cross.y * dpi });
+        Some(StationMark { ruler, at: at_doc, away: Some(away) })
+    }
+    pub(super) fn perspective_away_hit(&self, p: Point) -> Option<(Ruler, usize, f32)> {
         let selected = self.selected_ruler()?;
         let [lx, ly] = self.document_to_logical()(p);
+        let at = Point { x: lx, y: ly };
         self.perspective_away_marks(selected.geometry.perspective()?)
             .into_iter()
-            .find(|(_, tip, _)| tip.distance(Point { x: lx, y: ly }) <= PERSPECTIVE_POINT_REACH)
-            .map(|(slot, _, _)| (selected, slot))
+            .filter_map(|(slot, tip, _)| {
+                let dist = tip.distance(at);
+                (dist <= PERSPECTIVE_POINT_REACH).then_some((selected, slot, dist))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
     }
     pub(super) fn picked_perspective_slot(&self, ruler: &Ruler, p: Perspective) -> Option<usize> {
+        if let Some(m) = &self.rulers.matching {
+            return (m.ruler.id == ruler.id).then(|| self.match_active_slot()).flatten();
+        }
         (self.guide_bar_tool() && self.rulers.selected == Some(ruler.id)).then(|| {
             self.rulers.drag.as_ref().and_then(|d| match d.part {
                 Grab::PerspectivePoint(slot) | Grab::PerspectiveEdge { dir: Some(slot), .. } => Some(slot),
                 _ => None,
             }).or_else(|| self.active_edge_target(p))
         }).flatten()
+    }
+    pub(super) fn start_match_picture(&mut self) -> Result<(), String> {
+        let ruler = self.selected_ruler().ok_or("Select a guide first")?;
+        let guide = ruler.geometry.perspective().ok_or("Select a guide first")?;
+        let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
+        let target = self.active_edge_target(guide);
+        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
+            self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } })?;
+            self.select_ruler(saved);
+        }
+        self.rulers.drag = None;
+        self.rulers.preview = None;
+        self.rulers.matching = Some(PerspectiveMatch {
+            ruler: saved, target, edges: Vec::new(), history: Vec::new(), active_pair: 0, slots: [None; 3], drag: None,
+        });
+        Ok(())
+    }
+    pub(super) fn match_can_done(&self) -> bool {
+        self.rulers.matching.as_ref().is_some_and(|m| m.drag.is_none() && m.edges.len().is_multiple_of(2))
+            && self.rulers.preview.is_some()
+    }
+    fn match_active_slot(&self) -> Option<usize> {
+        let m = self.rulers.matching.as_ref()?;
+        m.slots[m.active_pair.min(2)].or(m.target).or_else(|| (m.active_pair == 2).then_some(2))
+    }
+    fn sync_match_preview(&mut self) {
+        let (page, unit) = (self.page_size(), self.ruler_unit());
+        let Some(m) = self.rulers.matching.as_ref() else { return };
+        let edges = m.draft_edges(unit).unwrap_or_else(|| m.edges.clone());
+        let pairs: Vec<_> = edges.as_chunks::<2>().0.iter().filter_map(|pair| match_pair(pair[0], pair[1], page.x)).collect();
+        let single = m.target.and_then(|slot| m.ruler.geometry.perspective().map(|base| (base, slot)));
+        let solved = Perspective::from_matched(&pairs, page, single);
+        let ruler = m.ruler;
+        self.rulers.preview = solved.map(|(g, _)| Ruler { geometry: RulerGeometry::Perspective(g), ..ruler });
+        if let Some(m) = self.rulers.matching.as_mut() {
+            m.slots = solved.map_or([None; 3], |(_, slots)| slots);
+        }
+    }
+    pub(super) fn finish_match_picture(&mut self, apply: bool) -> Result<bool, String> {
+        if !apply { return Ok(self.cancel_match_picture()); }
+        if !self.match_can_done() {
+            return Err("Draw a pair of edges for a vanishing point first".into());
+        }
+        let Some(updated) = self.rulers.preview.take() else { return Ok(false) };
+        self.rulers.matching = None;
+        self.put_ruler(updated)?;
+        self.select_ruler(updated);
+        self.refresh_tools();
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+    pub(super) fn cancel_match_picture(&mut self) -> bool {
+        if self.rulers.matching.take().is_none() { return false; }
+        self.rulers.preview = None;
+        self.layer_interaction.changed = true;
+        true
+    }
+    pub(super) fn undo_match_edge(&mut self) -> bool {
+        let Some(m) = self.rulers.matching.as_mut() else { return false };
+        let Some(prev) = m.history.pop() else { return false };
+        m.edges = prev;
+        m.drag = None;
+        m.active_pair = m.edges.len().saturating_sub(1) / 2;
+        self.sync_match_preview();
+        self.refresh_tools();
+        self.layer_interaction.changed = true;
+        true
+    }
+    pub(super) fn match_picture_key(&mut self, key: &str) -> Result<bool, String> {
+        if self.rulers.matching.is_none() { return Ok(false); }
+        match key {
+            "enter" => if self.match_can_done() { self.finish_match_picture(true)?; },
+            "escape" => { self.finish_match_picture(false)?; self.refresh_tools(); }
+            "backspace" => { self.undo_match_edge(); }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    pub(super) fn match_caption(&self) -> Option<(MessageId, Option<std::sync::Arc<str>>)> {
+        let m = self.rulers.matching.as_ref()?;
+        if let Some(slot) = m.target {
+            let base = m.ruler.geometry.perspective()?;
+            let names = self.perspective_direction_labels(base);
+            let pos = base.display_slots().iter().position(|&s| s == slot)?;
+            return Some(match m.edges.len() {
+                0 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST, Some(names[pos].clone())),
+                1 => (MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_SECOND, Some(names[pos].clone())),
+                _ => (MessageId::TOOL_PERSPECTIVE_MATCH_DONE, None),
+            });
+        }
+        Some((match m.edges.len() {
+            0 => MessageId::TOOL_PERSPECTIVE_MATCH_FIRST,
+            1 | 3 | 5 => MessageId::TOOL_PERSPECTIVE_MATCH_SECOND,
+            2 => MessageId::TOOL_PERSPECTIVE_MATCH_OTHER_SIDE,
+            4 => MessageId::TOOL_PERSPECTIVE_MATCH_UPRIGHTS,
+            _ => MessageId::TOOL_PERSPECTIVE_MATCH_DONE,
+        }, None))
+    }
+    pub(super) fn match_hit_points(&self) -> Vec<Point> {
+        let Some(m) = &self.rulers.matching else { return Vec::new() };
+        let inset = MATCH_HANDLE_INSET_PX * self.ruler_unit();
+        let mut out = Vec::with_capacity(m.edges.len() * 4);
+        for (i, &edge) in m.edges.iter().enumerate() {
+            out.extend(edge);
+            if m.edge_is_finished(i) {
+                out.push(match_handle_pos(edge, 0, inset));
+                out.push(match_handle_pos(edge, 1, inset));
+            }
+        }
+        out
+    }
+    pub(super) fn match_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
+        let (unit, reach) = (self.ruler_unit(), perspective_point_reach(self.ruler_reach()));
+        let inset = MATCH_HANDLE_INSET_PX * unit;
+        let Some(m) = self.rulers.matching.as_mut() else { return Ok(()) };
+        let can_draw_more = m.edges.len() < m.max_edges();
+        match event.phase {
+            PenPhase::Down => {
+                let mut best: Option<(f32, usize, usize, MatchDrag)> = None;
+                let mut consider = |at: Point, prio: usize, pair: usize, drag: MatchDrag| {
+                    let dist = at.distance(p);
+                    if dist <= reach && best.is_none_or(|(bd, bp, ..)| dist.total_cmp(&bd).then(prio.cmp(&bp)).is_lt()) {
+                        best = Some((dist, prio, pair, drag));
+                    }
+                };
+                for (i, &edge) in m.edges.iter().enumerate() {
+                    let finished = m.edge_is_finished(i);
+                    for end_index in 0..2 {
+                        let tip = edge[end_index];
+                        let square = if finished { match_handle_pos(edge, end_index, inset) } else { tip };
+                        let sq_prio = if !finished { usize::from(i / 2 != m.active_pair) } else { 3 + usize::from(i / 2 != m.active_pair) };
+                        let end_drag = MatchDrag::End { edge: i, end_index, press: p, current: p };
+                        consider(square, sq_prio, i / 2, end_drag);
+                        if finished {
+                            if can_draw_more {
+                                consider(tip, 2, m.edges.len() / 2, MatchDrag::New { start: tip, end: p });
+                            } else {
+                                consider(tip, usize::from(i / 2 != m.active_pair), i / 2, end_drag);
+                            }
+                        }
+                    }
+                }
+                if let Some((_, _, pair, drag)) = best {
+                    m.active_pair = pair;
+                    m.drag = Some(drag);
+                } else if can_draw_more {
+                    m.active_pair = m.edges.len() / 2;
+                    m.drag = Some(MatchDrag::New { start: p, end: p });
+                }
+            }
+            PenPhase::Move => match &mut m.drag {
+                Some(MatchDrag::New { end, .. }) => *end = p,
+                Some(MatchDrag::End { current, .. }) => *current = p,
+                None => return Ok(()),
+            },
+            PenPhase::Up => {
+                match &mut m.drag {
+                    Some(MatchDrag::New { end, .. }) => *end = p,
+                    Some(MatchDrag::End { current, .. }) => *current = p,
+                    None => {}
+                }
+                let was_new = matches!(m.drag, Some(MatchDrag::New { .. }));
+                if let Some(next) = m.draft_edges(unit) && next != m.edges {
+                    m.history.push(std::mem::replace(&mut m.edges, next));
+                }
+                m.drag = None;
+                if was_new { m.active_pair = m.edges.len().saturating_sub(1) / 2; }
+            }
+            PenPhase::Cancel => {
+                let was_new = matches!(m.drag.take(), Some(MatchDrag::New { .. }));
+                if was_new { m.active_pair = m.edges.len().saturating_sub(1) / 2; }
+            }
+            PenPhase::Hover => return Ok(()),
+        }
+        self.sync_match_preview();
+        self.layer_interaction.changed = true;
+        if event.phase != PenPhase::Move { self.refresh_tools(); }
+        Ok(())
+    }
+    pub(super) fn append_match_overlay(&self, segments: &mut Vec<CursorSegment>) {
+        let Some(m) = &self.rulers.matching else { return };
+        let (map, look, half, inset) = (
+            self.document_to_logical(),
+            self.state.settings.guide_look,
+            super::operation::HANDLE_HALF_SIZE,
+            MATCH_HANDLE_INSET_PX * self.ruler_unit(),
+        );
+        let mut emit = |edge: [Point; 2], strong: bool, finished: bool| {
+            let alpha = if strong { look.opacity } else { look.opacity * 0.35 };
+            let width = look.thickness * if strong { 1.5 } else { 1. };
+            segments.push(CursorSegment::guide(map(edge[0]), map(edge[1]), look.color.0, alpha, width));
+            for end_index in 0..2 {
+                let pos = if finished { match_handle_pos(edge, end_index, inset) } else { edge[end_index] };
+                let pt = map(pos);
+                if strong {
+                    super::filter_handles::append_square_handle(segments, pt, half, true);
+                } else {
+                    super::rulers::append_guide_handle(segments, pt, false, false);
+                }
+            }
+        };
+        for (i, &orig) in m.edges.iter().enumerate() {
+            let mut edge = orig;
+            if let Some(MatchDrag::End { edge: de, end_index, press, current }) = m.drag && de == i {
+                edge[end_index] = Point { x: orig[end_index].x + (current.x - press.x), y: orig[end_index].y + (current.y - press.y) };
+            }
+            emit(edge, i / 2 == m.active_pair, m.edge_is_finished(i));
+        }
+        if let Some(MatchDrag::New { start, end }) = m.drag { emit([start, end], true, false); }
     }
     pub(super) fn append_perspective_overlay(&self, segments: &mut Vec<CursorSegment>, ruler: &Ruler, p: Perspective, color: HexColor, bounds: Rect, view: Rect) {
         let (map, look, editing) = (self.document_to_logical(), self.state.settings.guide_look, self.guide_bar_tool());
@@ -410,7 +736,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             let PerspectiveTarget::Point(pt) = targets[slot] else { continue };
             let at = map(pt);
             if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
-                if !selected {
+                if !selected || self.rulers.matching.is_some() {
                     super::rulers::append_guide_handle(segments, at, false, false);
                 } else {
                     let is_picked = picked == Some(slot);
@@ -427,6 +753,15 @@ impl<B: CanvasRenderer> UiSession<B> {
                 let active = picked == Some(slot);
                 for [from, to] in away {
                     segments.push(CursorSegment::guide([from.x, from.y], [to.x, to.y], color.0, if active { 1. } else { look.opacity.max(AWAY_OPACITY) }, look.thickness * if active { 1.5 } else { 1. }));
+                }
+            }
+            if let Some(mark) = self.station_mark().filter(|m| m.ruler.id == ruler.id) {
+                super::rulers::append_guide_handle(segments, map(mark.at), true, true);
+                if let Some(away) = mark.away {
+                    let active = self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveStation);
+                    for [from, to] in away {
+                        segments.push(CursorSegment::guide([from.x, from.y], [to.x, to.y], color.0, if active { 1. } else { look.opacity.max(AWAY_OPACITY) }, look.thickness * if active { 1.5 } else { 1. }));
+                    }
                 }
             }
         }

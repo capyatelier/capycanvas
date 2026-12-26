@@ -208,6 +208,14 @@ impl CanvasBarEditorGroup {
         })
     }
 
+    pub fn title<'a>(self, setting_labels: impl IntoIterator<Item = &'a str>, localizer: &Localizer) -> std::sync::Arc<str> {
+        if self == Self::GuideAngle {
+            let names: Vec<_> = setting_labels.into_iter().collect();
+            if !names.is_empty() { return names.join(", ").into(); }
+        }
+        self.label(localizer)
+    }
+
     pub fn setting_ids(self) -> &'static [&'static str] {
         match self {
             Self::TransformPosition => &["transform_x", "transform_y"],
@@ -217,7 +225,7 @@ impl CanvasBarEditorGroup {
             Self::CropSize => &["crop_width", "crop_height"],
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
-            Self::GuideAngle => &["ruler_angle"],
+            Self::GuideAngle => &["ruler_angle", "ruler_lens", "ruler_turn"],
             Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS, super::rulers::GUIDE_LINES],
         }
     }
@@ -928,6 +936,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn canvas_bar_plan(&self) -> Option<Plan> {
+        if let Some((message, name)) = self.match_caption() {
+            let label = match name {
+                Some(name) => CanvasBarCaption::Editing { message, name },
+                None => CanvasBarCaption::Message(message),
+            };
+            return Some(Plan {
+                kind: CanvasBarKind::Picker,
+                label: Some(label),
+                items: Vec::new(),
+                completion: vec![
+                    PlanItem::Button(CommandId::CancelTransform, MessageId::TOOLBAR_CANCEL),
+                    PlanItem::Button(CommandId::ApplyTransform, MessageId::COMMON_DONE),
+                ],
+                placement: Some(CanvasBarPlacement::BottomEdge),
+            });
+        }
         if self.targeted_curve.is_some() {
             return Some(Plan {kind:CanvasBarKind::Picker,label:Some(CanvasBarCaption::Message(MessageId::RESOURCES_CURVE_TARGETED_PROMPT)),
                 items:Vec::new(),completion:vec![PlanItem::Button(CommandId::Eyedropper,MessageId::COMMON_DONE)],placement:Some(CanvasBarPlacement::BottomEdge)});
@@ -1048,7 +1072,28 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
             CanvasBarKind::Guide => {
                 let centered = self.selected_ruler().is_some_and(|r| r.geometry.center().is_some());
-                let mut sections = vec![[CommandId::PauseRuler].iter().chain(centered.then_some(&CommandId::CenterRuler)).chain([&CommandId::ShowRulers]).map(item).collect()];
+                let ruler_tool = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
+                let station = ruler_tool.then(|| {
+                    self.selected_ruler()
+                        .and_then(|r| r.geometry.perspective())
+                        .filter(|p| !p.is_isometric())
+                        .map(|_| ContextMenuItem {
+                            selected: Some(self.rulers.station_point),
+                            ..ContextMenuItem::command(
+                                self.localization().text(MessageId::TOOL_PERSPECTIVE_STATION_POINT).as_ref(),
+                                UiAction::Ruler { action: RulerAction::ToggleStationPoint },
+                            )
+                        })
+                }).flatten();
+                let mut sections = vec![
+                    [CommandId::PauseRuler]
+                        .iter()
+                        .chain(centered.then_some(&CommandId::CenterRuler))
+                        .chain([&CommandId::ShowRulers])
+                        .map(item)
+                        .chain(station)
+                        .collect(),
+                ];
                 let submenu = |option| match option {
                     ToolOption::Choice { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])),
                     ToolOption::Checklist { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, false, &Some)])),
@@ -1058,7 +1103,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
                     sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
                 }
-                let ruler_tool = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
                 if self.fixed_settings_presented() {
                     let perspective: Vec<_> = [self.perspective_directions(), ruler_tool.then(|| self.perspective_edge_sets()).flatten()].into_iter().flatten().filter_map(submenu).collect();
                     if !perspective.is_empty() { sections.push(perspective); }
@@ -1128,8 +1172,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|g| g.offered_in(&self.state))
             .filter_map(|group| {
                 let source = offers.and_then(|o| o.open_bar_editor_ref(context, group))?;
+                let label = group.title(
+                    self.state.tool_settings.iter().filter(|s| group.setting_ids().contains(&s.id)).map(|s| s.label.as_ref()),
+                    self.localization(),
+                );
                 Some(ContextMenuItem::command(
-                    group.label(self.localization()).as_ref(),
+                    label.as_ref(),
                     ControlInput::open_editor(source),
                 ))
             })
@@ -1420,6 +1468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.cropping()
             || self.content_bounds.baking()
             || self.targeted_curve.is_some()
+            || self.rulers.matching.is_some()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths));
         let language = self.localization().language();
@@ -1553,6 +1602,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.cropping()
             || self.content_bounds.baking()
             || self.targeted_curve.is_some()
+            || self.rulers.matching.is_some()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| {
                 matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths)
@@ -2218,7 +2268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn canvas_bar_menu(&self, context: CanvasBarContext, shown: usize) -> Option<ContextMenu> {
-        if context.kind.is_settings() {
+        if context.kind.is_settings() || context.kind == CanvasBarKind::Picker {
             return None;
         }
         let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;

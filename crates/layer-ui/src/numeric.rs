@@ -190,6 +190,8 @@ pub struct NumericControl {
     /// Increment a drag without Shift lands on when typed values keep finer precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub_snap: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unset: bool,
 }
 impl NumericControl {
     pub fn same_rules(&self, other: &Self) -> bool {
@@ -221,6 +223,7 @@ impl NumericControl {
             default_value: None,
             endpoint_labels: None,
             scrub_snap: None,
+            unset: false,
         }
     }
     pub fn degrees(min: f64, max: f64) -> Self {
@@ -450,7 +453,11 @@ impl NumericControl {
         let slider = matches!(operation, NumericOperation::Position { .. });
         let fine_scrub = matches!(operation, NumericOperation::Scrub { fine: true, .. });
         let coarse_scrub = matches!(operation, NumericOperation::Scrub { fine: false, .. });
-        let same_position = (self.min..=self.max).contains(&value)
+        if self.unset && formatting {
+            return Ok(NumericValue { value, text: "–".into(), edit: String::new(), fill: 0.0 });
+        }
+        let same_position = !self.unset
+            && (self.min..=self.max).contains(&value)
             && matches!(&operation, NumericOperation::Position { position } if self.position_matches_value(*position, value));
         let unmoved_scrub = matches!(&operation, NumericOperation::Scrub { pixels, .. } if *pixels == 0.);
         let mut resolved = match operation {
@@ -514,6 +521,7 @@ impl NumericControl {
     }
     /// Short toolbar readout with at most one fractional digit.
     pub fn compact_text(&self, value: f64) -> String {
+        if self.unset { return "–".into(); }
         let text = self.compact_value(value);
         if self.unit.is_empty() {
             text
@@ -525,25 +533,27 @@ impl NumericControl {
     /// below a digit/precision boundary, endpoint words, and units. Hosts measure
     /// these with their native font to reserve a stable input footprint.
     pub fn width_samples(&self, compact: bool) -> Vec<String> {
-        let mut values = vec![self.min, self.max];
-        if self.display_digits() > 0 {
+        let unmasked;
+        let base = if self.unset { unmasked = Self { unset: false, ..self.clone() }; &unmasked } else { self };
+        let mut values = vec![base.min, base.max];
+        if base.display_digits() > 0 {
             values.extend([
-                ((self.max * self.scale).ceil() - 0.1) / self.scale,
-                ((self.min * self.scale).floor() + 0.1) / self.scale,
-                99.9 / self.scale,
-                -99.9 / self.scale,
+                ((base.max * base.scale).ceil() - 0.1) / base.scale,
+                ((base.min * base.scale).floor() + 0.1) / base.scale,
+                99.9 / base.scale,
+                -99.9 / base.scale,
             ]);
-            if self.slider_snap == NumericSliderSnap::Pixels {
-                values.push((FRACTIONAL_PIXEL_LIMIT - 0.1) / self.scale);
+            if base.slider_snap == NumericSliderSnap::Pixels {
+                values.push((FRACTIONAL_PIXEL_LIMIT - 0.1) / base.scale);
             }
         }
         values
             .into_iter()
-            .filter(|v| *v >= self.min && *v <= self.max)
-            .filter_map(|v| self.resolve(v, NumericOperation::Format).ok())
+            .filter(|v| *v >= base.min && *v <= base.max)
+            .filter_map(|v| base.resolve(v, NumericOperation::Format).ok())
             .map(|v| {
                 if compact {
-                    self.compact_text(v.value)
+                    base.compact_text(v.value)
                 } else {
                     v.text
                 }
@@ -552,6 +562,7 @@ impl NumericControl {
     }
     /// Value only, for hosts that present the unit separately.
     pub fn compact_value(&self, value: f64) -> String {
+        if self.unset { return "–".into(); }
         let shown = value * self.scale;
         let digits = self.display_digits().min(1);
         let text = format!("{:.*}", digits as usize, shown);
@@ -1109,6 +1120,28 @@ mod input_tests {
         assert!(size.validate(10_000.0, MessageId::TOOL_SETTING_SIZE).is_ok());
         assert!(size.validate(10_000.1, MessageId::TOOL_SETTING_SIZE).is_err());
         assert!(size.validate(0.4, MessageId::TOOL_SETTING_SIZE).is_err());
+    }
+
+    #[test]
+    fn unset_numeric_control_displays_dash_but_resolves_edits_and_keeps_width_and_rules() {
+        let base = NumericControl {
+            kind: NumericKind::Slider,
+            mapping: NumericMapping::Log,
+            soft_min: 14.,
+            soft_max: 200.,
+            ..NumericControl::number(10., 500., 1., 0).unit("mm")
+        };
+        let unset = NumericControl { unset: true, ..base.clone() };
+        assert!(unset.same_rules(&base));
+        let formatted = unset.resolve(50., NumericOperation::Format).unwrap();
+        assert_eq!((formatted.text.as_str(), formatted.edit.as_str(), formatted.fill), ("–", "", 0.));
+        assert_eq!((unset.compact_text(50.).as_str(), unset.compact_value(50.).as_str()), ("–", "–"));
+        assert!(unset.width_samples(false).iter().any(|s| s == "500 mm"));
+        let seed_pos = base.resolve(50., NumericOperation::Format).unwrap().fill;
+        let placed = unset.resolve(50., NumericOperation::Position { position: seed_pos }).unwrap();
+        assert_eq!((placed.value, placed.text.as_str()), (50., "50 mm"));
+        let typed = unset.resolve(50., NumericOperation::Expression { text: "35".into() }).unwrap();
+        assert_eq!((typed.value, typed.text.as_str()), (35., "35 mm"));
     }
 
     #[test]

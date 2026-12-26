@@ -377,7 +377,13 @@ impl ToolSettingsPanel {
         let m = ctx.theme.metrics;
         let (width, content_width) = layer_ui_kit::components::number_row::PanelPopover::titled_width(vp);
         let list = ToolSettingsList::new(&rows, content_width, &m);
-        let title = group.label(&ctx.snapshot.settings.localization);
+        let title = group.title(
+            rows.iter().filter_map(|row| match row {
+                layer_ui::ToolPanelRow::Number(n) => Some(n.setting.label.as_ref()),
+                _ => None,
+            }),
+            &ctx.snapshot.settings.localization,
+        );
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
         );

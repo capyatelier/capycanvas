@@ -1148,8 +1148,9 @@ pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localize
     }).collect();
     layer_ui::CanvasBarMeasure {
         context: bar.context, label: canvas_bar_caption_width(theme, bar.label.as_deref()), items: group(&bar.items, lone_slider),
-        completion: group(&bar.completion, false), more: CANVAS_BAR_HEIGHT, height: CANVAS_BAR_HEIGHT,
-        gap: CANVAS_BAR_GAP, padding: 0.0,
+        completion: group(&bar.completion, false),
+        more: if bar.context.kind == layer_ui::CanvasBarKind::Picker { 0.0 } else { CANVAS_BAR_HEIGHT },
+        height: CANVAS_BAR_HEIGHT, gap: CANVAS_BAR_GAP, padding: 0.0,
     }
 }
 
@@ -1581,6 +1582,29 @@ pub fn paint_canvas_bar_levels_plot<T, O>(
     }
 }
 
+pub fn fit_canvas_action_bar<'a>(
+    theme: &CapyTheme,
+    bar_width: f32,
+    caption: Option<&str>,
+    items: &mut [CanvasBarControlSpec<'a>],
+) -> (f32, f32, bool) {
+    let mut natural_w = measure_canvas_action_bar(theme, caption, items)[0];
+    let mut collapsed = false;
+    if caption.is_some_and(|s| !s.is_empty()) && natural_w > bar_width {
+        for item in items.iter_mut() {
+            if !item.icon_only && item.icon.is_some() {
+                item.icon_only = true;
+                collapsed = true;
+            }
+        }
+        if collapsed {
+            natural_w = measure_canvas_action_bar(theme, caption, items)[0];
+        }
+    }
+    let scale = (bar_width / natural_w.max(1.0)).min(1.0);
+    (natural_w, scale, collapsed)
+}
+
 pub fn paint_canvas_action_bar<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1593,10 +1617,15 @@ pub fn paint_canvas_action_bar<T, O>(
         return;
     }
     let (m, c) = (&theme.metrics, &theme.palette);
+    let mut items = items.to_vec();
+    let (natural_w, scale, collapsed) = fit_canvas_action_bar(theme, bar_rect.width, caption, &mut items);
+    let bar_rect = if collapsed && natural_w < bar_rect.width {
+        Rect::new(bar_rect.x + (bar_rect.width - natural_w) * 0.5, bar_rect.y, natural_w, bar_rect.height)
+    } else {
+        bar_rect
+    };
     paint_canvas_bar_surface(ctx, theme, bar_rect);
 
-    let natural_w = measure_canvas_action_bar(theme, caption, items)[0];
-    let scale = (bar_rect.width / natural_w.max(1.0)).min(1.0);
     let mut x = bar_rect.x;
     let mut first = true;
     if let Some(cap) = caption.filter(|s| !s.is_empty()) {
@@ -3039,5 +3068,158 @@ mod tests {
         let theme = CapyTheme::light_default();
         let slot = Rect::new(81.0, 843.0, 212.0, CANVAS_BAR_HEIGHT);
         assert_eq!(canvas_bar_control_rect(slot, &theme), Rect::new(slot.x + 5.0, slot.y + 5.0, slot.width - 10.0, 26.0));
+    }
+
+    #[test]
+    fn match_picture_prompts_fit_whole_in_every_language_at_412_and_360() {
+        use ctk_scene::DrawCmd;
+        use layer_ui::{
+            Bounds, CanvasBarContext, CanvasBarItem, CanvasBarKind, CanvasBarPlacement,
+            CanvasBarView, CommandId, CommandState, Localizer, MessageId, ToolOption, UiLanguage,
+        };
+        let theme = CapyTheme::light_default();
+        let plain = [
+            MessageId::TOOL_PERSPECTIVE_MATCH_FIRST,
+            MessageId::TOOL_PERSPECTIVE_MATCH_SECOND,
+            MessageId::TOOL_PERSPECTIVE_MATCH_OTHER_SIDE,
+            MessageId::TOOL_PERSPECTIVE_MATCH_UPRIGHTS,
+            MessageId::TOOL_PERSPECTIVE_MATCH_DONE,
+        ];
+        let named = [
+            MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST,
+            MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_SECOND,
+        ];
+        let dir_ids = [
+            MessageId::TOOL_PERSPECTIVE_LEFT,
+            MessageId::TOOL_PERSPECTIVE_RIGHT,
+            MessageId::TOOL_PERSPECTIVE_UPRIGHT,
+        ];
+        let button = |id: CommandId, label: std::sync::Arc<str>, icon: Option<&'static str>, accent: bool| {
+            let state = CommandState {
+                id,
+                label: label.clone(),
+                icon,
+                enabled: true,
+                checkable: false,
+                selected: false,
+                disabled_reason: None,
+                shortcut: String::new(),
+                tooltip: String::new(),
+                bindings: Vec::new(),
+            };
+            let mut item = CanvasBarItem::plain(ToolOption::Action { state, checkable: false }, label);
+            item.accent = accent;
+            item.icon = icon;
+            item
+        };
+        let mut cases = Vec::new();
+        for lang in UiLanguage::ALL {
+            let loc = Localizer::shared(lang);
+            let cancel_text = loc.text(MessageId::TOOLBAR_CANCEL);
+            let done_text = loc.text(MessageId::COMMON_DONE);
+            let mut prompts: Vec<String> = plain.iter().map(|&id| loc.text(id).to_string()).collect();
+            for &id in &named {
+                for &dir in &dir_ids {
+                    let dir_name = loc.text(dir);
+                    let mut args = layer_ui::FluentArgs::new();
+                    args.set("name", dir_name.as_ref());
+                    prompts.push(loc.format(id, &args));
+                }
+            }
+            for s in prompts.iter().map(String::as_str).chain([cancel_text.as_ref(), done_text.as_ref()]) {
+                let _ = measure_text_style(s, theme.metrics.typography.label, None, Some(1));
+            }
+            cases.push((lang, loc, cancel_text, done_text, prompts));
+        }
+        with_shared_measurer(|measurer| {
+            measurer.fonts().wait_idle();
+            measurer.sync_fonts();
+        });
+        assert!(
+            measure_text_style("WWWWWWWWWW", theme.metrics.typography.label, None, Some(1))[0]
+                > measure_text_style("iiiiiiiiii", theme.metrics.typography.label, None, Some(1))[0]
+        );
+        let mut failures = Vec::new();
+        for (lang, loc, cancel_text, done_text, prompts) in &cases {
+            for prompt in prompts {
+                let bar = CanvasBarView {
+                    context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Picker },
+                    key: None,
+                    label: Some(prompt.as_str().into()),
+                    items: Vec::new(),
+                    entries: Vec::new(),
+                    completion: vec![
+                        button(CommandId::CancelTransform, cancel_text.clone(), Some("close"), false),
+                        button(CommandId::ApplyTransform, done_text.clone(), Some("check"), true),
+                    ],
+                    resettable: false,
+                    placement: CanvasBarPlacement::BottomEdge,
+                    anchor: None,
+                };
+                let measure = canvas_bar_measure(&bar, &theme, loc);
+                assert_eq!(measure.more, 0.0, "{lang:?} prompt bar has no More slot");
+                let desired_w = measure.label + measure.gap
+                    + measure.completion.iter().map(|w| w + measure.gap).sum::<f32>();
+                for viewport_w in [412.0f32, 360.0] {
+                    let area = Bounds { x: 0.0, y: 0.0, width: viewport_w, height: 800.0 };
+                    let (placed, _) = layer_ui::place_canvas_bar(
+                        area, &[], None, [desired_w, CANVAS_BAR_HEIGHT], CanvasBarPlacement::BottomEdge,
+                    );
+                    let mut specs = canvas_bar_controls(&bar, 0, None);
+                    let (natural_w, scale, collapsed) = fit_canvas_action_bar(&theme, placed.width, bar.label.as_deref(), &mut specs);
+                    if (scale - 1.0).abs() >= 1e-5 || natural_w > placed.width {
+                        failures.push(format!(
+                            "{lang:?} at {viewport_w}px: {prompt:?} overflowed ({natural_w} > {})",
+                            placed.width
+                        ));
+                        continue;
+                    }
+                    let rect = Rect::new(placed.x, 0.0, placed.width, CANVAS_BAR_HEIGHT);
+                    let cmds = capture_cmds([viewport_w, 60.0], |ctx| {
+                        paint_canvas_action_bar(ctx, &theme, rect, bar.label.as_deref(), &canvas_bar_controls(&bar, 0, None), |_, idx, _| (Interaction::NONE, idx as u64));
+                    });
+                    let mut saw_prompt = false;
+                    let mut saw_close_icon = false;
+                    let mut saw_check_icon = false;
+                    let mut saw_cancel_text = false;
+                    let mut saw_done_text = false;
+                    for cmd in &cmds {
+                        match cmd {
+                            DrawCmd::TextRun(run) => {
+                                let real_w = with_shared_measurer(|m| {
+                                    let req = TextMeasureRequest::new(&run.text, run.style()).with_max_lines(Some(1));
+                                    m.measure(req).width
+                                });
+                                if real_w > run.rect.width + 0.5 {
+                                    failures.push(format!(
+                                        "{lang:?} at {viewport_w}px (prompt {prompt:?}): {:?} real font width {real_w:.1} > rect {:.1}",
+                                        run.text, run.rect.width
+                                    ));
+                                }
+                                if run.text.as_ref() == prompt.as_str() { saw_prompt = true; }
+                                if run.text.as_ref() == cancel_text.as_ref() { saw_cancel_text = true; }
+                                if run.text.as_ref() == done_text.as_ref() { saw_done_text = true; }
+                            }
+                            DrawCmd::Icon { icon, .. } => {
+                                if icon.as_ref() == "close" { saw_close_icon = true; }
+                                if icon.as_ref() == "check" { saw_check_icon = true; }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !saw_prompt {
+                        failures.push(format!("{lang:?} at {viewport_w}px: missing prompt {prompt:?}"));
+                    }
+                    if collapsed {
+                        if !saw_close_icon || !saw_check_icon || saw_cancel_text || saw_done_text {
+                            failures.push(format!("{lang:?} at {viewport_w}px: expected icon-only Cancel/Done for {prompt:?}"));
+                        }
+                    } else if !saw_cancel_text || !saw_done_text {
+                        failures.push(format!("{lang:?} at {viewport_w}px: expected text Cancel/Done for {prompt:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "Prompt fit failures ({}):\n{}", failures.len(), failures.join("\n"));
     }
 }

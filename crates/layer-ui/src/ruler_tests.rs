@@ -1481,12 +1481,15 @@ fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_se
     assert_eq!(lines_control.numeric.kind, NumericKind::Slider, "Lines uses slider kind");
     assert_eq!((lines_control.numeric.min, lines_control.numeric.max, lines_control.numeric.step, lines_control.numeric.digits), (0., 24., 1., 0));
     assert_eq!(NumericControl::number(0., 24., 1., 0).kind, NumericKind::Number, "NumericControl::number itself stays unchanged");
-    let menu_labels: Vec<_> = points_menu(&s).sections.concat().into_iter().map(|i| (i.label, i.selected)).collect();
+    let menu = points_menu(&s);
+    assert_eq!(menu.sections.len(), 2, "Match picture sits after a divider");
+    let menu_labels: Vec<_> = menu.sections.concat().into_iter().map(|i| (i.label, i.selected)).collect();
     assert_eq!(menu_labels, vec![
         ("1 point".into(), Some(true)),
         ("2 points".into(), Some(false)),
         ("3 points".into(), Some(false)),
         ("Isometric".into(), Some(false)),
+        ("Match picture".into(), None),
     ]);
 
     let horizon_y = selected_perspective(&s).origin().y;
@@ -2563,4 +2566,547 @@ fn perspective_return_to_start_rest_and_lift_draws_nothing_within_rest_circle() 
         s.frame(650_000_000, 650_000_000).unwrap();
         assert_eq!(s.engine.undo_len(), undo_before + 1);
     }
+}
+
+#[test]
+fn perspective_lens_and_turn_follow_angle_in_tool_panel_and_more_menu() {
+    let mut s = sketch_session();
+    let setting_ids = |s: &UiSession<Recorder>| s.state.tool_settings.iter().map(|c| c.id).collect::<Vec<_>>();
+    let more_labels = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()
+    };
+
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    assert_eq!(setting_ids(&s), vec!["ruler_angle", "ruler_lens", "guide_opacity", "guide_thickness", "guide_lines"]);
+    assert!(CanvasBarEditorGroup::GuideAngle.offered_in(&s.state));
+    let labels_1 = more_labels(&s);
+    assert!(labels_1.iter().any(|l| l == "Angle, Lens"), "1-point joins Angle and Lens: {labels_1:?}");
+    assert!(!labels_1.iter().any(|l| matches!(l.as_str(), "Angle" | "Lens" | "Turn")));
+
+    for preset in [layer_core::PerspectivePreset::TwoPoint, layer_core::PerspectivePreset::ThreePoint] {
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset } }).unwrap();
+        assert_eq!(setting_ids(&s), vec!["ruler_angle", "ruler_lens", "ruler_turn", "guide_opacity", "guide_thickness", "guide_lines"]);
+        let labels = more_labels(&s);
+        assert!(labels.iter().any(|l| l == "Angle, Lens, Turn"), "{preset:?} joins all three sliders: {labels:?}");
+        assert!(!labels.iter().any(|l| matches!(l.as_str(), "Angle" | "Lens" | "Turn" | "Angle, Lens")));
+    }
+
+    let mut open = page_session();
+    setup_perspective(&mut open, layer_core::PerspectivePreset::TwoPoint);
+    let open_more = more_labels(&open);
+    assert!(!open_more.iter().any(|l| l.starts_with("Angle")));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::Isometric } }).unwrap();
+    assert_eq!(setting_ids(&s), vec!["ruler_angle", "guide_opacity", "guide_thickness", "guide_lines"]);
+    let labels_iso = more_labels(&s);
+    assert!(labels_iso.iter().any(|l| l == "Angle"));
+    assert!(!labels_iso.iter().any(|l| l == "Angle, Lens" || l == "Angle, Lens, Turn"));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let mut guide = s.selected_ruler().unwrap();
+    if let layer_core::RulerGeometry::Perspective(p) = &mut guide.geometry {
+        p.points = layer_core::PerspectivePoints::Two { left: Some(60.), right: Some(260.) };
+    }
+    s.put_ruler(guide).unwrap();
+    s.refresh_tools();
+    for id in ["ruler_lens", "ruler_turn"] {
+        let field = s.state.tool_settings.iter().find(|c| c.id == id).unwrap();
+        assert!(field.numeric.unset, "{id} should be unset for non-camera points");
+        assert_eq!(field.numeric.resolve(f64::from(field.value), crate::NumericOperation::Format).unwrap().text, "–");
+    }
+    s.dispatch(UiAction::SetToolSetting { id: "ruler_lens".into(), value: 35. }).unwrap();
+    let lens_field = s.state.tool_settings.iter().find(|c| c.id == "ruler_lens").unwrap();
+    assert!(!lens_field.numeric.unset && (lens_field.value - 35.).abs() < 0.1);
+    assert!(!s.state.tool_settings.iter().find(|c| c.id == "ruler_turn").unwrap().numeric.unset);
+
+    s.put_ruler(guide).unwrap();
+    s.refresh_tools();
+    assert!(s.state.tool_settings.iter().find(|c| c.id == "ruler_turn").unwrap().numeric.unset);
+    s.dispatch(UiAction::SetToolSetting { id: "ruler_turn".into(), value: 30f32.to_radians() }).unwrap();
+    let turn_field = s.state.tool_settings.iter().find(|c| c.id == "ruler_turn").unwrap();
+    assert!(!turn_field.numeric.unset && (turn_field.value - 30f32.to_radians()).abs() < 1e-3);
+}
+
+#[test]
+fn perspective_turn_and_lens_drags_hold_limits_and_undo_in_one_step() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::ThreePoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 0 } }).unwrap();
+    let before = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let lens_before = before.lens_mm(s.page_size()).unwrap();
+    let undo_before = s.engine.undo_len();
+
+    let turn_field = s.state.tool_settings.iter().find(|c| c.id == "ruler_turn").unwrap();
+    assert_eq!((turn_field.numeric.min, turn_field.numeric.soft_min), (0., 0.));
+    assert!((turn_field.numeric.max - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    assert!((turn_field.numeric.soft_max - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    assert!(s.set_ruler_control("ruler_turn", (-5f32).to_radians(), true).is_err());
+    assert!(s.set_ruler_control("ruler_turn", 95f32.to_radians(), true).is_err());
+
+    let preview_turn = |s: &mut UiSession<Recorder>, deg: f32, commit: bool| {
+        s.set_ruler_control("ruler_turn", deg.to_radians(), commit).unwrap();
+    };
+    preview_turn(&mut s, 0., false);
+    let at_zero = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(matches!(at_zero.points, layer_core::PerspectivePoints::Three { left: None, right: Some(_), .. }));
+    assert!((at_zero.lens_mm(s.page_size()).unwrap() - lens_before).abs() < 0.1);
+    assert!(at_zero.off.contains(0) && !at_zero.off.contains(1));
+
+    preview_turn(&mut s, 90., true);
+    let at_ninety = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(matches!(at_ninety.points, layer_core::PerspectivePoints::Three { left: Some(_), right: None, .. }));
+    assert!((at_ninety.lens_mm(s.page_size()).unwrap() - lens_before).abs() < 0.1);
+    assert!(at_ninety.off.contains(0) && !at_ninety.off.contains(1));
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), before);
+
+    let undo_lens = s.engine.undo_len();
+    for (mm, commit) in [(24., false), (70., false), (85., true)] {
+        s.set_ruler_control("ruler_lens", mm, commit).unwrap();
+    }
+    assert!((s.selected_ruler().unwrap().geometry.perspective().unwrap().lens_mm(s.page_size()).unwrap() - 85.).abs() < 0.1);
+    assert_eq!(s.engine.undo_len(), undo_lens + 1);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), before);
+}
+
+#[test]
+fn perspective_station_point_switch_in_view_and_away_arrow_drag_only_change_lens() {
+    let mut s = page_session();
+    let more_items = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat()
+    };
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let bar = s.state.canvas_bar.clone().unwrap();
+    let more_menu = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    let show_section = more_menu.sections.iter().find(|sec| sec.iter().any(|i| i.label == "Show guides")).unwrap();
+    let show_idx = show_section.iter().position(|i| i.label == "Show guides").unwrap();
+    assert_eq!(show_section[show_idx + 1].label, "Station point", "Station point sits under Show guides in the same section");
+    assert_eq!(show_section[show_idx + 1].selected, Some(false));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::Isometric } }).unwrap();
+    assert!(!more_items(&s).iter().any(|i| i.label == "Station point"), "Isometric hides Station point");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let overlay_len = |s: &UiSession<Recorder>| { let mut segs = Vec::new(); s.append_ruler_overlay(&mut segs); segs.len() };
+    let segs_off = overlay_len(&s);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleStationPoint }).unwrap();
+    assert_eq!(more_items(&s).into_iter().find(|i| i.label == "Station point").unwrap().selected, Some(true));
+    assert!(overlay_len(&s) > segs_off, "out-of-view Station point adds chevron arrow");
+
+    let arrow_doc = s.station_mark().expect("out-of-view Station point arrow mark").at;
+    assert!(s.station_mark().unwrap().away.is_some());
+    assert!(s.guide_hits().unwrap().contains(arrow_doc));
+    let before = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let lens_before = before.lens_mm(s.page_size()).unwrap();
+    let turn_before = before.turn_angle(s.page_size().x).unwrap();
+    let undo_before = s.engine.undo_len();
+    guide_drag(&mut s, &[[arrow_doc.x, arrow_doc.y], [arrow_doc.x + 120., arrow_doc.y - 240.]]);
+    let after_arrow = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(after_arrow.lens_mm(s.page_size()).unwrap() < lens_before - 5., "dragging arrow up widens Lens");
+    assert!((after_arrow.turn_angle(s.page_size().x).unwrap() - turn_before).abs() < 1e-3, "arrow drag keeps Turn");
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+
+    s.dispatch(UiAction::SetToolSetting { id: "ruler_lens".into(), value: 12. }).unwrap();
+    let wide = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let sp = wide.station_point(s.page_size().x).unwrap();
+    let in_view = s.station_mark().expect("wide Lens puts Station point in view");
+    assert_eq!(in_view.at, sp);
+    assert!(in_view.away.is_none());
+    let undo_in_view = s.engine.undo_len();
+    guide_drag(&mut s, &[[sp.x, sp.y], [sp.x - 100., sp.y + 80.]]);
+    let after_handle = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(after_handle.lens_mm(s.page_size()).unwrap() > wide.lens_mm(s.page_size()).unwrap() + 2.);
+    assert!((after_handle.turn_angle(s.page_size().x).unwrap() - turn_before).abs() < 1e-3);
+    assert_eq!(s.engine.undo_len(), undo_in_view + 1);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), wide);
+
+    invoke(&mut s, CommandId::Move);
+    assert!(s.station_mark().is_none(), "Move tool hides Station point");
+    assert!(!more_items(&s).iter().any(|i| i.label == "Station point"), "Move tool hides Station point switch");
+    invoke(&mut s, CommandId::Brush);
+    assert!(s.station_mark().is_none(), "Brush tool hides Station point");
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert!(s.station_mark().is_none(), "Shape tool hides Station point");
+}
+
+#[test]
+fn perspective_station_point_out_of_view_clears_third_point_arrow_and_picks_nearer_press() {
+    for (label, platform, viewport) in [
+        ("desktop", Platform::Gtk, [1440u32, 900]),
+        ("phone", Platform::Android, [412, 860]),
+    ] {
+        let mut s = if platform == Platform::Android {
+            phone_session_for(Platform::Android, WorkspacePreset::Painter, viewport)
+        } else {
+            let mut s = session(Platform::Gtk);
+            s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
+            s
+        };
+        if platform == Platform::Android {
+            invoke(&mut s, CommandId::ActualPixels);
+        } else {
+            invoke(&mut s, CommandId::FitCanvas);
+        }
+        setup_perspective(&mut s, layer_core::PerspectivePreset::ThreePoint);
+        s.dispatch(UiAction::Ruler { action: RulerAction::ToggleStationPoint }).unwrap();
+        s.frame(10, 10).unwrap();
+
+        let guide = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+        let (_, up_tip, _) = s.perspective_away_marks(guide).into_iter().find(|(slot, _, _)| *slot == 2)
+            .unwrap_or_else(|| panic!("{label}: expected out-of-view 3rd point arrow"));
+        let mark = s.station_mark().unwrap_or_else(|| panic!("{label}: expected out-of-view station mark"));
+        let away = mark.away.unwrap_or_else(|| panic!("{label}: station point should be out of view"));
+        let station_tip = away[0][1];
+        let map = s.document_to_logical();
+        let [cx, cy] = map(mark.at);
+        let station_cross = Point { x: cx, y: cy };
+        assert!(station_tip.distance(up_tip) >= 28. - 1e-3, "{label}: chevron tip too close ({} px)", station_tip.distance(up_tip));
+        assert!(station_cross.distance(up_tip) >= 28. - 1e-3, "{label}: station cross too close ({} px)", station_cross.distance(up_tip));
+
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        assert!(segs.iter().any(|seg| seg.marker == 5.), "{label}: out-of-view station point draws its cross");
+
+        let dpi = s.surface_scale();
+        let to_doc = |pt: Point| s.state.camera.input_transform().map(Point { x: pt.x * dpi, y: pt.y * dpi });
+        let up_doc = to_doc(up_tip);
+        guide_drag(&mut s, &[[up_doc.x, up_doc.y], [up_doc.x, up_doc.y]]);
+        assert_eq!(s.rulers.edge_target, Some(2), "{label}: pressing 3rd point arrow picks Upright");
+
+        let lens_before = s.selected_ruler().unwrap().geometry.perspective().unwrap().lens_mm(s.page_size()).unwrap();
+        let unit = s.ruler_unit();
+        guide_drag(&mut s, &[[mark.at.x, mark.at.y], [mark.at.x, mark.at.y - 120. * unit]]);
+        let lens_after = s.selected_ruler().unwrap().geometry.perspective().unwrap().lens_mm(s.page_size()).unwrap();
+        assert!(lens_after < lens_before - 2., "{label}: pressing and dragging station mark changes Lens");
+        assert_eq!(s.rulers.edge_target, Some(2), "{label}: station drag did not steal 3rd point toggle");
+    }
+}
+
+#[test]
+fn perspective_match_picture_prompts_pairs_adjust_undo_rejects_and_single_step_commit() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    let original = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let undo_before = s.engine.undo_len();
+    let bar_prompt = |s: &UiSession<Recorder>| s.state.canvas_bar.as_ref().unwrap().label.as_ref().unwrap().to_string();
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    s.frame(10, 10).unwrap();
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    assert_eq!(bar.context.kind, CanvasBarKind::Picker);
+    assert_eq!(bar.placement, CanvasBarPlacement::BottomEdge);
+    assert!(s.canvas_bar_menu(bar.context, bar.items.len()).is_none(), "prompt bar has no ⋮ menu");
+    assert!(s.state.settings_bar.is_none(), "matching hides the ruler settings bar");
+    assert_eq!(bar_prompt(&s), "Draw along an edge");
+    assert!(s.command(CommandId::CancelTransform).enabled);
+    assert!(!s.command(CommandId::ApplyTransform).enabled);
+    assert!(!s.command(CommandId::Undo).enabled);
+    assert_eq!(
+        s.state.tool_settings.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec!["guide_opacity", "guide_thickness", "guide_lines"],
+        "while matching, Tool panel shows only look rows"
+    );
+    assert_eq!(
+        s.state.tool_extra.iter().filter_map(crate::option_setting_id).collect::<Vec<_>>(),
+        vec!["guide-color"]
+    );
+
+    guide_drag(&mut s, &[[200., 400.], [205., 400.]]);
+    assert_eq!(bar_prompt(&s), "Draw along an edge", "very short edge is rejected");
+
+    guide_drag(&mut s, &[[200., 400.], [0., 350.]]);
+    assert_eq!(bar_prompt(&s), "Another edge the same way");
+    assert!(!s.command(CommandId::ApplyTransform).enabled);
+    assert!(s.command(CommandId::Undo).enabled);
+
+    guide_drag(&mut s, &[[140., 385.], [50., 362.5]]);
+    assert_eq!(bar_prompt(&s), "Another edge the same way", "edge drawn over the last is rejected");
+
+    guide_drag(&mut s, &[[200., 200.], [0., 250.]]);
+    assert_eq!(bar_prompt(&s), "Now the other side");
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    let one = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert_eq!(one.active_preset(), layer_core::PerspectivePreset::OnePoint);
+    assert!(one.shown_angle().abs() < 1e-4);
+    let layer_core::PerspectiveTarget::Point(vp1) = one.targets()[0] else { panic!() };
+    assert!(vp1.distance(Point { x: -200., y: 300. }) < 1.);
+
+    let unit = s.ruler_unit();
+    let e0 = s.rulers.matching.as_ref().unwrap().edges[0];
+    let len0 = e0[0].distance(e0[1]);
+    let inset0 = (32. * unit).min(len0 / 3.);
+    let sq0 = Point { x: e0[0].x + (e0[1].x - e0[0].x) * (inset0 / len0), y: e0[0].y + (e0[1].y - e0[0].y) * (inset0 / len0) };
+    guide_drag(&mut s, &[[sq0.x, sq0.y + 12. * unit], [sq0.x, sq0.y + 17. * unit]]);
+    let moved_end = s.rulers.matching.as_ref().unwrap().edges[0][0];
+    assert!(moved_end.distance(Point { x: 200., y: 400. + 5. * unit }) < 1e-3, "grabbing 12 px beside square keeps offset and moves 5 px, got {moved_end:?}");
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.rulers.matching.as_ref().unwrap().edges[0][0].distance(Point { x: 200., y: 400. }) < 1e-3, "Undo takes back the correction drag");
+
+    guide_drag(&mut s, &[[600., 400.], [800., 340.]]);
+    assert_eq!(bar_prompt(&s), "Another edge the same way");
+    assert!(!s.command(CommandId::ApplyTransform).enabled, "Done dimmed with an unfinished pair");
+    s.match_picture_key("enter").unwrap();
+    assert!(s.rulers.matching.is_some(), "Enter refuses unfinished pair");
+    guide_drag(&mut s, &[[600., 160.], [800., 180.]]);
+    assert_eq!(bar_prompt(&s), "Now the uprights");
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    let two_ruler = s.selected_ruler().unwrap();
+    let two = two_ruler.geometry.perspective().unwrap();
+    assert_eq!(two.active_preset(), layer_core::PerspectivePreset::TwoPoint);
+    assert!(two.shown_angle().abs() > 0.01);
+    assert_eq!(s.picked_perspective_slot(&two_ruler, two), Some(1), "second pair is strong");
+    let mut match_segs = Vec::new();
+    s.append_match_overlay(&mut match_segs);
+    let small_marks = match_segs.iter().filter(|seg| seg.marker == 2. && (seg.to[0] - seg.from[0] - 4.).abs() < 1e-3).count();
+    assert_eq!(small_marks, 4, "quiet pair ends use the small unselected guide mark");
+
+    let mut full_segs = Vec::new();
+    s.append_ruler_overlay(&mut full_segs);
+    let map = s.document_to_logical();
+    let vp1_log = map(vp1);
+    assert!(
+        !full_segs.iter().any(|seg| seg.marker == 1. && (seg.from[0]..=seg.to[0]).contains(&vp1_log[0]) && (seg.from[1]..=seg.to[1]).contains(&vp1_log[1])),
+        "computed vanishing point uses small mark, not a draggable square"
+    );
+
+    assert!(s.guide_hits().unwrap().contains(sq0));
+    guide_drag(&mut s, &[[sq0.x, sq0.y], [sq0.x, sq0.y + 40.]]);
+    let adjusted_ruler = s.selected_ruler().unwrap();
+    let adjusted = adjusted_ruler.geometry.perspective().unwrap();
+    assert_eq!(s.picked_perspective_slot(&adjusted_ruler, adjusted), Some(0), "adjusting pair 0 makes pair 0 strong");
+    assert_ne!(adjusted.targets()[0], two.targets()[0]);
+
+    let e0_adj = s.rulers.matching.as_ref().unwrap().edges[0];
+    let len_adj = e0_adj[0].distance(e0_adj[1]);
+    let in_adj = (32. * unit).min(len_adj / 3.);
+    let sq0_adj = Point { x: e0_adj[0].x + (e0_adj[1].x - e0_adj[0].x) * (in_adj / len_adj), y: e0_adj[0].y + (e0_adj[1].y - e0_adj[0].y) * (in_adj / len_adj) };
+    guide_drag(&mut s, &[[sq0_adj.x, sq0_adj.y], [sq0_adj.x + (e0_adj[1].x - e0_adj[0].x), sq0_adj.y + (e0_adj[1].y - e0_adj[0].y)]]);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap().targets()[0], adjusted.targets()[0], "dragging endpoint onto other end snaps back");
+
+    guide_drag(&mut s, &[[300., 100.], [340., 300.]]);
+    assert!(!s.command(CommandId::ApplyTransform).enabled, "5th edge dims Done");
+    guide_drag(&mut s, &[[500., 100.], [460., 300.]]);
+    assert_eq!(bar_prompt(&s), "Adjust the edges");
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap().active_preset(), layer_core::PerspectivePreset::ThreePoint);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(bar_prompt(&s), "Another edge the same way");
+    assert!(!s.command(CommandId::ApplyTransform).enabled);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap().active_preset(), layer_core::PerspectivePreset::TwoPoint);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(bar_prompt(&s), "Now the uprights");
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert!(s.rulers.matching.is_none());
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), adjusted);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), original);
+}
+
+#[test]
+fn perspective_match_picture_corner_draws_square_corrects_across_mouse_finger_three_edges_and_40px() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    let unit = s.ruler_unit();
+    let corner = Point { x: 400., y: 300. };
+
+    guide_drag(&mut s, &[[corner.x, corner.y], [200., 360.]]);
+    guide_drag(&mut s, &[[400., 500.], [200., 460.]]);
+    let c0 = s.rulers.matching.as_ref().unwrap().edges[0][0];
+    assert!(c0.distance(corner) < 1e-3);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 2);
+
+    guide_drag(&mut s, &[[c0.x + 3. * unit, c0.y], [600., 350.]]);
+    let edges_3 = s.rulers.matching.as_ref().unwrap().edges.clone();
+    assert_eq!(edges_3.len(), 3, "pressing near finished corner tip starts next edge");
+    assert_eq!(edges_3[0][0], c0, "old corner end stayed put");
+    assert_eq!(edges_3[2][0], c0, "new edge starts exactly at corner tip");
+
+    guide_drag(&mut s, &[[c0.x, c0.y], [c0.x + 10., c0.y - 10.]]);
+    let edges_corr = s.rulers.matching.as_ref().unwrap().edges.clone();
+    assert_eq!(edges_corr.len(), 3, "pair being drawn keeps square on tip and wins right after drawing");
+    assert_eq!(edges_corr[0][0], c0, "finished pair corner untouched");
+    assert!(edges_corr[2][0].distance(Point { x: c0.x + 10., y: c0.y - 10. }) < 1e-3);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges[2][0], c0);
+
+    guide_drag(&mut s, &[[400., 500.], [600., 450.]]);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 4);
+
+    let touch_drag = |s: &mut UiSession<Recorder>, from: Point, to: Point| -> bool {
+        let (a, b) = (on_surface(s, from), on_surface(s, to));
+        let mut painted = false;
+        for (seq, (phase, pen_phase, pos)) in [
+            (ContactPhase::Down, PenPhase::Down, a),
+            (ContactPhase::Move, PenPhase::Move, b),
+            (ContactPhase::Up, PenPhase::Up, b),
+        ].into_iter().enumerate() {
+            let r = s.input(UiInput::Pointer {
+                id: 9, phase, kind: PointerKind::Touch, button: PointerButton::Primary,
+                position: [pos.x, pos.y], time_ns: (seq as u64 + 1) * 10_000_000,
+            }).unwrap();
+            if r.paint {
+                painted = true;
+                let mut e = event(s, seq as u64 + 1, pen_phase, 1.);
+                e.tool = layer_engine::ToolKind::Finger;
+                e.surface_position = pos;
+                s.pen(e);
+                s.frame(seq as u64 + 1, seq as u64 + 1).unwrap();
+            }
+        }
+        painted
+    };
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    let e0 = s.rulers.matching.as_ref().unwrap().edges[0];
+    let e0_len = e0[0].distance(e0[1]);
+    let e0_sq = Point { x: e0[0].x + (e0[1].x - e0[0].x) * (32. * unit / e0_len), y: e0[0].y + (e0[1].y - e0[0].y) * (32. * unit / e0_len) };
+    assert!(touch_drag(&mut s, e0_sq, Point { x: e0_sq.x, y: e0_sq.y - 15. }));
+    assert!(s.rulers.matching.as_ref().unwrap().edges[0][0].distance(Point { x: c0.x, y: c0.y - 15. }) < 1e-2, "finger on inward square corrects end");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges[0][0], c0);
+
+    assert!(touch_drag(&mut s, c0, Point { x: 410., y: 520. }));
+    let edges_5 = s.rulers.matching.as_ref().unwrap().edges.clone();
+    assert_eq!(edges_5.len(), 5, "finger at shared corner draws 3rd edge from the exact same corner");
+    assert_eq!(edges_5[0][0], c0);
+    assert_eq!(edges_5[2][0], c0);
+    assert_eq!(edges_5[4][0], c0);
+    assert!(!touch_drag(&mut s, Point { x: 600., y: 260. }, Point { x: 590., y: 500. }), "finger off handles does not draw when FingerDrawing::Off");
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    assert!(touch_drag(&mut s, Point { x: 600., y: 260. }, Point { x: 590., y: 500. }));
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 6);
+    for edge_idx in [0usize, 2, 4] {
+        let e = s.rulers.matching.as_ref().unwrap().edges[edge_idx];
+        let len = e[0].distance(e[1]);
+        let sq = Point {
+            x: e[0].x + (e[1].x - e[0].x) * (32. * unit / len),
+            y: e[0].y + (e[1].y - e[0].y) * (32. * unit / len),
+        };
+        guide_drag(&mut s, &[[sq.x, sq.y], [sq.x, sq.y - 14.]]);
+        let after = s.rulers.matching.as_ref().unwrap().edges.clone();
+        assert_eq!(after.len(), 6);
+        assert!(after[edge_idx][0].distance(Point { x: c0.x, y: c0.y - 14. }) < 1e-2, "edge {edge_idx} corrected by its own inset square after all three pairs");
+        for other in [0usize, 2, 4].into_iter().filter(|&o| o != edge_idx) {
+            assert_eq!(after[other][0], c0, "edge {other} untouched when correcting edge {edge_idx}");
+        }
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.rulers.matching.as_ref().unwrap().edges[edge_idx][0], c0);
+    }
+    guide_drag(&mut s, &[[c0.x, c0.y], [c0.x, c0.y - 12.]]);
+    let edges_6 = s.rulers.matching.as_ref().unwrap().edges.clone();
+    assert_eq!(edges_6.len(), 6, "once full, tips correct instead of drawing");
+    assert!(edges_6[4][0].distance(Point { x: c0.x, y: c0.y - 12. }) < 1e-2);
+    invoke(&mut s, CommandId::CancelTransform);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    let short_a = Point { x: 300., y: 300. };
+    let short_b = Point { x: 300. + 40. * unit, y: 300. };
+    guide_drag(&mut s, &[[short_a.x, short_a.y], [short_b.x, short_b.y]]);
+    guide_drag(&mut s, &[[300., 380.], [300. + 40. * unit, 370.]]);
+    let sa0 = s.rulers.matching.as_ref().unwrap().edges[0][0];
+    let sq_40 = Point { x: sa0.x + (40. / 3.) * unit, y: sa0.y };
+    guide_drag(&mut s, &[[sq_40.x, sq_40.y], [sq_40.x, sq_40.y - 12.]]);
+    assert!(s.rulers.matching.as_ref().unwrap().edges[0][0].distance(Point { x: sa0.x, y: sa0.y - 12. }) < 1e-2, "40 px edge inward square at 1/3 corrects its end");
+    invoke(&mut s, CommandId::Undo);
+    guide_drag(&mut s, &[[sa0.x, sa0.y], [sa0.x - 80., sa0.y + 40.]]);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 3, "40 px edge tip draws next edge");
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges[2][0], sa0);
+}
+
+#[test]
+fn perspective_match_picture_parallel_cancel_keys_move_tool_and_edge_sets() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::ThreePoint);
+    let original = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let undo_before = s.engine.undo_len();
+    let bar_prompt = |s: &UiSession<Recorder>| s.state.canvas_bar.as_ref().unwrap().label.as_ref().unwrap().to_string();
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    guide_drag(&mut s, &[[100., 200.], [300., 240.]]);
+    guide_drag(&mut s, &[[100., 300.], [300., 340.]]);
+    assert!(!s.command(CommandId::ApplyTransform).enabled, "parallel pair alone cannot finish");
+    assert_eq!(bar_prompt(&s), "Now the other side");
+
+    guide_drag(&mut s, &[[200., 400.], [0., 350.]]);
+    guide_drag(&mut s, &[[200., 200.], [0., 250.]]);
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    let tilted = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!((tilted.shown_angle() - (40f32).atan2(200.)).abs() < 1e-4);
+    assert_eq!(tilted.active_preset(), layer_core::PerspectivePreset::OnePoint);
+    assert!(matches!(tilted.points, layer_core::PerspectivePoints::Two { .. }), "parallel side stays Two with Turn and Edge sets");
+    assert!(tilted.turn_angle(s.page_size().x).is_some());
+
+    invoke(&mut s, CommandId::CancelTransform);
+    assert!(s.rulers.matching.is_none());
+    assert_eq!(s.engine.undo_len(), undo_before);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), original);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: Some(2) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    assert_eq!(bar_prompt(&s), "Draw an edge for Upright");
+    assert!(!s.command(CommandId::ApplyTransform).enabled);
+    guide_drag(&mut s, &[[520., 100.], [570., 600.]]);
+    assert_eq!(bar_prompt(&s), "Another edge for Upright");
+    guide_drag(&mut s, &[[720., 100.], [670., 600.]]);
+    assert_eq!(bar_prompt(&s), "Adjust the edges");
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    guide_drag(&mut s, &[[100., 100.], [200., 120.]]);
+    assert_eq!(s.rulers.matching.as_ref().unwrap().edges.len(), 2, "single direction stops at one pair");
+    let matched_up = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert_eq!(matched_up.place, original.place);
+    assert_eq!(matched_up.targets()[0], original.targets()[0]);
+    assert_eq!(matched_up.targets()[1], original.targets()[1]);
+    let layer_core::PerspectiveTarget::Point(up_pt) = matched_up.targets()[2] else { panic!() };
+    assert!(up_pt.distance(Point { x: 620., y: 1100. }) < 1.);
+
+    s.match_picture_key("enter").unwrap();
+    assert!(s.rulers.matching.is_none());
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), matched_up);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    guide_drag(&mut s, &[[520., 100.], [570., 600.]]);
+    s.match_picture_key("backspace").unwrap();
+    assert!(s.rulers.matching.as_ref().unwrap().edges.is_empty());
+    invoke(&mut s, CommandId::Brush);
+    assert!(s.rulers.matching.is_none(), "switching tools cancels Match picture");
+    assert_eq!(s.selected_ruler().unwrap().geometry.perspective().unwrap(), matched_up);
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: Some(0) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::OnePoint } }).unwrap();
+    s.rulers.edge_target = Some(0);
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    assert_eq!(bar_prompt(&s), "Draw along an edge", "1-point guide starts plain order even with a leftover edge_target");
+    invoke(&mut s, CommandId::CancelTransform);
+
+    let mut phone = phone_session_for(Platform::Android, WorkspacePreset::Painter, [412, 860]);
+    setup_perspective(&mut phone, layer_core::PerspectivePreset::OnePoint);
+    phone.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    phone.frame(10, 10).unwrap();
+    assert!(phone.state.settings_bar.is_none(), "phone hides ruler settings bar while matching");
+    assert!(phone.canvas_bar_menu(phone.state.canvas_bar.as_ref().unwrap().context, 0).is_none());
+    invoke(&mut phone, CommandId::CancelTransform);
+
+    invoke(&mut s, CommandId::Move);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Perspective });
+    assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Ruler { kind: RulerKind::Perspective });
+    guide_drag(&mut s, &[[200., 400.], [0., 350.]]);
+    guide_drag(&mut s, &[[200., 200.], [0., 250.]]);
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert!(s.rulers.matching.is_none());
 }

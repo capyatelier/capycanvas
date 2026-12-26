@@ -10,6 +10,9 @@ const PERSPECTIVE_SIDE_GAP: f32 = 0.1;
 const PERSPECTIVE_SIDE_LIMIT: f32 = 40.;
 const PERSPECTIVE_UPRIGHT_LIMIT: f32 = 60.;
 const ISO_COS30: f32 = 0.866_025_4;
+const FULL_FRAME_DIAGONAL_MM: f64 = 43.27;
+pub const PERSPECTIVE_LENS_MIN_MM: f32 = 10.;
+pub const PERSPECTIVE_LENS_MAX_MM: f32 = 500.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +167,60 @@ fn clip_ray(origin: Point, d: Point, bounds: Rect) -> Option<[Point; 2]> {
     }
     (range[0] <= range[1]).then(|| range.map(|t| add(origin, d, t)))
 }
+fn horizon_place(through: Point, axis: Point, page: Point) -> Affine {
+    let h = if axis.x < 0. || (axis.x == 0. && axis.y < 0.) { Point { x: -axis.x, y: -axis.y } } else { axis };
+    let v = Point { x: -h.y, y: h.x };
+    let mid = Point { x: page.x * 0.5, y: page.y * 0.5 };
+    let o = add(through, h, dot(sub(mid, through), h));
+    Affine([h.x, h.y, v.x, v.y, o.x, o.y])
+}
+pub fn match_edges_coincide(a: [Point; 2], b: [Point; 2], tol: f32) -> bool {
+    let (Some(da), Some(db)) = (unit(sub(a[1], a[0])), unit(sub(b[1], b[0]))) else { return true };
+    let perp = |o: Point, d: Point, p: Point| cross(sub(p, o), d).abs();
+    perp(a[0], da, b[0]).max(perp(a[0], da, b[1])) <= tol
+        || perp(b[0], db, a[0]).max(perp(b[0], db, a[1])) <= tol
+}
+pub fn match_pair(a: [Point; 2], b: [Point; 2], page_width: f32) -> Option<PerspectiveTarget> {
+    let (d0, d1) = (unit(sub(a[1], a[0]))?, unit(sub(b[1], b[0]))?);
+    let c = cross(d0, d1);
+    let limit = PERSPECTIVE_UPRIGHT_LIMIT * page_width.max(1.);
+    if c.abs() >= 0.0087 {
+        let t = cross(sub(b[0], a[0]), d1) / c;
+        let pt = add(a[0], d0, t);
+        let mid = Point { x: (a[0].x + a[1].x + b[0].x + b[1].x) * 0.25, y: (a[0].y + a[1].y + b[0].y + b[1].y) * 0.25 };
+        if (pt.x * pt.x + pt.y * pt.y).is_finite() && pt.distance(mid) <= limit {
+            return Some(PerspectiveTarget::Point(pt));
+        }
+    }
+    let aligned = if dot(d0, d1) < 0. { Point { x: -d1.x, y: -d1.y } } else { d1 };
+    unit(add(d0, aligned, 1.)).map(PerspectiveTarget::Parallel)
+}
+struct MatchedSides {
+    place: Affine,
+    left: Option<f32>,
+    right: Option<f32>,
+    slots: [usize; 2],
+}
+fn matched_sides(t0: PerspectiveTarget, t1: PerspectiveTarget, page: Point) -> Option<MatchedSides> {
+    match (t0, t1) {
+        (PerspectiveTarget::Point(p0), PerspectiveTarget::Point(p1)) => {
+            let place = horizon_place(p0, unit(sub(p1, p0))?, page);
+            let inv = place.inverse()?;
+            let (x0, x1) = (inv.map(p0).x, inv.map(p1).x);
+            let (left, right, slots) = if x0 <= x1 { (Some(x0), Some(x1), [0, 1]) } else { (Some(x1), Some(x0), [1, 0]) };
+            Some(MatchedSides { place, left, right, slots })
+        }
+        (PerspectiveTarget::Point(pt), PerspectiveTarget::Parallel(u))
+        | (PerspectiveTarget::Parallel(u), PerspectiveTarget::Point(pt)) => {
+            let place = horizon_place(pt, u, page);
+            let x = place.inverse()?.map(pt).x;
+            let (left, right, sp, sr) = if x < 0. { (Some(x), None, 0, 1) } else { (None, Some(x), 1, 0) };
+            let slots = if matches!(t0, PerspectiveTarget::Point(_)) { [sp, sr] } else { [sr, sp] };
+            Some(MatchedSides { place, left, right, slots })
+        }
+        (PerspectiveTarget::Parallel(_), PerspectiveTarget::Parallel(_)) => None,
+    }
+}
 
 impl Perspective {
     pub fn origin(self) -> Point { self.place.map(Point::default()) }
@@ -268,6 +325,188 @@ impl Perspective {
             None => (0., eye),
         };
         Some(PerspectiveCamera { center: Point { x: self.camera_m(), y: v as f32 }, d: d as f32, eye: eye as f32 })
+    }
+    fn guide_diagonal(self, page: Point) -> Option<f64> {
+        let inv = self.place.inverse()?;
+        let (w, h) = (page.x.max(1.), page.y.max(1.));
+        let (a, b) = (linear(inv, Point { x: w, y: h }), linear(inv, Point { x: w, y: -h }));
+        let sq = 0.5 * (f64::from(a.x).powi(2) + f64::from(a.y).powi(2) + f64::from(b.x).powi(2) + f64::from(b.y).powi(2));
+        (sq > 1e-12 && sq.is_finite()).then(|| sq.sqrt())
+    }
+    pub fn lens_mm(self, page: Point) -> Option<f32> {
+        let mm = FULL_FRAME_DIAGONAL_MM * f64::from(self.camera(page.x)?.d) / self.guide_diagonal(page)?;
+        (mm.is_finite() && mm > 0.).then_some(mm as f32)
+    }
+    pub fn with_lens(mut self, mm: f32, page: Point) -> Self {
+        if self.is_isometric() || !(mm.is_finite() && mm > 0.) { return self; }
+        let Some(diag) = self.guide_diagonal(page) else { return self };
+        let d_new = f64::from(mm) * diag / FULL_FRAME_DIAGONAL_MM;
+        if !(d_new > 1e-6 && d_new.is_finite()) { return self; }
+        if let Some(cam) = self.camera(page.x) {
+            let k = d_new / f64::from(cam.d);
+            let (m, v) = (f64::from(cam.center.x), f64::from(cam.center.y));
+            let scale_x = |x: f32| (m + k * (f64::from(x) - m)) as f32;
+            if v != 0. {
+                let shift = linear(self.place, Point { x: 0., y: (v * (1. - k)) as f32 });
+                self = self.transformed(Affine::translation(shift));
+            }
+            match &mut self.points {
+                PerspectivePoints::Two { left, right } | PerspectivePoints::Three { left, right, .. } => {
+                    *left = left.map(scale_x);
+                    *right = right.map(scale_x);
+                }
+                _ => {}
+            }
+            if let PerspectivePoints::Three { upright: Some(up), .. } = &mut self.points {
+                *up = Point { x: scale_x(up.x), y: (k * f64::from(up.y)) as f32 };
+            }
+            if self.points.needs_eye() { self.eye = Some((k * f64::from(cam.eye)) as f32); }
+            return self;
+        }
+        let (m, old_d) = (f64::from(self.camera_m()), self.camera_d().map(f64::from));
+        let place_sides = |left: &mut Option<f32>, right: &mut Option<f32>, eye: &mut Option<f32>, target_d: f64| {
+            if let (Some(l), Some(r)) = (*left, *right) {
+                if let Some(old_d) = old_d {
+                    let s = target_d / old_d;
+                    (*left, *right) = (Some((m + s * (f64::from(l) - m)) as f32), Some((m + s * (f64::from(r) - m)) as f32));
+                } else {
+                    (*left, *right) = (Some((m - target_d) as f32), Some((m + target_d) as f32));
+                }
+                *eye = None;
+            } else {
+                *eye = Some(target_d as f32);
+            }
+        };
+        match &mut self.points {
+            PerspectivePoints::One { .. } => self.eye = Some(d_new as f32),
+            PerspectivePoints::Two { left, right } | PerspectivePoints::Three { left, right, upright: None } => {
+                place_sides(left, right, &mut self.eye, d_new);
+            }
+            PerspectivePoints::Three { left, right, upright: Some(up) } => {
+                let sign = if up.y < 0. { -1. } else { 1. };
+                let v = sign * 0.35 * d_new;
+                let eye = d_new.hypot(v);
+                *up = Point { x: m as f32, y: (eye * eye / v) as f32 };
+                place_sides(left, right, &mut self.eye, eye);
+            }
+            PerspectivePoints::Isometric => {}
+        }
+        self
+    }
+    pub fn turn_angle(self, page_width: f32) -> Option<f32> {
+        let (left, right) = match self.points {
+            PerspectivePoints::Two { left, right } | PerspectivePoints::Three { left, right, .. } => (left, right),
+            _ => return None,
+        };
+        let cam = self.camera(page_width)?;
+        match (left, right) {
+            (None, Some(_)) => Some(0.),
+            (Some(_), None) => Some(FRAC_PI_2),
+            (Some(_), Some(r)) => Some((f64::from(r - cam.center.x) / f64::from(cam.eye)).atan() as f32),
+            (None, None) => None,
+        }
+    }
+    pub fn with_turn(mut self, angle: f32, page_width: f32) -> Self {
+        if !angle.is_finite() || !matches!(self.points, PerspectivePoints::Two { .. } | PerspectivePoints::Three { .. }) {
+            return self;
+        }
+        let cam = self.camera(page_width);
+        let m = f64::from(cam.map_or_else(|| self.camera_m(), |c| c.center.x));
+        let eye = f64::from(cam.map(|c| c.eye).or_else(|| self.camera_d()).or(self.eye).unwrap_or_else(|| Self::default_eye(self.place, page_width)));
+        if !(eye > 1e-6 && eye.is_finite()) { return self; }
+        let (t, half_pi, eps) = (f64::from(angle).clamp(0., std::f64::consts::FRAC_PI_2), std::f64::consts::FRAC_PI_2, 0.05f64.to_radians());
+        let (new_left, new_right) = if t <= eps {
+            (None, Some(m as f32))
+        } else if half_pi - t <= eps {
+            (Some(m as f32), None)
+        } else {
+            let tan = t.tan();
+            (Some((m - eye / tan) as f32), Some((m + eye * tan) as f32))
+        };
+        match &mut self.points {
+            PerspectivePoints::Two { left, right } => (*left, *right) = (new_left, new_right),
+            PerspectivePoints::Three { left, right, upright } => {
+                (*left, *right) = (new_left, new_right);
+                if let Some(up) = upright {
+                    up.x = m as f32;
+                    if f64::from(up.y).abs() <= eye * 1.001 {
+                        up.y = ((if up.y < 0. { -1. } else { 1. }) * eye / 0.35) as f32;
+                    }
+                }
+            }
+            _ => return self,
+        }
+        self.eye = self.points.needs_eye().then_some(eye as f32);
+        self
+    }
+    pub fn station_point(self, page_width: f32) -> Option<Point> {
+        let cam = self.camera(page_width)?;
+        let sign = if cam.center.y < 0. { -1. } else { 1. };
+        Some(self.place.map(Point { x: cam.center.x, y: sign * cam.eye }))
+    }
+    pub fn move_station(self, press: Point, current: Point, page: Point) -> Self {
+        let (Some(cam), Some(inv), Some(old_mm)) = (self.camera(page.x), self.place.inverse(), self.lens_mm(page)) else { return self };
+        let dv = f64::from(inv.map(current).y - inv.map(press).y);
+        let sign = if cam.center.y < 0. { -1. } else { 1. };
+        let denom = sign * f64::from(cam.eye) - f64::from(cam.center.y);
+        if denom.abs() <= 1e-6 { return self; }
+        let k = (1. + dv / denom).max(0.);
+        let next_mm = (f64::from(old_mm) * k).clamp(f64::from(PERSPECTIVE_LENS_MIN_MM), f64::from(PERSPECTIVE_LENS_MAX_MM)) as f32;
+        self.with_lens(next_mm, page)
+    }
+    pub fn from_matched(
+        pairs: &[PerspectiveTarget],
+        page: Point,
+        single: Option<(Self, usize)>,
+    ) -> Option<(Self, [Option<usize>; 3])> {
+        let (next, slots) = if let Some((base, slot)) = single {
+            let [target] = *pairs else { return None };
+            if slot == 2 {
+                let PerspectivePoints::Three { left, right, .. } = base.points else { return None };
+                let inv = base.place.inverse()?;
+                let upright = match target { PerspectiveTarget::Point(pt) => Some(inv.map(pt)), PerspectiveTarget::Parallel(_) => None };
+                (Self { points: PerspectivePoints::Three { left, right, upright }, ..base }, [Some(2), None, None])
+            } else {
+                if slot >= 2 || !matches!(base.points, PerspectivePoints::Two { .. } | PerspectivePoints::Three { .. }) { return None; }
+                let MatchedSides { place, left, right, slots: [landed, _] } = matched_sides(target, base.targets()[1 - slot], page)?;
+                let inv = place.inverse()?;
+                let up = match base.points { PerspectivePoints::Three { upright: Some(u), .. } => Some(inv.map(base.place.map(u))), _ => None };
+                let points = match base.points {
+                    PerspectivePoints::Two { .. } => PerspectivePoints::Two { left, right },
+                    _ => PerspectivePoints::Three { left, right, upright: up },
+                };
+                let eye = points.needs_eye().then(|| base.camera_d().or(base.eye).unwrap_or_else(|| Self::default_eye(base.place, page.x)));
+                let mut off = base.off;
+                if landed != slot {
+                    let (a, b) = (off.contains(0), off.contains(1));
+                    off.set(0, b);
+                    off.set(1, a);
+                }
+                (Self { place, points, eye, off }, [Some(landed), None, None])
+            }
+        } else {
+            let t0 = *pairs.first()?;
+            match pairs.get(1).copied() {
+                None => {
+                    let PerspectiveTarget::Point(p0) = t0 else { return None };
+                    let place = horizon_place(p0, Point { x: 1., y: 0. }, page);
+                    let depth = place.inverse()?.map(p0).x;
+                    (Self { place, points: PerspectivePoints::One { depth }, eye: Some(Self::default_eye(place, page.x)), off: PerspectiveOff::EMPTY }, [Some(0), None, None])
+                }
+                Some(t1) => {
+                    let MatchedSides { place, left, right, slots: [s0, s1] } = matched_sides(t0, t1, page)?;
+                    let t2 = pairs.get(2).copied();
+                    let points = match t2 {
+                        Some(PerspectiveTarget::Point(p2)) => PerspectivePoints::Three { left, right, upright: Some(place.inverse()?.map(p2)) },
+                        _ => PerspectivePoints::Two { left, right },
+                    };
+                    let eye = points.needs_eye().then(|| Self::default_eye(place, page.x));
+                    (Self { place, points, eye, off: PerspectiveOff::EMPTY }, [Some(s0), Some(s1), t2.map(|_| 2)])
+                }
+            }
+        };
+        next.validate().ok()?;
+        Some((next, slots))
     }
     pub fn face_enabled(self, face: PerspectiveFace) -> bool {
         let [a, b] = face.slots();
@@ -1650,5 +1889,177 @@ mod tests {
             }
             assert_eq!(moved.eye, g1.eye, "{name}: eye stays in guide units");
         }
+    }
+    #[test]
+    fn perspective_lens_reads_scales_about_center_and_recovers_invalid_points() {
+        let page = p(800., 600.);
+        let g1 = Perspective::preset(PerspectivePreset::OnePoint, page, None);
+        assert!((g1.lens_mm(page).unwrap() - 43.27 * 1.2).abs() < 0.05);
+        let floor_before = g1.face(PerspectiveFace::Floor, p(400., 480.), page.x).unwrap().map(p(120., 120.)).unwrap();
+        let g1_wide = g1.with_lens(24., page);
+        assert_eq!(g1_wide.place, g1.place);
+        assert_eq!(g1_wide.points, g1.points);
+        assert!((g1_wide.lens_mm(page).unwrap() - 24.).abs() < 0.05);
+        let floor_after = g1_wide.face(PerspectiveFace::Floor, p(400., 480.), page.x).unwrap().map(p(120., 120.)).unwrap();
+        assert!(floor_before.distance(floor_after) > 10., "1-point Lens changes square depth without moving the point");
+
+        let g2 = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
+        let cropped = g2.transformed(Affine::translation(p(-200., -150.)));
+        assert!((cropped.lens_mm(p(400., 300.)).unwrap() - g2.lens_mm(page).unwrap() * 2.).abs() < 0.1, "crop halves diagonal so Lens doubles");
+        let resized = g2.transformed(Affine([2., 0., 0., 2., 0., 0.]));
+        assert!((resized.lens_mm(p(1600., 1200.)).unwrap() - g2.lens_mm(page).unwrap()).abs() < 0.05, "resize keeps Lens unchanged");
+        assert!(Perspective::preset(PerspectivePreset::Isometric, page, None).lens_mm(page).is_none());
+
+        let g3 = Perspective::preset(PerspectivePreset::ThreePoint, page, None);
+        let cam_before = g3.camera(page.x).unwrap();
+        let center_doc = g3.place.map(cam_before.center);
+        let g3_long = g3.with_lens(85., page);
+        assert!(g3_long.validate().is_ok());
+        assert!((g3_long.lens_mm(page).unwrap() - 85.).abs() < 0.05);
+        let cam_after = g3_long.camera(page.x).unwrap();
+        near(g3_long.place.map(cam_after.center), center_doc);
+        let ratio = cam_after.d / cam_before.d;
+        for (a, b) in g3.targets().into_iter().zip(g3_long.targets()) {
+            let (PerspectiveTarget::Point(pa), PerspectiveTarget::Point(pb)) = (a, b) else { panic!("expected 3 points") };
+            near(pb, Point { x: center_doc.x + (pa.x - center_doc.x) * ratio, y: center_doc.y + (pa.y - center_doc.y) * ratio });
+        }
+
+        let bad_two = Perspective { place: Affine::translation(p(400., 300.)), points: PerspectivePoints::Two { left: Some(50.), right: Some(250.) }, eye: None, off: PerspectiveOff::EMPTY };
+        assert!(bad_two.lens_mm(page).is_none());
+        let fixed_two = bad_two.with_lens(50., page);
+        assert!(fixed_two.validate().is_ok());
+        assert!((fixed_two.lens_mm(page).unwrap() - 50.).abs() < 0.05);
+
+        let bad_three = Perspective {
+            place: Affine::translation(p(400., 150.)),
+            points: PerspectivePoints::Three { left: Some(-600.), right: Some(1200.), upright: Some(p(0., 300.)) },
+            eye: None,
+            off: PerspectiveOff::EMPTY,
+        };
+        assert!(bad_three.lens_mm(page).is_none());
+        let fixed_three = bad_three.with_lens(35., page);
+        assert!(fixed_three.validate().is_ok());
+        assert!((fixed_three.lens_mm(page).unwrap() - 35.).abs() < 0.05);
+        assert!(fixed_three.turn_angle(page.x).unwrap() > 50f32.to_radians(), "preserves side turn when recovering upright");
+    }
+    #[test]
+    fn perspective_turn_holds_camera_makes_sides_parallel_and_clamps_to_ninety() {
+        let page = p(800., 600.);
+        let mut g3 = Perspective::preset(PerspectivePreset::ThreePoint, page, None);
+        g3.off.set(0, true);
+        let cam0 = g3.camera(page.x).unwrap();
+        let lens0 = g3.lens_mm(page).unwrap();
+        assert!((g3.turn_angle(page.x).unwrap() - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+
+        let g30 = g3.with_turn(30f32.to_radians(), page.x);
+        assert!(g30.validate().is_ok());
+        let cam30 = g30.camera(page.x).unwrap();
+        assert!((cam30.eye - cam0.eye).abs() < 1e-2 && (cam30.d - cam0.d).abs() < 1e-2);
+        near(cam30.center, cam0.center);
+        assert!((g30.lens_mm(page).unwrap() - lens0).abs() < 0.05);
+        let PerspectivePoints::Three { left: Some(l), right: Some(r), .. } = g30.points else { panic!() };
+        assert!((l - (cam0.center.x - cam0.eye / 30f32.to_radians().tan())).abs() < 0.1);
+        assert!((r - (cam0.center.x + cam0.eye * 30f32.to_radians().tan())).abs() < 0.1);
+        assert!(g30.off.contains(0) && !g30.off.contains(1));
+
+        let at0 = g3.with_turn(0., page.x);
+        assert!(matches!(at0.points, PerspectivePoints::Three { left: None, right: Some(r), .. } if (r - cam0.center.x).abs() < 1e-3));
+        assert!((at0.lens_mm(page).unwrap() - lens0).abs() < 0.05);
+        assert_eq!(at0.turn_angle(page.x), Some(0.));
+        assert_eq!(g3.with_turn(-20f32.to_radians(), page.x), at0);
+
+        let at90 = g3.with_turn(FRAC_PI_2, page.x);
+        assert!(matches!(at90.points, PerspectivePoints::Three { left: Some(l), right: None, .. } if (l - cam0.center.x).abs() < 1e-3));
+        assert!((at90.lens_mm(page).unwrap() - lens0).abs() < 0.05);
+        assert!((at90.turn_angle(page.x).unwrap() - FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(g3.with_turn(110f32.to_radians(), page.x), at90);
+        assert!(at0.off.contains(0) && at90.off.contains(0));
+        assert!(Perspective::preset(PerspectivePreset::OnePoint, page, None).turn_angle(page.x).is_none());
+    }
+    #[test]
+    fn perspective_station_point_sits_at_d_and_only_changes_lens() {
+        let page = p(800., 600.);
+        let g2 = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
+        let cam = g2.camera(page.x).unwrap();
+        let sp = g2.station_point(page.x).unwrap();
+        near(sp, p(400., 300. + cam.eye));
+        let turn_before = g2.turn_angle(page.x).unwrap();
+        let moved = g2.move_station(sp, p(sp.x + 250., sp.y - 300.), page);
+        assert!((moved.turn_angle(page.x).unwrap() - turn_before).abs() < 1e-4, "horizontal motion leaves Turn unchanged");
+        near(moved.station_point(page.x).unwrap(), p(400., sp.y - 300.));
+        assert!(moved.lens_mm(page).unwrap() < g2.lens_mm(page).unwrap());
+
+        let g3 = Perspective::preset(PerspectivePreset::ThreePoint, page, None);
+        let sp3 = g3.station_point(page.x).unwrap();
+        let center3 = g3.place.map(g3.camera(page.x).unwrap().center);
+        let moved3 = g3.move_station(sp3, p(sp3.x, sp3.y - 120.), page);
+        near(moved3.place.map(moved3.camera(page.x).unwrap().center), center3);
+        near(moved3.station_point(page.x).unwrap(), p(sp3.x, sp3.y - 120.));
+    }
+    #[test]
+    fn perspective_match_picture_solves_pairs_parallel_tilted_and_single_direction() {
+        let page = p(800., 600.);
+        assert!(match_edges_coincide([p(100., 200.), p(300., 200.)], [p(400., 202.), p(600., 201.)], 8.));
+        assert!(!match_edges_coincide([p(100., 200.), p(300., 200.)], [p(100., 240.), p(300., 240.)], 8.));
+
+        let t_left = match_pair([p(200., 400.), p(0., 350.)], [p(200., 200.), p(0., 250.)], page.x).unwrap();
+        let PerspectiveTarget::Point(vp_l) = t_left else { panic!() };
+        near(vp_l, p(-200., 300.));
+
+        let (one, slots1) = Perspective::from_matched(&[t_left], page, None).unwrap();
+        assert_eq!(one.active_preset(), PerspectivePreset::OnePoint);
+        assert!(one.shown_angle().abs() < 1e-5, "single pair sets a level horizon");
+        assert_eq!(slots1, [Some(0), None, None]);
+        assert_eq!(one.targets()[0], PerspectiveTarget::Point(vp_l));
+
+        let t_right = match_pair([p(600., 400.), p(800., 340.)], [p(600., 160.), p(800., 180.)], page.x).unwrap();
+        let PerspectiveTarget::Point(vp_r) = t_right else { panic!() };
+        let (two, slots2) = Perspective::from_matched(&[t_left, t_right], page, None).unwrap();
+        assert_eq!(two.active_preset(), PerspectivePreset::TwoPoint);
+        assert_eq!(slots2, [Some(0), Some(1), None]);
+        let (PerspectiveTarget::Point(l2), PerspectiveTarget::Point(r2)) = (two.targets()[0], two.targets()[1]) else { panic!() };
+        near(l2, vp_l);
+        near(r2, vp_r);
+        assert!(two.shown_angle().abs() > 0.01, "two points at different heights tilt the horizon");
+
+        let t_par = match_pair([p(100., 200.), p(300., 240.)], [p(100., 300.), p(300., 340.)], page.x).unwrap();
+        assert!(matches!(t_par, PerspectiveTarget::Parallel(_)));
+        assert!(Perspective::from_matched(&[t_par], page, None).is_none());
+        assert!(Perspective::from_matched(&[t_par, t_par], page, None).is_none());
+
+        let (par_tilted, _) = Perspective::from_matched(&[t_par, t_left], page, None).unwrap();
+        assert_eq!(par_tilted.active_preset(), PerspectivePreset::OnePoint);
+        assert!(matches!(par_tilted.points, PerspectivePoints::Two { left: Some(_), right: None } | PerspectivePoints::Two { left: None, right: Some(_) }), "parallel side stays Two");
+        assert!(par_tilted.turn_angle(page.x).is_some());
+        let PerspectiveTarget::Point(tp0) = par_tilted.targets()[0] else { panic!() };
+        near(tp0, vp_l);
+        assert!((par_tilted.shown_angle() - (40f32).atan2(200.)).abs() < 1e-4, "parallel pair gives horizon slope");
+
+        let t_up = match_pair([p(300., 100.), p(340., 300.)], [p(500., 100.), p(460., 300.)], page.x).unwrap();
+        let PerspectiveTarget::Point(vp_u) = t_up else { panic!() };
+        let (three, slots3) = Perspective::from_matched(&[t_left, t_right, t_up], page, None).unwrap();
+        assert_eq!(three.active_preset(), PerspectivePreset::ThreePoint);
+        assert_eq!(slots3, [Some(0), Some(1), Some(2)]);
+        let PerspectiveTarget::Point(u3) = three.targets()[2] else { panic!() };
+        near(u3, vp_u);
+
+        let (tower, _) = Perspective::from_matched(&[t_left, t_par, t_up], page, None).unwrap();
+        assert_eq!(tower.active_preset(), PerspectivePreset::TwoPoint, "1 side point + 1 parallel + upright reads 2 points");
+
+        let off_mid_up = PerspectiveTarget::Point(p(620., 1100.));
+        let (only_up, up_slots) = Perspective::from_matched(&[off_mid_up], page, Some((three, 2))).unwrap();
+        assert_eq!(up_slots, [Some(2), None, None]);
+        assert_eq!(only_up.place, three.place, "single Upright keeps horizon and side points");
+        let PerspectiveTarget::Point(ou) = only_up.targets()[2] else { panic!() };
+        near(ou, p(620., 1100.));
+
+        let moved_right = PerspectiveTarget::Point(p(1100., 180.));
+        let (only_right, r_slots) = Perspective::from_matched(&[moved_right], page, Some((three, 1))).unwrap();
+        assert_eq!(r_slots, [Some(1), None, None]);
+        let (PerspectiveTarget::Point(ol), PerspectiveTarget::Point(or), PerspectiveTarget::Point(ou2)) =
+            (only_right.targets()[0], only_right.targets()[1], only_right.targets()[2]) else { panic!() };
+        near(ol, vp_l);
+        near(or, p(1100., 180.));
+        near(ou2, vp_u);
     }
 }
