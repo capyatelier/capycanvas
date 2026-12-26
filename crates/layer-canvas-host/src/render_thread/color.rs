@@ -277,11 +277,12 @@ impl Worker {
         if self.prepared_color.as_ref().is_none_or(|p| p.id != id) {
             return Err("Prepared color renderer is missing".into());
         }
-        let candidate = self.prepared_color.take().unwrap();
+        let mut candidate = self.prepared_color.take().unwrap();
         let evaporation = self.renderer.watercolor_evaporation();
         self.renderer = *candidate.renderer;
         self.renderer.set_watercolor_evaporation(evaporation);
         self.overlays = None;
+        candidate.presenter.inherit_target(&self.presenter);
         self.presenter = candidate.presenter;
         self.renderer.set_telemetry_enabled(telemetry);
         self.sync_navigator_visibility();

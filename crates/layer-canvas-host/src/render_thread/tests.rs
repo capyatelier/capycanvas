@@ -7810,6 +7810,29 @@ fn ui_redraws_over_the_canvas_leave_the_front_buffer_until_the_screen_is_still()
 }
 
 #[test]
+fn a_color_change_keeps_the_front_buffer_receiving_only_finished_frames() {
+    let (mut worker, _preparation) = bound_worker(Default::default());
+    let (mut owner, commands, _chrome, _reply) = channels(Default::default());
+    worker.config.present_mode = wgpu::PresentMode::SharedDemandRefresh;
+    worker.configure_surface();
+    assert!(worker.presenter.retains_target());
+
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    owner.prepare_color(document, EvaluationContext::default(), layer_core::BrushSnapshot::default(), view).unwrap();
+    let Ok(Command::PrepareColor(request)) = commands.try_recv() else { panic!("the owner sends its color request") };
+    worker.prepare_color(*request, false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while worker.prepared_color.is_none() {
+        assert!(std::time::Instant::now() < deadline, "the color candidate never finished preparing");
+        worker.advance_color();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    worker.adopt_color(1, false).unwrap();
+    assert!(worker.surface_configured && worker.presenter.retains_target(), "the new presenter draws to the surface that is already on the display");
+}
+
+#[test]
 fn tab_switch_holds_incoming_navigator_publication_until_canvas_handoff_presents() {
     let extent = [128u32, 128];
     let doc_b = solid_paint_doc(extent, [32, 80, 220, 255]);

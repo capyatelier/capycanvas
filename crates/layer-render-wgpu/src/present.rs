@@ -460,6 +460,7 @@ pub struct ViewportPresenter {
     camera_data: Option<[f32; CAMERA_FLOATS]>,
     quarter_turns: u32,
     retention: TargetRetention,
+    target_displayed: bool,
     overlay: Option<ChromeLayerOverlay>,
     overlay_damage: Vec<crate::pixel_rect::PixelRect>,
     elevated_overlays: Vec<ChromeLayerOverlay>,
@@ -1494,6 +1495,7 @@ impl ViewportPresenter {
             camera_data: None,
             quarter_turns: 0,
             retention: TargetRetention::Discarded,
+            target_displayed: false,
             overlay: None,
             overlay_damage: Vec::new(),
             elevated_overlays: Vec::new(),
@@ -1819,6 +1821,7 @@ impl ViewportPresenter {
             self.invalidate_unsubmitted_uploads();
             return;
         }
+        self.target_displayed = true;
         if let Some(retained) = &mut self.retained_image {
             retained.current = commit.retained_current;
         }
@@ -2038,8 +2041,14 @@ impl ViewportPresenter {
     /// Reset destination history on every swapchain reconfiguration.
     pub fn set_target_retention(&mut self, retention: TargetRetention) {
         self.retention = retention;
+        self.target_displayed = false;
         self.history = Default::default();
         self.retained_image = self.retained_image.take().filter(|_| retention != TargetRetention::Discarded);
+    }
+
+    pub fn inherit_target(&mut self, previous: &Self) {
+        self.set_target_retention(previous.retention);
+        self.target_displayed = previous.target_displayed;
     }
 
     fn retained_image(&mut self, device: &wgpu::Device, size: wgpu::Extent3d) -> (wgpu::Texture, bool) {
@@ -3521,7 +3530,7 @@ impl ViewportPresenter {
             [view.height_px, view.width_px]
         };
         let reveal_damage=crate::present_damage::fill_reveal(self.fill_reveal,renderer.fill_reveal,view,self.quarter_turns);
-        let target_displayed = !overview_only && self.retention == TargetRetention::Kept && self.history.valid();
+        let target_displayed = !overview_only && self.retention == TargetRetention::Kept && self.target_displayed;
         let (mut regions, full, content_damage, moved, base_chrome_damage, elevated_chrome_damage) = if !overview_only {
             let previous = &self.history;
             // A displayed selection replaced once since the last present

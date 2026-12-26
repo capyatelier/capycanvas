@@ -170,6 +170,16 @@ fn a_displayed_target_only_receives_finished_regions() {
         pollster::block_on(full.prepare(&r)).unwrap();
         full.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
         full.present(&r, &reference.create_view(&Default::default()), camera, [surround; 4]).unwrap();
+        match i {
+            3 => live.commit_present(false),
+            4 => {
+                let mut replacement = crate::ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+                pollster::block_on(replacement.prepare(&r)).unwrap();
+                replacement.inherit_target(&live);
+                live = replacement;
+            }
+            _ => {}
+        }
         live.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
         if i == 0 {
             let first = crate::create_target(&r.device, [512; 2], format, "first image").0;
