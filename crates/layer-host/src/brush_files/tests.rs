@@ -1422,6 +1422,94 @@ fn tall_reduced_textures_keep_their_repeat() {
 }
 
 #[test]
+fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
+    let gray_png = lossless_png([4800, 64], SourceChannels::Gray, SampleDepth::U8, &vec![96u8; 4800 * 64]).unwrap();
+    let mut pattern = vec![0u8; 6];
+    pattern.extend(utf16le("0:data:wide-png"));
+    pattern.extend([0, 0]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("WidePng".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, TextureImage BLOB, TextureScale2 REAL)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Blob(pattern.clone()), SqlValue::Real(50.0)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![vec![SqlValue::Text("0:data:wide-png".into()), SqlValue::Blob(gray_png)]],
+        ),
+    ]);
+    let read = read_sut(&db, "wide-png.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(!read.notes.contains(&BrushImportNote::SutMissingMaterials));
+    let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!("expected reduced PNG texture") };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 55]);
+    assert!((read.manifest.brushes[0].settings["grain_scale"] - 0.5 * 4800.0 / 4096.0).abs() < 1e-5);
+
+    let rgba_png = lossless_png([4200, 2048], SourceChannels::Rgba, SampleDepth::U8, &vec![80u8; 4200 * 2048 * 4]).unwrap();
+    let tar = make_tar(&[("data/tex.png", &rgba_png)]);
+    let db_rgba = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("BigRgbaPng".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, TextureImage BLOB, TextureScale2 REAL)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Blob(pattern.clone()), SqlValue::Real(100.0)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![vec![SqlValue::Text("0:data:wide-png".into()), SqlValue::Blob(tar)]],
+        ),
+    ]);
+    let read_rgba = read_sut(&db_rgba, "big-rgba.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(!read_rgba.notes.contains(&BrushImportNote::SutMissingMaterials));
+    let Some(SavedBrushTexture::Image { asset }) = &read_rgba.manifest.brushes[0].texture else { panic!("expected reduced RGBA PNG texture") };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &read_rgba.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 1997]);
+    assert!((read_rgba.manifest.brushes[0].settings["grain_scale"] - 4200.0 / 4096.0).abs() < 1e-5);
+
+    let mut tight = BrushJobBudget::for_process().with_max_bytes(4 << 20);
+    let over_headroom = read_sut(&db_rgba, "tight-rgba.sut", None, &mut tight, &AtomicBool::new(false)).unwrap();
+    assert!(over_headroom.manifest.brushes[0].texture.is_none());
+    assert!(over_headroom.notes.contains(&BrushImportNote::SutMissingMaterials));
+
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(kind);
+        body.extend_from_slice(data);
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&layer_core::package::archive::crc32(&body).to_be_bytes());
+        out
+    };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    let mut huge_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    huge_png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    huge_png.extend_from_slice(&chunk(b"IEND", &[]));
+    let db_huge = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("HugePng".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, TextureImage BLOB, TextureScale2 REAL)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Blob(pattern.clone()), SqlValue::Real(100.0)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![vec![SqlValue::Text("0:data:wide-png".into()), SqlValue::Blob(huge_png)]],
+        ),
+    ]);
+    let read_huge = read_sut(&db_huge, "huge-png.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(read_huge.manifest.brushes[0].texture.is_none());
+    assert!(read_huge.notes.contains(&BrushImportNote::SutMissingMaterials));
+}
+
+#[test]
 fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
     let pattern = PsdPattern {
         mode: 1, width: 16, height: 16, name: "Grain".into(), id: "grain".into(), palette: None, depth: 8,

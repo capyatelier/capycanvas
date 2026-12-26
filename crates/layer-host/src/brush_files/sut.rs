@@ -309,7 +309,7 @@ impl<'t> Material<'t> {
             layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer));
         }
         let (png, is_thumb) = self.png(layer_size)?;
-        let (w, h, pixels) = decode_csp_ink(png, cancelled)?;
+        let (w, h, pixels) = decode_csp_ink(png, headroom, cancelled)?;
         Some((w, h, pixels, layer_size, is_thumb))
     }
 
@@ -329,11 +329,22 @@ impl<'t> Material<'t> {
 
 fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> { Material::find(table, key).ink(headroom, cancelled) }
 
-fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<InkImage> {
-    let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes: 64 << 20, dimension: 4096 };
+fn decode_csp_ink(png: &[u8], headroom: u64, cancelled: &AtomicBool) -> Option<InkImage> {
+    let (header_w, header_h) = first_png_extent(png)?;
+    let pixels = u64::from(header_w) * u64::from(header_h);
+    let working = (png.len() as u64).saturating_add(MATERIAL_SCRATCH);
+    let need = pixels.checked_mul(size_of::<[u8; 2]>() as u64 + 1)?.checked_add(working)?;
+    let fits_main = header_w.max(header_h) <= layer_core::MAX_PAPER_IMAGE_EXTENT;
+    if !fits_main && (usize::try_from(pixels).is_err() || need > headroom) { return None; }
+    let codec_bytes = if fits_main {
+        64 << 20
+    } else {
+        usize::try_from(headroom - need).unwrap_or(usize::MAX).min(256 << 20)
+    };
+    let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes, dimension: layer_core::MAX_EXTENT };
     let source = read_photo_detailed_with_cancel(Cursor::new(png), limits, cancelled).ok()?.source;
     let [w, h] = source.extent;
-    if w == 0 || h == 0 || source.interpretation.channels == SourceChannels::Cmyk { return None; }
+    if (w, h) != (header_w, header_h) || source.interpretation.channels == SourceChannels::Cmyk { return None; }
     let channels = source.interpretation.channels.count();
     let depth = source.interpretation.depth;
     let mut rows = source.rows();
