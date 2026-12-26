@@ -2135,6 +2135,9 @@ fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
     assert_eq!(wet(charged), [Some(0.8), None, None, None]);
     let water = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
     assert_eq!(wet(water), [Some(1.0), Some(0.0), Some(0.0), None]);
+    let held = |mix, attack| wet(vec![("dynamicsMix", mix), ("dynamicsPressureMix", attack)])[0].unwrap();
+    assert!((held(0.6, 0.94) - 0.143).abs() < 0.002, "a strong attack holds thinned paint up");
+    assert_eq!([held(0.6, 0.5), held(1.0, 0.5), held(0.1, 0.94)], [0.6, 0.8, 0.1], "a middling attack changes nothing");
 }
 
 #[test]
