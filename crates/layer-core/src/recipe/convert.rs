@@ -1,4 +1,4 @@
-use super::compile::full_amount;
+use super::compile::{full_amount, in_32_bits};
 use super::laws::{LAWS, shortest, shortest_where};
 use super::needs::{Subject, View};
 use super::table::{self, CURVES, Field, MIXING, Setting, Value, options};
@@ -302,7 +302,7 @@ pub fn draw_curves<'a>(recipe: &mut Recipe, drawn: impl IntoIterator<Item = &'a 
     for rule in &mut recipe.main.rules {
         let Effect::Driven(Response { curve: Some(curve), .. }, _) = &mut rule.effect else { continue };
         if !curve.straight { continue; }
-        let line = RuleCurve::new(&curve.points.iter().map(|point| point.map(|v| v as f32)).collect::<Vec<_>>(), true);
+        let line = RuleCurve::new(&in_32_bits(&curve.points), true);
         let Some((_, points)) = drawn.iter().find(|(samples, _)| places.map(|x| line.sample(x)) == *samples) else { continue };
         *curve = Curve { points: points.iter().map(|point| point.map(shortest)).collect(), straight: false };
     }
@@ -320,7 +320,7 @@ pub fn rule_shapes(recipe: &Recipe) -> impl Iterator<Item = RuleShape> {
         let Effect::Driven(response, out) = &rule.effect else { return None };
         if (rule.target, response.by, &response.curve, out) == ("stamp_opacity", Input::Distance, &None, &[1.0, 0.0]) { return None; }
         let target = table::setting_on(recipe.main.engine, rule.target)?.target?;
-        let points = response.curve.as_ref().map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], |curve| curve.points.iter().map(|point| point.map(|v| v as f32)).collect());
+        let points = response.curve.as_ref().map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], |curve| in_32_bits(&curve.points));
         Some(RuleShape { target, sensor: response.by.sensor(), points, drawn: response.curve.as_ref().is_some_and(|curve| !curve.straight) })
     })
 }
@@ -328,7 +328,7 @@ pub fn rule_shapes(recipe: &Recipe) -> impl Iterator<Item = RuleShape> {
 pub fn pressure_curves(recipe: &Recipe) -> impl Iterator<Item = (ResponseChannel, Vec<[f32; 2]>)> {
     recipe.main.curves.iter().filter_map(|(id, points)| {
         let curve = CURVES.iter().find(|curve| curve.id == *id)?;
-        Some((curve.channel, points.iter().map(|point| point.map(|v| v as f32)).collect()))
+        Some((curve.channel, in_32_bits(points)))
     })
 }
 

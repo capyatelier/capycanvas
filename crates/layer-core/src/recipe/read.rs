@@ -1,3 +1,4 @@
+use super::compile::in_32_bits;
 use super::forgive::Piece;
 use super::needs;
 use super::table::{
@@ -8,7 +9,7 @@ use super::{
     Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape,
     Source, Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
 };
-use crate::MAX_RULE_VALUE;
+use crate::{MAX_RULE_VALUE, valid_natural_knots};
 use crate::package::json::parse_json;
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,8 +446,8 @@ impl Reader {
                 self.possible(&image.when, &When::new(), &format!("{of_image}.when"));
                 self.rules_together(&image.rules, &format!("{of_image}.rules"), &image.when);
             }
-            for (id, _) in part.curves.iter().filter(|(_, points)| points.windows(2).any(|pair| pair[1][0] - pair[0][0] < 1e-6)) {
-                self.miss::<()>(&format!("{place}.procreate.curves.{id}"), "x must rise");
+            for (id, _) in part.curves.iter().filter(|(_, points)| !valid_natural_knots(&in_32_bits(points))) {
+                self.miss::<()>(&format!("{place}.procreate.curves.{id}"), "x must rise by at least 0.000001 in 32 bits");
             }
         }
     }

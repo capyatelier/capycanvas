@@ -81,6 +81,29 @@ fn a_mistake_is_named_with_its_place() {
 }
 
 #[test]
+fn points_of_a_pressure_curve_are_apart_for_the_reader_if_they_are_for_the_brush() {
+    let mut json: Json = serde_json::from_str(&recipe_text("random procreate 3")).unwrap();
+    let mut opens = |left: f64, right: f64| {
+        json["parts"][0]["procreate"]["curves"] = json!({"flow": [[0, 0], [left, 0.3], [right, 0.9], [1, 1]]});
+        match read(json.to_string().as_bytes()) {
+            Reading::Recipe(recipe) => {
+                let brush = compile(&recipe, &|_, name| Some(name.into())).unwrap_or_else(|why| panic!("{left} {right} {why:?}")).brush;
+                let again = from_snapshot(&brush, &recipe.id, &recipe.name, recipe.tool, &|asset| asset.0.to_string()).recipe;
+                assert_eq!(opened(&write(&again)).main.curves, recipe.main.curves);
+                true
+            }
+            Reading::Mistakes(mistakes) => { assert!(mistakes[0].to_string().ends_with("curves.flow: x must rise by at least 0.000001 in 32 bits"), "{mistakes:?}"); false }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!([opens(0.500001, 0.500002), opens(0.6, 0.600001)], [true, false]);
+    for left in (1..500).map(|i| f64::from(i) / 500.0) {
+        let right = (left * 1e6 + 1.0).round() / 1e6;
+        assert_eq!(opens(left, right), right as f32 - left as f32 >= 1e-6, "{left} {right}");
+    }
+}
+
+#[test]
 fn the_second_brush_refuses_what_belongs_to_the_main_one() {
     let mut pair: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
     for setting in table::settings().filter_map(|s| s.on(Engine::Stamp)) {

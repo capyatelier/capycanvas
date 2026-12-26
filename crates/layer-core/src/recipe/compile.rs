@@ -164,7 +164,7 @@ impl Compiler<'_> {
         }
         b.mappings = mappings.into();
         let curves: Vec<_> = CURVES.iter().filter_map(|curve| Some((curve, part.curves.get(curve.id)?))).map(|(curve, points)| {
-            let knots: Vec<_> = points.iter().map(|point| point.map(|v| v as f32)).collect();
+            let knots = in_32_bits(points);
             if !valid_natural_knots(&knots) { self.refuse(&format!("procreate.curves.{}", curve.id), "x must rise by at least 0.000001 in 32 bits"); }
             (curve.channel, knots)
         }).collect();
@@ -288,11 +288,11 @@ fn conditions(when: &When) -> Vec<BrushCondition> {
     when.iter().map(|(input, range)| BrushCondition { sensor: input.sensor(), range: range.map(|end| Some(in_engine_units(*input, end?))) }).collect()
 }
 
-fn points(curve: &Curve) -> Vec<[f32; 2]> { curve.points.iter().map(|point| point.map(|v| v as f32)).collect() }
+pub(super) fn in_32_bits(points: &[[f64; 2]]) -> Vec<[f32; 2]> { points.iter().map(|point| point.map(|v| v as f32)).collect() }
 
 fn curve(response: &Response) -> Option<RuleCurve> {
     let curve = response.curve.as_ref().filter(|curve| curve.points.iter().any(|[x, y]| *x as f32 != *y as f32))?;
-    Some(RuleCurve::new(&points(curve), curve.straight))
+    Some(RuleCurve::new(&in_32_bits(&curve.points), curve.straight))
 }
 
 fn sampled(curve: Option<&RuleCurve>) -> BrushCurve {
@@ -300,7 +300,7 @@ fn sampled(curve: Option<&RuleCurve>) -> BrushCurve {
 }
 
 fn on_the_grid(response: &Response) -> Option<BrushCurve> {
-    let drawable = |curve: &Curve| (curve.straight || curve.points.len() == 2) && points(curve).iter().all(|[x, _]| BrushCurve::LINEAR.samples.contains(x));
+    let drawable = |curve: &Curve| (curve.straight || curve.points.len() == 2) && in_32_bits(&curve.points).iter().all(|[x, _]| BrushCurve::LINEAR.samples.contains(x));
     response.curve.as_ref().is_none_or(drawable).then(|| sampled(curve(response).as_ref()))
 }
 
