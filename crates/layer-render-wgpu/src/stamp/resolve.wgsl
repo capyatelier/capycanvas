@@ -347,10 +347,12 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         let erase = (mode_flags & RESOLVE_ERASE) != 0u;
         let hard_cut = (mode_flags & RESOLVE_HARD_CUT) != 0u;
         var laid = clamp(raw.a, 0.0, 1.0);
+        var pooled = pool_ordered(laid, params.grain_edge.y);
         if RESOLVE_SECOND {
             if !sec_normal {
                 laid = second_coverage(laid, s_sec, sec_join, sec_k);
-                if laid <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
+                pooled = second_coverage(pooled, s_sec, sec_join, sec_k);
+                if pooled <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
             }
         }
         let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
@@ -358,8 +360,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         let cut = params.alpha_threshold_grain_lod.x;
         var src = vec4<f32>(0.0);
         var burn_w = 0.0;
-        if laid > 0.0 {
-            let pooled = pool_ordered(laid, params.grain_edge.y);
+        if pooled > 0.0 {
             let shown = apply_per_stroke_grain(pooled, laid, world, mode_flags);
             let pigment = resolve_pigment(raw);
             src = vec4<f32>(pigment * shown, shown);
@@ -524,26 +525,27 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if h_raw <= 0.0 && !(sec_normal && s_sec > 0.0) {
             return untouched_value(base, mode_flags, convert_mode);
         }
-        var m_in = h_raw;
-        if !sec_normal {
-            m_in = second_coverage(h_raw, s_sec, sec_join, sec_k);
-            if m_in <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
-        }
         let load = params.alpha_threshold_grain_lod.z;
-        var pooled = m_in;
+        var m_in = h_raw;
         var extra = 1.0;
-        var a = m_in;
+        var a = h_raw;
         var ordered = false;
         var edged = false;
         if RESOLVE_WET_EDGE {
             ordered = (mode_flags & RESOLVE_ORDERED) != 0u;
             edged = !ordered;
-            if m_in > 0.0 {
-                pooled = select(m_in, pool_ordered(m_in * load, params.grain_edge.y) / load, ordered);
-                extra = max(pooled, 1.0);
-                a = pooled / extra;
+            if ordered && h_raw > 0.0 {
+                let own = pool_ordered(h_raw * load, params.grain_edge.y) / load;
+                extra = max(own, 1.0);
+                a = own / extra;
             }
         }
+        if !sec_normal {
+            m_in = second_coverage(h_raw, s_sec, sec_join, sec_k);
+            a = second_coverage(a, s_sec, sec_join, sec_k);
+            if a <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
+        }
+        let pooled = a * extra;
         var grained = false;
         if RESOLVE_WET_EDGE {
             if ordered && m_in > 0.0 {

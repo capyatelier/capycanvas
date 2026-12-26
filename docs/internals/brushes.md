@@ -394,7 +394,8 @@ second-tip counts separately (`Refusal::drawn`, `Refusal::hits`).
 The renderer accumulates the second brush's hits into a separate scalar field
 `S`, applies its own per-stroke grain, Procreate wet edge, cutoff and opacity,
 and joins `S` with the main mark once at stroke resolve by `SecondBrushJoin`,
-scaled by strength `k`. Twelve active joins are supported: `Normal`, `Multiply`
+scaled by strength `k`. On Procreate-ordered brushes the main mark's own wet edge
+comes before the join. Twelve active joins are supported: `Normal`, `Multiply`
 (Mask), `Darken`, `Lighten`, `LinearBurn`, `ColorBurn`, `ColorDodge`, `Overlay`,
 `HardMix`, `Difference`, `Divide`, and `Wash` (LinearHeight). `Normal` can
 paint outside the main mark and expands damage, undo, live edit and symmetry

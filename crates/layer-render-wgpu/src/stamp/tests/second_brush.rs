@@ -473,6 +473,45 @@ fn second_brush_strength_zero_equals_solo_bit_for_bit() {
 }
 
 #[test]
+fn an_ordered_wet_edge_dims_the_main_brush_before_the_second_joins() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+    for wet in [false, true] {
+        let alpha = |second: Option<SecondBrushJoin>| {
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let full_tip = solid_mask(&mut r, "test:sb-edge-order", 255);
+            let mut style = if wet {
+                DabStyle::for_brush(
+                    &wet_test_brush(BrushWetMix { charge: 1.0, pull: 0.0, dilution: 0.0, ..Default::default() }, BrushAccumulation::Max),
+                    StrokeTool::Brush,
+                )
+            } else {
+                stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal)
+            };
+            style.ordered_stamp = true;
+            style.tip = full_tip.clone();
+            style.rendering.wet_edge = 1.0;
+            let mut main_dab = make_dab([64.0, 64.0], 24.0, [0.2, 0.2, 0.2, 1.0], 1.0, 1.0);
+            main_dab.material[2] = 1.0;
+            let mut dabs = vec![main_dab];
+            if let Some(join) = second {
+                let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                sec_style.tip = full_tip;
+                style.second_brush = Some(Box::new(layer_render::SecondBrushStyle { style: sec_style, join, strength: 1.0 }));
+                dabs.push(second_hit(64.0, 64.0, 24.0));
+            }
+            pixel_at(&paint_frames(&mut r, &doc, extent, &style, &[dabs]), extent[0], 64, 64)[3]
+        };
+        let alone = alpha(None);
+        assert!((alone - 0.783).abs() < 5e-3, "wet={wet}: a full wet edge dims full coverage, got {alone}");
+        assert!((alpha(Some(SecondBrushJoin::Darken)) - alone).abs() < 5e-3, "wet={wet}: Darken keeps the dimmed main brush");
+        let joined = alpha(Some(SecondBrushJoin::Lighten));
+        assert!(joined > 0.995, "wet={wet}: a full second brush lightens the dimmed main brush to full, got {joined}");
+    }
+}
+
+#[test]
 fn second_brush_normal_exact_rules_rim_and_cross_page_undo() {
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
