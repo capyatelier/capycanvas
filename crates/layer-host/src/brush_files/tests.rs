@@ -1712,6 +1712,30 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
 }
 
 #[test]
+fn procreate_grain_stand_ins_repeat_over_the_canvas_without_bands_or_seams() {
+    let uneven = |picture: &str| {
+        let (width, height, pixels) = layer_core::tip_masks::builtin_stroke_texture_pixels(picture)?;
+        let (width, height) = (width as usize, height as usize);
+        let value = |line: usize, along: usize, down: bool| f32::from(pixels[if down { line * width + along } else { along * width + line }]);
+        [(height, width, true), (width, height, false)].into_iter().find_map(|(lines, length, down)| {
+            let step = |a: usize, b: usize| (0..length).map(|at| (value(a, at, down) - value(b, at, down)).abs()).sum::<f32>() / length as f32;
+            let mut steps: Vec<_> = (1..lines).map(|line| step(line - 1, line)).collect();
+            steps.sort_by(f32::total_cmp);
+            let seam = step(lines - 1, 0) / steps[lines / 2].max(1.0);
+            let bands: Vec<_> = (0..8).map(|band| {
+                let (from, to) = (band * lines / 8, (band + 1) * lines / 8);
+                (from..to).flat_map(|line| (0..length).map(move |at| (line, at))).map(|(line, at)| value(line, at, down)).sum::<f32>() / ((to - from) * length) as f32
+            }).collect();
+            let band = bands.iter().copied().fold(0.0, f32::max) - bands.iter().copied().fold(255.0, f32::min);
+            (band > 85.0 || seam > 3.0).then(|| format!("{picture}: bands {band:.0}, seam {seam:.1}"))
+        })
+    };
+    let listed: std::collections::BTreeSet<_> = super::procreate::STOCK_PICTURES.lines()
+        .filter(|line| line.starts_with("texture\t")).filter_map(|line| line.rsplit('\t').next()).collect();
+    assert_eq!(listed.into_iter().filter_map(uneven).collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+#[test]
 fn a_blank_procreate_grain_is_kept_only_when_its_tone_weakens_the_paint() {
     let kept = |fields: &[(&'static str, f64)]| {
         let archive = build_procreate_archive(|b| {
