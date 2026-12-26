@@ -163,6 +163,13 @@ def resolve(
 
 
 def read_git_tag_message(ref_name: str, root: Path = ROOT) -> str:
+    kind = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-t", f"refs/tags/{ref_name}"],
+        capture_output=True,
+        text=True,
+    )
+    if kind.returncode != 0 or kind.stdout.strip() != "tag":
+        return ""
     result = subprocess.run(
         ["git", "-C", str(root), "tag", "-l", "--format=%(contents)", ref_name],
         capture_output=True,

@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import release_version
@@ -77,6 +80,29 @@ class ReleaseVersionTests(unittest.TestCase):
             release_version.resolve("1.2.0", "tag", "v1.2.1", signed=True)
         with self.assertRaisesRegex(ValueError, "Unknown platforms"):
             release_version.resolve("1.2.0", "branch", "main", signed=False, platforms_input="ios")
+
+    def test_read_git_tag_message_ignores_lightweight_tags(self):
+        with tempfile.TemporaryDirectory() as work:
+            repo = Path(work)
+            git = lambda *args: subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            git("init", "-q")
+            (repo / "README.txt").write_text("hi\n", encoding="utf-8")
+            git("add", "README.txt")
+            git("commit", "-qm", "Internal commit message")
+            git("tag", "v1.2.0-beta.1")
+            git("tag", "-a", "v1.2.0-beta.2", "-m", "Beta 1.2.0-beta.2\n\nPlatforms: android\n\nBeta note.")
+
+            self.assertEqual(release_version.read_git_tag_message("v1.2.0-beta.1", repo), "")
+            annotated = release_version.read_git_tag_message("v1.2.0-beta.2", repo)
+            self.assertIn("Platforms: android", annotated)
+            self.assertIn("Beta note.", annotated)
+            self.assertNotIn("Internal commit message", annotated)
+            self.assertEqual(release_version.read_git_tag_message("v9.9.9-missing", repo), "")
 
 
 if __name__ == "__main__":
