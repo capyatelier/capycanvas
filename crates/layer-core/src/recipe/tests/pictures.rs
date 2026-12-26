@@ -17,6 +17,15 @@ fn built_in_pictures_are_named_by_their_checksum() {
 }
 
 #[test]
+fn shipped_pictures_keep_their_checksum() {
+    let known = |line: &&str| line.split_once(' ').is_some_and(|(name, asset)| built_in_picture(name) == Some(asset));
+    let lost: Vec<_> = include_str!("fixtures/pictures-1.txt").lines().filter(|line| !known(line)).collect();
+    assert!(lost.is_empty(), "saved brushes name these pictures by checksum, so CAPY_BLESS=1 is not the way out. Keep each old file under its asset name, \
+        and add the changed picture under a new one. Only until the first beta with brush recipes ships may the list be written again: \
+        cp assets/brushes/picture-names.txt crates/layer-core/src/recipe/tests/fixtures/pictures-1.txt\n{lost:#?}");
+}
+
+#[test]
 fn a_recipe_lists_each_picture_with_its_use() {
     let mut pair = cases::opened(&cases::recipe_text("examples/pair"));
     let name = |n: u8| format!("{n:064x}");

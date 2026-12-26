@@ -124,7 +124,8 @@ fn page() -> String {
         - The defaults of version 1 are frozen. A file leaves out every value that equals its default, so tuning a new brush never changes them.\n\
         - A backup lists changes to built-in brushes in `library`. An addition there that older apps would drop raises the pack version.\n\
         - A changed built-in brush keeps only its changes and takes the rest from the built-in brush of the app that opens it. \
-        Built-in brushes that have shipped, their pictures and the named papers stay available.\n"
+        Built-in brushes that have shipped and the named papers stay available.\n\
+        - A shipped picture keeps its asset name, its bytes and so its checksum, which saved brushes name. A changed picture gets a new asset name, and the old file stays.\n"
 }
 
 #[test]

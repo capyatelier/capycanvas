@@ -513,4 +513,5 @@ These stand in `procreate.curves`, with 2 to 4096 points `[pressure, result]` ea
 - All words of version 1 ship in one beta. After that beta a new word raises the recipe version, because an app that knows only version 1 would drop it on Update Default.
 - The defaults of version 1 are frozen. A file leaves out every value that equals its default, so tuning a new brush never changes them.
 - A backup lists changes to built-in brushes in `library`. An addition there that older apps would drop raises the pack version.
-- A changed built-in brush keeps only its changes and takes the rest from the built-in brush of the app that opens it. Built-in brushes that have shipped, their pictures and the named papers stay available.
+- A changed built-in brush keeps only its changes and takes the rest from the built-in brush of the app that opens it. Built-in brushes that have shipped and the named papers stay available.
+- A shipped picture keeps its asset name, its bytes and so its checksum, which saved brushes name. A changed picture gets a new asset name, and the old file stays.
