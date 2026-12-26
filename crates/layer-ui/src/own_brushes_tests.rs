@@ -133,7 +133,7 @@ fn delete_returns_references_to_the_base_brush_and_undo_restores_them() {
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let copy = s.state.brush.preset;
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: spacing(&s) * 3. }).unwrap();
-    brush_settings(&mut s, BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::ShowInToolPanel { setting: "size_jitter".into() }).unwrap();
     let mut bookmarks = crate::toolbar_preview::SliderBookmarks::default();
     bookmarks.toggle(&crate::ToolbarNumericBinding::BrushSize, 40., &s.state.localization).unwrap();
     s.state.settings.slider_bookmarks.insert(copy.to_string(), bookmarks.clone());
@@ -161,7 +161,7 @@ fn delete_returns_references_to_the_base_brush_and_undo_restores_them() {
     restored.members = before.members.clone();
     assert_eq!(restored, before);
     assert_eq!((s.state.brush.preset, s.state.brush_settings.as_ref().unwrap().changes), (copy, 1));
-    assert!(s.state.tool_panel_settings().any(|setting| setting.id == "spacing"));
+    assert!(s.state.tool_panel_settings().any(|setting| setting.id == "size_jitter"));
     assert_eq!(s.state.settings.slider_bookmarks.get(&copy.to_string()), Some(&bookmarks));
 
     brush_settings(&mut s, BrushSettingsAction::Delete).unwrap();
@@ -211,7 +211,7 @@ fn own_brushes_survive_saving_and_restoring_the_editing_state() {
     brush_settings(&mut s, BrushSettingsAction::SaveAsNew).unwrap();
     let saved_id = s.state.brush.preset;
     brush_settings(&mut s, BrushSettingsAction::Rename { id: saved_id, name: "Mist".into() }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.3 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size_jitter".into(), value: 0.3 }).unwrap();
     let configured = s.engine.configured_brush().clone();
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let restored_state = EditingState::restore(&saved, &Localizer::shared(UiLanguage::English));

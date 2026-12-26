@@ -555,7 +555,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Marker => p!(&["hardness"], &["roundness", "angle", T]),
             Paintbrush | DualTexture => p!(&["hardness"], &["grain_depth"]),
             OpaqueGouache => p!(&["pull", "grain_depth"], &[]),
-            Spray => p!(&["hardness"], &["count", "scatter_across"]),
+            Spray => p!(&["spacing"], &["count", "scatter_across"]),
             MultiplyGlaze | TexturedFlat | DryScumble | TransparentGlaze => p!(&["hardness"], &[]),
             WetRound | LoadedOil | PaletteKnife | MixingBrush => p!(&["charge", "pull"], &[]),
             Smudge | SoftBlender | WatercolorBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender

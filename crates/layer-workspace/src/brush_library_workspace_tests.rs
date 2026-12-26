@@ -253,7 +253,7 @@ fn run_concurrent_idempotency_queue_and_older_reload_suite<S: RawStoreInspect>(
 ) {
     let gpen = DefaultBrushPreset::GPen as u32;
     let monoline = DefaultBrushPreset::Monoline as u32;
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
     let mut b = ControllerWindow::open(store.clone(), platform, 2_000);
 
@@ -271,8 +271,8 @@ fn run_concurrent_idempotency_queue_and_older_reload_suite<S: RawStoreInspect>(
     assert_eq!(own_sets.len(), 2);
     assert_ne!(own_sets[0], own_sets[1]);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
-    b.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
+    b.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
@@ -447,10 +447,10 @@ fn ui_dispatch_undo_independent_remote_refusal_and_neighbors_match_on_sqlite_and
 }
 
 fn run_tombstone_restart_suite<S: RawStoreInspect>(store: S, platform: Platform) {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let copy = a.editing().preset;
@@ -483,25 +483,25 @@ fn run_tombstone_restart_suite<S: RawStoreInspect>(store: S, platform: Platform)
     a.flush_save();
 
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Menu { id: copy, action: BrushMenuAction::Delete } });
-    assert_eq!(a.editing().tools.deleted.get(&copy), Some(&spray));
+    assert_eq!(a.editing().tools.deleted.get(&copy), Some(&airbrush));
     a.flush_save();
     pollster::block_on(a.controller.manager.close()).unwrap();
 
     let mut restarted = ControllerWindow::open(store.clone(), platform, 5_000);
     restarted.host.resize(1280, 800, 1.0);
-    assert_eq!(restarted.editing().tools.deleted.get(&copy), Some(&spray));
+    assert_eq!(restarted.editing().tools.deleted.get(&copy), Some(&airbrush));
 
     restarted.dispatch(UiAction::SelectBrush { id: pencil });
     restarted.dispatch(UiAction::ActivateTile { panel: layer_ui::Panel::Toolbar, tile: tile_id });
-    assert_eq!(restarted.editing().preset, spray);
+    assert_eq!(restarted.editing().preset, airbrush);
 
     restarted.dispatch(UiAction::SelectBrush { id: pencil });
     restarted.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Tap { id: bubble_id, position: [220.0, 220.0] } });
-    assert_eq!(restarted.editing().preset, spray);
+    assert_eq!(restarted.editing().preset, airbrush);
 
     restarted.dispatch(UiAction::SelectBrush { id: pencil });
     restarted.dispatch(UiAction::ActivateTile { panel: layer_ui::Panel::Toolbar, tile: slot_tile_id });
-    assert_eq!(restarted.editing().preset, spray);
+    assert_eq!(restarted.editing().preset, airbrush);
 
     let anchor = layer_ui::DrawerAnchor::Tile { panel: layer_ui::Panel::Toolbar, tile: slot_tile_id };
     restarted.dispatch(UiAction::ActivateTile { panel: layer_ui::Panel::Toolbar, tile: slot_tile_id });
@@ -522,10 +522,10 @@ fn run_leaf_guards_and_malformed_known_fields_suite<S: RawStoreInspect>(
     make_empty: impl Fn() -> S,
 ) {
     let english = Localizer::shared(UiLanguage::English);
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let empty_store = make_empty();
     let mut initial_structural = layer_ui::EditingState::default();
-    let _ = initial_structural.tools.duplicate(spray, &english).unwrap();
+    let _ = initial_structural.tools.duplicate(airbrush, &english).unwrap();
     let mut initial_batch = CommitBatch::prepare(Owner::fresh(), Vec::new()).unwrap();
     initial_batch.editing_json = Some(serde_json::to_string(&initial_structural).unwrap());
     let err = pollster::block_on(empty_store.execute(StoreRequest::Commit { batch: initial_batch })).unwrap_err();
@@ -533,7 +533,7 @@ fn run_leaf_guards_and_malformed_known_fields_suite<S: RawStoreInspect>(
     assert!(!err.to_string().to_lowercase().contains("brush library"), "{err}");
 
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let own_id = a.editing().preset;
@@ -565,7 +565,7 @@ fn run_leaf_guards_and_malformed_known_fields_suite<S: RawStoreInspect>(
     raw["tools"]["sculpt"] = serde_json::json!("corrupt");
     store.set_raw_editing_json(&raw.to_string());
 
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: spray } });
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: airbrush } });
     let raw_after_op: serde_json::Value = serde_json::from_str(&store.raw_editing_json().unwrap()).unwrap();
     assert_eq!(raw_after_op["colors"], serde_json::json!("corrupt"));
     assert_eq!(raw_after_op["preset"], serde_json::json!("unreadable"));
@@ -618,9 +618,9 @@ fn leaf_structural_guards_tombstone_refusal_and_malformed_known_fields_match_on_
 
 fn run_crash_recovery_suite<S: RawStoreInspect>(store: S, platform: Platform) {
     let english = Localizer::shared(UiLanguage::English);
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let deleted_brush = a.editing().preset;
@@ -793,9 +793,9 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     fresh_store: S,
     platform: Platform,
 ) {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let mut win = ControllerWindow::open(store.clone(), platform, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let legacy_brush = win.editing().preset;
@@ -896,9 +896,9 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
 
     let english = Localizer::shared(UiLanguage::English);
     let mut ambiguous_tools = win2.editing().tools.clone();
-    let extra = ambiguous_tools.duplicate(spray, &english).unwrap();
+    let extra = ambiguous_tools.duplicate(airbrush, &english).unwrap();
     let mut amb_val = serde_json::to_value(&ambiguous_tools).unwrap();
-    amb_val["brushes"][extra.to_string()] = serde_json::json!({"base": spray, "name": "Twin", "uid": pkg1["portable_brushes"][legacy_brush.to_string()]});
+    amb_val["brushes"][extra.to_string()] = serde_json::json!({"base": airbrush, "name": "Twin", "uid": pkg1["portable_brushes"][legacy_brush.to_string()]});
     let ambiguous_tools: layer_ui::ToolMemory = serde_json::from_value(amb_val).unwrap();
     let amb_err = import_package_with_tools(&exported1.bytes, PackageKind::WorkspaceBackup, 3_200, Some(&ambiguous_tools)).unwrap_err();
     assert!(amb_err.message.contains("Multiple local brushes"), "{}", amb_err.message);
@@ -999,11 +999,11 @@ impl RawStoreInspect for FaultyStore {
 #[test]
 fn pending_brush_op_completes_on_flush_error_reload_error_retry_and_close() {
     let gpen = DefaultBrushPreset::GPen as u32;
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
 
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch_without_pump(UiAction::SetToolSetting { id: "hardness".into(), value: 0.31 });
     assert!(win.controller.manager.dirty());
     store.faults.borrow_mut().fail_commits = 1;
@@ -1017,11 +1017,11 @@ fn pending_brush_op_completes_on_flush_error_reload_error_retry_and_close() {
     assert!(win.controller.view.error.is_none());
     win.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.44 });
     win.flush_save();
-    assert!((win.editing().tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.44).abs() < 1e-3);
+    assert!((win.editing().tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.44).abs() < 1e-3);
 
     let store2 = FaultyStore::new(BrowserTestStore::new());
     let mut win2 = ControllerWindow::open(store2.clone(), Platform::Gtk, 2_000);
-    win2.dispatch(UiAction::SelectBrush { id: spray });
+    win2.dispatch(UiAction::SelectBrush { id: airbrush });
     win2.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let (op_tx, op_rx) = async_channel::bounded(1);
     {
@@ -1054,7 +1054,7 @@ fn pending_brush_op_completes_on_flush_error_reload_error_retry_and_close() {
 
     let store3 = FaultyStore::new(BrowserTestStore::new());
     let mut win3 = ControllerWindow::open(store3.clone(), Platform::Gtk, 3_000);
-    win3.dispatch(UiAction::SelectBrush { id: spray });
+    win3.dispatch(UiAction::SelectBrush { id: airbrush });
     win3.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let (op_tx3, op_rx3) = async_channel::bounded(1);
     {
@@ -1079,7 +1079,7 @@ fn pending_brush_op_completes_on_flush_error_reload_error_retry_and_close() {
 
     let store4 = FaultyStore::new(BrowserTestStore::new());
     let mut win4 = ControllerWindow::open(store4.clone(), Platform::Gtk, 4_000);
-    win4.dispatch(UiAction::SelectBrush { id: spray });
+    win4.dispatch(UiAction::SelectBrush { id: airbrush });
     let (op_tx4, op_rx4) = async_channel::bounded(1);
     store4.faults.borrow_mut().apply_op_gate = Some(op_rx4);
     win4.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: gpen } });
@@ -1092,18 +1092,18 @@ fn pending_brush_op_completes_on_flush_error_reload_error_retry_and_close() {
     assert!(!win4.host.session.has_queued_brush_input());
     let after_close: layer_ui::EditingState = serde_json::from_str(&store4.raw_editing_json().unwrap()).unwrap();
     assert!(pinned_ids(&after_close.tools).contains(&gpen));
-    assert!((after_close.tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.35).abs() < 1e-3);
+    assert!((after_close.tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.35).abs() < 1e-3);
 }
 
 #[test]
 fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain_cleanly() {
     let gpen = DefaultBrushPreset::GPen as u32;
     let monoline = DefaultBrushPreset::Monoline as u32;
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
 
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     let (op_tx, op_rx) = async_channel::bounded(1);
     store.faults.borrow_mut().apply_op_gate = Some(op_rx);
     win.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: gpen } });
@@ -1112,7 +1112,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     win.dispatch_without_pump(UiAction::SetToolSetting { id: "hardness".into(), value: 0.29 });
 
     let mut host_b = crate::test_support::uncovered(layer_host::NativeHost::new(Platform::Gtk).unwrap());
-    host_b.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
+    host_b.dispatch(UiAction::SelectBrush { id: airbrush }).unwrap();
     host_b.session.inherit_window_state(&win.host.session).unwrap();
     win.host.session.suspend_renderer().unwrap();
     win.host.session.park_document().unwrap();
@@ -1123,7 +1123,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     win.pump();
     assert!(!win.host.session.has_queued_brush_input());
     assert!(pinned_ids(&win.editing().tools).contains(&gpen));
-    assert!((win.editing().tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.29).abs() < 1e-3);
+    assert!((win.editing().tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.29).abs() < 1e-3);
     host_a.session.inherit_window_state(&win.host.session).unwrap();
     assert!(!host_a.session.has_queued_brush_input());
     assert!(pinned_ids(&host_a.session.editing_state().tools).contains(&gpen));
@@ -1131,7 +1131,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     let shared = BrowserTestStore::new();
     let faulty_a = FaultyStore::new(shared.clone());
     let mut a = ControllerWindow::open(faulty_a.clone(), Platform::Gtk, 2_000);
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let (tools_tx, tools_rx) = async_channel::bounded(1);
     faulty_a.faults.borrow_mut().tools_gate = Some(tools_rx);
@@ -1164,12 +1164,12 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     a.pump();
     assert!(!a.host.session.has_queued_brush_input());
     assert!(!a.editing().tools.exists(copy_id));
-    assert_eq!(a.editing().preset, spray);
-    assert!((a.editing().tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.24).abs() < 1e-3);
+    assert_eq!(a.editing().preset, airbrush);
+    assert!((a.editing().tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.24).abs() < 1e-3);
 
     let store_q = FaultyStore::new(BrowserTestStore::new());
     let mut wq = ControllerWindow::open(store_q.clone(), Platform::Gtk, 3_000);
-    wq.dispatch(UiAction::SelectBrush { id: spray });
+    wq.dispatch(UiAction::SelectBrush { id: airbrush });
     wq.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     wq.dispatch_without_pump(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } });
     let tip_req = wq.host.session.state().requests.iter()
@@ -1192,13 +1192,13 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     q_tx.try_send(()).unwrap();
     wq.pump();
     assert_eq!(wq.editing().preset, monoline);
-    assert!((wq.editing().tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.21).abs() < 1e-3);
-    assert!(wq.editing().tools.tips.contains_key(&spray));
+    assert!((wq.editing().tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.21).abs() < 1e-3);
+    assert!(wq.editing().tools.tips.contains_key(&airbrush));
     assert!(!wq.editing().tools.tips.contains_key(&monoline));
 
     let store_u = FaultyStore::new(BrowserTestStore::new());
     let mut wu = ControllerWindow::open(store_u.clone(), Platform::Gtk, 4_000);
-    wu.dispatch(UiAction::SelectBrush { id: spray });
+    wu.dispatch(UiAction::SelectBrush { id: airbrush });
     wu.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let (u_tx, u_rx) = async_channel::bounded(1);
     store_u.faults.borrow_mut().apply_op_gate = Some(u_rx);
@@ -1217,7 +1217,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     u_tx.try_send(()).unwrap();
     wu.pump();
     assert!(serde_json::to_value(&wu.editing().tools).unwrap()["brushes"].as_object().is_none_or(|m| m.is_empty()));
-    assert_eq!(wu.editing().preset, spray);
+    assert_eq!(wu.editing().preset, airbrush);
 }
 
 fn run_saved_brush_change_suite<S: RawStoreInspect>(store: S, platform: Platform) {
@@ -1278,14 +1278,14 @@ fn a_reset_and_two_windows_change_a_saved_brush_the_same_on_sqlite_and_browser()
 
 #[test]
 fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enforces_placement() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let paintbrush = DefaultBrushPreset::Paintbrush as u32;
     let gpen = DefaultBrushPreset::GPen as u32;
     let store = BrowserTestStore::new();
     let mut a = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
     let mut b = ControllerWindow::open(store.clone(), Platform::Gtk, 2_000);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let brush_x = a.editing().preset;
@@ -1309,7 +1309,7 @@ fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enfor
     assert_ne!(stored_after_mixed.preset, brush_x);
     assert!((stored_after_mixed.tools.overrides.get(&brush_y).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.28).abs() < 1e-3);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let brush_z = a.editing().preset;
@@ -1405,10 +1405,10 @@ fn import_handle_and_path_never_read_bytes_on_editor_thread() {
 
 #[test]
 fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.21 });
     win.flush_save();
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
@@ -1422,9 +1422,9 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     win.dispatch_without_pump(UiAction::SetToolSetting { id: "hardness".into(), value: 0.66 });
     win.dispatch_without_pump(UiAction::Invoke { command: layer_ui::CommandId::ResetBrush });
     win.dispatch_without_pump(UiAction::BrushSettings {
-        action: BrushSettingsAction::Menu { id: spray, action: BrushMenuAction::Reset },
+        action: BrushSettingsAction::Menu { id: airbrush, action: BrushMenuAction::Reset },
     });
-    assert!((win.editing().tools.overrides.get(&spray).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.21).abs() < 1e-3);
+    assert!((win.editing().tools.overrides.get(&airbrush).and_then(|m| m.get("hardness")).copied().unwrap_or(0.0) - 0.21).abs() < 1e-3);
     dup_tx.try_send(()).unwrap();
     win.pump();
     win.flush_save();
@@ -1432,10 +1432,10 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     let copy = win.editing().preset;
     assert!(win.editing().tools.has_own_brush(copy));
     assert!(!win.editing().tools.overrides.contains_key(&copy));
-    assert!(!win.editing().tools.overrides.contains_key(&spray));
+    assert!(!win.editing().tools.overrides.contains_key(&airbrush));
     let persisted: layer_ui::EditingState = serde_json::from_str(&store.inner.raw_editing_json().unwrap()).unwrap();
     assert!(!persisted.tools.overrides.contains_key(&copy));
-    assert!(!persisted.tools.overrides.contains_key(&spray));
+    assert!(!persisted.tools.overrides.contains_key(&airbrush));
 
     let toolbar_tiles: Vec<u32> = win
         .host
@@ -1543,19 +1543,19 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
 
 #[test]
 fn failed_reload_after_peer_allocation_uses_committed_id_for_queued_edit() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let shared = BrowserTestStore::new();
     let faulty_a = FaultyStore::new(shared.clone());
     let mut a = ControllerWindow::open(faulty_a.clone(), Platform::Gtk, 1_000);
     let mut b = ControllerWindow::open(shared.clone(), Platform::Gtk, 2_000);
 
-    b.dispatch(UiAction::SelectBrush { id: spray });
+    b.dispatch(UiAction::SelectBrush { id: airbrush });
     b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let peer_copy = b.editing().preset;
     assert_eq!(peer_copy, layer_ui::OWN_BRUSH_FIRST);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let (op_tx, op_rx) = async_channel::bounded(1);
     let (retry_tx, retry_rx) = async_channel::bounded(1);
@@ -1599,11 +1599,11 @@ fn failed_reload_after_peer_allocation_uses_committed_id_for_queued_edit() {
 
 #[test]
 fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let store = BrowserTestStore::new();
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
 
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let copy = win.editing().preset;
@@ -1704,15 +1704,15 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
 
 #[test]
 fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swallowing_change() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let gpen = DefaultBrushPreset::GPen as u32;
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::SelectBrush { id: gpen });
     assert_eq!(
         win.editing().tool_slots.choices.get(&ToolSlotId::Paint),
-        Some(&ToolVariant::BrushPreset { id: spray })
+        Some(&ToolVariant::BrushPreset { id: airbrush })
     );
 
     let key = |pressed: bool| layer_ui::UiInput::Key {
@@ -1726,11 +1726,11 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
     };
     win.host.session.input(key(true)).unwrap();
     assert_ne!(win.host.session.state().brush.preset, gpen);
-    assert_ne!(win.host.session.state().brush.preset, spray);
+    assert_ne!(win.host.session.state().brush.preset, airbrush);
     assert_eq!(win.host.session.state().brush.tool, Tool::Brush);
     assert_eq!(
         win.editing().tool_slots.choices.get(&ToolSlotId::Paint),
-        Some(&ToolVariant::BrushPreset { id: spray })
+        Some(&ToolVariant::BrushPreset { id: airbrush })
     );
 
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
@@ -1769,7 +1769,7 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
     let after_reload = win.host.session.dispatch(UiAction::SetColor { rgba: [0.15, 0.35, 0.55, 1.0] }).unwrap();
     assert_ne!(after_reload.regions, 0);
 
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.24 });
     win.flush_save();
 
@@ -1790,7 +1790,7 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
     let after_reset: layer_ui::EditingState = serde_json::from_str(&store.inner.raw_editing_json().unwrap()).unwrap();
     assert!(after_reset.tools.overrides.is_empty());
 
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.33 });
     win.flush_save();
     let (dup3_tx, dup3_rx) = async_channel::bounded(1);
@@ -1820,7 +1820,7 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
     let after_controller_reset: layer_ui::EditingState = serde_json::from_str(&store.inner.raw_editing_json().unwrap()).unwrap();
     assert!(after_controller_reset.tools.overrides.is_empty());
 
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::SelectBrush { id: gpen });
     win.host.session.input(key(true)).unwrap();
     let (dup4_tx, dup4_rx) = async_channel::bounded(1);
@@ -1841,10 +1841,10 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
 
 #[test]
 fn lookup_completion_succeeds_while_brush_op_is_pending() {
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::SelectBrush { id: airbrush });
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     win.dispatch(UiAction::Effect {
         action: layer_ui::EffectAction::Insert { effect: "color_lookup".into() },

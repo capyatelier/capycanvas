@@ -25,8 +25,8 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(listed.len(), s.state.tool_settings.len());
     assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
     let size = view.row("size").unwrap();
-    assert_eq!((size.setting.details.inputs.as_slice(), size.setting.details.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 34 px. Click to reset."));
-    assert!(view.row("hardness").unwrap().setting.details.inputs.is_empty());
+    assert_eq!((size.setting.details.inputs.as_slice(), size.setting.details.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 50 px. Click to reset."));
+    assert!(view.row("opacity").unwrap().setting.details.inputs.is_empty());
     let stroke = view.group(BrushSettingsSection::Stroke).expect("stroke");
     let spacing = stroke.rows.iter().find(|row| row.setting.id == "spacing").expect("spacing");
     assert!(!spacing.changed);
@@ -39,8 +39,10 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert!(!view.group(BrushSettingsSection::Tip).unwrap().changed);
 
     let in_panel = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("spacing").unwrap().in_tool_panel;
-    assert_eq!(in_panel(&s), Some(false));
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() } }).unwrap();
+    for shown in [true, false] {
+        assert_eq!(in_panel(&s), Some(shown));
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() } }).unwrap();
+    }
     assert_eq!(in_panel(&s), Some(true));
     assert!(s.state.tool_panel_settings().any(|setting| setting.id == "spacing"));
     let row = |s: &UiSession<Recorder>, id: &str| s.state.brush_settings.as_ref().unwrap().row(id).unwrap().clone();
@@ -58,7 +60,7 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(shown(&s), [BrushSettingsSection::Stroke, BrushSettingsSection::Tip, BrushSettingsSection::Texture, BrushSettingsSection::Color, BrushSettingsSection::Blending, BrushSettingsSection::Mixing]);
     assert_eq!(view.shown[1].rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), ["size_jitter", "rotation_jitter"]);
     assert!(view.shown[1].choices.is_empty(), "a search lists only the settings it matches");
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "glaze".into() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "overlap".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!(shown(&s), [BrushSettingsSection::Blending]);
     assert!(view.shown[0].choices.iter().any(|choice| matches!(choice.option, ToolOption::Choice { id: "overlap", .. })));
@@ -320,7 +322,7 @@ fn brush_settings_undo_steps_back_through_edits_and_a_slider_drag_is_one_step() 
     assert!(!view(&s).can_undo && view(&s).can_redo);
     step(&mut s, BrushSettingsAction::Redo);
     assert_eq!(s.engine.configured_brush().spacing, 0.5);
-    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size_jitter".into(), value: 0.2 }).unwrap();
     assert!(!view(&s).can_redo, "a new edit clears redo");
     let eraser = DefaultBrushPreset::Eraser as u32;
     s.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
@@ -328,7 +330,7 @@ fn brush_settings_undo_steps_back_through_edits_and_a_slider_drag_is_one_step() 
     step(&mut s, BrushSettingsAction::Undo);
     assert_eq!(s.state.brush.preset, eraser, "undoing another brush leaves the active brush active");
     assert_eq!(view(&s).highlighted_brush, Some(spray));
-    assert!(!s.tools.overrides.get(&spray).is_some_and(|m| m.contains_key("hardness")));
+    assert!(!s.tools.overrides.get(&spray).is_some_and(|m| m.contains_key("size_jitter")));
     assert_eq!(s.tools.overrides.get(&spray).and_then(|m| m.get("spacing")).copied(), Some(0.5));
 }
 
@@ -469,18 +471,18 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "size".into() } }).is_err(), "size always shows");
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() } }).unwrap();
-    let mut with_spacing = key.clone();
-    with_spacing.push("spacing");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "size_jitter".into() } }).unwrap();
+    let mut with_jitter = key.clone();
+    with_jitter.push("size_jitter");
     let order = |ids: &[&str]| s.state.tool_settings.iter().map(|setting| setting.id).filter(|id| ids.contains(id)).collect::<Vec<_>>();
-    assert_eq!(panel(&s), order(&with_spacing));
+    assert_eq!(panel(&s), order(&with_jitter));
     let hidden = ring[0];
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: hidden.into() } }).unwrap();
     assert!(!panel(&s).contains(&hidden));
     let chosen = panel(&s);
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
-    assert!(!panel(&s).contains(&"spacing"), "each brush keeps its own panel");
+    assert!(!panel(&s).contains(&"size_jitter"), "each brush keeps its own panel");
     let saved = s.editing_state();
     let mut restored = session(Platform::Gtk);
     restored.restore_editing(saved).unwrap();
@@ -611,10 +613,9 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
 #[test]
 fn the_tip_order_choice_edits_through_the_hosts_toolbar_path() {
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: crate::BrushTipShape::Images } }).unwrap();
     let order = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().order.clone().expect("several images offer an order");
     let ToolOption::Choice { items, .. } = &order.option else { panic!("the order is a choice") };
-    let pick = s.test_wrap_control(ControlSurface::BrushSettings, items[2].action.clone()).unwrap();
+    let pick = s.test_wrap_control(ControlSurface::BrushSettings, items[0].action.clone()).unwrap();
     s.dispatch(pick).unwrap();
     let order = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().order.clone().unwrap();
     assert!(order.changed, "a dropdown choice reaches the brush");

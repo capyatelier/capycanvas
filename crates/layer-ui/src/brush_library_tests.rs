@@ -748,15 +748,14 @@ fn independent_field_undo_pin_neighbors_rename_uid_and_slot_create_undo_work_loc
     let spray = DefaultBrushPreset::Spray as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
     let mut s = open_brush_library(DefaultBrushPreset::Spray);
-    let hardness_orig = s.state.tool_settings.iter().find(|t| t.id == "hardness").map(|t| t.value)
-        .unwrap_or_else(|| s.engine.brush().hardness);
+    let opacity = s.engine.brush().opacity;
 
-    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.22 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.22 }).unwrap();
     let mut remote = s.editing_state();
     remote.tools.set_override(spray, "spacing", 0.77, &Localizer::shared(UiLanguage::English)).unwrap();
     s.apply_external_editing_state(remote).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
-    assert!((s.engine.brush().hardness - hardness_orig).abs() < 1e-3);
+    assert!((s.engine.brush().opacity - opacity).abs() < 1e-3);
     assert!((spacing(&s) - 0.77).abs() < 1e-3);
 
     brush_library(&mut s, BrushLibraryAction::PinBrush { id: gpen }).unwrap();

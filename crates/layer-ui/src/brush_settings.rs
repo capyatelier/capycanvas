@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 214] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 230] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1109,6 +1109,22 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 214] = [
     (layer_core::tip_masks::SPLIT_LINER_TIP_ASSET, MessageId::BRUSH_PRESET_SPLIT_LINER),
     (layer_core::tip_masks::BANDED_INK_TOUCH_TIP_ASSET, MessageId::BRUSH_PRESET_BANDED_INK),
     (layer_core::tip_masks::BANDED_INK_TIP_ASSET, MessageId::BRUSH_PRESET_BANDED_INK),
+    (layer_core::tip_masks::SPATTER_01_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::SPATTER_02_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::SPATTER_03_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::SPATTER_04_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::SPATTER_05_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::SPATTER_06_TIP_ASSET, MessageId::BRUSH_PRESET_SPATTER),
+    (layer_core::tip_masks::TOOTHBRUSH_01_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_02_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_03_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_04_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_05_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_06_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::SPRAY_DROP_01_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
+    (layer_core::tip_masks::SPRAY_DROP_02_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
+    (layer_core::tip_masks::SPRAY_DROP_03_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
+    (layer_core::tip_masks::SPRAY_DROP_04_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

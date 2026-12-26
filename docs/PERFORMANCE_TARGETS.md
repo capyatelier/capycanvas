@@ -202,6 +202,11 @@ measured on low and mid tiers:
   Fit, fresh/s): TCL 220/512 px 19.6/2.6 → 23.5/3.6, MovinkPad 11 44.0/7.7 →
   47.6/9.9, MovinkPad Pro 14 119/69.5 → 119/96.6. 512 px gap p99 809 → 578,
   272 → 186 and 34.8 → 25.7 ms, still misses.
+- Picture drops in the sprays (2026-12-26, against `01dc61bcc7`; TB336FU standing
+  in for the TCL, updates/s at Fit): Spray 60 px 97.1 → 102.9, 512 px 31.3 → 33.1,
+  1024 px 36.3 → 31.9 with one usable run after; Toothbrush Spray 512 px 84.6 →
+  81.5. Gap p99 holds at 60 and 512 px. Spray 512 px stays a shared miss, and
+  1024 px misses by more than before.
 - Gentler fade on round tips (2026-12-26, `36b47af65e` → `01dc61bcc7`; RubensTab
   T8 standing in for the TCL, six mirrored passes, updates/s at Fit): Soft Eraser
   1024 px 42.4 → 42.5, Airbrush 1024 px 56.6 → 55.5 (55.2–57.1 and 54.1–58.1),

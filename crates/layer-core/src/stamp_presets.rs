@@ -39,7 +39,7 @@ fn image(asset: &str) -> BrushTip {
     BrushTip::Mask(AssetId::from(asset))
 }
 
-fn images(assets: &[&str]) -> BrushTip {
+pub(crate) fn images(assets: &[&str]) -> BrushTip {
     BrushTip::Masks { assets: assets.iter().copied().map(AssetId::from).collect(), order: BrushTipOrder::Random }
 }
 
@@ -383,7 +383,10 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..Default::default()
         }),
         P::Spatter => in_own_frame(|| BrushSnapshot {
-            tip: image(PAINT_DROPS_TIP_ASSET),
+            tip: images(&[
+                SPATTER_01_TIP_ASSET, SPATTER_02_TIP_ASSET, SPATTER_03_TIP_ASSET,
+                SPATTER_04_TIP_ASSET, SPATTER_05_TIP_ASSET, SPATTER_06_TIP_ASSET,
+            ]),
             diameter: 110.,
             flow: 1.,
             spacing: 0.2,
@@ -1298,9 +1301,8 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         P::ToothbrushSpray => in_own_frame(|| BrushSnapshot {
             tip: images(&[
-                TOOTHBRUSH_NATURAL_01_TIP_ASSET, TOOTHBRUSH_NATURAL_02_TIP_ASSET, TOOTHBRUSH_NATURAL_03_TIP_ASSET,
-                TOOTHBRUSH_NATURAL_04_TIP_ASSET, TOOTHBRUSH_NATURAL_05_TIP_ASSET, TOOTHBRUSH_NATURAL_06_TIP_ASSET,
-                TOOTHBRUSH_NATURAL_07_TIP_ASSET, TOOTHBRUSH_NATURAL_08_TIP_ASSET,
+                TOOTHBRUSH_01_TIP_ASSET, TOOTHBRUSH_02_TIP_ASSET, TOOTHBRUSH_03_TIP_ASSET,
+                TOOTHBRUSH_04_TIP_ASSET, TOOTHBRUSH_05_TIP_ASSET, TOOTHBRUSH_06_TIP_ASSET,
             ]),
             diameter: 135.,
             hardness: 1.,

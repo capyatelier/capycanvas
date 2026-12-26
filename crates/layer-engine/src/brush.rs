@@ -4524,6 +4524,7 @@ mod tests {
     #[test]
     fn stamp_seeding_is_deterministic_per_dab_and_supports_new_sensors() {
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Spray);
+        brush.tip = layer_core::BrushTip::AnalyticEllipse;
         brush.stabilization.strength = 0.0;
         brush.path.fade_steps = 4;
         brush.shape.initial_direction = true;

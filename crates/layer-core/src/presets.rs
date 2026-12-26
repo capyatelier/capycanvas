@@ -4,7 +4,8 @@ use crate::{
     BrushRendering, BrushSensor, BrushShape, BrushSnapshot, BrushTarget, BrushTip, BrushTransport,
     BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip,
 };
-use crate::stamp_presets::{flow, pressure, size, smear, speed, tilt};
+use crate::stamp_presets::{flow, images, pressure, size, smear, speed, tilt};
+use crate::tip_masks::{SPRAY_DROP_01_TIP_ASSET, SPRAY_DROP_02_TIP_ASSET, SPRAY_DROP_03_TIP_ASSET, SPRAY_DROP_04_TIP_ASSET};
 use std::sync::Arc;
 
 pub const WATERCOLOR_TIP_TEXTURE_ASSET: &str = "builtin:brush-tip/watercolor-ragged-v1";
@@ -376,22 +377,24 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..BrushSnapshot::default()
         }),
         DefaultBrushPreset::Spray => in_own_frame(|| BrushSnapshot {
+            tip: images(&[SPRAY_DROP_01_TIP_ASSET, SPRAY_DROP_02_TIP_ASSET, SPRAY_DROP_03_TIP_ASSET, SPRAY_DROP_04_TIP_ASSET]),
             color_rgba_linear: [0.08, 0.38, 0.12, 1.0],
-            diameter: 34.0,
-            hardness: 0.65,
+            diameter: 50.0,
+            hardness: 1.0,
             flow: 0.28,
-            spacing: 0.34,
+            spacing: 0.27,
             seed: 0x5350_5241,
             path: BrushPath {
                 spacing_jitter: 0.32,
-                jitter_along: 4.5,
-                jitter_across: 4.5,
+                jitter_along: 3.1,
+                jitter_across: 3.1,
                 ..BrushPath::default()
             },
             shape: BrushShape {
-                count: 7,
+                count: 4,
                 count_jitter: 0.45,
-                rotation_jitter: 1.0,
+                flip_x_probability: 0.5,
+                flip_y_probability: 0.5,
                 ..BrushShape::default()
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.1, 0.7)]),

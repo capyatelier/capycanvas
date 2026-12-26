@@ -238,6 +238,22 @@ image_tips! {
     SPLIT_LINER_TIP_ASSET = "split-liner";
     BANDED_INK_TOUCH_TIP_ASSET = "banded-ink-touch";
     BANDED_INK_TIP_ASSET = "banded-ink";
+    SPATTER_01_TIP_ASSET = "spatter-01";
+    SPATTER_02_TIP_ASSET = "spatter-02";
+    SPATTER_03_TIP_ASSET = "spatter-03";
+    SPATTER_04_TIP_ASSET = "spatter-04";
+    SPATTER_05_TIP_ASSET = "spatter-05";
+    SPATTER_06_TIP_ASSET = "spatter-06";
+    TOOTHBRUSH_01_TIP_ASSET = "toothbrush-01";
+    TOOTHBRUSH_02_TIP_ASSET = "toothbrush-02";
+    TOOTHBRUSH_03_TIP_ASSET = "toothbrush-03";
+    TOOTHBRUSH_04_TIP_ASSET = "toothbrush-04";
+    TOOTHBRUSH_05_TIP_ASSET = "toothbrush-05";
+    TOOTHBRUSH_06_TIP_ASSET = "toothbrush-06";
+    SPRAY_DROP_01_TIP_ASSET = "spray-drop-01";
+    SPRAY_DROP_02_TIP_ASSET = "spray-drop-02";
+    SPRAY_DROP_03_TIP_ASSET = "spray-drop-03";
+    SPRAY_DROP_04_TIP_ASSET = "spray-drop-04";
 }
 
 macro_rules! stroke_textures {
