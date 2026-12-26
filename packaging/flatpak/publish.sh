@@ -19,7 +19,7 @@ if [[ ${1:-} == --beta ]]; then
     large_files_url=https://downloads.capycanvas.art/$large_files_prefix
     config=packaging/flatpak/cloudflare/wrangler-beta.jsonc
     branch=beta
-    ref_title='Capy Canvas (Beta)'
+    ref_title='Capy Canvas Beta'
     remote_name=capycanvas-beta
     ref_name=capycanvas-beta.flatpakref
     shopt -s nullglob

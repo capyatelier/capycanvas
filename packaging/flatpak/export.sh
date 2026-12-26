@@ -24,8 +24,7 @@ if [[ -n "${CAPY_BETA_VERSION:-}" ]]; then
     label=$CAPY_BETA_VERSION
     branch=beta
     collection_id=art.capycanvas.Beta
-    repo_title='Capy Canvas Beta'
-    ref_title='Capy Canvas (Beta)'
+    title='Capy Canvas Beta'
     remote_name=capycanvas-beta
     ref_name=capycanvas-beta.flatpakref
     url=${CAPY_FLATPAK_REPO_URL:-https://flatpak-beta.capycanvas.art}
@@ -35,8 +34,7 @@ else
     label=$version
     branch=stable
     collection_id=art.capycanvas.Stable
-    repo_title='Capy Canvas'
-    ref_title='Capy Canvas'
+    title='Capy Canvas'
     remote_name=capycanvas
     ref_name=capycanvas.flatpakref
     url=${CAPY_FLATPAK_REPO_URL:-https://flatpak.capycanvas.art}
@@ -62,11 +60,11 @@ if [[ ${SIGNED:-false} == true ]]; then
     origin=(--repo-url="$url" --gpg-keys="$key")
 fi
 flatpak build-export "${sign[@]}" --collection-id="$collection_id" "$state/repository" "$state/app" "$branch"
-flatpak build-update-repo "${sign[@]}" --title="$repo_title" --default-branch="$branch" \
+flatpak build-update-repo "${sign[@]}" --title="$title" --default-branch="$branch" \
     --generate-static-deltas "${prune[@]}" "$state/repository"
 flatpak build-bundle "${origin[@]}" --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$state/repository" "$output/capycanvas-$label-linux-x86_64.flatpak" art.capycanvas.CapyCanvas "$branch"
 if [[ ${SIGNED:-false} == true ]]; then
-    python3 packaging/flatpak/flatpakref.py "$key" "$url" "$output/$ref_name" "$branch" "$ref_title" "$remote_name"
+    python3 packaging/flatpak/flatpakref.py "$key" "$url" "$output/$ref_name" "$branch" "$title" "$remote_name"
     tar --zstd -cf "$output/capycanvas-$label-flatpak-repository.tar.zst" -C "$state" repository
 fi

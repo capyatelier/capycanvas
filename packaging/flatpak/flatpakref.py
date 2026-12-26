@@ -3,7 +3,7 @@ import pathlib
 import sys
 
 
-def render(key_bytes: bytes, url: str, branch: str = "stable", title: str = "Capy Canvas", remote: str = "capycanvas") -> str:
+def render(key_bytes: bytes, url: str, branch: str, title: str, remote: str) -> str:
     return "\n".join([
         "[Flatpak Ref]",
         "Name=art.capycanvas.CapyCanvas",
@@ -19,11 +19,9 @@ def render(key_bytes: bytes, url: str, branch: str = "stable", title: str = "Cap
 
 
 def main() -> None:
-    args = sys.argv[1:]
-    if len(args) not in (3, 6):
-        sys.exit("Usage: flatpakref.py KEY URL OUTPUT [BRANCH TITLE REMOTE]")
-    key, url, output, *extra = args
-    branch, title, remote = extra if extra else ("stable", "Capy Canvas", "capycanvas")
+    if len(sys.argv) != 7:
+        sys.exit("Usage: flatpakref.py KEY URL OUTPUT BRANCH TITLE REMOTE")
+    key, url, output, branch, title, remote = sys.argv[1:]
     pathlib.Path(output).write_text(render(pathlib.Path(key).read_bytes(), url, branch, title, remote))
 
 

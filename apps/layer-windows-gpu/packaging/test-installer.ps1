@@ -27,8 +27,7 @@ try {
     Assert-Installed
     if($result.signed -and (Get-AuthenticodeSignature -LiteralPath (Join-Path $target 'Uninstall.exe')).Status -ne 'Valid'){throw 'The installed uninstaller is not signed.'}
     $entry=Get-ItemProperty -LiteralPath $uninstall
-    $expectedDisplayVersion=if($result.display_version){$result.display_version}else{$result.version}
-    if($entry.DisplayName -ne $result.name -or $entry.DisplayVersion -ne $expectedDisplayVersion -or $entry.InstallLocation -ne $target){throw 'The uninstall entry does not describe the installed app.'}
+    if($entry.DisplayName -ne $result.name -or $entry.DisplayVersion -ne $result.display_version -or $entry.InstallLocation -ne $target){throw 'The uninstall entry does not describe the installed app.'}
     if((Default 'HKCU:\Software\Classes\.capy') -cne $associationBefore){throw 'The test installer changed the default app for .capy drawings.'}
     if((Default ($progid+'\shell\open\command')) -ne ('"'+$target+'\CapyCanvas.exe" "%1"')){throw 'The .capy open command does not start the installed app.'}
     if(!(Test-Path -LiteralPath $shortcut)){throw 'The Start menu shortcut is missing.'}

@@ -23,7 +23,16 @@ class FlatpakBetaTests(unittest.TestCase):
 
             stable_ref = root / "capycanvas.flatpakref"
             subprocess.run(
-                [sys.executable, str(FLATPAK_DIR / "flatpakref.py"), str(key), "https://flatpak.capycanvas.art", str(stable_ref)],
+                [
+                    sys.executable,
+                    str(FLATPAK_DIR / "flatpakref.py"),
+                    str(key),
+                    "https://flatpak.capycanvas.art",
+                    str(stable_ref),
+                    "stable",
+                    "Capy Canvas",
+                    "capycanvas",
+                ],
                 check=True,
             )
             self.assertEqual(
@@ -51,7 +60,7 @@ class FlatpakBetaTests(unittest.TestCase):
                     "https://flatpak-beta.capycanvas.art",
                     str(beta_ref),
                     "beta",
-                    "Capy Canvas (Beta)",
+                    "Capy Canvas Beta",
                     "capycanvas-beta",
                 ],
                 check=True,
@@ -62,7 +71,7 @@ class FlatpakBetaTests(unittest.TestCase):
                     "[Flatpak Ref]",
                     "Name=art.capycanvas.CapyCanvas",
                     "Branch=beta",
-                    "Title=Capy Canvas (Beta)",
+                    "Title=Capy Canvas Beta",
                     "IsRuntime=false",
                     "SuggestRemoteName=capycanvas-beta",
                     "Url=https://flatpak-beta.capycanvas.art",
@@ -71,6 +80,13 @@ class FlatpakBetaTests(unittest.TestCase):
                     "",
                 ]),
             )
+
+            short = subprocess.run(
+                [sys.executable, str(FLATPAK_DIR / "flatpakref.py"), str(key), "https://flatpak.capycanvas.art", str(stable_ref)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(short.returncode, 0)
 
     def test_publish_beta_deploys_before_pruning_and_writes_beta_headers(self):
         publish_work = ROOT / "target/flatpak-publish"
@@ -122,6 +138,7 @@ class FlatpakBetaTests(unittest.TestCase):
             assets = publish_work / "assets"
             ref_text = (assets / "capycanvas-beta.flatpakref").read_text()
             self.assertIn("Branch=beta\n", ref_text)
+            self.assertIn("Title=Capy Canvas Beta\n", ref_text)
             self.assertIn("SuggestRemoteName=capycanvas-beta\n", ref_text)
             self.assertIn("Url=https://flatpak-beta.capycanvas.art\n", ref_text)
             self.assertEqual(
