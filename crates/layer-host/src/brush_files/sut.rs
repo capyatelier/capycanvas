@@ -9,6 +9,7 @@ use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
+use layer_core::recipe::{Curve, Effect, How, Input, Response, Rule, When};
 use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, MAX_TIP_SIDE};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement,
@@ -72,13 +73,18 @@ impl Dynamic {
     fn drives(self, bits: i64) -> bool { bits & i64::from(self.bit()) != 0 }
 }
 
-struct Effector { drivers: u32, floors: [i32; 4], curves: [Option<Vec<(f32, f32)>>; 2] }
+struct Effector { drivers: u32, floors: [i32; 4], tilt_max: i32, curves: [Option<Vec<(f32, f32)>>; 2] }
 
 impl Effector {
     fn read(blob: &[u8]) -> Option<Self> {
         let [size, _, drivers, pressure, tilt, motion, random, _, pressure_curve, tilt_curve] = Reader::new(blob).words()?;
         let size = size as usize;
         if !matches!(size, 40 | 44 | 48) || size > blob.len() { return None; }
+        let tilt_max = if size >= 44 {
+            Reader::new(&blob[40..]).words::<1>().map_or(100, |[word]| word as i32)
+        } else {
+            100
+        };
         let mut curves = [None, None];
         let mut records = Reader::new(&blob[size..]);
         for (dynamic, length) in [(Dynamic::Pressure, pressure_curve), (Dynamic::Tilt, tilt_curve)] {
@@ -90,11 +96,20 @@ impl Effector {
             let Some(points) = shaped else { break };
             curves[dynamic as usize] = Some(points);
         }
-        Some(Self { drivers, floors: [pressure, tilt, motion, random].map(|floor| floor as i32), curves })
+        Some(Self { drivers, floors: [pressure, tilt, motion, random].map(|floor| floor as i32), tilt_max, curves })
     }
 
     fn floor(&self, dynamic: Dynamic) -> Option<f32> {
         dynamic.drives(self.drivers.into()).then(|| self.floors[dynamic as usize].clamp(0, 100) as f32 / 100.0)
+    }
+
+    fn tilt(&self, base: &'static str) -> Option<TiltRule> {
+        Dynamic::Tilt.drives(self.drivers.into()).then(|| TiltRule {
+            base,
+            least_pct: self.floors[Dynamic::Tilt as usize].clamp(0, 100),
+            most_pct: self.tilt_max.clamp(0, 10000),
+            curve: self.curves[Dynamic::Tilt as usize].as_deref().unwrap_or(&STRAIGHT_RESPONSE).to_vec(),
+        })
     }
 
     fn random_floor_alone(&self) -> Option<i32> { (self.drivers == Dynamic::Random.bit()).then_some(self.floors[Dynamic::Random as usize]) }
@@ -579,14 +594,25 @@ fn mean_ink(pixels: &[u8]) -> f32 {
 
 type Responses = Vec<(u8, PenInput, &'static str, Vec<[f32; 2]>)>;
 
+#[derive(Debug, PartialEq)]
+struct TiltRule {
+    base: &'static str,
+    least_pct: i32,
+    most_pct: i32,
+    curve: Vec<(f32, f32)>,
+}
+
+const ASPECT_TILT_STEPS: usize = 32;
+
 fn apply_effector(
     settings: &mut BTreeMap<String, f32>,
     responses: &mut Responses,
-    base: &str,
+    tilt_rules: &mut Vec<TiltRule>,
+    base: &'static str,
     eff: &Effector,
     priority: u8,
 ) {
-    for (input, dynamic) in [(PenInput::Pressure, Dynamic::Pressure), (PenInput::Tilt, Dynamic::Tilt), (PenInput::Speed, Dynamic::Motion)] {
+    for (input, dynamic) in [(PenInput::Pressure, Dynamic::Pressure), (PenInput::Speed, Dynamic::Motion)] {
         let Some(floor) = eff.floor(dynamic) else { continue };
         let key = format!("{base}@{}", input.key());
         let amount = (1.0 - floor).clamp(0.0, 1.0);
@@ -602,12 +628,75 @@ fn apply_effector(
             responses.push((priority, input, key, curve));
         }
     }
+    if let Some(rule) = eff.tilt(base) {
+        tilt_rules.push(rule);
+    }
     if let Some(r) = eff.floor(Dynamic::Random) {
         let amt = (1.0 - r).clamp(0.0, 1.0);
         if base != "size" || amt > 0.0 {
             settings.insert(format!("{base}@random"), amt);
         }
     }
+}
+
+fn tilt_rule(rule: &TiltRule, full_roundness: f32) -> Option<Rule> {
+    let target = match rule.base {
+        "opacity" => "stamp_opacity",
+        "roundness" => "aspect",
+        other => other,
+    };
+    let flipped_raw: Vec<(f32, f32)> = rule.curve.iter().map(|&(x, y)| (1.0 - x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))).collect();
+    let flipped = normalize_capy_curve(&flipped_raw).unwrap_or_else(|| FALLING_CURVE.to_vec());
+    if target == "aspect" {
+        let (least, most) = (rule.least_pct as f32 / 100.0, rule.most_pct as f32 / 100.0);
+        let samples: Vec<f32> = (0..=ASPECT_TILT_STEPS)
+            .map(|step| {
+                let t = step as f32 / ASPECT_TILT_STEPS as f32;
+                let share = least + (most - least) * layer_core::curve_value(&flipped, t).clamp(0.0, 1.0);
+                let roundness = (full_roundness * share).clamp(FLATTEST_TIP, 1.0);
+                full_roundness / roundness
+            })
+            .collect();
+        let (lo, hi) = samples.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        if (hi - lo) <= 1e-6 {
+            return ((lo - 1.0).abs() > 1e-6).then(|| Rule {
+                id: "tilt-aspect".into(), target: "aspect", how: How::Multiply,
+                effect: Effect::Value(f64::from(lo)), when: When::new(), scale: None,
+            });
+        }
+        let points: Vec<[f64; 2]> = samples.iter().enumerate()
+            .map(|(step, &v)| [f64::from(step as f32 / ASPECT_TILT_STEPS as f32), f64::from(((v - lo) / (hi - lo)).clamp(0.0, 1.0))])
+            .collect();
+        return Some(Rule {
+            id: "tilt-aspect".into(), target: "aspect", how: How::Multiply,
+            effect: Effect::Driven(
+                Response { by: Input::Tilt, range: [0.0, 90.0], curve: Some(Curve { points, straight: true }) },
+                [f64::from(lo), f64::from(hi)],
+            ),
+            when: When::new(), scale: None,
+        });
+    }
+    let (least, most) = (f64::from(rule.least_pct) / 100.0, f64::from(rule.most_pct) / 100.0);
+    if (most - least).abs() <= 1e-6 {
+        return ((least - 1.0).abs() > 1e-6).then(|| Rule {
+            id: format!("tilt-{target}"), target, how: How::Multiply,
+            effect: Effect::Value(least), when: When::new(), scale: None,
+        });
+    }
+    let (out, points) = if most >= least {
+        ([least, most], flipped)
+    } else {
+        ([most, least], flipped.into_iter().map(|[x, y]| [x, 1.0 - y]).collect())
+    };
+    let curve = (points != LINEAR_CURVE).then(|| Curve {
+        points: points.into_iter().map(|[x, y]| [f64::from(x), f64::from(y)]).collect(),
+        straight: false,
+    });
+    Some(Rule {
+        id: format!("tilt-{target}"), target, how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Tilt, range: [0.0, 90.0], curve }, out),
+        when: When::new(), scale: None,
+    })
 }
 
 pub fn read_sut(
@@ -674,6 +763,7 @@ pub fn read_sut(
         }
         let mut settings = stamp_brush_base();
         let mut responses = Responses::new();
+        let mut tilt_rules = Vec::new();
         let mut length = |k: &str, unit_k: &str| -> Option<f32> {
             let unit = num(unit_k).unwrap_or(0.0);
             let val = num(k)?;
@@ -838,7 +928,7 @@ pub fn read_sut(
         if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
             if num("brushusespray").is_none_or(|v| v == 0.0) && let Some(eff) = effector("brushintervaleffector") {
-                apply_effector(&mut settings, &mut responses, "spacing", &eff, 6);
+                apply_effector(&mut settings, &mut responses, &mut tilt_rules, "spacing", &eff, 6);
             }
         } else {
             let auto_sp = match num("brushautointervaltype").map(|v| v as i64) {
@@ -864,7 +954,7 @@ pub fn read_sut(
                 settings.insert("scatter_bias".into(), ((bias / 100.0) as f32).clamp(-1.0, 1.0));
             }
             if let Some(eff) = effector("brushspraydensityeffector") {
-                apply_effector(&mut settings, &mut responses, "count", &eff, 4);
+                apply_effector(&mut settings, &mut responses, &mut tilt_rules, "count", &eff, 4);
             }
         }
         for (priority, (col, target)) in [
@@ -874,7 +964,7 @@ pub fn read_sut(
             ("brushthicknesseffector", "roundness"),
         ].into_iter().enumerate() {
             if let Some(eff) = effector(col) {
-                apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
+                apply_effector(&mut settings, &mut responses, &mut tilt_rules, target, &eff, priority as u8);
             }
         }
         let of_stroke = num("brushinouttype").is_some_and(|v| v == 1.0);
@@ -962,7 +1052,7 @@ pub fn read_sut(
                 settings.insert("wet_transparency".into(), WetTransparency::Smear as u8 as f32);
             }
             if density > 0.0 && mode != SMEAR && let Some(eff) = effector("brushmixalphaeffector") {
-                apply_effector(&mut settings, &mut responses, "charge", &eff, 5);
+                apply_effector(&mut settings, &mut responses, &mut tilt_rules, "charge", &eff, 5);
             }
             if mode == RUNNING {
                 let blur = num("brushblur").map_or(0.3, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
@@ -984,6 +1074,7 @@ pub fn read_sut(
             let stamped = |key: &str| ["spacing", "roundness", "rotation_jitter"].iter().any(|own| key.starts_with(own));
             settings.retain(|key, _| !stamped(key));
             responses.retain(|response| !stamped(response.2));
+            tilt_rules.retain(|rule| !stamped(rule.base));
             settings.extend([
                 ("spacing", RIBBON_SPACING), ("roundness", 1.0), ("angle", 0.0), ("angle_follow", 1.0), ("overlap", BrushAccumulation::Max as u8 as f32),
                 ("grain_depth", 1.0), ("grain_mode", GrainBlendMode::Multiply as u8 as f32), ("grain_placement", GrainPlacement::FollowsStroke as u8 as f32),
@@ -1019,24 +1110,35 @@ pub fn read_sut(
                     if let Some(share) = percent(column, -100.0) { settings.insert(key.into(), share); }
                 }
                 if let Some(eff) = effector("texturedensityeffector") {
-                    apply_effector(&mut settings, &mut responses, "grain_depth", &eff, 5);
+                    apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
+                    if placement == GrainPlacement::PerStroke {
+                        tilt_rules.retain(|rule| rule.base != "grain_depth");
+                    }
                 }
             } else {
                 missing_materials = true;
             }
         }
         responses.sort_by_key(|response| response.0);
-        let mut curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed, PenInput::Random].into_iter()
+        let mut curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()
             .flat_map(|input| {
                 let shared = (input == PenInput::Random).then_some(LINEAR_CURVE.as_slice());
                 input_curves(input, shared, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice())))
             })
             .collect();
         start_from_flattest_tip(&mut settings, &mut curves);
+        let other_roundness_least = PenInput::ALL.into_iter()
+            .filter_map(|input| settings.get(&format!("roundness@{}", input.key())).copied().filter(|&amt| amt > 0.0))
+            .fold(1.0_f32, |prod, amt| prod * (1.0 - amt));
+        let full_roundness = (settings.get("roundness").copied().unwrap_or(1.0) / other_roundness_least.max(FLATTEST_TIP * FLATTEST_TIP))
+            .clamp(FLATTEST_TIP, 1.0);
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;
         let mut brush = PackBrush { set, curves, texture, ..imported_brush(name.to_string(), settings, tip) };
         let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+        for rule in &tilt_rules {
+            recipe.main.rules.extend(tilt_rule(rule, full_roundness));
+        }
         let pictures = ["brushpatternimagearray", "textureimage", "dualpatternimagearray", "dualtextureimage"].into_iter().filter_map(blob).flat_map(pattern_keys);
         recipe.source = named("clip_studio", values::of_row(vt, vr), pictures);
         recipes.push(recipe);
@@ -1179,6 +1281,7 @@ mod tests {
         let both = Effector::read(&effector_bytes(drivers, [20, 150, 0, -100], &pressure, &tilt)).unwrap();
         assert_eq!(both.curves, [Some(vec![(0.0, 0.1), (0.5, 0.5), (1.0, 0.2)]), Some(vec![(0.0, 1.0), (1.0, 0.0)])]);
         assert_eq!([Dynamic::Pressure, Dynamic::Tilt, Dynamic::Random].map(|d| both.floor(d)), [Some(0.2), None, Some(0.0)]);
+        assert_eq!(both.tilt_max, 100);
         assert_eq!(both.random_floor_alone(), None);
 
         let after_broken = Effector::read(&effector_bytes(Dynamic::Random.bit(), [0; 4], &broken, &tilt)).unwrap();
@@ -1186,11 +1289,15 @@ mod tests {
         let tilt_only = Effector::read(&effector_bytes(0, [0; 4], &[], &tilt)).unwrap();
         assert_eq!(tilt_only.curves, [None, Some(vec![(0.0, 1.0), (1.0, 0.0)])]);
 
-        let mut oversized = effector_bytes(0, [0; 4], &[], &[]);
+        let mut oversized = effector_bytes(Dynamic::Tilt.bit(), [0, 25, 0, 0], &[], &[]);
         oversized[3] = 44;
         assert!(Effector::read(&oversized).is_none());
-        oversized.extend([0; 4]);
-        assert!(Effector::read(&oversized).is_some());
+        oversized.extend(400u32.to_be_bytes());
+        let extended = Effector::read(&oversized).unwrap();
+        assert_eq!(extended.tilt("size"), Some(TiltRule { base: "size", least_pct: 25, most_pct: 400, curve: STRAIGHT_RESPONSE.to_vec() }));
+        oversized[3] = 48;
+        oversized.extend(0u32.to_be_bytes());
+        assert_eq!(Effector::read(&oversized).unwrap().tilt_max, 400);
         oversized[3] = 42;
         assert!(Effector::read(&oversized).is_none());
     }

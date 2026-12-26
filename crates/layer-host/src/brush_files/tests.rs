@@ -4476,6 +4476,206 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     assert!((dab_shared[0].radii[0] * 2.0 - after_shared.resolved_diameter() * expected_overall).abs() < 0.25);
 }
 
+fn make_effector_full(
+    header_size: u32,
+    on: u32,
+    least: [u32; 4],
+    tilt_max: u32,
+    pressure: &[(f64, f64)],
+    tilt: &[(f64, f64)],
+) -> Vec<u8> {
+    let encode_curve = |pts: &[(f64, f64)]| {
+        let mut c = Vec::new();
+        if !pts.is_empty() {
+            for v in [12u32, pts.len() as u32, 16] { c.extend(v.to_be_bytes()); }
+            for &(x, y) in pts { c.extend(x.to_be_bytes()); c.extend(y.to_be_bytes()); }
+        }
+        c
+    };
+    let (p_bytes, t_bytes) = (encode_curve(pressure), encode_curve(tilt));
+    let mut out = Vec::new();
+    for v in [header_size, 0x1f0, on, least[0], least[1], least[2], least[3], 0, p_bytes.len() as u32, t_bytes.len() as u32] {
+        out.extend(v.to_be_bytes());
+    }
+    if header_size >= 44 { out.extend(tilt_max.to_be_bytes()); }
+    if header_size >= 48 { out.extend(0u32.to_be_bytes()); }
+    out.extend(p_bytes);
+    out.extend(t_bytes);
+    out
+}
+
+#[test]
+fn clip_studio_tilt_runs_over_ninety_degrees_with_maximum_curves_and_targets() {
+    let straight = [(0.0, 0.0), (1.0, 1.0)];
+    let shading = [(0.0, 1.0), (0.245, 0.427), (0.527, 0.0), (1.0, 0.0)];
+    let arched = [(0.0, 0.0), (0.5, 1.0), (0.8, 1.0), (1.0, 0.5)];
+    let flat_max = [(0.0, 1.0), (1.0, 1.0)];
+    let heavy_tilt = [(0.0, 1.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)];
+
+    let probe = |brush: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32| -> layer_render::Dab {
+        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        generator.reset_for_stroke(layer_core::StrokeId(1), brush);
+        let mut dabs = Vec::new();
+        generator.append(
+            layer_core::StrokePoint {
+                position: layer_core::Point { x: 64.0, y: 64.0 },
+                pressure,
+                tilt: [lean_deg.to_radians(), 0.0],
+                twist: 0.0,
+                elapsed_micros: 0,
+            },
+            brush,
+            &mut dabs,
+        );
+        dabs[0]
+    };
+    let round_trip = |read: &ReadBrushArchive, idx: usize| -> (layer_core::BrushSnapshot, layer_core::BrushSnapshot) {
+        let packed = &read.imported.pack.brushes[idx];
+        let direct = packed.painted().unwrap();
+        let raw = packed.recipe.read(&packed.name).unwrap();
+        let written = layer_core::recipe::write(&raw);
+        let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("tilt recipe did not validate: {written}");
+        };
+        let compiled = layer_core::recipe::compile(&reopened, &|kind, name| match kind {
+            layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+            layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+            layer_core::recipe::PictureUse::Original => None,
+        }).unwrap().brush;
+        (direct, compiled)
+    };
+
+    let flipped_curve = |pts: &[(f64, f64)]| -> Vec<[f32; 2]> {
+        let mut flipped: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [1.0 - x as f32, y as f32]).collect();
+        flipped.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        flipped
+    };
+    let shade_at = |lean: f32| 25.0 * (1.0 + 3.0 * layer_core::curve_value(&flipped_curve(&shading), lean / 90.0));
+    let arched_at = |lean: f32| (80.0 * layer_core::curve_value(&flipped_curve(&arched), lean / 90.0)).max(0.01);
+    let size_cases = [
+        ("F07", 18.0, 44, 0x20, [0, 0, 0, 0], 100, &[][..], &straight[..], [18.0, 14.0, 10.0, 6.0, 0.01]),
+        ("F08", 18.0, 44, 0x20, [0, 0, 0, 0], 200, &[], &straight, [36.0, 28.0, 20.0, 12.0, 0.01]),
+        ("F09", 18.0, 44, 0x20, [0, 0, 0, 0], 400, &[], &straight, [72.0, 56.0, 40.0, 24.0, 0.01]),
+        ("F10", 18.0, 44, 0x20, [0, 100, 0, 0], 400, &[], &straight, [72.0, 60.0, 48.0, 36.0, 18.0]),
+        ("Hdr40", 18.0, 40, 0x20, [0, 0, 0, 0], 999, &[], &straight, [18.0, 14.0, 10.0, 6.0, 0.01]),
+        ("Shade", 25.0, 44, 0x20, [0, 100, 0, 0], 400, &[], &shading, [25.0, 25.0, 25.0, shade_at(60.0), 100.0]),
+        ("Arched", 80.0, 40, 0x20, [0, 0, 0, 0], 100, &[], &arched, [40.0, 80.0, 80.0, arched_at(60.0), 0.01]),
+        ("Flat48", 18.0, 48, 0x20, [0, 0, 0, 0], 400, &[], &flat_max, [72.0, 72.0, 72.0, 72.0, 72.0]),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", size_cases.iter().enumerate().map(|(i, c)| vec![SqlValue::Text(c.0.into()), SqlValue::Int(i as i64 + 1)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB)",
+            size_cases.iter().enumerate().map(|(i, c)| vec![
+                SqlValue::Int(i as i64 + 1), SqlValue::Real(c.1),
+                SqlValue::Blob(make_effector_full(c.2, c.3, c.4, c.5, c.6, c.7)),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "tilt-sizes.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let leans = [0.0f32, 20.0, 40.0, 60.0, 90.0];
+    for (idx, case) in size_cases.iter().enumerate() {
+        let (direct, reopened) = round_trip(&read, idx);
+        assert_eq!(direct.diameter, case.1 as f32, "{}", case.0);
+        assert_eq!(reopened.diameter, case.1 as f32, "{}", case.0);
+        for (lean, expected) in leans.into_iter().zip(case.8) {
+            let w_direct = probe(&direct, 1.0, lean).radii[0] * 2.0;
+            let w_reopen = probe(&reopened, 1.0, lean).radii[0] * 2.0;
+            assert!((w_direct - w_reopen).abs() < 1e-3, "{} at {lean}°: {w_direct} vs {w_reopen}", case.0);
+            assert!((w_direct - expected).abs() <= 0.05, "{} at {lean}°: got {w_direct}, expected {expected}", case.0);
+        }
+    }
+
+    let mix_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![
+            vec![SqlValue::Text("PressureTilt".into()), SqlValue::Int(1)],
+            vec![SqlValue::Text("RandomTilt".into()), SqlValue::Int(2)],
+        ]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(20.0), SqlValue::Blob(make_effector_full(44, 0x30, [0, 100, 0, 0], 400, &straight, &straight))],
+                vec![SqlValue::Int(2), SqlValue::Real(20.0), SqlValue::Blob(make_effector_full(44, 0xa0, [0, 100, 0, 50], 400, &[], &straight))],
+            ],
+        ),
+    ]);
+    let mix_read = read_sut(&mix_db, "tilt-mix.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let (_, pt_brush) = round_trip(&mix_read, 0);
+    for (p, lean, expected) in [(1.0, 0.0, 80.0), (0.5, 0.0, 40.0), (1.0, 90.0, 20.0), (0.5, 90.0, 10.0)] {
+        let w = probe(&pt_brush, p, lean).radii[0] * 2.0;
+        assert!((w - expected).abs() < 0.05, "pressure {p}, lean {lean}°: got {w}, expected {expected}");
+    }
+    let (_, rt_brush) = round_trip(&mix_read, 1);
+    let mut rt_gen = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+    rt_gen.reset_for_stroke(layer_core::StrokeId(2), &rt_brush);
+    let mut rt_dabs = Vec::new();
+    for i in 0..8 {
+        rt_gen.append(layer_core::StrokePoint { position: layer_core::Point { x: 20.0 + i as f32 * 40.0, y: 64.0 }, pressure: 1.0, tilt: [0.0, 0.0], twist: 0.0, elapsed_micros: i * 10_000 }, &rt_brush, &mut rt_dabs);
+    }
+    let rt_widths: Vec<f32> = rt_dabs.iter().map(|d| d.radii[0] * 2.0).collect();
+    assert!(rt_widths.iter().all(|&w| (39.9..=80.1).contains(&w)), "{rt_widths:?}");
+    assert!(rt_widths.iter().copied().fold(f32::INFINITY, f32::min) < rt_widths.iter().copied().fold(0.0, f32::max) - 1.0);
+
+    let tex_png = layer_core::tip_masks::encode_tip_png(16, 16, &[128u8; 256]).unwrap();
+    let tex_tar = make_tar(&[("thumbnail/thumbnail.png", &tex_png)]);
+    let mut tex_blob = vec![0u8; 6];
+    tex_blob.extend(utf16le("0:data:tex-tilt"));
+    tex_blob.extend([0, 0]);
+    let target_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Thick20", "Thick100", "FlowOp", "MixCountSpace", "TexPlot", "TexWhole"].iter().enumerate().map(|(i, n)| vec![SqlValue::Text((*n).into()), SqlValue::Int(i as i64 + 1)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushFlow REAL, Opacity REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSprayDensity INTEGER, BrushUseWatercolor INTEGER, BrushMixColor REAL, BrushMixAlpha REAL, BrushMixColorExtension REAL, TextureImage BLOB, TextureDensity REAL, TextureForPlot INTEGER, BrushThicknessEffector BLOB, BrushFlowEffector BLOB, BrushOpacityEffector BLOB, BrushIntervalEffector BLOB, BrushSprayDensityEffector BLOB, BrushMixAlphaEffector BLOB, TextureDensityEffector BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(20.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 100, 0, 0], 764, &[], &heavy_tilt)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 400, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [0, 50, 0, 0], 400, &straight, &straight)), SqlValue::Blob(make_effector_full(44, 0x20, [0, 20, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                vec![SqlValue::Int(4), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Real(25.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(1), SqlValue::Real(80.0), SqlValue::Real(60.0), SqlValue::Real(50.0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 25, 0, 0], 200, &[], &straight)), SqlValue::Null],
+                vec![SqlValue::Int(5), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(1), SqlValue::Real(10.0), SqlValue::Int(0), SqlValue::Int(4), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob.clone()), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight)), SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x30, [24, 100, 0, 0], 1000, &straight, &shading))],
+                vec![SqlValue::Int(6), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Null, SqlValue::Int(0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(tex_blob), SqlValue::Real(100.0), SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Blob(make_effector_full(44, 0x20, [0, 50, 0, 0], 200, &[], &straight))],
+            ],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tex-tilt".into()), SqlValue::Blob(tex_tar)]]),
+    ]);
+    let target_read = read_sut(&target_db, "tilt-targets.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let (_, thick20) = round_trip(&target_read, 0);
+    let r20_up = probe(&thick20, 1.0, 0.0);
+    let r20_flat = probe(&thick20, 1.0, 90.0);
+    assert!((r20_up.radii[1] / r20_up.radii[0] - 0.20).abs() < 0.01);
+    assert!((r20_flat.radii[1] / r20_flat.radii[0] - 1.0).abs() < 0.01);
+    assert!(r20_flat.radii[1] <= r20_flat.radii[0] + 1e-4);
+
+    let (_, thick100) = round_trip(&target_read, 1);
+    let r100_up = probe(&thick100, 1.0, 0.0);
+    let r100_flat = probe(&thick100, 1.0, 90.0);
+    assert!((r100_up.radii[1] / r100_up.radii[0] - 1.0).abs() < 0.01);
+    assert!((r100_flat.radii[1] / r100_flat.radii[0] - 0.50).abs() < 0.01);
+
+    let (_, flow_op) = round_trip(&target_read, 2);
+    let fo_up = probe(&flow_op, 1.0, 0.0);
+    let fo_mid = probe(&flow_op, 0.5, 0.0);
+    let fo_flat = probe(&flow_op, 1.0, 90.0);
+    let fo_flat_half = probe(&flow_op, 0.5, 90.0);
+    assert!((fo_up.flow - 1.0).abs() < 1e-4 && (fo_mid.flow - 1.0).abs() < 1e-4);
+    assert!((fo_flat.flow - 0.5).abs() < 1e-4 && (fo_flat_half.flow - 0.25).abs() < 1e-4);
+    assert!((fo_up.color_rgba_linear[3] - 1.0).abs() < 1e-4 && (fo_flat.color_rgba_linear[3] - 0.2).abs() < 1e-4);
+
+    let (_, mix_cs) = round_trip(&target_read, 3);
+    assert!(probe(&mix_cs, 1.0, 0.0).material[2] > probe(&mix_cs, 1.0, 90.0).material[2]);
+    assert!(mix_cs.mappings.iter().any(|m| m.target == layer_core::BrushTarget::Spacing && m.sensor == layer_core::BrushSensor::TiltMagnitude));
+
+    let (_, tex_plot) = round_trip(&target_read, 4);
+    let tp_up = probe(&tex_plot, 0.0, 0.0);
+    let tp_flat = probe(&tex_plot, 0.0, 90.0);
+    assert!((tp_up.material[0] - 0.24).abs() < 0.01 && (tp_flat.material[0] - 1.0).abs() < 1e-4);
+    assert!(tex_plot.mappings.iter().any(|m| m.target == layer_core::BrushTarget::Count && m.sensor == layer_core::BrushSensor::TiltMagnitude));
+
+    let (_, tex_whole) = round_trip(&target_read, 5);
+    assert!(!tex_whole.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainDepth && m.sensor == layer_core::BrushSensor::TiltMagnitude));
+}
+
 fn distinct_tables(set: &layer_core::CompiledCurveSet) -> usize {
     use layer_core::ResponseChannel::*;
     const ALL: [layer_core::ResponseChannel; layer_core::ResponseChannel::COUNT] = [
