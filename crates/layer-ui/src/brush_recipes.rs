@@ -5,7 +5,7 @@ use crate::tool_settings::{StrokeUse, dynamic_for, every_id, is_second_tip_setti
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
 use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, PenInput};
 use layer_core::authored::PortableId;
-use layer_core::color::RgbSpace;
+use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{
     self, Compiled, Converted, Engine, Join, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
@@ -262,6 +262,8 @@ impl OwnBrush {
             let asleep = every_id().filter(|id| !is_second_tip_setting(id)).filter_map(|id| Some((id, value(&changed, id).filter(|v| value(&now, id) != Some(*v))?)));
             woken.settings.extend(asleep.map(|(id, value)| (id.to_owned(), value)));
             (woken.colors, woken.curves) = (own.colors.clone(), own.curves.clone());
+            let second_color = RgbColor::from_linear(RgbSpace::Srgb, changed.color_dynamics.secondary_color_rgba_linear)?;
+            woken.colors.entry("secondary_color".into()).or_insert(second_color);
             woken.drop_idle(|woken| &mut woken.settings, &missing);
             woken.drop_idle(|woken| &mut woken.colors, &missing);
             woken.drop_idle(|woken| &mut woken.curves, &missing);

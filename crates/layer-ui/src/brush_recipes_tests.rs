@@ -245,6 +245,17 @@ fn a_size_above_the_limit_of_an_old_import_stays_the_size_it_painted() {
 }
 
 #[test]
+fn a_second_color_that_came_with_the_built_in_brush_stays_when_the_brush_takes_its_own() {
+    let base = DefaultBrushPreset::DoubleLoadedAcrylicFlat;
+    let mut tools = unsaved(own_brush(base, json!({})), &[("secondary_color_source", 1.0)]);
+    let second = |brush: BrushSnapshot| brush.color_dynamics.secondary_color_rgba_linear;
+    let painted = second(beta(&tools).unwrap());
+    assert_eq!(painted, second(defaults(base)));
+    tools.wake(OWN);
+    assert_eq!(second(tools.brush(OWN).unwrap()), painted);
+}
+
+#[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_");
     let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
