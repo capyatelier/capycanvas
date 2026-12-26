@@ -936,8 +936,8 @@ fn quick_new_uses_last_size_used_or_this_screen_and_menu_offers_recent_and_saved
     let empty = crate::NewDocumentSettings::default();
     assert_eq!(
         empty.opening_setup(screen),
-        crate::new_drawing::built_in(crate::new_drawing::THIS_SCREEN, screen).unwrap(),
-        "with no history + New must use this screen's size"
+        crate::new_drawing::built_in(crate::new_drawing::SCREEN_PAD, screen).unwrap(),
+        "with no history + New must use the screen pad"
     );
 
     let mut with_history = crate::NewDocumentSettings::default();

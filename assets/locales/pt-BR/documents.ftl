@@ -329,6 +329,7 @@ documents-preset-letter = Carta
 documents-preset-tabloid = Tabloide
 documents-preset-sticker = Adesivo
 documents-preset-this-screen = Esta tela
+documents-preset-screen-pad = Bloco do monitor
 documents-preset-full-hd = Full HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

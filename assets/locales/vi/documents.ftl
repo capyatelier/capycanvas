@@ -329,6 +329,7 @@ documents-preset-letter = Letter
 documents-preset-tabloid = Tabloid
 documents-preset-sticker = Nhãn dán
 documents-preset-this-screen = Màn hình này
+documents-preset-screen-pad = Tập màn hình
 documents-preset-full-hd = Full HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

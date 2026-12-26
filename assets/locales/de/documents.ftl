@@ -329,6 +329,7 @@ documents-preset-letter = US Letter
 documents-preset-tabloid = Tabloid
 documents-preset-sticker = Sticker
 documents-preset-this-screen = Dieser Bildschirm
+documents-preset-screen-pad = Bildschirmblock
 documents-preset-full-hd = Full HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

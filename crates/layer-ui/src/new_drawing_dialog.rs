@@ -804,7 +804,7 @@ mod tests {
         assert!(s.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).is_err());
         open(&mut s);
         let opened = view(&s);
-        assert_eq!((opened.untitled.as_str(), opened.page.preset.as_str()), ("Untitled 2", "This screen"));
+        assert_eq!((opened.untitled.as_str(), opened.page.preset.as_str()), ("Untitled 2", "Screen pad"));
         assert_eq!(opened.page.orientation, Orientation::Landscape);
         assert_eq!((opened.setup.extent(), opened.setup.resolution), ([2880, 1800], 220));
         act(&mut s, NewDrawingAction::Name { text: "  Harbor study ".into() });
@@ -891,8 +891,8 @@ mod tests {
         open(&mut s);
         act(&mut s, NewDrawingAction::Presets);
         let opened = browser(&s);
-        assert_eq!(opened.tabs.iter().find(|tab| tab.selected).map(|tab| tab.label.as_ref()), Some("Digital"));
-        assert_eq!((opened.summary.name.as_str(), opened.save_label.as_ref(), opened.can_select), ("This screen", "Save As…", true));
+        assert_eq!(opened.tabs.iter().find(|tab| tab.selected).map(|tab| tab.label.as_ref()), Some("Sketch"));
+        assert_eq!((opened.summary.name.as_str(), opened.save_label.as_ref(), opened.can_select), ("Screen pad", "Save As…", true));
         act(&mut s, NewDrawingAction::Search { query: "chalk".into() });
         assert!(!browser(&s).tabs_enabled);
         act(&mut s, NewDrawingAction::PickPreset { index: 0 });

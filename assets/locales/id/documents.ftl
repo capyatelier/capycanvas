@@ -475,6 +475,7 @@ documents-preset-letter = Letter
 documents-preset-tabloid = Tabloid
 documents-preset-sticker = Stiker
 documents-preset-this-screen = Layar ini
+documents-preset-screen-pad = Blok layar
 documents-preset-full-hd = Full HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

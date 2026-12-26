@@ -1431,9 +1431,9 @@ mod tests {
     fn native_platforms_use_the_launch_display_for_the_startup_sheet() {
         for platform in [layer_ui::Platform::Android, layer_ui::Platform::Windows, layer_ui::Platform::Mac, layer_ui::Platform::Ios] {
             for (extent, ppi, expected, resolution) in [
-                ([2880, 1800], Some(220), [2400, 1800], 220),
-                ([1920, 1080], Some(96), [1440, 1080], 144),
-                ([1080, 1920], None, [1080, 1440], 144),
+                ([2880, 1800], Some(220), [2880, 1800], 220),
+                ([1920, 1080], Some(96), [1920, 1080], 144),
+                ([1080, 1920], None, [1080, 1920], 144),
             ] {
                 let host = NativeHost::launch_on_screen(platform, "", layer_ui::Localizer::shared(layer_ui::UiLanguage::English), Some(layer_ui::ScreenInfo { extent, ppi })).unwrap();
                 let document = host.session.engine().document();

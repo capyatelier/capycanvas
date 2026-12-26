@@ -329,6 +329,7 @@ documents-preset-letter = Letter
 documents-preset-tabloid = Tabloid
 documents-preset-sticker = 貼紙
 documents-preset-this-screen = 此螢幕
+documents-preset-screen-pad = 螢幕本
 documents-preset-full-hd = Full HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

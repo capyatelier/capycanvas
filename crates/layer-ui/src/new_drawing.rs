@@ -299,6 +299,7 @@ pub const PAPER_COLORS: [(MessageId, RgbColor); 20] = [
 pub const MAX_PAPER_COLORS: usize = 64;
 pub const SCREEN_PPI: u32 = 144;
 pub const THIS_SCREEN: &str = "this-screen";
+pub const SCREEN_PAD: &str = "screen-pad";
 pub const MAX_RECENT: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
@@ -324,6 +325,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
         use SampleDepth::{F16, U8, U16};
         let p = |id, name, group, setup| BuiltInPreset { id, name, group, setup };
         vec![
+            p(SCREEN_PAD, M::DOCUMENTS_PRESET_SCREEN_PAD, Sketch, sheet(Px, 2560., 1600., SCREEN_PPI, Srgb, U8, Some("cold_press"), 100, WHITE, false)),
             p("pocket-book", M::DOCUMENTS_PRESET_POCKET_BOOK, Sketch, sheet(In, 3.5, 5.5, 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
             p("sketchbook-a5", M::DOCUMENTS_PRESET_SKETCHBOOK_A5, Sketch, sheet(Mm, 210., 148., 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
             p("sketchbook-a4", M::DOCUMENTS_PRESET_SKETCHBOOK_A4, Sketch, sheet(Mm, 297., 210., 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
@@ -432,7 +434,7 @@ pub struct ScreenInfo {
 
 pub fn built_in(id: &str, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
     let mut setup = built_in_presets().iter().find(|preset| preset.id == id)?.setup.clone();
-    if let (THIS_SCREEN, Some(screen)) = (id, screen) {
+    if matches!(id, THIS_SCREEN | SCREEN_PAD) && let Some(screen) = screen {
         setup.width = Measure::new(f64::from(screen.extent[0].max(1)));
         setup.height = Measure::new(f64::from(screen.extent[1].max(1)));
         setup.resolution = screen.ppi.unwrap_or(SCREEN_PPI).clamp(1, MAX_NEW_DOCUMENT_RESOLUTION);
@@ -443,12 +445,9 @@ pub fn built_in(id: &str, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
 /// The sheet a new window opens with.
 pub fn startup_setup(screen: Option<ScreenInfo>) -> DrawingSetup {
     let screen = screen.unwrap_or(ScreenInfo { extent: [1440, 1080], ppi: None });
-    let [width, height] = screen.extent.map(|side| f64::from(side.max(1)));
-    let short = width.min(height).min(width.max(height) * 3. / 4.).round();
-    let long = (short * 4. / 3.).round();
-    let [width, height] = if width >= height { [long, short] } else { [short, long] };
-    let resolution = screen.ppi.unwrap_or(SCREEN_PPI).clamp(SCREEN_PPI, MAX_NEW_DOCUMENT_RESOLUTION);
-    sheet(LengthUnit::Px, width, height, resolution, RgbSpace::Srgb, SampleDepth::U8, Some("cold_press"), 100, NATURAL, false)
+    let mut setup = built_in(SCREEN_PAD, Some(screen)).expect("screen pad preset");
+    setup.resolution = setup.resolution.max(SCREEN_PPI);
+    setup
 }
 
 pub fn startup_drawing(screen: Option<ScreenInfo>, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
@@ -858,7 +857,7 @@ impl NewDocumentSettings {
             Some(PresetKey::Last) => self.last.clone(),
             None => None,
         }
-        .unwrap_or_else(|| built_in(THIS_SCREEN, screen).expect("this screen preset"))
+        .unwrap_or_else(|| built_in(SCREEN_PAD, screen).expect("screen pad preset"))
     }
     pub fn paper_palette(&self) -> Vec<RgbColor> {
         self.paper_colors.clone().unwrap_or_else(|| PAPER_COLORS.iter().map(|(_, color)| *color).collect())
@@ -877,7 +876,10 @@ mod tests {
     #[test]
     fn built_in_presets_are_unique_valid_and_use_every_built_in_paper() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 93);
+        assert_eq!(presets.len(), 94);
+        assert_eq!(presets[0].id, SCREEN_PAD);
+        assert_eq!(presets[0].group, PresetGroup::Sketch);
+        assert_eq!(presets[0].setup.paper, PaperSetup { texture: Some("cold_press".into()), color: WHITE, transparent: false, relief: 100 });
         let mut ids: Vec<_> = presets.iter().map(|preset| preset.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -897,7 +899,7 @@ mod tests {
         for (_, color) in PAPER_COLORS {
             assert!(presets.iter().any(|preset| preset.setup.paper.color == color), "{color:?}");
         }
-        for preset in presets.iter().filter(|preset| preset.group == PresetGroup::Digital || preset.setup.unit == LengthUnit::Px) {
+        for preset in presets.iter().filter(|preset| (preset.group == PresetGroup::Digital || preset.setup.unit == LengthUnit::Px) && preset.id != SCREEN_PAD) {
             assert_eq!(preset.setup.paper.relief, 0, "{} is a screen, not a sheet", preset.id);
         }
         assert!(presets.iter().all(|preset| preset.setup.paper.relief <= 300));
@@ -958,8 +960,10 @@ mod tests {
             assert_eq!(preset.setup.orientation(), expected, "{}", preset.id);
         }
         for extent in [[1800, 2880], [2880, 1800], [1800, 1800]] {
-            let setup = built_in(THIS_SCREEN, Some(ScreenInfo { extent, ppi: Some(220) })).unwrap();
-            assert_eq!(setup.extent(), extent);
+            for id in [THIS_SCREEN, SCREEN_PAD] {
+                let setup = built_in(id, Some(ScreenInfo { extent, ppi: Some(220) })).unwrap();
+                assert_eq!(setup.extent(), extent);
+            }
         }
     }
 
@@ -1102,7 +1106,10 @@ mod tests {
         let screen = Some(ScreenInfo { extent: [2880, 1800], ppi: Some(243) });
         let first = settings.opening_setup(screen);
         assert_eq!((first.extent(), first.resolution), ([2880, 1800], 243), "a new install starts on this screen's own size");
-        assert_eq!(catalog(&settings, &l).matching(&settings.opening_setup(None), true).unwrap().key, PresetKey::BuiltIn(THIS_SCREEN.into()));
+        assert_eq!(first.paper, PaperSetup { texture: Some("cold_press".into()), color: WHITE, transparent: false, relief: 100 });
+        assert_eq!(catalog(&settings, &l).matching(&settings.opening_setup(None), true).unwrap().key, PresetKey::BuiltIn(SCREEN_PAD.into()));
+        let legacy = NewDocumentSettings { recent: vec![PresetKey::BuiltIn(THIS_SCREEN.into())], ..Default::default() };
+        assert_eq!(legacy.opening_setup(screen), built_in(THIS_SCREEN, screen).unwrap());
         let mut custom = sketchbook();
         custom.resolution = 450;
         created(&mut settings, custom.clone());
@@ -1149,23 +1156,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_sheet_is_the_largest_four_by_three_sheet_on_the_screen_with_its_density_and_cold_press_paper() {
+    fn startup_sheet_is_the_full_screen_with_its_density_and_white_cold_press_paper() {
         for (screen, extent, ppi) in [
             (None, [1440, 1080], 144),
-            (Some(ScreenInfo { extent: [2880, 1800], ppi: Some(220) }), [2400, 1800], 220),
-            (Some(ScreenInfo { extent: [1920, 1080], ppi: Some(96) }), [1440, 1080], 144),
-            (Some(ScreenInfo { extent: [1920, 1081], ppi: Some(0) }), [1441, 1081], 144),
-            (Some(ScreenInfo { extent: [1280, 1024], ppi: None }), [1280, 960], 144),
-            (Some(ScreenInfo { extent: [1080, 1920], ppi: None }), [1080, 1440], 144),
-            (Some(ScreenInfo { extent: [1206, 2622], ppi: Some(460) }), [1206, 1608], 460),
-            (Some(ScreenInfo { extent: [2048, 2732], ppi: Some(264) }), [2048, 2731], 264),
+            (Some(ScreenInfo { extent: [2880, 1800], ppi: Some(220) }), [2880, 1800], 220),
+            (Some(ScreenInfo { extent: [1920, 1080], ppi: Some(96) }), [1920, 1080], 144),
+            (Some(ScreenInfo { extent: [1920, 1081], ppi: Some(0) }), [1920, 1081], 144),
+            (Some(ScreenInfo { extent: [1280, 1024], ppi: None }), [1280, 1024], 144),
+            (Some(ScreenInfo { extent: [1080, 1920], ppi: None }), [1080, 1920], 144),
+            (Some(ScreenInfo { extent: [1206, 2622], ppi: Some(460) }), [1206, 2622], 460),
+            (Some(ScreenInfo { extent: [2048, 2732], ppi: Some(264) }), [2048, 2732], 264),
         ] {
             let opened = startup_drawing(screen, &english(), layer_core::MemoryBudget::process()).unwrap();
             assert_eq!((opened.composition().size, opened.composition().resolution), (extent, Some(layer_core::ImageResolution::ppi(ppi))));
             assert_eq!(opened.composition().color, DocumentColor::default());
             let paper = opened.bottom_paper().unwrap();
             assert!(opened.scene().occurrence(paper).unwrap().visible);
-            assert_eq!(opened.scene().effect(paper).unwrap().constant_color(), Some(NATURAL));
+            assert_eq!(opened.scene().effect(paper).unwrap().constant_color(), Some(WHITE));
             let surface = opened.paper(None);
             assert_eq!(surface.texture, layer_core::paper::built_in_paper("cold_press").unwrap().texture.clone().unwrap());
             assert_eq!(layer_core::paper::light(opened.scene().effect(paper).unwrap()).unwrap().relief, 1.);

@@ -330,6 +330,7 @@ documents-preset-letter = 레터
 documents-preset-tabloid = 타블로이드
 documents-preset-sticker = 스티커
 documents-preset-this-screen = 이 화면
+documents-preset-screen-pad = 화면 패드
 documents-preset-full-hd = 풀 HD
 documents-preset-uhd = 4K UHD
 documents-preset-uhd-hdr = 4K HDR

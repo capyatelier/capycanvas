@@ -4,10 +4,9 @@
 
 New drawing asks for a sheet the way an art store sells one: a size in the
 unit the artist thinks in, a resolution, a color mode and a paper. A fresh workspace on every platform
-opens on the largest 4:3 sheet that fits the current monitor in device pixels,
-turned to match it: landscape on a landscape screen, portrait on a portrait one.
+opens on the Screen pad preset: a sheet with the current monitor's device pixels.
 It uses the monitor's PPI, with a minimum of 144 and a fallback of 144 when unknown,
-sRGB 8-bit color, Cold press paper at 100% Texture visibility and Natural white.
+sRGB 8-bit color, Cold press paper at 100% Texture visibility and White.
 The selected brush and drawing color are restored from the saved editing state.
 New users start with Pencil and drawing color #2E2E2E (30% lightness). Pencil's
 default size is 14 px and Pointy Pencil's is 9 px; saved custom sizes are preserved.
@@ -41,7 +40,7 @@ If display dimensions are unavailable, the sheet is 1,440 × 1,080 px.
   start landscape. Pocket books, journals, botanical plates, cards, bookmarks,
   scrolls, comics pages, zines, posters and portrait device/social formats keep
   portrait. Leaf, Reed screen and Toilet paper keep their physical proportions.
-  Square presets stay square, and This screen follows the display's orientation.
+  Square presets stay square, and Screen pad and This screen follow the display's orientation.
 - **Paper.** The Choose Texture grid with No paper first, None, the built-in papers,
   then imported papers, and an Import… tile last. Texture visibility, a 0–300%
   field like W and H, sits at the left of the footer and is disabled for No
@@ -76,10 +75,10 @@ An unreported Metal working-set recommendation supplies no GPU budget; sheet
 admission uses measured process or system headroom. Optional GPU caches retain
 their zero budget without a driver recommendation.
 
-The dialog opens with the last used preset or custom sheet, or `This screen`
+The dialog opens with the last used preset or custom sheet, or `Screen pad`
 before the first one. Built-in preset
-identities, saved setups and recents are stored in settings; `This screen`
-takes the display's pixels and density from the host.
+identities, saved setups and recents are stored in settings; `Screen pad` and
+`This screen` take the display's pixels and density from the host.
 
 ## Host contract
 
