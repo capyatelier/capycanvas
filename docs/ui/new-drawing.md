@@ -41,6 +41,9 @@ If display dimensions are unavailable, the sheet is 1,440 × 1,080 px.
   scrolls, comics pages, zines, posters and portrait device/social formats keep
   portrait. Leaf, Reed screen and Toilet paper keep their physical proportions.
   Square presets stay square, and Screen pad and This screen follow the display's orientation.
+- **Screen size.** Every category starts with a sheet the size of the display on its own paper:
+  Screen pad in Sketch, and This screen on Cold press, Pastel, Canvas, Handmade, Bristol,
+  Hot press or no texture in the others.
 - **Paper.** The Choose Texture grid with No paper first, None, the built-in papers,
   then imported papers, and an Import… tile last. Texture visibility, a 0–300%
   field like W and H, sits at the left of the footer and is disabled for No

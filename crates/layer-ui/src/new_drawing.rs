@@ -304,6 +304,7 @@ pub const MAX_PAPER_COLORS: usize = 64;
 pub const SCREEN_PPI: u32 = 144;
 pub const THIS_SCREEN: &str = "this-screen";
 pub const SCREEN_PAD: &str = "screen-pad";
+const SCREEN_SIZED: [&str; 8] = [SCREEN_PAD, "watercolor-screen", "pastel-screen", "canvas-screen", "mixed-media-screen", "comic-screen", "print-screen", THIS_SCREEN];
 pub const MAX_RECENT: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
@@ -328,8 +329,9 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
         use RgbSpace::{AdobeRgb as Adobe, DisplayP3 as P3, Srgb};
         use SampleDepth::{F16, U8, U16};
         let p = |id, name, group, setup| BuiltInPreset { id, name, group, setup };
+        let screen = |space, depth, texture, relief, color| sheet(Px, 2560., 1600., SCREEN_PPI, space, depth, Some(texture), relief, color, false);
         vec![
-            p(SCREEN_PAD, M::DOCUMENTS_PRESET_SCREEN_PAD, Sketch, sheet(Px, 2560., 1600., SCREEN_PPI, Srgb, U8, Some("cold_press"), 100, WHITE, false)),
+            p(SCREEN_PAD, M::DOCUMENTS_PRESET_SCREEN_PAD, Sketch, screen(Srgb, U8, "cold_press", 100, WHITE)),
             p("pocket-book", M::DOCUMENTS_PRESET_POCKET_BOOK, Sketch, sheet(In, 3.5, 5.5, 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
             p("sketchbook-a5", M::DOCUMENTS_PRESET_SKETCHBOOK_A5, Sketch, sheet(Mm, 210., 148., 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
             p("sketchbook-a4", M::DOCUMENTS_PRESET_SKETCHBOOK_A4, Sketch, sheet(Mm, 297., 210., 300, Srgb, U8, Some("cold_press"), 100, NATURAL, false)),
@@ -344,6 +346,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("newsprint-pad", M::DOCUMENTS_PRESET_NEWSPRINT_PAD, Sketch, sheet(In, 24., 18., 300, Srgb, U8, Some("newsprint"), 50, NEWSPRINT, false)),
             p("drafting-film", M::DOCUMENTS_PRESET_DRAFTING_FILM, Sketch, sheet(In, 12., 9., 300, Srgb, U8, Some("drafting_film"), 100, WHITE, false)),
             p("trading-card", M::DOCUMENTS_PRESET_TRADING_CARD, Sketch, sheet(In, 2.5, 3.5, 300, Srgb, U8, Some("bristol"), 100, CREAM, false)),
+            p("watercolor-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, Watercolor, screen(Srgb, U16, "cold_press", 100, NATURAL)),
             p("postcard", M::DOCUMENTS_PRESET_POSTCARD, Watercolor, sheet(In, 6., 4., 300, Srgb, U16, Some("cold_press"), 100, NATURAL, false)),
             p("bookmark", M::DOCUMENTS_PRESET_BOOKMARK, Watercolor, sheet(In, 2., 6., 300, Srgb, U16, Some("cold_press"), 100, WHITE, false)),
             p("greeting-card", M::DOCUMENTS_PRESET_GREETING_CARD, Watercolor, sheet(In, 5., 7., 300, Srgb, U16, Some("cold_press"), 100, CREAM, false)),
@@ -356,6 +359,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("journal", M::DOCUMENTS_PRESET_JOURNAL, Watercolor, sheet(In, 6., 8., 300, Srgb, U16, Some("handmade_paper"), 150, CREAM, false)),
             p("washi-sheet", M::DOCUMENTS_PRESET_WASHI_SHEET, Watercolor, sheet(In, 18., 12., 300, Srgb, U16, Some("washi"), 100, NATURAL, false)),
             p("ink-scroll", M::DOCUMENTS_PRESET_INK_SCROLL, Watercolor, sheet(Cm, 30., 90., 300, Srgb, U16, Some("unryu"), 100, CREAM, false)),
+            p("pastel-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, Pastel, screen(Srgb, U8, "pastel_paper", 100, TONED_GRAY)),
             p("pastel-pad", M::DOCUMENTS_PRESET_PASTEL_PAD, Pastel, sheet(In, 12., 9., 300, Srgb, U8, Some("pastel_paper"), 100, TONED_GRAY, false)),
             p("pearl-gray", M::DOCUMENTS_PRESET_PEARL_GRAY, Pastel, sheet(In, 16., 12., 300, Srgb, U8, Some("pastel_paper"), 100, PEARL, false)),
             p("pastel-sheet", M::DOCUMENTS_PRESET_PASTEL_SHEET, Pastel, sheet(In, 25.5, 19.5, 300, Srgb, U8, Some("pastel_paper"), 100, TONED_TAN, false)),
@@ -368,6 +372,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("chalkboard", M::DOCUMENTS_PRESET_CHALKBOARD, Pastel, sheet(In, 36., 24., 150, Srgb, U8, Some("chalkboard"), 50, CHALKBOARD, false)),
             p("sidewalk", M::DOCUMENTS_PRESET_SIDEWALK, Pastel, sheet(In, 48., 36., 150, Srgb, U8, Some("asphalt"), 150, ASPHALT, false)),
             p("blueprint", M::DOCUMENTS_PRESET_BLUEPRINT, Pastel, sheet(In, 24., 18., 150, Srgb, U8, Some("hot_press"), 0, BLUEPRINT, false)),
+            p("canvas-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, Canvas, screen(Srgb, U16, "canvas", 100, WHITE)),
             p("canvas-panel", M::DOCUMENTS_PRESET_CANVAS_PANEL, Canvas, sheet(In, 10., 8., 300, Srgb, U16, Some("canvas"), 100, WHITE, false)),
             p("canvas-panel-large", M::DOCUMENTS_PRESET_CANVAS_PANEL, Canvas, sheet(In, 14., 11., 300, Srgb, U16, Some("canvas"), 100, WHITE, false)),
             p("plein-air", M::DOCUMENTS_PRESET_PLEIN_AIR, Canvas, sheet(In, 12., 9., 300, Srgb, U16, Some("linen"), 100, OYSTER, false)),
@@ -383,6 +388,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("rough-down", M::DOCUMENTS_PRESET_ROUGH_DOWN, Canvas, sheet(In, 16., 12., 300, Srgb, U16, Some("rough_gesso_down"), 100, WHITE, false)),
             p("rough-linen", M::DOCUMENTS_PRESET_ROUGH_LINEN, Canvas, sheet(In, 30., 24., 300, Srgb, U16, Some("rough_linen"), 100, OYSTER, false)),
             p("canvas-pad", M::DOCUMENTS_PRESET_CANVAS_PAD, Canvas, sheet(In, 12., 9., 300, Srgb, U16, Some("canvas_paper"), 100, WHITE, false)),
+            p("mixed-media-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, MixedMedia, screen(Srgb, U16, "handmade_paper", 100, NATURAL)),
             p("barn-board", M::DOCUMENTS_PRESET_BARN_BOARD, MixedMedia, sheet(In, 24., 12., 300, Srgb, U16, Some("weathered_wood"), 150, WEATHERED_WOOD, false)),
             p("concrete-wall", M::DOCUMENTS_PRESET_CONCRETE_WALL, MixedMedia, sheet(In, 48., 36., 150, Srgb, U8, Some("concrete"), 100, CONCRETE, false)),
             p("cracked-earth", M::DOCUMENTS_PRESET_CRACKED_EARTH, MixedMedia, sheet(In, 16., 16., 300, Srgb, U16, Some("cracked_earth"), 150, EARTH, false)),
@@ -394,6 +400,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("reed-mat", M::DOCUMENTS_PRESET_REED_MAT, MixedMedia, sheet(In, 24., 12., 300, Srgb, U16, Some("reeds_across"), 100, TONED_TAN, false)),
             p("reed-screen", M::DOCUMENTS_PRESET_REED_SCREEN, MixedMedia, sheet(In, 12., 24., 300, Srgb, U16, Some("reeds_down"), 100, TONED_TAN, false)),
             p("toilet-paper", M::DOCUMENTS_PRESET_TOILET_PAPER, MixedMedia, sheet(In, 4., 4.5, 300, Srgb, U8, Some("toilet"), 150, WHITE, false)),
+            p("comic-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, Comics, screen(Srgb, U8, "bristol", 0, WHITE)),
             p("manga-b5", M::DOCUMENTS_PRESET_MANGA_B5, Comics, sheet(Mm, 182., 257., 600, Srgb, U8, Some("bristol"), 0, WHITE, false)),
             p("manga-b4", M::DOCUMENTS_PRESET_MANGA_B4, Comics, sheet(Mm, 257., 364., 350, Srgb, U8, Some("bristol"), 0, WHITE, false)),
             p("us-comic", M::DOCUMENTS_PRESET_US_COMIC, Comics, sheet(In, 6.875, 10.5, 600, Srgb, U8, Some("bristol"), 0, WHITE, false)),
@@ -403,6 +410,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("zine-page", M::DOCUMENTS_PRESET_ZINE_PAGE, Comics, sheet(In, 5.5, 8.5, 300, Srgb, U8, Some("drawing_paper"), 0, WHITE, false)),
             p("picture-book", M::DOCUMENTS_PRESET_PICTURE_BOOK, Comics, sheet(In, 16., 10., 300, Srgb, U16, Some("hot_press"), 100, NATURAL, false)),
             p("scroll-comic", M::DOCUMENTS_PRESET_SCROLL_COMIC, Comics, sheet(Px, 1600., 2560., SCREEN_PPI, Srgb, U8, Some("bristol"), 0, WHITE, false)),
+            p("print-screen", M::DOCUMENTS_PRESET_THIS_SCREEN, Prints, screen(Adobe, U16, "hot_press", 0, WHITE)),
             p("art-print-5x7", M::DOCUMENTS_PRESET_ART_PRINT, Prints, sheet(In, 7., 5., 300, Adobe, U16, Some("hot_press"), 0, WHITE, false)),
             p("art-print-8x10", M::DOCUMENTS_PRESET_ART_PRINT, Prints, sheet(In, 10., 8., 300, Adobe, U16, Some("hot_press"), 0, WHITE, false)),
             p("art-print-11x14", M::DOCUMENTS_PRESET_ART_PRINT, Prints, sheet(In, 14., 11., 300, Adobe, U16, Some("hot_press"), 0, WHITE, false)),
@@ -413,7 +421,7 @@ pub fn built_in_presets() -> &'static [BuiltInPreset] {
             p("letter", M::DOCUMENTS_PRESET_LETTER, Prints, sheet(In, 11., 8.5, 300, Adobe, U16, Some("hot_press"), 0, WHITE, false)),
             p("tabloid", M::DOCUMENTS_PRESET_TABLOID, Prints, sheet(In, 17., 11., 300, Adobe, U16, Some("hot_press"), 0, WHITE, false)),
             p("sticker", M::DOCUMENTS_PRESET_STICKER, Prints, sheet(In, 3., 3., 300, Srgb, U8, Some("drawing_paper"), 0, WHITE, true)),
-            p(THIS_SCREEN, M::DOCUMENTS_PRESET_THIS_SCREEN, Digital, sheet(Px, 2560., 1600., SCREEN_PPI, Srgb, U8, Some(layer_core::paper::NO_TEXTURE), 0, WHITE, false)),
+            p(THIS_SCREEN, M::DOCUMENTS_PRESET_THIS_SCREEN, Digital, screen(Srgb, U8, layer_core::paper::NO_TEXTURE, 0, WHITE)),
             p("full-hd", M::DOCUMENTS_PRESET_FULL_HD, Digital, sheet(Px, 1920., 1080., SCREEN_PPI, Srgb, U8, Some(layer_core::paper::NO_TEXTURE), 0, WHITE, false)),
             p("uhd", M::DOCUMENTS_PRESET_UHD, Digital, sheet(Px, 3840., 2160., SCREEN_PPI, Srgb, U8, Some(layer_core::paper::NO_TEXTURE), 0, WHITE, false)),
             p("uhd-hdr", M::DOCUMENTS_PRESET_UHD_HDR, Digital, sheet(Px, 3840., 2160., SCREEN_PPI, Srgb, F16, Some(layer_core::paper::NO_TEXTURE), 0, WHITE, false)),
@@ -438,7 +446,7 @@ pub struct ScreenInfo {
 
 pub fn built_in(id: &str, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
     let mut setup = built_in_presets().iter().find(|preset| preset.id == id)?.setup.clone();
-    if matches!(id, THIS_SCREEN | SCREEN_PAD) && let Some(screen) = screen {
+    if SCREEN_SIZED.contains(&id) && let Some(screen) = screen {
         setup.width = Measure::new(f64::from(screen.extent[0].clamp(1, layer_core::MAX_EXTENT)));
         setup.height = Measure::new(f64::from(screen.extent[1].clamp(1, layer_core::MAX_EXTENT)));
         setup.resolution = screen.ppi.unwrap_or(SCREEN_PPI).clamp(1, MAX_NEW_DOCUMENT_RESOLUTION);
@@ -880,7 +888,7 @@ mod tests {
     #[test]
     fn built_in_presets_are_unique_valid_and_use_every_built_in_paper() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 94);
+        assert_eq!(presets.len(), 100);
         assert_eq!(presets[0].id, SCREEN_PAD);
         assert_eq!(presets[0].group, PresetGroup::Sketch);
         assert_eq!(presets[0].setup.paper, PaperSetup { texture: Some("cold_press".into()), color: WHITE, transparent: false, relief: 100 });
@@ -903,11 +911,26 @@ mod tests {
         for (_, color) in PAPER_COLORS {
             assert!(presets.iter().any(|preset| preset.setup.paper.color == color), "{color:?}");
         }
-        for preset in presets.iter().filter(|preset| (preset.group == PresetGroup::Digital || preset.setup.unit == LengthUnit::Px) && preset.id != SCREEN_PAD) {
+        for preset in presets.iter().filter(|preset| preset.group == PresetGroup::Digital) {
             assert_eq!(preset.setup.paper.relief, 0, "{} is a screen, not a sheet", preset.id);
         }
         assert!(presets.iter().all(|preset| preset.setup.paper.relief <= 300));
         assert_eq!(built_in("sketchbook-a4", None).unwrap().extent(), [3508, 2480]);
+    }
+
+    #[test]
+    fn every_category_starts_with_a_sheet_the_size_of_the_screen_on_its_own_paper() {
+        use PresetGroup::*;
+        for (group, texture, relief) in [
+            (Sketch, "cold_press", 100), (Watercolor, "cold_press", 100), (Pastel, "pastel_paper", 100), (Canvas, "canvas", 100),
+            (MixedMedia, "handmade_paper", 100), (Comics, "bristol", 0), (Prints, "hot_press", 0), (Digital, layer_core::paper::NO_TEXTURE, 0),
+        ] {
+            let mut presets = built_in_presets().iter().filter(|preset| preset.group == group);
+            let first = presets.next().unwrap();
+            assert!(SCREEN_SIZED.contains(&first.id), "{group:?}: {}", first.id);
+            assert_eq!((first.setup.paper.texture.as_deref(), first.setup.paper.relief), (Some(texture), relief), "{group:?}");
+            assert!(presets.all(|preset| !SCREEN_SIZED.contains(&preset.id)), "{group:?}");
+        }
     }
 
     #[test]
@@ -938,7 +961,7 @@ mod tests {
             let name = l.text(preset.name).to_string();
             act(&mut s, NewDrawingAction::Search { query: name.clone() });
             let Some(NewDrawingDrawerView::Presets(browser)) = &s.state().new_drawing.as_ref().unwrap().drawer else { panic!() };
-            let index = browser.tiles.iter().position(|tile| tile.name == name).unwrap();
+            let index = browser.tiles.iter().position(|tile| tile.name == name && tile.details.contains("None")).unwrap();
             act(&mut s, NewDrawingAction::PickPreset { index });
             act(&mut s, NewDrawingAction::UsePreset);
             act(&mut s, NewDrawingAction::Paper);
@@ -964,7 +987,7 @@ mod tests {
             assert_eq!(preset.setup.orientation(), expected, "{}", preset.id);
         }
         for extent in [[1800, 2880], [2880, 1800], [1800, 1800]] {
-            for id in [THIS_SCREEN, SCREEN_PAD] {
+            for id in SCREEN_SIZED {
                 let setup = built_in(id, Some(ScreenInfo { extent, ppi: Some(220) })).unwrap();
                 assert_eq!(setup.extent(), extent);
             }
