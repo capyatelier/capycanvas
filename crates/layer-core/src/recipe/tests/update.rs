@@ -209,3 +209,106 @@ fn second_brush_tip_order_and_image_list_edits_keep_retained_image_metadata_and_
     assert_eq!(out_order.part.tip.images[0].weight, None);
     assert_eq!(out_order.part.tip.images[1].when, recipe.second.as_ref().unwrap().part.tip.images[1].when);
 }
+
+fn scale_fade_steps(brush: &mut BrushSnapshot, from: f32, to: f32) {
+    let scale = |v: f32| v * to / from;
+    let mut mappings = brush.mappings.to_vec();
+    for mapping in &mut mappings {
+        if mapping.sensor == BrushSensor::FadeSteps {
+            mapping.input_min = scale(mapping.input_min);
+            mapping.input_max = scale(mapping.input_max);
+        }
+        if let Some(rule) = &mut mapping.rule {
+            let rule = std::sync::Arc::make_mut(rule);
+            for cond in &mut rule.when {
+                if cond.sensor == BrushSensor::FadeSteps {
+                    cond.range = cond.range.map(|end| end.map(scale));
+                }
+            }
+            if let Some(s) = &mut rule.scale
+                && s.sensor == BrushSensor::FadeSteps
+            {
+                s.input_min = scale(s.input_min);
+                s.input_max = scale(s.input_max);
+            }
+        }
+    }
+    brush.mappings = mappings.into();
+}
+
+#[test]
+fn updating_rules_carries_when_and_scale_and_keeps_same_target_and_input_rules_distinct() {
+    let (mut recipe, _) = sumi();
+    let early = Rule {
+        id: "early-fill".into(),
+        target: "grain_fill_gaps",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.3, 0.9]),
+        when: When::from([(Input::Stamp, [Some(1.0), Some(2.0)])]),
+        scale: None,
+    };
+    let late = Rule {
+        id: "late-fill".into(),
+        target: "grain_fill_gaps",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.6, 1.0]),
+        when: When::from([(Input::Stamp, [Some(4.0), Some(5.0)])]),
+        scale: None,
+    };
+    recipe.main.rules.push(early);
+    recipe.main.rules.push(late);
+    let recipe = recipe.canonical();
+
+    let asset = |kind: PictureUse, name: &str| {
+        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
+    };
+    let before = compile(&recipe, &asset).unwrap().brush;
+    let mut after = before.clone();
+    scale_fade_steps(&mut after, 15.0, 30.0);
+
+    let made = updated(&recipe, &before, &after, &picture);
+    assert_eq!(made.left_out, [""; 0]);
+    assert_eq!(opened(&write(&made.recipe)), made.recipe);
+    let mut copy = made.recipe.clone();
+
+    let Effect::Driven(gap_resp, _) = &rule(&mut copy, "gap-first-stamps").effect else { panic!() };
+    assert_eq!(gap_resp.range, [1.0, 31.0]);
+
+    let gap_press = rule(&mut copy, "gap-press");
+    let orig_gap_press = recipe.main.rules.iter().find(|r| r.id == "gap-press").unwrap();
+    let scale = gap_press.scale.as_ref().expect("gap-press keeps scale");
+    assert_eq!(scale.by, Input::Stamp);
+    assert_eq!(scale.range, [1.0, 31.0]);
+    assert_eq!(scale.curve, orig_gap_press.scale.as_ref().unwrap().curve);
+
+    let first_width = rule(&mut copy, "first-stamps-width");
+    assert_eq!(first_width.when.get(&Input::Stamp), Some(&[Some(3.0), Some(29.0)]));
+
+    let fill_rules: Vec<_> = copy.main.rules.iter().filter(|r| r.target == "grain_fill_gaps" && r.by() == Some(Input::Pressure)).collect();
+    assert_eq!(fill_rules.len(), 3);
+    assert_eq!(rule(&mut copy, "press-fill").when, When::new());
+    assert_eq!(rule(&mut copy, "early-fill").when.get(&Input::Stamp), Some(&[Some(1.0), Some(3.0)]));
+    assert_eq!(rule(&mut copy, "late-fill").when.get(&Input::Stamp), Some(&[Some(7.0), Some(9.0)]));
+
+    let mut dual = opened(include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json"));
+    dual.second.as_mut().unwrap().part.rules.push(Rule {
+        id: "scaled-flow".into(),
+        target: "flow",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.5, 1.0]),
+        when: When::new(),
+        scale: Some(Response { by: Input::Stamp, range: [1.0, 6.0], curve: None }),
+    });
+    let dual = dual.canonical();
+    let dual_before = compile(&dual, &|_, name| Some(AssetId::from(name))).unwrap().brush;
+    let mut dual_after = dual_before.clone();
+    scale_fade_steps(&mut dual_after.second_brush.as_mut().unwrap().brush, 5.0, 10.0);
+    let dual_made = updated(&dual, &dual_before, &dual_after, &|asset| asset.0.to_string());
+    assert_eq!(dual_made.left_out, [""; 0]);
+    assert_eq!(opened(&write(&dual_made.recipe)), dual_made.recipe);
+    let sec_rules = &dual_made.recipe.second.as_ref().unwrap().part.rules;
+    assert_eq!(sec_rules.iter().find(|r| r.id == "late").unwrap().when.get(&Input::Stamp), Some(&[Some(1.0), Some(5.0)]));
+    assert_eq!(sec_rules.iter().find(|r| r.id == "scaled-flow").unwrap().scale.as_ref().unwrap().range, [1.0, 11.0]);
+    assert_eq!(sec_rules.iter().filter(|r| r.target == "flow" && r.by() == Some(Input::Pressure)).count(), 2);
+}

@@ -1,4 +1,4 @@
-use super::{Converted, Effect, Part, Recipe, Rule, Tip, TipImage, TipOrder, from_snapshot};
+use super::{Converted, Effect, Part, Recipe, Response, Rule, Tip, TipImage, TipOrder, from_snapshot};
 use crate::{AssetId, BrushSnapshot};
 use std::collections::BTreeMap;
 
@@ -107,44 +107,132 @@ fn same(a: &Rule, b: &Rule) -> bool {
     Rule { id: b.id.clone(), effect: effect.clone(), ..a.clone() } == *b
 }
 
-fn changes<'a, V: PartialEq>(old: &'a BTreeMap<&'static str, V>, new: &'a BTreeMap<&'static str, V>) -> impl Iterator<Item = &'static str> + 'a {
+fn changes<'a, K: Copy + Ord, V: PartialEq>(old: &'a BTreeMap<K, V>, new: &'a BTreeMap<K, V>) -> impl Iterator<Item = K> + 'a {
     old.keys().chain(new.keys().filter(|id| !old.contains_key(*id))).filter(|id| old.get(*id) != new.get(*id)).copied()
 }
 
-fn put_changes<V: Clone + PartialEq>(out: &mut BTreeMap<&'static str, V>, old: &BTreeMap<&'static str, V>, new: &BTreeMap<&'static str, V>) {
+fn put_changes<K: Copy + Ord, V: Clone + PartialEq>(out: &mut BTreeMap<K, V>, old: &BTreeMap<K, V>, new: &BTreeMap<K, V>) {
     for id in changes(old, new) {
-        match new.get(id) { Some(value) => { out.insert(id, value.clone()); } None => { out.remove(id); } }
+        match new.get(&id) { Some(value) => { out.insert(id, value.clone()); } None => { out.remove(&id); } }
     }
+}
+
+fn rule_similarity(a: &Rule, b: &Rule) -> u8 {
+    u8::from(a.how == b.how) * 2
+        + u8::from(a.effect == b.effect) * 8
+        + u8::from(a.when == b.when) * 4
+        + u8::from(a.scale == b.scale) * 4
+        + u8::from(a.when.keys().eq(b.when.keys())) * 2
+        + u8::from(a.scale.as_ref().map(|s| s.by) == b.scale.as_ref().map(|s| s.by)) * 2
+        + u8::from(a.scale.as_ref().map(|s| &s.curve) == b.scale.as_ref().map(|s| &s.curve))
 }
 
 fn put_rules(out: &mut Vec<Rule>, old: &[Rule], new: &[Rule]) {
     let place = |rule: &Rule| (rule.target, rule.by());
-    let mut added: Vec<_> = new.iter().collect();
-    let gone: Vec<_> = old.iter().filter(|old| added.iter().position(|new| same(old, new)).map(|at| added.remove(at)).is_none()).collect();
-    for old in gone {
-        let new = added.iter().position(|new| place(new) == place(old)).map(|at| added.remove(at));
-        let exact = out.iter().position(|rule| same(rule, old));
-        let picked = |at: usize, rule: &Rule| exact.map_or(place(rule) == place(old), |exact| exact == at);
-        match new {
-            Some(new) => for (_, rule) in out.iter_mut().enumerate().filter(|(at, rule)| picked(*at, rule)) { put_rule(rule, old, new); },
-            None => { let mut at = 0..; out.retain(|rule| !picked(at.next().unwrap_or_default(), rule)); }
+    let mut added: Vec<&Rule> = new.iter().collect();
+    let mut claimed = vec![false; out.len()];
+    let mut gone = Vec::new();
+    for rule in old {
+        if let Some(at) = added.iter().position(|candidate| same(rule, candidate)) {
+            added.remove(at);
+            if let Some(pos) = out.iter().enumerate().position(|(i, existing)| !claimed[i] && same(existing, rule)) {
+                claimed[pos] = true;
+            }
+        } else {
+            gone.push(rule);
         }
     }
-    for rule in added {
+    let mut paired: Vec<Option<usize>> = vec![None; gone.len()];
+    let mut used_added = vec![false; added.len()];
+    let mut candidates: Vec<(u8, usize, usize)> = Vec::new();
+    for (gi, old_rule) in gone.iter().enumerate() {
+        for (ai, new_rule) in added.iter().enumerate() {
+            if place(old_rule) == place(new_rule) {
+                candidates.push((rule_similarity(old_rule, new_rule), gi, ai));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for (_, gi, ai) in candidates {
+        if paired[gi].is_none() && !used_added[ai] {
+            paired[gi] = Some(ai);
+            used_added[ai] = true;
+        }
+    }
+    let mut out_for: Vec<Option<usize>> = vec![None; gone.len()];
+    for (gi, old_rule) in gone.iter().enumerate() {
+        if let Some(pos) = out.iter().enumerate().position(|(i, existing)| !claimed[i] && same(existing, old_rule)) {
+            claimed[pos] = true;
+            out_for[gi] = Some(pos);
+        }
+    }
+    let mut fallback: Vec<(u8, usize, usize)> = Vec::new();
+    for (gi, old_rule) in gone.iter().enumerate() {
+        if out_for[gi].is_some() { continue; }
+        for (oi, existing) in out.iter().enumerate() {
+            if !claimed[oi] && place(existing) == place(old_rule) {
+                fallback.push((rule_similarity(existing, old_rule), gi, oi));
+            }
+        }
+    }
+    fallback.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for (_, gi, oi) in fallback {
+        if out_for[gi].is_none() && !claimed[oi] {
+            claimed[oi] = true;
+            out_for[gi] = Some(oi);
+        }
+    }
+    let mut drop_out = vec![false; out.len()];
+    for (gi, old_rule) in gone.iter().enumerate() {
+        let Some(oi) = out_for[gi] else {
+            if let Some(ai) = paired[gi] {
+                used_added[ai] = false;
+            }
+            continue;
+        };
+        match paired[gi] {
+            Some(ai) => put_rule(&mut out[oi], old_rule, added[ai]),
+            None => drop_out[oi] = true,
+        }
+    }
+    let mut idx = 0;
+    out.retain(|_| {
+        let keep = !drop_out[idx];
+        idx += 1;
+        keep
+    });
+    for (ai, rule) in added.into_iter().enumerate() {
+        if used_added[ai] { continue; }
         let id = format!("{}-{}", rule.by().map_or("always", |input| input.id()), rule.target);
         let id = std::iter::once(id.clone()).chain((2..).map(|n| format!("{id}-{n}"))).find(|id| out.iter().all(|rule| rule.id != *id));
         out.push(Rule { id: id.unwrap_or_default(), ..rule.clone() });
     }
 }
 
+fn put_response(out: &mut Response, old: &Response, new: &Response) {
+    if old.by != new.by {
+        *out = new.clone();
+        return;
+    }
+    if old.range != new.range { out.range = new.range; }
+    if old.curve != new.curve { out.curve = new.curve.clone(); }
+}
+
 fn put_rule(rule: &mut Rule, old: &Rule, new: &Rule) {
     if old.how != new.how { rule.how = new.how; }
     match (&mut rule.effect, &old.effect, &new.effect) {
         (Effect::Driven(response, out), Effect::Driven(old, old_out), Effect::Driven(new, new_out)) => {
-            if old.range != new.range { response.range = new.range; }
-            if old.curve != new.curve { response.curve = new.curve.clone(); }
+            put_response(response, old, new);
             if old_out != new_out { *out = *new_out; }
         }
-        (effect, _, new) => *effect = new.clone(),
+        (effect, old, new) if old != new => *effect = new.clone(),
+        _ => {}
+    }
+    put_changes(&mut rule.when, &old.when, &new.when);
+    if old.scale != new.scale {
+        match (&mut rule.scale, &old.scale, &new.scale) {
+            (Some(out), Some(old), Some(new)) => put_response(out, old, new),
+            (scale, _, new) => *scale = new.clone(),
+        }
     }
 }
