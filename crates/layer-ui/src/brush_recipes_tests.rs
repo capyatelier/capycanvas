@@ -339,12 +339,33 @@ fn a_brush_with_a_recipe_stays_when_its_base_is_unknown() {
 }
 
 #[test]
+fn a_brush_keeps_its_fade_without_a_length_when_an_unsaved_change_gives_it_one() {
+    use DefaultBrushPreset::{AcrylicRound, Sumi};
+    let apart = |a: &BrushSnapshot, b: &BrushSnapshot| {
+        let (a, b) = (stamps(a), stamps(b));
+        a.iter().zip(&b).map(|(a, b)| (a.radii[0] / b.radii[0] - 1.0).abs().max((a.flow - b.flow).abs())).fold(0.0, f32::max)
+    };
+    for (base, fade) in [(AcrylicRound, "size@fade"), (Sumi, "flow@fade")] {
+        let own = own_brush(base, json!({"settings": {fade: 0.3, "fade_steps": 0.0}}));
+        let still = beta(&own).unwrap();
+        let mut tools = unsaved(own, &[("fade_steps", 5.0)]);
+        let fading = beta(&tools).unwrap();
+        assert!(apart(&still, &fading) > 0.1, "{base:?}");
+        tools.wake(OWN);
+        assert!(apart(&tools.brush(OWN).unwrap(), &fading) < 1e-4, "{base:?}");
+        tools.overrides.clear();
+        assert!(apart(&tools.brush(OWN).unwrap(), &still) < 0.05, "{base:?}");
+    }
+}
+
+#[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_");
     let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
     let mixing = [
         "pull", "pull@pressure", "pull@speed", "over_paint", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
     ];
+    let fading = ["fade_steps", "size@fade", "flow@fade", "opacity@fade", "pull@fade", "angle@fade", "size", "size@pressure"];
     let wrong = on_every_base(|base| {
         let mut random = base as u64;
         let mut pick = |count: usize| {
@@ -352,8 +373,8 @@ fn unsaved_changes_paint_the_same_on_the_recipe() {
             (random >> 33) as usize % count
         };
         let mut wrong = Vec::new();
-        for round in 0..80 {
-            let [saved_ids, unsaved_ids] = if round % 2 == 0 { [&saved_ids[..], &unsaved_ids] } else { [&mixing[..]; 2] };
+        for round in 0..120 {
+            let [saved_ids, unsaved_ids] = if round >= 80 { [&fading[..]; 2] } else if round % 2 == 0 { [&saved_ids[..], &unsaved_ids] } else { [&mixing[..]; 2] };
             let mut settings = |ids: &[&'static str]| -> Vec<_> { (0..3).map(|_| (ids[pick(ids.len())], [0.0, 1.0, 0.3, 2.0, 5.0][pick(5)])).collect() };
             let (saved, changed) = (settings(saved_ids), settings(unsaved_ids));
             let own: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();

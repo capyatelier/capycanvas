@@ -1187,6 +1187,8 @@ fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
     true
 }
 
+pub(crate) const LONGEST_FADE: u32 = 10_000;
+
 fn counts_stamps(brush: &BrushSnapshot) -> bool { brush.path.fade_steps == 1 && brush.senses(BrushSensor::FadeSteps) }
 
 pub(crate) fn fade_steps(brush: &BrushSnapshot) -> f32 {
@@ -2368,7 +2370,7 @@ const DEFINITIONS: &[Definition] = &[
             soft_max: 200.0,
             resolution: 1.0,
             slider_snap: crate::NumericSliderSnap::Resolution,
-            ..NumericControl::number(0.0, 10_000.0, 1.0, 0)
+            ..NumericControl::number(0.0, LONGEST_FADE as f64, 1.0, 0)
         },
         |b| Some(fade_steps(b)),
         set_fade_steps,

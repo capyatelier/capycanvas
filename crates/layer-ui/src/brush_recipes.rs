@@ -1,7 +1,7 @@
 use crate::brush_pack::{BrushImportRefusal, base_of, set_or_remove};
 use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
-use crate::tool_settings::{StrokeUse, borrow_second_tip_image, dynamic_for, every_id, is_second_tip_setting, paints_color_for, settle_for, value};
+use crate::tool_settings::{LONGEST_FADE, StrokeUse, borrow_second_tip_image, dynamic_for, every_id, fade_steps, is_second_tip_setting, paints_color_for, settle_for, value};
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
 use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, Localizer, PenInput};
 use layer_core::authored::PortableId;
@@ -12,7 +12,7 @@ use layer_core::recipe::{
     from_snapshot, pressure_curves, rule_shapes, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
-use layer_core::{AssetId, BrushSecond, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
+use layer_core::{AssetId, BrushSecond, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -351,28 +351,43 @@ impl OwnBrush {
         };
         let id = self.portable_id(number).to_string();
         let recipe_of = |brush: &BrushSnapshot| from_snapshot(brush, &id, &self.name, recipe_tool(tool(self.base)), &picture_name);
-        let Converted { mut recipe, mut left_out } = recipe_of(&brush);
-        draw_curves(&mut recipe, own.curves.values().filter_map(CurveChoice::points));
-        let look = Look::of((&recipe).try_into()?, &recipe).ok_or("This brush has no recipe")?;
         let wanted = recipe_of(&changed).recipe;
-        let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.added_to(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
-            differences(&recipe_of(&BrushSnapshot { second_brush: changed.second_brush.clone(), second_color: changed.second_color.clone(), ..now }).recipe, &wanted)
-        });
-        let mut woken = BrushFields::default();
-        if !missing(&woken).is_empty() {
-            let now = self.changed(&look.brush, unsaved, None, &look.curves)?;
-            let asleep = every_id().filter(|id| !is_second_tip_setting(id)).filter_map(|id| Some((id, value(&changed, id).filter(|v| value(&now, id) != Some(*v))?)));
-            woken.settings.extend(asleep.map(|(id, value)| (id.to_owned(), value)));
-            (woken.colors, woken.curves) = (own.colors.clone(), own.curves.clone());
-            let second_color = RgbColor::from_linear(RgbSpace::Srgb, changed.color_dynamics.secondary_color_rgba_linear)?;
-            woken.colors.entry("secondary_color".into()).or_insert(second_color);
-            woken.drop_idle(|woken| &mut woken.settings, &missing);
-            woken.drop_idle(|woken| &mut woken.colors, &missing);
-            woken.drop_idle(|woken| &mut woken.curves, &missing);
-            left_out.extend(missing(&woken).into_iter().map(|what| format!("{what} in the unsaved changes")));
+        let convert = |brush: &BrushSnapshot| -> Result<(OldBrush, Vec<String>), String> {
+            let Converted { mut recipe, mut left_out } = recipe_of(brush);
+            draw_curves(&mut recipe, own.curves.values().filter_map(CurveChoice::points));
+            let saved = SavedRecipe::try_from(&recipe)?;
+            let kept = saved.read(&self.name).ok_or("This brush has no recipe")?;
+            left_out.extend(differences(&recipe, &kept));
+            let look = Look::of(saved, &kept).ok_or("This brush has no recipe")?;
+            let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.added_to(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
+                differences(&recipe_of(&BrushSnapshot { second_brush: changed.second_brush.clone(), second_color: changed.second_color.clone(), ..now }).recipe, &wanted)
+            });
+            let mut woken = BrushFields::default();
+            if !missing(&woken).is_empty() {
+                let now = self.changed(&look.brush, unsaved, None, &look.curves)?;
+                let asleep = every_id().filter(|id| !is_second_tip_setting(id)).filter_map(|id| Some((id, value(&changed, id).filter(|v| value(&now, id) != Some(*v))?)));
+                woken.settings.extend(asleep.map(|(id, value)| (id.to_owned(), value)));
+                (woken.colors, woken.curves) = (own.colors.clone(), own.curves.clone());
+                let second_color = RgbColor::from_linear(RgbSpace::Srgb, changed.color_dynamics.secondary_color_rgba_linear)?;
+                woken.colors.entry("secondary_color".into()).or_insert(second_color);
+                woken.drop_idle(|woken| &mut woken.settings, &missing);
+                woken.drop_idle(|woken| &mut woken.colors, &missing);
+                woken.drop_idle(|woken| &mut woken.curves, &missing);
+            }
+            let lost = missing(&woken).into_iter().map(|what| format!("{what} in the unsaved changes")).collect();
+            Ok((OldBrush { recipe: kept, left_out, woken }, lost))
+        };
+        let (mut old, mut lost) = convert(&brush)?;
+        if !lost.is_empty() && brush.senses(BrushSensor::FadeSteps) {
+            let steps = (fade_steps(&changed) as u32).max(1);
+            let longest = (LONGEST_FADE / steps).max(1) * steps;
+            brush.path.fade_steps = if brush.path.fade_steps == 0 { longest } else { steps };
+            let again = convert(&brush)?;
+            if again.1.len() < lost.len() { (old, lost) = again; }
         }
-        woken.settings.extend(second_strength.map(|strength| ("second_strength".to_owned(), strength)));
-        Ok(OldBrush { recipe, left_out, woken })
+        old.left_out.extend(lost);
+        old.woken.settings.extend(second_strength.map(|strength| ("second_strength".to_owned(), strength)));
+        Ok(old)
     }
 }
 
