@@ -424,6 +424,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             SelectionReference => l.text(MessageId::COMMANDS_HELP_SELECTION_REFERENCE).to_string(),
             SelectionFixedRatio => l.text(MessageId::COMMANDS_HELP_SELECTION_FIXED_RATIO).to_string(),
             SelectionFixedSize => l.text(MessageId::COMMANDS_HELP_SELECTION_FIXED_SIZE).to_string(),
+            FigureSquare => l.text(MessageId::COMMANDS_HELP_FIGURE_SQUARE).to_string(),
             QuickMask => l.text(MessageId::COMMANDS_HELP_QUICK_MASK).to_string(),
             Reselect => l.text(MessageId::COMMANDS_HELP_RESELECT).to_string(),
             SaveSelectionLayer => l.text(MessageId::COMMANDS_HELP_SAVE_SELECTION_LAYER).to_string(),

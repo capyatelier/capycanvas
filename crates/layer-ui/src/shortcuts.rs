@@ -852,7 +852,7 @@ fn command_section(command: CommandId) -> ShortcutSection {
         | C::EraseTouchedPart | C::EraseWholePaths | C::EraseToIntersection | C::ScaleOutlineWidths
         | C::EditLastStroke => ShortcutSection::Painting,
         command if CommandId::TOOLS.contains(&command) => ShortcutSection::Tools,
-        C::CloneSourceArm | C::CloneAligned | C::CloneFlipHorizontal | C::CloneFlipVertical | C::CloneResetOffset => {
+        C::CloneSourceArm | C::CloneAligned | C::CloneFlipHorizontal | C::CloneFlipVertical | C::CloneResetOffset | C::FigureSquare => {
             ShortcutSection::Painting
         }
         C::TonalSelect | C::QuickMask | C::ReturnToArtwork | C::NewSelectionLayer | C::SaveSelectionLayer | C::Reselect

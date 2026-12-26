@@ -1693,6 +1693,7 @@ fn perspective_direct_manipulation_dragging_edges_rest_and_away_arrows() {
     let two_in_view = layer_core::Perspective {
         place: layer_core::Affine::translation(mid),
         points: layer_core::PerspectivePoints::Two { left: Some(-page.x * 0.25), right: Some(page.x * 0.25) },
+        eye: None,
         off: Default::default(),
     };
     let id = s.selected_ruler().unwrap().id;
@@ -1732,6 +1733,7 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
     let tilted = layer_core::Perspective {
         place: layer_core::Affine::around(Point::default(), [1., 1.], 12f32.to_radians(), Point { x: mid.x, y: mid.y - 260. }),
         points: layer_core::PerspectivePoints::Three { left: Some(-2400.), right: Some(2400.), upright: Some(Point { x: 0., y: 2400. }) },
+        eye: None,
         off: Default::default(),
     };
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(tilted))).unwrap();
@@ -1762,6 +1764,7 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
     let offscreen_horizon = layer_core::Perspective {
         place: layer_core::Affine::translation(Point { x: mid.x, y: -5000. }),
         points: layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
+        eye: None,
         off: Default::default(),
     };
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(offscreen_horizon))).unwrap();
@@ -2017,4 +2020,547 @@ fn choosing_two_points_from_stripped_three_points_updates_the_bar() {
     assert_eq!(bar_label(&s), "1 point");
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
     assert_eq!(bar_label(&s), "2 points");
+}
+
+fn setup_perspective(s: &mut UiSession<Recorder>, preset: layer_core::PerspectivePreset) -> layer_core::Perspective {
+    pick_ruler(s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset } }).unwrap();
+    s.selected_ruler().unwrap().geometry.perspective().unwrap()
+}
+
+fn pick_figure(s: &mut UiSession<Recorder>, shape: FigureShape, paint: FigurePaint) {
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape, paint } } }).unwrap();
+}
+
+fn shape_pen_at(s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, doc: [f32; 2], time_ns: u64) {
+    let mut e = event(s, seq, phase, if matches!(phase, PenPhase::Hover | PenPhase::Up) { 0. } else { 1. });
+    e.device_id = 1;
+    e.timestamp_ns = time_ns;
+    e.surface_position = on_surface(s, Point { x: doc[0], y: doc[1] });
+    if phase == PenPhase::Hover { s.cursor_input(Some(e)); } else { s.pen(e); }
+}
+
+fn drag_shape(s: &mut UiSession<Recorder>, pts: &[[f32; 2]]) {
+    shape_pen_at(s, 1, PenPhase::Down, pts[0], 1_000_000);
+    for (i, &pt) in pts[1..].iter().enumerate() {
+        shape_pen_at(s, 2 + i as u64, PenPhase::Move, pt, 2_000_000 + i as u64 * 1_000_000);
+    }
+    shape_pen_at(s, 50, PenPhase::Up, *pts.last().unwrap(), 90_000_000);
+    s.frame(91_000_000, 91_000_000).unwrap();
+}
+
+fn baked_path_points(s: &UiSession<Recorder>) -> Vec<Point> {
+    let (_, op) = s.engine.backend().pending_operations.last().unwrap();
+    let layer_core::RasterOperationKind::Bake { scene, .. } = &op.kind else { panic!("expected Bake, got {:?}", op.kind) };
+    let path = scene.artwork.vectors.iter().next().unwrap().2.paths().next().unwrap().1;
+    let mut pts = Vec::new();
+    for seg in path.geometry.segments() { seg.flatten(0.25, |p, _| pts.push(Point { x: p[0] as f32, y: p[1] as f32 })); }
+    pts
+}
+
+#[test]
+fn perspective_shape_bend_vs_start_hook_and_return_to_start() {
+    let mut s = page_session();
+    let guide = setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    let unit = s.ruler_unit();
+    let start = Point { x: 420., y: 680. };
+    let targets = guide.targets();
+    let d_left = layer_core::Perspective::target_direction(targets[0], start).unwrap();
+    let d_right = layer_core::Perspective::target_direction(targets[1], start).unwrap();
+    let elbow = Point { x: start.x + d_left.x * 36. * unit, y: start.y + d_left.y * 36. * unit };
+    let bent_end = Point { x: elbow.x + d_right.x * 40. * unit, y: elbow.y + d_right.y * 40. * unit };
+
+    shape_pen_at(&mut s, 1, PenPhase::Down, [start.x, start.y], 10_000_000);
+    shape_pen_at(&mut s, 2, PenPhase::Move, [start.x + d_left.x * 16. * unit, start.y + d_left.y * 16. * unit], 20_000_000);
+    shape_pen_at(&mut s, 3, PenPhase::Move, [elbow.x, elbow.y], 30_000_000);
+    let mut leg_overlay = Vec::new();
+    s.append_ruler_overlay(&mut leg_overlay);
+    let strong_leg = leg_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count();
+    assert_eq!(strong_leg, 4, "horizon + first leg + 2 remaining lines at elbow");
+
+    shape_pen_at(&mut s, 4, PenPhase::Move, [bent_end.x, bent_end.y], 40_000_000);
+    assert_eq!(s.shape_face(start, bent_end, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Floor));
+    let mut face_overlay = Vec::new();
+    s.append_ruler_overlay(&mut face_overlay);
+    assert_eq!(face_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 3, "horizon + 2 face lines");
+
+    let t_back = 100_000_000u64;
+    shape_pen_at(&mut s, 5, PenPhase::Move, [start.x + 2. * unit, start.y], t_back);
+    s.frame(t_back, t_back).unwrap();
+    assert!(s.current_figure().is_some());
+    s.frame(t_back + 200_000_000, t_back + 200_000_000).unwrap();
+    assert!(s.current_figure().is_none(), "ReturnToStart clears shape preview");
+    let mut reset_overlay = Vec::new();
+    s.append_ruler_overlay(&mut reset_overlay);
+    assert_eq!(reset_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 4, "horizon + 3 directions after ReturnToStart");
+
+    let wall_end = Point { x: start.x + d_right.x * 50. * unit, y: start.y - 60. * unit };
+    shape_pen_at(&mut s, 6, PenPhase::Move, [wall_end.x, wall_end.y], t_back + 210_000_000);
+    assert_eq!(s.shape_face(start, wall_end, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Right));
+    let before_ops = s.engine.backend().pending_operations.len();
+    shape_pen_at(&mut s, 7, PenPhase::Move, [start.x + 2. * unit, start.y], t_back + 220_000_000);
+    shape_pen_at(&mut s, 8, PenPhase::Up, [start.x + 2. * unit, start.y], t_back + 230_000_000);
+    assert_eq!(s.engine.backend().pending_operations.len(), before_ops, "lifting near start discards shape");
+
+    let perp_left = Point { x: -d_left.y, y: d_left.x };
+    let hook = Point { x: start.x + d_left.x * 12. * unit + perp_left.x * 10. * unit, y: start.y + d_left.y * 12. * unit + perp_left.y * 10. * unit };
+    let hook_end = Point { x: start.x + d_left.x * 50. * unit, y: start.y - 50. * unit };
+    shape_pen_at(&mut s, 20, PenPhase::Down, [start.x, start.y], 500_000_000);
+    shape_pen_at(&mut s, 21, PenPhase::Move, [hook.x, hook.y], 510_000_000);
+    shape_pen_at(&mut s, 22, PenPhase::Move, [elbow.x, elbow.y], 520_000_000);
+    shape_pen_at(&mut s, 23, PenPhase::Move, [hook_end.x, hook_end.y], 530_000_000);
+    assert_eq!(s.shape_face(start, hook_end, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Left), "hook at start never bends onto floor");
+    shape_pen_at(&mut s, 24, PenPhase::Cancel, [hook_end.x, hook_end.y], 540_000_000);
+}
+
+#[test]
+fn perspective_shape_same_outline_for_preview_paint_vector_and_selection() {
+    let mut s = page_session();
+    let guide = setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let horizon_y = guide.origin().y;
+    let start = [360., 700.];
+    let end = [520., 560.];
+
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    shape_pen_at(&mut s, 1, PenPhase::Down, start, 1_000_000);
+    shape_pen_at(&mut s, 2, PenPhase::Move, end, 2_000_000);
+    let preview = s.figure_guide(&s.current_figure().unwrap());
+    assert_eq!(preview.len(), 4);
+    assert!(preview.iter().any(|p| (p.y - start[1]).abs() > 1. && (p.y - end[1]).abs() > 1.), "perspective quad is not axis-aligned: {preview:?}");
+    shape_pen_at(&mut s, 3, PenPhase::Up, end, 3_000_000);
+    s.frame(4_000_000, 4_000_000).unwrap();
+    let painted = baked_path_points(&s);
+    assert_eq!(preview.len(), painted.len());
+    for (a, b) in preview.iter().zip(&painted) { assert!(a.distance(*b) < 1e-3, "preview vs paint: {a:?} vs {b:?}"); }
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Rectangle } } }).unwrap();
+    drag_shape(&mut s, &[start, end]);
+    let sel_pts = s.engine.document().working.selection.as_ref().unwrap().contours()[0].clone();
+    assert_eq!(sel_pts.len(), preview.len());
+    for (a, b) in preview.iter().zip(sel_pts.iter()) { assert!(a.distance(*b) < 1e-3, "preview vs selection: {a:?} vs {b:?}"); }
+
+    s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+    let vec_layer = s.engine.document().working.occurrence.unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    drag_shape(&mut s, &[start, end]);
+    let vec_path = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+    assert!(vec_path.shape.is_none());
+    let vec_pts: Vec<Point> = vec_path.geometry.subpaths()[0].anchors().map(|a| Point { x: a.point()[0] as f32, y: a.point()[1] as f32 }).collect();
+    assert_eq!(vec_pts.len(), 4);
+    for a in &preview { assert!(vec_pts.iter().any(|b| a.distance(*b) < 1e-3), "preview vs vector: {a:?} not in {vec_pts:?}"); }
+
+    invoke(&mut s, CommandId::FigureSquare);
+    assert!(s.command(CommandId::FigureSquare).selected);
+    pick_figure(&mut s, FigureShape::Ellipse, FigurePaint::Outline);
+    drag_shape(&mut s, &[start, end]);
+    let wheel = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+    assert!(matches!(wheel.shape.as_deref(), Some(layer_core::authored::vector::LiveShape { kind: layer_core::authored::vector::ShapeKind::Ellipse, .. })), "wheel on wall stays an editable Ellipse");
+    invoke(&mut s, CommandId::FigureSquare);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    let clip_sel = layer_core::Selection::polygon(vec![Point { x: 0., y: 0. }, Point { x: 450., y: 0. }, Point { x: 450., y: 800. }, Point { x: 0., y: 800. }]).unwrap();
+    let mut working = s.engine.document().working.clone();
+    working.selection = Some(clip_sel.clone());
+    s.engine.apply_edit(layer_core::Edit::Working(working)).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Fill);
+    drag_shape(&mut s, &[start, end]);
+    assert_eq!(s.engine.backend().pending_operations.last().unwrap().1.coverage.selection.as_ref(), Some(&clip_sel), "paint shape obeys selection");
+
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+    shape_pen_at(&mut s, 10, PenPhase::Hover, [400., 600.], 10_000_000);
+    let mut cursor = CanvasCursor::default();
+    s.update_canvas_cursor(&mut cursor);
+    assert_eq!(cursor.mode, CursorShape::Cross, "transparent color blocks perspective shape on paint layer");
+    let undo_before = s.engine.undo_len();
+    drag_shape(&mut s, &[start, end]);
+    assert_eq!(s.engine.undo_len(), undo_before);
+    assert!(s.engine.backend().pending_operations.is_empty());
+    assert!(s.state.notice.is_some());
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    shape_pen_at(&mut s, 30, PenPhase::Down, [400., 700.], 30_000_000);
+    shape_pen_at(&mut s, 31, PenPhase::Move, [520., horizon_y - 120.], 31_000_000);
+    let held = s.figure_guide(&s.current_figure().unwrap());
+    assert_eq!(held.len(), 4);
+    assert!(held.iter().all(|p| p.y.is_finite() && p.y > horizon_y), "floor end held short of horizon: {held:?}");
+    shape_pen_at(&mut s, 32, PenPhase::Cancel, [520., horizon_y - 120.], 32_000_000);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Rectangle } } }).unwrap();
+    invoke(&mut s, CommandId::SelectionFromCenter);
+    drag_shape(&mut s, &[[400., 700.], [460., 660.]]);
+    let centered = s.engine.document().working.selection.as_ref().unwrap().contours()[0].clone();
+    assert!(centered.iter().any(|p| p.y > 700.) && centered.iter().any(|p| p.y < 700.), "From Center grows across start on face");
+    invoke(&mut s, CommandId::SelectionFromCenter);
+
+    invoke(&mut s, CommandId::SelectionFixedSize);
+    s.dispatch(UiAction::SetToolSetting { id: "selection_width".into(), value: 120. }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "selection_height".into(), value: 80. }).unwrap();
+    assert!(s.state.tool_extra.iter().all(|o| !matches!(o, ToolOption::Choice { id: "perspective-face", .. })), "Fixed Size hides Face");
+    drag_shape(&mut s, &[[300., 600.], [360., 650.]]);
+    let fixed = s.engine.document().working.selection.as_ref().unwrap().contours()[0].clone();
+    let want_fixed = [Point { x: 300., y: 600. }, Point { x: 420., y: 600. }, Point { x: 420., y: 680. }, Point { x: 300., y: 680. }];
+    assert_eq!(fixed.len(), 4);
+    for (a, b) in fixed.iter().zip(want_fixed) { assert!(a.distance(b) < 1e-3, "fixed size: {a:?} vs {b:?}"); }
+    invoke(&mut s, CommandId::SelectionFixedSize);
+}
+
+#[test]
+fn perspective_face_setting_labels_flip_hover_shared_rule_and_flat_fallback() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    let face_labels = |s: &UiSession<Recorder>| -> Option<Vec<(String, Option<layer_core::PerspectiveFace>)>> {
+        s.state.tool_extra.iter().find_map(|o| match o {
+            ToolOption::Choice { id: "perspective-face", items, .. } => Some(items.iter().map(|i| {
+                let UiAction::Ruler { action: RulerAction::PerspectiveFace { face } } = i.action else { panic!() };
+                (i.label.to_string(), face)
+            }).collect()),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        face_labels(&s).unwrap(),
+        vec![
+            ("Auto".into(), None),
+            ("Floor".into(), Some(layer_core::PerspectiveFace::Floor)),
+            ("Side wall".into(), Some(layer_core::PerspectiveFace::Left)),
+            ("Front".into(), Some(layer_core::PerspectiveFace::Right)),
+        ],
+    );
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert_eq!(
+        face_labels(&s).unwrap(),
+        vec![
+            ("Auto".into(), None),
+            ("Floor".into(), Some(layer_core::PerspectiveFace::Floor)),
+            ("Left wall".into(), Some(layer_core::PerspectiveFace::Left)),
+            ("Right wall".into(), Some(layer_core::PerspectiveFace::Right)),
+        ],
+    );
+    invoke(&mut s, CommandId::FlipImageHorizontal);
+    assert_eq!(
+        face_labels(&s).unwrap(),
+        vec![
+            ("Auto".into(), None),
+            ("Floor".into(), Some(layer_core::PerspectiveFace::Floor)),
+            ("Left wall".into(), Some(layer_core::PerspectiveFace::Right)),
+            ("Right wall".into(), Some(layer_core::PerspectiveFace::Left)),
+        ],
+        "flipping the image swaps Left wall and Right wall with display_slots",
+    );
+    invoke(&mut s, CommandId::FlipImageHorizontal);
+
+    shape_pen_at(&mut s, 1, PenPhase::Hover, [400., 680.], 1_000_000);
+    let count_strong = |s: &UiSession<Recorder>| {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count()
+    };
+    assert_eq!(count_strong(&s), 4, "hover with shape tool shows horizon + 3 directions");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    assert_eq!(count_strong(&s), 3, "locked Face hover shows horizon + 2 face lines");
+
+    let guide = s.working_perspective().unwrap();
+    let horizon_y = guide.origin().y;
+    shape_pen_at(&mut s, 2, PenPhase::Down, [400., horizon_y], 2_000_000);
+    shape_pen_at(&mut s, 3, PenPhase::Move, [520., horizon_y + 80.], 3_000_000);
+    let flat_guide = s.figure_guide(&s.current_figure().unwrap());
+    let want_flat = [Point { x: 400., y: horizon_y }, Point { x: 520., y: horizon_y }, Point { x: 520., y: horizon_y + 80. }, Point { x: 400., y: horizon_y + 80. }];
+    assert_eq!(flat_guide.len(), 4);
+    for (a, b) in flat_guide.iter().zip(want_flat) { assert!(a.distance(b) < 1e-3, "edge-on start draws flat: {a:?} vs {b:?}"); }
+    shape_pen_at(&mut s, 4, PenPhase::Cancel, [520., horizon_y + 80.], 4_000_000);
+
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(face_labels(&s).is_none(), "Snap off hides Face");
+    assert!(s.hover_ruler_constraint().is_none(), "Snap off hides hover lines");
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(face_labels(&s).is_some());
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 0 } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 1 } }).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    drag_shape(&mut s, &[[200., 200.], [340., 300.]]);
+    assert!(matches!(s.engine.backend().pending_operations.last().unwrap().1.kind, layer_core::RasterOperationKind::Figure(_)), "<2 directions draws flat");
+
+    invoke(&mut s, CommandId::FigureSquare);
+    for shape in [FigureShape::Rectangle, FigureShape::Ellipse, FigureShape::Polygon, FigureShape::Star] {
+        pick_figure(&mut s, shape, FigurePaint::Outline);
+        shape_pen_at(&mut s, 10, PenPhase::Down, [200., 200.], 10_000_000);
+        shape_pen_at(&mut s, 11, PenPhase::Move, [360., 260.], 11_000_000);
+        let fig = s.current_figure().unwrap();
+        assert!(((fig.end.x - fig.start.x).abs() - (fig.end.y - fig.start.y).abs()).abs() < 1e-3, "{shape:?}: 1:1 constrains flat");
+        shape_pen_at(&mut s, 12, PenPhase::Cancel, [360., 260.], 12_000_000);
+    }
+}
+
+#[test]
+fn line_and_path_follow_every_ruler_and_snapped_tap_stays_a_corner() {
+    let put_single = |s: &mut UiSession<Recorder>, geometry: layer_core::RulerGeometry| {
+        let r = layer_core::Ruler::new(layer_core::authored::PortableId::random(), geometry);
+        s.layer_edit(s.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+    };
+
+    for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Perspective] {
+        let mut s = page_session();
+        match kind {
+            RulerKind::Straight => put_single(&mut s, layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 400. }, end: Point { x: 900., y: 400. } }),
+            RulerKind::Parallel => put_single(&mut s, layer_core::RulerGeometry::Parallel { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. } }),
+            RulerKind::Radial => put_single(&mut s, layer_core::RulerGeometry::Radial { center: Point { x: 200., y: 400. } }),
+            RulerKind::Perspective => { setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint); }
+            RulerKind::Symmetry => unreachable!(),
+        }
+        pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+        let start = if kind == RulerKind::Straight { [300., 404.] } else { [400., 400.] };
+        let end = [600., 430.];
+        drag_shape(&mut s, &[start, end]);
+        let layer_core::RasterOperationKind::Figure(fig) = &s.engine.backend().pending_operations.last().unwrap().1.kind else { panic!("expected Figure") };
+        if kind == RulerKind::Straight {
+            assert!((fig.start.y - 400.).abs() < 1e-3 && (fig.end.y - 400.).abs() < 1e-3, "Straight puts both ends on the ruler: {fig:?}");
+        } else {
+            assert!((fig.start.y - 400.).abs() < 1e-3 && (fig.end.y - 400.).abs() < 1e-3, "{kind:?} snaps Line along direction: {fig:?}");
+        }
+
+        s.interaction.modifiers.shift = true;
+        drag_shape(&mut s, &[[400., 400.], [520., 515.]]);
+        let layer_core::RasterOperationKind::Figure(shifted) = &s.engine.backend().pending_operations.last().unwrap().1.kind else { panic!() };
+        assert!(((shifted.end.x - shifted.start.x).abs() - (shifted.end.y - shifted.start.y).abs()).abs() < 1e-2, "{kind:?}: Shift 45° wins");
+        s.interaction.modifiers.shift = false;
+
+        s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+        let vec_layer = s.engine.document().working.occurrence.unwrap();
+        pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+        let p0 = if kind == RulerKind::Straight { [300., 404.] } else { [400., 400.] };
+        let p1 = [600., 460.];
+        shape_pen_at(&mut s, 10, PenPhase::Down, p0, 10_000_000);
+        shape_pen_at(&mut s, 11, PenPhase::Up, p0, 11_000_000);
+        shape_pen_at(&mut s, 12, PenPhase::Hover, p1, 12_000_000);
+        let mut hover_segs = Vec::new();
+        s.append_vector_path_overlay(&mut hover_segs);
+        let preview_to = hover_segs.last().unwrap().to;
+        shape_pen_at(&mut s, 13, PenPhase::Down, p1, 13_000_000);
+        shape_pen_at(&mut s, 14, PenPhase::Up, p1, 14_000_000);
+        s.finish_vector_path(false).unwrap();
+        let path = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+        let a0 = path.geometry.subpaths()[0].anchor(0);
+        let a1 = path.geometry.subpaths()[0].anchor(1);
+        assert_eq!(a1.in_handle(), [0., 0.], "{kind:?}: snapped tap stays a corner (in)");
+        assert_eq!(a1.out_handle(), [0., 0.], "{kind:?}: snapped tap stays a corner (out)");
+        if kind == RulerKind::Straight { assert!((a0.point()[1] - 400.).abs() < 1e-3); }
+        assert!((a1.point()[1] - a0.point()[1]).abs() < 1e-3, "{kind:?}: Path follows ruler direction: {a0:?} -> {a1:?}");
+        let placed_logical = s.document_to_logical()(Point { x: a1.point()[0] as f32, y: a1.point()[1] as f32 });
+        assert!((preview_to[0] - placed_logical[0]).hypot(preview_to[1] - placed_logical[1]) < 1., "{kind:?}: hover preview matches placed anchor");
+    }
+
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint);
+    s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+    let vec_layer = s.engine.document().working.occurrence.unwrap();
+    pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+    shape_pen_at(&mut s, 1, PenPhase::Down, [300., 600.], 1_000_000);
+    shape_pen_at(&mut s, 2, PenPhase::Up, [300., 600.], 2_000_000);
+    shape_pen_at(&mut s, 3, PenPhase::Down, [500., 635.], 3_000_000);
+    shape_pen_at(&mut s, 4, PenPhase::Move, [540., 635.], 4_000_000);
+    shape_pen_at(&mut s, 5, PenPhase::Up, [540., 635.], 5_000_000);
+    shape_pen_at(&mut s, 6, PenPhase::Down, [575., 712.], 6_000_000);
+    shape_pen_at(&mut s, 7, PenPhase::Up, [575., 712.], 7_000_000);
+    shape_pen_at(&mut s, 8, PenPhase::Down, [301., 601.], 8_000_000);
+    shape_pen_at(&mut s, 9, PenPhase::Up, [301., 601.], 9_000_000);
+    let path = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+    assert!(path.geometry.subpaths()[0].closed, "closing at first anchor wins over snapping");
+    let a1 = path.geometry.subpaths()[0].anchor(1);
+    let a2 = path.geometry.subpaths()[0].anchor(2);
+    assert!((a1.point()[0] - 500.).hypot(a1.point()[1] - 635.) < 1e-3, "curve anchor moves to raw press off guide: {:?}", a1.point());
+    assert!(a1.out_handle()[0].hypot(a1.out_handle()[1]) > 20., "dragging after snapped press creates curve handle");
+    assert!((a2.point()[0] - 575.).hypot(a2.point()[1] - 712.) < 1e-3, "point after curve stays free");
+
+    s.interaction.modifiers.shift = true;
+    shape_pen_at(&mut s, 20, PenPhase::Down, [300., 400.], 20_000_000);
+    shape_pen_at(&mut s, 21, PenPhase::Up, [300., 400.], 21_000_000);
+    shape_pen_at(&mut s, 22, PenPhase::Down, [500., 412.], 22_000_000);
+    shape_pen_at(&mut s, 23, PenPhase::Move, [540., 412.], 23_000_000);
+    shape_pen_at(&mut s, 24, PenPhase::Up, [540., 412.], 24_000_000);
+    s.interaction.modifiers.shift = false;
+    s.finish_vector_path(false).unwrap();
+    let shifted_curve = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+    let sa1 = shifted_curve.geometry.subpaths()[0].anchor(1);
+    assert!((sa1.point()[1] - 400.).abs() < 1e-3, "Shift curve stays on Shift-constrained point: {:?}", sa1.point());
+    assert!(sa1.out_handle()[0] > 20.);
+
+    let cont_near = [sa1.point()[0] as f32 + 3., sa1.point()[1] as f32 + 2.];
+    shape_pen_at(&mut s, 30, PenPhase::Down, cont_near, 30_000_000);
+    shape_pen_at(&mut s, 31, PenPhase::Move, [cont_near[0] + 40., cont_near[1]], 31_000_000);
+    shape_pen_at(&mut s, 32, PenPhase::Up, [cont_near[0] + 40., cont_near[1]], 32_000_000);
+    shape_pen_at(&mut s, 33, PenPhase::Down, [700., 400.], 33_000_000);
+    shape_pen_at(&mut s, 34, PenPhase::Up, [700., 400.], 34_000_000);
+    s.finish_vector_path(false).unwrap();
+    let joined = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
+    let joined_at = joined.geometry.subpaths()[0].anchor(1);
+    assert!((joined_at.point()[0] - sa1.point()[0]).hypot(joined_at.point()[1] - sa1.point()[1]) < 1e-3, "continuing an open line keeps endpoint on curve drag");
+}
+
+#[test]
+fn perspective_symmetry_on_top_of_face_and_flat_shapes_unchanged_without_guide() {
+    let mut s = page_session();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    drag_shape(&mut s, &[[200., 200.], [340., 300.]]);
+    assert!(matches!(s.engine.backend().pending_operations.last().unwrap().1.kind, layer_core::RasterOperationKind::Figure(_)), "flat Rectangle without perspective keeps RasterOperationKind::Figure");
+    pick_figure(&mut s, FigureShape::Ellipse, FigurePaint::Fill);
+    drag_shape(&mut s, &[[200., 200.], [340., 300.]]);
+    assert!(matches!(s.engine.backend().pending_operations.last().unwrap().1.kind, layer_core::RasterOperationKind::Figure(_)), "flat Ellipse without perspective keeps RasterOperationKind::Figure");
+
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let sym = selected_symmetry(&s);
+    let start = [220., 700.];
+    let end = [360., 560.];
+
+    s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+    let vec_layer = s.engine.document().working.occurrence.unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    drag_shape(&mut s, &[start, end]);
+    let paths: Vec<_> = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().map(|(_, p)| p.clone()).collect();
+    assert_eq!(paths.len(), 2, "symmetry duplicates perspective shape on vector layer");
+    let mirror = sym.copies().nth(1).unwrap();
+    for anchor in paths[0].geometry.subpaths()[0].anchors() {
+        let m = mirror.point(Point { x: anchor.point()[0] as f32, y: anchor.point()[1] as f32 });
+        assert!(paths[1].geometry.subpaths()[0].anchors().any(|b| Point { x: b.point()[0] as f32, y: b.point()[1] as f32 }.distance(m) < 0.5));
+    }
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Rectangle } } }).unwrap();
+    drag_shape(&mut s, &[start, end]);
+    let layer_render::RegionSource::Selection(sel) = &s.engine.backend().region_requests.last().unwrap().source else { panic!("expected selection request") };
+    assert_eq!(sel.copies().count(), 2, "symmetry mirrors perspective selection");
+    assert_eq!(sel.contours()[0].len(), 4);
+    assert!(sel.contours()[0].iter().any(|p| (p.y - start[1]).abs() > 1. && (p.y - end[1]).abs() > 1.), "mirrored selection is a perspective quad");
+}
+
+#[test]
+fn perspective_straight_drag_never_bends_even_with_one_pixel_rounded_steps() {
+    for rounded in [false, true] {
+        let mut s = UiSession::new(
+            Recorder::default(),
+            Document::new(layer_core::PortableId::random(), 800, 600, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }),
+            [800, 600],
+            Platform::Gtk,
+        ).unwrap();
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        invoke(&mut s, CommandId::ActualPixels);
+        setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+        pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+        let start = [400., 420.];
+        let end = [500., 400.];
+        shape_pen_at(&mut s, 1, PenPhase::Down, start, 1_000_000);
+        for step in 1..=100 {
+            let t = step as f32 / 100.;
+            let mut pt = [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+            if rounded { pt = [pt[0].round(), pt[1].round()]; }
+            shape_pen_at(&mut s, 1 + step as u64, PenPhase::Move, pt, 1_000_000 + step as u64 * 1_000_000);
+            if Point::default().distance(Point { x: pt[0] - start[0], y: pt[1] - start[1] }) > layer_core::PERSPECTIVE_CHOOSE_PX + 1. {
+                let face = s.shape_face(Point { x: start[0], y: start[1] }, Point { x: pt[0], y: pt[1] }, false).map(|(f, _, _)| f);
+                assert_eq!(face, Some(layer_core::PerspectiveFace::Right), "rounded={rounded} step={step} pt={pt:?}");
+            }
+        }
+        shape_pen_at(&mut s, 200, PenPhase::Cancel, end, 200_000_000);
+    }
+}
+
+#[test]
+fn perspective_face_respects_directions_keeps_choice_and_bar_shows_face_or_choice_and_1_1() {
+    let mut s = sketch_session();
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+
+    let bar_face = |s: &UiSession<Recorder>| {
+        let bar = s.state.settings_bar.as_ref().unwrap();
+        let item = bar.items.iter().find(|i| i.setting_id() == Some("perspective-face")).unwrap();
+        (item.dropdown_in(true).unwrap().caption.to_string(), item.icon)
+    };
+    let bar_square = |s: &UiSession<Recorder>| {
+        let bar = s.state.settings_bar.as_ref().unwrap();
+        let item = bar.items.iter().find(|i| i.setting_id() == Some("figure_square")).unwrap();
+        let ToolOption::Action { state, .. } = &item.option else { panic!() };
+        (item.label.to_string(), item.icon_only, state.label.to_string(), item.icon)
+    };
+    assert_eq!(bar_face(&s), ("Face".into(), Some("ruler-perspective")));
+    assert_eq!(bar_square(&s), ("1:1".into(), false, "Lock shapes to 1:1".into(), Some("aspect-ratio")));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    assert_eq!(bar_face(&s).0, "Left wall");
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 2 } }).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert_eq!(bar_face(&s).0, "Face", "disabled Left wall falls back to Auto caption");
+    let ToolOption::Choice { items, .. } = s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-face", .. })).unwrap() else { panic!() };
+    assert!(items[0].selected && items[0].label.as_ref() == "Auto");
+    assert!(items[1].enabled && !items[2].enabled && !items[3].enabled, "walls dimmed when Upright is off");
+    shape_pen_at(&mut s, 1, PenPhase::Hover, [400., 680.], 1_000_000);
+    assert_eq!(s.hover_ruler_constraint().unwrap().clipped_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }).len(), 2);
+    shape_pen_at(&mut s, 2, PenPhase::Down, [400., 680.], 2_000_000);
+    shape_pen_at(&mut s, 3, PenPhase::Move, [320., 600.], 3_000_000);
+    assert_eq!(s.shape_face(Point { x: 400., y: 680. }, Point { x: 320., y: 600. }, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Floor));
+    shape_pen_at(&mut s, 4, PenPhase::Cancel, [320., 600.], 4_000_000);
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 2 } }).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert_eq!(bar_face(&s).0, "Left wall", "kept Left wall returns when Upright is back on");
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 0 } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 1 } }).unwrap();
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    assert!(s.state.tool_extra.iter().all(|o| !matches!(o, ToolOption::Choice { id: "perspective-face", .. })), "<2 directions hides Face");
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+    shape_pen_at(&mut s, 5, PenPhase::Hover, [400., 600.], 5_000_000);
+    assert!(!s.tool_cursor_blocked(&s.cursor.event.unwrap()), "<2 directions allows flat transparent rectangle");
+    drag_shape(&mut s, &[[200., 200.], [340., 300.]]);
+    assert!(matches!(s.engine.backend().pending_operations.last().unwrap().1.kind, layer_core::RasterOperationKind::Figure(_)));
+}
+
+#[test]
+fn perspective_return_to_start_rest_and_lift_draws_nothing_within_rest_circle() {
+    for shape in [FigureShape::Line, FigureShape::Rectangle] {
+        let mut s = page_session();
+        setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+        pick_figure(&mut s, shape, FigurePaint::Outline);
+        let unit = s.ruler_unit();
+        let start = [400., 680.];
+        let rest = [start[0] + 5. * unit, start[1] - 4. * unit];
+        let tremble = [start[0] + 7. * unit, start[1]];
+        let undo_before = s.engine.undo_len();
+
+        shape_pen_at(&mut s, 1, PenPhase::Down, start, 10_000_000);
+        shape_pen_at(&mut s, 2, PenPhase::Move, [start[0] + 60. * unit, start[1]], 20_000_000);
+        shape_pen_at(&mut s, 3, PenPhase::Move, rest, 30_000_000);
+        s.frame(30_000_000, 30_000_000).unwrap();
+        s.frame(230_000_000, 230_000_000).unwrap();
+        assert!(s.current_figure().is_none(), "{shape:?}: ReturnToStart clears preview");
+        shape_pen_at(&mut s, 4, PenPhase::Move, tremble, 240_000_000);
+        assert!(s.current_figure().is_none(), "{shape:?}: 7px tremble inside rest circle stays waiting");
+        shape_pen_at(&mut s, 5, PenPhase::Up, rest, 250_000_000);
+        s.frame(260_000_000, 260_000_000).unwrap();
+        assert_eq!(s.engine.undo_len(), undo_before, "{shape:?}: lifting after ReturnToStart draws nothing");
+        assert!(s.engine.backend().pending_operations.is_empty());
+
+        shape_pen_at(&mut s, 10, PenPhase::Down, start, 400_000_000);
+        shape_pen_at(&mut s, 11, PenPhase::Move, [start[0] + 60. * unit, start[1]], 410_000_000);
+        shape_pen_at(&mut s, 12, PenPhase::Move, rest, 420_000_000);
+        s.frame(420_000_000, 420_000_000).unwrap();
+        s.frame(620_000_000, 620_000_000).unwrap();
+        shape_pen_at(&mut s, 13, PenPhase::Move, [start[0] + 50. * unit, start[1] - 50. * unit], 630_000_000);
+        assert!(s.current_figure().is_some(), "{shape:?}: leaving rest circle restarts cleanly");
+        shape_pen_at(&mut s, 14, PenPhase::Up, [start[0] + 50. * unit, start[1] - 50. * unit], 640_000_000);
+        s.frame(650_000_000, 650_000_000).unwrap();
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+    }
 }

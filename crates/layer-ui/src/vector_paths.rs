@@ -6,7 +6,7 @@ use layer_render::CursorSegment;
 use std::sync::Arc;
 
 #[derive(Clone)]
-struct Draft { layer: OccurrenceHandle, paint: Option<SourceTarget>, origin: [f64; 2], anchors: Vec<Anchor>, dragging: bool, handle_drag: bool, continues: Option<OpenLine>, symmetry: Option<Symmetry> }
+struct Draft { layer: OccurrenceHandle, paint: Option<SourceTarget>, origin: [f64; 2], anchors: Vec<Anchor>, press: [f64; 2], dragging: bool, handle_drag: bool, continues: Option<OpenLine>, symmetry: Option<Symmetry> }
 
 #[derive(Clone, Default)]
 pub(super) struct VectorPaths { draft: Option<Draft>, revision: u64, closing: bool }
@@ -41,6 +41,38 @@ fn simplified(points: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
 impl<R: CanvasRenderer> UiSession<R> {
     fn vector_path_paint(&self) -> Option<FigurePaint> {
         if let LayerCanvasTool::Figure { shape: FigureShape::Path, paint } = self.layer_interaction.tool { Some(paint) } else { None }
+    }
+    pub(super) fn vector_path_hover_point(&self, cursor: Point) -> Option<Point> {
+        let Some(draft) = &self.vector_paths.draft else { return Some(cursor) };
+        if draft.dragging || self.interaction.modifiers.shift { return None; }
+        let last = draft.anchors.last()?;
+        (last.out_handle() == [0., 0.]).then(|| Point {
+            x: (last.point()[0] + draft.origin[0]) as f32,
+            y: (last.point()[1] + draft.origin[1]) as f32,
+        })
+    }
+    fn snap_vector_path_point(&self, raw: [f64; 2], origin: [f64; 2], last: Option<&Anchor>) -> [f64; 2] {
+        let raw_doc = Point { x: (raw[0] + origin[0]) as f32, y: (raw[1] + origin[1]) as f32 };
+        let to_local = |p: Point| [f64::from(p.x) - origin[0], f64::from(p.y) - origin[1]];
+        if let Some(prev) = last {
+            let prev_doc = Point { x: (prev.point()[0] + origin[0]) as f32, y: (prev.point()[1] + origin[1]) as f32 };
+            if self.interaction.modifiers.shift { return to_local(FigureShape::Line.constrained_end(prev_doc, raw_doc)); }
+            if prev.out_handle() != [0., 0.] { return raw; }
+            if self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
+                && let Some(mut snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), prev_doc, self.ruler_reach())
+            {
+                snap.origin = prev_doc;
+                snap.resolve_at(raw_doc, 1. / self.ruler_unit());
+                return to_local(snap.project(raw_doc));
+            }
+            return raw;
+        }
+        if !self.interaction.modifiers.shift && self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
+            && let Some(snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), raw_doc, self.ruler_reach())
+        {
+            return to_local(snap.project(raw_doc));
+        }
+        raw
     }
     fn vector_path_target(&self) -> Option<(OccurrenceHandle, Option<SourceTarget>, [f64; 2])> {
         let document = self.engine.document();
@@ -86,21 +118,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(true);
                 }
                 if self.vector_paths.draft.is_none() && paint.is_none() && let Some(continues) = self.selected_open_lines(layer, point, reach).next() {
-                    self.vector_paths.draft = Some(Draft { layer, paint, origin: [ox, oy], anchors: vec![Anchor::corner(continues.near)], dragging: true, handle_drag: false, continues: Some(continues), symmetry });
+                    self.vector_paths.draft = Some(Draft { layer, paint, origin: [ox, oy], anchors: vec![Anchor::corner(continues.near)], press: continues.near, dragging: true, handle_drag: false, continues: Some(continues), symmetry });
                     self.show_vector_path_preview()?;
                     self.layer_interaction.changed = true;
                     return Ok(true);
                 }
-                let last = self.vector_paths.draft.as_ref().and_then(|draft| draft.anchors.last()).map(Anchor::point);
-                let point = match last.filter(|_| self.interaction.modifiers.shift) {
-                    Some(last) => {
-                        let end = FigureShape::Line.constrained_end(Point { x: last[0] as f32, y: last[1] as f32 }, Point { x: point[0] as f32, y: point[1] as f32 });
-                        [f64::from(end.x), f64::from(end.y)]
-                    }
-                    None => point,
-                };
-                let draft = self.vector_paths.draft.get_or_insert(Draft { layer, paint, origin: [ox, oy], anchors: Vec::new(), dragging: false, handle_drag: false, continues: None, symmetry });
-                draft.anchors.push(Anchor::corner(point));
+                let snapped = self.snap_vector_path_point(point, [ox, oy], self.vector_paths.draft.as_ref().and_then(|draft| draft.anchors.last()));
+                let press = if self.interaction.modifiers.shift { snapped } else { point };
+                let draft = self.vector_paths.draft.get_or_insert(Draft { layer, paint, origin: [ox, oy], anchors: Vec::new(), press, dragging: false, handle_drag: false, continues: None, symmetry });
+                draft.anchors.push(Anchor::corner(snapped));
+                draft.press = press;
                 draft.dragging = true;
                 draft.handle_drag = false;
             }
@@ -110,7 +137,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(draft) = self.vector_paths.draft.as_mut().filter(|draft| draft.dragging) else { return Ok(true) };
                 draft.dragging = event.phase == PenPhase::Move;
                 let last = draft.anchors.last_mut().unwrap();
-                let at = last.point();
+                let at = draft.press;
                 let out = [point[0] - at[0], point[1] - at[1]];
                 draft.handle_drag |= out[0].hypot(out[1]) > threshold;
                 if draft.handle_drag {
@@ -246,15 +273,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let closing = close_target.filter(|(p, _)| (p[0] - raw[0]).hypot(p[1] - raw[1]) <= reach);
             let (end_pt, end_in) = match closing {
                 Some(target) => target,
-                None if self.interaction.modifiers.shift => {
-                    let end = FigureShape::Line.constrained_end(
-                        Point { x: last.point()[0] as f32, y: last.point()[1] as f32 },
-                        Point { x: raw[0] as f32, y: raw[1] as f32 },
-                    );
-                    let p = [f64::from(end.x), f64::from(end.y)];
+                None => {
+                    let p = self.snap_vector_path_point(raw, draft.origin, Some(last));
                     (p, p)
                 }
-                None => (raw, raw),
             };
             let segment = layer_core::authored::vector::Segment {
                 from: last.point(),

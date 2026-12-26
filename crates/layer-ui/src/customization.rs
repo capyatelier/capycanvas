@@ -1427,6 +1427,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::SelectionFixedRatio => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_FIXED_RATIO).to_string(),
                 CommandId::SelectionFixedSize => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_FIXED_SIZE).to_string(),
                 CommandId::SelectionFromCenter => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_FROM_CENTER).to_string(),
+                CommandId::FigureSquare => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FIGURE_SQUARE).to_string(),
                 CommandId::CompleteSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_COMPLETE_SELECTION).to_string(),
                 CommandId::CancelSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CANCEL_SELECTION).to_string(),
                 CommandId::SelectionVisible => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_VISIBLE).to_string(),

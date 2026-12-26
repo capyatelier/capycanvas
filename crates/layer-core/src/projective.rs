@@ -10,7 +10,7 @@ pub struct Projective(pub [f32; 9]);
 
 /// The smallest w' a covered rectangle may reach, relative to its largest.
 /// Beyond this the image is numerically a triangle.
-const MIN_WEIGHT_RATIO: f64 = 1. / 1024.;
+pub(crate) const MIN_WEIGHT_RATIO: f64 = 1. / 1024.;
 
 impl Projective {
     pub const IDENTITY: Self = Self([1., 0., 0., 0., 1., 0., 0., 0., 1.]);
@@ -18,6 +18,13 @@ impl Projective {
     pub fn from_affine(affine: Affine) -> Self {
         let [a, b, c, d, x, y] = affine.0;
         Self([a, c, x, b, d, y, 0., 0., 1.])
+    }
+    pub fn from_cols(cols: [[f64; 3]; 3]) -> Option<Self> {
+        Self::narrow([
+            cols[0][0], cols[1][0], cols[2][0],
+            cols[0][1], cols[1][1], cols[2][1],
+            cols[0][2], cols[1][2], cols[2][2],
+        ])
     }
     /// The same map when it has no perspective.
     pub fn as_affine(self) -> Option<Affine> {
@@ -78,12 +85,14 @@ impl Projective {
         (map.inverse().is_some() && map.covers(rect)).then_some(map)
     }
     pub fn map(self, p: Point) -> Option<Point> {
-        let [x, y, w] = self.homogeneous(p);
-        let point = Point {
-            x: (x / w) as f32,
-            y: (y / w) as f32,
-        };
-        (w > 0. && point.x.is_finite() && point.y.is_finite()).then_some(point)
+        let [x, y] = self.map_f64([f64::from(p.x), f64::from(p.y)])?;
+        let point = Point { x: x as f32, y: y as f32 };
+        (point.x.is_finite() && point.y.is_finite()).then_some(point)
+    }
+    pub fn map_f64(self, p: [f64; 2]) -> Option<[f64; 2]> {
+        let [x, y, w] = self.homogeneous_f64(p);
+        let mapped = [x / w, y / w];
+        (w > 0. && mapped[0].is_finite() && mapped[1].is_finite()).then_some(mapped)
     }
     pub fn inverse(self) -> Option<Self> {
         Self::invert(self.wide()).and_then(Self::narrow)
@@ -219,13 +228,15 @@ impl Projective {
             .collect()
     }
 
-    fn wide(self) -> [f64; 9] {
+    pub(crate) fn wide(self) -> [f64; 9] {
         self.0.map(f64::from)
     }
-    fn homogeneous(self, p: Point) -> [f64; 3] {
+    pub(crate) fn homogeneous_f64(self, [x, y]: [f64; 2]) -> [f64; 3] {
         let m = self.wide();
-        let [x, y] = [f64::from(p.x), f64::from(p.y)];
         [0, 3, 6].map(|row| m[row] * x + m[row + 1] * y + m[row + 2])
+    }
+    fn homogeneous(self, p: Point) -> [f64; 3] {
+        self.homogeneous_f64([f64::from(p.x), f64::from(p.y)])
     }
     /// Store with a positive scale, so the sign of w' is preserved.
     fn narrow(m: [f64; 9]) -> Option<Self> {

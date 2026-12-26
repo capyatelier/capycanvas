@@ -262,6 +262,7 @@ workspace-tool-description-pause-ruler = 選択中のガイドを残したまま
 workspace-tool-description-center-ruler = 選択中のガイドをページの中央へ移動します。
 workspace-tool-description-new-symmetry-ruler = 対称ガイドを追加し、今のガイドを一時停止します。
 workspace-tool-description-new-perspective-ruler = パースガイドを追加し、今のガイドを一時停止します。
+workspace-tool-description-figure-square = 正方形、正円、等辺の図形を描画
 workspace-tool-description-auto-select = 似た色がつながっている領域を選択します。
 workspace-tool-description-fill = つながっている領域を描画色で塗りつぶします。
 workspace-tool-description-undo = 最後の変更を元に戻します。

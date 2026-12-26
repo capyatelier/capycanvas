@@ -296,7 +296,13 @@ pub(crate) fn paint_canvas_bar_button_radii<T, O>(
     let fg_base = if spec.accent { c.accent_fg } else { c.text };
     let fg = if spec.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
     if spec.icon_only {
-        if let Some(icon) = spec.icon { ControlGlyph::static_symbol(icon).paint_in(ctx, theme, rect, m.icon.md, fg, state); }
+        if let Some(icon) = spec.icon {
+            ControlGlyph::static_symbol(icon).paint_in(ctx, theme, rect, m.icon.md, fg, state);
+        } else if !spec.label.is_empty() {
+            let th = m.typography.label.line_height;
+            ctx.declare(Rect::new(rect.x, rect.y + (rect.height - th) * 0.5, rect.width, th))
+                .text(spec.label, m.typography.label, fg, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        }
         if spec.menu_marker { paint_tool_group_marker(ctx, theme, rect, fg); }
     } else {
         let mut cx = rect.x + spec.text_padding;

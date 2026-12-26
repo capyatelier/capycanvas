@@ -1,6 +1,6 @@
 //! Shared ruler creation, editing and display. Hosts only render the projection.
 use crate::*;
-use layer_core::{Catch, Perspective, PerspectivePreset, Point, Rect, Ruler, RulerConstraint, RulerGeometry, SymmetryMode};
+use layer_core::{Catch, Perspective, PerspectiveFace, PerspectivePreset, Point, Rect, Ruler, RulerConstraint, RulerGeometry, SymmetryMode};
 use layer_core::authored::PortableId;
 use layer_engine::{PenEvent, PenPhase};
 use layer_render::{CanvasRenderer, CursorSegment};
@@ -38,6 +38,7 @@ pub enum RulerAction {
     PerspectivePreset { preset: PerspectivePreset },
     PerspectiveDirection { slot: u8 },
     PerspectiveEdge { slot: Option<u8> },
+    PerspectiveFace { face: Option<PerspectiveFace> },
     DeletePerspectivePoint { slot: u8 },
     Select { guide: PortableId },
     Layer { layer: Option<PortableId> },
@@ -216,10 +217,12 @@ pub(super) struct RulerInteraction {
     recent: [Option<PortableId>; 2],
     last_layer: Option<layer_core::OccurrenceHandle>,
     pub(super) edge_target: Option<usize>,
+    pub(super) face: Option<PerspectiveFace>,
     pub visible: bool,
     pub snapping: bool,
     pub(super) preview: Option<Ruler>,
     pub(super) drag: Option<Drag>,
+    pub(super) shape_drag: Option<super::perspective_guides::ShapeDrag>,
     pub(super) choosing: super::ruler_choosing::RulerChoosing,
 }
 impl Default for RulerInteraction {
@@ -230,10 +233,12 @@ impl Default for RulerInteraction {
             recent: [None; 2],
             last_layer: None,
             edge_target: None,
+            face: None,
             visible: true,
             snapping: true,
             preview: None,
             drag: None,
+            shape_drag: None,
             choosing: Default::default(),
         }
     }
@@ -335,6 +340,9 @@ impl<B: CanvasRenderer> UiSession<B> {
                 self.rulers.edge_target = (p.settable().len() > 1)
                     .then(|| slot.map(usize::from).filter(|s| p.settable().contains(s)))
                     .flatten();
+            }
+            RulerAction::PerspectiveFace { face } => {
+                self.rulers.face = face;
             }
             RulerAction::DeletePerspectivePoint { slot } => {
                 let slot = usize::from(slot);
@@ -455,15 +463,30 @@ impl<B: CanvasRenderer> UiSession<B> {
         let kind = ruler.geometry.kind();
         !kind.exclusive() || self.engine.document().leading_guide(kind).is_none_or(|leader| leader.id == ruler.id)
     }
-    fn guide_works(&self, ruler: &Ruler) -> bool {
+    pub(super) fn tool_uses_ruler(&self, kind: RulerKind) -> bool {
         use LayerCanvasTool as Tool;
-        let symmetry = ruler.geometry.kind() == RulerKind::Symmetry;
-        !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && match self.layer_interaction.tool {
-            Tool::Transform => self.operation.snapping && !symmetry,
-            Tool::Move if !symmetry => self.operation.snapping,
+        match self.layer_interaction.tool {
+            Tool::Transform => self.operation.snapping && kind != RulerKind::Symmetry,
+            Tool::Move if kind != RulerKind::Symmetry => self.operation.snapping,
             Tool::Move | Tool::Ruler { .. } | Tool::Hand | Tool::Zoom | Tool::RotateView | Tool::PickVisible | Tool::PickLayer => self.rulers.snapping,
-            tool => self.rulers.snapping && if symmetry { self.tool_mirrors() } else { tool == Tool::Paint },
+            _ if !self.rulers.snapping => false,
+            _ if kind == RulerKind::Symmetry => self.tool_mirrors(),
+            Tool::Paint | Tool::Figure { shape: FigureShape::Line | FigureShape::Path, .. } => true,
+            Tool::Figure { .. } | Tool::Selection { kind: SelectionTool::Rectangle | SelectionTool::Ellipse } => {
+                kind == RulerKind::Perspective
+                    && (!matches!(self.layer_interaction.tool, Tool::Selection { .. }) || self.selection_tools.options.constraint != SelectionConstraint::Size)
+            }
+            _ => false,
         }
+    }
+    pub(super) fn working_perspective(&self) -> Option<Perspective> {
+        if !self.rulers.visible || !self.tool_uses_ruler(RulerKind::Perspective) || self.selection_masks.target().is_some() {
+            return None;
+        }
+        self.engine.document().working_rulers().find_map(|r| r.geometry.perspective())
+    }
+    fn guide_works(&self, ruler: &Ruler) -> bool {
+        !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && self.tool_uses_ruler(ruler.geometry.kind())
     }
     fn guide_rest(&self, ruler: &Ruler, sole: bool) -> Option<std::sync::Arc<str>> {
         if self.guide_works(ruler) { return None; }
@@ -583,7 +606,9 @@ impl<B: CanvasRenderer> UiSession<B> {
         if selected { self.rulers.selected = None; }
         let switched = layer_changed && self.follow_layer_guide();
         if switched { self.layer_interaction.changed = true; }
-        if preview || selected || switched { self.refresh_tools(); }
+        let face_stale = self.shape_uses_perspective_face()
+            && self.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-face", .. })) != self.perspective_face_option().as_ref();
+        if preview || selected || switched || face_stale { self.refresh_tools(); }
     }
     fn follow_layer_guide(&mut self) -> bool {
         let Some(selected) = self.rulers.selected.and_then(|id| self.engine.document().rulers().find(|r| r.id == id)) else { return false };
@@ -622,11 +647,11 @@ impl<B: CanvasRenderer> UiSession<B> {
         let named = |at| {
             let occurrence = scene.occurrence(at)?;
             let group = occurrence.kind() == layer_core::LayerKind::Group;
-            let (kind, icon) = if group { (MessageId::RESOURCES_LAYER_TYPE_GROUP, "layer-group") } else { (MessageId::RESOURCES_FILTER_SCOPE_LAYER, "layers") };
+            let (kind, icon) = if group { (MessageId::RESOURCES_LAYER_TYPE_GROUP, "folder") } else { (MessageId::RESOURCES_FILTER_SCOPE_LAYER, "layers") };
             Some(item(format!("{} · {}", l.text(kind), occurrence.name).into(), icon, doc.artwork.occurrences.id(at), true))
         };
         let elsewhere = chosen.and_then(|layer| doc.artwork.occurrences.resolve(layer)).filter(|at| Some(*at) != active && Some(*at) != folder);
-        let group = folder.and_then(named).unwrap_or_else(|| item(l.text(MessageId::RESOURCES_LAYER_TYPE_GROUP), "layer-group", None, false));
+        let group = folder.and_then(named).unwrap_or_else(|| item(l.text(MessageId::RESOURCES_LAYER_TYPE_GROUP), "folder", None, false));
         let items = std::iter::once(item(l.text(MessageId::RESOURCES_LAYER_ALL_LAYERS), "layers", None, true))
             .chain(elsewhere.and_then(named)).chain(active.and_then(named)).chain([group]).collect();
         let before = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }).then_some(GUIDE_OPACITY);
@@ -859,21 +884,30 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !drag.existing { self.rulers.selected = None; }
     }
     pub(super) fn hover_ruler_constraint(&self) -> Option<RulerConstraint> {
-        if !self.rulers.visible || !self.rulers.snapping || self.layer_interaction.tool != LayerCanvasTool::Paint
-            || self.stroke_contact_held() || self.selection_masks.target().is_some()
-            || self.cursor_hidden(false, false, true)
+        let tool = self.layer_interaction.tool;
+        let uses_all = matches!(tool, LayerCanvasTool::Paint | LayerCanvasTool::Figure { shape: FigureShape::Line | FigureShape::Path, .. });
+        let uses_face = self.shape_uses_perspective_face();
+        if !self.rulers.visible || (!uses_all && !uses_face) || !self.tool_uses_ruler(RulerKind::Perspective)
+            || self.stroke_contact_held() || self.rulers.shape_drag.is_some()
+            || self.selection_masks.target().is_some()
+            || self.cursor_hidden(false, false, Self::draws_with_brush(tool))
         {
             return None;
         }
         let event = self.cursor.event.filter(|e| e.phase == PenPhase::Hover)?;
-        if self.paint_cursor_blocked(&event) { return None; }
-        let point = self.state.camera.input_transform().map(event.surface_position);
+        if tool.draws() && self.tool_cursor_blocked(&event) { return None; }
+        let point = self.vector_path_hover_point(self.state.camera.input_transform().map(event.surface_position))?;
         let bounds = self.page_bounds();
-        if point.x < bounds.min.x || point.x > bounds.max.x || point.y < bounds.min.y || point.y > bounds.max.y {
-            return None;
+        if point.x < bounds.min.x || point.x > bounds.max.x || point.y < bounds.min.y || point.y > bounds.max.y { return None; }
+        if uses_face {
+            let mut guide = self.shape_perspective()?;
+            if let Some(face) = self.active_face(guide) {
+                let [a, b] = face.slots();
+                for slot in 0..3 { if slot != a && slot != b { guide.off.set(slot, true); } }
+            }
+            return guide.constraint(point);
         }
-        layer_core::choose_ruler(self.engine.document().working_rulers(), point, self.ruler_reach())
-            .filter(|snap| snap.is_perspective())
+        layer_core::choose_ruler(self.engine.document().working_rulers(), point, self.ruler_reach()).filter(|snap| snap.is_perspective())
     }
     pub(super) fn active_ruler_constraint(&self) -> Option<RulerConstraint> {
         self.held_perspective_constraint()
@@ -910,7 +944,9 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
         }
         self.append_perspective_edge_overlay(segments, bounds);
-        if let Some(snap) = self.active_ruler_constraint().or_else(|| self.hover_ruler_constraint()) {
+        if !self.append_shape_drag_overlay(segments, bounds)
+            && let Some(snap) = self.active_ruler_constraint().or_else(|| self.hover_ruler_constraint())
+        {
             for [from, to] in snap.clipped_lines(bounds) { segments.push(line(map(from), map(to), look.color)); }
         }
         for ruler in rulers.iter().filter(|_| editing) {

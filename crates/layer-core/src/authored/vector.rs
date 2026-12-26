@@ -436,6 +436,74 @@ impl LiveShape {
         let turned = if flipped && matches!(kind, ShapeKind::Polygon { .. } | ShapeKind::Star { .. }) { std::f64::consts::PI } else { 0. };
         Some(Self { kind, center: affine.map(self.center), size: [self.size[0] * su, self.size[1] * sv], rotation: u[1].atan2(u[0]) + turned })
     }
+    pub fn projected(&self, map: crate::Projective, tolerance: f64) -> Option<(PathGeometry, Option<Self>)> {
+        if !self.kind.valid() || !(self.size[0] > 0. && self.size[1] > 0. && self.size[0].is_finite() && self.size[1].is_finite()) {
+            return None;
+        }
+        if self.kind == ShapeKind::Ellipse {
+            let [rx, ry] = self.size.map(|v| v * 0.5);
+            let (sin, cos) = self.rotation.sin_cos();
+            let h = map.wide();
+            let col = |a: [f64; 3]| [0, 3, 6].map(|r| h[r] * a[0] + h[r + 1] * a[1] + h[r + 2] * a[2]);
+            let t0 = col([rx * cos, rx * sin, 0.]);
+            let t1 = col([-ry * sin, ry * cos, 0.]);
+            let t2 = col([self.center[0], self.center[1], 1.]);
+            let q22 = t0[2] * t0[2] + t1[2] * t1[2] - t2[2] * t2[2];
+            if !(t2[2] > 0. && q22 < -1e-12 * t2[2] * t2[2]) { return None; }
+            let mx = (t0[0] * t0[2] + t1[0] * t1[2] - t2[0] * t2[2]) / q22;
+            let my = (t0[1] * t0[2] + t1[1] * t1[2] - t2[1] * t2[2]) / q22;
+            let shift = |t: [f64; 3]| [t[0] - mx * t[2], t[1] - my * t[2]];
+            let [u0, u1, u2] = [shift(t0), shift(t1), shift(t2)];
+            let inv_s = -1. / q22;
+            let s00 = (u0[0] * u0[0] + u1[0] * u1[0] - u2[0] * u2[0]) * inv_s;
+            let s01 = (u0[0] * u0[1] + u1[0] * u1[1] - u2[0] * u2[1]) * inv_s;
+            let s11 = (u0[1] * u0[1] + u1[1] * u1[1] - u2[1] * u2[1]) * inv_s;
+            let (tr, diff) = (0.5 * (s00 + s11), 0.5 * (s00 - s11));
+            let rad = diff.hypot(s01);
+            let (l1, l2) = (tr + rad, tr - rad);
+            if !(l2 > 0. && l1.is_finite() && l2.is_finite()) { return None; }
+            let ellipse = Self {
+                kind: ShapeKind::Ellipse,
+                center: [mx, my],
+                size: [2. * l1.sqrt(), 2. * l2.sqrt()],
+                rotation: 0.5 * s01.atan2(diff),
+            };
+            return Some((ellipse.geometry().ok()?, Some(ellipse)));
+        }
+        let flat = self.geometry().ok()?;
+        let tol = tolerance.max(1e-3);
+        let mut subpaths = Vec::with_capacity(flat.subpaths().len());
+        for subpath in flat.subpaths() {
+            let mut anchors = Vec::new();
+            let count = subpath.segment_count();
+            for (index, seg) in subpath.segments().enumerate() {
+                let from = map.map_f64(seg.from)?;
+                let to = map.map_f64(seg.to)?;
+                if anchors.is_empty() { anchors.push(Anchor::corner(from)); }
+                if seg.is_line() {
+                    if !subpath.closed || index + 1 < count { anchors.push(Anchor::corner(to)); }
+                } else {
+                    let mid_f = seg.point(0.5);
+                    let mid_m = map.map_f64(mid_f)?;
+                    let dist = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+                    let avg = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                    let scale = (dist(from, to) / dist(seg.from, seg.to).max(1e-9))
+                        .max(dist(mid_m, avg(from, to)) / dist(mid_f, avg(seg.from, seg.to)).max(1e-9));
+                    let face_tol = (0.5 * tol / scale.max(1e-6)).max(1e-6);
+                    let mut ok = true;
+                    seg.flatten(face_tol, |p, _| match map.map_f64(p) {
+                        Some(q) => anchors.push(Anchor::corner(q)),
+                        None => ok = false,
+                    });
+                    if !ok { return None; }
+                    if subpath.closed && index + 1 == count { anchors.pop(); }
+                }
+            }
+            if anchors.len() < 3 { return None; }
+            subpaths.push(Subpath::new(&anchors, subpath.closed));
+        }
+        Some((PathGeometry::new(subpaths).ok()?, None))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

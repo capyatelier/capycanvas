@@ -46,9 +46,9 @@ pub(crate) fn modes(shape: FigureShape, paint: FigurePaint, localizer: &crate::l
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FigureOptions { corner_radius: f32, corners: f32, points: f32, inner: f32 }
+pub(crate) struct FigureOptions { corner_radius: f32, corners: f32, points: f32, inner: f32, pub(crate) square: bool }
 impl Default for FigureOptions {
-    fn default() -> Self { Self { corner_radius: 0., corners: 5., points: 5., inner: 0.5 } }
+    fn default() -> Self { Self { corner_radius: 0., corners: 5., points: 5., inner: 0.5, square: false } }
 }
 const FIGURE_SETTINGS: [(&str, crate::localization::MessageId); 4] = [
     ("figure_corner_radius", crate::localization::MessageId::TOOL_CONTROL_CORNER_RADIUS),
@@ -152,6 +152,12 @@ pub(super) fn one_path(parts: Vec<(PathItem, bool)>) -> Result<PathItem, &'stati
     PathItem::compound(&parts.into_iter().map(|(path, mirrored)| if mirrored { path.reversed() } else { Ok(path) }).collect::<Result<Vec<_>, _>>()?)
 }
 
+pub(super) fn flatten_geometry(geometry: &layer_core::authored::vector::PathGeometry, tolerance: f64) -> Vec<Point> {
+    let mut points = Vec::new();
+    for segment in geometry.segments() { segment.flatten(tolerance, |p, _| points.push(Point { x: p[0] as f32, y: p[1] as f32 })); }
+    points
+}
+
 pub(super) fn repeated_path(path: &PathItem, symmetry: Symmetry) -> Result<PathItem, &'static str> {
     Ok(PathItem { fill_rule: path.fill_rule, ..one_path(path_copies(path, Some(symmetry))?.into_iter().zip(symmetry.copies().map(|copy| copy.mirrored())).collect())? })
 }
@@ -195,6 +201,45 @@ impl<B: CanvasRenderer> UiSession<B> {
             FigurePaint::Both => vec![fill(colors[1])?, outline(colors[0], Cap::Butt)?],
         }))
     }
+    fn figure_on_face(&self, shape: FigureShape) -> bool {
+        !matches!(shape, FigureShape::Line | FigureShape::Path)
+            && self.layer_interaction.path.len() == 2
+            && self.shape_face(self.layer_interaction.path[0], self.layer_interaction.path[1], self.shape_drag_square()).is_some()
+    }
+    pub(super) fn projected_on_face(
+        &self,
+        constrain: impl Fn(Point) -> (Point, Point),
+        min_size: f32,
+        offset: Point,
+        build: impl FnOnce(Point, Point, f32) -> Option<layer_core::authored::vector::LiveShape>,
+    ) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
+        let [start, end] = self.layer_interaction.path.as_slice() else { return None };
+        let (_, map, guide) = self.shape_face(*start, *end, self.shape_drag_square())?;
+        let (c0, c1) = layer_core::Perspective::fit_face_rect(map, *start, *end, constrain)?;
+        let scale = guide.place.0[0].hypot(guide.place.0[1]).max(1e-6);
+        if (c1.x - c0.x).abs().min((c1.y - c0.y).abs()) < min_size / scale { return None; }
+        let shape = build(c0, c1, scale)?;
+        let map_local = if offset == Point::default() { map } else {
+            map.then(layer_core::Projective::from_affine(layer_core::Affine::translation(Point { x: -offset.x, y: -offset.y })))?
+        };
+        shape.projected(map_local, OVERLAP_TOLERANCE)
+    }
+    fn projected_figure(&self, figure: &Figure) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
+        if matches!(figure.shape, FigureShape::Line | FigureShape::Path) { return None; }
+        let &[doc_start, _] = self.layer_interaction.path.as_slice() else { return None };
+        let square = self.shape_drag_square();
+        let offset = Point { x: doc_start.x - figure.start.x, y: doc_start.y - figure.start.y };
+        let threshold = (0.5 / self.state.camera.zoom).max(0.001);
+        self.projected_on_face(
+            |e| (Point::default(), if square { figure.shape.constrained_end(Point::default(), e) } else { e }),
+            threshold, offset,
+            |c0, c1, scale| {
+                let mut shape = self.figure_options.shape(figure.shape, [c0.x.into(), c0.y.into()], [c1.x.into(), c1.y.into()])?;
+                if let layer_core::authored::vector::ShapeKind::Rectangle { radii } = &mut shape.kind { for r in radii { *r /= f64::from(scale); } }
+                Some(shape)
+            },
+        )
+    }
     pub(super) fn figure_path(&self, figure: &Figure, id: layer_core::authored::vector::ItemId) -> Result<layer_core::authored::vector::PathItem, String> {
         use layer_core::authored::vector::*;
         let (start, end) = ([f64::from(figure.start.x), f64::from(figure.start.y)], [f64::from(figure.end.x), f64::from(figure.end.y)]);
@@ -202,19 +247,26 @@ impl<B: CanvasRenderer> UiSession<B> {
         let style = self.vector_figure_style(figure.paint, if figure.shape == FigureShape::Line { Cap::Round } else { Cap::Butt }, join)?;
         let line = PathGeometry::new(vec![Subpath::new(&[Anchor::corner(start), Anchor::corner(end)], false)]).map_err(str::to_string)?;
         let path = PathItem::new(id, Arc::new(line), Arc::new(style));
+        if let Some((geometry, live)) = self.projected_figure(figure) {
+            return match live {
+                Some(shape) => path.with_shape(shape).map_err(str::to_string),
+                None => Ok(PathItem { geometry: Arc::new(geometry), ..path }),
+            };
+        }
         match self.figure_options.shape(figure.shape, start, end) {
             Some(shape) => path.with_shape(shape).map_err(str::to_string),
             None => Ok(path),
         }
     }
     pub(super) fn figure_guide(&self, figure: &Figure) -> Vec<Point> {
+        let tolerance = 0.25 / f64::from(self.state.camera.zoom.max(1e-3));
+        if self.figure_on_face(figure.shape) {
+            return self.projected_figure(figure).map_or_else(Vec::new, |(geometry, _)| flatten_geometry(&geometry, tolerance));
+        }
         let (start, end) = ([f64::from(figure.start.x), f64::from(figure.start.y)], [f64::from(figure.end.x), f64::from(figure.end.y)]);
         let shaped = self.figure_options.shape(figure.shape, start, end).filter(|_| self.figure_options.needs_path(figure.shape)).and_then(|shape| shape.geometry().ok());
         let Some(geometry) = shaped else { return figure.shape.guide(figure.start, figure.end, self.state.camera.zoom) };
-        let mut points = Vec::new();
-        let tolerance = 0.25 / f64::from(self.state.camera.zoom.max(1e-3));
-        for segment in geometry.segments() { segment.flatten(tolerance, |p, _| points.push(Point { x: p[0] as f32, y: p[1] as f32 })); }
-        points
+        flatten_geometry(&geometry, tolerance)
     }
     pub(super) fn paint_path(&mut self, path: layer_core::authored::vector::PathItem) -> Result<(), String> {
         let document = self.engine.document();
@@ -241,10 +293,13 @@ impl<B: CanvasRenderer> UiSession<B> {
         let [start, end] = self.layer_interaction.path.as_slice() else {
             return None;
         };
-        let end = if self.interaction.modifiers.shift {
-            shape.constrained_end(*start, *end)
+        if self.shape_waiting() { return None; }
+        let (start, end) = if shape == FigureShape::Line {
+            if self.interaction.modifiers.shift { (*start, shape.constrained_end(*start, *end)) }
+            else if let Some(snap) = self.rulers.shape_drag.and_then(|d| d.line) { (snap.project(*start), snap.project(*end)) }
+            else { (*start, *end) }
         } else {
-            *end
+            (*start, if self.shape_drag_square() && self.shape_face(*start, *end, true).is_none() { shape.constrained_end(*start, *end) } else { *end })
         };
         let doc = self.engine.document();
         let (alpha_locked, offset) = match self.vector_figure_layer() {
@@ -262,7 +317,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         Some(Figure {
             shape,
             paint,
-            start: local(*start),
+            start: local(start),
             end: local(end),
             width: self.state.brush.diameter,
             colors,
@@ -273,19 +328,25 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
 
     pub(super) fn commit_figure(&mut self) -> Result<(), String> {
+        if self.shape_drag_discards() { return Ok(()); }
         let Some(figure) = self.current_figure() else {
             return Ok(());
         };
-        let dx = (figure.end.x - figure.start.x).abs();
-        let dy = (figure.end.y - figure.start.y).abs();
-        let threshold = (0.5 / self.state.camera.zoom).max(0.001);
-        if (figure.shape == FigureShape::Line && dx.hypot(dy) < threshold)
-            || (figure.shape != FigureShape::Line && dx.min(dy) < threshold)
-        {
-            return Ok(());
+        let on_face = self.figure_on_face(figure.shape);
+        if on_face {
+            if self.projected_figure(&figure).is_none() { return Ok(()); }
+        } else {
+            let dx = (figure.end.x - figure.start.x).abs();
+            let dy = (figure.end.y - figure.start.y).abs();
+            let threshold = (0.5 / self.state.camera.zoom).max(0.001);
+            if (figure.shape == FigureShape::Line && dx.hypot(dy) < threshold)
+                || (figure.shape != FigureShape::Line && dx.min(dy) < threshold)
+            {
+                return Ok(());
+            }
         }
         if let Some(layer) = self.vector_figure_layer() { return self.commit_vector_figure(layer, &figure); }
-        if self.figure_options.needs_path(figure.shape) {
+        if on_face || self.figure_options.needs_path(figure.shape) {
             if self.state.colors.transparent() { return Err(self.localization().text(MessageId::COMMANDS_PATHS_NEED_A_COLOR).to_string()); }
             let mut path = self.figure_path(&figure, layer_core::authored::vector::ItemId(1))?;
             if let Some(symmetry) = figure.symmetry { path = repeated_path(&path, symmetry)?; }

@@ -187,6 +187,7 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
         }
         PerspectivePoints::Isometric=>{map.insert("points".into(),"isometric".into());}
     }
+    if let Some(eye)=p.eye {map.insert("eye".into(),f64::from(eye).into());}
     if !p.off.is_empty() {
         let dirs=p.points.directions();
         let off:Vec<_>=(0..3).filter(|&slot|p.off.contains(slot)).map(|slot|Value::String(PERSPECTIVE_DIRECTIONS.iter().find(|(d,_)|*d==dirs[slot]).unwrap().1.into())).collect();
@@ -197,14 +198,16 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
 fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
     let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"points")?)?;
     let (data,points)=match kind {
-        "one"=>{let data=fields(geometry,&["kind","place","points","depth","off"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
-        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","off"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
-        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","off"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
+        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
+        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
+        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
         "isometric"=>{let data=fields(geometry,&["kind","place","points","off"])?;(data,PerspectivePoints::Isometric)}
         name=>return Err(DecodeError::Unsupported(format!("Unknown perspective points {name}"))),
     };
     let values=v::array(v::required(data,"place")?,6)?;let mut place=[0.;6];for (slot,value) in place.iter_mut().zip(values) {*slot=v::finite_f32(value)?;}
     let place=crate::Affine(place);if place.inverse().is_none() {return Err("Singular perspective transform".into());}
+    let eye=data.get("eye").map(v::finite_f32).transpose()?;
+    if let Some(eye)=eye && (!(eye.is_finite() && eye>0.) || !points.needs_eye()) {return Err("Invalid perspective eye distance".into());}
     let mut off=PerspectiveOff::EMPTY;
     if let Some(value)=data.get("off") {
         let dirs=points.directions();
@@ -217,7 +220,7 @@ fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
         }
     }
     if let PerspectivePoints::Two {left:Some(l),right:Some(r)}|PerspectivePoints::Three {left:Some(l),right:Some(r),..}=points && l==r {return Err("Ruler endpoints must be distinct".into());}
-    Ok(Perspective {place,points,off})
+    Ok(Perspective {place,points,eye,off})
 }
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}

@@ -181,6 +181,7 @@ command-pause-ruler = Jeda garis bantu
 command-center-ruler = Pusatkan di halaman
 command-new-symmetry-ruler = Garis bantu simetri baru
 command-new-perspective-ruler = Garis bantu perspektif baru
+command-figure-square = Kunci bentuk ke 1:1
 command-auto-select = Seleksi otomatis
 
 command-fill = Isi
@@ -535,6 +536,7 @@ commands-help-selection-editing = Ambil sampel hanya lapisan yang diedit: alat s
 commands-help-selection-reference = Ambil sampel lapisan yang ditandai sebagai acuan; retus menyalin yang berada di bawah lapisan yang diedit beserta lapisan yang diedit di atasnya.
 
 commands-help-selection-fixed-ratio = Pertahankan rasio lebar dan tinggi seleksi.
+commands-help-figure-square = Jaga lebar dan tinggi bentuk tetap sama.
 
 commands-help-selection-fixed-size = Gunakan lebar dan tinggi seleksi yang diatur.
 

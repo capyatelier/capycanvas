@@ -263,6 +263,7 @@ workspace-tool-description-pause-ruler = Desativar a guia selecionada sem exclu�
 workspace-tool-description-center-ruler = Mover a guia selecionada para o meio da página
 workspace-tool-description-new-symmetry-ruler = Adicionar outra guia de simetria e pausar a atual
 workspace-tool-description-new-perspective-ruler = Adicionar outra guia de perspectiva e pausar a atual
+workspace-tool-description-figure-square = Desenhar quadrados, círculos e formas de lados iguais
 workspace-tool-description-auto-select = Selecionar uma área conectada de cor semelhante
 workspace-tool-description-fill = Preencher uma área conectada com a cor de desenho
 workspace-tool-description-undo = Desfazer a última alteração

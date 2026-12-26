@@ -75,9 +75,9 @@ mod figures;
 pub use figures::{Figure, FigurePaint, FigureShape, ellipse_outline};
 mod rulers;
 pub use rulers::{
-    PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveDirection, PerspectiveOff, PerspectivePoints,
-    PerspectivePreset, PerspectiveTarget, Ruler, RulerConstraint, RulerGeometry, RulerKind,
-    choose_ruler,
+    PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveCamera, PerspectiveDirection, PerspectiveFace,
+    PerspectiveOff, PerspectivePoints, PerspectivePreset, PerspectiveTarget, Ruler,
+    RulerConstraint, RulerGeometry, RulerKind, choose_ruler,
 };
 mod symmetry;
 pub use symmetry::{MAX_SYMMETRY_SECTIONS, Symmetry, SymmetryCopy, SymmetryMode};

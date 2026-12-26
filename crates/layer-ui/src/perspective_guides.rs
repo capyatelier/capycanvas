@@ -1,16 +1,42 @@
 use crate::*;
 use super::rulers::{AWAY_INSET, AWAY_MARK, AWAY_OPACITY, Grab, HIT_DISTANCE, away_chevron, away_mark, guide_choice};
 use layer_core::{
-    Affine, Perspective, PerspectiveOff, PerspectivePoints, PerspectivePreset, PerspectiveTarget,
-    Point, Rect, Ruler, RulerConstraint, RulerGeometry,
+    Affine, PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveFace, PerspectiveOff, PerspectivePoints,
+    PerspectivePreset, PerspectiveTarget, Point, Projective, Rect, Ruler, RulerConstraint,
+    RulerGeometry,
 };
 use layer_core::authored::PortableId;
 use layer_render::{CanvasRenderer, CursorSegment};
+use super::ruler_choosing::{RECHOOSE_REST_PX, ReturnToStart};
 
 pub(super) const PERSPECTIVE_POINT_REACH: f32 = 20.;
 const PERSPECTIVE_HORIZON_REACH: f32 = 11.;
 pub(super) const PERSPECTIVE_CATCH_PX: f32 = 9.;
 pub(super) const PERSPECTIVE_POINT_SLOP: f32 = 4.;
+const BEND_LEG_PX: f32 = 24.;
+const BEND_BAND_PX: f32 = 6.;
+
+#[derive(Clone, Copy, Default)]
+enum FaceBend {
+    #[default]
+    Start,
+    Leg { first: usize, elbow: Point },
+    Bent(PerspectiveFace),
+    Straight,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapeDrag {
+    pub(super) guide: Option<Perspective>,
+    pub(super) line: Option<RulerConstraint>,
+    pub(super) start: Point,
+    pub(super) moved: bool,
+    held: bool,
+    corridor: u8,
+    bend: FaceBend,
+    last_face: Option<PerspectiveFace>,
+    back: ReturnToStart,
+}
 
 pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
     let targets = perspective.targets();
@@ -108,6 +134,189 @@ impl<B: CanvasRenderer> UiSession<B> {
             .chain(guide.display_slots().into_iter().enumerate().filter(|&(_, slot)| settable.contains(&slot)).map(|(pos, slot)| item(names[pos].clone(), Some(slot))))
             .collect();
         Some(guide_choice("perspective-edge-sets", self.localization().text(MessageId::TOOL_PERSPECTIVE_EDGE_SETS), None, items))
+    }
+    pub(super) fn shape_uses_perspective_face(&self) -> bool {
+        matches!(
+            self.layer_interaction.tool,
+            LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }
+                | LayerCanvasTool::Selection { kind: SelectionTool::Rectangle | SelectionTool::Ellipse }
+        )
+    }
+    pub(super) fn shape_perspective(&self) -> Option<Perspective> {
+        self.working_perspective().filter(|g| g.has_face())
+    }
+    pub(super) fn active_face(&self, guide: Perspective) -> Option<PerspectiveFace> {
+        self.rulers.face.filter(|&face| guide.face_enabled(face))
+    }
+    pub(super) fn perspective_face_option(&self) -> Option<ToolOption> {
+        let guide = self.shape_perspective().filter(|_| self.shape_uses_perspective_face())?;
+        let (l, chosen) = (self.localization(), self.active_face(guide));
+        let item = |id, face: Option<PerspectiveFace>| {
+            let enabled = face.is_none_or(|f| guide.face_enabled(f));
+            ToolSetItem {
+                enabled, disabled_reason: None, tooltip: None, label: l.text(id), icon: "",
+                selected: chosen == face, action: UiAction::Ruler { action: RulerAction::PerspectiveFace { face } },
+                tap_action: None, preview: None, changed: false,
+            }
+        };
+        let (first, second, a, b) = match guide.points {
+            PerspectivePoints::One { .. } => (MessageId::TOOL_PERSPECTIVE_SIDE_WALL, MessageId::TOOL_PERSPECTIVE_FRONT, PerspectiveFace::Left, PerspectiveFace::Right),
+            _ => {
+                let [left, right, _] = guide.display_slots();
+                (MessageId::TOOL_PERSPECTIVE_LEFT_WALL, MessageId::TOOL_PERSPECTIVE_RIGHT_WALL, PerspectiveFace::from_slots(left, 2).unwrap(), PerspectiveFace::from_slots(right, 2).unwrap())
+            }
+        };
+        let items = vec![
+            item(MessageId::TOOL_PERSPECTIVE_AUTO, None),
+            item(MessageId::TOOL_PERSPECTIVE_FLOOR, Some(PerspectiveFace::Floor)),
+            item(first, Some(a)),
+            item(second, Some(b)),
+        ];
+        Some(guide_choice("perspective-face", l.text(MessageId::TOOL_PERSPECTIVE_FACE), None, items).with_choice_reset(Some(ChoiceReset::Item(0))))
+    }
+    pub(super) fn shape_drag_square(&self) -> bool {
+        match self.layer_interaction.tool {
+            LayerCanvasTool::Figure { .. } => self.figure_options.square || self.interaction.modifiers.shift,
+            LayerCanvasTool::Selection { .. } => {
+                let (mods, opts) = (self.selection_geometry_modifiers(), &self.selection_tools.options);
+                mods.shift || (opts.constraint == SelectionConstraint::Ratio && opts.ratio[0] == opts.ratio[1])
+            }
+            _ => false,
+        }
+    }
+    pub(super) fn shape_waiting(&self) -> bool {
+        self.rulers.shape_drag.is_some_and(|d| d.held || (d.guide.is_some_and(|g| self.active_face(g).is_none()) && !d.moved))
+    }
+    pub(super) fn begin_shape_drag(&mut self, p: Point, is_line: bool) {
+        let (guide, line) = if is_line {
+            let snap = (self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight))
+                .then(|| layer_core::choose_ruler(self.engine.document().working_rulers(), p, self.ruler_reach()))
+                .flatten();
+            (None, snap)
+        } else {
+            (self.shape_perspective(), None)
+        };
+        self.rulers.shape_drag = (guide.is_some() || line.is_some()).then(|| ShapeDrag {
+            guide, line, start: p, moved: false, held: false,
+            corridor: guide.map_or(0, |g| 7 & !g.off.mask()),
+            bend: if guide.is_some() { FaceBend::Start } else { FaceBend::Straight },
+            last_face: None, back: ReturnToStart::default(),
+        });
+    }
+    pub(super) fn update_shape_drag(&mut self, p: Point, shift: bool, is_up: bool) {
+        let (px_per_doc, page_w, square) = (1. / self.ruler_unit(), self.page_size().x, self.shape_drag_square());
+        let locked = self.rulers.shape_drag.and_then(|d| d.guide).and_then(|g| self.active_face(g));
+        let Some(drag) = self.rulers.shape_drag.as_mut() else { return };
+        let dist_px = drag.start.distance(p) * px_per_doc;
+        if drag.held {
+            if is_up || dist_px <= RECHOOSE_REST_PX { return; }
+            drag.held = false;
+        }
+        if let Some(line) = &mut drag.line {
+            if !shift {
+                if line.has_choices() { drag.back.sample(p, dist_px, px_per_doc); }
+                line.resolve_at(p, px_per_doc);
+            }
+            drag.moved |= dist_px > PERSPECTIVE_CHOOSE_PX;
+            return;
+        }
+        let Some(guide) = drag.guide else { return };
+        if locked.is_some() { drag.moved = true; return; }
+        drag.back.sample(p, dist_px, px_per_doc);
+        drag.moved |= dist_px > PERSPECTIVE_CHOOSE_PX;
+        let (targets, delta) = (guide.targets(), Point { x: p.x - drag.start.x, y: p.y - drag.start.y });
+        match drag.bend {
+            FaceBend::Start => {
+                let mut best: Option<(f32, usize)> = None;
+                for (slot, target) in targets.into_iter().enumerate() {
+                    if (drag.corridor & (1 << slot)) == 0 { continue; }
+                    let Some(d) = Perspective::target_direction(target, drag.start) else { drag.corridor &= !(1 << slot); continue; };
+                    let (along, perp) = ((delta.x * d.x + delta.y * d.y).abs() * px_per_doc, (delta.x * d.y - delta.y * d.x).abs() * px_per_doc);
+                    if perp > BEND_BAND_PX { drag.corridor &= !(1 << slot); }
+                    else if along >= BEND_LEG_PX && best.is_none_or(|(b, _)| perp < b) { best = Some((perp, slot)); }
+                }
+                if let Some((_, first)) = best { drag.bend = FaceBend::Leg { first, elbow: p }; }
+                else if drag.corridor == 0 { drag.bend = FaceBend::Straight; }
+            }
+            FaceBend::Leg { first, ref mut elbow } => {
+                let Some(d) = Perspective::target_direction(targets[first], drag.start) else { drag.bend = FaceBend::Straight; return; };
+                if (delta.x * d.y - delta.y * d.x).abs() * px_per_doc <= BEND_BAND_PX {
+                    *elbow = p;
+                } else if elbow.distance(p) * px_per_doc > PERSPECTIVE_CHOOSE_PX {
+                    let enabled: Vec<usize> = (0..3).filter(|&s| !guide.off.contains(s)).collect();
+                    drag.bend = match guide.choose_slot(*elbow, p, &enabled) {
+                        Some(second) if second != first => PerspectiveFace::from_slots(first, second).map_or(FaceBend::Straight, |face| {
+                            drag.last_face = Some(face);
+                            FaceBend::Bent(face)
+                        }),
+                        _ => FaceBend::Straight,
+                    };
+                }
+            }
+            FaceBend::Bent(_) | FaceBend::Straight => {}
+        }
+        if !matches!(drag.bend, FaceBend::Bent(_)) && drag.moved
+            && let Some(face) = guide.face_for_drag(drag.start, p, page_w, square, drag.last_face)
+        {
+            drag.last_face = Some(face);
+        }
+    }
+    pub(super) fn shape_drag_deadline(&self) -> Option<Option<u64>> {
+        self.rulers.shape_drag.as_ref()?.back.deadline()
+    }
+    pub(super) fn advance_shape_drag(&mut self, now_ns: u64) -> bool {
+        let Some(drag) = self.rulers.shape_drag.as_mut() else { return false };
+        if !drag.back.advance(now_ns) { return false; }
+        (drag.held, drag.moved, drag.back, drag.last_face) = (true, false, ReturnToStart::default(), None);
+        if let Some(line) = &mut drag.line && line.has_choices() { line.direction = None; }
+        else if let Some(guide) = drag.guide { (drag.corridor, drag.bend) = (7 & !guide.off.mask(), FaceBend::Start); }
+        self.layer_interaction.changed = true;
+        true
+    }
+    pub(super) fn shape_drag_discards(&self) -> bool {
+        let Some(drag) = self.rulers.shape_drag else { return false };
+        if drag.held { return true; }
+        let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
+        let dist_px = drag.start.distance(end) / self.ruler_unit();
+        if let Some(guide) = drag.guide { self.active_face(guide).is_none() && (drag.back.discards(dist_px) || !drag.moved) }
+        else { !self.interaction.modifiers.shift && drag.line.is_some_and(|l| l.has_choices()) && drag.back.discards(dist_px) }
+    }
+    pub(super) fn shape_face(&self, start: Point, end: Point, square: bool) -> Option<(PerspectiveFace, Projective, Perspective)> {
+        let (drag, page_w) = (self.rulers.shape_drag?, self.page_size().x);
+        let guide = drag.guide?;
+        let face = self.active_face(guide).or_else(|| match drag.bend {
+            FaceBend::Bent(face) => Some(face),
+            _ => guide.face_for_drag(start, end, page_w, square, drag.last_face),
+        })?;
+        Some((face, guide.face(face, start, page_w)?, guide))
+    }
+    pub(super) fn append_shape_drag_overlay(&self, segments: &mut Vec<CursorSegment>, bounds: Rect) -> bool {
+        let Some(drag) = self.rulers.shape_drag else { return false };
+        let (map, look) = (self.document_to_logical(), self.state.settings.guide_look);
+        let mut emit = |from, to| segments.push(CursorSegment::guide(map(from), map(to), look.color.0, look.opacity, look.thickness));
+        if let Some(line) = drag.line {
+            if !self.interaction.modifiers.shift { for [a, b] in line.clipped_lines(bounds) { emit(a, b); } }
+            return true;
+        }
+        let Some(guide) = drag.guide else { return false };
+        let targets = guide.targets();
+        let mut emit_slot = |origin, slot| {
+            if let Some(d) = Perspective::target_direction(targets[slot], origin)
+                && let Some([a, b]) = RulerConstraint::single(origin, Some(d)).clipped(bounds)
+            {
+                emit(a, b);
+            }
+        };
+        let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
+        if self.shape_waiting() {
+            for slot in 0..3 { if !guide.off.contains(slot) { emit_slot(drag.start, slot); } }
+        } else if let FaceBend::Leg { first, elbow } = drag.bend && self.active_face(guide).is_none() {
+            emit_slot(drag.start, first);
+            for slot in 0..3 { if slot != first && !guide.off.contains(slot) { emit_slot(elbow, slot); } }
+        } else if let Some((face, _, _)) = self.shape_face(drag.start, end, self.shape_drag_square()) {
+            for slot in face.slots() { emit_slot(drag.start, slot); }
+        }
+        true
     }
     pub(super) fn perspective_away_marks(&self, p: Perspective) -> Vec<(usize, Point, [[Point; 2]; 2])> {
         let (map, view, targets) = (self.document_to_logical(), self.logical_work_area(), p.targets());

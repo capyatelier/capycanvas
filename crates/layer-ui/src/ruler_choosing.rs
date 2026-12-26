@@ -1,11 +1,11 @@
 use crate::*;
-use layer_core::{PERSPECTIVE_CHOOSE_PX, Point, RulerConstraint};
+use layer_core::{Point, RulerConstraint};
 use layer_engine::{PenEvent, PenPhase, SampleFlags};
 use layer_render::CanvasRenderer;
 use std::collections::BTreeSet;
 
 const RECHOOSE_FAR_PX: f32 = 14.;
-const RECHOOSE_REST_PX: f32 = 9.;
+pub(super) const RECHOOSE_REST_PX: f32 = 9.;
 const RECHOOSE_DISCARD_PX: f32 = 7.;
 const RECHOOSE_STILL_PX: f32 = 2.5;
 const RECHOOSE_REST_NS: u64 = 170_000_000;
@@ -88,14 +88,16 @@ impl<B: CanvasRenderer> UiSession<B> {
         {
             return Some(deadline);
         }
-        self.ruler_edge_deadline()
+        self.ruler_edge_deadline().or_else(|| self.shape_drag_deadline())
     }
     pub(super) fn advance_perspective_rechoose(&mut self, now_ns: u64) -> bool {
         let expired = self.rulers.choosing.active.as_mut().is_some_and(|r| {
             let RechoosePhase::Drawing { back, .. } = &mut r.phase else { return false };
             back.advance(now_ns)
         });
-        (expired && self.withdraw_perspective_rechoose().is_ok()) || self.advance_ruler_edge(now_ns)
+        (expired && self.withdraw_perspective_rechoose().is_ok())
+            || self.advance_ruler_edge(now_ns)
+            || self.advance_shape_drag(now_ns)
     }
     fn withdraw_perspective_rechoose(&mut self) -> Result<(), PenEvent> {
         let Some(r) = self.rulers.choosing.active.as_ref() else { return Ok(()) };
@@ -183,7 +185,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             PenPhase::Move => {
                 let dist_px = event.surface_position.distance(start_surface) / scale;
                 if held {
-                    if dist_px <= PERSPECTIVE_CHOOSE_PX {
+                    if dist_px <= RECHOOSE_REST_PX {
                         if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
                         return Ok(());
                     }
@@ -469,7 +471,23 @@ mod tests {
         settle_frames(&mut s, t3 + 20_000_000);
         assert_eq!(s.engine.undo_len(), undo_before_tap + 1);
 
-        let t_suspend = t3 + 500_000_000;
+        let t_tremble = t3 + 500_000_000;
+        let undo_before_tremble = s.engine.undo_len();
+        let rest_pt = [start[0] + 5. * unit, start[1] - 4. * unit];
+        s.pen(pen_event_at(&s, 90, PenPhase::Down, start, t_tremble, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 91, PenPhase::Move, [start[0] + 40. * unit, start[1]], t_tremble + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t_tremble + 10_000_000, t_tremble + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 92, PenPhase::Move, rest_pt, t_tremble + 20_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t_tremble + 20_000_000, t_tremble + 20_000_000).unwrap();
+        s.frame(t_tremble + 220_000_000, t_tremble + 220_000_000).unwrap();
+        assert!(s.held_perspective_constraint().is_some());
+        s.pen(pen_event_at(&s, 93, PenPhase::Move, [start[0] + 7. * unit, start[1]], t_tremble + 230_000_000, 0.7, SampleFlags::PRIMARY));
+        assert!(!s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "7px tremble stays held inside rest circle");
+        s.pen(pen_event_at(&s, 94, PenPhase::Up, rest_pt, t_tremble + 240_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t_tremble + 250_000_000);
+        assert_eq!(s.engine.undo_len(), undo_before_tremble);
+
+        let t_suspend = t_tremble + 500_000_000;
         s.pen(pen_event_at(&s, 80, PenPhase::Down, start, t_suspend, 0.7, SampleFlags::PRIMARY));
         s.pen(pen_event_at(&s, 81, PenPhase::Move, [start[0] + 40. * unit, start[1]], t_suspend + 10_000_000, 0.7, SampleFlags::PRIMARY));
         s.frame(t_suspend + 10_000_000, t_suspend + 10_000_000).unwrap();

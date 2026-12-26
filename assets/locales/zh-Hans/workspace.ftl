@@ -262,6 +262,7 @@ workspace-tool-description-pause-ruler = 停用所选辅助线但保留它
 workspace-tool-description-center-ruler = 将所选辅助线移到页面中间
 workspace-tool-description-new-symmetry-ruler = 再添加一条对称辅助线，并暂停当前的
 workspace-tool-description-new-perspective-ruler = 再添加一条透视辅助线，并暂停当前的
+workspace-tool-description-figure-square = 绘制正方形、正圆和等边形状
 workspace-tool-description-auto-select = 选择颜色相近的连通区域
 workspace-tool-description-fill = 用绘画颜色填充连通区域
 workspace-tool-description-undo = 撤销上一次更改

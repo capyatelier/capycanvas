@@ -336,9 +336,13 @@ impl CanvasBarItem {
                 let selected = items.iter().find(|item| item.selected);
                 let word_only = !segmented && self.setting.as_ref().is_some_and(|s| s.face == CanvasBarFace::ChoiceWord);
                 let fallback = if self.label.is_empty() { label.as_ref() } else { self.label.as_ref() };
+                let caption = if *id == "perspective-face" && items.first().is_some_and(|first| first.selected) {
+                    label.as_ref()
+                } else {
+                    selected.map_or(fallback, |item| item.label.as_ref())
+                };
                 Some(CanvasBarDropdown {
-                    menu: CanvasBarMenuId::Choice(id), label, tooltip: label,
-                    caption: selected.map_or(fallback, |item| item.label.as_ref()),
+                    menu: CanvasBarMenuId::Choice(id), label, tooltip: label, caption,
                     icon: if word_only { None } else { selected.map(|item| item.icon).filter(|icon| !icon.is_empty()).or(self.icon) },
                     enabled: items.iter().any(|item| item.enabled),
                 })
@@ -458,7 +462,7 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         CommandId::TransformSelectionOutline => MessageId::TOOLBAR_TRANSFORM_OUTLINE,
         CommandId::CropRatioFree => MessageId::TOOLBAR_FREE,
         CommandId::CropRatioOriginal => MessageId::TOOLBAR_ORIGINAL,
-        CommandId::CropRatioSquare => MessageId::TOOLBAR_1_1,
+        CommandId::CropRatioSquare | CommandId::FigureSquare => MessageId::TOOLBAR_1_1,
         CommandId::CropRatioFourFive => MessageId::TOOLBAR_4_5,
         CommandId::CropRatioTwoThree => MessageId::TOOLBAR_2_3,
         CommandId::CropRatioFiveSeven => MessageId::TOOLBAR_5_7,

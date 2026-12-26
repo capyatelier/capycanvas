@@ -306,7 +306,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => self.selection_tools.options.mode,
         }
     }
-    fn selection_geometry_modifiers(&self) -> Modifiers {
+    pub(super) fn selection_geometry_modifiers(&self) -> Modifiers {
         let mut keys = self.interaction.modifiers;
         keys.shift &= !self.selection_tools.start_modifiers.shift;
         keys.alt &= !self.selection_tools.start_modifiers.alt;
@@ -329,10 +329,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Vec::new();
         };
         if kind==SelectionTool::Tonal {return FigureShape::Rectangle.guide(*start,*end,1.);}
-        let (start, end) =
-            self.selection_tools
-                .options
-                .corners(*start, *end, self.selection_geometry_modifiers());
+        if self.shape_waiting() { return Vec::new(); }
+        let opts = &self.selection_tools.options;
+        let mods = self.selection_geometry_modifiers();
+        if opts.constraint != SelectionConstraint::Size && self.shape_face(*start, *end, self.shape_drag_square()).is_some() {
+            let shape = if kind == SelectionTool::Rectangle { FigureShape::Rectangle } else { FigureShape::Ellipse };
+            return self.projected_on_face(
+                |e| opts.corners(Point::default(), e, mods),
+                0.001, Point::default(),
+                |c0, c1, _| super::figures::FigureOptions::default().shape(shape, [c0.x.into(), c0.y.into()], [c1.x.into(), c1.y.into()]),
+            ).map_or_else(Vec::new, |(geom, _)| super::figures::flatten_geometry(&geom, 0.25));
+        }
+        let (start, end) = opts.corners(*start, *end, mods);
         // Use image-space precision, independent of view zoom, for the committed mask.
         if kind == SelectionTool::Rectangle {
             FigureShape::Rectangle.guide(start, end, 1.)
@@ -465,6 +473,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.layer_interaction.path.is_empty() { self.layer_interaction.symmetry = self.working_symmetry(); }
                 if kind.geometric() {
                     self.layer_interaction.path = vec![p, p];
+                    self.begin_shape_drag(p, false);
                 } else {
                     self.selection_tools.hover = Some(p);
                 }
@@ -474,6 +483,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.selection_tools.hover = Some(p);
                 } else if self.selection_tools.contact && self.layer_interaction.path.len() == 2 {
                     self.layer_interaction.path[1] = p;
+                    self.update_shape_drag(p, self.selection_geometry_modifiers().shift, false);
                     return Ok(());
                 }
             }
@@ -491,8 +501,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 } else if self.layer_interaction.path.len() == 2 {
                     self.layer_interaction.path[1] = p;
-                    let points = self.selection_outline();
+                    self.update_shape_drag(p, self.selection_geometry_modifiers().shift, true);
+                    let points = if self.shape_drag_discards() { Vec::new() } else { self.selection_outline() };
                     self.layer_interaction.path.clear();
+                    self.rulers.shape_drag = None;
                     self.commit_selection_points(points)?;
                     self.selection_tools.cancel();
                 }

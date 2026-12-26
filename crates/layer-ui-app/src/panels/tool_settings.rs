@@ -711,14 +711,16 @@ impl ToolSettingsPanel {
         if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
             let key = hash_key(("settings-bar-action", entry_id));
             let author = format!("settings-bar-{entry_id}");
-            let icon = item.icon.or_else(|| choice.icon());
+            let text_toggle = !item.icon_only && face == Some(CanvasBarFace::Toggle) && !item.label.is_empty();
+            let icon = (!text_toggle).then(|| item.icon.or_else(|| choice.icon())).flatten();
+            let tile_toggle = text_toggle && (slot_rect.width - slot_rect.height).abs() < 0.5;
             let draw = CanvasBarButtonDraw {
                 selected: checkable && choice.selected(),
                 enabled: choice.enabled(),
                 accent: item.accent,
                 ..CanvasBarButtonDraw::bar(
                     if item.label.is_empty() { choice.label() } else { item.label.as_ref() },
-                    icon, item.icon_only && icon.is_some(), hash_key((ctx.panel_mount, key)),
+                    icon, (item.icon_only && icon.is_some()) || tile_toggle, hash_key((ctx.panel_mount, key)),
                 )
             };
             paint_bar_slot_button(ctx, slot_rect, key, draw, checkable, choice_action(choice), reason.unwrap_or(choice.label()), Some(&author));
@@ -8885,5 +8887,26 @@ mod tests {
             sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, mc);
             assert!((setting_value(&s, "tolerance") - 0.65).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn phone_rectangle_bar_with_perspective_keeps_corner_radius_and_tile_sized_one_to_one() {
+        let port = [412.0, 891.0];
+        let (mut s, mut host, mut snap, mut t) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, port);
+        let mut init = vec![
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
+            UiAction::Ruler { action: layer_ui::RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Figure { shape: layer_ui::FigureShape::Rectangle, paint: layer_ui::FigurePaint::Outline } } },
+        ];
+        if !s.command(CommandId::ShowToolSettingsBar).selected {
+            init.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+        }
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, init);
+        let fit = snap.settings_bar_fit.as_ref().as_ref().expect("phone rectangle settings bar fit");
+        let ids: Vec<&str> = fit.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["figure-mode", "figure_square", "perspective-face", "size", "figure_corner_radius"]);
+        assert!(fit.more.width > 0.0);
+        let sq = fit.items.iter().find(|r| r.id == "figure_square").unwrap();
+        assert!((sq.bounds.width - sq.bounds.height).abs() < 0.5, "1:1 toggle uses icon tile: {:?}", sq.bounds);
     }
 }

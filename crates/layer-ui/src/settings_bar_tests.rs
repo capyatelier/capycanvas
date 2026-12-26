@@ -93,6 +93,8 @@ fn settings_bar_items_shares_ruler_and_gradient_keys_and_preserves_inactive_outl
         ("size", false, false),
         ("figure-mode", true, true),
         ("opacity", true, true),
+        ("figure_square", true, true),
+        ("perspective-face", true, false),
     ]);
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline } } }).unwrap();
     let (_, outlined) = s.state.settings_bar_items().expect("outlined rectangle");
@@ -101,6 +103,8 @@ fn settings_bar_items_shares_ruler_and_gradient_keys_and_preserves_inactive_outl
         ("size", false, true),
         ("figure-mode", true, true),
         ("opacity", true, true),
+        ("figure_square", true, true),
+        ("perspective-face", true, false),
     ]);
 
     invoke(&mut s, CommandId::Fill);
@@ -417,6 +421,8 @@ fn settings_bar_edit_validates_fit_editor_step_tool_setting_and_configures_brush
 
     let all_off = vec![
         BarEntry { id: "figure-mode".into(), visible: false },
+        BarEntry { id: "figure_square".into(), visible: false },
+        BarEntry { id: "perspective-face".into(), visible: false },
         BarEntry { id: "size".into(), visible: false },
         BarEntry { id: "figure_corners".into(), visible: false },
         BarEntry { id: "opacity".into(), visible: false },
@@ -1182,11 +1188,15 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         assert!(!title.is_empty() && title != "Tool", "{state_tag}: title was {title:?}");
         for entry in &bar.entries {
             if let Some(item) = &entry.item {
-                assert!(
-                    item.icon.is_some_and(|i| !i.is_empty()),
-                    "{state_tag}/{}: missing icon",
-                    entry.id,
-                );
+                let icon = item.icon.filter(|i| !i.is_empty()).unwrap_or_else(|| panic!("{state_tag}/{}: missing icon", entry.id));
+                assert!(crate::icon_ships(icon), "{state_tag}/{}: icon {icon:?} does not ship", entry.id);
+                if let ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } = &item.option {
+                    for choice in items {
+                        if !choice.icon.is_empty() {
+                            assert!(crate::icon_ships(choice.icon), "{state_tag}/{}: choice icon {:?} does not ship", entry.id, choice.icon);
+                        }
+                    }
+                }
                 let name = match &item.option {
                     ToolOption::Numeric(f) => f.label.as_ref(),
                     ToolOption::Range { label, .. }
@@ -1280,6 +1290,51 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } }).unwrap();
         check_state(&s, "ruler", &format!("ruler/{kind:?}"));
     }
+    for kind in [RulerKind::Symmetry, RulerKind::Perspective] {
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } }).unwrap();
+        if kind == RulerKind::Perspective {
+            s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+        }
+        let (_, entries) = s.state.settings_bar_items().expect("ruler bar items");
+        for entry in &entries {
+            if let Some(item) = &entry.item {
+                let icon = item.icon.filter(|i| !i.is_empty()).unwrap_or_else(|| panic!("ruler/{kind:?}/{}: missing icon", entry.id));
+                assert!(crate::icon_ships(icon), "ruler/{kind:?}/{}: icon {icon:?} does not ship", entry.id);
+                if let ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } = &item.option {
+                    for choice in items {
+                        if !choice.icon.is_empty() {
+                            assert!(crate::icon_ships(choice.icon), "ruler/{kind:?}/{}: choice icon {:?} does not ship", entry.id, choice.icon);
+                        }
+                    }
+                }
+            }
+        }
+        for option in &s.state.tool_extra {
+            if let ToolOption::Choice { id, items, .. } | ToolOption::Checklist { id, items, .. } = option {
+                if let Some(icon) = crate::tool_option_icon(id, option) {
+                    assert!(crate::icon_ships(icon), "ruler/{kind:?}/{id}: tool_option_icon {icon:?} does not ship");
+                }
+                for choice in items {
+                    if !choice.icon.is_empty() {
+                        assert!(crate::icon_ships(choice.icon), "ruler/{kind:?}/{id}: choice icon {:?} does not ship", choice.icon);
+                    }
+                }
+            }
+        }
+    }
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline } } }).unwrap();
+    check_state(&s, "figure/rectangle", "figure/rectangle/perspective");
+    for id in ["close-gaps", "perspective-face", "perspective-edge-sets", "tonal-tones"] {
+        let empty = ToolOption::Choice { id, label: "".into(), segmented: false, labeled: false, columns: None, beside: None, before: None, heading: None, reset: None, items: Vec::new() };
+        let icon = crate::tool_option_icon(id, &empty).unwrap_or_else(|| panic!("{id}: missing tool_option_icon"));
+        assert!(crate::icon_ships(icon), "{id}: tool_option_icon {icon:?} does not ship");
+    }
+    let checklist = ToolOption::Checklist { id: "perspective-directions", label: "".into(), items: Vec::new() };
+    assert!(crate::icon_ships(crate::tool_option_icon("perspective-directions", &checklist).unwrap()));
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Symmetry } } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
 
     for shape in [layer_core::GradientShape::Linear, layer_core::GradientShape::Radial, layer_core::GradientShape::Reflected] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Gradient { shape } } }).unwrap();

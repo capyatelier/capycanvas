@@ -262,6 +262,7 @@ workspace-tool-description-pause-ruler = Die ausgewählte Hilfslinie ausschalten
 workspace-tool-description-center-ruler = Die ausgewählte Hilfslinie in die Seitenmitte verschieben
 workspace-tool-description-new-symmetry-ruler = Eine weitere Symmetriehilfslinie hinzufügen und die bisherige pausieren
 workspace-tool-description-new-perspective-ruler = Eine weitere Perspektivhilfslinie hinzufügen und die bisherige pausieren
+workspace-tool-description-figure-square = Quadrate, Kreise und gleichseitige Formen zeichnen
 workspace-tool-description-auto-select = Einen zusammenhängenden Bereich ähnlicher Farbe auswählen
 workspace-tool-description-fill = Einen zusammenhängenden Bereich mit der Zeichenfarbe füllen
 workspace-tool-description-undo = Die letzte Änderung rückgängig machen

@@ -513,6 +513,7 @@ workspace-tool-description-pause-ruler = Matikan garis bantu terpilih tanpa meng
 workspace-tool-description-center-ruler = Pindahkan garis bantu terpilih ke tengah halaman
 workspace-tool-description-new-symmetry-ruler = Tambahkan garis bantu simetri lain dan jeda yang sekarang
 workspace-tool-description-new-perspective-ruler = Tambahkan garis bantu perspektif lain dan jeda yang sekarang
+workspace-tool-description-figure-square = Gambar persegi, lingkaran, dan bentuk bersisi sama
 workspace-tool-description-auto-select = Seleksi area tersambung dengan warna serupa
 
 workspace-tool-description-fill = Isi area tersambung dengan warna gambar

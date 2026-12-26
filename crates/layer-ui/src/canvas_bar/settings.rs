@@ -648,16 +648,21 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ]),
     ("figure/line", &[("size", true), ("opacity", true)]),
     ("figure/rectangle", &[
-        ("figure-mode", true), ("size", true), ("figure_corner_radius", true), ("opacity", false),
+        ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
+        ("size", true), ("figure_corner_radius", true), ("opacity", false),
     ]),
-    ("figure/ellipse", &[("figure-mode", true), ("size", true), ("opacity", false)]),
+    ("figure/ellipse", &[
+        ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
+        ("size", true), ("opacity", false),
+    ]),
     ("figure/path", &[("figure-mode", true), ("size", true), ("opacity", false)]),
     ("figure/polygon", &[
-        ("figure-mode", true), ("size", true), ("figure_corners", true), ("opacity", false),
+        ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
+        ("size", true), ("figure_corners", true), ("opacity", false),
     ]),
     ("figure/star", &[
-        ("figure-mode", true), ("size", true), ("figure_points", true),
-        ("figure_inner_radius", false), ("opacity", false),
+        ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
+        ("size", true), ("figure_points", true), ("figure_inner_radius", false), ("opacity", false),
     ]),
     ("ruler", &[("snap_rulers", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
         ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false), ("ruler_angle", false),
@@ -674,6 +679,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ]),
     ("select/rectangle", &[
         ("selection-mode", true),
+        ("perspective-face", true),
         ("selection_feather", false),
         ("selection_antialias", false),
         ("selection_fixed_ratio", false),
@@ -686,6 +692,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ]),
     ("select/ellipse", &[
         ("selection-mode", true),
+        ("perspective-face", true),
         ("selection_feather", false),
         ("selection_antialias", false),
         ("selection_fixed_ratio", false),
@@ -787,6 +794,7 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
         CommandId::SelectionFixedRatio => "selection_fixed_ratio",
         CommandId::SelectionFixedSize => "selection_fixed_size",
         CommandId::SelectionFromCenter => "selection_from_center",
+        CommandId::FigureSquare => "figure_square",
         CommandId::SelectionConstrainAngles => "selection_constrain_angles",
         CommandId::SelectionBrushPressure => "selection_brush_pressure",
         CommandId::MoveLeaveCopy => "move_leave_copy",
@@ -849,6 +857,8 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
         ToolOption::Choice { items, .. } => {
             if id == "close-gaps" {
                 Some("close-gap")
+            } else if matches!(id, "perspective-face" | "perspective-edge-sets") {
+                Some("ruler-perspective")
             } else if id == "tonal-tones" {
                 items.iter().find(|c| c.selected && !c.icon.is_empty()).map(|c| c.icon).or(Some("tonal-select"))
             } else {
@@ -976,8 +986,9 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
     let icon = tool_option_icon(id, &option);
     let (icon, icon_only, label) = match &mut option {
         ToolOption::Action { state, .. } => {
-            let label = if state.icon.is_some() { "".into() } else { short_label(state.id, localizer) };
-            (state.icon, state.icon.is_some(), label)
+            let icon_only = state.id != CommandId::FigureSquare && state.icon.is_some();
+            let label = if icon_only { "".into() } else { short_label(state.id, localizer) };
+            (state.icon, icon_only, label)
         }
         ToolOption::Choice { label, segmented, .. } => {
             if matches!(face, CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceWord | CanvasBarFace::Toggle) {

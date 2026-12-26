@@ -1240,6 +1240,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn tool_cursor_blocked(&self, event: &PenEvent) -> bool {
+        if self.selection_masks.target().is_some() { return self.mask_brush_reason().is_some(); }
+        if !self.layer_interaction.tool.draws() { return false; }
+        if Self::draws_with_brush(self.layer_interaction.tool) { return self.paint_cursor_blocked(event); }
+        let needs_color = match self.layer_interaction.tool {
+            LayerCanvasTool::Figure { shape, .. } => self.figure_options.needs_path(shape)
+                || (self.shape_uses_perspective_face() && self.shape_perspective().is_some()),
+            _ => false,
+        };
+        (needs_color && self.state.colors.transparent())
+            || (self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts())
+    }
+
     /// Refill a host-owned cursor buffer without discarding its capacity.
     /// All hosts consume the same GPU segments and outline geometry.
     pub fn update_canvas_cursor(&mut self, view: &mut CanvasCursor) -> bool {
@@ -1258,15 +1271,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() || self.erasing_event(&event);
         let painting = Self::draws_with_brush(self.layer_interaction.tool);
-        let blocked = if self.selection_masks.target().is_some() { self.mask_brush_reason().is_some() }
-            else { self.layer_interaction.tool.draws()
-            && if painting {
-                self.paint_cursor_blocked(&event)
-            }
-                else { (match self.layer_interaction.tool {
-                    LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
-                    _ => false,
-                }) || self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() } };
+        let blocked = self.tool_cursor_blocked(&event);
         if self.cursor_hidden(resizing, straight_line, painting) {
             return false;
         }
@@ -3606,6 +3611,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::SelectionFixedRatio && self.selection_tools.options.constraint == SelectionConstraint::Ratio)
             || (id == CommandId::SelectionFixedSize && self.selection_tools.options.constraint == SelectionConstraint::Size)
             || (id == CommandId::SelectionFromCenter && self.selection_tools.options.from_center)
+            || (id == CommandId::FigureSquare && self.figure_options.square)
             || (id == CommandId::MoveLeaveCopy && self.operation.leave_copy)
             || tool_settings::color_mixing(id).is_some_and(|space| {
                 let brush = self.engine.configured_brush();
@@ -6843,7 +6849,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_paper_preview(now_ns);
         self.sync_moving_pixels();
         let active_ruler = self.active_ruler_constraint();
-        if self.advance_perspective_rechoose(now_ns) { changed |= regions::DOCUMENT; }
+        let rechoose_advanced = self.advance_perspective_rechoose(now_ns);
+        if rechoose_advanced { changed |= regions::DOCUMENT; }
         self.sync_vector_line_preview(now_ns, presentation_ns);
         let (preview, trial_preview) = self.sync_previews(now_ns, presentation_ns);
         if trial_preview { changed |= regions::SETTINGS_BAR; }
@@ -7019,7 +7026,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             analyses_changed != 0 || tonal_changed || self.engine.document().working.generation != working_generation
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
         ));
-        change.presentation_wake |= transition_changed || self.active_ruler_constraint() != active_ruler;
+        change.presentation_wake |= transition_changed || rechoose_advanced || self.active_ruler_constraint() != active_ruler;
         change.cancel_finger = gestured.cancel_finger;
         Ok(change)
     }
@@ -7481,6 +7488,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     _ => options.constrain_angles = !options.constrain_angles,
                 }
                 if self.tonal_active() {self.cancel_tonal();}
+                self.refresh_tools();
+                Ok((BRUSH | COMMANDS, true))
+            }
+            CommandId::FigureSquare => {
+                self.figure_options.square = !self.figure_options.square;
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, true))
             }
@@ -8303,6 +8315,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     C::SmoothRegionEdges => reg.refinement.smooth_edges, C::StopAtColors => reg.stop_at_colors,
                     C::ShowRulers => rlr.visible, C::SnapRulers => rlr.snapping,
                     C::MoveLeaveCopy => op.leave_copy, C::TransformSnapping => op.snapping,
+                    C::FigureSquare => figures::FigureOptions::default().square,
                     C::TransformUniform => op.aspect, C::TransformPerspective => operation::Operation::DEFAULT_PERSPECTIVE,
                     C::CenterZoomClicks => zm.center_clicked_point, C::SelectionAntialias => sel.antialias,
                     C::SelectionFixedRatio => sel.constraint == SelectionConstraint::Ratio,
@@ -8785,6 +8798,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(mixing.then_some(tool_settings::COLOR_MIXING_COMMANDS).into_iter().flatten())
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
                 .chain(turning.into_iter().flatten())
+                .chain(matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }).then_some(CommandId::FigureSquare))
                 .chain(arranging.then_some(CommandId::ScaleOutlineWidths))
                 .chain(editing_points.then_some([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath]).into_iter().flatten())
                 .map(|command| ToolSettingAction::new(command, command.is_toggle()))
@@ -8924,6 +8938,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
         self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else if self.guide_bar_tool() { self.ruler_options() } else { self.tonal_extra() };
+        self.state.tool_extra.extend(self.perspective_face_option());
         self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
         self.state.layer_tools.selection_resize = self.selection_masks.refine_view();

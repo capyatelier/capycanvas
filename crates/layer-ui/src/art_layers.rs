@@ -2253,6 +2253,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.layer_interaction.fill_texture = matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::Gradient { .. }).then(|| self.capture_fill_texture());
                 self.layer_interaction.symmetry = self.working_symmetry();
                 self.layer_interaction.path.push(p);
+                if let LayerCanvasTool::Figure { shape, .. } = self.layer_interaction.tool {
+                    self.begin_shape_drag(p, shape == FigureShape::Line);
+                }
             }
             PenPhase::Move | PenPhase::Up => {
                 if self.layer_interaction.path.is_empty() {
@@ -2266,6 +2269,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.layer_interaction.path[1] = p;
                 } else {
                     self.layer_interaction.path.push(p);
+                }
+                if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) {
+                    self.update_shape_drag(p, self.interaction.modifiers.shift, event.phase == PenPhase::Up);
                 }
                 if self.layer_interaction.tool == LayerCanvasTool::Move {
                     let start = self.layer_interaction.path[0];
@@ -2311,7 +2317,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if event.phase == PenPhase::Up {
                     if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) {
-                        self.commit_figure()?;
+                        let result = self.commit_figure();
+                        self.rulers.shape_drag = None;
+                        self.layer_interaction.path.clear();
+                        result?;
                     }
                     if let LayerCanvasTool::Gradient {..}=self.layer_interaction.tool {
                         let start=self.layer_interaction.path[0];
@@ -2375,13 +2384,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
+        let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
         let region = self.region_tools.cancellable();
         self.abandon_region();
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr);
+            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr || shape_drag);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine

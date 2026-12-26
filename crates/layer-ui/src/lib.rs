@@ -639,6 +639,7 @@ command_ids! {
     SelectionFixedRatio,
     SelectionFixedSize,
     SelectionFromCenter,
+    FigureSquare,
     CompleteSelection,
     CancelSelection,
     SelectionVisible,
@@ -890,7 +891,7 @@ impl CommandId {
         matches!(
             self,
             Self::FillConnected | Self::FillEverywhere | Self::SmoothRegionEdges | Self::StopAtColors | Self::CloseGapsAuto | Self::CloseGapsOff | Self::EdgesLineMiddle | Self::EdgesExact | Self::EdgesGrowShrink | Self::CenterZoomClicks | Self::QuickMask | Self::SelectionOutline | Self::MaskOverlay | Self::MaskOverlayProtected | Self::SelectionBrushPressure | Self::SelectionNew | Self::SelectionAdd | Self::SelectionSubtract | Self::SelectionIntersect | Self::SelectionAntialias | Self::SelectionConstrainAngles
-                | Self::SelectionFixedRatio | Self::SelectionFixedSize | Self::SelectionFromCenter
+                | Self::SelectionFixedRatio | Self::SelectionFixedSize | Self::SelectionFromCenter | Self::FigureSquare
                 | Self::SelectionVisible | Self::SelectionEditing | Self::SelectionReference
                 | Self::CropRatioFree | Self::CropRatioOriginal | Self::CropRatioSquare | Self::CropRatioFourFive
                 | Self::CropRatioTwoThree | Self::CropRatioFiveSeven | Self::CropRatioSixteenNine
@@ -985,6 +986,7 @@ impl CommandId {
             Self::SelectionFixedRatio => "rectangle-select",
             Self::SelectionFixedSize => "rectangle-select",
             Self::SelectionFromCenter => "select",
+            Self::FigureSquare => "aspect-ratio",
             Self::CompleteSelection => "check",
             Self::CancelSelection => "close",
             Self::CloneSourceArm => "cursor-sight",
@@ -1311,6 +1313,7 @@ impl CommandId {
             Self::SelectionFixedRatio => MessageId::COMMAND_SELECTION_FIXED_RATIO,
             Self::SelectionFixedSize => MessageId::COMMAND_SELECTION_FIXED_SIZE,
             Self::SelectionFromCenter => MessageId::COMMAND_SELECTION_FROM_CENTER,
+            Self::FigureSquare => MessageId::COMMAND_FIGURE_SQUARE,
             Self::CompleteSelection => MessageId::COMMAND_COMPLETE_SELECTION,
             Self::CancelSelection => MessageId::COMMAND_CANCEL_SELECTION,
             Self::CloneSourceArm => MessageId::COMMAND_CLONE_SOURCE_ARM,

@@ -264,6 +264,7 @@ workspace-tool-description-pause-ruler = Отключить выбранную �
 workspace-tool-description-center-ruler = Переместить выбранную направляющую в середину страницы
 workspace-tool-description-new-symmetry-ruler = Добавить ещё одну направляющую симметрии и приостановить текущую
 workspace-tool-description-new-perspective-ruler = Добавить ещё одну направляющую перспективы и приостановить текущую
+workspace-tool-description-figure-square = Рисовать квадраты, круги и равносторонние фигуры
 workspace-tool-description-auto-select = Выделить связанную область похожего цвета
 workspace-tool-description-fill = Залить связанную область текущим цветом
 workspace-tool-description-undo = Отменить последнее изменение

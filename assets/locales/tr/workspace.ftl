@@ -262,6 +262,7 @@ workspace-tool-description-pause-ruler = Seçili kılavuzu silmeden kapatın
 workspace-tool-description-center-ruler = Seçili kılavuzu sayfanın ortasına taşıyın
 workspace-tool-description-new-symmetry-ruler = Başka bir simetri kılavuzu ekleyin ve geçerli olanı duraklatın
 workspace-tool-description-new-perspective-ruler = Başka bir perspektif kılavuzu ekleyin ve geçerli olanı duraklatın
+workspace-tool-description-figure-square = Kareler, daireler ve eşkenar şekiller çiz
 workspace-tool-description-auto-select = Benzer renkte bağlantılı bir alan seçin
 workspace-tool-description-fill = Bağlantılı bir alanı çizim rengiyle doldurun
 workspace-tool-description-undo = Son değişikliği geri alın

@@ -1102,11 +1102,15 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
         },
         ToolOption::Levels { .. } => 300.0,
         ToolOption::Action { state, checkable } => {
-            let icon = spec.icon.or(state.icon);
+            let text_toggle = !spec.icon_only && face == Some(layer_ui::CanvasBarFace::Toggle) && !spec.label.is_empty();
+            let icon = (!text_toggle).then(|| spec.icon.or(state.icon)).flatten();
             if spec.icon_only && icon.is_some() {
                 spec.tile_size
             } else {
                 let caption = if spec.label.is_empty() { state.label.as_ref() } else { spec.label };
+                if text_toggle && text_w(caption) + m.spacing.sm * 2.0 <= spec.tile_size {
+                    return spec.tile_size;
+                }
                 let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else if *checkable && spec.toolbar { m.control_height } else { 0.0 };
                 ((text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
             }
