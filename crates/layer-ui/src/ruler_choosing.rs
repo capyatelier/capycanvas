@@ -1395,4 +1395,87 @@ mod tests {
         assert!(dabs.iter().all(|d| (d.center.x - start[0]).abs() < 1.0));
         assert!(dabs.iter().any(|d| d.center.y < start[1] - 100. * unit), "stroke past event bound loses no ink");
     }
+
+    #[test]
+    fn radial_center_and_beside_start_take_angle_from_first_movement_and_pause_rechooses() {
+        let mut s = page_session();
+        let center = [500., 500.];
+        let radial = Ruler::new(
+            layer_core::authored::PortableId::random(),
+            RulerGeometry::Radial { center: Point { x: center[0], y: center[1] } },
+        );
+        s.layer_edit(s.engine.document().ruler_edit(vec![radial]).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let t0 = 1_000_000_000u64;
+
+        for (i, start) in [center, [center[0] + 4. * unit, center[1]]].into_iter().enumerate() {
+            let base = t0 + (i as u64) * 1_000_000_000;
+            let seq = (i as u64) * 100 + 1;
+            s.engine.backend_mut().canvas_batches.clear();
+            let undo_before = s.engine.undo_len();
+            s.pen(pen_event_at(&s, seq, PenPhase::Down, start, base, 0.7, SampleFlags::PRIMARY));
+            s.pen(pen_event_at(&s, seq + 1, PenPhase::Move, [start[0], start[1] - 4. * unit], base + 10_000_000, 0.7, SampleFlags::PRIMARY));
+            s.frame(base + 10_000_000, base + 10_000_000).unwrap();
+            assert!(s.engine.active_ruler_constraint().unwrap().direction.is_none(), "case {i}: within 6px waits before fixing radial angle");
+            s.pen(pen_event_at(&s, seq + 2, PenPhase::Move, [start[0], start[1] - 40. * unit], base + 20_000_000, 0.7, SampleFlags::PRIMARY));
+            s.frame(base + 20_000_000, base + 20_000_000).unwrap();
+            let picked = s.engine.active_ruler_constraint().unwrap().direction.unwrap();
+            assert!(picked.x.abs() < 0.01 && (picked.y + 1.).abs() < 0.01, "case {i}: first upward movement fixes vertical ray: {picked:?}");
+
+            s.pen(pen_event_at(&s, seq + 3, PenPhase::Move, start, base + 30_000_000, 0.7, SampleFlags::PRIMARY));
+            s.frame(base + 30_000_000, base + 30_000_000).unwrap();
+            s.frame(base + 220_000_000, base + 220_000_000).unwrap();
+            assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "case {i}: pause at radial start keeps ink visible and enters re-aim");
+
+            s.pen(pen_event_at(&s, seq + 4, PenPhase::Move, [start[0] + 45. * unit, start[1]], base + 230_000_000, 0.7, SampleFlags::PRIMARY));
+            s.pen(pen_event_at(&s, seq + 5, PenPhase::Up, [start[0] + 90. * unit, start[1]], base + 240_000_000, 0.7, SampleFlags::PRIMARY));
+            settle_frames(&mut s, base + 250_000_000);
+            assert_eq!(s.engine.undo_len(), undo_before + 1, "case {i}: one undo step after radial pause rechoose");
+            let dabs = canvas_dabs(&s);
+            assert!(!dabs.is_empty());
+            assert!(dabs.iter().all(|d| (d.center.y - center[1]).abs() < 1.0), "case {i}: redirected radial ray passes through center horizontally");
+            assert!(dabs.iter().any(|d| d.center.x > center[0] + 60. * unit));
+        }
+
+        let t_out = t0 + 3_000_000_000;
+        let outside = [center[0] + 15. * unit, center[1]];
+        s.pen(pen_event_at(&s, 300, PenPhase::Down, outside, t_out, 0.7, SampleFlags::PRIMARY));
+        s.frame(t_out, t_out).unwrap();
+        let locked = s.engine.active_ruler_constraint().unwrap().direction.unwrap();
+        assert!((locked.x - 1.).abs() < 0.01 && locked.y.abs() < 0.01, "starting outside 6px locks radial ray immediately");
+        s.pen(pen_event_at(&s, 301, PenPhase::Up, outside, t_out + 10_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t_out + 20_000_000);
+
+        s.select_brush(DefaultBrushPreset::Pencil as u32).unwrap();
+        settle_frames(&mut s, t_out + 100_000_000);
+        for (i, start) in [center, [center[0] + 4. * unit, center[1]]].into_iter().enumerate() {
+            let base = t_out + 500_000_000 + (i as u64) * 1_500_000_000;
+            let seq = 400 + (i as u64) * 100;
+            s.engine.backend_mut().canvas_batches.clear();
+            s.engine.backend_mut().reset_submits = 0;
+            let undo_before = s.engine.undo_len();
+            s.pen(pen_event_at(&s, seq, PenPhase::Down, start, base, 0.7, SampleFlags::PRIMARY));
+            for step in 1u64..=10 {
+                let wobble = if step % 2 == 0 { 1. } else { -1. } * unit;
+                let y = start[1] - (step as f32 * 8.) * unit;
+                s.pen(pen_event_at(&s, seq + step, PenPhase::Move, [start[0] + wobble, y], base + step * 8_000_000, 0.7, SampleFlags::PRIMARY));
+            }
+            s.frame(base + 90_000_000, base + 90_000_000).unwrap();
+            s.pen(pen_event_at(&s, seq + 11, PenPhase::Move, start, base + 100_000_000, 0.7, SampleFlags::PRIMARY));
+            s.frame(base + 100_000_000, base + 100_000_000).unwrap();
+            s.frame(base + 650_000_000, base + 650_000_000).unwrap();
+            assert!(s.engine.has_active_stroke() && s.held_perspective_constraint().is_some(), "case {i}: radial pause holds ink");
+
+            s.pen(pen_event_at(&s, seq + 12, PenPhase::Move, [start[0] + 1. * unit, start[1] - 21. * unit], base + 660_000_000, 0.7, SampleFlags::PRIMARY));
+            s.pen(pen_event_at(&s, seq + 13, PenPhase::Up, [start[0] + 1. * unit, start[1] - 21. * unit], base + 670_000_000, 0.7, SampleFlags::PRIMARY));
+            settle_frames(&mut s, base + 680_000_000);
+            assert_eq!(s.engine.backend().reset_submits, 0, "case {i}: pulling same radial ray after pause keeps ink");
+            assert_eq!(s.engine.undo_len(), undo_before + 1);
+            let top_y = canvas_dabs(&s).iter().map(|d| d.center.y).fold(f32::INFINITY, f32::min);
+            assert!(top_y < center[1] - 60. * unit, "case {i}: full 80px ink stays after 21px lift (top_y={top_y})");
+        }
+    }
 }

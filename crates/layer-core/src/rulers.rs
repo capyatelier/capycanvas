@@ -2167,7 +2167,11 @@ impl RulerConstraint {
             let i = self.nearest_choice(point)?;
             (Some(i), self.choices[i])
         };
-        if let Some(i) = idx { self.origin = self.choice_origins[i]; }
+        self.origin = match idx {
+            Some(i) => self.choice_origins[i],
+            None if self.choice_count == 0 && self.on_point => self.choice_origins[0],
+            None => self.origin,
+        };
         if let Some((place, fe)) = self.fisheye {
             let curve = fisheye_curve_from_bent(place, fe, self.origin, d)?;
             self.progress = Some(curve.follow(None, self.origin));
@@ -2177,14 +2181,24 @@ impl RulerConstraint {
         }
         Some(idx)
     }
+    fn unresolved_origin(self) -> Point {
+        if self.choice_count == 0 && self.on_point { self.choice_origins[0] } else { self.origin }
+    }
     pub fn project(self, point: Point) -> Point {
         if let Some(curve) = self.curve { return curve.at(curve.follow(self.progress, point)); }
-        let Some(d) = self.direction else { return if self.is_perspective() { self.origin } else { point }; };
+        let Some(d) = self.direction else { return if self.is_perspective() { self.unresolved_origin() } else { point }; };
         add(self.origin, d, dot(sub(point, self.origin), d))
     }
     pub fn transform(self, m: [f32; 6]) -> [f32; 6] {
         if self.is_curved() { return m; }
-        let Some(d) = self.direction else { return if self.is_perspective() { [0., 0., 0., 0., self.origin.x, self.origin.y] } else { m }; };
+        let Some(d) = self.direction else {
+            return if self.is_perspective() {
+                let o = self.unresolved_origin();
+                [0., 0., 0., 0., o.x, o.y]
+            } else {
+                m
+            };
+        };
         let (x, y) = (dot(d, Point { x: m[0], y: m[1] }), dot(d, Point { x: m[2], y: m[3] }));
         let t = self.project(Point { x: m[4], y: m[5] });
         [d.x * x, d.y * x, d.x * y, d.y * y, t.x, t.y]
@@ -2222,7 +2236,20 @@ where
                 (distance, RulerConstraint::single(a, unit(sub(b?, a))))
             }
             RulerGeometry::Parallel { .. } => (reach + delta.x.hypot(delta.y), RulerConstraint::single(point, unit(sub(b?, a)))),
-            RulerGeometry::Radial { .. } => (reach + delta.x.hypot(delta.y), RulerConstraint::single(a, unit(delta))),
+            RulerGeometry::Radial { .. } => {
+                let dist = delta.x.hypot(delta.y);
+                let constraint = if dist <= reach * (PERSPECTIVE_CHOOSE_PX / 12.) || unit(delta).is_none() {
+                    RulerConstraint {
+                        origin: point,
+                        choice_origins: [a; MAX_PERSPECTIVE_SLOTS],
+                        on_point: true,
+                        ..RulerConstraint::single(point, None)
+                    }
+                } else {
+                    RulerConstraint::single(a, unit(delta))
+                };
+                (reach + dist, constraint)
+            }
             RulerGeometry::Symmetry { .. } => return None,
             RulerGeometry::Perspective(guide) => {
                 let c = guide.constraint(point, grid, reach)?;
@@ -2353,9 +2380,24 @@ mod tests {
         let radial = Ruler::new(identity(3), RulerGeometry::Radial { center: p(5., 5.) });
         let mut snap = choose_ruler([radial], p(5., 5.), 12., None).unwrap();
         assert_eq!(snap.direction, None);
+        assert!(snap.has_choices());
+        snap.resolve(p(9., 5.));
+        assert_eq!(snap.direction, None);
         snap.resolve(p(15., 15.));
         snap.resolve(p(0., 50.));
         near(snap.project(p(25., 5.)), p(15., 15.));
+        let mut beside = choose_ruler([radial], p(9., 5.), 12., None).unwrap();
+        assert_eq!(beside.direction, None);
+        assert!(beside.has_choices());
+        near(beside.project(p(9., 5.)), p(5., 5.));
+        beside.resolve(p(9., 10.));
+        assert_eq!(beside.direction, None);
+        beside.resolve(p(9., 13.));
+        near(beside.direction.unwrap(), p(0., 1.));
+        near(beside.project(p(9., 30.)), p(5., 30.));
+        let outside = choose_ruler([radial], p(15., 5.), 12., None).unwrap();
+        assert!(!outside.has_choices());
+        near(outside.direction.unwrap(), p(1., 0.));
         for m in [[1., 0., 0., 1., 0., 0.], [0., -2., 2., 0., 40., 30.], [-0.5, 0., 0., 0.5, -3., 9.]] {
             let transform = |m: [f32; 6], q: Point| p(m[0] * q.x + m[2] * q.y + m[4], m[1] * q.x + m[3] * q.y + m[5]);
             near(transform(snap.transform(m), p(42., -17.)), snap.project(transform(m, p(42., -17.))));

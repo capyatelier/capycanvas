@@ -11081,7 +11081,7 @@ mod tests {
             engine.redo().unwrap();
             engine.render_frame().unwrap();
             assert!(!engine.backend.saw_reset);
-            producer.push(event(1, PenPhase::Down, 4.)).unwrap();
+            producer.push(event(1, PenPhase::Down, 10.)).unwrap();
             engine.render_frame().unwrap();
             // A subsequent guide change does not redirect an active stroke.
             engine
