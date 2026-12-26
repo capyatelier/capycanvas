@@ -1,4 +1,4 @@
-use crate::brush_pack::set_or_remove;
+use crate::brush_pack::{base_of, set_or_remove};
 use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
 use crate::tool_settings::{StrokeUse, dynamic_for, every_id, is_second_tip_setting, settle_for, value};
@@ -158,7 +158,14 @@ impl Look {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Kept(Arc<(OnceLock<Option<BrushType>>, OnceLock<Look>)>);
+pub(crate) struct Kept(Arc<Known>);
+
+#[derive(Debug, Default)]
+struct Known {
+    other_type: OnceLock<Option<BrushType>>,
+    look: OnceLock<Look>,
+    base: OnceLock<u32>,
+}
 
 impl PartialEq for Kept {
     fn eq(&self, _: &Self) -> bool { true }
@@ -175,6 +182,11 @@ impl OwnBrush {
 
     pub(crate) fn put(&mut self, recipe: &Recipe) { (self.recipe, self.kept) = (Some(recipe.into()), Kept::default()); }
 
+    pub(crate) fn known_base(&self) -> u32 {
+        let Some(recipe) = self.recipe.as_ref().filter(|_| preset(self.base).is_err()) else { return self.base };
+        *self.kept.0.base.get_or_init(|| base_of(recipe))
+    }
+
     pub(crate) fn portable_id(&self, number: u32) -> PortableId {
         self.recipe.as_ref().and_then(SavedRecipe::id).or(self.uid).unwrap_or_else(|| {
             let look = Self { name: String::new(), original: None, meta: None, generation: 0, ..self.clone() };
@@ -185,21 +197,22 @@ impl OwnBrush {
 
     pub(crate) fn other_type(&self) -> Option<BrushType> {
         let Some(saved) = &self.recipe else { return self.brush_type };
-        *self.kept.0.0.get_or_init(|| {
-            brush_type(saved.engine()?).filter(|kind| preset(self.base).is_ok_and(|base| BrushType::of(&defaults(base)) != Some(*kind)))
+        *self.kept.0.other_type.get_or_init(|| {
+            brush_type(saved.engine()?).filter(|kind| preset(self.known_base()).is_ok_and(|base| BrushType::of(&defaults(base)) != Some(*kind)))
         })
     }
 
     pub(crate) fn look(&self, number: u32) -> &Look {
-        self.kept.0.1.get_or_init(|| {
+        self.kept.0.look.get_or_init(|| {
             let recipe = match &self.recipe {
                 Some(saved) => saved.read(&self.name),
                 None => self.converted(number, &BrushFields::default()).ok().map(|old| old.recipe),
             };
             let saved = |recipe: &Recipe| self.recipe.clone().filter(|saved| saved.id().is_some()).unwrap_or_else(|| recipe.into());
             recipe.and_then(|recipe| Look::of(saved(&recipe), &recipe)).unwrap_or_else(|| {
-                let brush = defaults(preset(self.base).unwrap_or(DefaultBrushPreset::Paintbrush));
-                let plain = from_snapshot(&brush, &self.portable_id(number).to_string(), &self.name, recipe_tool(tool(self.base)), &picture_name).recipe;
+                let base = self.known_base();
+                let brush = defaults(preset(base).unwrap_or(DefaultBrushPreset::Paintbrush));
+                let plain = from_snapshot(&brush, &self.portable_id(number).to_string(), &self.name, recipe_tool(tool(base)), &picture_name).recipe;
                 Look { saved: saved(&plain), brush, curves: CurveOverrides::new() }
             })
         })

@@ -541,7 +541,7 @@ impl ResolvedLibrary {
         }
         for (&brush_id, own) in &memory.brushes {
             if brush_id < OWN_BRUSH_FIRST || assigned.contains(&brush_id) { continue; }
-            let Ok(base) = tools::preset(own.base) else { continue };
+            let Ok(base) = tools::preset(own.known_base()) else { continue };
             let home = SetKey::Builtin(tools::group(base as u32));
             let target = own.original.and_then(|o| resolved.brush_set.get(&o).copied()).unwrap_or(home);
             let list = resolved.set_brushes.entry(target).or_default();
@@ -1623,12 +1623,12 @@ impl BrushHistoryPatch {
                 }
                 None => {
                     if let Some(removed) = current.brushes.remove(&id) {
-                        current.record_tombstone(id, removed.base, Some(removed.portable_id(id)));
+                        current.record_tombstone(id, removed.known_base(), Some(removed.portable_id(id)));
                         if redo && let Some(&epoch) = self.deletion_epochs.get(&id) {
                             current.deletion_epochs.insert(id, epoch);
                             current.next_deletion = current.next_deletion.max(epoch);
                         }
-                        removed_brushes.push((id, removed.base));
+                        removed_brushes.push((id, removed.known_base()));
                     }
                     current.clear_brush_overrides(id);
                     current.panel.remove(&id);

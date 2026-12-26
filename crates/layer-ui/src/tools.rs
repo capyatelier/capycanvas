@@ -1983,7 +1983,7 @@ impl ToolMemory {
         for key in unreadable { values.remove(&key); }
     }
     pub(crate) fn drop_unreadable(&mut self) {
-        self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.base).is_ok());
+        self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.known_base()).is_ok());
         let live_brushes = &self.brushes;
         self.deleted.retain(|&id, &mut base| id >= OWN_BRUSH_FIRST && !live_brushes.contains_key(&id) && preset(base).is_ok());
         let deleted = &self.deleted;
@@ -1996,7 +1996,7 @@ impl ToolMemory {
             self.bump_next_brush(max_tomb);
         }
         let known_in = |id: &u32, brushes: &BTreeMap<u32, OwnBrush>| preset(*id).is_ok() || brushes.contains_key(id);
-        self.brush_types.retain(|id, _| known_in(id, &self.brushes) && preset(self.brushes.get(id).map_or(*id, |own| own.base)).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_some()));
+        self.brush_types.retain(|id, _| known_in(id, &self.brushes) && preset(self.brushes.get(id).map_or(*id, OwnBrush::known_base)).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_some()));
         let live_brushes_for_tex = &self.brushes;
         self.textures.retain(|id, texture| known_in(id, live_brushes_for_tex) && texture.is_valid());
         let mut overrides = std::mem::take(&mut self.overrides);
@@ -2127,7 +2127,7 @@ impl ToolMemory {
         Ok(tool(self.base(id)? as u32))
     }
     pub(crate) fn base_id(&self, id: u32) -> u32 {
-        self.brushes.get(&id).map_or(id, |own| own.base)
+        self.brushes.get(&id).map_or(id, OwnBrush::known_base)
     }
     pub(crate) fn base(&self, id: u32) -> Result<DefaultBrushPreset, String> {
         preset(self.base_id(id))
@@ -2280,7 +2280,7 @@ impl ToolMemory {
         }
     }
     pub fn delete(&mut self, id: u32) -> Option<u32> {
-        let base = self.brushes.get(&id)?.base;
+        let base = self.brushes.get(&id)?.known_base();
         self.delete_into(id, base).then_some(base)
     }
     pub(crate) fn clear_brush_overrides(&mut self, id: u32) {
@@ -2297,7 +2297,7 @@ impl ToolMemory {
     pub(crate) fn delete_into(&mut self, id: u32, into: u32) -> bool {
         let source_set = self.set_of(id);
         let Some(own) = self.brushes.remove(&id) else { return false };
-        self.record_tombstone(id, own.base, Some(own.portable_id(id)));
+        self.record_tombstone(id, own.known_base(), Some(own.portable_id(id)));
         self.clear_brush_overrides(id);
         self.panel.remove(&id);
         self.pins.retain(|&entry| entry != id);

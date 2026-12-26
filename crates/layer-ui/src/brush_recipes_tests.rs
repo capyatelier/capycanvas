@@ -287,6 +287,37 @@ fn a_second_color_that_came_with_the_built_in_brush_stays_when_the_brush_takes_i
 }
 
 #[test]
+fn a_brush_with_a_recipe_stays_when_its_base_is_unknown() {
+    let l = Localizer::new(UiLanguage::English);
+    let mut tools = own_brush(DefaultBrushPreset::GrainySumi, json!({}));
+    let recipe = write(&converted(&tools).unwrap().recipe);
+    tools.brushes.insert(OWN, OwnBrush { recipe: Some(serde_json::from_value(json!(recipe)).unwrap()), ..tools.brushes[&OWN].clone() });
+    let backup = |tools: &ToolMemory| tools.capture_brush_pack(&crate::BrushExportTarget::LibraryBackup, &l).unwrap();
+    let pictures: Vec<_> = backup(&tools).pictures().into_keys().collect();
+    assert!(pictures.len() > 1);
+    for version in [1, 2] {
+        let mut stored = serde_json::to_value(&tools).unwrap();
+        stored["brushes"][OWN.to_string()]["base"] = json!(60000);
+        stored["brushes"][OWN.to_string()]["recipe"] = json!(recipe.replacen("\"version\":1", &format!("\"version\":{version}"), 1));
+        stored["overrides"][OWN.to_string()] = json!({"size": 31.0});
+        let mut read: ToolMemory = serde_json::from_value(stored.clone()).unwrap();
+        read.drop_unreadable();
+        assert_eq!(serde_json::to_value(&read).unwrap()["brushes"], stored["brushes"], "{version}");
+        assert_eq!((read.tool_of(OWN), read.brush(OWN).unwrap().diameter), (Some(tool(DefaultBrushPreset::GrainySumi as u32)), 31.0), "{version}");
+        let pack = backup(&read);
+        assert!(pack.brushes.len() == 1 && pack.pictures().into_keys().eq(pictures.iter().cloned()), "{version}");
+        pack.manifest().unwrap();
+        let mut restored = ToolMemory::default();
+        crate::brush_pack::apply_restore_backup(&mut restored, &pack, crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
+        assert_eq!((restored.brushes.len(), restored.brushes[&OWN].recipe.is_some()), (1, true), "{version}");
+        assert!(read.delete(OWN).is_some() && read.deleted.contains_key(&OWN), "{version}");
+    }
+    let mut old: ToolMemory = serde_json::from_value(json!({"brushes": {OWN.to_string(): {"base": 60000, "name": "Own"}}})).unwrap();
+    old.drop_unreadable();
+    assert!(old.brushes.is_empty());
+}
+
+#[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_");
     let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];

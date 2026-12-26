@@ -754,7 +754,7 @@ impl PackManifest {
     }
 }
 
-fn base_of(recipe: &SavedRecipe) -> u32 {
+pub(crate) fn base_of(recipe: &SavedRecipe) -> u32 {
     let (tool, kind) = (recipe.tool(), recipe.engine().and_then(brush_type));
     let of_tool = |preset: &DefaultBrushPreset| tool == Some(recipe_tool(tools::tool(*preset as u32)));
     let of_kind = |preset: &DefaultBrushPreset| BrushType::of(&tools::defaults(*preset)) == kind;
@@ -771,7 +771,7 @@ impl BrushPack {
         if let Some(library) = &mut library {
             for brush in &self.brushes {
                 let known = library.brushes.entry(PortableBrushRef::Own(id(brush)?)).or_default();
-                (known.base, known.meta) = (Some(PortableBrushRef::Builtin(tools::preset(brush.base)?)), brush.meta.clone());
+                (known.base, known.meta) = (tools::preset(brush.base).ok().map(PortableBrushRef::Builtin), brush.meta.clone());
                 known.name = brush.recipe.read("").is_none().then(|| brush.name.clone());
             }
         }
