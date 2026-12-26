@@ -198,7 +198,10 @@ impl Expression {
             Self::Effect { chain, .. } => chain.iter().fold(inputs[0], |support, (handle, _)| {
                 let effect = scene.effect(*handle).unwrap();
                 if effect.program.kind == layer_core::EffectKind::Generator { PixelRect::full(extent).into() }
-                else { crate::effects::pass_input_support(effect, effect.program.passes.len(), support, level).unwrap_or(support) }
+                else {
+                    let support = crate::effects::input_support(effect, support, PixelRect::full(extent).into(), level);
+                    crate::effects::pass_input_support(effect, effect.program.passes.len(), support, level).unwrap_or(support)
+                }
             }),
         })
     }

@@ -123,9 +123,11 @@ fn support_map(scene: SceneView<'_>, level: u32, objects:&mut object_spatial::Sp
         let input = dependencies.iter().fold(content_support(scene, handle,level,objects), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
         let output = if !scene.visible(handle) { DocRect::default() } else if let Some(effect) = scene.effect(handle) {
             if effect.program.kind == layer_core::EffectKind::Generator {
-                let offset = scene.evaluation_offset64();
-                DocRect { min: offset.map(|n| n.floor() as i64), max: std::array::from_fn(|axis| (offset[axis] + f64::from(scene.composition().size[axis])).ceil() as i64) }
-            } else { effects::pass_input_support(effect, effect.program.passes.len(), input, level).unwrap_or(input) }
+                effects::composition_frame(scene)
+            } else {
+                let input = effects::input_support(effect, input, effects::composition_frame(scene), level);
+                effects::pass_input_support(effect, effect.program.passes.len(), input, level).unwrap_or(input)
+            }
         } else { input };
         supports.insert(handle, output);
     }
@@ -143,7 +145,7 @@ pub(super) fn stage_regions(scene: SceneView<'_>, output: DocRect, level: u32, o
         let dependencies = layer_core::composite_input_layers(scene, handle);
         let input = dependencies.iter().fold(content_support(scene, handle,level,&mut objects), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
         let regions = if let Some(effect) = scene.effect(handle).filter(|effect| effect.program.image_boundary()) {
-            effects::document_pass_regions(effect, region, input, level)
+            effects::document_pass_regions(effect, region, effects::input_support(effect, input, effects::composition_frame(scene), level), level)
         } else { vec![region; 2] };
         for dependency in dependencies {
             required.entry(dependency).and_modify(|required| *required = required.union(regions[0])).or_insert(regions[0]);
@@ -665,7 +667,8 @@ impl Scene {
                 }
                 self.jobs.clear();
                 let count = effect.program.passes.len().max(1);
-                let input_support = layer_core::composite_input_layers(scene, handle).iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
+                let content = dependencies.iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
+                let input_support = effects::input_support(effect, content, effects::composition_frame(scene), 0);
                 let regions: Vec<Vec<_>> = output_dirty.regions.iter().map(|&region| effects::document_pass_regions(effect, region.into(), input_support, 0)
                     .into_iter().map(|region| region.in_frame(extent)).collect()).collect();
                 for (index,size) in scratch.iter().copied().enumerate().take(count.saturating_sub(1).min(2)) {
@@ -687,12 +690,10 @@ impl Scene {
                         image
                     };
                     let local = region.window_local(target.plan.bounds);
-                    let dependencies = layer_core::composite_input_layers(scene, handle);
                     let mut front = previous.plan;
-                    front.support = dependencies.iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
-                    front.support = effects::pass_input_support(effect, pass, front.support, 0).unwrap_or(front.support);
+                    front.support = effects::pass_input_support(effect, pass, input_support, 0).unwrap_or(input_support);
                     let mut original = source.plan;
-                    original.support = dependencies.iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
+                    original.support = input_support;
                     let mut data = effects::image_grid(target.plan, front, original);
                     data[..4].copy_from_slice(&[
                         local.min_x() as f32,

@@ -330,8 +330,11 @@ Unit-density sampling keeps the fractional phase separate from integer window
 origins, so rebasing a capture cannot change interpolation weights.
 Generator cells crossing the composition edge use the center of their covered
 frame area. Reduced-grid request padding never expands the finite input support.
-Image-pass sampling clamps only at the declared finite input support. Pointwise
-programs read transparent coverage outside that support. Dependency windows
+Image-pass sampling clamps only at the declared finite input support. For
+programs with filter alpha, that support ends one transparent grid cell outside
+the content on every side inside the composition frame, so a small layer ends
+like the same pixels on a full one and only the frame repeats its edge.
+Pointwise programs read transparent coverage outside the support. Dependency windows
 and output allocations do not become source boundaries; samples beyond a
 temporary texture return transparent coverage. Each pass captures the complete
 upstream support required by its requested output. Original and intermediate

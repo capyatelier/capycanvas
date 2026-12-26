@@ -250,3 +250,53 @@ fn retained_off_frame_source_blurs_into_frame_and_matches_larger_reference() {
     assert!(actual.iter().any(|pixel| pixel[3] > 0.01), "retained marks outside the frame must contribute inside it");
     assert!(crate::test_support::max_error(&actual, &expected) < 3e-5);
 }
+
+#[test]
+fn filters_end_a_small_layer_like_the_same_pixels_on_a_full_layer() {
+    let extent = [256u32, 192];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let gpu = r.snapshot_gpu();
+    let texel = |x: u32, y: u32| [(x * 3 % 256) as u8, (y * 5 % 256) as u8, 90, 255];
+    let layer = |size: [u32; 2], origin: [i64; 2], instance: EffectInstance| {
+        let mut doc = super::native_effects::empty_document(extent, color);
+        let full = size == extent;
+        let [x0, y0] = origin.map(|v| v as u32);
+        let source = layer_core::color::source::rgba8_source(size, |x, y| if !full { texel(x, y) }
+            else if (x0..x0 + 64).contains(&x) && (y0..y0 + 48).contains(&y) { texel(x - x0, y - y0) } else { [0; 4] });
+        let paint = super::native_effects::insert_source(&mut doc, "Picture", source);
+        if !full {
+            let edit = doc.move_layers_edit(&[(paint, origin)]).unwrap();
+            doc.apply(edit).unwrap();
+        }
+        let effect = add_effect(&mut doc, instance);
+        doc.artwork.occurrences.get_mut(effect).unwrap().attachment = Attachment::Effect;
+        set_entries(&mut doc, vec![effect, paint]);
+        doc
+    };
+    let filters: Vec<_> = layer_core::bundled_effect_catalog().filters().iter().map(|filter| filter.program())
+        .filter(|program| program.alpha == layer_core::EffectAlpha::Filter && !program.passes.is_empty()).collect();
+    assert!(filters.iter().any(|program| program.id.as_ref() == "gaussian_blur") && filters.len() > 10);
+    for program in filters {
+        for origin in [[0, 0], [70, 50]] {
+            let [small, full] = [[64, 48], extent].map(|size| layer(size, origin, EffectInstance::new(program.clone())));
+            let captured = [&small, &full].map(|doc| gpu.capture_scene(doc.snapshot(), layer_core::SceneScope::All, Default::default()).unwrap()
+                .read_region([0, 0, extent[0], extent[1]]).unwrap());
+            let shown = [1u32, 4].into_iter().filter(|_| !program.time).map(|side| (side, [&small, &full].map(|doc| {
+                let mut view = crate::tests::test_view();
+                (view.width_px, view.height_px) = (extent[0] / side, extent[1] / side);
+                let scale = 1. / side as f32;
+                view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
+                let mut frame = crate::test_support::packet(doc.scene(), extent);
+                frame.view = view;
+                frame.composite_all = false;
+                crate::test_support::submit_settled(&mut r, frame);
+                crate::scene::scale::tests::display_pixels(&r)
+            })));
+            for (side, [small, full]) in shown.chain([(0, captured)]) {
+                let worst = small.iter().flatten().zip(full.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 0.02, "{} at {origin:?}, 1:{side}: {worst}", program.id);
+            }
+        }
+    }
+}

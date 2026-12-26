@@ -122,6 +122,18 @@ fn expanded(region: DocRect, radius: [u32; 2]) -> DocRect {
         max: std::array::from_fn(|axis| region.max[axis].saturating_add(i64::from(radius[axis]))) }
 }
 
+pub(super) fn composition_frame(scene: SceneView<'_>) -> DocRect {
+    let offset = scene.evaluation_offset64();
+    DocRect { min: offset.map(|n| n.floor() as i64), max: std::array::from_fn(|axis| (offset[axis] + f64::from(scene.composition().size[axis])).ceil() as i64) }
+}
+
+pub(super) fn input_support(effect: EffectView<'_>, content: DocRect, frame: DocRect, level: u32) -> DocRect {
+    if content.is_empty() || effect.program.passes.is_empty() || effect.program.alpha != layer_core::EffectAlpha::Filter { return content; }
+    let clear = 1i64 << level;
+    DocRect { min: std::array::from_fn(|axis| if content.min[axis] > frame.min[axis] { (content.min[axis] - clear).max(frame.min[axis]) } else { content.min[axis] }),
+        max: std::array::from_fn(|axis| if content.max[axis] < frame.max[axis] { (content.max[axis] + clear).min(frame.max[axis]) } else { content.max[axis] }) }
+}
+
 pub(super) fn pass_input_support(effect: EffectView<'_>, pass: usize, input: DocRect, _level: u32) -> Option<DocRect> {
     effect.program.passes.iter().take(pass).try_fold(input, |support, descriptor| Some(expanded(support, pass_expansion(effect, descriptor, 0)?)))
 }

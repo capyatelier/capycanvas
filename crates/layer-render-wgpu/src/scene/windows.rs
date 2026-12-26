@@ -280,7 +280,7 @@ mod tests {
         }}}
     }
     #[test]
-    fn clamped_sparse_windows_preserve_edge_pixels_and_bound_actual_image_storage() {
+    fn sparse_windows_fade_at_the_edge_of_a_small_layer_and_bound_actual_image_storage() {
         fn capture(corner:bool,style:u32,far:bool)->Vec<u8> {
             let extent=[512,257];
             let mut document=clamped_source_document(extent,corner,style);
@@ -290,10 +290,11 @@ mod tests {
                 document=layer_core::Document::from_artwork(document.artwork).unwrap();
             }
             let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
-            let output=PixelRect::new(extent[0]/2,80,extent[0]/2+32,104);
+            let [x,y]=if corner {[extent[0]-81,extent[1]-45]} else {[49,21]};
+            let output=PixelRect::new(x,y,x+32,y+24);
             let mut packet=crate::test_support::packet(document.scene(),extent);
             packet.view.width_px=32;packet.view.height_px=24;
-            packet.view.document_to_surface=[1.,0.,0.,1.,-(output.min_x() as f32),-80.];
+            packet.view.document_to_surface=[1.,0.,0.,1.,-(x as f32),-(y as f32)];
             crate::test_support::submit_settled(&mut r, packet);
             let (shown,target)=create_color_target(&r.device,[32,24],"clamped sparse display oracle");
             crate::test_support::float_presenter(&r).present(&r,&target,packet.view,[1.;4]).unwrap();
@@ -308,16 +309,18 @@ mod tests {
             assert!(planned<=IMAGE_BYTES);
             r.uploads.finish(&encoder);encoder.submit(&r.queue);
             let bytes=crate::layer_tests::page_bytes(&r,&texture);
-            if style==3 {assert!(bytes.iter().all(|byte|*byte==0));}
-            else {assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| f32::from_le_bytes(pixel[8..12].try_into().unwrap())>0.000001 && (f32::from_le_bytes(pixel[12..16].try_into().unwrap())-1.).abs()<2e-5));}
+            if style==3||far {assert!(bytes.iter().all(|byte|*byte==0));}
+            else {assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| (0.01..0.9).contains(&f32::from_le_bytes(pixel[12..16].try_into().unwrap()))));}
             eprintln!("clamped source {extent:?} corner={corner} style={style} far={far} actual={actual} planned={planned}");
             [bytes,shown].concat()
         }
-        for corner in [false,true] {for style in 0..4 {
-            let reference=capture(corner,style,false);
-            let distant=capture(corner,style,true);
-            assert_eq!(distant,reference,"corner={corner} style={style}: far clamped source-edge pixels");
-        }}
+        for corner in [false,true] {
+            let empty=capture(corner,3,false);
+            for style in 0..3 {
+                assert_ne!(capture(corner,style,false),empty,"corner={corner} style={style}: a layer on the canvas");
+                assert_eq!(capture(corner,style,true),empty,"corner={corner} style={style}: a layer far off the canvas");
+            }
+        }
     }
 
     #[test]

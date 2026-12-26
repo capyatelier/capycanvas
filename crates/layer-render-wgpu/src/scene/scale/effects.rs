@@ -74,7 +74,8 @@ impl Evaluator<'_> {
         let plan = self.working_plan();
         let region = self.region;
         let effect_level = plan.level.max(0) as u32;
-        let input_support = input.support(self.packet.scene, self.packet.document_extent, self.input.level.max(0) as u32);
+        let content = input.support(self.packet.scene, self.packet.document_extent, self.input.level.max(0) as u32);
+        let input_support = crate::effects::input_support(effect, content, PixelRect::full(self.packet.document_extent).into(), effect_level);
         let regions = if boundary { crate::effects::document_pass_regions(effect, region, input_support, effect_level).into_iter().map(|region| region.intersect(plan.doc_bounds)).collect() } else { vec![region; 2] };
         self.region = regions[0];
         Ok(Err(Box::new(PendingEffect {

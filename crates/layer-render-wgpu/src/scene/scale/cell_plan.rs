@@ -56,7 +56,7 @@ impl Footprint {
                     let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
                     let reads = if spatial.is_empty() { output.clone() } else {
                         let support = input.support(scene, extent, level.max(0) as u32);
-                        output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, support, grid)[0])).collect()
+                        output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, crate::effects::input_support(*effect, support, crate::pixel_rect::PixelRect::full(extent).into(), grid), grid)[0])).collect()
                     };
                     pending.extend(masks.iter().flatten().rev().map(|mask| (mask.as_ref(), output.clone(), native || captured)));
                     pending.push((input, reads, native || captured));
