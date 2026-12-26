@@ -70,6 +70,45 @@ class BuildNumberTests(unittest.TestCase):
         bad = subprocess.run([sys.executable, str(script), "1.2.0-beta.990"], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_next_beta_counts_existing_tags_and_ignores_peeled_or_other_versions(self):
+        self.assertEqual(build_number.next_beta("1.2.0", ""), 1)
+        beta1 = (
+            "1111111111111111111111111111111111111111\trefs/tags/v1.2.0-beta.1\n"
+            "2222222222222222222222222222222222222222\trefs/tags/v1.2.0-beta.1^{}\n"
+        )
+        self.assertEqual(build_number.next_beta("1.2.0", beta1), 2)
+        numeric_order = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.2.0-beta.9\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v1.2.0-beta.10\n"
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.2.0-beta.10^{}\n"
+        )
+        self.assertEqual(build_number.next_beta("1.2.0", numeric_order), 11)
+        other_versions = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.1.0-beta.50\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v1.2.1-beta.99\n"
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.2.0\n"
+            "dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v1.2.0-beta.2\n"
+        )
+        self.assertEqual(build_number.next_beta("1.2.0", other_versions), 3)
+        at_limit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.2.0-beta.989\n"
+        with self.assertRaisesRegex(ValueError, "No beta slots remain"):
+            build_number.next_beta("1.2.0", at_limit)
+        with self.assertRaisesRegex(ValueError, "base version"):
+            build_number.next_beta("1.2.0-beta.1", "")
+
+    def test_cli_next_beta_reads_piped_stdin(self):
+        script = Path(build_number.__file__)
+        refs = (
+            "1111111111111111111111111111111111111111\trefs/tags/v1.2.0-beta.1\n"
+            "2222222222222222222222222222222222222222\trefs/tags/v1.2.0-beta.1^{}\n"
+        )
+        ok = subprocess.run([sys.executable, str(script), "next-beta", "1.2.0"], input=refs, capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "2")
+        overflow = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.2.0-beta.989\n"
+        bad = subprocess.run([sys.executable, str(script), "next-beta", "1.2.0"], input=overflow, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

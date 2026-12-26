@@ -101,24 +101,7 @@ jobs:
             echo "::error::Target commit $sha must be on main or on the $branch release branch."
             exit 1
           fi
-          next_n=$(git ls-remote --tags origin "refs/tags/v$version-beta.*" | python3 - "$version" <<'PY'
-          import re, sys
-          version = re.escape(sys.argv[1])
-          pattern = re.compile(rf"refs/tags/v{version}-beta\.([1-9]\d*)$")
-          highest = 0
-          for line in sys.stdin:
-              parts = line.strip().split()
-              if len(parts) < 2 or parts[1].endswith("^{}"):
-                  continue
-              match = pattern.fullmatch(parts[1])
-              if match:
-                  highest = max(highest, int(match[1]))
-          next_n = highest + 1
-          if next_n > 989:
-              sys.exit(f"No beta slots remain for {sys.argv[1]} (next would be {next_n})")
-          print(next_n)
-          PY
-          )
+          next_n=$(git ls-remote --tags origin "refs/tags/v$version-beta.*" | python3 tools/build/build_number.py next-beta "$version")
           label="$version-beta.$next_n"
           tag="v$label"
           python3 tools/build/build_number.py "$label" > /dev/null

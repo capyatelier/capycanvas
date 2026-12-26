@@ -145,8 +145,8 @@ test("Push beta validates before tagging, serializes tag creation, and dispatche
   const tagIndex = push.indexOf("- name: Create and push annotated beta tag");
   const dispatchIndex = push.indexOf("- name: Dispatch release workflow");
   assert.ok(prepareIndex >= 0 && prepareIndex < tagIndex && tagIndex < dispatchIndex);
-  assert.match(push, /git ls-remote --tags origin "refs\/tags\/v\$version-beta\.\*"/);
-  assert.match(push, /endswith\("\^\{\}"\)/);
+  assert.match(push, /git ls-remote --tags origin "refs\/tags\/v\$version-beta\.\*" \| python3 tools\/build\/build_number\.py next-beta "\$version"/);
+  assert.doesNotMatch(push, /git ls-remote.*<<['"]?PY/);
   assert.match(push, /gh workflow run release\.yml --ref "\$TAG" -f publish=true -f platforms="\$PLATFORMS"/);
 });
 

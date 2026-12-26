@@ -47,11 +47,34 @@ def build_number(label: str) -> int:
     return version.major * 10_000_000 + version.minor * 100_000 + version.patch * 1_000 + slot
 
 
+def next_beta(version: str, ls_remote_text: str) -> int:
+    parsed = parse(version)
+    if parsed.beta is not None:
+        raise ValueError(f"Expected a base version without a beta suffix: {version}")
+    pattern = re.compile(rf"refs/tags/v{re.escape(parsed.base)}-beta\.([1-9]\d*)$")
+    highest = 0
+    for line in ls_remote_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2 or parts[1].endswith("^{}"):
+            continue
+        match = pattern.fullmatch(parts[1])
+        if match:
+            highest = max(highest, int(match[1]))
+    candidate = highest + 1
+    if candidate > MAX_BETA:
+        raise ValueError(f"No beta slots remain for {parsed.base} (next would be {candidate})")
+    return candidate
+
+
 def main() -> None:
-    if len(sys.argv) != 2:
-        sys.exit(f"Usage: {Path(sys.argv[0]).name} VERSION_LABEL")
+    args = sys.argv[1:]
     try:
-        print(build_number(sys.argv[1]))
+        if len(args) == 1:
+            print(build_number(args[0]))
+        elif len(args) == 2 and args[0] == "next-beta":
+            print(next_beta(args[1], sys.stdin.read()))
+        else:
+            sys.exit(f"Usage: {Path(sys.argv[0]).name} VERSION_LABEL | next-beta VERSION")
     except ValueError as error:
         sys.exit(str(error))
 
