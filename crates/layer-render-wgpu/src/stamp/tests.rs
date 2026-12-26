@@ -1395,6 +1395,7 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
 mod ordered_preview;
 mod wet_edge;
 mod wet_merge;
+mod pull;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
