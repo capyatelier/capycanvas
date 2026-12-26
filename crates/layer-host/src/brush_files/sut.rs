@@ -97,8 +97,6 @@ impl Effector {
         dynamic.drives(self.drivers.into()).then(|| self.floors[dynamic as usize].clamp(0, 100) as f32 / 100.0)
     }
 
-    fn random_floor(&self) -> Option<i32> { self.floor(Dynamic::Random).map(|_| self.floors[Dynamic::Random as usize]) }
-
     fn random_floor_alone(&self) -> Option<i32> { (self.drivers == Dynamic::Random.bit()).then_some(self.floors[Dynamic::Random as usize]) }
 }
 
@@ -606,8 +604,9 @@ fn apply_effector(
     }
     if let Some(r) = eff.floor(Dynamic::Random) {
         let amt = (1.0 - r).clamp(0.0, 1.0);
-        if base == "size" { settings.insert("size_jitter".into(), amt); }
-        else { settings.insert(format!("{base}@random"), amt); }
+        if base != "size" || amt > 0.0 {
+            settings.insert(format!("{base}@random"), amt);
+        }
     }
 }
 
@@ -903,13 +902,6 @@ pub fn read_sut(
         {
             settings.insert("taper".into(), TaperMode::Off as u8 as f32);
         }
-        if num("brushusespray") == Some(0.0)
-            && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
-            && let Some(least) = effector("brushsizeeffector").and_then(|e| e.random_floor()).filter(|least| (0..100).contains(least))
-        {
-            settings.remove("size_jitter");
-            settings.insert("size@random".into(), 1.0 - least as f32 / 100.0);
-        }
         let random_floor = |column: &str, off_means_full: bool, allowed: std::ops::RangeInclusive<i32>| {
             effector(column).and_then(|e| match e.random_floor_alone() {
                 Some(least) if allowed.contains(&least) => Some(f64::from(least)),
@@ -933,6 +925,7 @@ pub fn read_sut(
             })
             .flatten();
         if let Some([size, jitter, spacing, across, swing]) = separate_particles {
+            settings.remove("size@random");
             settings.insert("size".into(), size);
             settings.insert("size_jitter".into(), jitter);
             settings.insert("spacing".into(), spacing);
@@ -1186,7 +1179,7 @@ mod tests {
         let both = Effector::read(&effector_bytes(drivers, [20, 150, 0, -100], &pressure, &tilt)).unwrap();
         assert_eq!(both.curves, [Some(vec![(0.0, 0.1), (0.5, 0.5), (1.0, 0.2)]), Some(vec![(0.0, 1.0), (1.0, 0.0)])]);
         assert_eq!([Dynamic::Pressure, Dynamic::Tilt, Dynamic::Random].map(|d| both.floor(d)), [Some(0.2), None, Some(0.0)]);
-        assert_eq!((both.random_floor(), both.random_floor_alone()), (Some(-100), None));
+        assert_eq!(both.random_floor_alone(), None);
 
         let after_broken = Effector::read(&effector_bytes(Dynamic::Random.bit(), [0; 4], &broken, &tilt)).unwrap();
         assert_eq!((after_broken.random_floor_alone(), after_broken.curves), (Some(0), [None, None]));

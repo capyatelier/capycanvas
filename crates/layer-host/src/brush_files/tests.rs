@@ -2142,28 +2142,33 @@ fn procreate_brushes_without_taper_stay_untapered() {
 #[test]
 fn clip_studio_random_size_stays_under_the_chosen_size() {
     let db = test_database(&[
-        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Limited", "Pressed", "Spray", "Tapered"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Limited", "Pressed", "Spray", "Tapered", "Pressed tapered"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
         (
             "Variant",
             "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB, BrushUseSpray INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL)",
-            [(1, 0x80, 0, 0), (2, 0x90, 0, 0), (3, 0x80, 1, 0), (4, 0x80, 0, 1)].into_iter().map(|(id, on, spray, ends)| vec![
+            [(1, 0x80, 0, 0), (2, 0x90, 0, 0), (3, 0x80, 1, 0), (4, 0x80, 0, 1), (5, 0x90, 0, 1)].into_iter().map(|(id, on, spray, ends)| vec![
                 SqlValue::Int(id), SqlValue::Real(100.0), SqlValue::Blob(make_effector(on, [50, 0, 0, 60], &[])), SqlValue::Int(spray), SqlValue::Int(ends), SqlValue::Int(ends), SqlValue::Real(20.0),
             ]).collect(),
         ),
     ]);
     let read = read_sut(&db, "random.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let brush = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-    let range = |name: &str| {
-        let brush = brush(name);
-        let snap = brush.to_snapshot().unwrap();
+    let range_of = |snap: &layer_core::BrushSnapshot| {
         let (low, high) = snap.target_range(layer_core::BrushTarget::Diameter);
         ((low * 10.0).round() / 10.0, (high * 10.0).round() / 10.0, snap.shape.size_jitter)
     };
-    assert_eq!(range("Limited"), (60.0, 100.0, 0.0));
-    assert_eq!(range("Pressed"), (30.0, 100.0, 0.0));
-    for kept in ["Spray", "Tapered"] {
-        assert!((brush(kept).settings["size_jitter"] - 0.4).abs() < 1e-6 && !brush(kept).settings.contains_key("size@random"), "{kept}");
-    }
+    let snap = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap().to_snapshot().unwrap();
+    assert_eq!(range_of(&snap("Limited")), (60.0, 100.0, 0.0));
+    assert_eq!(range_of(&snap("Pressed")), (30.0, 100.0, 0.0));
+    assert_eq!(range_of(&snap("Spray")), (60.0, 100.0, 0.0));
+    assert_eq!(range_of(&snap("Tapered")), (60.0, 100.0, 0.0));
+    let pressed_tapered = snap("Pressed tapered");
+    assert_eq!(range_of(&pressed_tapered), (30.0, 100.0, 0.0));
+    assert_eq!(pressed_tapered.taper.mode, TaperMode::Fixed);
+    assert!(layer_engine::can_taper(&pressed_tapered));
+    let packed = read.imported.pack.brushes.iter().find(|b| b.name == "Pressed tapered").unwrap().painted().unwrap();
+    assert_eq!(range_of(&packed), (30.0, 100.0, 0.0));
+    assert_eq!(packed.taper.mode, TaperMode::Fixed);
+    assert!(layer_engine::can_taper(&packed));
 }
 
 mod procreate_color;
@@ -2483,6 +2488,7 @@ fn clip_studio_spray_particles_keep_their_own_size_inside_the_spray_width() {
             .map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
     };
     assert_eq!(spray("Split"), [Some(30.0), Some(0.333), Some(0.333), Some(1.5), Some(0.25), None]);
+    assert!(!read.manifest.brushes.iter().find(|b| b.name == "Split").unwrap().settings.contains_key("size@random"));
     assert_eq!(spray("Stale"), [Some(30.0), Some(0.333), Some(0.333), Some(2.0), None, None]);
     assert_eq!(spray("Edge"), [Some(30.0), Some(0.333), Some(0.333), Some(10.5), Some(1.0), None]);
     assert_eq!(spray("Past")[0], Some(40.0));
