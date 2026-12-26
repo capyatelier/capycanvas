@@ -820,6 +820,21 @@ mod tests {
     }
 
     #[test]
+    fn acrylic_round_tips_are_round_without_a_long_point() {
+        for asset in [ACRYLIC_ROUND_R3V1_01_TIP_ASSET, ACRYLIC_ROUND_R3V1_02_TIP_ASSET, ACRYLIC_ROUND_R3V1_03_TIP_ASSET, ACRYLIC_ROUND_R3V1_04_TIP_ASSET] {
+            let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in tip pixels");
+            let span = |side: u32, painted: &dyn Fn(u32) -> bool| {
+                let marks = (0..side).filter(|&i| painted(i)).collect::<Vec<_>>();
+                (marks[marks.len() - 1] - marks[0] + 1) as f32
+            };
+            let at = |x: u32, y: u32| pixels[(y * w + x) as usize] > 0;
+            let width = span(w, &|x| (0..h).any(|y| at(x, y)));
+            let length = span(h, &|y| (0..w).any(|x| at(x, y)));
+            assert!(length < 1.3 * width, "{asset} is {width} by {length}");
+        }
+    }
+
+    #[test]
     fn builtin_stroke_textures_decode_as_distinct_gray_masks() {
         let mut hashes = std::collections::BTreeSet::new();
         for asset in builtin_stroke_textures() {
