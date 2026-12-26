@@ -251,6 +251,7 @@ struct ContactSettings {
     tilt: crate::TiltCurve,
     instant_feedback: InstantFeedbackConfig,
     ruler_snapping: Option<f32>,
+    active_guide: layer_core::ActiveGuide,
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
     display_scale: f32,
     finger_pressure_enabled: bool,
@@ -431,7 +432,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             settings: ContactSettings {
                 brush: BrushSnapshot::default(), tool: StrokeTool::Brush, retouch: None,
                 clone_source: CloneSource::default(), clone_generation: 0, paint_color: None,
-                pressure: PressureCurve::default(), tilt: crate::TiltCurve::default(), instant_feedback: InstantFeedbackConfig::default(), ruler_snapping: Some(12.), live_contact: None,
+                pressure: PressureCurve::default(), tilt: crate::TiltCurve::default(), instant_feedback: InstantFeedbackConfig::default(), ruler_snapping: Some(12.), active_guide: layer_core::ActiveGuide::Auto, live_contact: None,
                 display_scale: 1.0, finger_pressure_enabled: false,
             },
             used_colors: Vec::new(),
@@ -1288,7 +1289,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let ruler = self.active_stroke.as_ref().map_or_else(
             || {
                 self.settings.ruler_snapping.and_then(|reach| {
-                    layer_core::choose_ruler(self.document().working_rulers(), point.position, reach, None)
+                    layer_core::choose_ruler(self.document().working_rulers_for(self.settings.active_guide), point.position, reach, None)
                 })
             },
             |active| active.ruler,
@@ -2474,6 +2475,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// A stroke's selected guide remains fixed until that stroke ends.
     pub fn set_ruler_snapping(&mut self, reach: Option<f32>) {
         self.settings.ruler_snapping = reach.filter(|r| r.is_finite() && *r >= 0.);
+    }
+    pub fn set_active_guide(&mut self, guide: layer_core::ActiveGuide) {
+        self.settings.active_guide = guide;
     }
     pub fn set_ruler_override(&mut self, down_sequence: u64, constraint: layer_core::RulerConstraint) {
         self.ruler_overrides.retain(|(seq, _)| *seq != down_sequence);
@@ -4522,7 +4526,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
             self.take_ruler_override(event.sequence).or_else(|| {
-                self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach, None))
+                self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers_for(self.settings.active_guide), point, reach, None))
             })
         } else { active };
         let Some(snap) = &mut ruler else { return (None, None); };

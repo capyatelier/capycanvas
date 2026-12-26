@@ -310,7 +310,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let offset = document.scene().occurrence_offset64(layer);
                 let ruler = override_ruler.or_else(|| {
                     (self.rulers.visible && self.rulers.snapping)
-                        .then(|| layer_core::choose_ruler(document.working_rulers(), raw, self.ruler_reach(), None))
+                        .then(|| layer_core::choose_ruler(document.working_rulers_for(self.active_guide()), raw, self.ruler_reach(), None))
                         .flatten()
                 });
                 let p = ruler.map_or(raw, |r| r.project(raw));

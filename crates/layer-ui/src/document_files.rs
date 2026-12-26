@@ -507,7 +507,7 @@ pub(super) struct DocumentFiles {
     pub(super) import_report: crate::import_report::ImportReportState,
 }
 impl DocumentFiles {
-    pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera,[guides_hidden,guides_unsnapped]:[bool;2])->super::session_recovery::SessionDocumentState {
+    pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera,[guides_hidden,guides_unsnapped]:[bool;2],active_guide:Option<super::session_recovery::SavedGuideChoice>)->super::session_recovery::SessionDocumentState {
         let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,pending_import_source,pending_import_mark_seen,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,drawing:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         let is_pending = matches!(origin, DocumentOrigin::GalleryPending);
@@ -517,7 +517,7 @@ impl DocumentFiles {
             pending_import:*pending_import && is_pending,
             pending_import_source:origin.is_gallery().then(||pending_import_source.clone()).flatten(),
             pending_import_mark_seen:*pending_import_mark_seen && is_pending,
-            guides_hidden,guides_unsnapped}
+            guides_hidden,guides_unsnapped,active_guide}
     }
 }
 
@@ -1690,6 +1690,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.drawing_switch_pending = false;
         *self.asset_writer.lock().unwrap() = Default::default();
         self.engine.replace_document_idle(document);
+        self.rulers.choice = Default::default();
+        self.rulers.selected = None;
+        self.rulers.recent_symmetry = None;
         let next_epoch = self.state.document_file.epoch.wrapping_add(1);
         self.files = DocumentFiles::default();
         self.files.startup = true;

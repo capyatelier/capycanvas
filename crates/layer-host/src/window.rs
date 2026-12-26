@@ -217,7 +217,7 @@ struct CloseDocumentFence {
 impl CloseDocumentFence {
     fn capture(session: &UiSession<Renderer>) -> Self {
         let document = session.engine().document();
-        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,last_export,saved_rasters:_,gallery:_,pending_import:_,pending_import_source:_,pending_import_mark_seen:_,guides_hidden:_,guides_unsnapped:_} = session.session_stamp().state;
+        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,last_export,saved_rasters:_,gallery:_,pending_import:_,pending_import_source:_,pending_import_mark_seen:_,guides_hidden:_,guides_unsnapped:_,active_guide:_} = session.session_stamp().state;
         Self {owner:document.owner,artwork:document.artwork.id,epoch:session.state().document_file.epoch,
             revision:document.revision,working:document.working.generation,checkpoint:session.engine().checkpoint(),
             saved_checkpoint,unpublished,location,unsaved_name,recovered,destination,last_export}
@@ -2352,6 +2352,29 @@ mod tests {
         assert_eq!(host.session.state().document_file.epoch, epoch);
         resume(&mut window, &mut host, &mut activation);
         assert_eq!(host.localization_generation(), 3);
+        finish(host, window);
+    }
+
+    #[test]
+    fn choosing_a_guide_does_not_change_close_document_fence() {
+        let mut host = host();
+        let window = Window::default();
+        host.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective },
+            },
+        }).unwrap();
+        invoke(&mut host, CommandId::NewPerspectiveRuler);
+        settle(&mut host);
+        let rulers: Vec<_> = host.session.engine().document().rulers().map(|r| r.id).collect();
+        assert_eq!(rulers.len(), 2);
+        let before = CloseDocumentFence::capture(&host.session);
+        host.dispatch(UiAction::Ruler { action: layer_ui::RulerAction::Select { guide: rulers[0] } }).unwrap();
+        assert_eq!(
+            host.session.session_stamp().state.active_guide,
+            Some(layer_ui::SavedGuideChoice::Guide(rulers[0])),
+        );
+        assert!(CloseDocumentFence::capture(&host.session) == before);
         finish(host, window);
     }
 }

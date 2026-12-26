@@ -95,7 +95,7 @@ pub mod recovery;
 pub use session::layer_gestures::LayerGesture;
 pub use session::session_recovery;
 pub use session::session_destination::{DestinationExpectation,FingerprintWriter};
-pub use session_recovery::{SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionRecovery,RecoveryStep,RestoreChoice,RestoreCause,RestoreTicket,DestinationFingerprint,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
+pub use session_recovery::{SavedGuideChoice,SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionRecovery,RecoveryStep,RestoreChoice,RestoreCause,RestoreTicket,DestinationFingerprint,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
 mod workspace_update;
 pub use workspace_update::*;
 mod eyedropper;

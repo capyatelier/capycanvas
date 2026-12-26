@@ -244,7 +244,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
             let constraint = (self.rulers.visible && self.rulers.snapping).then(|| {
                 let origin = self.state.camera.input_transform().map(event.surface_position);
-                layer_core::choose_ruler(self.engine.document().working_rulers(), origin, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit())))
+                layer_core::choose_ruler(self.engine.document().working_rulers_for(self.active_guide()), origin, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit())))
             }).flatten().filter(|snap| snap.has_choices() || snap.has_grid_snap());
             let accepted = match target {
                 RechooseTarget::Paint => self.engine.stroke_refusal(&event).is_none(),

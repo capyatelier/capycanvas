@@ -30,7 +30,15 @@ fn is_false(v: &bool) -> bool { !*v }
 #[serde(rename_all = "snake_case")]
 pub enum RulerKind { #[default] Straight, Parallel, Radial, Symmetry, Perspective, Ellipse }
 impl RulerKind {
-    pub fn exclusive(self) -> bool { matches!(self, Self::Symmetry | Self::Perspective) }
+    pub fn exclusive(self) -> bool { self == Self::Symmetry }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveGuide {
+    #[default]
+    Auto,
+    None,
+    Guide(crate::authored::PortableId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2098,6 +2106,15 @@ impl RulerGeometry {
     pub fn ellipse_rings(self) -> bool {
         matches!(self, Self::Ellipse { rings: true, .. })
     }
+    pub fn is_page_wide(self) -> bool {
+        matches!(
+            self,
+            Self::Parallel { .. }
+                | Self::Radial { .. }
+                | Self::Perspective(_)
+                | Self::Ellipse { rings: true, .. }
+        )
+    }
     pub fn ellipse_wall_center(self) -> Option<Point> {
         let Self::Ellipse { wall_center, .. } = self else { return None };
         wall_center
@@ -2464,18 +2481,40 @@ where
     I::IntoIter: DoubleEndedIterator,
 {
     if !point.x.is_finite() || !point.y.is_finite() || !reach.is_finite() || reach < 0. { return None; }
-    rulers.into_iter().rev().filter_map(|r| {
+    let mut local: Option<(f32, RulerConstraint)> = None;
+    let mut wide: Option<RulerConstraint> = None;
+    let mut saw_wide = false;
+    for r in rulers.into_iter().rev() {
         let r = r.borrow();
         let (a, b) = r.geometry.handles();
         let delta = sub(point, a);
-        let (distance, constraint) = match r.geometry {
+        match r.geometry {
             RulerGeometry::Straight { .. } => {
                 let distance = r.geometry.distance(point);
-                if distance > reach { return None; }
-                (distance, RulerConstraint::single(a, unit(sub(b?, a))))
+                if distance <= reach
+                    && local.is_none_or(|(best, _)| distance < best)
+                    && let Some(b) = b
+                {
+                    local = Some((distance, RulerConstraint::single(a, unit(sub(b, a)))));
+                }
             }
-            RulerGeometry::Parallel { .. } => (reach + delta.x.hypot(delta.y), RulerConstraint::single(point, unit(sub(b?, a)))),
-            RulerGeometry::Radial { .. } => {
+            RulerGeometry::Ellipse { center, axis_a, axis_b, rings: false, .. } => {
+                let curve = GuideCurve::Ellipse { center, axis_a, axis_b };
+                let t = curve.follow(None, point);
+                let on = curve.at(t);
+                let distance = on.distance(point);
+                if distance <= reach && local.is_none_or(|(best, _)| distance < best) {
+                    local = Some((distance, RulerConstraint::curved(on, curve, Some(t))));
+                }
+            }
+            RulerGeometry::Parallel { .. } if !saw_wide => {
+                saw_wide = true;
+                if let Some(b) = b {
+                    wide = Some(RulerConstraint::single(point, unit(sub(b, a))));
+                }
+            }
+            RulerGeometry::Radial { .. } if !saw_wide => {
+                saw_wide = true;
                 let dist = delta.x.hypot(delta.y);
                 let constraint = if dist <= reach * (PERSPECTIVE_CHOOSE_PX / 12.) || unit(delta).is_none() {
                     RulerConstraint {
@@ -2487,34 +2526,33 @@ where
                 } else {
                     RulerConstraint::single(a, unit(delta))
                 };
-                (reach + dist, constraint)
+                wide = Some(constraint);
             }
-            RulerGeometry::Symmetry { .. } => return None,
-            RulerGeometry::Perspective(guide) => {
-                let c = guide.constraint(point, grid, reach)?;
-                let d = if c.is_perspective() { reach + point.distance(guide.origin()) }
-                    else if let Some(dir) = c.direction { cross(sub(point, c.origin), dir).abs() }
-                    else { point.distance(c.origin) };
-                (d, c)
-            }
-            RulerGeometry::Ellipse { center, axis_a, axis_b, rings, wall_center } => {
-                if rings {
-                    let curve = r.geometry.ellipse_ring_curve(point, reach / 12.)?;
-                    let t = curve.follow(None, point);
-                    let on = curve.at(t);
-                    (reach + point.distance(wall_center.unwrap_or(center)), RulerConstraint::curved(on, curve, Some(t)))
-                } else {
-                    let curve = GuideCurve::Ellipse { center, axis_a, axis_b };
-                    let t = curve.follow(None, point);
-                    let on = curve.at(t);
-                    let distance = on.distance(point);
-                    if distance > reach { return None; }
-                    (distance, RulerConstraint::curved(on, curve, Some(t)))
+            RulerGeometry::Perspective(guide) if !saw_wide => {
+                saw_wide = true;
+                if let Some(c) = guide.constraint(point, grid, reach) {
+                    if !c.is_perspective() {
+                        let d = if let Some(dir) = c.direction { cross(sub(point, c.origin), dir).abs() }
+                            else { point.distance(c.origin) };
+                        if local.is_none_or(|(best, _)| d < best) {
+                            local = Some((d, c));
+                        }
+                    } else {
+                        wide = Some(c);
+                    }
                 }
             }
-        };
-        Some((distance, constraint))
-    }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, snap)| snap)
+            RulerGeometry::Ellipse { rings: true, .. } if !saw_wide => {
+                saw_wide = true;
+                if let Some(curve) = r.geometry.ellipse_ring_curve(point, reach / 12.) {
+                    let t = curve.follow(None, point);
+                    wide = Some(RulerConstraint::curved(curve.at(t), curve, Some(t)));
+                }
+            }
+            _ => {}
+        }
+    }
+    local.map(|(_, c)| c).or(wide)
 }
 
 pub(crate) fn validate_rulers<'a>(rulers: impl IntoIterator<Item = &'a Ruler>) -> Result<(), DocumentError> {
@@ -2539,9 +2577,33 @@ impl crate::Document {
     fn active_layer_rulers(&self) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
         self.rulers().filter(|r| !r.paused && self.ruler_reaches_active_layer(r))
     }
+    pub fn default_page_guide(&self) -> Option<Ruler> {
+        self.active_layer_rulers()
+            .rev()
+            .filter(|r| r.geometry.is_page_wide())
+            .min_by_key(|r| self.ruler_distance(r, self.working.occurrence))
+    }
+    pub fn page_guide(&self, active: ActiveGuide) -> Option<Ruler> {
+        match active {
+            ActiveGuide::None => None,
+            ActiveGuide::Guide(id) => self
+                .active_layer_rulers()
+                .find(|r| r.id == id && r.geometry.is_page_wide())
+                .or_else(|| self.default_page_guide()),
+            ActiveGuide::Auto => self.default_page_guide(),
+        }
+    }
+    pub fn working_rulers_for(&self, active: ActiveGuide) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
+        let enabled = active != ActiveGuide::None;
+        let page = self.page_guide(active).map(|r| r.id);
+        self.active_layer_rulers().filter(move |r| {
+            enabled
+                && r.geometry.kind() != RulerKind::Symmetry
+                && (!r.geometry.is_page_wide() || Some(r.id) == page)
+        })
+    }
     pub fn working_rulers(&self) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
-        let perspective = self.leading_guide(RulerKind::Perspective).map(|r| r.id);
-        self.active_layer_rulers().filter(move |r| r.geometry.kind() != RulerKind::Perspective || Some(r.id) == perspective)
+        self.working_rulers_for(ActiveGuide::Auto)
     }
     pub fn ruler_reaches_active_layer(&self, ruler: &Ruler) -> bool {
         self.ruler_reaches(ruler, self.working.occurrence)
@@ -2573,11 +2635,9 @@ impl crate::Document {
         let moves = |layer| self.artwork.occurrences.resolve(layer).is_some_and(|owner| from.contains(&owner));
         let mut after: Vec<_> = before.iter().map(|r| Ruler { layer: r.layer.map(|layer| if moves(layer) { to } else { layer }), ..*r }).collect();
         let target = self.artwork.occurrences.resolve(to);
-        for kind in [RulerKind::Symmetry, RulerKind::Perspective] {
-            let working = |r: &Ruler| !r.paused && r.geometry.kind() == kind && (r.layer == Some(to) || self.ruler_reaches(r, target));
-            let kept = self.leading_guide(kind).filter(|lead| after.iter().any(|r| r.id == lead.id && working(r))).or_else(|| after.iter().copied().find(working));
-            for ruler in after.iter_mut().filter(|r| working(r) && Some(r.id) != kept.map(|k| k.id)) { ruler.paused = true; }
-        }
+        let working = |r: &Ruler| !r.paused && r.geometry.kind() == RulerKind::Symmetry && (r.layer == Some(to) || self.ruler_reaches(r, target));
+        let kept = self.leading_guide(RulerKind::Symmetry).filter(|lead| after.iter().any(|r| r.id == lead.id && working(r))).or_else(|| after.iter().copied().find(working));
+        for ruler in after.iter_mut().filter(|r| working(r) && Some(r.id) != kept.map(|k| k.id)) { ruler.paused = true; }
         (after != before).then(|| self.ruler_edit(after).ok()).flatten()
     }
     pub fn ruler_edit(&self, rulers: Vec<Ruler>) -> Result<crate::Edit, DocumentError> {
@@ -2941,7 +3001,49 @@ mod tests {
         let move_edit = editor.document().rulers_moved_to_layer(&[first_layer, second_layer].into(), first_id).unwrap();
         editor.perform(move_edit).unwrap();
         let unpaused: Vec<_> = editor.document().rulers().filter(|r| !r.paused).map(|r| r.id).collect();
-        assert_eq!(unpaused, vec![identity(3)]);
+        assert_eq!(unpaused, vec![identity(1), identity(2), identity(3)]);
+        let mut merged_doc = editor.document().clone();
+        merged_doc.working.occurrence = Some(first_layer);
+        assert_eq!(merged_doc.working_rulers().map(|r| r.id).collect::<Vec<_>>(), vec![identity(3)]);
+    }
+    #[test]
+    fn page_wide_guides_use_last_chosen_and_local_guides_win_within_reach() {
+        let mut doc = Document::new(PortableId::random(), 800, 600, crate::DocumentNames { paint: "A".into(), paper: "Paper".into() });
+        let p_horiz = Ruler::new(identity(1), RulerGeometry::Parallel { start: p(200., 200.), end: p(250., 200.) });
+        let p_vert = Ruler::new(identity(2), RulerGeometry::Parallel { start: p(700., 500.), end: p(700., 550.) });
+        let radial = Ruler::new(identity(3), RulerGeometry::Radial { center: p(100., 100.) });
+        let ring = Ruler::new(identity(4), RulerGeometry::Ellipse { center: p(400., 300.), axis_a: p(80., 0.), axis_b: p(0., 50.), rings: true, wall_center: None });
+        let straight = Ruler::new(identity(5), RulerGeometry::Straight { start: p(0., 350.), end: p(800., 350.) });
+        let oval = Ruler::new(identity(6), RulerGeometry::Ellipse { center: p(400., 120.), axis_a: p(60., 0.), axis_b: p(0., 40.), rings: false, wall_center: None });
+        let mirror = Ruler::new(identity(7), RulerGeometry::from_drag(RulerKind::Symmetry, p(400., 300.), p(400., 100.)));
+        assert!(p_horiz.geometry.is_page_wide() && radial.geometry.is_page_wide() && ring.geometry.is_page_wide());
+        assert!(!straight.geometry.is_page_wide() && !oval.geometry.is_page_wide() && !mirror.geometry.is_page_wide());
+
+        let mut editor = Editor::new(doc);
+        editor.perform(editor.document().ruler_edit(vec![p_horiz, p_vert, straight, oval, mirror]).unwrap()).unwrap();
+        doc = editor.document().clone();
+
+        assert_eq!(doc.page_guide(ActiveGuide::Auto).map(|r| r.id), Some(identity(2)));
+        assert_eq!(doc.working_rulers().map(|r| r.id).collect::<Vec<_>>(), vec![identity(2), identity(5), identity(6)]);
+        let near_first_origin = p(205., 205.);
+        let snap_auto = choose_ruler(doc.working_rulers(), near_first_origin, 12., None).unwrap();
+        near(snap_auto.direction.unwrap(), p(0., 1.));
+
+        let snap_chosen = choose_ruler(doc.working_rulers_for(ActiveGuide::Guide(identity(1))), near_first_origin, 12., None).unwrap();
+        near(snap_chosen.direction.unwrap(), p(1., 0.));
+
+        let snap_local_straight = choose_ruler(doc.working_rulers_for(ActiveGuide::Guide(identity(2))), p(300., 355.), 12., None).unwrap();
+        near(snap_local_straight.direction.unwrap(), p(1., 0.));
+        let snap_local_oval = choose_ruler(doc.working_rulers_for(ActiveGuide::Guide(identity(2))), p(400., 164.), 12., None).unwrap();
+        assert!(snap_local_oval.is_curved());
+
+        assert!(doc.working_rulers_for(ActiveGuide::None).next().is_none());
+        assert!(choose_ruler(doc.working_rulers_for(ActiveGuide::None), p(300., 355.), 12., None).is_none());
+        assert!(doc.symmetry().is_some());
+
+        assert!(choose_ruler([p_horiz, ring], p(400., 300.), 12., None).is_none());
+        let chosen_wide = choose_ruler([p_horiz, p_vert], near_first_origin, 12., None).unwrap();
+        near(chosen_wide.direction.unwrap(), p(0., 1.));
     }
     #[test]
     fn perspective_point_and_horizon_drags_share_limits_and_catches() {

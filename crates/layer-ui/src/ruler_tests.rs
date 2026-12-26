@@ -662,7 +662,7 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         (RulerKind::Ellipse, vec!["1:1", "Rings"], vec!["Pause guide", "Center on page", "Show guides"]),
     ] {
         pick_ruler(&mut s, kind);
-        if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
+        if !matches!(kind, RulerKind::Symmetry | RulerKind::Perspective) { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
         let bar = s.state.canvas_bar.clone().unwrap();
         let labels: Vec<_> = bar.items.iter().map(|i| i.label.as_ref()).filter(|l| !l.is_empty()).collect();
         assert_eq!(labels, own, "{kind:?}");
@@ -696,7 +696,7 @@ fn delete_never_lands_where_snap_was() {
         let idle_layout = measured_bar_layout_in(&mut s, CanvasBarSlot::Settings, measure(&idle, 40.)).unwrap();
         for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective, RulerKind::Ellipse] {
             pick_ruler(&mut s, kind);
-            if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
+            if !matches!(kind, RulerKind::Symmetry | RulerKind::Perspective) { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
             let bar = s.state.canvas_bar.clone().unwrap();
             let layout = measured_bar_layout(&mut s, CanvasBarMeasure { completion: Vec::new(), ..measure(&bar, 40.) }).unwrap();
             let was = snap(&idle, idle_layout, CommandId::SnapRulers).unwrap();
@@ -1832,20 +1832,21 @@ fn one_perspective_guide_works_per_layer_with_pause_layers_merge_and_semicolon()
     let second = s.selected_ruler().unwrap();
     assert_ne!(first.id, second.id);
     assert_eq!(second.geometry, first.geometry, "New perspective guide keeps horizon, uprights and points");
-    assert!(guides(&s).iter().find(|r| r.id == first.id).unwrap().paused, "first pauses when second shares layer");
+    assert!(!guides(&s).iter().find(|r| r.id == first.id).unwrap().paused, "first stays unpaused when second shares layer");
     assert!(!guides(&s).iter().find(|r| r.id == second.id).unwrap().paused);
+    assert!(s.guide_works(&second) && !s.guide_works(&first), "second works while first rests in gray");
 
     s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: top } }).unwrap();
     s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: first.id } }).unwrap();
     s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: base } }).unwrap();
-    invoke(&mut s, CommandId::PauseRuler);
     assert!(guides(&s).iter().all(|r| !r.paused), "separate layers let both stay active");
 
     s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(s.engine.document().artwork.occurrences.resolve(top.unwrap()).unwrap()), mask: false } }).unwrap();
-    assert_eq!(s.engine.document().leading_guide(RulerKind::Perspective).map(|r| r.id), Some(second.id));
+    assert_eq!(s.engine.document().page_guide(s.active_guide()).map(|r| r.id), Some(second.id));
     invoke(&mut s, CommandId::MergeDown);
     s.frame(1, 1).unwrap();
-    assert_eq!(guides(&s).iter().filter(|r| !r.paused).count(), 1, "merging layers leaves one working perspective guide");
+    assert!(guides(&s).iter().all(|r| !r.paused), "merging layers does not auto-pause perspective guides");
+    assert_eq!(guides(&s).iter().filter(|r| s.guide_works(r)).count(), 1, "merging layers leaves one working perspective guide");
 
     invoke(&mut s, CommandId::Brush);
     key(&mut s, ";", true, false, false);
@@ -2018,20 +2019,22 @@ fn new_exclusive_guide_inherits_leading_layer_scope_and_undoes_in_one_step() {
         invoke(&mut s, new_cmd);
         let all_2 = s.selected_ruler().unwrap();
         assert_eq!(all_2.layer, None, "{kind:?}: replacing all-layers guide stays all-layers");
-        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        assert_eq!(ruler_of(&s, all_1.id).unwrap().paused, kind.exclusive());
+        assert!(s.guide_works(&all_2) && !s.guide_works(&all_1));
         invoke(&mut s, CommandId::Undo);
         assert!(ruler_of(&s, all_2.id).is_none());
-        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced all-layers guide");
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused && s.guide_works(&ruler_of(&s, all_1.id).unwrap()), "{kind:?}: undo wakes replaced all-layers guide");
 
         s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
         s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: layer_a_id } }).unwrap();
         invoke(&mut s, new_cmd);
         let one_2 = s.selected_ruler().unwrap();
         assert_eq!(one_2.layer, layer_a_id, "{kind:?}: replacing single-layer guide keeps that layer");
-        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        assert_eq!(ruler_of(&s, all_1.id).unwrap().paused, kind.exclusive());
+        assert!(s.guide_works(&one_2) && !s.guide_works(&all_1));
         invoke(&mut s, CommandId::Undo);
         assert!(ruler_of(&s, one_2.id).is_none());
-        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced single-layer guide");
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused && s.guide_works(&ruler_of(&s, all_1.id).unwrap()), "{kind:?}: undo wakes replaced single-layer guide");
 
         s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(child_1), mask: false } }).unwrap();
         s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
@@ -2040,10 +2043,11 @@ fn new_exclusive_guide_inherits_leading_layer_scope_and_undoes_in_one_step() {
         invoke(&mut s, new_cmd);
         let folder_2 = s.selected_ruler().unwrap();
         assert_eq!(folder_2.layer, folder_id, "{kind:?}: replacing folder guide from sibling keeps folder");
-        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        assert_eq!(ruler_of(&s, all_1.id).unwrap().paused, kind.exclusive());
+        assert!(s.guide_works(&folder_2) && !s.guide_works(&all_1));
         invoke(&mut s, CommandId::Undo);
         assert!(ruler_of(&s, folder_2.id).is_none());
-        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced folder guide");
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused && s.guide_works(&ruler_of(&s, all_1.id).unwrap()), "{kind:?}: undo wakes replaced folder guide");
 
         s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
         invoke(&mut s, CommandId::PauseRuler);
@@ -4887,4 +4891,198 @@ fn wall_ellipse_center_mark_draws_and_grabs_at_wall_center_and_moves_whole_guide
     let moved_wc = moved.geometry.ellipse_wall_center().unwrap();
     assert!(moved_wc.distance(Point { x: wc.x + delta.x, y: wc.y + delta.y }) < 1.0, "dragging from wall_center moves hub");
     assert!(moved_center.distance(Point { x: center.x + delta.x, y: center.y + delta.y }) < 1.0, "dragging from wall_center moves whole ellipse");
+}
+
+#[test]
+fn choosing_a_guide_works_without_undo_or_dirty_state_and_undo_removes_only_creation() {
+    let mut s = page_session();
+    let quiet_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x77, 0x76, 0x7b], 1., 1.).distance as u32) >> 6;
+    let active_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x1c, 0x71, 0xd8], 1., 1.).distance as u32) >> 6;
+
+    pick_ruler(&mut s, RulerKind::Parallel);
+    guide_drag(&mut s, &[[100., 120.], [220., 120.]]);
+    let guide_a = s.selected_ruler().unwrap();
+    s.rulers.selected = None;
+    guide_drag(&mut s, &[[620., 400.], [620., 520.]]);
+    let guide_b = s.selected_ruler().unwrap();
+    assert_ne!(guide_a.id, guide_b.id);
+    assert!(!guide_a.paused && !guide_b.paused);
+    assert!(s.guide_works(&guide_b) && !s.guide_works(&guide_a));
+
+    s.files.saved_checkpoint = s.engine.checkpoint();
+    s.files.unpublished = false;
+    s.refresh_file_state();
+    let checkpoint = s.engine.checkpoint();
+    assert!(!s.state.document_file.modified);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: guide_a.id } }).unwrap();
+    assert_eq!(s.engine.checkpoint(), checkpoint, "choosing a guide adds no undo step");
+    assert!(!s.state.document_file.modified, "choosing a guide does not mark drawing changed");
+    assert!(guides(&s).iter().all(|r| !r.paused), "choosing a guide never writes paused");
+    assert!(s.guide_works(&guide_a) && !s.guide_works(&guide_b));
+
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    assert!(segs.iter().any(|seg| ((seg.distance as u32) >> 6) == active_color));
+    assert!(segs.iter().any(|seg| ((seg.distance as u32) >> 6) == quiet_color));
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(guides(&s).iter().map(|r| r.id).collect::<Vec<_>>(), vec![guide_a.id], "undo removes only B's creation");
+    assert!(!guides(&s)[0].paused && s.guide_works(&guides(&s)[0]));
+
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(guides(&s).len(), 2);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: guide_a.id } }).unwrap();
+
+    invoke(&mut s, CommandId::Pen);
+    let mut seq = 1u64;
+    let paint_diag = |s: &mut UiSession<Recorder>, seq: &mut u64, start: Point, end: Point, t0: u64| {
+        s.engine.backend_mut().canvas_batches.clear();
+        for (i, (phase, pt)) in [
+            (PenPhase::Down, start),
+            (PenPhase::Move, Point { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 }),
+            (PenPhase::Move, end),
+            (PenPhase::Up, end),
+        ].into_iter().enumerate() {
+            let mut ev = event(s, *seq, phase, if phase == PenPhase::Up { 0. } else { 0.8 });
+            ev.device_id = 1;
+            ev.surface_position = on_surface(s, pt);
+            ev.timestamp_ns = t0 + i as u64 * 10_000_000;
+            ev.flags = layer_engine::SampleFlags::PRIMARY;
+            s.pen(ev);
+            *seq += 1;
+        }
+        for step in 0..6 {
+            let t = t0 + 50_000_000 + step * 16_000_000;
+            s.frame(t, t).unwrap();
+        }
+        s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect::<Vec<_>>()
+    };
+
+    let dabs = paint_diag(&mut s, &mut seq, Point { x: 610., y: 420. }, Point { x: 700., y: 500. }, 10_000_000);
+    assert!(dabs.len() > 3);
+    assert!(dabs.iter().all(|d| (d.center.y - 420.).abs() < 1.5), "active guide A wins even near B's origin");
+}
+
+#[test]
+fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
+    use crate::session_recovery::tests::{checkpoint, restore};
+
+    let mut s = page_session();
+    let paint_stroke = |s: &mut UiSession<Recorder>, seq: &mut u64, start: Point, end: Point, t0: u64| {
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().last_style = None;
+        for (i, (phase, pt)) in [
+            (PenPhase::Down, start),
+            (PenPhase::Move, Point { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 }),
+            (PenPhase::Move, end),
+            (PenPhase::Up, end),
+        ].into_iter().enumerate() {
+            let mut ev = event(s, *seq, phase, if phase == PenPhase::Up { 0. } else { 0.8 });
+            ev.device_id = 1;
+            ev.surface_position = on_surface(s, pt);
+            ev.timestamp_ns = t0 + i as u64 * 10_000_000;
+            ev.flags = layer_engine::SampleFlags::PRIMARY;
+            s.pen(ev);
+            *seq += 1;
+        }
+        for step in 0..6 {
+            let t = t0 + 50_000_000 + step * 16_000_000;
+            s.frame(t, t).unwrap();
+        }
+        s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect::<Vec<_>>()
+    };
+
+    pick_ruler(&mut s, RulerKind::Parallel);
+    guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
+    let parallel = s.selected_ruler().unwrap();
+
+    pick_ruler(&mut s, RulerKind::Radial);
+    guide_drag(&mut s, &[[700., 500.], [700., 500.]]);
+    let radial = s.selected_ruler().unwrap();
+    assert!(s.guide_works(&radial) && !s.guide_works(&parallel));
+
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    guide_drag(&mut s, &[[350., 250.], [470., 350.]]);
+    let ellipse = s.selected_ruler().unwrap();
+    assert!(s.guide_works(&radial) && s.guide_works(&ellipse) && !s.guide_works(&parallel));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    let ellipse_rings = s.selected_ruler().unwrap();
+    assert!(ellipse_rings.geometry.ellipse_rings());
+    assert!(s.guide_works(&ellipse_rings) && !s.guide_works(&radial) && !s.guide_works(&parallel));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    let ellipse_single = s.selected_ruler().unwrap();
+    assert!(!ellipse_single.geometry.ellipse_rings());
+    assert!(s.guide_works(&radial) && s.guide_works(&ellipse_single) && !s.guide_works(&parallel));
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    let persp = s.selected_ruler().unwrap();
+    assert!(s.guide_works(&persp) && !s.guide_works(&radial) && !s.guide_works(&parallel));
+    assert!(guides(&s).iter().all(|r| !r.paused));
+
+    pick_ruler(&mut s, RulerKind::Straight);
+    guide_drag(&mut s, &[[100., 450.], [500., 450.]]);
+    let straight = s.selected_ruler().unwrap();
+    assert!(s.guide_works(&straight) && s.guide_works(&persp));
+
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let sym = s.selected_ruler().unwrap();
+    assert!(s.guide_works(&sym) && s.guide_works(&persp));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: parallel.id } }).unwrap();
+    assert!(s.guide_works(&parallel) && !s.guide_works(&persp) && !s.guide_works(&radial));
+    assert!(s.guide_works(&straight) && s.guide_works(&ellipse_single) && s.guide_works(&sym));
+
+    let mut seq = 1u64;
+    invoke(&mut s, CommandId::Pen);
+    let on_straight = paint_stroke(&mut s, &mut seq, Point { x: 200., y: 454. }, Point { x: 320., y: 490. }, 10_000_000);
+    assert!(on_straight.len() > 3 && on_straight.iter().all(|d| (d.center.y - 450.).abs() < 1.5), "Straight wins within reach");
+
+    let on_parallel = paint_stroke(&mut s, &mut seq, Point { x: 200., y: 180. }, Point { x: 300., y: 260. }, 200_000_000);
+    assert!(on_parallel.len() > 3 && on_parallel.iter().all(|d| (d.center.y - 180.).abs() < 1.5), "active Parallel catches outside local reach");
+    assert!(s.engine.backend().last_style.as_ref().unwrap().symmetry.is_some());
+
+    let restored_stamp = s.session_stamp();
+    assert_eq!(restored_stamp.state.active_guide, Some(SavedGuideChoice::Guide(parallel.id)));
+    let mut back = restore(&checkpoint(&s), true);
+    assert_eq!(back.engine.document().page_guide(back.active_guide()).map(|r| r.id), Some(parallel.id));
+    invoke(&mut back, CommandId::Pen);
+    let mut back_seq = 1u64;
+    let back_dabs = paint_stroke(&mut back, &mut back_seq, Point { x: 200., y: 180. }, Point { x: 300., y: 260. }, 10_000_000);
+    assert!(back_dabs.len() > 3 && back_dabs.iter().all(|d| (d.center.y - 180.).abs() < 1.5), "reopened session keeps chosen guide");
+
+    let reopened_doc = s.engine.document().clone();
+    let mut fresh = page_session();
+    fresh.discard_closed_document(reopened_doc);
+    assert_eq!(fresh.engine.document().page_guide(fresh.active_guide()).map(|r| r.id), Some(persp.id), "reopening drawing without session picks sensible latest page-wide guide");
+
+    s.rulers.choice = rulers::GuideChoice::None;
+    s.sync_ruler_snapping();
+    assert!(!s.guide_works(&parallel) && !s.guide_works(&straight) && !s.guide_works(&ellipse_single) && s.guide_works(&sym));
+    let free = paint_stroke(&mut s, &mut seq, Point { x: 200., y: 454. }, Point { x: 300., y: 534. }, 400_000_000);
+    assert!(free.iter().any(|d| (d.center.y - 450.).abs() > 30.), "None stops page-wide and local guides");
+    assert!(s.engine.backend().last_style.as_ref().unwrap().symmetry.is_some(), "None keeps Symmetry mirroring");
+
+    invoke(&mut s, CommandId::SnapRulers);
+    invoke(&mut s, CommandId::SnapRulers);
+    assert_eq!(s.rulers.choice, rulers::GuideChoice::None, "Snap off and on keeps None");
+
+    let back_none = restore(&checkpoint(&s), true);
+    assert_eq!(back_none.rulers.choice, rulers::GuideChoice::None);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: straight.id } }).unwrap();
+    assert_ne!(s.rulers.choice, rulers::GuideChoice::None, "choosing a guide ends None");
+    assert!(s.guide_works(&straight));
+
+    let mut paused_doc = s.engine.document().clone();
+    let mut paused_rulers: Vec<_> = paused_doc.rulers().collect();
+    for r in &mut paused_rulers {
+        if r.id == persp.id { r.paused = true; }
+    }
+    let edit = paused_doc.ruler_edit(paused_rulers).unwrap();
+    paused_doc.apply(edit).unwrap();
+    fresh.discard_closed_document(paused_doc);
+    assert_eq!(fresh.engine.document().page_guide(fresh.active_guide()).map(|r| r.id), Some(radial.id), "paused guides stay paused on reopen");
 }

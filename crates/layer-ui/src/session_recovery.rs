@@ -80,6 +80,13 @@ fn resolve_export(last:&SessionExport,profiles:&[layer_core::color::ColorProfile
     let resolved=ExportRepeat {recipe:last.recipe.clone().with_profile(last.recipe.profile.clone().with_profile(profile)),location:last.location.clone(),psd_report:last.psd_report.clone()};
     Ok(resolved)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedGuideChoice {
+    None,
+    Guide(PortableId),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionDocumentState {
     pub camera: SessionCamera,
@@ -105,6 +112,12 @@ pub struct SessionDocumentState {
     pub guides_hidden: bool,
     #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
     pub guides_unsnapped: bool,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_lenient_guide_choice")]
+    pub active_guide: Option<SavedGuideChoice>,
+}
+fn deserialize_lenient_guide_choice<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<SavedGuideChoice>,D::Error> {
+    let value=serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<SavedGuideChoice>(value).ok().filter(|choice| !matches!(choice, SavedGuideChoice::Guide(id) if id.bytes() == [0; 16])))
 }
 fn deserialize_lenient_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<bool,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -234,7 +247,8 @@ impl<R:CanvasRenderer> UiSession<R> {
     fn session_document_state(&self)->SessionDocumentState {
         let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,library_faces:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,gallery_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,changed_choices:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,settings_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&*self.state;
         let guides_off=[(CommandId::ShowRulers,self.rulers.visible),(CommandId::SnapRulers,self.rulers.snapping)].map(|(command,on)|!self.settled_toggle(command,on));
-        self.files.session_state(document_file,SessionCamera::capture(camera),guides_off)
+        let active_guide = self.rulers.choice.saved(self.engine.document());
+        self.files.session_state(document_file,SessionCamera::capture(camera),guides_off,active_guide)
     }
     pub fn session_stamp(&self)->SessionStamp {
         SessionStamp {artwork:self.engine.document().artwork.id,camera_navigation:self.camera_navigation_revision(),epoch:self.state.document_file.epoch,revision:self.engine.document().revision,
@@ -273,6 +287,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.camera=camera;
         self.rulers.visible = !restore.state.guides_hidden;
         self.rulers.snapping = !restore.state.guides_unsnapped;
+        self.rulers.choice = super::rulers::GuideChoice::from_saved(restore.state.active_guide);
         self.initial_fit=false;
         self.restored_view=Some((restore.state.camera.clone(),self.camera_navigation_revision()));
         self.files.saved_checkpoint=restore.state.saved_checkpoint;
@@ -303,7 +318,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn can_replace_startup_session(&self,stamp:&SessionStamp)->bool {
         let mut current=self.session_stamp();
         current.state.camera=stamp.state.camera.clone();
-        (current.state.guides_hidden,current.state.guides_unsnapped)=(stamp.state.guides_hidden,stamp.state.guides_unsnapped);
+        (current.state.guides_hidden,current.state.guides_unsnapped,current.state.active_guide)=(stamp.state.guides_hidden,stamp.state.guides_unsnapped,stamp.state.active_guide);
         self.document_switch_interaction_idle(false, &[]) && self.deferred_edits.is_empty() && current==*stamp && !self.state.document_file.modified
             && self.state.document_file.location.is_none() && !self.engine.can_undo() && !self.engine.can_redo()
     }
@@ -1354,10 +1369,10 @@ pub(crate) mod tests {
     fn unreadable_flags_default_to_false_during_recovery() {
         let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();
         let mut value=serde_json::to_value(original.session_document_state()).unwrap();
-        for flag in ["pending_import","guides_hidden","guides_unsnapped"] {value[flag]=serde_json::json!("unknown");}
+        for flag in ["pending_import","guides_hidden","guides_unsnapped","active_guide"] {value[flag]=serde_json::json!("unknown");}
         let metadata=SessionMetadata {value,profiles:Vec::new()};
         let (decoded,_)=SessionRestore::decode_metadata(metadata).unwrap();
-        assert!(!decoded.pending_import && !decoded.guides_hidden && !decoded.guides_unsnapped);
+        assert!(!decoded.pending_import && !decoded.guides_hidden && !decoded.guides_unsnapped && decoded.active_guide.is_none());
     }
 
     #[test]

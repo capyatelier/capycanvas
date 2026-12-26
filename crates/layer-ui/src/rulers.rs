@@ -324,10 +324,56 @@ pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, unit: f32, gapp
     }).collect()
 }
 
+const MAX_RECENT_GUIDES: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum GuideChoice {
+    #[default]
+    Auto,
+    None,
+    Recent(Vec<PortableId>),
+}
+impl GuideChoice {
+    pub(super) fn promote(&mut self, ruler: Ruler) {
+        if ruler.geometry.kind() == RulerKind::Symmetry { return; }
+        if !ruler.geometry.is_page_wide() {
+            if *self == Self::None { *self = Self::Auto; }
+            return;
+        }
+        let mut ids = match std::mem::take(self) {
+            Self::Recent(ids) => ids,
+            Self::Auto | Self::None => Vec::new(),
+        };
+        ids.retain(|&id| id != ruler.id);
+        ids.insert(0, ruler.id);
+        ids.truncate(MAX_RECENT_GUIDES);
+        *self = Self::Recent(ids);
+    }
+    pub(super) fn saved(&self, doc: &layer_core::Document) -> Option<crate::session_recovery::SavedGuideChoice> {
+        match self {
+            Self::Auto => None,
+            Self::None => Some(crate::session_recovery::SavedGuideChoice::None),
+            Self::Recent(ids) => ids
+                .iter()
+                .copied()
+                .find(|&id| doc.rulers().any(|r| r.id == id && !r.paused && r.geometry.is_page_wide()))
+                .map(crate::session_recovery::SavedGuideChoice::Guide),
+        }
+    }
+    pub(super) fn from_saved(saved: Option<crate::session_recovery::SavedGuideChoice>) -> Self {
+        match saved {
+            None => Self::Auto,
+            Some(crate::session_recovery::SavedGuideChoice::None) => Self::None,
+            Some(crate::session_recovery::SavedGuideChoice::Guide(id)) => Self::Recent(vec![id]),
+        }
+    }
+}
+
 pub(super) struct RulerInteraction {
     pub kind: RulerKind,
     pub selected: Option<PortableId>,
-    recent: [Option<PortableId>; 2],
+    pub(super) recent_symmetry: Option<PortableId>,
+    pub(super) choice: GuideChoice,
     last_layer: Option<layer_core::OccurrenceHandle>,
     pub(super) edge_target: Option<usize>,
     pub(super) selected_line: Option<usize>,
@@ -348,7 +394,8 @@ impl Default for RulerInteraction {
         Self {
             kind: RulerKind::Straight,
             selected: None,
-            recent: [None; 2],
+            recent_symmetry: None,
+            choice: GuideChoice::Auto,
             last_layer: None,
             edge_target: None,
             selected_line: None,
@@ -367,11 +414,35 @@ impl Default for RulerInteraction {
     }
 }
 
-fn recent_slot(kind: RulerKind) -> Option<usize> {
-    match kind { RulerKind::Symmetry => Some(0), RulerKind::Perspective => Some(1), _ => None }
-}
-
 impl<B: CanvasRenderer> UiSession<B> {
+    pub(super) fn active_guide(&self) -> layer_core::ActiveGuide {
+        match &self.rulers.choice {
+            GuideChoice::Auto => layer_core::ActiveGuide::Auto,
+            GuideChoice::None => layer_core::ActiveGuide::None,
+            GuideChoice::Recent(ids) => {
+                let doc = self.engine.document();
+                ids.iter()
+                    .copied()
+                    .find(|&id| {
+                        doc.rulers().any(|r| {
+                            r.id == id
+                                && !r.paused
+                                && doc.ruler_reaches_active_layer(&r)
+                                && r.geometry.is_page_wide()
+                        })
+                    })
+                    .map_or(layer_core::ActiveGuide::Auto, layer_core::ActiveGuide::Guide)
+            }
+        }
+    }
+    fn recent_guide_of(&self, kind: RulerKind) -> Option<Ruler> {
+        let doc = self.engine.document();
+        if kind == RulerKind::Symmetry {
+            return doc.rulers().find(|r| Some(r.id) == self.rulers.recent_symmetry && r.geometry.kind() == kind);
+        }
+        let GuideChoice::Recent(ids) = &self.rulers.choice else { return None };
+        ids.iter().find_map(|&id| doc.rulers().find(|r| r.id == id && r.geometry.kind() == kind))
+    }
     pub(super) fn ruler_reach(&self) -> f32 {
         let scale = self
             .logical_viewport
@@ -382,6 +453,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.engine.set_ruler_snapping(
             (self.rulers.visible && self.rulers.snapping).then(|| self.ruler_reach()),
         );
+        self.engine.set_active_guide(self.active_guide());
     }
     pub(super) fn selected_ruler(&self) -> Option<Ruler> {
         let id = self.rulers.selected.filter(|_| self.rulers.visible)?;
@@ -395,7 +467,11 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         self.rulers.selected = Some(ruler.id);
         self.rulers.kind = ruler.geometry.kind();
-        if let Some(slot) = recent_slot(self.rulers.kind) { self.rulers.recent[slot] = Some(ruler.id); }
+        if self.rulers.kind == RulerKind::Symmetry {
+            self.rulers.recent_symmetry = Some(ruler.id);
+        } else if !ruler.paused {
+            self.rulers.choice.promote(ruler);
+        }
         if let LayerCanvasTool::Ruler { kind } = &mut self.layer_interaction.tool { *kind = self.rulers.kind; }
         self.rulers.visible = true;
         self.sync_ruler_snapping();
@@ -427,6 +503,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             CommandId::NewSymmetryRuler => self.add_symmetry()?,
             CommandId::NewPerspectiveRuler => {
                 let copy = self.selected_ruler()
+                    .or_else(|| self.engine.document().page_guide(self.active_guide()))
                     .or_else(|| self.engine.document().leading_guide(RulerKind::Perspective))
                     .and_then(|r| r.geometry.perspective());
                 self.add_perspective(copy)?;
@@ -544,6 +621,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn put_ruler(&mut self, ruler: Ruler) -> Result<(), String> {
         let doc = self.engine.document();
         let kind = ruler.geometry.kind();
+        let existed = doc.rulers().find(|r| r.id == ruler.id);
         let rivals: Vec<_> = if kind.exclusive() && !ruler.paused {
             doc.rulers().filter(|r| r.id != ruler.id && !r.paused && r.geometry.kind() == kind && doc.rulers_share_a_layer(r, &ruler)).map(|r| r.id).collect()
         } else { Vec::new() };
@@ -553,11 +631,26 @@ impl<B: CanvasRenderer> UiSession<B> {
                 Some(saved) => *saved = ruler,
                 None => rulers.push(ruler),
             }
-        })
+        })?;
+        let created = existed.is_none();
+        let became_page_wide = existed.is_some_and(|old| !old.geometry.is_page_wide() && ruler.geometry.is_page_wide());
+        let unpaused = existed.is_some_and(|old| old.paused && !ruler.paused);
+        if (created && !ruler.paused) || became_page_wide || unpaused {
+            self.rulers.choice.promote(ruler);
+        }
+        self.sync_ruler_snapping();
+        Ok(())
     }
     pub(super) fn new_guide_layer(&self, kind: RulerKind) -> Option<PortableId> {
         let doc = self.engine.document();
-        if let Some(lead) = doc.leading_guide(kind) { return lead.layer; }
+        let lead = if kind == RulerKind::Perspective {
+            doc.page_guide(self.active_guide())
+                .filter(|r| r.geometry.kind() == kind)
+                .or_else(|| doc.leading_guide(kind))
+        } else {
+            doc.leading_guide(kind)
+        };
+        if let Some(lead) = lead { return lead.layer; }
         let elsewhere = doc.rulers().any(|r| !r.paused && r.geometry.kind() == kind);
         elsewhere.then(|| doc.working.occurrence.and_then(|at| doc.artwork.occurrences.id(at))).flatten()
     }
@@ -581,12 +674,21 @@ impl<B: CanvasRenderer> UiSession<B> {
         Ok(())
     }
     pub(super) fn choose_guide(&mut self, kind: RulerKind) -> Result<(), String> {
-        let exclusive = kind.exclusive();
         let doc = self.engine.document();
         let saved = || doc.rulers().filter(|r| r.geometry.kind() == kind);
-        let recent = recent_slot(kind).map_or(self.rulers.selected, |slot| self.rulers.recent[slot]);
-        let working = exclusive.then(|| doc.leading_guide(kind).or_else(|| saved().find(|r| !r.paused))).flatten();
-        let found = working.or_else(|| saved().find(|r| Some(r.id) == recent)).or_else(|| saved().next_back());
+        let working = match kind {
+            RulerKind::Symmetry => doc.leading_guide(kind).or_else(|| saved().find(|r| !r.paused)),
+            RulerKind::Perspective => doc
+                .page_guide(self.active_guide())
+                .filter(|r| r.geometry.kind() == kind)
+                .or_else(|| doc.leading_guide(kind))
+                .or_else(|| saved().find(|r| !r.paused)),
+            _ => None,
+        };
+        let found = working
+            .or_else(|| saved().find(|r| Some(r.id) == self.rulers.selected))
+            .or_else(|| self.recent_guide_of(kind))
+            .or_else(|| saved().next_back());
         match found {
             Some(guide) => self.select_ruler(guide),
             None if kind == RulerKind::Symmetry => self.add_symmetry()?,
@@ -613,8 +715,17 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
     }
     fn guide_leads(&self, ruler: &Ruler) -> bool {
-        let kind = ruler.geometry.kind();
-        !kind.exclusive() || self.engine.document().leading_guide(kind).is_none_or(|leader| leader.id == ruler.id)
+        if ruler.geometry.kind() == RulerKind::Symmetry {
+            return self.engine.document().leading_guide(RulerKind::Symmetry).is_none_or(|leader| leader.id == ruler.id);
+        }
+        if self.rulers.drag.as_ref().is_some_and(|d| !d.existing && d.original.id == ruler.id) {
+            return true;
+        }
+        if self.rulers.choice == GuideChoice::None {
+            return false;
+        }
+        !ruler.geometry.is_page_wide()
+            || self.engine.document().page_guide(self.active_guide()).is_some_and(|leader| leader.id == ruler.id)
     }
     pub(super) fn tool_uses_ruler(&self, kind: RulerKind) -> bool {
         use LayerCanvasTool as Tool;
@@ -637,12 +748,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !self.rulers.visible || !self.tool_uses_ruler(RulerKind::Perspective) || self.selection_masks.target().is_some() {
             return None;
         }
-        self.engine.document().working_rulers().find_map(|r| r.geometry.perspective())
+        self.engine.document().working_rulers_for(self.active_guide()).find_map(|r| r.geometry.perspective())
     }
     fn tool_uses_geometry(&self, g: RulerGeometry) -> bool {
         self.tool_uses_ruler(g.kind()) && !(matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { shape: FigureShape::Line | FigureShape::Path, .. }) && g.perspective().is_some_and(Perspective::fisheye_active))
     }
-    fn guide_works(&self, ruler: &Ruler) -> bool {
+    pub(super) fn guide_works(&self, ruler: &Ruler) -> bool {
         !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && self.tool_uses_geometry(ruler.geometry)
     }
     fn guide_rest(&self, ruler: &Ruler, sole: bool) -> Option<std::sync::Arc<str>> {
@@ -658,7 +769,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         Some(l.format(MessageId::TOOL_RULER_ONLY_ON, &args).into())
     }
     pub(super) fn snapping_rulers(&self) -> impl Iterator<Item = Ruler> + '_ {
-        self.engine.document().working_rulers().filter(|_| self.rulers.visible)
+        self.engine.document().working_rulers_for(self.active_guide()).filter(|_| self.rulers.visible)
     }
     pub(super) fn ruler_controls(&self) -> Vec<ToolSetting> {
         let geometry = self.selected_ruler().map(|r| r.geometry);
@@ -821,17 +932,28 @@ impl<B: CanvasRenderer> UiSession<B> {
         if switched { self.layer_interaction.changed = true; }
         let face_stale = self.shape_uses_perspective_face()
             && self.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-face", .. })) != self.perspective_face_option().as_ref();
+        self.sync_ruler_snapping();
         if matching || prompt || preview || selected || switched || face_stale { self.refresh_tools(); }
     }
     fn follow_layer_guide(&mut self) -> bool {
         let Some(selected) = self.rulers.selected.and_then(|id| self.engine.document().rulers().find(|r| r.id == id)) else { return false };
-        let kind = selected.geometry.kind();
-        let Some(lead) = kind.exclusive().then(|| self.engine.document().leading_guide(kind)).flatten() else { return false };
+        let lead = if selected.geometry.kind() == RulerKind::Symmetry {
+            self.engine.document().leading_guide(RulerKind::Symmetry)
+        } else if selected.geometry.is_page_wide() {
+            self.engine
+                .document()
+                .page_guide(self.active_guide())
+                .filter(|r| r.geometry.kind() == selected.geometry.kind())
+        } else {
+            None
+        };
+        let Some(lead) = lead else { return false };
         if lead.id == selected.id { return false; }
         if self.rulers.preview.is_some_and(|r| r.id == selected.id) { self.rulers.preview = None; }
         self.rulers.selected = Some(lead.id);
         self.rulers.edge_target = None;
-        if let Some(slot) = recent_slot(kind) { self.rulers.recent[slot] = Some(lead.id); }
+        self.rulers.selected_line = None;
+        if lead.geometry.kind() == RulerKind::Symmetry { self.rulers.recent_symmetry = Some(lead.id); }
         true
     }
     pub(super) fn ruler_options(&self) -> Vec<ToolOption> {
@@ -1062,7 +1184,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                     if let Some(selected) = self.selected_ruler() && let Some(g) = selected.geometry.perspective().filter(|g| !g.settable().is_empty() && g.unbend_point(p).is_some()) {
                         let target = self.active_edge_target(g);
                         self.start_ruler_drag(selected, true, Grab::PerspectiveEdge { dir: None, target }, p, false, selected);
-                    } else if self.rulers.kind.exclusive() && self.engine.document().rulers().any(|r| r.geometry.kind() == self.rulers.kind) {
+                    } else if matches!(self.rulers.kind, RulerKind::Symmetry | RulerKind::Perspective) && self.engine.document().rulers().any(|r| r.geometry.kind() == self.rulers.kind) {
                         return Ok(true);
                     } else if self.rulers.kind == RulerKind::Perspective {
                         self.add_perspective(None)?;
@@ -1157,7 +1279,15 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     fn start_ruler_drag(&mut self, original: Ruler, existing: bool, part: Grab, press: Point, moved: bool, tapped: Ruler) {
         self.layer_interaction.path = vec![press];
-        if !matches!(part, Grab::PerspectiveAway(_) | Grab::PerspectiveEdge { .. }) { self.select_ruler(original); }
+        if existing {
+            if !matches!(part, Grab::PerspectiveAway(_) | Grab::PerspectiveEdge { .. }) { self.select_ruler(original); }
+        } else {
+            self.rulers.selected = Some(original.id);
+            self.rulers.kind = original.geometry.kind();
+            self.rulers.edge_target = None;
+            self.rulers.selected_line = None;
+            self.rulers.visible = true;
+        }
         if !matches!(part, Grab::PerspectiveAway(_)) { self.rulers.preview = Some(original); }
         self.rulers.drag = Some(Drag { original, existing, part, press, current: press, moved, tapped, back: ReturnToStart::default() });
     }
@@ -1200,7 +1330,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !drag.existing { self.rulers.selected = None; }
     }
     pub(super) fn choose_tool_ruler(&self, point: Point, grid: bool) -> Option<RulerConstraint> {
-        let rulers: Vec<_> = self.engine.document().working_rulers().filter(|r| self.tool_uses_geometry(r.geometry)).collect();
+        let rulers: Vec<_> = self.engine.document().working_rulers_for(self.active_guide()).filter(|r| self.tool_uses_geometry(r.geometry)).collect();
         layer_core::choose_ruler(rulers, point, self.ruler_reach(), grid.then(|| (self.page_size().x, self.ruler_unit())))
     }
     pub(super) fn hover_ruler_constraint(&self) -> Option<RulerConstraint> {

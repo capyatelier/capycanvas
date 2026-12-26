@@ -590,13 +590,19 @@ fn guides_of_one_layer_follow_it_through_groups_deletion_and_merging() {
     let all = [guide(1, None), guide(2, Some(identity(&doc, ink))), guide(3, Some(identity(&doc, group)))];
     doc.apply(doc.ruler_edit(all.to_vec()).unwrap()).unwrap();
     assert_eq!(roundtrip(&doc).rulers().collect::<Vec<_>>(), all);
+    let reaching = |doc: &Document, name: &str| {
+        let mut doc = doc.clone();
+        activate(&mut doc, name);
+        doc.rulers().filter(|r| doc.ruler_reaches_active_layer(r)).map(|r| r.id.bytes()[0]).collect::<Vec<_>>()
+    };
     let working = |doc: &Document, name: &str| {
         let mut doc = doc.clone();
         activate(&mut doc, name);
         doc.working_rulers().map(|r| r.id.bytes()[0]).collect::<Vec<_>>()
     };
-    for (name, expected) in [("Ink", vec![1, 2, 3]), ("Face", vec![1, 3]), ("Head", vec![1, 3]), ("Bottom", vec![1])] {
-        assert_eq!(working(&doc, name), expected, "{name}");
+    for (name, reached, active) in [("Ink", vec![1, 2, 3], vec![2]), ("Face", vec![1, 3], vec![3]), ("Head", vec![1, 3], vec![3]), ("Bottom", vec![1], vec![1])] {
+        assert_eq!(reaching(&doc, name), reached, "{name}");
+        assert_eq!(working(&doc, name), active, "{name}");
     }
 
     let undo = doc.apply(doc.delete_layers_edit(&[ink]).unwrap()).unwrap();
