@@ -115,6 +115,12 @@ fn compound_paths_combine_and_release_into_their_subpaths() {
 }
 
 #[test]
+fn each_line_in_a_compound_path_ends_at_its_own_width() {
+    let compound = PathItem::compound(&[tapered(1, &[[0., 0.], [100., 0.]]), tapered(2, &[[0., 50.], [100., 50.]])]).unwrap();
+    assert!(near(profile(&compound).at(0, 1.), [1., 0.8]) && near(profile(&compound).at(1, 0.), [0.2, 0.4]), "{:?}", profile(&compound));
+}
+
+#[test]
 fn object_operations_replace_paths_in_place_with_fresh_identities() {
     let object = VectorObject::from_records(vec![
         Record::Path(tapered(1, &[[0., 0.], [10., 0.], [20., 0.]])),

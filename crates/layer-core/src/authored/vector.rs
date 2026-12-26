@@ -247,7 +247,7 @@ impl WidthProfile {
     pub fn max_factor(&self) -> f64 { self.knots.iter().map(|k| k.left().max(k.right())).fold(0., f64::max) }
     pub fn at(&self, segment: u32, t: f64) -> [f64; 2] {
         let position = f64::from(segment) + t;
-        let after = self.knots.partition_point(|k| k.place() <= position);
+        let after = self.knots.partition_point(|k| (k.segment(), k.t()) <= (segment, t));
         if after == 0 { let k = &self.knots[0]; return [k.left(), k.right()]; }
         if after == self.knots.len() { let k = &self.knots[after - 1]; return [k.left(), k.right()]; }
         let (a, b) = (&self.knots[after - 1], &self.knots[after]);
