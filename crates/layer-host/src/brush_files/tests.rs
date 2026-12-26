@@ -811,9 +811,9 @@ fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
         .with("roundnessDynamics", brvr(control, jitter, least));
     let read = read_photoshop(&[shaped(2, 0.0, 25.0), shaped(0, 40.0, 25.0), shaped(0, 100.0, 60.0)]);
     let roundness = |index: usize, sensor| {
-        let brush = read.manifest.brushes[index].to_snapshot().unwrap();
+        let brush = read.imported.pack.brushes[index].painted().unwrap();
         let mapping = brush.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Aspect && m.sensor == sensor).unwrap();
-        [0.0, 0.2, 1.0].map(|at| 1.0 / (brush.aspect * (mapping.output_bias + mapping.output_scale * mapping.curve.sample(at))))
+        [0.0, 0.2, 1.0].map(|at| 1.0 / (brush.aspect * (mapping.output_bias + mapping.output_scale * mapping.sample(at))))
     };
     for (index, sensor, expected) in [
         (0, layer_core::BrushSensor::Pressure, [0.25, 0.4, 1.0]),
@@ -1325,17 +1325,19 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
                 ]).collect(),
             ),
         ]);
-        read_sut(&db, "thickness.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest
+        read_sut(&db, "thickness.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
     };
-    let random_factors = |brush: &PackBrush, target: layer_core::BrushTarget| {
-        let snap = brush.to_snapshot().unwrap();
+    let random_factors = |snap: &layer_core::BrushSnapshot, target: layer_core::BrushTarget| {
         let random = snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Random).unwrap();
         let scale = if target == layer_core::BrushTarget::Aspect { snap.aspect } else { 1.0 };
-        [0.0, 0.5, 1.0].map(|u| scale * (random.output_bias + random.output_scale * random.curve.sample(u)))
+        [0.0, 0.5, 1.0].map(|u| scale * (random.output_bias + random.output_scale * random.sample(u)))
     };
-    let manifest = read(&rows);
-    let saved = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    for half in [&manifest.brushes[0], &saved.brushes[0]] {
+    let archive = read(&rows);
+    let half_direct = archive.imported.pack.brushes[0].painted().unwrap();
+    let half_raw = archive.imported.pack.brushes[0].recipe.read("Half").unwrap();
+    let layer_core::recipe::Reading::Recipe(half_reopened) = layer_core::recipe::read(layer_core::recipe::write(&half_raw).as_bytes()) else { panic!() };
+    let half_saved = layer_core::recipe::compile(&half_reopened, &|_, _| None).unwrap().brush;
+    for half in [&half_direct, &half_saved] {
         let heights = random_factors(half, layer_core::BrushTarget::Aspect).map(|aspect| 100.0 / aspect);
         for (height, expected) in heights.into_iter().zip([50.0, 75.0, 100.0]) {
             assert!((height - expected).abs() < 0.1, "{height} {expected}");
@@ -1343,12 +1345,18 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
         for (size, expected) in random_factors(half, layer_core::BrushTarget::Diameter).into_iter().zip([0.78, 0.89, 1.0]) {
             assert!((size - expected).abs() < 1e-3, "{size} {expected}");
         }
-        assert_eq!(curve_keys(half), ["roundness@random"]);
-        assert!(!half.settings.contains_key("size_jitter"));
+        assert_eq!(half.shape.size_jitter, 0.0);
     }
-    let shape = |brush: &PackBrush| (brush.settings["roundness"], (brush.settings["angle"].to_degrees() * 10.0).round() / 10.0);
-    assert_eq!(manifest.brushes.iter().map(shape).collect::<Vec<_>>(), [(0.5, 0.0), (0.5, -90.0), (0.5, 0.0), (0.02, 0.0), (0.02, 0.0)]);
-    assert_eq!(random_factors(&manifest.brushes[1], layer_core::BrushTarget::Aspect), random_factors(&manifest.brushes[0], layer_core::BrushTarget::Aspect));
+    let shape = |brush: &layer_ui::brush_pack::PackedBrush| {
+        let snap = brush.painted().unwrap();
+        (1.0 / snap.aspect, (snap.angle_radians.to_degrees() * 10.0).round() / 10.0)
+    };
+    assert_eq!(archive.imported.pack.brushes.iter().map(shape).collect::<Vec<_>>(), [(1.0, 0.0), (1.0, -90.0), (1.0, 0.0), (1.0, 0.0), (1.0, 0.0)]);
+    assert_eq!(random_factors(&archive.imported.pack.brushes[1].painted().unwrap(), layer_core::BrushTarget::Aspect), random_factors(&half_direct, layer_core::BrushTarget::Aspect));
+    let faint_heights = random_factors(&archive.imported.pack.brushes[4].painted().unwrap(), layer_core::BrushTarget::Aspect).map(|aspect| 100.0 / aspect);
+    for (height, expected) in faint_heights.into_iter().zip([2.0, 50.5, 100.0]) {
+        assert!((height - expected).abs() < 0.1, "{height} {expected}");
+    }
 }
 
 #[test]
@@ -2496,8 +2504,9 @@ fn clip_studio_spray_particles_keep_their_own_size_inside_the_spray_width() {
     assert_eq!(spray("Pressure")[0], Some(40.0));
     assert_eq!(spray("Wide")[0], Some(40.0));
     assert_eq!(spray("Thick"), spray("Split"));
-    let thick = read.manifest.brushes.iter().find(|b| b.name == "Thick").unwrap();
-    assert_eq!((thick.settings.get("roundness"), curve_keys(thick)), (Some(&0.5), vec!["roundness@random"]));
+    let thick = read.imported.pack.brushes.iter().find(|b| b.name == "Thick").unwrap().painted().unwrap();
+    let aspect = thick.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Aspect && m.sensor == layer_core::BrushSensor::Random).unwrap();
+    assert!((thick.aspect - 1.0).abs() < 1e-6 && (aspect.output_bias - 1.0).abs() < 1e-6 && (aspect.output_scale - 1.0).abs() < 1e-6);
 }
 
 #[test]
@@ -4735,6 +4744,165 @@ fn clip_studio_continuous_plot_emits_at_rest_except_on_tapered_brushes() {
     assert_eq!(hold_stamps(&off, 1_000_000), 1);
     assert_eq!(hold_stamps(&missing, 1_000_000), 1);
     assert_eq!(hold_stamps(&tapered, 1_000_000), 1);
+}
+
+#[test]
+fn flat_tips_keep_base_roundness_at_full_input_and_clamp_at_two_percent() {
+    let straight = [(0.0, 0.0), (1.0, 1.0)];
+    let heavy_tilt = [(0.0, 1.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)];
+
+    let probe_roundness = |brush: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32, move_step: Option<(f32, u32)>| -> f32 {
+        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        generator.reset_for_stroke(layer_core::StrokeId(1), brush);
+        let mut dabs = Vec::new();
+        let pt = |x: f32, elapsed_micros: u32| layer_core::StrokePoint {
+            position: layer_core::Point { x, y: 64.0 },
+            pressure,
+            tilt: [lean_deg.to_radians(), 0.0],
+            twist: 0.0,
+            elapsed_micros,
+        };
+        generator.append(pt(64.0, 0), brush, &mut dabs);
+        if let Some((dx, dt)) = move_step {
+            for k in 1..=6 {
+                generator.append(pt(64.0 + dx * k as f32, dt * k), brush, &mut dabs);
+            }
+        }
+        let dab = dabs.last().expect("at least one dab");
+        dab.radii[1] / dab.radii[0]
+    };
+    let round_trip = |packed: &layer_ui::brush_pack::PackedBrush| -> layer_core::BrushSnapshot {
+        let raw = packed.recipe.read(&packed.name).unwrap();
+        let written = layer_core::recipe::write(&raw);
+        let layer_core::recipe::Reading::Recipe(reopened) = layer_core::recipe::read(written.as_bytes()) else {
+            panic!("roundness recipe did not validate: {written}");
+        };
+        layer_core::recipe::compile(&reopened, &|_, _| None).unwrap().brush
+    };
+
+    let sut_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Flat20", "Full100", "FivePS", "FiveSP", "Flat20Tilt"].iter().enumerate().map(|(i, n)| vec![SqlValue::Text((*n).into()), SqlValue::Int(i as i64 + 1)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushThicknessEffector BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(20.0), SqlValue::Int(1), SqlValue::Blob(make_effector_full(44, 0x10, [1, 0, 0, 0], 100, &straight, &[]))],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), SqlValue::Real(100.0), SqlValue::Int(1), SqlValue::Blob(make_effector_full(44, 0x10, [0, 0, 0, 0], 100, &straight, &[]))],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Real(5.0), SqlValue::Int(1), SqlValue::Blob(make_effector_full(44, 0x50, [0, 0, 50, 0], 100, &straight, &[]))],
+                vec![SqlValue::Int(4), SqlValue::Real(40.0), SqlValue::Real(5.0), SqlValue::Int(1), SqlValue::Blob(make_effector_full(44, 0x50, [50, 0, 0, 0], 100, &straight, &[]))],
+                vec![SqlValue::Int(5), SqlValue::Real(40.0), SqlValue::Real(20.0), SqlValue::Int(1), SqlValue::Blob(make_effector_full(44, 0x30, [1, 100, 0, 0], 764, &straight, &heavy_tilt))],
+            ],
+        ),
+    ]);
+    let sut_read = read_sut(&sut_db, "flat-roundness.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let pressures = [0.0f32, 0.25, 0.5, 1.0];
+
+    let flat20 = round_trip(&sut_read.imported.pack.brushes[0]);
+    for (p, expected) in pressures.into_iter().zip([0.02, 0.0515, 0.101, 0.20]) {
+        let got = probe_roundness(&flat20, p, 0.0, None);
+        assert!((got - expected).abs() < 1e-3, "CSP Flat20 p={p}: got {got}, expected {expected}");
+    }
+
+    let full100 = round_trip(&sut_read.imported.pack.brushes[1]);
+    for (p, expected) in pressures.into_iter().zip([0.02, 0.25, 0.50, 1.00]) {
+        let got = probe_roundness(&full100, p, 0.0, None);
+        assert!((got - expected).abs() < 1e-3, "CSP Full100 p={p}: got {got}, expected {expected}");
+    }
+
+    let five_ps = round_trip(&sut_read.imported.pack.brushes[2]);
+    let five_sp = round_trip(&sut_read.imported.pack.brushes[3]);
+    for (p, slow_expected, fast_expected) in [
+        (0.0, 0.02, 0.02),
+        (0.25, 0.02, 0.02),
+        (0.5, 0.025, 0.02),
+        (1.0, 0.05, 0.025),
+    ] {
+        let slow = probe_roundness(&five_ps, p, 0.0, Some((1.0, 1_000_000)));
+        let fast = probe_roundness(&five_ps, p, 0.0, Some((200.0, 10_000)));
+        assert!((slow - slow_expected).abs() < 1e-3, "CSP FivePS slow p={p}: got {slow}, expected {slow_expected}");
+        assert!((fast - fast_expected).abs() < 1e-3, "CSP FivePS fast p={p}: got {fast}, expected {fast_expected}");
+    }
+    for (p, slow_expected, fast_expected) in [
+        (0.0, 0.025, 0.02),
+        (0.25, 0.03125, 0.02),
+        (0.5, 0.0375, 0.02),
+        (1.0, 0.05, 0.02),
+    ] {
+        let slow = probe_roundness(&five_sp, p, 0.0, Some((1.0, 1_000_000)));
+        let fast = probe_roundness(&five_sp, p, 0.0, Some((200.0, 10_000)));
+        assert!((slow - slow_expected).abs() < 1e-3, "CSP FiveSP slow p={p}: got {slow}, expected {slow_expected}");
+        assert!((fast - fast_expected).abs() < 1e-3, "CSP FiveSP fast p={p}: got {fast}, expected {fast_expected}");
+    }
+
+    let flat20_tilt = round_trip(&sut_read.imported.pack.brushes[4]);
+    for (p, upright, tilted) in [
+        (0.0, 0.02, 0.02),
+        (0.25, 0.0515, 0.2575),
+        (0.5, 0.101, 0.505),
+        (1.0, 0.20, 1.00),
+    ] {
+        let up = probe_roundness(&flat20_tilt, p, 0.0, None);
+        let flat = probe_roundness(&flat20_tilt, p, 90.0, None);
+        assert!((up - upright).abs() < 2e-3, "CSP Flat20Tilt upright p={p}: got {up}, expected {upright}");
+        assert!((flat - tilted).abs() < 5e-3, "CSP Flat20Tilt tilted p={p}: got {flat}, expected {tilted}");
+    }
+
+    let abr_preset = |name: &str, rndn: f64, least: f64, jitter: f64| Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(
+            Descriptor::new("computedBrush")
+                .with("Dmtr", unit_f(b"#Pxl", 40.0))
+                .with("Hrdn", unit_f(b"#Prc", 100.0))
+                .with("Rndn", unit_f(b"#Prc", rndn))
+                .with("Spcn", unit_f(b"#Prc", 25.0)),
+        ))
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumRoundness", unit_f(b"#Prc", least))
+        .with("roundnessDynamics", brvr(2, jitter, least));
+    let abr_read = read_photoshop(&[
+        abr_preset("Abr20", 20.0, 1.0, 0.0),
+        abr_preset("Abr100", 100.0, 0.0, 0.0),
+        abr_preset("Abr5Two", 5.0, 20.0, 50.0),
+    ]);
+    let abr20 = round_trip(&abr_read.imported.pack.brushes[0]);
+    for (p, expected) in pressures.into_iter().zip([0.02, 0.0515, 0.101, 0.20]) {
+        let got = probe_roundness(&abr20, p, 0.0, None);
+        assert!((got - expected).abs() < 1e-3, "ABR20 p={p}: got {got}, expected {expected}");
+    }
+    let abr100 = round_trip(&abr_read.imported.pack.brushes[1]);
+    for (p, expected) in pressures.into_iter().zip([0.02, 0.25, 0.50, 1.00]) {
+        let got = probe_roundness(&abr100, p, 0.0, None);
+        assert!((got - expected).abs() < 1e-3, "ABR100 p={p}: got {got}, expected {expected}");
+    }
+    let abr5 = round_trip(&abr_read.imported.pack.brushes[2]);
+    for p in pressures {
+        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        generator.reset_for_stroke(layer_core::StrokeId(3), &abr5);
+        let mut dabs = Vec::new();
+        for i in 0..16 {
+            generator.append(
+                layer_core::StrokePoint {
+                    position: layer_core::Point { x: 20.0 + i as f32 * 30.0, y: 64.0 },
+                    pressure: p,
+                    tilt: [0.0; 2],
+                    twist: 0.0,
+                    elapsed_micros: i * 10_000,
+                },
+                &abr5,
+                &mut dabs,
+            );
+        }
+        let share_p = 0.20 + 0.80 * p;
+        let lo = (0.05 * share_p * 0.50).max(0.02);
+        let hi = (0.05 * share_p).max(0.02);
+        let rounds: Vec<f32> = dabs.iter().map(|d| d.radii[1] / d.radii[0]).collect();
+        assert!(rounds.iter().all(|&r| r >= lo - 1e-3 && r <= hi + 1e-3), "ABR5Two p={p}: {rounds:?} not in [{lo}, {hi}]");
+        if p == 1.0 {
+            let min_r = rounds.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_r = rounds.iter().copied().fold(0.0, f32::max);
+            assert!(max_r - min_r > 0.01, "ABR5Two p=1 random variation collapsed: {rounds:?}");
+        }
+    }
 }
 
 fn distinct_tables(set: &layer_core::CompiledCurveSet) -> usize {

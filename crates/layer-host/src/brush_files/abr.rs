@@ -1,7 +1,7 @@
 use super::values::{self, Values};
 use super::{
     Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, check_cancelled, ensure_folder_set, finish_import,
-    imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, start_from_flattest_tip,
+    imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, flatten_aspect_rules,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_core::color::SampleDepth;
@@ -757,9 +757,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let toward_second = toward_first.iter().map(|&[x, y]| [x, 1.0 - y]).collect();
                 curves.insert(BrushCurveKey::Setting(key), CurveChoice::Points(toward_second));
             }
-            start_from_flattest_tip(&mut settings, &mut curves);
             let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
             let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+            flatten_aspect_rules(&mut recipe);
             if let Some(mix) = held_second_color_mix.filter(|&m| m > 0.0) {
                 recipe.main.settings.insert("second_color_mix", layer_core::recipe::table::Value::Number(f64::from(mix)));
             }

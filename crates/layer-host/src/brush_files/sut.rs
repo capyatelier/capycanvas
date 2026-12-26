@@ -2,7 +2,7 @@ use super::sqlite::{self, Table, Value};
 use super::{
     Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
     finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    start_from_flattest_tip, FLATTEST_TIP,
+    FLATTEST_TIP, aspect_effect, flatten_aspect_rules,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -603,8 +603,6 @@ struct TiltRule {
     curve: Vec<(f32, f32)>,
 }
 
-const ASPECT_TILT_STEPS: usize = 32;
-
 fn apply_effector(
     settings: &mut BTreeMap<String, f32>,
     responses: &mut Responses,
@@ -640,7 +638,7 @@ fn apply_effector(
     }
 }
 
-fn tilt_rule(rule: &TiltRule, full_roundness: f32) -> Option<Rule> {
+fn tilt_rule(rule: &TiltRule, base_roundness: f32) -> Option<Rule> {
     let target = match rule.base {
         "opacity" => "stamp_opacity",
         "roundness" => "aspect",
@@ -650,32 +648,10 @@ fn tilt_rule(rule: &TiltRule, full_roundness: f32) -> Option<Rule> {
     let flipped = normalize_capy_curve(&flipped_raw).unwrap_or_else(|| FALLING_CURVE.to_vec());
     if target == "aspect" {
         let (least, most) = (rule.least_pct as f32 / 100.0, rule.most_pct as f32 / 100.0);
-        let samples: Vec<f32> = (0..=ASPECT_TILT_STEPS)
-            .map(|step| {
-                let t = step as f32 / ASPECT_TILT_STEPS as f32;
-                let share = least + (most - least) * layer_core::curve_value(&flipped, t).clamp(0.0, 1.0);
-                let roundness = (full_roundness * share).clamp(FLATTEST_TIP, 1.0);
-                full_roundness / roundness
-            })
-            .collect();
-        let (lo, hi) = samples.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        if (hi - lo) <= 1e-6 {
-            return ((lo - 1.0).abs() > 1e-6).then(|| Rule {
-                id: "tilt-aspect".into(), target: "aspect", how: How::Multiply,
-                effect: Effect::Value(f64::from(lo)), when: When::new(), scale: None,
-            });
-        }
-        let points: Vec<[f64; 2]> = samples.iter().enumerate()
-            .map(|(step, &v)| [f64::from(step as f32 / ASPECT_TILT_STEPS as f32), f64::from(((v - lo) / (hi - lo)).clamp(0.0, 1.0))])
-            .collect();
-        return Some(Rule {
-            id: "tilt-aspect".into(), target: "aspect", how: How::Multiply,
-            effect: Effect::Driven(
-                Response { by: Input::Tilt, range: [0.0, 90.0], curve: Some(Curve { points, straight: true }) },
-                [f64::from(lo), f64::from(hi)],
-            ),
-            when: When::new(), scale: None,
-        });
+        return aspect_effect(Input::Tilt, [0.0, 90.0], |t| {
+            let share = least + (most - least) * layer_core::curve_value(&flipped, t).clamp(0.0, 1.0);
+            base_roundness / (base_roundness * share).clamp(FLATTEST_TIP, 1.0)
+        }).map(|effect| Rule { id: "tilt-aspect".into(), target: "aspect", how: How::Multiply, effect, when: When::new(), scale: None });
     }
     let (least, most) = (f64::from(rule.least_pct) / 100.0, f64::from(rule.most_pct) / 100.0);
     if (most - least).abs() <= 1e-6 {
@@ -1124,24 +1100,20 @@ pub fn read_sut(
             }
         }
         responses.sort_by_key(|response| response.0);
-        let mut curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()
+        let curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()
             .flat_map(|input| {
                 let shared = (input == PenInput::Random).then_some(LINEAR_CURVE.as_slice());
                 input_curves(input, shared, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice())))
             })
             .collect();
-        start_from_flattest_tip(&mut settings, &mut curves);
-        let other_roundness_least = PenInput::ALL.into_iter()
-            .filter_map(|input| settings.get(&format!("roundness@{}", input.key())).copied().filter(|&amt| amt > 0.0))
-            .fold(1.0_f32, |prod, amt| prod * (1.0 - amt));
-        let full_roundness = (settings.get("roundness").copied().unwrap_or(1.0) / other_roundness_least.max(FLATTEST_TIP * FLATTEST_TIP))
-            .clamp(FLATTEST_TIP, 1.0);
+        let base_roundness = settings.get("roundness").copied().unwrap_or(1.0);
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;
         let mut brush = PackBrush { set, curves, texture, ..imported_brush(name.to_string(), settings, tip) };
         let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+        flatten_aspect_rules(&mut recipe);
         for rule in &tilt_rules {
-            recipe.main.rules.extend(tilt_rule(rule, full_roundness));
+            recipe.main.rules.extend(tilt_rule(rule, base_roundness));
         }
         let pictures = ["brushpatternimagearray", "textureimage", "dualpatternimagearray", "dualtextureimage"].into_iter().filter_map(blob).flat_map(pattern_keys);
         recipe.source = named("clip_studio", values::of_row(vt, vr), pictures);

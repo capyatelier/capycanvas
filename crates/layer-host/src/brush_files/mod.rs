@@ -14,7 +14,7 @@ use layer_core::authored::PortableId;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
 use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
-use layer_core::recipe::{self, Original, Recipe, Source, built_in_picture_name, table::SOURCE_IMAGES};
+use layer_core::recipe::{self, Curve, Effect, How, Input, Original, Recipe, Response, Source, built_in_picture_name, table::SOURCE_IMAGES};
 use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
 use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
@@ -229,6 +229,7 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
 pub(super) const LINEAR_CURVE: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
 pub(super) const FALLING_CURVE: [[f32; 2]; 2] = [[0.0, 1.0], [1.0, 0.0]];
 const FLATTEST_TIP: f32 = 0.02;
+const ASPECT_CURVE_STEPS: usize = 40;
 
 pub(super) fn largest_brush_size() -> f32 {
     layer_ui::NumericControl::brush_size().max as f32
@@ -255,23 +256,34 @@ pub(super) fn input_curves<'a>(
     curves
 }
 
-pub(super) fn start_from_flattest_tip(settings: &mut BTreeMap<String, f32>, curves: &mut CurveOverrides) {
-    for input in PenInput::ALL {
-        let key = format!("roundness@{}", input.key());
-        let Some(BrushCurveKey::Setting(id)) = BrushCurveKey::parse(&key) else { continue };
-        let Some(amount) = settings.get_mut(id).filter(|amount| **amount > 0.0) else { continue };
-        let least = (1.0 - *amount).max(FLATTEST_TIP);
-        *amount = 1.0 - least;
-        let rise = [BrushCurveKey::Setting(id), BrushCurveKey::Input(input)].iter()
-            .find_map(|key| curves.get(key)?.points()).unwrap_or(&LINEAR_CURVE);
-        let fall = (0..16).map(|step| step as f32 / 15.0).map(|at| {
-            let roundness = least + (1.0 - least) * layer_core::curve_value(rise, at).clamp(0.0, 1.0);
-            [at, (least * (1.0 - roundness) / (roundness * (1.0 - least))).clamp(0.0, 1.0)]
-        }).collect();
-        curves.insert(BrushCurveKey::Setting(id), CurveChoice::Points(fall));
-        let roundness = settings.entry("roundness".into()).or_insert(1.0);
-        *roundness = (*roundness * least).max(FLATTEST_TIP);
+pub(super) fn aspect_effect(by: Input, range: [f64; 2], mult: impl Fn(f32) -> f32) -> Option<Effect> {
+    let samples: Vec<f32> = (0..=ASPECT_CURVE_STEPS).map(|step| mult(step as f32 / ASPECT_CURVE_STEPS as f32)).collect();
+    let (lo, hi) = samples.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    if (hi - lo) <= 1e-6 {
+        return ((lo - 1.0).abs() > 1e-6).then_some(Effect::Value(f64::from(lo)));
     }
+    let points = samples.iter().enumerate()
+        .map(|(step, &v)| [step as f64 / ASPECT_CURVE_STEPS as f64, f64::from(((v - lo) / (hi - lo)).clamp(0.0, 1.0))])
+        .collect();
+    Some(Effect::Driven(Response { by, range, curve: Some(Curve { points, straight: true }) }, [f64::from(lo), f64::from(hi)]))
+}
+
+pub(super) fn flatten_aspect_rules(recipe: &mut Recipe) {
+    recipe.main.rules.retain_mut(|rule| {
+        if rule.target != "aspect" || rule.how != How::Multiply { return true; }
+        let Effect::Driven(response, [low, high]) = &rule.effect else { return true };
+        let rise = response.curve.as_ref().map(|curve| {
+            let pts: Vec<[f32; 2]> = curve.points.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
+            layer_core::RuleCurve::new(&pts, curve.straight)
+        });
+        let (least, span) = (*low as f32, (*high - *low) as f32);
+        let Some(effect) = aspect_effect(response.by, response.range, |x| {
+            let y = rise.as_ref().map_or(x, |curve| curve.sample(x)).clamp(0.0, 1.0);
+            1.0 / (least + span * y).clamp(FLATTEST_TIP, 1.0)
+        }) else { return false };
+        rule.effect = effect;
+        true
+    });
 }
 
 pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {
