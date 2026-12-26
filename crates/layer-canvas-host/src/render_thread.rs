@@ -4308,12 +4308,14 @@ impl Worker {
             .chain(self.ink_settle_deadline(frames_pending).into_iter().chain(self.glass_settle_deadline(frames_pending)).map(|due| clamp(stamp.ns(due))))
             .min()
     }
+    fn drawing_presented(&self) -> bool {
+        self.renderer.showing_drawing() && self.last_document.is_some() && self.presented_document == self.last_document
+    }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
-        let showing = self.renderer.showing_drawing();
-        if !showing {
+        if !self.renderer.showing_drawing() {
             self.presented_document = None;
         }
-        let presented = showing && self.last_document.is_some() && self.presented_document == self.last_document;
+        let presented = self.drawing_presented();
         let whole = presented && self.presented_whole;
         (report.presented_drawing.swap(presented, Ordering::AcqRel) != presented) | (report.presented_whole.swap(whole, Ordering::AcqRel) != whole)
     }
@@ -4384,26 +4386,21 @@ impl Worker {
     }
     fn release_frames(&self, report: &Arc<FrameReport>, count: &Arc<AtomicUsize>, admitted: usize) {
         self.wake.canvas_frames_submitted(admitted);
-        if self.platform.release_after_gpu {
-            if admitted > 1 {
-                count.fetch_sub(admitted - 1, Ordering::AcqRel);
-            }
-            if admitted > 0 {
-                let count = Arc::clone(count);
-                let wake = Arc::clone(&self.wake);
-                let presented_chrome = Arc::clone(&self.presented_chrome);
-                let preparation = self.preparation.clone();
-                let report = Arc::clone(report);
-                self.renderer.on_gpu_done(move || {
-                    let previous = count.fetch_sub(1, Ordering::AcqRel);
-                    released(&report, &wake, &presented_chrome);
-                    if previous == 1
-                        && let Some(prep) = &preparation
-                    {
-                        prep.notify();
-                    }
-                });
-            }
+        if self.platform.release_after_gpu || !self.drawing_presented() {
+            let count = Arc::clone(count);
+            let wake = Arc::clone(&self.wake);
+            let presented_chrome = Arc::clone(&self.presented_chrome);
+            let preparation = self.preparation.clone();
+            let report = Arc::clone(report);
+            self.renderer.on_gpu_done(move || {
+                let previous = count.fetch_sub(admitted, Ordering::AcqRel);
+                released(&report, &wake, &presented_chrome);
+                if previous == admitted
+                    && let Some(prep) = &preparation
+                {
+                    prep.notify();
+                }
+            });
         } else {
             count.fetch_sub(admitted, Ordering::AcqRel);
             released(report, &self.wake, &self.presented_chrome);

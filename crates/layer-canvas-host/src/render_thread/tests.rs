@@ -7314,6 +7314,15 @@ fn solid_paint_doc(extent: [u32; 2], rgb: [u8; 4]) -> layer_core::Document {
     doc
 }
 
+fn wait_for_slots(owner: &RenderWorker, worker: &mut Worker) {
+    worker.renderer.wait_idle().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while owner.in_flight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline, "finished frames return their slots");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn solid_packet<'a>(doc: &'a layer_core::Document, view: ViewState, extent: [u32; 2]) -> FramePacket<'a> {
     FramePacket {
         time_seconds: 0.,
@@ -7737,12 +7746,12 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
         };
         let _ = worker.draw(&mut frame, 0, &report, timing).unwrap();
         worker.release_frames(&report, &owner.in_flight, 1);
+        wait_for_slots(owner, worker);
     };
 
     clock.tick(now + period, now + period, period);
-    while !worker.renderer.showing_drawing() {
+    while !worker.renderer.showing_drawing() || !worker.presenter.pipelines_ready(&worker.renderer) {
         deliver_frame(&mut owner, &mut worker, &doc, &mut timing);
-        worker.renderer.wait_idle().unwrap();
     }
     worker.flush_present(false, &report, &owner.in_flight).unwrap();
     while presented_rx.try_recv().is_ok() {}
@@ -7809,6 +7818,78 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
     assert!(presented_rx.try_recv().is_ok(), "chrome-only repeat after B must present");
     let fb_repeat = feedbacks.lock().unwrap().pop_back().expect("chrome repeat feedback");
     assert_eq!(fb_repeat.presentation, 0, "chrome-only repeat after B handoff must have presentation id 0");
+}
+
+#[test]
+fn a_drawing_not_yet_on_screen_sends_no_more_frames_than_its_slots_until_the_gpu_finishes_them() {
+    let extent = [1024u32, 1024];
+    let doc = solid_paint_doc(extent, [30, 120, 220, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+    let platform = CanvasPlatform::test();
+    let (presented_tx, _presented_rx) = mpsc::channel();
+    let (mut owner, commands, _chrome_rx, _reply) = channels(doc.composition().color);
+    let report = owner.report.clone();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform,
+            parent: Box::new(QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default())),
+            transition: None,
+            chrome: None,
+            runtime: Arc::new(crate::platform::test_now_ns as fn() -> u64),
+        },
+        Arc::new(NoopWake),
+        owner.clock.clone(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        doc.composition().color,
+        &layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    ))
+    .unwrap();
+    worker.chrome = visible_chrome();
+    worker.set_view(view, geom).unwrap();
+    owner.geometry = Some(geom);
+    owner.initialized = true;
+    owner.startup.canvas_ready = true;
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Some(Arc::default()), platform);
+    let finished = Arc::new(AtomicUsize::new(0));
+    let mut sent = 0;
+    let mut send = |owner: &mut RenderWorker, worker: &mut Worker, packet: FramePacket<'_>| {
+        owner.submit(packet).unwrap();
+        let mut frame = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+            Command::Frame(frame, _) => Some(frame),
+            _ => None,
+        }).unwrap();
+        worker.draw(&mut frame, 0, &report, &mut timing).unwrap();
+        let done = finished.clone();
+        worker.renderer.on_gpu_done(move || { done.fetch_add(1, Ordering::AcqRel); });
+        worker.release_frames(&report, &owner.in_flight, 1);
+        sent += 1;
+        sent - finished.load(Ordering::Acquire)
+    };
+
+    let paper = layer_core::SceneScope::Members(doc.scene().constant_backdrop().into());
+    let unshown = FramePacket { scene: doc.scene().with_scope(&paper), ..solid_packet(&doc, view, extent) };
+    for frame in 0..200 {
+        if !owner.admits() { wait_for_slots(&owner, &mut worker); }
+        let panned = ViewState { document_to_surface: [1., 0., 0., 1., -(frame as f32), 0.], ..view };
+        let unfinished = send(&mut owner, &mut worker, FramePacket { view: panned, ..unshown });
+        assert!(unfinished <= platform.frames_in_flight, "frame {frame}: {unfinished} frames that never reach the screen piled up on the GPU");
+    }
+    assert!(!worker.renderer.showing_drawing());
+    wait_for_slots(&owner, &mut worker);
+
+    let shown = FramePacket { reset_layers: false, ..solid_packet(&doc, view, extent) };
+    while !worker.drawing_presented() {
+        send(&mut owner, &mut worker, shown);
+        wait_for_slots(&owner, &mut worker);
+    }
+    send(&mut owner, &mut worker, shown);
+    assert_eq!(owner.in_flight.load(Ordering::Acquire), 0, "once the drawing is on screen, a sent frame frees its slot at once");
 }
 
 #[test]
