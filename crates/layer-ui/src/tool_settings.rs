@@ -1001,23 +1001,27 @@ fn counts_stamps(brush: &BrushSnapshot) -> bool { brush.path.fade_steps == 1 && 
 
 pub(crate) fn fade_steps(brush: &BrushSnapshot) -> f32 {
     if !counts_stamps(brush) { return brush.path.fade_steps as f32; }
-    brush.mappings.iter().filter(|rule| rule.sensor == BrushSensor::FadeSteps).map(|rule| rule.input_max).fold(0.0, f32::max)
+    let last = brush.mappings.iter().flat_map(|rule| {
+        let driven = [(rule.sensor, Some(rule.input_max))].into_iter().chain(rule.scale().map(|scale| (scale.sensor, Some(scale.input_max))));
+        driven.chain(rule.when().iter().map(|when| (when.sensor, when.range[1])))
+    });
+    last.filter(|(sensor, _)| *sensor == BrushSensor::FadeSteps).filter_map(|(_, end)| end).fold(0.0, f32::max)
 }
 
 fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
     if value.fract() != 0.0 || !(0.0..=100_000.0).contains(&value) {
         return false;
     }
-    if !counts_stamps(brush) {
+    if value == 0.0 || !counts_stamps(brush) {
         brush.path.fade_steps = value as u32;
         return true;
     }
     let steps = fade_steps(brush);
-    let mut mappings = brush.mappings.to_vec();
-    for rule in mappings.iter_mut().filter(|rule| rule.sensor == BrushSensor::FadeSteps) {
-        [rule.input_min, rule.input_max] = if steps > 0.0 { [rule.input_min, rule.input_max].map(|end| end * value / steps) } else { [0.0, value] };
+    if steps > 0.0 {
+        let mut mappings = brush.mappings.to_vec();
+        for rule in &mut mappings { rule.change_ranges(BrushSensor::FadeSteps, |end| end * value / steps); }
+        brush.mappings = mappings.into();
     }
-    brush.mappings = mappings.into();
     true
 }
 

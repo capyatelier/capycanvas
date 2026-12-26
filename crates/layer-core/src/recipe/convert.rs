@@ -8,10 +8,11 @@ use super::{
 };
 use crate::paper::paper_id_from_asset;
 use crate::{
-    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSecondTip, BrushSensor, BrushSnapshot, BrushTarget,
-    BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine, curve_value,
+    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecondTip, BrushSensor, BrushSnapshot,
+    BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine, curve_value,
 };
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Converted {
@@ -184,6 +185,8 @@ fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<R
     let mut rules = Vec::new();
     let mut added = Vec::new();
     for (i, mapping) in b.mappings.iter().enumerate() {
+        let still = if b.path.fade_steps == 0 { on_a_still_count(mapping) } else { Some(mapping.clone()) };
+        let Some(mapping) = &still else { continue };
         let name = format!("{:?} by {:?}", mapping.target, mapping.sensor);
         let setting = table::settings().filter_map(|s| s.on(engine)).find(|s| s.target == Some(mapping.target));
         let is_amount = |s: &&Setting| matches!(s.field, Field::Amount(target, sensor) if (target, sensor) == (mapping.target, mapping.sensor));
@@ -199,10 +202,22 @@ fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<R
     rules
 }
 
+fn on_a_still_count(mapping: &BrushMapping) -> Option<BrushMapping> {
+    let mut mapping = mapping.clone();
+    let Some(rule) = mapping.rule.as_mut().map(Arc::make_mut) else { return Some(mapping) };
+    if rule.when.iter().any(|when| when.sensor == BrushSensor::FadeSteps && !when.holds(0.0)) { return None; }
+    rule.when.retain(|when| when.sensor != BrushSensor::FadeSteps);
+    if let Some(scale) = rule.scale.as_mut().filter(|scale| scale.sensor == BrushSensor::FadeSteps) {
+        let share = scale.height(0.0);
+        *scale = BrushRuleScale { sensor: BrushSensor::Pressure, input_min: 0.0, input_max: 1.0, curve: Some(RuleCurve::new(&[[0.0, share], [1.0, share]], true)) };
+    }
+    Some(mapping)
+}
+
 fn sensed<const N: usize>(sensor: BrushSensor, ends: [Option<f32>; N], fade_steps: u32) -> Option<(Input, [Option<f64>; N])> {
     let by = *Input::ALL.iter().find(|input| input.sensor() == sensor)?;
     let steps = f64::from(fade_steps);
-    if by == Input::Stamp && fade_steps == 0 || by.turns() && !ends.iter().flatten().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    if by.turns() && !ends.iter().flatten().all(|v| (0.0..=1.0).contains(v)) { return None; }
     Some((by, ends.map(|end| end.map(|v| match by {
         Input::Tilt => degrees(v),
         Input::Twist | Input::Direction => shortest_where(f64::from(v) * 360.0, |d| (d / 360.0) as f32 == v),

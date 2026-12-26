@@ -69,14 +69,10 @@ fn without_what_the_engine_ignores(mut b: BrushSnapshot, recipe: &Recipe) -> Bru
 fn rules_as_compiled(brush: &mut BrushSnapshot, spoken: impl Fn(usize) -> bool) {
     let steps = std::mem::replace(&mut brush.path.fade_steps, 0).max(1) as f32;
     let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, _)| spoken(*index)).map(|(_, mapping)| {
-        let by_stamp = if mapping.sensor == BrushSensor::FadeSteps { steps } else { 1.0 };
-        let rule = mapping.rule.as_deref().filter(|rule| rule.curve.is_some() || rule.scale.is_some() || !rule.when.is_empty()).map(|rule| {
-            let mut rule = BrushRule { key: 0, ..rule.clone() };
-            for end in rule.when.iter_mut().filter(|when| when.sensor == BrushSensor::FadeSteps).flat_map(|when| when.range.iter_mut().flatten()) { *end *= steps; }
-            if let Some(scale) = rule.scale.as_mut().filter(|scale| scale.sensor == BrushSensor::FadeSteps) { (scale.input_min, scale.input_max) = (scale.input_min * steps, scale.input_max * steps); }
-            rule.into()
-        });
-        BrushMapping { input_min: mapping.input_min * by_stamp, input_max: mapping.input_max * by_stamp, rule, ..mapping.clone() }
+        let mut mapping = mapping.clone();
+        mapping.change_ranges(BrushSensor::FadeSteps, |end| end * steps);
+        let said = mapping.rule.take().filter(|rule| rule.curve.is_some() || rule.scale.is_some() || !rule.when.is_empty());
+        BrushMapping { rule: said.map(|rule| BrushRule { key: 0, ..(*rule).clone() }.into()), ..mapping }
     }).collect();
     mappings.sort_by_key(|mapping| mapping.target as u8);
     brush.mappings = mappings.into();

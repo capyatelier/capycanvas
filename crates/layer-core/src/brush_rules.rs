@@ -152,6 +152,13 @@ impl BrushMapping {
         std::iter::once(self.sensor).chain(self.when().iter().map(|when| when.sensor)).chain(self.scale().map(|scale| scale.sensor))
     }
 
+    pub fn change_ranges(&mut self, sensor: BrushSensor, change: impl Fn(f32) -> f32) {
+        if self.sensor == sensor { (self.input_min, self.input_max) = (change(self.input_min), change(self.input_max)); }
+        let Some(rule) = self.rule.as_mut().map(Arc::make_mut) else { return };
+        for end in rule.when.iter_mut().filter(|when| when.sensor == sensor).flat_map(|when| when.range.iter_mut().flatten()) { *end = change(*end); }
+        if let Some(scale) = rule.scale.as_mut().filter(|scale| scale.sensor == sensor) { (scale.input_min, scale.input_max) = (change(scale.input_min), change(scale.input_max)); }
+    }
+
     #[inline]
     pub fn progress(&self, input: f32) -> f32 { progress(self.sensor, [self.input_min, self.input_max], input) }
 

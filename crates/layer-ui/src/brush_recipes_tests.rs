@@ -2,6 +2,7 @@ use super::*;
 use crate::tool_settings::settled;
 use crate::tools::{OWN_BRUSH_FIRST, defaults, stamp_defaults};
 use layer_core::recipe::{Reading, compile, write};
+use layer_core::{BrushSensor, PaintHandle, Point, SourceTarget, Stroke, StrokeId, StrokePoint, StrokeTool};
 use crate::{Localizer, UiLanguage};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -200,6 +201,32 @@ fn an_unsaved_change_never_makes_two_brushes_one() {
     let [sweep, tufts] = ["sweep", "tufts"].map(|picture| converted(picture, &[("second_strength", 0.7)]));
     let image = |recipe: &Recipe| recipe.second.as_ref().unwrap().part.tip.images[0].image.clone();
     assert_eq!([&sweep, &tufts].map(image), ["sweep", "tufts"].map(|name| built_in_picture_name(&format!("builtin:brush-tip/dry-ink-{name}-v1")).unwrap()));
+}
+
+fn stamps(brush: &BrushSnapshot) -> Vec<layer_render::Dab> {
+    let mut brush = brush.clone();
+    brush.mappings = brush.mappings.iter().filter(|rule| !matches!(rule.sensor, BrushSensor::Random | BrushSensor::StrokeRandom)).cloned().collect();
+    let point = |x: f32, pressure| StrokePoint { position: Point { x, y: 40.0 }, pressure, tilt: [0.3, 0.1], twist: 0.0, elapsed_micros: x as u32 * 200 };
+    let target = SourceTarget::Paint(PaintHandle::from_index(1));
+    let stroke = Stroke::new(StrokeId(1), target, StrokeTool::Brush, brush, vec![point(40.0, 0.35), point(700.0, 0.8)]).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
+#[test]
+fn a_landing_follows_its_fade_length_as_the_beta_painted_it() {
+    let sumi = |saved: Value| own_brush(DefaultBrushPreset::Sumi, json!({"settings": saved}));
+    let mut painted = vec![stamps(&beta(&sumi(json!({}))).unwrap())];
+    for length in [0.0, 1.0, 2.0, 7.0, 30.0] {
+        let before = stamps(&beta(&sumi(json!({"fade_steps": length}))).unwrap());
+        for (when, mut tools) in [("saved", sumi(json!({"fade_steps": length}))), ("unsaved", unsaved(sumi(json!({})), &[("fade_steps", length)]))] {
+            tools.wake(OWN);
+            assert!(stamps(&tools.brush(OWN).unwrap()) == before, "{length} {when}");
+        }
+        assert!(!painted.contains(&before), "{length}");
+        painted.push(before);
+    }
 }
 
 #[test]
