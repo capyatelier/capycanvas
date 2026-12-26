@@ -3358,8 +3358,32 @@ fn corner_settings_bar_reaches_the_canvas_corner_on_every_edge_unless_something_
         }
         for position in [P::TopCenter, P::BottomCenter] {
             let b = place_settings_bar_at(&bar, &measure, &resolved, position).0.bounds;
-            assert!((b.x + b.width * 0.5 - (work.x + work.width * 0.5)).abs() <= 0.5, "{label} {position:?}: centred on the canvas {b:?}");
+            assert!((b.x + b.width * 0.5 - (canvas.x + canvas.width * 0.5)).abs() <= 0.5, "{label} {position:?}: centred on the canvas {b:?}");
         }
+    }
+}
+
+#[test]
+fn centered_settings_bar_in_portrait_moves_aside_only_for_brush_controls_in_its_way() {
+    use crate::{Edge, EdgeAlignment as A, SettingsBarPosition as P};
+    let vp = [820., 1180.];
+    for (edge, alignment, in_the_way) in [
+        (Edge::Left, A::Center, false),
+        (Edge::Right, A::Center, false),
+        (Edge::Left, A::Start, false),
+        (Edge::Left, A::End, true),
+        (Edge::Right, A::End, true),
+    ] {
+        let mut s = sketch_with_brush_controls(Some((edge, alignment)), false);
+        s.set_viewport(vp, [820, 1180]).unwrap();
+        let resolved = s.layout(vp);
+        let work = resolved.work_area;
+        let size = [work.width - 2. * CANVAS_BAR_MARGIN, 36.];
+        assert_eq!(resolved.settings_bar_position, P::BottomCenter);
+        let b = place_settings_bar_box(size, &resolved);
+        let center = if in_the_way { work.x + work.width * 0.5 } else { vp[0] * 0.5 };
+        assert!((b.x + b.width * 0.5 - center).abs() <= 0.5, "{edge:?} {alignment:?}: {b:?}, expected centre {center}");
+        assert!(resolved.compact_edges.iter().flat_map(|strip| &strip.toolbars).all(|t| b.intersection(*t).is_none()), "{edge:?} {alignment:?}: {b:?}");
     }
 }
 

@@ -541,14 +541,18 @@ fn bar_has_upper_row(bar: &CanvasBarView) -> bool {
     bar.items.iter().any(|item| item.setting.as_ref().is_some_and(|s| s.row == CanvasBarRow::Upper))
 }
 
-fn place_settings_bar_corner<'a>(
+fn place_settings_bar_slot<'a>(
     area: Bounds, obstacles: impl IntoIterator<Item = &'a Bounds>, size: [f32; 2], two_row: bool, position: SettingsBarPosition,
 ) -> Option<Bounds> {
     let m = CANVAS_BAR_MARGIN;
     let [width, height] = [size[0].min(area.width - 2. * m).max(0.), size[1]];
     let (min_x, max_x) = (area.x + m, (area.x + area.width - m - width).max(area.x + m));
     let (min_y, max_y) = (area.y + m, (area.y + area.height - m - height).max(area.y + m));
-    let x = if position.horizontal() == 0 { min_x } else { max_x };
+    let x = match position.horizontal() {
+        0 => min_x,
+        1 => (area.x + (area.width - width) * 0.5).clamp(min_x, max_x),
+        _ => max_x,
+    };
     let y = if position.is_top() { min_y } else if two_row { (max_y + TWO_ROW_OUTER_PADDING).min(area.y + area.height - height).max(min_y) } else { max_y };
     let candidate = Bounds { x, y, width, height };
     let pad = (m - 0.01).max(0.);
@@ -560,12 +564,16 @@ fn place_settings_bar_corner<'a>(
 fn place_settings_bar_in(resolved: &ResolvedLayout, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition) -> Bounds {
     let toolbars = resolved.compact_edges.iter().flat_map(|strip| &strip.toolbars);
     let status = canvas_info_pill_trailing_status_obstacle(resolved, position);
-    if resolved.phone.is_none() && position.horizontal() != 1
-        && let Some(corner) = place_settings_bar_corner(settings_bar_slot_area(resolved), obstacles.iter().chain(toolbars).chain(&status), size, two_row, position)
-    {
-        return corner;
-    }
     let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
+    let mut slot = settings_bar_slot_area(resolved);
+    if position.horizontal() == 1 {
+        (slot.y, slot.height) = (area.y, area.height);
+    }
+    if resolved.phone.is_none()
+        && let Some(bounds) = place_settings_bar_slot(slot, obstacles.iter().chain(toolbars).chain(&status), size, two_row, position)
+    {
+        return bounds;
+    }
     place_settings_bar_rect(area, obstacles, size, two_row, position)
 }
 

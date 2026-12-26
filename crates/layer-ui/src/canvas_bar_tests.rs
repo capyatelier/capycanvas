@@ -2226,11 +2226,11 @@ fn panel_and_toolbar_drags_keep_bars_in_place_and_replace_once_on_drop() {
     let tb_bounds = s.layout(viewport).groups.into_iter().find(|g| g.id == toolbar).unwrap().bounds;
     let tb_grab = [tb_bounds.x + tb_bounds.width * 0.5, tb_bounds.y + 12.];
     let tb_tear = [viewport[0] * 0.5, viewport[1] * 0.4];
-    let tb_dock_right = [viewport[0] - 24., viewport[1] * 0.5];
+    let tb_dock_bottom = [viewport[0] * 0.5, viewport[1] - 12.];
     let cmd_before_dock = s.canvas_bar_presentation().unwrap().layout.unwrap();
     let set_before_dock = s.settings_bar_presentation().unwrap().layout.unwrap();
     drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Down, tb_grab, viewport);
-    for pos in [[tb_grab[0] + 10., tb_grab[1]], tb_tear, tb_dock_right] {
+    for pos in [[tb_grab[0] + 10., tb_grab[1]], tb_tear, tb_dock_bottom] {
         drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Move, pos, viewport);
         let cmd_pres = *s.canvas_bar_presentation().unwrap();
         let set_pres = *s.settings_bar_presentation().unwrap();
@@ -2239,12 +2239,12 @@ fn panel_and_toolbar_drags_keep_bars_in_place_and_replace_once_on_drop() {
         assert!(!set_pres.suppressed && set_pres.layout == Some(set_before_dock),
             "docked toolbar drag keeps settings bar fixed mid-drag: {set_pres:?}");
     }
-    drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Up, tb_dock_right, viewport);
+    drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Up, tb_dock_bottom, viewport);
     let cmd_after_dock = *s.canvas_bar_presentation().unwrap();
     let set_after_dock = *s.settings_bar_presentation().unwrap();
     assert!(!cmd_after_dock.suppressed && cmd_after_dock.layout.is_some());
     assert!(!set_after_dock.suppressed && set_after_dock.layout.is_some());
-    assert_ne!(set_after_dock.layout, Some(set_before_dock), "settings bar re-places after docked toolbar moves");
+    assert_ne!(set_after_dock.layout, Some(set_before_dock), "settings bar makes room for the toolbar docked where it was");
 
     s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
     let filter_bar = s.state.settings_bar.as_ref().unwrap();
