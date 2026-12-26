@@ -4532,7 +4532,7 @@ mod tests {
         while !host.startup.canvas_ready { frame_step(&mut host, &clock, timeout); }
         for flags in [SampleFlags::INDIRECT_POINTER, SampleFlags::NONE] {
             let start = clock.get() + 1;
-            let due = start + host.session.touch_policy().hold_ns();
+            let due = start + host.session.touch_policy().hold_ns() / 4 * 3;
             for (phase, time) in [(1., start), (3., due + 1)] {
                 let view_revision = host.session.state().camera.revision;
                 host.pointer_batch(PointerBatch {
