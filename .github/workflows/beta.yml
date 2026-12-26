@@ -82,7 +82,7 @@ jobs:
           PY
           fi
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_REF" --jq .sha)
-          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha" | sed -n 's/^version = "\(.*\)"$/\1/p')
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha" --jq .content | base64 -d | sed -n 's/^version = "\(.*\)"$/\1/p')
           if [[ -z "$version" ]]; then
             echo "::error::Cannot read Cargo.toml version at $sha."
             exit 1
