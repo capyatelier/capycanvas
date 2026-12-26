@@ -1,0 +1,66 @@
+name: Android publish
+description: Upload a preserved Android bundle to Google Play, verify and save its Play-signed APK, and promote it
+inputs:
+  workload_identity_provider:
+    description: Google Cloud workload identity provider resource name
+    required: true
+  service_account:
+    description: Google Cloud service account email
+    required: true
+  version:
+    description: Release or beta version label
+    required: true
+  notes:
+    description: Release notes text for Google Play
+    required: true
+  beta:
+    description: Whether this upload is a beta build
+    required: false
+    default: "false"
+  play_open_testing:
+    description: Whether to promote a beta build to Play open testing
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - id: google
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      with:
+        workload_identity_provider: ${{ inputs.workload_identity_provider }}
+        service_account: ${{ inputs.service_account }}
+        token_format: access_token
+        access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+    - name: Upload the preserved bundle as an internal draft
+      shell: bash
+      env:
+        TOKEN: ${{ steps.google.outputs.access_token }}
+        VERSION: ${{ inputs.version }}
+        NOTES: ${{ inputs.notes }}
+      run: python3 tools/build/android_publish.py upload "$VERSION" "dist/capycanvas-$VERSION-android.aab"
+    - shell: bash
+      env:
+        TOKEN: ${{ steps.google.outputs.access_token }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        export JAVA_HOME="${JAVA_HOME_25_X64:?}"
+        export PATH="$JAVA_HOME/bin:$PATH"
+        python3 tools/build/android_apk.py download "$VERSION" "dist/capycanvas-$VERSION-android.apk"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: android-apk-package
+        path: dist/*.apk
+        if-no-files-found: error
+    - name: Roll out the verified build to internal testers
+      shell: bash
+      env:
+        TOKEN: ${{ steps.google.outputs.access_token }}
+        VERSION: ${{ inputs.version }}
+      run: python3 tools/build/android_publish.py promote "$VERSION" internal
+    - name: Promote the beta build to Play open testing
+      if: inputs.beta == 'true' && inputs.play_open_testing == 'true'
+      shell: bash
+      env:
+        TOKEN: ${{ steps.google.outputs.access_token }}
+        VERSION: ${{ inputs.version }}
+      run: python3 tools/build/android_publish.py promote "$VERSION" beta

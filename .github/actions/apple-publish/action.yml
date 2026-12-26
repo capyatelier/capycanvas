@@ -1,0 +1,32 @@
+name: Apple publish
+description: Upload an iPad or Mac Store archive to App Store Connect and distribute betas on TestFlight
+inputs:
+  platform:
+    description: Apple Store platform (ipad or mac-store)
+    required: true
+  label:
+    description: Release or beta version label
+    required: true
+  notes:
+    description: TestFlight release notes text for beta builds
+    required: false
+    default: ""
+  beta:
+    description: Whether this upload is a beta build
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: bash apps/layer-apple-gpu/release.sh "$PLATFORM" publish
+    - name: Distribute the beta build on TestFlight
+      if: inputs.beta == 'true'
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        LABEL: ${{ inputs.label }}
+        NOTES: ${{ inputs.notes }}
+      run: python3 apps/layer-apple-gpu/testflight.py "$PLATFORM" "$LABEL"

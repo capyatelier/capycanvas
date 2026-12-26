@@ -194,6 +194,15 @@ jobs:
           name: android-bundle-package
           path: dist/*.aab
           if-no-files-found: error
+      - if: needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true'
+        uses: ./.github/actions/android-publish
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          version: ${{ needs.version.outputs.label }}
+          notes: ${{ needs.version.outputs.notes }}
+          beta: ${{ needs.version.outputs.beta }}
+          play_open_testing: ${{ needs.version.outputs.play_open_testing }}
 
   windows:
     if: needs.version.outputs.has_windows == 'true'
@@ -316,6 +325,13 @@ jobs:
           name: mac-package
           path: dist/*.dmg
           if-no-files-found: error
+      - if: needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && (matrix.platform == 'ipad' || matrix.platform == 'mac-store')
+        uses: ./.github/actions/apple-publish
+        with:
+          platform: ${{ matrix.platform }}
+          label: ${{ needs.version.outputs.label }}
+          notes: ${{ needs.version.outputs.notes }}
+          beta: ${{ needs.version.outputs.beta }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -327,7 +343,7 @@ jobs:
           if-no-files-found: warn
 
   android-publish:
-    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.has_android == 'true' && needs.android.result == 'success' && (needs.version.outputs.beta == 'true' || ((needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.apple.result == 'success' || needs.apple.result == 'skipped'))) }}
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta != 'true' && needs.version.outputs.has_android == 'true' && needs.android.result == 'success' && (needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.apple.result == 'success' || needs.apple.result == 'skipped') }}
     needs: [version, flatpak, web, android, windows, apple]
     runs-on: ubuntu-24.04
     environment: release
@@ -340,45 +356,17 @@ jobs:
         with:
           name: android-bundle-package
           path: dist
-      - id: google
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      - uses: ./.github/actions/android-publish
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
-      - name: Upload the preserved bundle as an internal draft
-        env:
-          TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.label }}
-          NOTES: ${{ needs.version.outputs.notes }}
-        run: python3 tools/build/android_publish.py upload "$VERSION" "dist/capycanvas-$VERSION-android.aab"
-      - env:
-          TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.label }}
-        run: |
-          export JAVA_HOME="${JAVA_HOME_25_X64:?}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          python3 tools/build/android_apk.py download "$VERSION" "dist/capycanvas-$VERSION-android.apk"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: android-apk-package
-          path: dist/*.apk
-          if-no-files-found: error
-      - name: Roll out the verified build to internal testers
-        env:
-          TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.label }}
-        run: python3 tools/build/android_publish.py promote "$VERSION" internal
-      - name: Promote the beta build to Play open testing
-        if: needs.version.outputs.beta == 'true' && needs.version.outputs.play_open_testing == 'true'
-        env:
-          TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.label }}
-        run: python3 tools/build/android_publish.py promote "$VERSION" beta
+          version: ${{ needs.version.outputs.label }}
+          notes: ${{ needs.version.outputs.notes }}
+          beta: ${{ needs.version.outputs.beta }}
+          play_open_testing: ${{ needs.version.outputs.play_open_testing }}
 
   apple-publish:
-    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.has_apple_store == 'true' && needs.apple.result == 'success' && (needs.version.outputs.beta == 'true' || ((needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped'))) }}
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta != 'true' && needs.version.outputs.has_apple_store == 'true' && needs.apple.result == 'success' && (needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
     needs: [version, flatpak, web, android, windows, apple]
     runs-on: xcode-27
     environment: release
@@ -404,17 +392,16 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
         run: bash apps/layer-apple-gpu/import-signing.sh
-      - run: bash apps/layer-apple-gpu/release.sh ${{ matrix.platform }} publish
-      - name: Distribute the beta build on TestFlight
-        if: needs.version.outputs.beta == 'true'
-        env:
-          LABEL: ${{ needs.version.outputs.label }}
-          NOTES: ${{ needs.version.outputs.notes }}
-        run: python3 apps/layer-apple-gpu/testflight.py "${{ matrix.platform }}" "$LABEL"
+      - uses: ./.github/actions/apple-publish
+        with:
+          platform: ${{ matrix.platform }}
+          label: ${{ needs.version.outputs.label }}
+          notes: ${{ needs.version.outputs.notes }}
+          beta: ${{ needs.version.outputs.beta }}
 
   beta-downloads:
-    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && ((needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success') || (needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success')) }}
-    needs: [version, android-publish, windows]
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && ((needs.version.outputs.has_android == 'true' && needs.android.result == 'success') || (needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success')) }}
+    needs: [version, android, windows]
     runs-on: ubuntu-24.04
     environment: cloudflare
     concurrency:
@@ -434,13 +421,13 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
-      - if: needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success'
+      - if: needs.version.outputs.has_android == 'true' && needs.android.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-apk-package
           path: dist/android
       - name: Publish the Android beta download page
-        if: needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success'
+        if: needs.version.outputs.has_android == 'true' && needs.android.result == 'success'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -516,7 +503,7 @@ jobs:
           publish = os.environ['SIGNED'] == 'true'
           beta = os.environ.get('IS_BETA', 'false') == 'true'
           excluded = 'Hardware required: renderer pixel/reference suites, GPU timestamp/timing and pipeline-cache qualification, native canvas UI journeys, physical pen/touch, HDR, device loss and performance. CPU models and Windows WARP tests do not qualify hardware rendering. Signing and store uploads are exercised only by signed tag runs; processing and App Review are checked separately.'
-          stores = {'archives': ['ipad-archive', 'mac-store-archive'], 'archive_job_result': results.get('apple', {}).get('result', 'skipped'), 'upload_job_result': results.get('apple-publish', {}).get('result', 'skipped'), 'unsigned_dry_run': not publish}
+          stores = {'archives': ['ipad-archive', 'mac-store-archive'], 'archive_job_result': results.get('apple', {}).get('result', 'skipped'), 'upload_job_result': results.get('apple' if (beta and publish) else 'apple-publish', {}).get('result', 'skipped'), 'unsigned_dry_run': not publish}
           report = {'apple_stores': stores, 'commit': os.environ['SOURCE_REF'], 'workflow_commit': os.environ['GITHUB_SHA'], 'ref': os.environ['GITHUB_REF'], 'label': os.environ.get('LABEL', ''), 'beta': beta, 'platforms': json.loads(os.environ.get('PLATFORMS') or '[]'), 'publish': publish, 'windows_packages_only': os.environ.get('WINDOWS_PACKAGES_ONLY', 'false') == 'true', 'jobs': {name: job['result'] for name, job in results.items()}, 'hardware_checks': excluded}
           pathlib.Path('report/results.json').write_text(json.dumps(report, indent=2) + '\n')
           heading = ('Beta' if beta else 'Release') if publish else 'Release dry run'

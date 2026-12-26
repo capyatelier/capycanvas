@@ -9,18 +9,29 @@ import { publishBetaDownloads, renderIndexHtml } from "./publish_beta_downloads.
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const workflow = name => readFileSync(root + `.github/workflows/${name}.yml`, "utf8").replace(/\r\n/g, "\n");
+const action = name => readFileSync(root + `.github/actions/${name}/action.yml`, "utf8").replace(/\r\n/g, "\n");
 const release = workflow("release");
 const beta = workflow("beta");
 const checks = workflow("release-checks");
 const ci = workflow("ci");
+const androidPublishAction = action("android-publish");
+const applePublishAction = action("apple-publish");
 const job = (source, name) => source.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"))?.[1];
+const jobNames = source => [...source.split(/^jobs:\n/m)[1].matchAll(/^  ([a-z0-9-]+):\n/gm)].map(match => match[1]);
+const jobNeeds = body => {
+  const list = body.match(/^    needs: \[(.+)\]$/m)?.[1];
+  if (list) return list.split(/,\s*/);
+  const single = body.match(/^    needs: ([a-z0-9-]+)$/m)?.[1];
+  return single ? [single] : [];
+};
 const evalExpr = (expression, ctx) => Function(
-  "github", "inputs", "needs", "always", "cancelled", "contains",
+  "github", "inputs", "needs", "matrix", "always", "cancelled", "contains",
   `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "").replace(/\bneeds\.([a-z0-9-]+)\./g, 'needs["$1"].')});`,
 )(
   ctx.github ?? {},
   ctx.inputs ?? {},
   ctx.needs ?? {},
+  ctx.matrix ?? {},
   () => true,
   () => Boolean(ctx.cancelled),
   (haystack, needle) => String(haystack).includes(String(needle)),
@@ -54,38 +65,107 @@ test("only tag pushes and tag dispatches with publish=true sign, and only releas
         }
 });
 
-test("stores wait for every selected build on releases and only their own build on betas", () => {
+test("releases gate stores on every selected build while betas approve release once in one wave", () => {
   for (const name of platforms) assert.match(job(release, name), /^    needs: version$/m);
   for (const name of ["android-publish", "apple-publish"]) {
-    const needs = job(release, name).match(/^    needs: \[(.+)\]$/m)[1].split(", ");
+    const needs = jobNeeds(job(release, name));
     for (const prerequisite of platforms) assert.ok(needs.includes(prerequisite), `${name}: ${prerequisite}`);
     assert.ok(!needs.includes("checks"), `${name}: checks`);
   }
   const androidGate = job(release, "android-publish").match(/^    if: (.+)$/m)[1];
   const appleGate = job(release, "apple-publish").match(/^    if: (.+)$/m)[1];
-  const downloadsGate = job(release, "beta-downloads").match(/^    if: (.+)$/m)[1];
+  const downloads = job(release, "beta-downloads");
+  const downloadsGate = downloads.match(/^    if: (.+)$/m)[1];
+  assert.deepEqual(jobNeeds(downloads), ["version", "android", "windows"]);
+  assert.doesNotMatch(downloads, /needs\.android-publish\b/);
   const baseNeeds = (overrides = {}) => ({
-    version: { outputs: { publish: "true", beta: "false", has_android: "true", has_apple_store: "true", has_windows: "false", ...overrides.outputs } },
+    version: {
+      outputs: {
+        publish: "true",
+        beta: "false",
+        has_web: "true",
+        has_linux: "true",
+        has_android: "true",
+        has_windows: "true",
+        has_apple: "true",
+        has_apple_store: "true",
+        ...overrides.outputs,
+      },
+    },
     web: { result: "success" },
     flatpak: { result: "success" },
     android: { result: "success" },
     windows: { result: "success" },
     apple: { result: "success" },
-    "android-publish": { result: "success" },
+    "android-publish": { result: "skipped" },
+    "apple-publish": { result: "skipped" },
+    summary: { result: "success" },
     ...overrides.jobs,
   });
 
   assert.equal(evalExpr(androidGate, { needs: baseNeeds() }), true, "full release");
+  assert.equal(evalExpr(appleGate, { needs: baseNeeds() }), true, "full release apple");
   assert.equal(evalExpr(androidGate, { needs: baseNeeds({ jobs: { windows: { result: "failure" } } }) }), false, "release blocked by failed sibling");
+  assert.equal(evalExpr(appleGate, { needs: baseNeeds({ jobs: { android: { result: "failure" } } }) }), false, "apple release blocked by failed sibling");
   assert.equal(evalExpr(androidGate, { needs: baseNeeds({ jobs: { web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" }, apple: { result: "skipped" } } }) }), true, "partial release");
-  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { apple: { result: "failure" }, web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" } } }) }), true, "beta publishes android even when apple failed");
-  assert.equal(evalExpr(appleGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { android: { result: "failure" }, web: { result: "skipped" }, flatpak: { result: "skipped" }, windows: { result: "skipped" } } }) }), true, "beta publishes apple even when android failed");
+  assert.equal(evalExpr(androidGate, { needs: baseNeeds({ outputs: { beta: "true" } }) }), false, "beta never runs android-publish job");
+  assert.equal(evalExpr(appleGate, { needs: baseNeeds({ outputs: { beta: "true" } }) }), false, "beta never runs apple-publish job");
   assert.equal(evalExpr(androidGate, { needs: baseNeeds({ outputs: { publish: "false" } }) }), false, "dry run never publishes");
   assert.equal(evalExpr(androidGate, { needs: baseNeeds(), cancelled: true }), false, "cancelled never publishes");
 
-  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true" }, jobs: { windows: { result: "skipped" } } }) }), true, "android beta publishes downloads page");
+  const betaCtx = {
+    github: { event_name: "workflow_dispatch", ref_type: "tag" },
+    needs: baseNeeds({ outputs: { beta: "true", has_web: "false" } }),
+  };
+  const releaseEnvForBeta = new Set();
+  const needsGraph = new Map();
+  for (const name of jobNames(release)) {
+    const body = job(release, name);
+    needsGraph.set(name, jobNeeds(body));
+    const gate = body.match(/^    if: (.+)$/m)?.[1];
+    if (gate && !evalExpr(gate, betaCtx)) continue;
+    const envRaw = body.match(/^    environment: (.+)$/m)?.[1]?.trim();
+    if (!envRaw) continue;
+    const envName = envRaw.startsWith("${{") ? evalExpr(envRaw, betaCtx) : envRaw;
+    if (envName === "release") releaseEnvForBeta.add(name);
+  }
+  assert.deepEqual([...releaseEnvForBeta].sort(), ["android", "apple", "flatpak", "windows"]);
+  const ancestors = name => {
+    const seen = new Set();
+    const stack = [...(needsGraph.get(name) ?? [])];
+    while (stack.length) {
+      const parent = stack.pop();
+      if (seen.has(parent)) continue;
+      seen.add(parent);
+      stack.push(...(needsGraph.get(parent) ?? []));
+    }
+    return seen;
+  };
+  for (const name of releaseEnvForBeta) {
+    for (const parent of ancestors(name)) {
+      assert.ok(!releaseEnvForBeta.has(parent), `${name} must not depend on release-env job ${parent}`);
+    }
+  }
+
+  const androidBetaStep = job(release, "android").match(/- if: (.+)\n        uses: \.\/\.github\/actions\/android-publish/)?.[1];
+  assert.ok(androidBetaStep, "android job calls android-publish action on betas");
+  assert.equal(evalExpr(androidBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }) }), true);
+  assert.equal(evalExpr(androidBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "false" } }) }), false);
+  assert.equal(evalExpr(androidBetaStep, { needs: baseNeeds({ outputs: { publish: "false", beta: "true" } }) }), false);
+
+  const appleBetaStep = job(release, "apple").match(/- if: (.+)\n        uses: \.\/\.github\/actions\/apple-publish/)?.[1];
+  assert.ok(appleBetaStep, "apple job calls apple-publish action on betas");
+  for (const platform of ["ipad", "mac-store"]) {
+    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform } }), true, platform);
+    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "false" } }), matrix: { platform } }), false, `${platform} release`);
+    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "false", beta: "true" } }), matrix: { platform } }), false, `${platform} dry run`);
+  }
+  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform: "mac" } }), false, "mac DMG never publishes in apple beta step");
+
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_windows: "false" }, jobs: { windows: { result: "skipped" } } }) }), true, "android beta publishes downloads page");
   assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "false" } }) }), false, "release skips beta-downloads");
-  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "true" }, jobs: { "android-publish": { result: "skipped" }, windows: { result: "success" } } }) }), true, "windows beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "true" }, jobs: { android: { result: "skipped" }, windows: { result: "success" } } }) }), true, "windows beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "true", has_windows: "false" }, jobs: { android: { result: "failure" }, windows: { result: "skipped" } } }) }), false, "failed android beta skips downloads page");
   assert.match(job(release, "release"), /^    needs: \[version, summary\]$/m);
 });
 
@@ -235,12 +315,49 @@ test("Apple Store jobs reuse retained archives without touching DMG packaging", 
   const publish = job(release, "apple-publish");
   assert.match(publish, /platform: \$\{\{ fromJSON\(needs\.version\.outputs\.apple_store_platforms\) \}\}/);
   assert.match(publish, /name: \$\{\{ matrix.platform \}\}-archive/);
-  assert.match(publish, /apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\} publish/);
-  assert.match(publish, /apps\/layer-apple-gpu\/testflight\.py "\$\{\{ matrix\.platform \}\}" "\$LABEL"/);
+  assert.match(publish, /uses: \.\/\.github\/actions\/apple-publish\n/);
+  assert.match(applePublishAction, /bash apps\/layer-apple-gpu\/release\.sh "\$PLATFORM" publish/);
+  assert.match(applePublishAction, /python3 apps\/layer-apple-gpu\/testflight\.py "\$PLATFORM" "\$LABEL"/);
   assert.match(job(release, "apple"), /run: apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\}\n/);
   assert.doesNotMatch(publish, /release\.sh.* build|DEVELOPER_ID|notarytool/);
   assert.match(job(release, "apple"), /if: matrix.platform != 'mac'\n        run: ditto/);
   assert.match(job(release, "apple"), /if: matrix.platform == 'mac'\n        uses: actions\/upload-artifact/);
+});
+
+test("store publish steps live once in composite actions reused by build and publish jobs", () => {
+  const count = (text, pattern) => (text.match(pattern) ?? []).length;
+  for (const [name, source] of [["android-publish", androidPublishAction], ["apple-publish", applePublishAction]]) {
+    assert.match(source, /^  using: composite$/m, name);
+    assert.doesNotMatch(source, /\b(?:secrets|vars)\./, `${name} takes secrets and vars as inputs`);
+    const runSteps = source.split(/^    - /m).slice(1).filter(step => /\brun:/.test(step));
+    assert.ok(runSteps.length > 0, `${name} has run steps`);
+    for (const step of runSteps) assert.match(step, /^ *shell: bash$/m, `${name} run step sets shell: bash`);
+  }
+  assert.equal(count(release, /uses: \.\/\.github\/actions\/android-publish\b/g), 2);
+  assert.equal(count(release, /uses: \.\/\.github\/actions\/apple-publish\b/g), 2);
+  assert.match(job(release, "android"), /uses: \.\/\.github\/actions\/android-publish\b/);
+  assert.match(job(release, "android-publish"), /uses: \.\/\.github\/actions\/android-publish\b/);
+  assert.match(job(release, "apple"), /uses: \.\/\.github\/actions\/apple-publish\b/);
+  assert.match(job(release, "apple-publish"), /uses: \.\/\.github\/actions\/apple-publish\b/);
+
+  for (const pattern of [
+    /google-github-actions\/auth@/g,
+    /tools\/build\/android_publish\.py upload\b/g,
+    /tools\/build\/android_apk\.py download\b/g,
+    /name: android-apk-package\b/g,
+    /tools\/build\/android_publish\.py promote "\$VERSION" internal\b/g,
+    /tools\/build\/android_publish\.py promote "\$VERSION" beta\b/g,
+  ]) {
+    assert.equal(count(androidPublishAction, pattern), 1, `android-publish action: ${pattern}`);
+    assert.equal(count(job(release, "android") + job(release, "android-publish"), pattern), 0, `release.yml android jobs: ${pattern}`);
+  }
+  for (const pattern of [
+    /apps\/layer-apple-gpu\/release\.sh [^\n]* publish\b/g,
+    /apps\/layer-apple-gpu\/testflight\.py\b/g,
+  ]) {
+    assert.equal(count(applePublishAction, pattern), 1, `apple-publish action: ${pattern}`);
+    assert.equal(count(release, pattern), 0, `release.yml: ${pattern}`);
+  }
 });
 
 test("beta downloads publisher uploads, allows, swaps index, prunes stale keys, and always re-allows", async (t) => {

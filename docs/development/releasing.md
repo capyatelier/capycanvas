@@ -504,8 +504,10 @@ the next annotated `vX.Y.Z-beta.N` tag recording the selected platforms and
 Play open-testing option, and dispatches `release.yml` on that tag with
 `publish=true`.
 
-- Every beta push pauses for the `release` environment approval click, builds
-  only the selected platforms, and never creates a GitHub Release.
+- Every beta push asks for one `release` environment approval (builds and store
+  uploads run in the same wave; a release asks for two, builds first and then
+  all-or-nothing store uploads), builds only the selected platforms, and never
+  creates a GitHub Release.
 - Android uploads to Play internal testing (and promotes to Play open testing
   when ticked, or later via **Actions → Promote Android testing release** on
   the beta tag) and publishes the Play-signed APK under
