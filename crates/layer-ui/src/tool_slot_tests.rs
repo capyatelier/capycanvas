@@ -1365,8 +1365,14 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
 
     invoke(&mut s, CommandId::DrawingBrush);
     assert!(!header_item(&s).selected);
-    assert_eq!(header_item(&s).icon, "rectangle");
-    assert_eq!(s.state().tool_slots.fill_and_shape, Some(rect_variant));
+    assert_eq!(header_item(&s).icon, "ruler");
+    assert_eq!(s.state().tool_slots.fill_and_shape, Some(ruler_variant));
+
+    activate_slot(&mut s, anchor);
+    assert!(header_item(&s).selected);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Straight });
+
+    invoke(&mut s, CommandId::DrawingBrush);
 
     let mask_layer = occurrence_token(s.engine.document().working.occurrence.unwrap());
     layer(&mut s, LayerAction::AddMask { id: mask_layer, replace: false });
@@ -1390,7 +1396,7 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     let bad: ToolSlotMemory = serde_json::from_str(r#"{"choices":{},"fill_and_shape":"corrupt"}"#).unwrap();
     assert_eq!(bad.fill_and_shape, None);
     let ruler_saved: ToolSlotMemory = serde_json::from_str(r#"{"choices":{},"fill_and_shape":{"type":"ruler","kind":"straight"}}"#).unwrap();
-    assert_eq!(ruler_saved.fill_and_shape_choice(), ToolVariant::Command { command: CommandId::Fill });
+    assert_eq!(ruler_saved.fill_and_shape_choice(), ruler_variant);
 
     let mut paint = session(Platform::Gtk);
     paint.set_viewport([1400., 900.], [1400, 900]).unwrap();

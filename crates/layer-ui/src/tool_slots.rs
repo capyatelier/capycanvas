@@ -24,7 +24,6 @@ pub enum ToolVariant {
     Gradient {shape:layer_core::GradientShape},
 }
 const FILL_AND_SHAPE_SETS: [ToolSlotId; 4] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Ruler];
-const FILL_AND_SHAPE_REMEMBERED: [ToolSlotId; 3] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -756,7 +755,7 @@ impl ToolSlotMemory {
     pub(crate) fn remember(&mut self, slot: ToolSlotId, variant: ToolVariant) { self.choices.insert(slot, variant); }
     pub(crate) fn fill_and_shape_choice(&self) -> ToolVariant {
         self.fill_and_shape
-            .filter(|v| FILL_AND_SHAPE_REMEMBERED.iter().any(|s| s.variants().contains(v)))
+            .filter(|v| FILL_AND_SHAPE_SETS.iter().any(|s| s.variants().contains(v)))
             .or_else(|| self.get(ToolSlotId::Fill).filter(|v| ToolSlotId::Fill.variants().contains(v)))
             .unwrap_or(command(CommandId::Fill))
     }
@@ -1278,7 +1277,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 updates.push((slot, variant));
             }
         }
-        let fill_shape = FILL_AND_SHAPE_REMEMBERED.iter().find_map(|s| s.active(&self.state));
+        let fill_shape = FILL_AND_SHAPE_SETS.iter().find_map(|s| s.active(&self.state));
         if !updates.is_empty() || fill_shape.is_some() {
             self.mutate_session(|m| {
                 for (slot, variant) in updates {
