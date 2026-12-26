@@ -210,6 +210,22 @@ fn histogram_exact_result_survives_hide_show_until_its_artwork_key_changes() {
 }
 
 #[test]
+fn a_histogram_following_a_playing_filter_does_not_count_as_the_painter_working() {
+    let mut s=session(Platform::Gtk);
+    insert_effect(&mut s,"vhs");
+    histogram_open(&mut s);
+    s.storage_activity=layer_core::package::session_store::CompactionActivity::new();
+    for frame in 2..32 {
+        histogram_reply(&mut s,7,frame*100_000_000);
+        assert!(s.engine.document().has_animated_effects() && !s.histogram.settled);
+    }
+    assert_eq!(s.storage_activity.revision(),0,"the copy an opened drawing needs before it can be recovered would never start");
+    s.pen(event(&s,1,PenPhase::Down,1.));
+    s.frame(3_300_000_000,3_300_000_000).unwrap();
+    assert!(s.storage_activity.revision()>0);
+}
+
+#[test]
 fn hidden_waveform_cache_does_not_wake_unrelated_layout_changes() {
     let mut s=histogram_session();
     s.reveal_panel(Panel::Waveform).unwrap();

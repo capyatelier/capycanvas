@@ -100,7 +100,7 @@ pub(super) fn validate_catalog_labels(catalog: &layer_core::EffectCatalog, l: &L
 
 impl<B: CanvasRenderer> UiSession<B> {
     pub(crate) fn update_shader_idle(&mut self) {
-        self.storage_activity.set_busy(!self.rendering_suspended && (!self.background_readback_idle() || self.operation.transforming() || self.workspace_transition || self.drawing_switch_pending));
+        self.storage_activity.set_busy(!self.rendering_suspended && (!self.painter_idle() || self.operation.transforming() || self.workspace_transition || self.drawing_switch_pending));
         let idle = self.filter_previews_idle() && !self.state.settings_open;
         let speculative_idle = idle && !self.region_tools.requesting() && self.frame_demand_raw() == layer_render::FrameDemand::Wait;
         self.engine.backend().shader_idle(idle, speculative_idle);
@@ -135,9 +135,8 @@ impl<B: CanvasRenderer> UiSession<B> {
             && !self.engine.has_active_stroke()
             && !self.engine.has_pending_document_edits()
     }
-    pub fn background_readback_idle(&self) -> bool {
-        self.filter_previews_idle() && !self.engine.has_pending_input() && self.ui_demand() == layer_render::FrameDemand::Wait
-    }
+    fn painter_idle(&self) -> bool { self.filter_previews_idle() && !self.engine.has_pending_input() }
+    pub fn background_readback_idle(&self) -> bool { self.painter_idle() && self.ui_demand() == layer_render::FrameDemand::Wait }
     pub fn filter_preview_revision(&self) -> u64 {
         self.state.filter_catalog_revision
     }
