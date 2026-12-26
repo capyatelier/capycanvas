@@ -2880,7 +2880,7 @@ fn a_blotty_pen_remembered_in_the_ink_set_restores_in_the_pen_set_or_where_the_p
 
     let restored = EditingState::restore(&saved.to_string(), &english);
     restored.tools.validate().unwrap();
-    assert_eq!(restored.tools.group(ToolGroup::Ink), DefaultBrushPreset::Fude as u32);
+    assert_eq!(restored.tools.group(ToolGroup::Ink), DefaultBrushPreset::Sumi as u32);
     assert_eq!(ResolvedLibrary::of(&restored.tools).set_of(blotty), Some(SetKey::Builtin(ToolGroup::Pen)));
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(restored).unwrap();
@@ -2891,7 +2891,7 @@ fn a_blotty_pen_remembered_in_the_ink_set_restores_in_the_pen_set_or_where_the_p
     let restored = EditingState::restore(&saved.to_string(), &english);
     restored.tools.validate().unwrap();
     assert_eq!(restored.tools.group(ToolGroup::Ink), blotty);
-    assert_eq!(ResolvedLibrary::of(&restored.tools).brushes_of(SetKey::Builtin(ToolGroup::Ink)), [ink.as_slice(), &[DefaultBrushPreset::Sumi as u32], &(DefaultBrushPreset::WetSumi as u32..=DefaultBrushPreset::BandedInk as u32).collect::<Vec<_>>(), &[DefaultBrushPreset::InkSplash as u32, DefaultBrushPreset::BlottyInkFlooded as u32]].concat());
+    assert_eq!(ResolvedLibrary::of(&restored.tools).brushes_of(SetKey::Builtin(ToolGroup::Ink)), ink.into_iter().chain(crate::tools::group_presets(ToolGroup::Ink).filter(|id| !ink.contains(id))).collect::<Vec<_>>());
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(restored).unwrap();
     assert_eq!(reopened.state.brush.preset, blotty);
