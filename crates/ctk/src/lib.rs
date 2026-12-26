@@ -42,7 +42,7 @@ pub use contact_gestures::{
 pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach, outward_edge_reach};
 pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
-pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
+pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SCROLL_FLING_MAX, ScrollCoast, ScrollTracker, SettleSpec, SnapPoints, SwipeStep};
 pub use drag::{
     DirectDrag, DirectGlides, DirectStep, DirectSwipe, PageSwipeTrack, PullDragStep,
     SheetMotionMode, SheetTrack, SheetTrackStep, SwipeClaimStart, SwipeDirection,

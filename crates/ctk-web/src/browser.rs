@@ -69,6 +69,14 @@ pub(crate) fn classify_keyboard(facts: &BrowserFacts) -> KeyboardPlatform {
     if apple { KeyboardPlatform::Apple } else { KeyboardPlatform::Other }
 }
 
+pub(crate) fn host_supplies_scroll_momentum(facts: &BrowserFacts) -> bool {
+    let windows = match facts.client_hints_platform.filter(|platform| !platform.is_empty()) {
+        Some(platform) => platform == "Windows",
+        None => facts.platform.starts_with("Win") || facts.user_agent.contains("Windows"),
+    };
+    classify_keyboard(facts) == KeyboardPlatform::Apple || windows || facts.is_mobile_os()
+}
+
 pub(crate) fn control_click_is_secondary(keyboard: KeyboardPlatform, dom_button: i16, ctrl: bool) -> bool {
     keyboard == KeyboardPlatform::Apple && dom_button == 0 && ctrl
 }
@@ -120,6 +128,11 @@ pub fn browser_keyboard_platform() -> KeyboardPlatform {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn browser_wheel_pinch_decoder() -> WheelPinchDecoder {
     read_browser_facts(wheel_pinch_decoder).unwrap_or(WheelPinchDecoder::Exp)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn browser_host_scroll_momentum() -> bool {
+    read_browser_facts(host_supplies_scroll_momentum).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -230,5 +243,17 @@ mod tests {
         for (name, facts, expected) in cases {
             assert_eq!(wheel_pinch_decoder(&facts), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn mac_windows_and_mobile_browsers_keep_host_scroll_momentum_while_linux_desktop_uses_local_release() {
+        assert!(host_supplies_scroll_momentum(&facts(MAC_CHROME, "MacIntel", Some((false, "macOS")), 0, 1117.)));
+        assert!(host_supplies_scroll_momentum(&facts(MAC_SAFARI, "MacIntel", None, 0, 1117.)));
+        assert!(host_supplies_scroll_momentum(&facts(WINDOWS_CHROME, "Win32", Some((false, "Windows")), 0, 1080.)));
+        assert!(host_supplies_scroll_momentum(&facts(WINDOWS_FIREFOX, "Win32", None, 0, 1080.)));
+        assert!(host_supplies_scroll_momentum(&facts(IPAD_SAFARI, "iPad", None, 5, 820.)));
+        assert!(host_supplies_scroll_momentum(&facts(ANDROID_TABLET, "Linux armv81", Some((false, "Android")), 5, 800.)));
+        assert!(!host_supplies_scroll_momentum(&facts(DESKTOP_CHROME, "Linux x86_64", Some((false, "Linux")), 0, 1080.)));
+        assert!(!host_supplies_scroll_momentum(&facts(CHROME_OS, "Linux x86_64", Some((false, "Chrome OS")), 0, 1080.)));
     }
 }

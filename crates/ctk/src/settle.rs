@@ -6,6 +6,12 @@ const VELOCITY_SAMPLES: usize = 20;
 const VELOCITY_HORIZON_NS: u64 = 100_000_000;
 const VELOCITY_STOPPED_NS: u64 = 40_000_000;
 const SCROLL_FLING_MIN: f32 = 50.0;
+pub const SCROLL_FLING_MAX: f32 = 8000.0;
+pub const SCROLL_GESTURE_GAP_NS: u64 = 40_000_000;
+const DECAY_RUN: usize = 12;
+const DECAY_SPAN: usize = 4;
+const DECAY_RISE: f32 = 0.04;
+const DECAY_DROP: f32 = 0.15;
 const SPLINE_DECELERATION: f64 = 0.015 * 9.80665 * 39.37 * 160.0 * 0.84;
 const SPLINE: [f64; 101] = spline_positions();
 pub const RUBBER_BAND: f32 = 0.55;
@@ -341,6 +347,11 @@ impl DragSettle {
         offset
     }
 
+    pub fn hold_at(&mut self, offset: f32, now_ns: u64) {
+        self.phase = Phase::Held { offset, at_ns: now_ns };
+        self.committed = None;
+    }
+
     pub fn drag_at(&mut self, finger: &mut DragVelocity<1>, spec: &SettleSpec, raw: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         let shown = spec.present(raw);
         finger.move_to([shown], device_ns);
@@ -521,6 +532,131 @@ impl DragSettle {
         self.phase = Phase::Rest(self.target());
         true
     }
+}
+
+fn window_speeds(samples: &[(f32, u64); DECAY_RUN]) -> [f32; DECAY_RUN - DECAY_SPAN] {
+    std::array::from_fn(|i| {
+        let (from, to) = (samples[i].1, samples[i + DECAY_SPAN].1);
+        let travel: f32 = samples[i + 1..=i + DECAY_SPAN].iter().map(|sample| sample.0).sum();
+        if to > from { travel * 1e9 / (to - from) as f32 } else { 0.0 }
+    })
+}
+
+fn decaying(speeds: &[f32]) -> bool {
+    speeds[0] > 0.0 && speeds.windows(2).all(|pair| pair[1] <= pair[0] * (1.0 + DECAY_RISE))
+        && speeds[speeds.len() - 1] <= speeds[0] * (1.0 - DECAY_DROP)
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrollTracker {
+    travel: [f32; 2],
+    input_ns: u64,
+    now_ns: u64,
+    samples: [(f32, u64); DECAY_RUN],
+    velocity: DragVelocity<2>,
+    held: bool,
+    glide: Option<[f32; 2]>,
+}
+
+impl ScrollTracker {
+    pub fn begin(origin: [f32; 2], input_ns: u64, now_ns: u64) -> Self {
+        Self {
+            travel: [0.0; 2], input_ns, now_ns, samples: [(0.0, u64::MAX); DECAY_RUN],
+            velocity: DragVelocity::start(origin, input_ns), held: false, glide: None,
+        }
+    }
+
+    pub fn travel(&self) -> [f32; 2] { self.travel }
+    pub fn add_travel(&mut self, delta: [f32; 2]) { self.travel = [self.travel[0] + delta[0], self.travel[1] + delta[1]]; }
+    pub fn is_system_glide(&self) -> bool { self.glide.is_some() }
+    pub fn release_due_ns(&self) -> Option<u64> { (!self.held).then(|| self.now_ns.saturating_add(SCROLL_GESTURE_GAP_NS)) }
+    pub fn last_interval(&self) -> (u64, f32) {
+        let [.., (_, before), (travel, at)] = self.samples;
+        (at.saturating_sub(before), travel)
+    }
+
+    fn sampled(&self, mag: f32, input_ns: u64) -> [(f32, u64); DECAY_RUN] {
+        let mut samples = self.samples;
+        if samples[DECAY_RUN - 1].1 == input_ns { samples[DECAY_RUN - 1].0 += mag; } else {
+            samples.rotate_left(1);
+            samples[DECAY_RUN - 1] = (mag, input_ns);
+        }
+        samples
+    }
+
+    pub fn is_new_fingers(&self, delta: [f32; 2], gesture: crate::ScrollGesture, input_ns: u64) -> bool {
+        match (gesture, self.glide) {
+            (crate::ScrollGesture::Held, _) => true,
+            (crate::ScrollGesture::Stream, Some(cap)) => {
+                delta[0] * cap[0] + delta[1] * cap[1] < 0.0
+                    || window_speeds(&self.sampled(delta[0].hypot(delta[1]), input_ns))[DECAY_RUN - DECAY_SPAN - 1] > cap[0].hypot(cap[1])
+            }
+            _ => false,
+        }
+    }
+
+    pub fn observe(&mut self, delta: [f32; 2], gesture: crate::ScrollGesture, input_ns: u64, now_ns: u64) -> bool {
+        let new_fingers = self.is_new_fingers(delta, gesture, input_ns);
+        (self.input_ns, self.now_ns, self.held) = (input_ns, now_ns, gesture == crate::ScrollGesture::Held);
+        let mag = delta[0].hypot(delta[1]);
+        if mag == 0.0 { return false; }
+        self.samples = self.sampled(mag, input_ns);
+        let speeds = window_speeds(&self.samples);
+        let cap_speed = speeds.iter().copied().fold(0.0, f32::max) * (1.0 + DECAY_DROP);
+        let cap = [delta[0] / mag * cap_speed, delta[1] / mag * cap_speed];
+        self.glide = match gesture {
+            _ if new_fingers => None,
+            crate::ScrollGesture::Momentum => self.glide.or(Some(cap)),
+            _ => self.glide.or_else(|| decaying(&speeds).then_some(cap)),
+        };
+        true
+    }
+
+    pub fn record_position(&mut self, position: [f32; 2], input_ns: u64) { self.velocity.move_to(position, input_ns); }
+
+    pub fn advance_delta(&mut self, delta: [f32; 2], input_ns: u64) {
+        self.add_travel(delta);
+        self.velocity.move_to(self.travel, input_ns);
+    }
+
+    pub fn release(&self, shown: [f32; 2], now_ns: u64) -> ReleaseHandoff {
+        let mut handoff = self.velocity.release(None, shown, self.input_ns, now_ns);
+        if self.glide.is_some() { handoff.velocity = [0.0; 2]; }
+        handoff
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollCoast {
+    settle: DragSettle,
+    dir: [f32; 2],
+    sampled: f32,
+}
+
+impl ScrollCoast {
+    pub fn start(velocity: [f32; 2], start_ns: u64, now_ns: u64) -> Option<Self> {
+        let raw_speed = velocity[0].hypot(velocity[1]);
+        if !raw_speed.is_finite() || raw_speed <= 0.0 { return None; }
+        let dir = [velocity[0] / raw_speed, velocity[1] / raw_speed];
+        let spec = SettleSpec {
+            free: [0.0, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(),
+            snaps: SnapPoints::Scroll, spring: CAROUSEL_SPRING, fling_velocity: 0.0,
+            first_stop_fling: FirstStopFling::Ordinary, no_overshoot: false,
+        };
+        let mut settle = DragSettle::at(0.0);
+        settle.settle_from(&spec, 0.0, raw_speed.min(SCROLL_FLING_MAX), start_ns, false);
+        settle.settling(now_ns).then_some(Self { settle, dir, sampled: 0.0 })
+    }
+
+    pub fn step(&mut self, now_ns: u64) -> ([f32; 2], bool) {
+        let next = self.settle.sample(now_ns);
+        let delta = next - self.sampled;
+        self.sampled = next;
+        let finished = self.settle.finish(now_ns);
+        ([self.dir[0] * delta, self.dir[1] * delta], !finished && self.settle.is_moving())
+    }
+
+    pub fn target_distance(&self) -> f32 { self.settle.target() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

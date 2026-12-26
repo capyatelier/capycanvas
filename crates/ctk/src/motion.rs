@@ -1763,4 +1763,64 @@ mod tests {
         comp.begin_cross_fade(60);
         assert!(!comp.is_active() && comp.cross_fade_opacity(60).is_none());
     }
+
+    #[test]
+    fn shared_scroll_coast_matches_scroll_view_along_1d_and_diagonal_rays() {
+        let deltas = [3.0, 7.0, 10.0, 12.0, 12.5, 13.0, 12.5, 12.0, 11.5, 11.0];
+        for (lift, frame) in [(true, 16_666_667u64), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
+            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream };
+            let mut rig = TouchpadRig::at(200.0);
+            rig.stream(gesture, &deltas, 0, 8);
+            let (lifted_ns, effects) = if lift { (80 * MS, rig.send(crate::ScrollGesture::Lift, 0.0, 80)) } else { rig.release_after_gap() };
+            let (fling, _) = rig.glide(&effects, lifted_ns, frame);
+
+            let mut tracker = crate::ScrollTracker::begin([0.0, 0.0], 0, 0);
+            for (i, &d) in deltas.iter().enumerate() {
+                let t = i as u64 * 8 * MS;
+                let step = [d * 0.6, d * 0.8];
+                assert!(tracker.observe(step, gesture, t, t));
+                tracker.advance_delta(step, t);
+            }
+            let release_ns = if lift {
+                assert_eq!(tracker.release_due_ns(), None);
+                tracker.observe([0.0, 0.0], crate::ScrollGesture::Lift, 80 * MS, 80 * MS);
+                lifted_ns
+            } else {
+                let due = tracker.release_due_ns().unwrap();
+                assert_eq!(due, 72 * MS + crate::SCROLL_GESTURE_GAP_NS);
+                lifted_ns
+            };
+            let handoff = tracker.release(tracker.travel(), release_ns);
+            let mut coast = crate::ScrollCoast::start(handoff.velocity, handoff.start_ns, release_ns).expect("diagonal coast");
+            let mut total = [0.0f32; 2];
+            for k in 0..=120 {
+                let at = release_ns + k * frame;
+                let (step, moving) = coast.step(at);
+                total[0] += step[0];
+                total[1] += step[1];
+                let list_dist = fling.settle.sample(at) - 304.5;
+                let diag_dist = total[0].hypot(total[1]);
+                assert!((diag_dist - list_dist).abs() < 1e-2, "lift={lift} frame={frame} k={k}: {diag_dist} vs {list_dist}");
+                if !moving { break; }
+            }
+            assert!((total[0] / total[1] - 0.75).abs() < 1e-4);
+        }
+
+        let mut thousand = crate::ScrollCoast::start([600.0, 800.0], 0, 0).expect("1000 px/s coast");
+        assert!((thousand.target_distance() - 194.3).abs() < 0.2, "target={}", thousand.target_distance());
+        let (_, moving_before) = thousand.step(550 * MS);
+        assert!(moving_before);
+        let (_, moving_after) = thousand.step(560 * MS);
+        assert!(!moving_after);
+
+        let mut stationary = crate::ScrollTracker::begin([0.0, 0.0], 0, 0);
+        for i in 0..6 {
+            let t = i * 8 * MS;
+            stationary.observe([0.0, 12.0], crate::ScrollGesture::Held, t, t);
+            stationary.advance_delta([0.0, 12.0], t);
+        }
+        stationary.observe([0.0, 0.0], crate::ScrollGesture::Lift, 120 * MS, 120 * MS);
+        let handoff = stationary.release(stationary.travel(), 120 * MS);
+        assert!(crate::ScrollCoast::start(handoff.velocity, handoff.start_ns, 120 * MS).is_none());
+    }
 }

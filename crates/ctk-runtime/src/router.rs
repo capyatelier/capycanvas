@@ -50,24 +50,25 @@ pub enum ScrollSource { Wheel, Touchpad, Unknown }
 pub enum ScrollDelta { Value120([i32; 2]), Pixels([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollPhase { Update, End, Unknown, Momentum, MomentumEnd }
+pub enum ScrollPhase { Update, End, Unknown, Momentum, MomentumEnd, Cancel }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollMotion {
     pub source: ScrollSource,
     pub delta: ScrollDelta,
     pub phase: ScrollPhase,
+    pub host_momentum: bool,
 }
 
 impl ScrollMotion {
     pub const UI_DETENT_PX: f32 = 48.0;
 
     pub const fn wheel(value120: [i32; 2]) -> Self {
-        Self { source: ScrollSource::Wheel, delta: ScrollDelta::Value120(value120), phase: ScrollPhase::Update }
+        Self { source: ScrollSource::Wheel, delta: ScrollDelta::Value120(value120), phase: ScrollPhase::Update, host_momentum: false }
     }
 
     pub const fn pixels(source: ScrollSource, delta: [f32; 2]) -> Self {
-        Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Unknown }
+        Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Unknown, host_momentum: false }
     }
 
     pub fn ui_delta_logical(self, page_height: Option<f32>) -> [f32; 2] {
@@ -90,7 +91,7 @@ struct ScrollStream {
 impl ScrollStream {
     const NOTCH_PX: f32 = 40.0;
 
-    fn gesture(&mut self, motion: ScrollMotion, time_ns: u64) -> ctk::ScrollGesture {
+    fn classify(&mut self, motion: ScrollMotion, time_ns: u64) -> (ctk::ScrollGesture, bool) {
         let fresh = self.last_ns.replace(time_ns).is_none_or(|last| time_ns.saturating_sub(last) > ctk::SCROLL_GESTURE_GAP_NS);
         self.precise = match (motion.source, motion.delta) {
             (ScrollSource::Wheel, _) => false,
@@ -98,13 +99,15 @@ impl ScrollStream {
             (ScrollSource::Unknown, ScrollDelta::Pixels([x, y])) if fresh => x.abs().max(y.abs()) < Self::NOTCH_PX,
             (ScrollSource::Unknown, _) => self.precise,
         };
-        match (self.precise, motion.phase) {
+        let gesture = match (self.precise, motion.phase) {
             (false, _) => ctk::ScrollGesture::Detent,
             (true, ScrollPhase::Update) => ctk::ScrollGesture::Held,
             (true, ScrollPhase::Unknown) => ctk::ScrollGesture::Stream,
+            (true, ScrollPhase::End) if motion.host_momentum => ctk::ScrollGesture::Stream,
             (true, ScrollPhase::Momentum) => ctk::ScrollGesture::Momentum,
-            (true, ScrollPhase::End | ScrollPhase::MomentumEnd) => ctk::ScrollGesture::Lift,
-        }
+            (true, ScrollPhase::End | ScrollPhase::MomentumEnd | ScrollPhase::Cancel) => ctk::ScrollGesture::Lift,
+        };
+        (gesture, fresh)
     }
 }
 
@@ -112,6 +115,7 @@ impl ScrollStream {
 pub struct ContentScroll {
     pub position_physical: [f32; 2],
     pub motion: ScrollMotion,
+    pub gesture: ctk::ScrollGesture,
     pub modifiers: KeyModifiers,
     pub time_ns: u64,
 }
@@ -142,6 +146,7 @@ pub enum RoutedContentEvent {
         time_ns: u64,
     },
     Scroll(ContentScroll),
+    StopScroll,
     Contact { batch: ContentBatch, route: ContactRoute },
     PenSurfaceContact { batch: ContentBatch },
     Blur,
@@ -437,6 +442,7 @@ pub enum RouterAction {
         time_ns: u64,
     },
     ContentScroll(ContentScroll),
+    ContentStopScroll,
     ContentContact { batch: ContentBatch, route: ContactRoute },
     PenSurfaceContact { batch: ContentBatch },
     ContentBlur,
@@ -562,6 +568,8 @@ pub struct InputRouter {
     arbiter: ContactArbiter,
     last_synced_policy: PalmPolicy,
     scroll_stream: ScrollStream,
+    canvas_scroll_active: bool,
+    canvas_may_coast: bool,
     edge_back: ctk::EdgeBackTrack,
     edge_back_contact: Option<EdgeBackContact>,
     pending_edge: Option<PendingEdgeContact>,
@@ -600,6 +608,8 @@ impl InputRouter {
             arbiter: ContactArbiter::default(),
             last_synced_policy: PalmPolicy::default(),
             scroll_stream: ScrollStream::default(),
+            canvas_scroll_active: false,
+            canvas_may_coast: false,
             edge_back: ctk::EdgeBackTrack::default(),
             edge_back_contact: None,
             pending_edge: None,
@@ -613,6 +623,20 @@ impl InputRouter {
 
     pub fn set_contact_policy(&mut self, policy: PalmPolicy) {
         self.arbiter.set_policy(policy);
+    }
+
+    fn stop_canvas_scroll(&mut self, emit: &mut impl FnMut(RouterAction)) {
+        self.canvas_scroll_active = false;
+        if std::mem::take(&mut self.canvas_may_coast) { emit(RouterAction::ContentStopScroll); }
+    }
+
+    fn emit_canvas_scroll(&mut self, content: ContentScroll, emit: &mut impl FnMut(RouterAction)) {
+        let phase = content.motion.phase;
+        let detent = content.gesture == ctk::ScrollGesture::Detent;
+        self.canvas_scroll_active = !detent && !matches!(phase, ScrollPhase::MomentumEnd | ScrollPhase::Cancel)
+            && !(phase == ScrollPhase::End && !content.motion.host_momentum);
+        self.canvas_may_coast = !detent && !matches!(phase, ScrollPhase::Cancel | ScrollPhase::MomentumEnd);
+        emit(RouterAction::ContentScroll(content));
     }
 
     fn pending_edge_is_live(&self, pending: &PendingEdgeContact) -> bool {
@@ -1760,6 +1784,7 @@ impl InputRouter {
         let TouchInput { slot, phase, position_logical, press_grant, time } = contact;
         match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
             (PointerPhase::Down, Some(pos)) => {
+                self.stop_canvas_scroll(emit);
                 self.sync_palm();
                 let geometry = self.shared.shell.layout.load().palm_geometry();
                 let contact_id = self.next_touch_id;
@@ -2110,6 +2135,7 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
+                if pressed { self.stop_canvas_scroll(&mut emit); }
                 if let Some((active_target, active_button)) = self.pointer_capture
                     && pressed && button == active_button {
                     self.pointer_capture = None;
@@ -2231,6 +2257,7 @@ impl InputRouter {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
                 let delta_logical = motion.ui_delta_logical(None);
                 if let Some((menu, curve)) = self.active_menu() {
+                    self.stop_canvas_scroll(&mut emit);
                     if let Some(pane) = menu.hit_pane(pos, curve)
                         && delta_logical[1].is_finite()
                         && delta_logical[1] != 0.0
@@ -2247,20 +2274,29 @@ impl InputRouter {
                     return;
                 }
                 self.flush_touch(&mut emit);
-                let gesture = self.scroll_stream.gesture(motion, time_ns);
+                let (gesture, fresh) = self.scroll_stream.classify(motion, time_ns);
                 let to_content = !self.pointer_captured_by_ui();
                 let content = ContentScroll {
                     position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
-                    motion, modifiers, time_ns,
+                    motion, gesture, modifiers, time_ns,
                 };
+                let continues_canvas = self.canvas_scroll_active
+                    && to_content
+                    && gesture != ctk::ScrollGesture::Detent
+                    && (!fresh || matches!(motion.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd | ScrollPhase::End | ScrollPhase::Cancel));
+                if continues_canvas {
+                    self.emit_canvas_scroll(content, &mut emit);
+                    return;
+                }
                 if delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4 {
-                    if to_content && !self.hits_ui(pos) { emit(RouterAction::ContentScroll(content)); return; }
-                    if gesture == ctk::ScrollGesture::Detent { return; }
+                    if to_content && !self.hits_ui(pos) { self.emit_canvas_scroll(content, &mut emit); return; }
+                    if gesture == ctk::ScrollGesture::Detent { self.stop_canvas_scroll(&mut emit); return; }
                 }
                 let Some(presentation) = self.shared.ui.pin_presented_scene_at_for(pos, false) else {
-                    if to_content { emit(RouterAction::ContentScroll(content)); }
+                    if to_content { self.emit_canvas_scroll(content, &mut emit); } else { self.stop_canvas_scroll(&mut emit); }
                     return;
                 };
+                self.stop_canvas_scroll(&mut emit);
                 let scene_seq = presentation.scene_seq;
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
@@ -2330,6 +2366,7 @@ impl InputRouter {
                 rotation_radians,
             } => {
                 if phase == GesturePhase::Begin {
+                    self.stop_canvas_scroll(&mut emit);
                     self.flush_touch(&mut emit);
                     let origin = origin_logical.unwrap_or(self.pointer_logical);
                     self.end_active_pinch(&mut emit);
@@ -2377,6 +2414,7 @@ impl InputRouter {
                 let position_physical = position_logical.map(|n| n * scale);
                 match phase {
                     PointerPhase::Down => {
+                        self.stop_canvas_scroll(&mut emit);
                         if self.trackpad_touches.is_empty() {
                             self.flush_touch(&mut emit);
                             self.trackpad_ignored = !self.touch_contacts.is_empty() || self.hits_ui(self.pointer_logical);
@@ -2398,6 +2436,7 @@ impl InputRouter {
                 }
             }
             RouterInput::Key { key, time_ns } => {
+                if matches!(key, ctk::KeyEvent::Press { .. }) { self.stop_canvas_scroll(&mut emit); }
                 if matches!(key, ctk::KeyEvent::Press { .. } | ctk::KeyEvent::End(ctk::KeyEnd::Released(_))) {
                     self.flush_touch(&mut emit);
                 }
@@ -2427,6 +2466,7 @@ impl InputRouter {
             }
             RouterInput::Lifecycle { state, scale, time } => {
                 if state != Lifecycle::Active && state != self.shared.shell.lifecycle() {
+                    self.stop_canvas_scroll(&mut emit);
                     self.end_contacts(scale, time, &mut emit);
                     emit(RouterAction::ContentBlur);
                 }
@@ -2434,6 +2474,7 @@ impl InputRouter {
             }
             RouterInput::WindowFocus { focused, scale, time } => {
                 if !focused {
+                    self.stop_canvas_scroll(&mut emit);
                     let pending = std::mem::take(&mut self.pending_touch);
                     let active = self.active_touch_positions();
                     let actions: Vec<_> = active.iter().map(|&(id, _)| {
@@ -2472,6 +2513,7 @@ impl InputRouter {
         let (first, last) = (*batch.first(), *batch.last());
         let route = match batch.kind() {
             BatchKind::Real => {
+                if first.phase == PenPhase::Down { self.stop_canvas_scroll(&mut *emit); }
                 self.flush_touch(&mut *emit);
                 let mut route = PenRoute::Content;
                 if first.phase == PenPhase::Down {
@@ -2865,6 +2907,7 @@ pub fn dispatch_content_action(
         RouterAction::ContentTrackpadTouch { id, phase, position_physical, time_ns } =>
             RoutedContentEvent::TrackpadTouch { id, phase, position_physical, time_ns },
         RouterAction::ContentScroll(scroll) => RoutedContentEvent::Scroll(scroll),
+        RouterAction::ContentStopScroll => RoutedContentEvent::StopScroll,
     };
     if let Some(sink) = sink {
         sink.on_content_event(event);
@@ -4127,16 +4170,16 @@ mod tests {
             offset_y: 10.0, max_scroll_y: 200.0, axis: ctk::GestureAxis::Vertical,
         }]);
         let web = |dy| ScrollMotion::pixels(ScrollSource::Unknown, [0.0, dy]);
-        let lift = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::End };
+        let lift = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::End, host_momentum: false };
         let ms = 1_000_000;
         let stream = [
             (web(3.0), 0), (web(5.5), 8), (lift, 16),
             (web(100.0), 200), (web(4.0), 210),
             (web(4.0), 400),
             (ScrollMotion::wheel([0, 120]), 600),
-            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 2.0]), phase: ScrollPhase::Update }, 610),
-            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 1.5]), phase: ScrollPhase::Momentum }, 626),
-            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::MomentumEnd }, 642),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 2.0]), phase: ScrollPhase::Update, host_momentum: false }, 610),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 1.5]), phase: ScrollPhase::Momentum, host_momentum: false }, 626),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::MomentumEnd, host_momentum: false }, 642),
         ];
         let mut gestures = Vec::new();
         for (motion, at) in stream {
@@ -4158,6 +4201,45 @@ mod tests {
             motion: ScrollMotion::pixels(ScrollSource::Touchpad, [0.0, 25.0]), modifiers: KeyModifiers::default(), time_ns: 700 * ms });
         assert!(f.comp_rx.try_recv().is_err(), "a touchpad scroll past the end is left to the scroll view's rubber band");
         assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { gesture: Stream, .. })));
+    }
+
+    #[test]
+    fn canvas_scroll_latches_through_momentum_and_stops_before_ui_interrupts() {
+        let mut f = RouterFixture::new();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        regions.push(Rect::new(0.0, 0.0, 200.0, 400.0), true, None);
+        f.shared.ui.publish_presented_hits(1, regions.build());
+        let ms = 1_000_000;
+        let mods = KeyModifiers::default();
+
+        let update = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([4.0, 6.0]), phase: ScrollPhase::Update, host_momentum: true };
+        let end = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::End, host_momentum: true };
+        let mom = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([3.0, 4.0]), phase: ScrollPhase::Momentum, host_momentum: true };
+        let mom_end = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::MomentumEnd, host_momentum: true };
+
+        assert!(matches!(f.send(RouterInput::Scroll { position_logical: Some([500.0, 200.0]), scale: 1.0, motion: update, modifiers: mods, time_ns: 10 * ms }).as_slice(), [RouterAction::ContentScroll(_)]));
+        assert!(matches!(f.send(RouterInput::Scroll { position_logical: Some([50.0, 200.0]), scale: 1.0, motion: end, modifiers: mods, time_ns: 18 * ms }).as_slice(), [RouterAction::ContentScroll(_)]));
+        assert!(matches!(f.send(RouterInput::Scroll { position_logical: Some([50.0, 200.0]), scale: 1.0, motion: mom, modifiers: mods, time_ns: 26 * ms }).as_slice(), [RouterAction::ContentScroll(_)]));
+        assert!(matches!(f.send(RouterInput::Scroll { position_logical: Some([50.0, 200.0]), scale: 1.0, motion: mom_end, modifiers: mods, time_ns: 34 * ms }).as_slice(), [RouterAction::ContentScroll(_)]));
+
+        let local_stream = ScrollMotion::pixels(ScrollSource::Unknown, [4.0, 6.0]);
+        for (idx, interrupt) in [
+            RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(110 * ms) },
+            RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([50.0, 200.0]), press_grant: None, time: InputTimestamp::same(110 * ms) }] },
+            RouterInput::Key { key: ctk::KeyEvent::Press { key: ctk::KeyPress { keysym: 0x61, utf8: "a".into(), modifiers: mods }, phase: ctk::KeyPhase::Down(None) }, time_ns: 110 * ms },
+            RouterInput::Scroll { position_logical: Some([50.0, 200.0]), scale: 1.0, motion: ScrollMotion::wheel([0, 120]), modifiers: mods, time_ns: 200 * ms },
+            RouterInput::Pinch { phase: GesturePhase::Begin, origin_logical: Some([50.0, 200.0]), delta_logical: [0.0; 2], scale_factor: 1.0, gesture_scale: Some(1.0), rotation_radians: 0.0 },
+            RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(110 * ms) },
+        ].into_iter().enumerate() {
+            f.send(pointer_enter([50.0, 200.0]));
+            let t0 = (idx as u64 + 1) * 500 * ms;
+            assert!(matches!(f.send(RouterInput::Scroll { position_logical: Some([500.0, 200.0]), scale: 1.0, motion: local_stream, modifiers: mods, time_ns: t0 }).as_slice(), [RouterAction::ContentScroll(_)]));
+            let out = f.send(interrupt);
+            assert!(out.iter().any(|a| matches!(a, RouterAction::ContentStopScroll)), "interrupt {idx} must signal ContentStopScroll: {out:?}");
+            f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(t0 + 20 * ms) });
+            f.send(RouterInput::TouchCancelAll { scale: 1.0, time: InputTimestamp::same(t0 + 20 * ms) });
+            f.send(RouterInput::Pinch { phase: GesturePhase::End, origin_logical: Some([50.0, 200.0]), delta_logical: [0.0; 2], scale_factor: 1.0, gesture_scale: Some(1.0), rotation_radians: 0.0 });
+        }
     }
 
     #[test]

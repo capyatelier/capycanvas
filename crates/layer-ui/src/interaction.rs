@@ -76,6 +76,19 @@ pub enum ScrollAmount {
     Pixels([f32; 2]),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ScrollResult {
+    pub change: crate::UiChange,
+    pub pan_logical: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GlidePanStep {
+    pub change: crate::UiChange,
+    pub moved: bool,
+    pub can_continue: bool,
+}
+
 impl ScrollAmount {
     const DETENT_PX: f32 = 40.0;
 

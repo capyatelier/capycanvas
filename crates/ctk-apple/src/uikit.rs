@@ -53,7 +53,8 @@ use std::sync::{Arc, Mutex};
 
 const SECONDARY_BUTTON: isize = 1 << 1;
 const DISPLAY_GAMUT_P3: isize = 1;
-const SCROLL_TYPES_ALL: isize = 3;
+const SCROLL_TYPES_DISCRETE: isize = 1 << 0;
+const SCROLL_TYPES_CONTINUOUS: isize = 1 << 1;
 const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
 const KEYBOARD_WILL_SHOW: &str = "UIKeyboardWillShowNotification";
 const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
@@ -178,16 +179,12 @@ define_class!(
 
         #[unsafe(method(trackpadScrolled:))]
         fn trackpad_scrolled(&self, recognizer: &UIPanGestureRecognizer) {
-            let moved = recognizer.translationInView(Some(self));
-            recognizer.setTranslation_inView(CGPoint::new(0., 0.), Some(self));
-            let ended = !matches!(recognizer.state(), UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed);
-            let motion = ScrollMotion {
-                source: ScrollSource::Touchpad,
-                delta: ScrollDelta::Pixels([-moved.x as f32, -moved.y as f32]),
-                phase: if ended { ScrollPhase::End } else { ScrollPhase::Update },
-            };
-            let point = recognizer.locationInView(Some(self));
-            with_state(|state| state.scroll([point.x as f32, point.y as f32], motion, text_input::no_modifiers(), uptime_ns()));
+            self.route_pan_scroll(recognizer, ScrollSource::Touchpad);
+        }
+
+        #[unsafe(method(wheelScrolled:))]
+        fn wheel_scrolled(&self, recognizer: &UIPanGestureRecognizer) {
+            self.route_pan_scroll(recognizer, ScrollSource::Wheel);
         }
 
         #[unsafe(method(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:))]
@@ -743,21 +740,40 @@ impl CtkView {
         let hover = unsafe { UIHoverGestureRecognizer::initWithTarget_action(UIHoverGestureRecognizer::alloc(mtm), Some(target), Some(sel!(pointerHovered:))) };
         hover.setAllowedTouchTypes(&pointer);
         self.addGestureRecognizer(&hover);
-        let recognizers: [(&AnyClass, Sel, &NSArray<NSNumber>); 3] = [
-            (UIPinchGestureRecognizer::class(), sel!(trackpadPinched:), &pointer),
-            (UIRotationGestureRecognizer::class(), sel!(trackpadRotated:), &pointer),
-            (UIPanGestureRecognizer::class(), sel!(trackpadScrolled:), &NSArray::new()),
+        let recognizers: [(&AnyClass, Sel, &NSArray<NSNumber>, Option<isize>); 4] = [
+            (UIPinchGestureRecognizer::class(), sel!(trackpadPinched:), &pointer, None),
+            (UIRotationGestureRecognizer::class(), sel!(trackpadRotated:), &pointer, None),
+            (UIPanGestureRecognizer::class(), sel!(trackpadScrolled:), &NSArray::new(), Some(SCROLL_TYPES_CONTINUOUS)),
+            (UIPanGestureRecognizer::class(), sel!(wheelScrolled:), &NSArray::new(), Some(SCROLL_TYPES_DISCRETE)),
         ];
-        for (class, action, touch_types) in recognizers {
+        for (class, action, touch_types, scroll_mask) in recognizers {
             let recognizer: Retained<UIGestureRecognizer> = unsafe { msg_send![msg_send![class, alloc], initWithTarget: target, action: action] };
             recognizer.setAllowedTouchTypes(touch_types);
             recognizer.setCancelsTouchesInView(false);
             let _: () = unsafe { msg_send![&*recognizer, setDelegate: target] };
-            if action == sel!(trackpadScrolled:) {
-                let _: () = unsafe { msg_send![&*recognizer, setAllowedScrollTypesMask: SCROLL_TYPES_ALL] };
+            if let Some(mask) = scroll_mask {
+                let _: () = unsafe { msg_send![&*recognizer, setAllowedScrollTypesMask: mask] };
             }
             self.addGestureRecognizer(&recognizer);
         }
+    }
+
+    fn route_pan_scroll(&self, recognizer: &UIPanGestureRecognizer, source: ScrollSource) {
+        let moved = recognizer.translationInView(Some(self));
+        recognizer.setTranslation_inView(CGPoint::new(0., 0.), Some(self));
+        let phase = match recognizer.state() {
+            UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => ScrollPhase::Update,
+            UIGestureRecognizerState::Ended => ScrollPhase::End,
+            _ => ScrollPhase::Cancel,
+        };
+        let motion = ScrollMotion {
+            source,
+            delta: ScrollDelta::Pixels([-moved.x as f32, -moved.y as f32]),
+            phase,
+            host_momentum: false,
+        };
+        let point = recognizer.locationInView(Some(self));
+        with_state(|state| state.scroll([point.x as f32, point.y as f32], motion, text_input::no_modifiers(), uptime_ns()));
     }
 
     fn trackpad(&self, recognizer: &UIGestureRecognizer, part: GesturePart, factor: f32, rotation_radians: f32) {

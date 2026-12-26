@@ -1764,6 +1764,7 @@ impl ShellState {
             source: if touchpad { ScrollSource::Touchpad } else { ScrollSource::Wheel },
             delta: ScrollDelta::Value120(if horizontal { [value120, 0] } else { [0, -value120] }),
             phase: ScrollPhase::Unknown,
+            host_momentum: true,
         };
         let modifiers = self.refresh_modifiers();
         self.route_input(RouterInput::Scroll {

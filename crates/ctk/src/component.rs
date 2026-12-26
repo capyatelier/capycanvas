@@ -2379,13 +2379,9 @@ struct ThumbDragState {
     start_offset_y: f32,
 }
 
-const SCROLL_FLING_MAX: f32 = 8000.0;
 const SCROLL_REACH: f32 = 400.0;
-pub const SCROLL_GESTURE_GAP_NS: u64 = 40_000_000;
-const DECAY_RUN: usize = 12;
-const DECAY_SPAN: usize = 4;
-const DECAY_RISE: f32 = 0.04;
-const DECAY_DROP: f32 = 0.15;
+pub use crate::settle::SCROLL_GESTURE_GAP_NS;
+use crate::settle::{SCROLL_FLING_MAX, ScrollTracker};
 
 pub fn scroll_settle_spec(max_scroll_y: f32, edge: crate::settle::Zone) -> crate::SettleSpec {
     crate::SettleSpec {
@@ -2416,8 +2412,6 @@ struct ScrollDragState {
     start_raw_y: f32,
     edge: crate::settle::Zone,
     settle: crate::DragSettle,
-    finger: crate::DragVelocity<1>,
-    now_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2430,76 +2424,34 @@ struct PreciseScrollOwner<T, K> {
 #[derive(Clone, Debug)]
 struct PreciseScroll {
     drag: ScrollDragState,
-    travel: f32,
-    input_ns: u64,
-    samples: [(f32, u64); DECAY_RUN],
-    held: bool,
-    glide: Option<f32>,
+    tracker: ScrollTracker,
     spent: bool,
 }
 
 enum PreciseStep { Still, Follow(f32), Rebound(crate::ReleaseHandoff) }
 
-fn window_speeds(samples: &[(f32, u64); DECAY_RUN]) -> [f32; DECAY_RUN - DECAY_SPAN] {
-    std::array::from_fn(|i| {
-        let (from, to) = (samples[i].1, samples[i + DECAY_SPAN].1);
-        let travel: f32 = samples[i + 1..=i + DECAY_SPAN].iter().map(|sample| sample.0).sum();
-        if to > from { travel * 1e9 / (to - from) as f32 } else { 0.0 }
-    })
-}
-
-fn decaying(speeds: &[f32]) -> bool {
-    speeds[0] > 0.0 && speeds.windows(2).all(|pair| pair[1] <= pair[0] * (1.0 + DECAY_RISE))
-        && speeds[speeds.len() - 1] <= speeds[0] * (1.0 - DECAY_DROP)
-}
-
 impl PreciseScroll {
-    fn sampled(&self, delta: f32, input_ns: u64) -> [(f32, u64); DECAY_RUN] {
-        let mut samples = self.samples;
-        if samples[DECAY_RUN - 1].1 == input_ns {
-            samples[DECAY_RUN - 1].0 += delta.abs();
-        } else {
-            samples.rotate_left(1);
-            samples[DECAY_RUN - 1] = (delta.abs(), input_ns);
-        }
-        samples
-    }
-
-    fn new_fingers(&self, delta: f32, input: &crate::ScrollInput) -> bool {
-        match (input.gesture, self.glide) {
-            (crate::ScrollGesture::Held, _) => true,
-            (crate::ScrollGesture::Stream, Some(cap)) =>
-                delta * cap < 0.0 || window_speeds(&self.sampled(delta, input.input_ns))[DECAY_RUN - DECAY_SPAN - 1] > cap.abs(),
-            _ => false,
-        }
-    }
-
     fn scroll(&mut self, spec: &crate::SettleSpec, delta: f32, input: &crate::ScrollInput) -> PreciseStep {
-        let new_fingers = self.new_fingers(delta, input);
-        (self.input_ns, self.drag.now_ns, self.held) = (input.input_ns, input.now_ns, input.gesture == crate::ScrollGesture::Held);
-        if delta == 0.0 { return PreciseStep::Still; }
-        self.samples = self.sampled(delta, input.input_ns);
-        let speeds = window_speeds(&self.samples);
-        let cap = delta.signum() * speeds.iter().copied().fold(0.0, f32::max) * (1.0 + DECAY_DROP);
-        self.glide = match input.gesture {
-            _ if new_fingers => None,
-            crate::ScrollGesture::Momentum => self.glide.or(Some(cap)),
-            _ => self.glide.or_else(|| decaying(&speeds).then_some(cap)),
-        };
-        let raw = self.drag.start_raw_y + self.travel + delta;
+        if !self.tracker.observe([delta, 0.0], input.gesture, input.input_ns, input.now_ns) {
+            return PreciseStep::Still;
+        }
+        let raw = self.drag.start_raw_y + self.tracker.travel()[0] + delta;
         if self.spent { return PreciseStep::Still; }
-        if self.glide.is_some() && spec.present(raw) != raw {
+        if self.tracker.is_system_glide() && spec.present(raw) != raw {
             self.spent = true;
             let (edge, crossed) = (raw.clamp(spec.free[0], spec.free[1]), spec.present(raw - delta) == raw - delta);
-            let [.., (_, before), (travel, at)] = self.samples;
-            let (span, travel) = (at.saturating_sub(before) as f32, travel.copysign(delta));
+            let (span, travel) = self.tracker.last_interval();
+            let (span, travel) = (span as f32, travel.copysign(delta));
             let from = if crossed { edge } else { self.drag.settle.sample(input.now_ns) };
             let lead = if crossed { (span * (raw - edge) / travel) as u64 } else { 0 };
             let velocity = if span > 0.0 && delta * (raw - edge) > 0.0 { travel * 1e9 / span } else { 0.0 };
             return PreciseStep::Rebound(crate::ReleaseHandoff { from: [from, 0.0], velocity: [velocity, 0.0], start_ns: input.now_ns.saturating_sub(lead) });
         }
-        self.travel += delta;
-        PreciseStep::Follow(self.drag.settle.drag_at(&mut self.drag.finger, spec, raw, input.input_ns, input.now_ns, false))
+        self.tracker.add_travel([delta, 0.0]);
+        let shown = spec.present(raw);
+        self.tracker.record_position([shown, 0.0], input.input_ns);
+        self.drag.settle.hold_at(shown, input.now_ns);
+        PreciseStep::Follow(shown)
     }
 }
 
@@ -2809,20 +2761,24 @@ impl ScrollView {
             crate::ScrollGesture::Lift if self.precise.is_none() && delta == 0.0 => return Update::consumed(),
             _ => {}
         }
-        if self.precise.as_ref().is_some_and(|precise| precise.spent && precise.new_fingers(delta, input)) { self.precise = None; }
+        if self.precise.as_ref().is_some_and(|precise| precise.spent && precise.tracker.is_new_fingers([delta, 0.0], input.gesture, input.input_ns)) { self.precise = None; }
         let mut resp = Update::consumed();
         if self.precise.is_none() {
             resp.push_effect(Effect::CancelFling(self.key));
             let shown = self.shown_offset_y();
             self.hold_at(shown, binding.max_scroll_y);
-            let (mut settle, mut finger) = (crate::DragSettle::at(shown), crate::DragVelocity::default());
-            settle.press_at(&mut finger, input.input_ns, input.now_ns);
+            let mut settle = crate::DragSettle::at(shown);
+            settle.hold_at(shown, input.now_ns);
             let edge = self.touchpad_edge();
             let drag = ScrollDragState {
                 scroll_id: binding.scroll_id, transform_id: binding.transform_id, max_scroll_y: binding.max_scroll_y,
-                start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(shown), edge, settle, finger, now_ns: input.now_ns,
+                start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(shown), edge, settle,
             };
-            self.precise = Some(Box::new(PreciseScroll { drag, travel: 0.0, input_ns: input.input_ns, samples: [(0.0, u64::MAX); DECAY_RUN], held: false, glide: None, spent: false }));
+            self.precise = Some(Box::new(PreciseScroll {
+                drag,
+                tracker: ScrollTracker::begin([shown, 0.0], input.input_ns, input.now_ns),
+                spent: false,
+            }));
         }
         let step = self.precise.as_mut().map_or(PreciseStep::Still, |precise| {
             let spec = scroll_settle_spec(binding.max_scroll_y, precise.drag.edge);
@@ -2852,14 +2808,12 @@ impl ScrollView {
     fn follows_scroll(&self) -> bool { self.precise.as_ref().is_some_and(|precise| !precise.spent) }
 
     pub fn scroll_release_due(&self) -> Option<u64> {
-        self.precise.as_ref().filter(|precise| !precise.held).map(|precise| precise.drag.now_ns.saturating_add(SCROLL_GESTURE_GAP_NS))
+        self.precise.as_ref().and_then(|precise| precise.tracker.release_due_ns())
     }
 
     pub fn release_scroll<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
         let Some(precise) = self.precise.take().filter(|precise| !precise.spent) else { return Update::ignored() };
-        let spec = scroll_settle_spec(precise.drag.max_scroll_y, precise.drag.edge);
-        let mut handoff = precise.drag.settle.release_handoff(&precise.drag.finger, &spec, None, precise.input_ns, now_ns);
-        if precise.glide.is_some() { handoff.velocity = [0.0; 2]; }
+        let handoff = precise.tracker.release([precise.drag.settle.sample(now_ns), 0.0], now_ns);
         self.settle_scroll(precise.drag, handoff, now_ns)
     }
 

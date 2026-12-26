@@ -289,7 +289,12 @@ impl ModelMsg for OwnerMsg {
 
     fn route(&self) -> Route {
         match self {
-            OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
+            OwnerMsg::Contact { .. }
+            | OwnerMsg::PenSurfaceContact { .. }
+            | OwnerMsg::Touch(_)
+            | OwnerMsg::Pointer { .. }
+            | OwnerMsg::PointerHover(_)
+            | OwnerMsg::StopScroll => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -302,11 +307,7 @@ impl ModelMsg for OwnerMsg {
                     && batch.samples().iter().any(|s| s.phase == layer_engine::PenPhase::Down)
             }
             OwnerMsg::Touch(touches) => touches.iter().any(|t| t.phase == ContactPhase::Down),
-            OwnerMsg::Pointer {
-                phase: ContactPhase::Down,
-                button: PointerButton::Primary | PointerButton::Secondary,
-                ..
-            } => true,
+            OwnerMsg::Pointer { phase: ContactPhase::Down, .. } | OwnerMsg::StopScroll => true,
             _ => false,
         }
     }
@@ -757,6 +758,7 @@ struct OwnerRuntime {
     touch_points: HashMap<u64, [f32; 2]>,
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
+    pan_momentum: crate::owner_state::CanvasPanMomentum,
     action_seq: ctk::AckedSeq,
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
@@ -1549,8 +1551,9 @@ impl OwnerRuntime {
     }
 
     fn navigating(&self, now_ns: u64, period_ns: u64) -> bool {
-        self.navigation_input_ns != 0
-            && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2
+        self.pan_momentum.is_coasting()
+            || (self.navigation_input_ns != 0
+                && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2)
     }
 
     fn navigating_now(&self, now_ns: u64) -> bool {
@@ -1627,6 +1630,13 @@ impl OwnerRuntime {
         let view_ui_due = self.view_ui_due_ns(self.view_ui_ns);
         let demand = if self.view_ui_deferred && !self.session.engine().has_active_stroke() {
             demand.sooner(Demand::WaitUntil(view_ui_due))
+        } else {
+            demand
+        };
+        let demand = if self.pan_momentum.is_coasting() {
+            demand.sooner(Demand::Animate)
+        } else if let Some(due) = self.pan_momentum.next_deadline_ns() {
+            demand.sooner(Demand::WaitUntil(due))
         } else {
             demand
         };
@@ -2321,6 +2331,7 @@ impl OwnerRuntime {
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
         }
+        self.stop_pan_momentum();
         let now_ns = self.now_ns();
         self.note_action_continuity(&action, now_ns);
         let moving = matches!(
@@ -2855,6 +2866,13 @@ impl OwnerRuntime {
             return Ok(FrameOutcome::Blocked { engine_ran: false });
         }
         renderer.present_frames = true;
+        if self.pan_momentum.is_coasting()
+            && let Ok(step) = self.pan_momentum.step_coast(&mut self.session, self.scale.factor(), now_ns)
+            && step.moved
+        {
+            self.pending_regions |= step.change.regions;
+            self.navigation_input_ns = now_ns;
+        }
         if self.session.animating_view() {
             self.navigation_input_ns = now_ns;
         }
@@ -2970,9 +2988,15 @@ impl OwnerRuntime {
     pub(crate) fn has_live_content_touch(&self) -> bool {
         !self.touch_points.is_empty() || self.session.has_live_content_touch()
     }
+    pub(super) fn stop_pan_momentum(&mut self) {
+        let now_ns = self.now_ns();
+        self.pan_momentum.stop(now_ns);
+    }
+
     pub(super) fn routed_blur(&mut self) {
         debug_assert!(!self.has_live_content_touch());
         self.pinch_anchor = None;
+        self.stop_pan_momentum();
         self.apply_input(layer_ui::UiInput::Blur);
     }
     pub(super) fn release_canvas_input(&mut self) {
@@ -3825,6 +3849,7 @@ impl OwnerRuntime {
             touch_points: HashMap::new(),
             touch_seq: 0,
             pinch_anchor: None,
+            pan_momentum: crate::owner_state::CanvasPanMomentum::default(),
             action_seq: ctk::AckedSeq::new(),
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Default,
@@ -3924,6 +3949,9 @@ impl OwnerLoopState {
         pen_down_arrived: &mut bool,
         immediate_expedite: &mut bool,
     ) {
+        if batch.kind() == content_input::BatchKind::Real && batch.samples().iter().any(|s| s.phase == PenPhase::Down) {
+            self.rt.stop_pan_momentum();
+        }
         self.rt.session.register_pen_device(info);
         if batch.kind() == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button()); }
         if batch.device().features.contains(content_input::DeviceFeatures::PREDICTION) {
@@ -4073,6 +4101,7 @@ impl OwnerLoopState {
             OwnerMsg::Chrome { event, facts, viewport } => { self.rt.chrome_input(event, facts, viewport); }
             OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
                 if phase == ContactPhase::Down {
+                    self.rt.stop_pan_momentum();
                     self.rt.focus_canvas_if_needed();
                 }
                 if let Ok(reply) = self.rt.session.input(UiInput::Pointer {
@@ -4089,6 +4118,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale, rotation } => match phase {
                 GesturePhase::Begin => {
+                    self.rt.stop_pan_momentum();
                     self.rt.pinch_anchor = Some((origin_physical, 1.0));
                     self.rt.session.begin_view_gesture();
                 }
@@ -4108,15 +4138,20 @@ impl OwnerLoopState {
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
             OwnerMsg::TrackpadTouch { id, phase, position_physical, time_ns } => {
+                if phase == ContactPhase::Down { self.rt.stop_pan_momentum(); }
                 if let Ok(reply) = self.rt.session.input(UiInput::TrackpadTouch { id, phase, position: position_physical, time_ns }) {
                     self.rt.apply_pointer_reply(&reply, time_ns);
                 }
             }
             OwnerMsg::Scroll(scroll) => {
-                if let Ok(change) = crate::owner_state::scroll_canvas(&mut self.rt.session, scroll, self.rt.scale.factor()) {
+                let now_ns = self.rt.now_ns();
+                if let Ok(change) = self.rt.pan_momentum.scroll(&mut self.rt.session, scroll, self.rt.scale.factor(), now_ns)
+                    && (change.regions != 0 || change.needs_present())
+                {
                     self.rt.note_navigation(change);
                 }
             }
+            OwnerMsg::StopScroll => self.rt.stop_pan_momentum(),
             OwnerMsg::CanvasGeometry { layout } => {
                 self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.canvas_stopped);
                 self.rt.session.set_mouse_double_click_ns(layout.double_click.interval_ns);
@@ -4195,6 +4230,7 @@ impl OwnerLoopState {
                 let _ = reply.send(Ok(()));
             }
             OwnerMsg::Dispatch(action, reply) => {
+                self.rt.stop_pan_momentum();
                 self.rt.flush_batch_snapshot();
                 let now_ns = self.rt.now_ns();
                 self.rt.note_action_continuity(&action, now_ns);
@@ -4582,6 +4618,7 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::WindowCloseRequested => {
+                self.rt.stop_pan_momentum();
                 match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
                     Some(dismiss) => {
                         let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
@@ -4606,12 +4643,14 @@ impl OwnerLoopState {
                 self.rt.requests.cancel(job);
             }
             OwnerMsg::Key { key, pressed, input_ns: _, divider } => {
-                if self.rt.handle_key(&key, pressed, divider) {
-                    *immediate_expedite = true;
-                }
+                if pressed { self.rt.stop_pan_momentum(); }
+                if self.rt.handle_key(&key, pressed, divider) { *immediate_expedite = true; }
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
-            OwnerMsg::ShowDrawings => { let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender)); }
+            OwnerMsg::ShowDrawings => {
+                self.rt.stop_pan_momentum();
+                let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender));
+            }
             OwnerMsg::Blur => self.rt.routed_blur(),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
@@ -4826,16 +4865,23 @@ impl TurnHandler for OwnerTurn<'_> {
     fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>) {
         match msg {
             OwnerMsg::Contact { batch, info } => self.state.handle_contact(batch, &info, &mut self.pen_down_arrived, &mut self.immediate_expedite),
-            OwnerMsg::PenSurfaceContact { batch, info } => pen_surface_contact(&mut self.state.rt.session, &mut self.state.rt.pen_sequence, &batch, &info),
+            OwnerMsg::PenSurfaceContact { batch, info } => {
+                if batch.samples().iter().any(|s| s.phase == PenPhase::Down) {
+                    self.state.rt.stop_pan_momentum();
+                }
+                pen_surface_contact(&mut self.state.rt.session, &mut self.state.rt.pen_sequence, &batch, &info);
+            }
             OwnerMsg::Touch(contacts) => {
                 for contact in contacts {
                     if !self.state.rt.workspace_admits(&contact.phase) { continue; }
                     if contact.phase == ContactPhase::Down {
+                        self.state.rt.stop_pan_momentum();
                         self.state.rt.focus_canvas_if_needed();
                     }
                     self.state.rt.handle_touch(contact);
                 }
             }
+            OwnerMsg::StopScroll => self.state.rt.stop_pan_momentum(),
             OwnerMsg::PointerHover(_) if matches!(next, Some(OwnerMsg::PointerHover(_))) => {}
             msg => self.state.handle_other_msg(msg, &mut self.immediate_expedite),
         }
@@ -4916,6 +4962,7 @@ impl ModelApp for OwnerLoopState {
 
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand {
         self.rt.receive_canvas_replies();
+        if self.rt.pan_momentum.poll_release(now_ns) { self.rt.navigation_input_ns = now_ns; }
         let expedite = self.urgency.down && !self.down_expedited;
         if self.rt.waiting_for_worker && self.rt.worker_admits(now_ns, expedite) {
             self.rt.waiting_for_worker = false;
@@ -13346,7 +13393,7 @@ mod tests {
         let jitter = |step: u64| if step.is_multiple_of(2) { -400_000 } else { 400_000 };
         let pinch = |phase, delta_physical, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical, scale, rotation: 0. };
         let wheel = |time_ns| OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.], motion: ctk_runtime::router::ScrollMotion::wheel([0, 120]), modifiers: ctk::KeyModifiers::default(), time_ns,
+            position_physical: [600., 400.], motion: ctk_runtime::router::ScrollMotion::wheel([0, 120]), gesture: ctk::ScrollGesture::Detent, modifiers: ctk::KeyModifiers::default(), time_ns,
         });
         for period_ns in [8_333_333u64, 16_666_667] {
             let mut h = BrowserOwner::start(period_ns, true);
@@ -13426,6 +13473,314 @@ mod tests {
         let (next_frames, next_wake) = h.frame(due, false);
         assert_eq!(next_frames, 1);
         assert!(next_wake.is_none_or(|d| d >= due + period_ns), "next hidden wake must stay period-paced: {next_wake:?} vs {due}");
+    }
+
+    #[test]
+    fn canvas_pan_glide_stops_before_pen_down_and_maps_first_stroke_point_with_still_camera() {
+        let period_ns = 16_666_667u64;
+        let ms = 1_000_000u64;
+        let mut h = BrowserOwner::start(period_ns, true);
+        let pen_device = Arc::new(content_input::InputDevice::pen(
+            1,
+            content_input::Axes(content_input::Axes::PRESSURE.0),
+            content_input::DeviceFeatures::default(),
+            2,
+        ));
+        let pen_info = crate::capy_app::headless_pen_device_info(&pen_device);
+        let send_flick = |h: &mut BrowserOwner, delta: [f32; 2], tag: &str| {
+            let start = h.now;
+            for i in 0..8u64 {
+                let t = start + i * 8 * ms;
+                let motion = ctk_runtime::router::ScrollMotion {
+                    source: ctk_runtime::router::ScrollSource::Touchpad,
+                    delta: ctk_runtime::router::ScrollDelta::Pixels(delta),
+                    phase: ctk_runtime::router::ScrollPhase::Update,
+                    host_momentum: false,
+                };
+                h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                    position_physical: [600., 400.], motion, gesture: ctk::ScrollGesture::Held,
+                    modifiers: ctk::KeyModifiers::default(), time_ns: t,
+                }));
+            }
+            let lift = start + 64 * ms;
+            h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion {
+                    source: ctk_runtime::router::ScrollSource::Touchpad,
+                    delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
+                    phase: ctk_runtime::router::ScrollPhase::End,
+                    host_momentum: false,
+                },
+                gesture: ctk::ScrollGesture::Lift,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: lift,
+            }));
+            h.now = lift;
+            let _ = h.next_frame(true);
+            assert_eq!(h.owner.frame_demand(), Demand::Animate, "{tag}");
+        };
+
+        send_flick(&mut h, [16., 12.], "pen");
+        let _ = h.next_frame(true);
+        let still_camera = h.owner.session().camera().clone();
+        let still_rev = still_camera.revision;
+        let mut normalizer = content_input::ContactNormalizer::new();
+        let down_ns = h.now + 4 * ms;
+        let down_sample = content_input::Sample {
+            position: [600.0, 400.0], pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0,
+            time_ns: down_ns, phase: PenPhase::Down, estimate: None,
+        };
+        let down_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, down_ns);
+        let down_batch = normalizer.normalize_real(down_meta, &[down_sample]).pop().unwrap();
+        let late_tail = OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+            position_physical: [600., 400.],
+            motion: ctk_runtime::router::ScrollMotion {
+                source: ctk_runtime::router::ScrollSource::Touchpad,
+                delta: ctk_runtime::router::ScrollDelta::Pixels([10., 10.]),
+                phase: ctk_runtime::router::ScrollPhase::Momentum,
+                host_momentum: true,
+            },
+            gesture: ctk::ScrollGesture::Momentum,
+            modifiers: ctk::KeyModifiers::default(),
+            time_ns: down_ns + ms,
+        });
+        h.clock.set_now(down_ns + ms);
+        h.owner.send(OwnerMsg::Contact { batch: down_batch, info: Arc::clone(&pen_info) });
+        h.owner.send(late_tail);
+        h.owner.deliver();
+        assert_eq!(h.owner.session().camera().revision, still_rev);
+        assert_eq!(h.owner.session().camera().translation, still_camera.translation);
+        let _ = h.next_frame(true);
+        assert_eq!(h.owner.session().camera().translation, still_camera.translation);
+        assert!(h.owner.session().engine().has_active_stroke());
+
+        let up_ns = h.now + 4 * ms;
+        let up_sample = content_input::Sample {
+            position: [605.0, 400.0], pressure: 0.0, tilt: [0.0; 2], twist: 0.0, distance: 0.0,
+            time_ns: up_ns, phase: PenPhase::Up, estimate: None,
+        };
+        let up_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, up_ns);
+        let up_batch = normalizer.normalize_real(up_meta, &[up_sample]).pop().unwrap();
+        h.deliver_at(up_ns, OwnerMsg::Contact { batch: up_batch, info: Arc::clone(&pen_info) });
+        for _ in 0..6 { let _ = h.next_frame(true); }
+        assert_eq!(h.owner.session().camera().translation, still_camera.translation);
+        assert_eq!(h.owner.frame_demand(), Demand::Wait);
+
+        for (idx, interrupt) in [
+            OwnerMsg::StopScroll,
+            OwnerMsg::Blur,
+            OwnerMsg::ShowDrawings,
+            OwnerMsg::Key {
+                key: ctk::KeyPress { keysym: 0x20, utf8: " ".into(), modifiers: ctk::KeyModifiers::default() },
+                pressed: true, input_ns: 0, divider: None,
+            },
+            OwnerMsg::Pinch { phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0 },
+            OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time_ns: 0 },
+            OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
+                time: ctk_runtime::router::InputTimestamp::same(0),
+                route: ctk_runtime::router::ContactRoute::Direct,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
+            }]),
+            OwnerMsg::DispatchAsync {
+                action: UiAction::Invoke { command: layer_ui::CommandId::NewDocument },
+                seq: 1, accepted_ns: 0,
+            },
+        ].into_iter().enumerate() {
+            let mut h = BrowserOwner::start(period_ns, true);
+            send_flick(&mut h, [14., 10.], &format!("interrupt-{idx}"));
+            let before = h.owner.session().camera().translation;
+            h.deliver_at(h.now + 2 * ms, interrupt);
+            let _ = h.next_frame(true);
+            assert_eq!(h.owner.session().camera().translation, before, "interrupt-{idx}");
+        }
+    }
+
+    #[test]
+    fn canvas_pan_glide_matches_across_frame_rates_and_slides_without_bounce_at_edges() {
+        let ms = 1_000_000u64;
+        let run_at_rate = |period_ns: u64, skip_frame: bool| -> [f32; 2] {
+            let mut h = BrowserOwner::start(period_ns, true);
+            let start_pos = h.owner.session().camera().translation;
+            let t0 = h.now;
+            for i in 0..6u64 {
+                let t = t0 + i * 8 * ms;
+                h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                    position_physical: [600., 400.],
+                    motion: ctk_runtime::router::ScrollMotion {
+                        source: ctk_runtime::router::ScrollSource::Touchpad,
+                        delta: ctk_runtime::router::ScrollDelta::Pixels([6., 8.]),
+                        phase: ctk_runtime::router::ScrollPhase::Update,
+                        host_momentum: false,
+                    },
+                    gesture: ctk::ScrollGesture::Held,
+                    modifiers: ctk::KeyModifiers::default(),
+                    time_ns: t,
+                }));
+            }
+            let lift = t0 + 48 * ms;
+            h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion {
+                    source: ctk_runtime::router::ScrollSource::Touchpad,
+                    delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
+                    phase: ctk_runtime::router::ScrollPhase::End,
+                    host_momentum: false,
+                },
+                gesture: ctk::ScrollGesture::Lift,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: lift,
+            }));
+            h.now = lift;
+            let mut idle_wakes = 0;
+            for step in 0..160 {
+                if skip_frame && step == 3 {
+                    h.now += period_ns * 2;
+                }
+                let (_, wake) = h.next_frame(true);
+                if h.owner.frame_demand() == Demand::Wait && wake.is_none() {
+                    idle_wakes += 1;
+                    break;
+                }
+            }
+            assert_eq!(idle_wakes, 1, "period={period_ns}: glide must stop cleanly with no extra wake");
+            let end_pos = h.owner.session().camera().translation;
+            [end_pos[0] - start_pos[0], end_pos[1] - start_pos[1]]
+        };
+
+        let travel_60 = run_at_rate(16_666_667, false);
+        let travel_90 = run_at_rate(11_111_111, false);
+        let travel_120 = run_at_rate(8_333_333, true);
+        assert!(travel_60[0].hypot(travel_60[1]) > 150.0);
+        for (label, other) in [("90Hz", travel_90), ("120Hz+skip", travel_120)] {
+            assert!((other[0] - travel_60[0]).abs() < 1.0 && (other[1] - travel_60[1]).abs() < 1.0, "{label}: {other:?} vs {travel_60:?}");
+        }
+
+        let mut h = BrowserOwner::start(16_666_667, true);
+        for _ in 0..30 {
+            let t = h.now + ms;
+            h.now = t;
+            h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [200., 0.]),
+                gesture: ctk::ScrollGesture::Detent,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: t,
+            }));
+        }
+        let edge_x = h.owner.session().camera().translation[0];
+        let start_y = h.owner.session().camera().translation[1];
+        let t0 = h.now + 50 * ms;
+        for i in 0..8u64 {
+            let t = t0 + i * 8 * ms;
+            h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion {
+                    source: ctk_runtime::router::ScrollSource::Touchpad,
+                    delta: ctk_runtime::router::ScrollDelta::Pixels([12., 12.]),
+                    phase: ctk_runtime::router::ScrollPhase::Update,
+                    host_momentum: false,
+                },
+                gesture: ctk::ScrollGesture::Held,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: t,
+            }));
+        }
+        let lift = t0 + 64 * ms;
+        h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+            position_physical: [600., 400.],
+            motion: ctk_runtime::router::ScrollMotion {
+                source: ctk_runtime::router::ScrollSource::Touchpad,
+                delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
+                phase: ctk_runtime::router::ScrollPhase::End,
+                host_momentum: false,
+            },
+            gesture: ctk::ScrollGesture::Lift,
+            modifiers: ctk::KeyModifiers::default(),
+            time_ns: lift,
+        }));
+        h.now = lift;
+        let mut xs = Vec::new();
+        for _ in 0..120 {
+            let _ = h.next_frame(true);
+            xs.push(h.owner.session().camera().translation[0]);
+            if h.owner.frame_demand() == Demand::Wait { break; }
+        }
+        assert!(xs.iter().all(|&x| (x - edge_x).abs() < 1e-2), "x must stay clamped at edge with no bounce: {xs:?}");
+        assert!(h.owner.session().camera().translation[1] < start_y - 120.0, "y must keep gliding along the edge");
+        let t_back = h.now + 50 * ms;
+        h.deliver_at(t_back, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+            position_physical: [600., 400.],
+            motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [-1., 0.]),
+            gesture: ctk::ScrollGesture::Detent,
+            modifiers: ctk::KeyModifiers::default(),
+            time_ns: t_back,
+        }));
+        assert!(h.owner.session().camera().translation[0] > edge_x + 0.5, "reversing inward by 1 px must move immediately");
+
+        let mut rotated = BrowserOwner::start(16_666_667, true);
+        rotated.deliver_at(rotated.now + ms, OwnerMsg::Pinch {
+            phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0,
+        });
+        rotated.deliver_at(rotated.now + 2 * ms, OwnerMsg::Pinch {
+            phase: GesturePhase::Update, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: std::f32::consts::FRAC_PI_4,
+        });
+        rotated.deliver_at(rotated.now + 3 * ms, OwnerMsg::Pinch {
+            phase: GesturePhase::End, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0,
+        });
+        for _ in 0..30 {
+            let t = rotated.now + ms;
+            rotated.now = t;
+            rotated.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [200., 0.]),
+                gesture: ctk::ScrollGesture::Detent,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: t,
+            }));
+        }
+        let rot_start = rotated.owner.session().camera().translation;
+        let t0 = rotated.now + 50 * ms;
+        for i in 0..8u64 {
+            let t = t0 + i * 8 * ms;
+            rotated.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+                position_physical: [600., 400.],
+                motion: ctk_runtime::router::ScrollMotion {
+                    source: ctk_runtime::router::ScrollSource::Touchpad,
+                    delta: ctk_runtime::router::ScrollDelta::Pixels([12., 12.]),
+                    phase: ctk_runtime::router::ScrollPhase::Update,
+                    host_momentum: false,
+                },
+                gesture: ctk::ScrollGesture::Held,
+                modifiers: ctk::KeyModifiers::default(),
+                time_ns: t,
+            }));
+        }
+        let lift = t0 + 64 * ms;
+        rotated.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+            position_physical: [600., 400.],
+            motion: ctk_runtime::router::ScrollMotion {
+                source: ctk_runtime::router::ScrollSource::Touchpad,
+                delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
+                phase: ctk_runtime::router::ScrollPhase::End,
+                host_momentum: false,
+            },
+            gesture: ctk::ScrollGesture::Lift,
+            modifiers: ctk::KeyModifiers::default(),
+            time_ns: lift,
+        }));
+        rotated.now = lift;
+        let mut settled = false;
+        for _ in 0..140 {
+            let (_, wake) = rotated.next_frame(true);
+            if rotated.owner.frame_demand() == Demand::Wait && wake.is_none() {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "rotated edge glide must settle with no idle wakes");
+        assert!(rotated.owner.session().camera().translation[1] < rot_start[1] - 60.0);
     }
 
     #[test]

@@ -6437,7 +6437,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    /// Host-normalized logical wheel deltas; camera positions remain physical.
     pub fn scroll(
         &mut self,
         anchor: [f32; 2],
@@ -6446,6 +6445,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         zoom: bool,
         horizontal: bool,
     ) -> Result<UiChange, String> {
+        self.scroll_with_pan(anchor, delta, dpi, zoom, horizontal, true).map(|result| result.change)
+    }
+
+    pub fn scroll_with_pan(
+        &mut self,
+        anchor: [f32; 2],
+        delta: [f32; 2],
+        dpi: f32,
+        zoom: bool,
+        horizontal: bool,
+        remember_view: bool,
+    ) -> Result<ScrollResult, String> {
         if !anchor.into_iter().chain(delta).chain([dpi]).all(f32::is_finite) || dpi <= 0. {
             return Err("Invalid scroll".into());
         }
@@ -6454,35 +6465,61 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.retouch.drag.is_some() || self.touch.is_active() || self.holding_input()
             || !self.navigation_idle() || delta == [0.; 2]
         {
-            return Ok(self.changed(0, false));
+            return Ok(ScrollResult { change: self.changed(0, false), pan_logical: None });
         }
         if zoom || (self.state.settings.wheel_zoom && !horizontal) {
-            if delta[1] == 0. || self.state.camera.zoom_locked { return Ok(self.changed(0, false)); }
-            self.remember_view();
+            if delta[1] == 0. || self.state.camera.zoom_locked {
+                return Ok(ScrollResult { change: self.changed(0, false), pan_logical: None });
+            }
+            if remember_view { self.remember_view(); }
             let anchor = self.zoom_anchor(anchor);
             let current = self.state.camera.zoom;
             let scale = (-delta[1] * 0.0015 * self.state.settings.zoom_speed)
                 .clamp((camera::MIN_ZOOM / current).ln(), (self.view_bounds().max_zoom / current).ln()).exp();
-            return self.gesture(
-                anchor,
-                anchor,
-                scale,
-                0.0,
-            );
+            return Ok(ScrollResult { change: self.gesture(anchor, anchor, scale, 0.0)?, pan_logical: None });
         }
-        let delta = if horizontal {
-            [delta[0] + delta[1], 0.0]
-        } else {
-            delta
-        };
+        let delta = if horizontal { [delta[0] + delta[1], 0.0] } else { delta };
         let delta = delta.map(|v| v * self.state.settings.pan_speed);
-        self.remember_view();
-        self.gesture(
+        if remember_view { self.remember_view(); }
+        let change = self.gesture(
             anchor,
             [anchor[0] - delta[0] * dpi, anchor[1] - delta[1] * dpi],
             1.0,
             0.0,
-        )
+        )?;
+        Ok(ScrollResult { change, pan_logical: Some(delta) })
+    }
+
+    pub fn glide_pan(&mut self, delta_logical: [f32; 2], dpi: f32) -> Result<GlidePanStep, String> {
+        if !delta_logical.into_iter().chain([dpi]).all(f32::is_finite) || dpi <= 0. { return Err("Invalid glide pan".into()); }
+        self.finish_fill_reveal();
+        if self.interaction.pointer.is_some_and(|p| p.paint || p.kind != PointerKind::Mouse)
+            || self.retouch.drag.is_some() || self.touch.is_active() || self.holding_input() || !self.navigation_idle()
+        {
+            return Ok(GlidePanStep::default());
+        }
+        self.navigation.free = None;
+        let (before, step, bounds) = (self.state.camera.translation, [-delta_logical[0] * dpi, -delta_logical[1] * dpi], self.view_bounds());
+        let [x, y, w, h] = self.state.camera.work_area;
+        let center = [x + w * 0.5, y + h * 0.5];
+        let bounded = |base: &Camera, offset: [f32; 2]| {
+            let mut next = base.clone();
+            next.translation = [base.translation[0] + offset[0], base.translation[1] + offset[1]];
+            next.bounded(bounds, center)
+        };
+        let next = bounded(&self.state.camera, step);
+        let moved = (next.translation[0] - before[0]).hypot(next.translation[1] - before[1]) > 1e-4;
+        if moved {
+            self.state.camera = Camera { revision: self.state.camera.revision + 1, ..next };
+            self.initial_fit = false;
+            self.sync_camera();
+        }
+        let step_len = step[0].hypot(step[1]);
+        let can_continue = step_len <= 1e-6 || {
+            let probed = bounded(&self.state.camera, [step[0] / step_len, step[1] / step_len]);
+            (probed.translation[0] - self.state.camera.translation[0]).hypot(probed.translation[1] - self.state.camera.translation[1]) > 1e-4
+        };
+        Ok(GlidePanStep { change: if moved { self.changed(regions::CAMERA, true) } else { self.changed(0, false) }, moved, can_continue })
     }
 
     pub fn multi_touch_gesture(&mut self, from: [f32; 2], to: [f32; 2], scale: f32, rotation: f32) -> Result<UiChange, String> {

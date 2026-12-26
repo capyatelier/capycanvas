@@ -23,7 +23,7 @@ use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SHELL_STAGE, SharedFonts, ShellHandle,
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
-use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
+use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
 use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupLayers, ShellLink};
 use ctk_runtime::state::{
@@ -161,6 +161,7 @@ struct WebShell {
     cursors: ctk::CursorDecision,
     cursor_device: ctk::CursorDevice,
     keyboard: crate::browser::KeyboardPlatform,
+    host_scroll_momentum: bool,
     control_click: bool,
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
@@ -249,6 +250,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             cursor_device: ctk::CursorDevice::Pointer,
             keyboard: crate::browser::browser_keyboard_platform(),
+            host_scroll_momentum: crate::browser::browser_host_scroll_momentum(),
             control_click: false,
             services: services.clone(),
             drag: None,
@@ -954,10 +956,16 @@ impl WebShell {
             WheelDecision::Scroll { ended_pinch } => self.finish_wheel_pinch(ended_pinch),
         }
         let delta = [delta_x as f32, delta_y as f32];
+        let is_momentum = momentum == Some(true);
         let motion = match delta_mode {
             web_sys::WheelEvent::DOM_DELTA_LINE => ScrollMotion::wheel(delta.map(|lines| (lines * 40.0).round() as i32)),
             web_sys::WheelEvent::DOM_DELTA_PAGE => ScrollMotion::wheel(delta.map(|pages| (pages * 120.0 * 3.0).round() as i32)),
-            _ => ScrollMotion::pixels(ScrollSource::Unknown, delta),
+            _ => ScrollMotion {
+                source: ScrollSource::Unknown,
+                delta: ScrollDelta::Pixels(delta),
+                phase: if is_momentum { ScrollPhase::Momentum } else { ScrollPhase::Unknown },
+                host_momentum: is_momentum || self.host_scroll_momentum,
+            },
         };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));

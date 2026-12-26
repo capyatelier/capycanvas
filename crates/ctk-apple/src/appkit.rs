@@ -297,17 +297,25 @@ define_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             let delta = [-event.scrollingDeltaX(), -event.scrollingDeltaY()];
             let motion = if event.hasPreciseScrollingDeltas() {
-                let (momentum, lifted) = (event.momentumPhase(), NSEventPhase::Ended | NSEventPhase::Cancelled);
+                let (momentum, phase_flags) = (event.momentumPhase(), event.phase());
+                let lifted = NSEventPhase::Ended | NSEventPhase::Cancelled;
                 let phase = if momentum.intersects(lifted) {
                     ScrollPhase::MomentumEnd
                 } else if !momentum.is_empty() {
                     ScrollPhase::Momentum
-                } else if !event.phase().intersects(lifted) {
-                    ScrollPhase::Update
+                } else if phase_flags.contains(NSEventPhase::Cancelled) {
+                    ScrollPhase::Cancel
+                } else if phase_flags.contains(NSEventPhase::Ended) {
+                    ScrollPhase::End
                 } else {
-                    ScrollPhase::Unknown
+                    ScrollPhase::Update
                 };
-                ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels(delta.map(|d| d as f32)), phase }
+                ScrollMotion {
+                    source: ScrollSource::Touchpad,
+                    delta: ScrollDelta::Pixels(delta.map(|d| d as f32)),
+                    phase,
+                    host_momentum: true,
+                }
             } else {
                 ScrollMotion::wheel(delta.map(|lines| (lines * 120.0).round() as i32))
             };

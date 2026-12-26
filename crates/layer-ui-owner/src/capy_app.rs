@@ -1059,6 +1059,7 @@ impl ContentEventSink for CapyContentSink {
                 self.owner.send(OwnerMsg::TrackpadTouch { id, phase: to_contact_phase(phase), position_physical, time_ns });
             }
             RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
+            RoutedContentEvent::StopScroll => self.owner.send(OwnerMsg::StopScroll),
             RoutedContentEvent::Contact { batch, .. } => {
                 let info = self.resolve_pen_info(batch.device());
                 self.owner.send(OwnerMsg::Contact { batch, info });
@@ -3035,13 +3036,35 @@ mod tests {
         for phase in [ScrollPhase::Momentum, ScrollPhase::MomentumEnd] {
             let mut routed = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
             let before = (routed.state().camera.zoom, routed.state().camera.translation);
-            let momentum = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([12., -30.]), phase };
+            let momentum = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([12., -30.]), phase, host_momentum: true };
             router.handle(scroll([800., 500.], momentum, plain), |a| { dispatch_content_action(Some(&sink), a); });
             let OwnerMsg::Scroll(content) = inbox.try_recv().unwrap() else { panic!("expected canvas scroll") };
             crate::owner_state::scroll_canvas(&mut routed, content, scale).unwrap();
             assert_eq!((routed.state().camera.zoom, routed.state().camera.translation), before,
-                "{phase:?}: the canvas stops with the fingers, so a pen that lands next draws on a still canvas");
+                "{phase:?}: an orphan momentum packet without a live pan leaves the canvas still");
         }
+        let mut routed = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut momentum_state = crate::owner_state::CanvasPanMomentum::default();
+        let before = routed.state().camera.translation;
+        let ms = 1_000_000;
+        let seq = [
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([6., -10.]), phase: ScrollPhase::Update, host_momentum: true }, 10 * ms),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::End, host_momentum: true }, 18 * ms),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([12., -20.]), phase: ScrollPhase::Momentum, host_momentum: true }, 26 * ms),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([6., -10.]), phase: ScrollPhase::Momentum, host_momentum: true }, 34 * ms),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::MomentumEnd, host_momentum: true }, 42 * ms),
+        ];
+        for (motion, at) in seq {
+            router.handle(RouterInput::Scroll { position_logical: Some([800., 500.]), scale, motion, modifiers: plain, time_ns: at },
+                |a| { dispatch_content_action(Some(&sink), a); });
+            let OwnerMsg::Scroll(content) = inbox.try_recv().unwrap() else { panic!("expected canvas scroll") };
+            momentum_state.scroll(&mut routed, content, scale, at).unwrap();
+        }
+        for (axis, (&start, delta)) in before.iter().zip([-24., 40.]).enumerate() {
+            assert!((routed.state().camera.translation[axis] - (start + delta * scale)).abs() < 1e-3, "axis {axis}");
+        }
+        assert!(!momentum_state.is_coasting());
+        assert_eq!(momentum_state.next_deadline_ns(), None);
         router.handle(scroll([100., 500.], ScrollMotion::wheel([0, 120]), plain), |_| panic!("chrome wheel reached the canvas"));
         assert!(matches!(ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { delta_logical: [0., 48.], .. })));
         assert!(inbox.try_recv().is_err());
@@ -3140,6 +3163,80 @@ mod tests {
             run_pinch(&mut session, GesturePhase::End, 1.0);
             assert!((session.state().camera.zoom / before_pinch.zoom - 1.0).abs() < 1e-4, "zoom_speed={zoom_speed}");
         }
+    }
+
+    #[test]
+    fn canvas_pan_momentum_respects_decay_host_momentum_cancel_modifiers_and_quiet_timing() {
+        use ctk::KeyModifiers;
+        use ctk_runtime::router::{ContentScroll, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
+
+        let (viewport, scale) = ([1600., 1000.], 1.);
+        let ms = 1_000_000;
+        let plain = KeyModifiers::default();
+        let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
+        let make = |motion, gesture, modifiers, at_ms| ContentScroll {
+            position_physical: [800., 500.], motion, gesture, modifiers, time_ns: at_ms * ms,
+        };
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut mom = crate::owner_state::CanvasPanMomentum::default();
+        for (i, d) in [4.0, 9.0, 12.0, 12.0].into_iter().chain((1..=40).map(|k| 12.0 * 0.92_f32.powi(k))).enumerate() {
+            let t = i as u64 * 16;
+            mom.scroll(&mut s, make(ScrollMotion::pixels(ScrollSource::Unknown, [0., d]), ctk::ScrollGesture::Stream, plain, t), scale, t * ms).unwrap();
+        }
+        let due = mom.next_deadline_ns().unwrap();
+        assert!(!mom.poll_release(due));
+        assert!(!mom.is_coasting());
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut mac_web = crate::owner_state::CanvasPanMomentum::default();
+        for i in 0..8u64 {
+            let m = ScrollMotion { source: ScrollSource::Unknown, delta: ScrollDelta::Pixels([0., 12.]), phase: ScrollPhase::Unknown, host_momentum: true };
+            mac_web.scroll(&mut s, make(m, ctk::ScrollGesture::Stream, plain, i * 8), scale, i * 8 * ms).unwrap();
+        }
+        assert_eq!(mac_web.next_deadline_ns(), None);
+        assert!(!mac_web.is_coasting());
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut cancelled = crate::owner_state::CanvasPanMomentum::default();
+        let upd = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 12.]), phase: ScrollPhase::Update, host_momentum: true };
+        cancelled.scroll(&mut s, make(upd, ctk::ScrollGesture::Held, plain, 10), scale, 10 * ms).unwrap();
+        let cancel = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::Cancel, host_momentum: true };
+        cancelled.scroll(&mut s, make(cancel, ctk::ScrollGesture::Lift, plain, 18), scale, 18 * ms).unwrap();
+        let after_cancel = s.state().camera.translation;
+        let late_mom = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 12.]), phase: ScrollPhase::Momentum, host_momentum: true };
+        cancelled.scroll(&mut s, make(late_mom, ctk::ScrollGesture::Momentum, plain, 26), scale, 26 * ms).unwrap();
+        assert_eq!(s.state().camera.translation, after_cancel);
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut ctrl_tail = crate::owner_state::CanvasPanMomentum::default();
+        let zoom_before = s.state().camera.zoom;
+        ctrl_tail.scroll(&mut s, make(upd, ctk::ScrollGesture::Held, plain, 10), scale, 10 * ms).unwrap();
+        ctrl_tail.scroll(&mut s, make(late_mom, ctk::ScrollGesture::Momentum, ctrl, 18), scale, 18 * ms).unwrap();
+        assert_eq!(s.state().camera.zoom, zoom_before);
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut quiet = crate::owner_state::CanvasPanMomentum::default();
+        for (i, &d) in [4.0, 9.0, 12.0, 13.0, 14.0, 14.0].iter().enumerate() {
+            let t = i as u64 * 8;
+            quiet.scroll(&mut s, make(ScrollMotion::pixels(ScrollSource::Unknown, [d, 0.]), ctk::ScrollGesture::Stream, plain, t), scale, t * ms).unwrap();
+        }
+        assert!(!quiet.poll_release(79 * ms));
+        assert!(quiet.poll_release(95 * ms));
+        assert!(quiet.is_coasting());
+        let delayed_lift = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::End, host_momentum: false };
+        quiet.scroll(&mut s, make(delayed_lift, ctk::ScrollGesture::Lift, plain, 120), scale, 120 * ms).unwrap();
+        assert!(quiet.is_coasting());
+
+        let mut s = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+        let mut no_glide = crate::owner_state::CanvasPanMomentum::default();
+        for i in 0..6u64 {
+            let t = i * 8;
+            no_glide.scroll(&mut s, make(ScrollMotion::wheel([0, 120]), ctk::ScrollGesture::Detent, plain, t), scale, t * ms).unwrap();
+            no_glide.scroll(&mut s, make(ScrollMotion::pixels(ScrollSource::Touchpad, [0., -10.]), ctk::ScrollGesture::Held, ctrl, t), scale, t * ms).unwrap();
+        }
+        assert_eq!(no_glide.next_deadline_ns(), None);
+        assert!(!no_glide.is_coasting());
     }
 
     fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,

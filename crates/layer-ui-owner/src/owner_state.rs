@@ -63,18 +63,169 @@ impl CanvasTouch {
     }
 }
 
-pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
-    session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32,
-) -> Result<layer_ui::UiChange, String> {
-    use ctk_runtime::router::{ScrollDelta, ScrollPhase};
-    if matches!(scroll.motion.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
-        return Ok(layer_ui::UiChange::default());
+#[derive(Clone, Debug)]
+struct ActivePan {
+    tracker: ctk::ScrollTracker,
+    host_momentum: bool,
+    system_momentum: bool,
+    awaiting_host_momentum: bool,
+    modifiers: (bool, bool),
+    last_input_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SuppressedTail {
+    tracker: ctk::ScrollTracker,
+    last_ns: u64,
+    last_delta: [f32; 2],
+    host_momentum: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CanvasPanMomentum {
+    active: Option<ActivePan>,
+    coast: Option<ctk::ScrollCoast>,
+    suppressed: Option<SuppressedTail>,
+}
+
+fn scroll_amount_logical(motion: ctk_runtime::router::ScrollMotion) -> [f32; 2] {
+    match motion.delta {
+        ctk_runtime::router::ScrollDelta::Value120(v) => layer_ui::ScrollAmount::Detents(v.map(|n| n as f32 / 120.0)).logical_pixels(),
+        ctk_runtime::router::ScrollDelta::Pixels(p) => layer_ui::ScrollAmount::Pixels(p).logical_pixels(),
     }
-    let amount = match scroll.motion.delta {
-        ScrollDelta::Value120(value120) => layer_ui::ScrollAmount::Detents(value120.map(|v| v as f32 / 120.0)),
-        ScrollDelta::Pixels(pixels) => layer_ui::ScrollAmount::Pixels(pixels),
-    };
-    session.scroll(scroll.position_physical, amount.logical_pixels(), scale, scroll.modifiers.zoom_wheel(), scroll.modifiers.shift)
+}
+
+impl CanvasPanMomentum {
+    pub(crate) fn is_coasting(&self) -> bool { self.coast.is_some() }
+
+    pub(crate) fn next_deadline_ns(&self) -> Option<u64> {
+        let active = self.active.as_ref()?;
+        (!active.host_momentum && !active.system_momentum && !active.awaiting_host_momentum)
+            .then(|| active.tracker.release_due_ns())
+            .flatten()
+    }
+
+    pub(crate) fn stop(&mut self, now_ns: u64) {
+        let was_coasting = self.coast.take().is_some();
+        let tail = self.active.take().map(|a| (a.tracker, a.last_input_ns, a.host_momentum || a.system_momentum))
+            .or_else(|| was_coasting.then(|| (ctk::ScrollTracker::begin([0.0; 2], now_ns, now_ns), now_ns, false)));
+        if let Some((tracker, last_ns, host_momentum)) = tail {
+            self.suppressed = Some(SuppressedTail { tracker, last_ns, last_delta: [0.0; 2], host_momentum });
+        }
+    }
+
+    pub(crate) fn poll_release(&mut self, now_ns: u64) -> bool {
+        if !self.next_deadline_ns().is_some_and(|due| now_ns >= due) { return false; }
+        let Some(active) = self.active.take() else { return false };
+        let handoff = active.tracker.release(active.tracker.travel(), now_ns);
+        self.coast = ctk::ScrollCoast::start(handoff.velocity, handoff.start_ns, now_ns);
+        self.coast.is_some()
+    }
+
+    pub(crate) fn step_coast<R: layer_render::CanvasRenderer>(
+        &mut self, session: &mut layer_ui::UiSession<R>, scale: f32, now_ns: u64,
+    ) -> Result<layer_ui::GlidePanStep, String> {
+        let Some(mut coast) = self.coast else { return Ok(layer_ui::GlidePanStep::default()) };
+        let (delta, still_moving) = coast.step(now_ns);
+        let step = session.glide_pan(delta, scale)?;
+        self.coast = (still_moving && step.can_continue && (step.moved || delta[0].hypot(delta[1]) <= 1e-6)).then_some(coast);
+        Ok(step)
+    }
+
+    fn suppresses(&mut self, scroll: ctk_runtime::router::ContentScroll, delta: [f32; 2], now_ns: u64) -> bool {
+        use ctk_runtime::router::ScrollPhase;
+        let Some(tail) = self.suppressed.as_mut() else { return false };
+        match scroll.motion.phase {
+            ScrollPhase::Momentum => true,
+            ScrollPhase::MomentumEnd | ScrollPhase::End | ScrollPhase::Cancel => { self.suppressed = None; true }
+            ScrollPhase::Update => { self.suppressed = None; false }
+            ScrollPhase::Unknown if scroll.gesture == ctk::ScrollGesture::Detent
+                || scroll.time_ns.saturating_sub(tail.last_ns) > ctk::SCROLL_GESTURE_GAP_NS => { self.suppressed = None; false }
+            ScrollPhase::Unknown => {
+                let (mag, prev_mag) = (delta[0].hypot(delta[1]), tail.last_delta[0].hypot(tail.last_delta[1]));
+                let reversed = tail.last_delta[0] * delta[0] + tail.last_delta[1] * delta[1] < 0.0;
+                let same_tail = (tail.tracker.is_system_glide() && !tail.tracker.is_new_fingers(delta, scroll.gesture, scroll.time_ns))
+                    || (tail.host_momentum && !reversed && (prev_mag == 0.0 || mag <= prev_mag * 1.04));
+                if !same_tail { self.suppressed = None; return false; }
+                tail.tracker.observe(delta, scroll.gesture, scroll.time_ns, now_ns);
+                tail.last_ns = scroll.time_ns;
+                if mag > 0.0 { tail.last_delta = delta; }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn scroll<R: layer_render::CanvasRenderer>(
+        &mut self, session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32, now_ns: u64,
+    ) -> Result<layer_ui::UiChange, String> {
+        use ctk::ScrollGesture;
+        use ctk_runtime::router::ScrollPhase;
+
+        let (delta, phase) = (scroll_amount_logical(scroll.motion), scroll.motion.phase);
+        if self.suppresses(scroll, delta, now_ns) { return Ok(layer_ui::UiChange::default()); }
+        if phase == ScrollPhase::Cancel { self.stop(now_ns); return Ok(layer_ui::UiChange::default()); }
+        if matches!(phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
+            let Some(active) = self.active.as_mut() else { return Ok(layer_ui::UiChange::default()) };
+            self.coast = None;
+            let result = session.scroll_with_pan(scroll.position_physical, delta, scale, false, active.modifiers.1, false)?;
+            if let Some(pan) = result.pan_logical {
+                (active.system_momentum, active.awaiting_host_momentum, active.last_input_ns) = (true, false, scroll.time_ns);
+                active.tracker.observe(pan, ScrollGesture::Momentum, scroll.time_ns, now_ns);
+                active.tracker.advance_delta(pan, scroll.time_ns);
+            }
+            if phase == ScrollPhase::MomentumEnd { self.active = None; }
+            return Ok(result.change);
+        }
+        if scroll.gesture == ScrollGesture::Detent {
+            (self.coast, self.active) = (None, None);
+            return session.scroll_with_pan(scroll.position_physical, delta, scale, scroll.modifiers.zoom_wheel(), scroll.modifiers.shift, true).map(|r| r.change);
+        }
+        if phase == ScrollPhase::End && self.active.is_none() && delta == [0.0, 0.0] { return Ok(layer_ui::UiChange::default()); }
+        self.coast = None;
+        let mods = (scroll.modifiers.zoom_wheel(), scroll.modifiers.shift);
+        if self.active.as_ref().is_some_and(|a| a.modifiers != mods
+            || (phase == ScrollPhase::Unknown && scroll.time_ns.saturating_sub(a.last_input_ns) > ctk::SCROLL_GESTURE_GAP_NS)
+            || (a.awaiting_host_momentum && phase != ScrollPhase::End)
+            || (a.system_momentum && phase != ScrollPhase::End && a.tracker.is_new_fingers(delta, scroll.gesture, scroll.time_ns)))
+        {
+            self.active = None;
+        }
+        let result = session.scroll_with_pan(scroll.position_physical, delta, scale, mods.0, mods.1, self.active.is_none())?;
+        if phase == ScrollPhase::End {
+            let Some(mut active) = self.active.take() else { return Ok(result.change) };
+            match result.pan_logical {
+                Some(pan) => {
+                    active.tracker.observe(pan, ScrollGesture::Lift, scroll.time_ns, now_ns);
+                    active.tracker.advance_delta(pan, scroll.time_ns);
+                    active.last_input_ns = scroll.time_ns;
+                }
+                None if delta == [0.0, 0.0] => { active.tracker.observe([0.0; 2], ScrollGesture::Lift, scroll.time_ns, now_ns); }
+                None => return Ok(result.change),
+            }
+            if active.host_momentum {
+                active.awaiting_host_momentum = true;
+                self.active = Some(active);
+            } else if !active.system_momentum {
+                let handoff = active.tracker.release(active.tracker.travel(), now_ns);
+                self.coast = ctk::ScrollCoast::start(handoff.velocity, handoff.start_ns, now_ns);
+            }
+            return Ok(result.change);
+        }
+        let Some(pan) = result.pan_logical else {
+            if delta != [0.0, 0.0] { self.active = None; }
+            return Ok(result.change);
+        };
+        let active = self.active.get_or_insert_with(|| ActivePan {
+            tracker: ctk::ScrollTracker::begin([0.0; 2], scroll.time_ns, now_ns),
+            host_momentum: scroll.motion.host_momentum, system_momentum: false, awaiting_host_momentum: false,
+            modifiers: mods, last_input_ns: scroll.time_ns,
+        });
+        active.host_momentum |= scroll.motion.host_momentum;
+        active.tracker.observe(pan, scroll.gesture, scroll.time_ns, now_ns);
+        active.tracker.advance_delta(pan, scroll.time_ns);
+        active.last_input_ns = scroll.time_ns;
+        Ok(result.change)
+    }
 }
 
 pub enum OwnerMsg {
@@ -115,6 +266,7 @@ pub enum OwnerMsg {
         time_ns: u64,
     },
     Scroll(ctk_runtime::router::ContentScroll),
+    StopScroll,
     CanvasGeometry { layout: Arc<ctk_runtime::state::ShellLayout> },
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
     DispatchAsync {
@@ -381,4 +533,11 @@ pub fn dark_theme_from_env(snapshot: Option<&UiSnapshot>) -> bool {
         return !matches!(snap.settings.theme, layer_ui::Theme::Light);
     }
     true
+}
+
+#[cfg(test)]
+pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
+    session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32,
+) -> Result<layer_ui::UiChange, String> {
+    CanvasPanMomentum::default().scroll(session, scroll, scale, scroll.time_ns)
 }

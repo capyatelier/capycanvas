@@ -1461,9 +1461,11 @@ impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
 #[derive(Default)]
 struct ScrollFrame {
     source: Option<ScrollSource>,
+    active_source: Option<ScrollSource>,
     value120: Option<[i32; 2]>,
     pixels: [f32; 2],
-    stopped: bool,
+    active_axes: [bool; 2],
+    stopped_axes: [bool; 2],
     time_ns: Option<u64>,
 }
 
@@ -1482,16 +1484,33 @@ impl ScrollFrame {
         }
     }
 
+    fn record_axis(&mut self, index: usize, value: f32, time_ns: u64) {
+        (self.pixels[index], self.active_axes[index], self.time_ns) = (self.pixels[index] + value, true, Some(time_ns));
+    }
+
+    fn record_stop(&mut self, index: Option<usize>, time_ns: u64) {
+        match index {
+            Some(i) => (self.stopped_axes[i], self.active_axes[i]) = (true, false),
+            None => (self.stopped_axes, self.active_axes) = ([true; 2], [false; 2]),
+        }
+        self.time_ns = Some(time_ns);
+    }
+
     fn take(&mut self) -> Option<(ScrollMotion, u64)> {
-        let frame = std::mem::take(self);
-        let time_ns = frame.time_ns?;
-        let source = frame.source.unwrap_or(ScrollSource::Wheel);
-        let delta = match frame.value120 {
+        let time_ns = self.time_ns.take()?;
+        let (frame_source, value120) = (self.source.take(), self.value120.take());
+        let (pixels, stopped_axes) = (std::mem::take(&mut self.pixels), std::mem::take(&mut self.stopped_axes));
+        let source = frame_source.or(self.active_source).unwrap_or(ScrollSource::Wheel);
+        if pixels != [0.0, 0.0] || value120.is_some() || frame_source.is_some() { self.active_source = Some(source); }
+        let all_stopped = stopped_axes.iter().any(|&s| s) && !self.active_axes.iter().any(|&a| a);
+        if all_stopped { self.active_source = None; }
+        if source == ScrollSource::Wheel { self.active_axes = [false; 2]; }
+        let delta = match value120 {
             Some(value120) if source == ScrollSource::Wheel => ScrollDelta::Value120(value120),
-            _ => ScrollDelta::Pixels(frame.pixels),
+            _ => ScrollDelta::Pixels(pixels),
         };
-        let phase = if frame.stopped { ScrollPhase::End } else { ScrollPhase::Update };
-        Some((ScrollMotion { source, delta, phase }, time_ns))
+        let phase = if all_stopped { ScrollPhase::End } else { ScrollPhase::Update };
+        Some((ScrollMotion { source, delta, phase, host_momentum: false }, time_ns))
     }
 }
 
@@ -3305,6 +3324,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_cursor.on_leave();
+                state.scroll_frame = ScrollFrame::default();
                 if !state.router.pointer_captured_by_ui() {
                     state.serials.clear_pointer_primary();
                 }
@@ -3380,8 +3400,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
             wl_pointer::Event::Axis { time, axis, value } => {
                 let event_ns = state.pointer_clock.timestamp_ns(time, monotonic_ns());
                 if let Some(index) = ScrollFrame::axis(axis) {
-                    state.scroll_frame.pixels[index] += value as f32;
-                    state.scroll_frame.time_ns = Some(event_ns);
+                    state.scroll_frame.record_axis(index, value as f32, event_ns);
                 }
                 if proxy.version() < wl_pointer::EVT_FRAME_SINCE {
                     state.route_scroll_frame(conn);
@@ -3389,13 +3408,13 @@ impl Dispatch<WlPointer, ()> for ShellState {
             }
             wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => {
                 state.scroll_frame.source = Some(match source {
-                    wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous => ScrollSource::Touchpad,
+                    wl_pointer::AxisSource::Finger => ScrollSource::Touchpad,
                     _ => ScrollSource::Wheel,
                 });
             }
-            wl_pointer::Event::AxisStop { time, .. } => {
-                state.scroll_frame.stopped = true;
-                state.scroll_frame.time_ns = Some(state.pointer_clock.timestamp_ns(time, monotonic_ns()));
+            wl_pointer::Event::AxisStop { time, axis } => {
+                let event_ns = state.pointer_clock.timestamp_ns(time, monotonic_ns());
+                state.scroll_frame.record_stop(ScrollFrame::axis(axis), event_ns);
             }
             wl_pointer::Event::AxisDiscrete { axis, discrete } => state.scroll_frame.add_value120(axis, discrete * 120),
             wl_pointer::Event::AxisValue120 { axis, value120 } => state.scroll_frame.add_value120(axis, value120),
@@ -4748,6 +4767,35 @@ mod tests {
             assert_eq!(frame2.physical_size(), [440, 320]);
             tracker.finish_render(&frame2);
         }
+    }
+
+    #[test]
+    fn wayland_scroll_frame_separates_finger_from_continuous_and_ends_once_after_last_axis_stop() {
+        let mut frame = ScrollFrame { source: Some(ScrollSource::Touchpad), ..ScrollFrame::default() };
+        frame.record_axis(0, 6.0, 10);
+        frame.record_axis(1, 8.0, 10);
+        let (first, t0) = frame.take().expect("diagonal move");
+        assert_eq!((first.source, first.phase, first.delta, t0), (ScrollSource::Touchpad, ScrollPhase::Update, ScrollDelta::Pixels([6.0, 8.0]), 10));
+
+        frame.record_stop(Some(0), 20);
+        frame.record_axis(1, 5.0, 20);
+        let (mid, t1) = frame.take().expect("x stop while y continues");
+        assert_eq!((mid.source, mid.phase, mid.delta, t1), (ScrollSource::Touchpad, ScrollPhase::Update, ScrollDelta::Pixels([0.0, 5.0]), 20));
+
+        frame.record_stop(Some(1), 30);
+        let (end, t2) = frame.take().expect("last axis stop with zero delta and no source event");
+        assert_eq!((end.source, end.phase, end.delta, t2), (ScrollSource::Touchpad, ScrollPhase::End, ScrollDelta::Pixels([0.0, 0.0]), 30));
+
+        frame.source = Some(ScrollSource::Wheel);
+        frame.record_axis(1, 10.0, 40);
+        let (cont, _) = frame.take().expect("continuous/wheel stays non-touchpad");
+        assert_eq!((cont.source, cont.delta), (ScrollSource::Wheel, ScrollDelta::Pixels([0.0, 10.0])));
+
+        frame.source = Some(ScrollSource::Touchpad);
+        frame.record_axis(0, 6.0, 50);
+        assert_eq!(frame.take().unwrap().0.phase, ScrollPhase::Update);
+        frame.record_stop(Some(0), 60);
+        assert_eq!(frame.take().unwrap().0.phase, ScrollPhase::End, "a wheel turn before it does not keep a sideways swipe open");
     }
 }
 
