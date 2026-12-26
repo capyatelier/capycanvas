@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import {once} from "node:events";
 import {readFileSync} from "node:fs";
+import {createServer} from "node:http";
 import test from "node:test";
 import {runInNewContext} from "node:vm";
 import {compileFraction, countedWasm, createLaunchProgress, launchSegments, wasmTotal} from "./launch-progress.js";
@@ -101,14 +103,50 @@ test("the counting stream passes every byte through and reports the end once", a
   const chunks = [new Uint8Array(3), new Uint8Array(5)];
   const source = new Response(new ReadableStream({
     start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); },
-  }));
+  }), {headers: {"content-type": "application/wasm"}});
   const counts = [];
-  let ended = 0;
-  const wrapped = countedWasm(source, (bytes) => counts.push(bytes), () => { ended++; });
-  assert.equal(wrapped.headers.get("content-type"), "application/wasm");
-  assert.equal((await wrapped.arrayBuffer()).byteLength, 8);
+  let ended = 0, finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  const passed = countedWasm(source, (bytes) => counts.push(bytes), () => { ended++; finish(); });
+  assert.equal(passed, source);
+  assert.equal(passed.headers.get("content-type"), "application/wasm");
+  assert.equal((await passed.arrayBuffer()).byteLength, 8);
+  await done;
   assert.deepEqual(counts, [3, 8]);
   assert.equal(ended, 1);
+});
+
+test("countedWasm keeps the fetched Response URL and basic type while counting a single download", async (t) => {
+  let requests = 0;
+  const server = createServer((request, response) => {
+    requests++;
+    response.writeHead(200, {"content-type": "application/wasm"});
+    response.write(Buffer.from([0, 97, 115]));
+    setTimeout(() => response.end(Buffer.from([109, 1, 0, 0, 0])), 10);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const url = `http://127.0.0.1:${server.address().port}/app.wasm`;
+  const fetched = await fetch(url);
+  const counts = [];
+  let ended = 0, finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  const passed = countedWasm(fetched, (bytes) => counts.push(bytes), () => { ended++; finish(); });
+  assert.equal(passed, fetched);
+  assert.equal(passed.url, url);
+  assert.equal(passed.type, "basic");
+  assert.equal(passed.headers.get("content-type"), "application/wasm");
+  assert.deepEqual(new Uint8Array(await passed.arrayBuffer()), new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  await done;
+  assert.deepEqual(counts, [3, 8]);
+  assert.equal(ended, 1);
+  assert.equal(requests, 1);
+
+  let emptyEnded = 0;
+  const empty = new Response(null);
+  assert.equal(countedWasm(empty, () => assert.fail("no bytes expected"), () => { emptyEnded++; }), empty);
+  assert.equal(emptyEnded, 1);
 });
 
 function firstPaintCover(system, saved) {

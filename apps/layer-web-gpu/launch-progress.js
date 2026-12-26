@@ -56,21 +56,20 @@ export function createLaunchProgress({element, segments, estimateMs, now = () =>
 }
 
 export function countedWasm(response, onBytes, onEnd) {
-  const reader = response.body.getReader();
+  if (!response.body || typeof response.clone !== "function") {
+    onEnd();
+    return response;
+  }
+  const clone = response.clone();
   let received = 0;
-  const body = new ReadableStream({
-    async pull(controller) {
-      const {done, value} = await reader.read();
-      if (done) {
-        controller.close();
-        onEnd();
-        return;
-      }
-      received += value.byteLength;
+  clone.body.pipeTo(new WritableStream({
+    write(chunk) {
+      received += chunk.byteLength;
       onBytes(received);
-      controller.enqueue(value);
     },
-    cancel: (reason) => reader.cancel(reason),
-  });
-  return new Response(body, {headers: {"content-type": "application/wasm"}});
+    close() {
+      onEnd();
+    },
+  })).catch(() => {});
+  return response;
 }
