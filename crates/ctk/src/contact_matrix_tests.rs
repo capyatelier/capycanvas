@@ -2948,6 +2948,79 @@ fn a_parent_drag_keeps_the_list_request_presents_it_in_each_range_and_commits_on
 }
 
 #[test]
+fn below_full_a_collapsing_drag_scrolls_the_list_first_and_a_list_last_release_flings_the_list() {
+    use crate::Effect;
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    for (axis, sign) in [(Axis::Vertical, -1.0f32), (Axis::Horizontal, 1.0)] {
+        let mut ctx = make_chain_ctx(axis, sign, vec![0.0, 390.0, 700.0], 600.0);
+        ctx.built_extent = 390.0;
+        let hits = build_chain_hits(&ctx);
+        let to_end = |offset: f32| if sign < 0.0 { offset } else { 600.0 - offset };
+        let from_end = |left: f32| if sign < 0.0 { left } else { 600.0 - left };
+        let run = |caught_opening: Option<u64>, left: f32, legs: &[f32], steps: u64, step_ms: u64| {
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let t0 = caught_opening.map_or(0, ms);
+            let mut sheet = ChainComponent::new(if caught_opening.is_some() { 0.0 } else { 390.0 }, 1);
+            if caught_opening.is_some() {
+                sheet.track.animate_to(1, 390.0, crate::settle::CAROUSEL_SPRING, 0, false);
+            }
+            sheet.scroll.on_binding(ctx.viewport, crate::LayoutPhase::Stable);
+            sheet.scroll.sync_offset(from_end(left), Some(600.0));
+            c.push(sheet);
+            let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(231, 232, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+            let start = [160.0, 160.0];
+            let at = |along: f32| { let v = axis.vector(-sign * along); [start[0] + v[0], start[1] + v[1]] };
+            let path: Vec<f32> = legs.iter().scan(0.0f32, |end, &leg| {
+                let from = *end;
+                *end += leg;
+                Some((1..=steps).map(move |i| from + leg * i as f32 / steps as f32))
+            }).flatten().collect();
+            let src = PointerSource::Touch { id: 31 };
+            let mut send = |c: &mut Components<ChainComponent>, phase, pos, t| {
+                dispatch_pointer_event(c, &hits, &mut shell, &[], PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t), |_, _, _, _, _| false, |_, _| ctx.clone())
+            };
+            let _ = send(&mut c, Down, at(0.0), t0 + ms(1));
+            for (i, &along) in (1..).zip(&path) { let _ = send(&mut c, Move, at(along), t0 + ms(1 + step_ms * i)); }
+            let lift = t0 + ms(2 + step_ms * path.len() as u64);
+            let held = (c.get(&0).unwrap().track.sample(lift), to_end(c.get(&0).unwrap().scroll.offset_y()));
+            let up = send(&mut c, Up, at(path.last().copied().unwrap_or(0.0)), lift);
+            let dismissed = up.intents_iter().any(|m| matches!(m, ChainEvent::SheetDismiss));
+            let coast = up.effects_iter().find_map(|e| match e { Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some(to_end(f.settle.target())), _ => None });
+            (held, dismissed, coast, c.get(&0).unwrap().track.sample(lift + ms(5_000)))
+        };
+
+        let ((sheet, left), dismissed, _, rest) = run(None, 300.0, &[60.0], 12, 32);
+        assert!((sheet - 390.0).abs() < 0.5 && (left - 240.0).abs() < 0.5, "{axis:?}: a slow collapsing drag below full scrolls the list and leaves the sheet: sheet {sheet} list {left} from its end");
+        assert!(!dismissed && (rest - 390.0).abs() < 0.5, "{axis:?}: its release keeps the sheet at its stop: {rest}");
+
+        let ((sheet, left), dismissed, coast, rest) = run(None, 300.0, &[150.0], 12, 1);
+        assert!((sheet - 390.0).abs() < 0.5 && (left - 150.0).abs() < 0.5, "{axis:?}: a fast collapsing swipe below full scrolls the list: sheet {sheet} list {left}");
+        assert!(coast.is_some_and(|target| target < left - 20.0), "{axis:?}: the list moved last, so the release flings it on: {coast:?} from {left}");
+        assert!(!dismissed && (rest - 390.0).abs() < 0.5, "{axis:?}: a list fling never closes or moves the sheet: {rest}");
+
+        let ((sheet, left), _, _, _) = run(None, 30.0, &[100.0], 20, 32);
+        assert!(left.abs() < 0.5 && (sheet - 320.0).abs() < 0.5, "{axis:?}: past the list's end the drag moves the sheet: sheet {sheet} list {left}");
+
+        let ((sheet, left), _, _, _) = run(None, 300.0, &[-60.0], 12, 32);
+        assert!((sheet - 450.0).abs() < 0.5 && (left - 300.0).abs() < 0.5, "{axis:?}: an expanding drag below full still grows the sheet first: sheet {sheet} list {left}");
+
+        for catch_ms in [20, 30, 40, 50] {
+            let ((sheet, left), dismissed, _, rest) = run(Some(catch_ms), 300.0, &[48.0], 4, 2);
+            assert!(sheet > 20.0 && sheet < 195.0 && (left - 252.0).abs() < 0.5, "{axis:?}: a quick swipe on the list of a sheet caught below half while opening scrolls the list: sheet {sheet} list {left}");
+            assert!(!dismissed && (rest - 390.0).abs() < 0.5, "{axis:?}: the sheet the swipe never moved finishes opening to its stop from {sheet}: dismissed {dismissed}, rests at {rest}");
+        }
+
+        let ((sheet, left), dismissed, _, rest) = run(None, 300.0, &[10.0, -250.0, 4.0], 10, 16);
+        assert!((sheet - 640.0).abs() < 0.5 && (left - 286.0).abs() < 0.5, "{axis:?}: scrolling the list, pulling the sheet up and slipping back scrolls, grows, then scrolls: sheet {sheet} list {left}");
+        assert!(!dismissed && (rest - 700.0).abs() < 0.5, "{axis:?}: a sheet the drag moved settles at its nearest stop even when the list moved first and last: rests at {rest}");
+    }
+}
+
+#[test]
 fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
     use crate::{Effect, ScrollHitOffset};
     use contact_gestures::Axis;

@@ -920,23 +920,18 @@ impl<K> SheetTrack<K> {
 
     pub fn pre_scroll(&mut self, spec: &SettleSpec, source: PointerSource, delta: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         if !self.is_owned_by(source) || delta == 0.0 { return 0.0; }
-        let [min_stop, max_stop] = spec.edges();
+        let max_stop = spec.edges()[1];
         let cur_raw = self.chain_raw.unwrap_or_else(|| spec.raw(self.sample(now_ns)));
         if cur_raw > max_stop + 1e-3 && delta < 0.0 {
             let used = delta.max(max_stop - cur_raw);
             self.step_chain_raw(spec, cur_raw + used, device_ns, now_ns, reduced);
             return used;
         }
-        if cur_raw >= max_stop - 0.5 {
+        if cur_raw >= max_stop - 0.5 || delta < 0.0 {
             return 0.0;
         }
-        let used = if delta > 0.0 { delta.min((max_stop - cur_raw).max(0.0)) } else { delta };
-        let next_raw = if spec.below == crate::settle::Zone::Locked {
-            (cur_raw + used).max(min_stop)
-        } else {
-            cur_raw + used
-        };
-        self.step_chain_raw(spec, next_raw, device_ns, now_ns, reduced);
+        let used = delta.min(max_stop - cur_raw);
+        self.step_chain_raw(spec, cur_raw + used, device_ns, now_ns, reduced);
         used
     }
 

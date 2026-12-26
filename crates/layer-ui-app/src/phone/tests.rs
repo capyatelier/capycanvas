@@ -19718,3 +19718,152 @@ fn a_fast_swipe_that_starts_by_scrolling_a_list_never_closes_the_phone_drawer() 
     }
 }
 
+fn drag_list_down(h: &mut PhoneHarness, key: ScrollAreaKey, id: u64, legs: &[f32], steps: u32, step_ms: u64) -> ([f32; 2], Vec<UiAction>, Option<f32>) {
+    let v = h.host.latest_layout().scroll_bindings.get(&key).expect("the list scrolls").viewport_rect;
+    let start = [v.x + v.width * 0.5, (v.y + v.height * 0.5).min(h.viewport[1] - 12.0)];
+    let _ = h.touch(id, PointerPhase::Down, start, 2);
+    let mut end = start[1];
+    for &leg in legs {
+        let from = end;
+        end += leg;
+        for i in 1..=steps {
+            let _ = h.touch(id, PointerPhase::Move, [start[0], from + leg * i as f32 / steps as f32], step_ms);
+        }
+    }
+    let held = [sheet_extent(h).expect("open sheet"), h.host.scroll_offset(key)];
+    let up = h.touch(id, PointerPhase::Up, [start[0], end], 4);
+    let coast = up.ops.iter().find_map(|op| match op {
+        ctk::OutcomeOp::Effect(ctk::Effect::StartFling(fling)) if fling.key == key => Some(fling.settle.target()),
+        _ => None,
+    });
+    (held, up.into_ui_actions().collect(), coast)
+}
+
+fn dismisses_sheet(acts: &[UiAction]) -> bool {
+    acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } }))
+}
+
+fn open_layers_scrolled_to(viewport: [f32; 2], offset: Option<f32>) -> (PhoneHarness, f32, f32) {
+    let mut h = PhoneHarness::new(Platform::Web, viewport, 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    for _ in 0..14 {
+        h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+    }
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+    settle_phone_sheet(&mut h);
+    let first = sheet_extent(&h).expect("Layers open");
+    let bottom = h.host.latest_layout().scroll_bindings.get(&LAYERS).expect("the Layers list scrolls at the opening stop").max_scroll_y;
+    let _ = h.host.sync_scroll_offset(LAYERS, offset.unwrap_or(bottom));
+    let _ = h.frame();
+    (h, first, bottom)
+}
+
+#[test]
+fn a_downward_drag_at_the_opening_stop_scrolls_a_list_with_rows_above_before_the_drawer() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let open_layers = |offset: Option<f32>| open_layers_scrolled_to(viewport, offset);
+
+        let (mut h, first, bottom) = open_layers(None);
+        assert!(bottom > 200.0, "{viewport:?}: the Layers list overflows at the opening stop: {bottom}");
+        let ([held, list], acts, _) = drag_list_down(&mut h, LAYERS, 5, &[60.0], 12, 40);
+        assert!((held - first).abs() < 0.5 && (list - (bottom - 60.0)).abs() < 1.0,
+            "{viewport:?}: a slow 60 pt drag scrolls the list and leaves the drawer: drawer {held} of {first}, list {list} of {bottom}");
+        assert!(!dismisses_sheet(&acts), "{viewport:?}: the slow drag keeps the drawer open: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some() && (sheet_extent(&h).unwrap() - first).abs() < 0.5, "{viewport:?}: the drawer rests at its stop: {:?}", sheet_extent(&h));
+
+        let (mut h, _, _) = open_layers(None);
+        let ([held, lifted], acts, coast) = drag_list_down(&mut h, LAYERS, 6, &[150.0], 12, 10);
+        assert!((held - first).abs() < 0.5 && (lifted - (bottom - 150.0)).abs() < 1.0, "{viewport:?}: a fast swipe scrolls the list, not the drawer: drawer {held}, list {lifted}");
+        assert!(!dismisses_sheet(&acts), "{viewport:?}: a fast swipe on a list with rows above never closes the drawer: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some() && (sheet_extent(&h).unwrap() - first).abs() < 0.5, "{viewport:?}: the drawer keeps its stop after the swipe: {:?}", sheet_extent(&h));
+        assert!(coast.is_some_and(|target| target < lifted - 20.0), "{viewport:?}: the list keeps coasting after the lift from {lifted}: {coast:?}");
+
+        if viewport[0] < viewport[1] {
+            let (mut h, _, _) = open_layers(Some(40.0));
+            let ([held, list], _, _) = drag_list_down(&mut h, LAYERS, 7, &[120.0], 24, 40);
+            assert!(list < 0.5 && held < first - 60.0, "{viewport:?}: past the list's top the drag moves the drawer: drawer {held} of {first}, list {list}");
+        } else {
+            let (mut h, _, _) = open_layers(Some(40.0));
+            let ([held, list], _, _) = drag_list_down(&mut h, LAYERS, 7, &[120.0], 24, 40);
+            assert!(list < 0.5 && (held - first).abs() < 0.5, "{viewport:?}: a vertical drag never moves a side drawer: drawer {held} of {first}");
+        }
+    }
+}
+
+#[test]
+fn a_list_drag_that_pulls_the_drawer_up_and_slips_back_settles_the_drawer_at_its_nearest_stop() {
+    let full = drag_sheet_grip_to(&mut open_layers_scrolled_to([390.0, 844.0], None).0, 844.0).expect("Layers pulled to full");
+    let (mut h, first, _) = open_layers_scrolled_to([390.0, 844.0], None);
+    let ([held, _], acts, _) = drag_list_down(&mut h, LAYERS, 8, &[10.0, -130.0, 4.0], 10, 16);
+    assert!((held - (first + 130.0)).abs() < 1.0 && full - held > 10.0 && full - held < held - first,
+        "scrolling the list, pulling the drawer up and slipping back leaves the drawer nearer full {full}: drawer {held} of {first}");
+    assert!(!dismisses_sheet(&acts), "the drawer stays open: {acts:?}");
+    h.apply(acts);
+    settle_phone_sheet(&mut h);
+    assert!((sheet_extent(&h).unwrap() - full).abs() < 0.5, "a drawer the drag moved settles at its nearest stop {full}, not back at {first}: {:?}", sheet_extent(&h));
+}
+
+#[test]
+fn a_downward_drag_at_the_opening_stop_scrolls_the_brush_and_category_lists_before_the_drawer() {
+    let brushes = vec![UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } }];
+    let mut h = open_settled_phone_sheet([390.0, 844.0], brushes.clone()).expect("Brushes");
+    let library = h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).cloned().expect("brush library");
+    let set = library.sets.iter().max_by_key(|set| set.count).expect("a category").key;
+    h.apply([UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::SelectSet { set } }]);
+    settle_phone_sheet(&mut h);
+    let first = sheet_extent(&h).expect("Brushes open");
+    for (id, key) in [(8, OverlayScroll::BrushLibraryRows.key()), (9, OverlayScroll::BrushLibrarySets.key())] {
+        let bottom = h.host.latest_layout().scroll_bindings.get(&key).expect("the list scrolls at the opening stop").max_scroll_y;
+        assert!(bottom > 40.0, "{key:?}: the list overflows at the opening stop: {bottom}");
+        let _ = h.host.sync_scroll_offset(key, bottom);
+        let _ = h.frame();
+        let travel = 30.0f32.min(bottom - 1.0);
+        let ([held, list], acts, _) = drag_list_down(&mut h, key, id, &[travel], 12, 40);
+        assert!((held - first).abs() < 0.5 && (list - (bottom - travel)).abs() < 1.0,
+            "{key:?}: a slow drag scrolls the list and leaves the drawer: drawer {held} of {first}, list {list} of {bottom}");
+        assert!(!dismisses_sheet(&acts), "{key:?}: the drawer stays open: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!((sheet_extent(&h).unwrap() - first).abs() < 0.5, "{key:?}: the drawer rests at its stop: {:?}", sheet_extent(&h));
+    }
+}
+
+
+#[test]
+fn a_quick_swipe_on_the_list_of_an_opening_drawer_scrolls_the_list_and_lets_the_drawer_finish_opening() {
+    let open_layers = || {
+        let mut h = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+        h.host.set_reduced_motion(false);
+        for _ in 0..14 {
+            h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+        }
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        let _ = h.frame();
+        h
+    };
+    let mut settled = open_layers();
+    settle_phone_sheet(&mut settled);
+    let first = sheet_extent(&settled).expect("Layers open");
+    for press in [111.0, 136.0, 160.0, 180.0] {
+        let mut h = open_layers();
+        let pressed_at = (h.now + 18 * MS..h.now + 1_000 * MS).step_by(MS as usize)
+            .find(|&t| h.host.sheet_rect(t).is_some_and(|sheet| sheet.height >= press))
+            .expect("the drawer opens past the press");
+        let bottom = h.host.latest_layout().scroll_bindings.get(&LAYERS).expect("the Layers list scrolls").max_scroll_y;
+        h.now = pressed_at - 18 * MS;
+        let _ = h.host.sync_scroll_offset(LAYERS, bottom);
+        let _ = h.frame();
+        let ([held, list], acts, _) = drag_list_down(&mut h, LAYERS, 10, &[48.0], 4, 2);
+        assert!(held < first * 0.5 && (list - (bottom - 48.0)).abs() < 1.0,
+            "pressed at {press}: a 48 pt swipe in 8 ms scrolls the list and catches the drawer below half: drawer {held} of {first}, list {list} of {bottom}");
+        assert!(!dismisses_sheet(&acts), "pressed at {press}: a swipe that only scrolled the list never closes the drawer caught at {held}: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some() && (sheet_extent(&h).unwrap() - first).abs() < 0.5,
+            "pressed at {press}: the drawer caught at {held} finishes opening to its stop {first}: {:?}", sheet_extent(&h));
+    }
+}

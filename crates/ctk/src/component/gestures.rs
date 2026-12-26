@@ -204,12 +204,13 @@ pub(super) enum DirectMode { None, Chord, Hold }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMover { Parent, Viewport }
 
-struct ChainMovers { first: Option<ChainMover>, last: ChainMover }
+struct ChainMovers { first: Option<ChainMover>, last: ChainMover, parent: bool }
 
 impl ChainMovers {
     fn moved(&mut self, mover: ChainMover) {
         self.first.get_or_insert(mover);
         self.last = mover;
+        self.parent |= mover == ChainMover::Parent;
     }
 }
 
@@ -895,7 +896,7 @@ impl<C: Component> Components<C> {
         let chain = ScrollChain {
             parent, axis, sign, source: down.source, viewport, last_pos: down.pos,
             velocity: crate::DragVelocity::start([sign * axis.along(down.pos)], down.device_ns),
-            movers: ChainMovers { first: None, last: last_mover },
+            movers: ChainMovers { first: None, last: last_mover, parent: false },
         };
         Some((chain, out, transition))
     }
@@ -986,11 +987,15 @@ impl<C: Component> Components<C> {
             Some((vp_hit, *vp_key, binding, effective_max))
         });
         let mut out = Update::consumed();
-        if is_full && chain.movers.last == ChainMover::Viewport
+        let began_by_scrolling = chain.movers.first == Some(ChainMover::Viewport);
+        if chain.movers.last == ChainMover::Viewport
             && let Some((vp_hit, vp_key, binding, effective_max)) = live_vp.filter(|(_, _, _, max)| *max > 0.5)
         {
+            let at_rest = crate::ReleaseHandoff { velocity: [0.0; 2], ..handoff };
             if let Some((idx, parent_hit)) = parent_ref
-                && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.finish_at_full(chain.source, now_ns))
+                && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| {
+                    if is_full { parent.finish_at_full(chain.source, now_ns) } else if !chain.movers.parent { parent.cancel(chain.source, now_ns) } else { parent.release(chain.source, at_rest, began_by_scrolling, now_ns) }
+                })
             {
                 out.merge(upd);
             }
@@ -999,7 +1004,6 @@ impl<C: Component> Components<C> {
             }
             return out;
         }
-        let began_by_scrolling = chain.movers.first == Some(ChainMover::Viewport);
         if let Some((idx, parent_hit)) = parent_ref
             && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.release(chain.source, handoff, began_by_scrolling, now_ns))
         {
