@@ -254,6 +254,16 @@ image_tips! {
     SPRAY_DROP_02_TIP_ASSET = "spray-drop-02";
     SPRAY_DROP_03_TIP_ASSET = "spray-drop-03";
     SPRAY_DROP_04_TIP_ASSET = "spray-drop-04";
+    CHISEL_BRISTLES_TIP_ASSET = "chisel-bristles";
+    ROUNDED_MARKER_TIP_ASSET = "rounded-marker";
+    CHARCOAL_FLAKES_TIP_ASSET = "charcoal-flakes";
+    FLAT_CHARCOAL_TIP_ASSET = "flat-charcoal";
+    FLAT_WEAVE_TIP_ASSET = "flat-weave";
+    PASTEL_CRUMBS_TIP_ASSET = "pastel-crumbs";
+    STREAKED_INK_TIP_ASSET = "streaked-ink";
+    TORN_PIGMENT_TIP_ASSET = "torn-pigment";
+    INK_CRUMBS_TIP_ASSET = "ink-crumbs";
+    DUSTY_CORE_TIP_ASSET = "dusty-core";
 }
 
 macro_rules! stroke_textures {
@@ -288,6 +298,13 @@ stroke_textures! {
     SPLAYED_SUMI_STROKE_TEXTURE = "splayed-sumi";
     FADING_WASH_STROKE_TEXTURE = "fading-wash";
     BANDED_INK_STROKE_TEXTURE = "banded-ink";
+    DOT_SCREEN_STROKE_TEXTURE = "dot-screen";
+    CHARCOAL_HATCHING_STROKE_TEXTURE = "charcoal-hatching";
+    WORN_LINEN_STROKE_TEXTURE = "worn-linen";
+    DIAGONAL_WEAVE_STROKE_TEXTURE = "diagonal-weave";
+    FINE_DRAG_STROKE_TEXTURE = "fine-drag";
+    GRANULAR_WASH_STROKE_TEXTURE = "granular-wash";
+    BROKEN_SCREEN_STROKE_TEXTURE = "broken-screen";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

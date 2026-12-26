@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 230] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 240] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1125,6 +1125,16 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 230] = [
     (layer_core::tip_masks::SPRAY_DROP_02_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
     (layer_core::tip_masks::SPRAY_DROP_03_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
     (layer_core::tip_masks::SPRAY_DROP_04_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY),
+    (layer_core::tip_masks::CHISEL_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
+    (layer_core::tip_masks::ROUNDED_MARKER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
+    (layer_core::tip_masks::CHARCOAL_FLAKES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
+    (layer_core::tip_masks::FLAT_CHARCOAL_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_POWDER_CAKE),
+    (layer_core::tip_masks::FLAT_WEAVE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CLOTH_PAD),
+    (layer_core::tip_masks::PASTEL_CRUMBS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPRAY_MIST),
+    (layer_core::tip_masks::STREAKED_INK_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_INK_HAIRS),
+    (layer_core::tip_masks::TORN_PIGMENT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
+    (layer_core::tip_masks::INK_CRUMBS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SCATTERED_DOTS),
+    (layer_core::tip_masks::DUSTY_CORE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {
