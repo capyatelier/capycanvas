@@ -207,7 +207,7 @@ fn copied_retention_matches_full_repaints_and_shades_only_damage_into_fresh_targ
     let panned = ViewState { document_to_surface: [1., 0., 0., 1., -96., -64.], ..square };
     let resized = ViewState { width_px: 384, height_px: 448, ..panned };
     for (i, (camera, ink, partial)) in [
-        (square, Some((85., 90.)), false),
+        (square, None, false),
         (square, Some((365., 330.)), false),
         (square, Some((95., 370.)), true),
         (panned, None, false),
