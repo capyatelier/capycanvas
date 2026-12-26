@@ -1475,11 +1475,11 @@ fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
         ["dilution", "charge", "attack", "charge_depletion"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
     };
     let loaded = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.59), ("dynamicsPressureMix", 0.51), ("dynamicsWetAccumulation", 1.0), ("dynamicsMixSoftening", 0.77), ("plotSpacing", 0.0112)];
-    assert_eq!(wet(loaded), [Some(1.0), None, None, None]);
+    assert_eq!(wet(loaded), [Some(0.8), None, None, None]);
     let watery = vec![("dynamicsMix", 0.95), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
-    assert_eq!(wet(watery), [Some(0.95), None, None, None]);
+    assert_eq!(wet(watery), [Some(0.8), None, None, None]);
     let charged = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.9), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
-    assert_eq!(wet(charged), [Some(1.0), None, None, None]);
+    assert_eq!(wet(charged), [Some(0.8), None, None, None]);
     let water = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
     assert_eq!(wet(water), [Some(1.0), Some(0.0), Some(0.0), None]);
 }

@@ -332,6 +332,8 @@ fn orientation_turn(turns: [f32; 4], saved: Option<f64>) -> f32 {
         .unwrap_or(0.0)
 }
 
+const WETTEST_PAINT: f32 = 0.8;
+
 fn decode_transfer(number: &impl Fn(&str) -> Option<f64>) -> (BrushAccumulation, bool, bool) {
     use BrushAccumulation::*;
     let flags = || {
@@ -837,10 +839,10 @@ fn read_brush<R: Read + Seek>(
         flags.edges_approx = settings.contains_key("wet_edge") || settings.contains_key("burnt_edge");
         let charge = number("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
         let attack = number("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-        settings.insert("dilution".into(), dilution);
         if dilution >= 1.0 && charge <= 0.0 && attack <= 0.0 {
-            settings.insert("charge".into(), 0.0);
-            settings.insert("attack".into(), 0.0);
+            settings.extend([("dilution".into(), 1.0), ("charge".into(), 0.0), ("attack".into(), 0.0)]);
+        } else {
+            settings.insert("dilution".into(), dilution.min(WETTEST_PAINT));
         }
         let pull = number("dynamicsWetAccumulation")
             .or_else(|| number("dynamicsSmudgeAccumulation"))
