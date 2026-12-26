@@ -310,7 +310,7 @@ fn floats(bytes: &[u8]) -> Vec<[f32; 4]> {
     bytes.as_chunks::<16>().0.iter().map(|pixel| std::array::from_fn(|i| f32::from_le_bytes(pixel[i * 4..i * 4 + 4].try_into().unwrap()))).collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Bands<'a> {
     width: u32,
     bands: Vec<(u32, &'a [u8])>,
@@ -400,7 +400,7 @@ struct BandBaker<'a> {
     color: DocumentColor,
     size: [u32; 2],
     keys: Vec<PsdBakeKey>,
-    composite: Option<Bands<'a>>,
+    composite: Bands<'a>,
     bakes: Vec<Option<Bake<'a>>>,
     control: CaptureControl,
 }
@@ -414,8 +414,7 @@ impl BandBaker<'_> {
 
 impl PsdBaker for BandBaker<'_> {
     fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> {
-        let back = self.composite.take().ok_or_else(|| PsdExportError::Bake("The saved image was already written".into()))?;
-        self.source(self.size, back)
+        self.source(self.size, self.composite.clone())
     }
 
     fn bake(&mut self, request: &layer_psd::PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError> {
@@ -454,7 +453,7 @@ fn psd_job(recipe: &ExportRecipe, input: &mut Input<'_>, output: &mut Cursor<Vec
         color: composition.color,
         size: composition.size,
         keys: analysis.bakes.iter().map(|bake| bake.key).collect(),
-        composite: Some(composite),
+        composite,
         bakes,
         control: CaptureControl::default(),
     };
@@ -540,7 +539,23 @@ mod tests {
         let rasterizer = WgpuRasterizer::new_native_headless(photo.composition().color).unwrap();
         let renderer = rasterizer.snapshot_gpu().capture(photo.capture_artwork(Default::default()), Default::default()).unwrap();
         assert!(renderer.identity_source().is_some(), "an untouched photo is copied exactly");
-        assert_worker_matches_native(&photo, &[png, psd]);
+        assert_worker_matches_native(&photo, &[png, psd.clone()]);
+        assert_worker_matches_native(&lit_paper(), &[psd]);
+    }
+
+    fn lit_paper() -> layer_core::Document {
+        let mut document = layer_core::Document::new(PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
+        let paper = document.bottom_paper().unwrap();
+        let effect = document.scene().effect_handle(paper).unwrap();
+        let app = document.artwork.effects.get_mut(effect).unwrap();
+        let mut instance = EffectInstance { program: app.program.clone(), values: app.values.clone() };
+        instance.set("texture", EffectValue::Texture(rough)).unwrap();
+        instance.set(layer_core::paper::RELIEF, EffectValue::Number(150.)).unwrap();
+        app.values = instance.values;
+        let (_, edit) = document.create_vector_layer_edit("Vector", vector_rect([12., 12.], [0.1, 0.7, 0.3, 1.], false), None, 0).unwrap();
+        document.apply(edit).unwrap();
+        document
     }
 
     fn svg_base_recipe() -> ExportRecipe {
@@ -676,18 +691,7 @@ mod tests {
         let linear = layer_core::Document::from_artwork(linear.artwork).unwrap();
         assert_svg_worker_matches_native(&linear, std::slice::from_ref(&base), None);
 
-        let mut lit_paper = layer_core::Document::new(PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
-        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
-        let paper_occ = lit_paper.bottom_paper().unwrap();
-        let paper_eh = lit_paper.scene().effect_handle(paper_occ).unwrap();
-        let app = lit_paper.artwork.effects.get_mut(paper_eh).unwrap();
-        let mut inst = EffectInstance { program: app.program.clone(), values: app.values.clone() };
-        inst.set("texture", EffectValue::Texture(rough)).unwrap();
-        inst.set(layer_core::paper::RELIEF, EffectValue::Number(150.)).unwrap();
-        app.values = inst.values;
-        let (_, edit) = lit_paper.create_vector_layer_edit("Vector", vector_rect([12., 12.], [0.1, 0.7, 0.3, 1.], false), None, 0).unwrap();
-        lit_paper.apply(edit).unwrap();
-        assert_svg_worker_matches_native(&lit_paper, std::slice::from_ref(&base), Some(1));
+        assert_svg_worker_matches_native(&lit_paper(), std::slice::from_ref(&base), Some(1));
 
         let photo = photo();
         assert_svg_worker_matches_native(&photo, std::slice::from_ref(&base), Some(1));
