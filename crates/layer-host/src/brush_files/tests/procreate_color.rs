@@ -80,11 +80,13 @@ fn absent_graph_means_full_signed_shift() {
 #[test]
 fn shifted_grey_and_graph_offsets() {
     let half = [(0., 0.5), (1., 0.5)];
-    let b = brush([0.6, 0.600005, 0.6], &[("dynamicsPressureHue", 2./3.),
-        ("dynamicsPressureSaturation", 1.), ("dynamicsPressureBrightness", -0.4)],
-        &[("dynamicsPressureHueCurve", &half), ("dynamicsPressureSaturationCurve", &half),
-          ("dynamicsPressureBrightnessCurve", &half)]);
-    expect(down(&b, 3, at(0.75))[0], [0.2, 0.4, 0.2]);
+    for (paint, shifted) in [([0.6, 0.600005, 0.6], [0.4; 3]), ([0.6, 0.45, 0.45], [0.1, 0.4, 0.1])] {
+        let b = brush(paint, &[("dynamicsPressureHue", 2./3.),
+            ("dynamicsPressureSaturation", 1.), ("dynamicsPressureBrightness", -0.4)],
+            &[("dynamicsPressureHueCurve", &half), ("dynamicsPressureSaturationCurve", &half),
+              ("dynamicsPressureBrightnessCurve", &half)]);
+        expect(down(&b, 3, at(0.75))[0], shifted);
+    }
 }
 
 #[test]
