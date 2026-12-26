@@ -1510,6 +1510,37 @@ fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
 }
 
 #[test]
+fn photoshop_pattern_over_4096_is_box_resized_instead_of_skipping_pixels() {
+    use super::abr::pattern_to_gray;
+    let width = 8192u32;
+    let height = 8u32;
+    let striped: Vec<u8> = (0..(width * height) as usize).map(|i| if i % 2 == 0 { 255 } else { 0 }).collect();
+    let pat = PsdPattern {
+        mode: 1, width, height, name: "Stripes".into(), id: "stripes".into(), palette: None, depth: 8,
+        channels: vec![striped], alpha: None,
+    };
+    let (dw, dh, px) = pattern_to_gray(&pat).unwrap();
+    assert_eq!((dw, dh), (4096, 4));
+    assert!(px.iter().all(|&v| v == 128), "box resize averages alternating 255/0 columns to 128, got {:?}", &px[..8]);
+
+    let preset = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Striped"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("stripes"))))
+        .with("textureScale", unit_f(b"#Prc", 50.0));
+    let abr = write_v6_folders(2, &[], &[pat], &[preset], &[], true).unwrap();
+    let parsed = read_abr(&abr, "stripes.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let Some(SavedBrushTexture::Image { asset }) = &parsed.manifest.brushes[0].texture else { panic!() };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    let paper = stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
+    assert_eq!(paper.extent, [4096, 4]);
+    let mut row = vec![0u8; 4096];
+    paper.rows().read(0, &mut row).unwrap();
+    assert!(row.iter().all(|&v| v == 128), "imported ABR texture keeps averaged mid-gray");
+}
+
+#[test]
 fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
     let pattern = PsdPattern {
         mode: 1, width: 16, height: 16, name: "Grain".into(), id: "grain".into(), palette: None, depth: 8,

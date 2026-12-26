@@ -1,6 +1,6 @@
 use super::values::{self, Values};
 use super::{
-    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, check_cancelled, ensure_folder_set, finish_import,
+    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set, finish_import,
     imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, flatten_aspect_rules,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -255,12 +255,9 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
     };
     let alpha = p.alpha.as_deref().filter(|a| matches!(p.depth, 8 | 16) && a.len() >= min_bytes);
     let palette = p.palette.as_deref();
-    let (dw_u, dh_u) = (dw as usize, dh as usize);
-    let mut pixels = Vec::with_capacity(dw_u.checked_mul(dh_u)?);
-    for oy in 0..dh_u {
-        let sy = ((oy as u64 * sh as u64) / dh_u as u64) as usize;
-        for ox in 0..dw_u {
-            let sx = ((ox as u64 * sw as u64) / dw_u as u64) as usize;
+    let mut pixels = Vec::with_capacity(sw.checked_mul(sh)?);
+    for sy in 0..sh {
+        for sx in 0..sw {
             let g = match p.mode {
                 3 => 0.299 * sample_plane(&p.channels[0], sx, sy)
                     + 0.587 * sample_plane(&p.channels[1], sx, sy)
@@ -288,6 +285,7 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
             pixels.push((out.clamp(0.0, 1.0) * 255.0).round() as u8);
         }
     }
+    let pixels = if (dw, dh) == (p.width, p.height) { pixels } else { box_resize_gray(p.width, p.height, &pixels, dw, dh) };
     Some((dw, dh, pixels))
 }
 
