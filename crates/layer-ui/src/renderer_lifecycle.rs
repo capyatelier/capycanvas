@@ -158,8 +158,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canvas = readiness.canvas && self.engine.backend().showing_drawing();
         let ready = workspace && canvas && readiness.brush && readiness.chrome;
         let identity = [self.engine.document().owner, self.state.document_file.epoch,
-            self.renderer_generation, self.workspace_model_revision(), self.state.camera.revision,
-            self.engine.document().revision];
+            self.renderer_generation, self.state.camera.revision, self.engine.document().revision];
         let frame = (!self.launch_finished && !blocked && ready).then(|| {
             use sha2::Digest;
             const MAX_EXACT_JSON_INTEGER: u64 = (1 << 53) - 1;
@@ -720,6 +719,17 @@ mod tests {
         assert!(!app.launch_presented(old, LAUNCH_READY));
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert!(app.launch_presented(current, LAUNCH_READY));
+    }
+
+    #[test]
+    fn launch_presentation_counts_while_a_playing_filter_redraws_the_histogram() {
+        let mut app = launching();
+        insert_effect(&mut app, "vhs");
+        app.dispatch(UiAction::Customize { action: crate::CustomizationAction::SetPanelVisible { panel: Panel::Histogram, visible: true } }).unwrap();
+        app.frame(16_000_000, 16_000_000).unwrap();
+        let requested = app.launch_state(LAUNCH_READY).frame.unwrap();
+        assert_ne!(app.frame(32_000_000, 32_000_000).unwrap().regions & regions::HISTOGRAM, 0);
+        assert!(app.launch_presented(requested, LAUNCH_READY));
     }
 
     #[test]

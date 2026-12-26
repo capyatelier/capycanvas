@@ -12863,8 +12863,7 @@ mod tests {
         owner.turn();
         owner.dispatch(UiAction::SelectBrush { id: preset as u32 });
         owner.settle(16);
-        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
-        owner.worker.show_drawing();
+        owner.report_launch_presented();
         owner.settle(64);
         let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
         let pen_info = crate::capy_app::headless_pen_device_info(&device);
@@ -12964,19 +12963,19 @@ mod tests {
             }
         }
         let main_traces = [
-            "GPen lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "GPen lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "GPen lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Pencil lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Pencil lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Pencil lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Paintbrush lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Paintbrush lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
-            "Paintbrush lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "GPen lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "GPen lag 1: 0R,s2 1R,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "GPen lag 2: 0R,s2 1R,s2 2R,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 1: 0R,s2 1R,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 2: 0R,s2 1R,s2 2R,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 1: 0R,s2 1R,s2d 2,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 2: 0R,s2 1R,s2 2R,s2d s2d 3,s2d s2 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2 s2d s2 s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
         ];
         assert_eq!(traces.len(), main_traces.len());
         for (trace, main) in traces.iter().zip(main_traces) {
-            assert_eq!(trace, main, "frames (candidate, R = before restore), UI snapshots sent and demand per turn, against 2cec1ff19f");
+            assert_eq!(trace, main, "frames (candidate, R = before restore), UI snapshots sent and demand per turn, against b7d6cef9b6");
         }
     }
 
