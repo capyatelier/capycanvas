@@ -147,15 +147,55 @@ fn capy_blend_to_abr(mode: BrushBlendMode) -> &'static str {
 
 fn abr_grain_mode(code: Option<&str>) -> GrainBlendMode {
     match code {
-        Some("Sbtr" | "subtract") => GrainBlendMode::Subtract,
-        Some("Hght" | "height") => GrainBlendMode::Height,
-        Some("linearHeight") => GrainBlendMode::LinearHeight,
         Some("CBrn" | "colorBurn" | "linearBurn") => GrainBlendMode::Burn,
         Some("CDdg" | "colorDodge" | "linearDodge") => GrainBlendMode::Dodge,
         Some("Ovrl" | "overlay") => GrainBlendMode::Overlay,
         Some("Drkn" | "darken") => GrainBlendMode::Darken,
         Some("hardMix") => GrainBlendMode::HardMix,
         _ => GrainBlendMode::Multiply,
+    }
+}
+
+const PHOTOSHOP_HEIGHT_REACH: f32 = 12.0;
+const SHALLOW_HEIGHT_REACH: f32 = 1.6;
+
+fn grain_contrast(steepness: f32) -> f32 { if steepness > 1.0 { (1.0 - 1.0 / steepness) / 0.9 } else { steepness - 1.0 } }
+
+#[derive(Clone, Copy)]
+struct GrainLevels { inverted: bool, steepness: f32, shift: f32 }
+
+impl GrainLevels {
+    fn of_photoshop(preset: &Json) -> Self {
+        let share = |key, least, most, whole| (desc_num(preset, key).unwrap_or(0.0).clamp(least, most) / whole) as f32;
+        let (brightness, contrast) = (share("textureBrightness", -150.0, 150.0, 255.0), share("textureContrast", -50.0, 100.0, 100.0));
+        let inverted = desc_bool(preset, "InvT") == Some(true);
+        let steepness = if contrast > 0.0 { 1.0 / (1.0 - contrast.min(0.9)) } else { 1.0 + contrast };
+        let shift = brightness * steepness.max(1.0);
+        Self { inverted, steepness, shift: if inverted { -shift } else { shift } }
+    }
+
+    fn to_photoshop(grain: &layer_core::BrushGrain) -> [i32; 2] {
+        let contrast = if grain.contrast > 0.0 { 0.9 * grain.contrast } else { grain.contrast };
+        let shift = if grain.invert { -grain.brightness } else { grain.brightness };
+        [(shift * (1.0 - contrast.max(0.0)) * 255.0).clamp(-150.0, 150.0), (contrast * 100.0).max(-50.0)].map(|level| level.round() as i32)
+    }
+
+    fn swapped(self, stretch: f32, lift: f32) -> Self {
+        Self { inverted: !self.inverted, steepness: self.steepness * stretch, shift: 0.5 - stretch * (0.5 + self.shift) + lift }
+    }
+}
+
+fn grain_response(code: Option<&str>, depth: f32, levels: GrainLevels) -> (GrainBlendMode, f32, GrainLevels) {
+    let reach = PHOTOSHOP_HEIGHT_REACH * (depth * 255.0).round() / 255.0;
+    match code {
+        Some("Sbtr" | "subtract") => (GrainBlendMode::Subtract, depth, levels.swapped(1.0, 0.0)),
+        Some("linearHeight") if reach < SHALLOW_HEIGHT_REACH => (GrainBlendMode::Multiply, 1.0, levels.swapped(reach.min(1.0), reach - 1.0)),
+        Some("Hght" | "height") if reach < SHALLOW_HEIGHT_REACH => (GrainBlendMode::Subtract, 1.0, levels.swapped(1.0, reach - 1.0)),
+        Some("Hght" | "height" | "linearHeight") => {
+            let headroom = reach.min(5.0) - 1.0;
+            (GrainBlendMode::Height, headroom / 4.0, levels.swapped(1.0 / headroom, 0.0))
+        }
+        _ => (abr_grain_mode(code), depth, levels),
     }
 }
 
@@ -586,30 +626,30 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     } else { None };
                     if let Some((asset, reduced)) = tex_asset {
                         texture = Some(SavedBrushTexture::Image { asset });
-                        let depth = desc_pct(preset, "textureDepth").unwrap_or(1.0).clamp(0.0, 1.0);
-                        settings.insert("grain_depth".into(), depth);
                         let scale = desc_pct(preset, "textureScale");
                         if scale.is_some() || reduced != 1.0 {
                             settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
                         }
-                        if desc_bool(preset, "InvT") == Some(true) { settings.insert("grain_invert".into(), 1.0); }
-                        if let Some(b) = desc_num(preset, "textureBrightness") {
-                            settings.insert("grain_brightness".into(), ((b / 150.0) as f32).clamp(-1.0, 1.0));
-                        }
-                        if let Some(c) = desc_num(preset, "textureContrast") {
-                            settings.insert("grain_contrast".into(), ((c / 100.0) as f32).clamp(-1.0, 1.0));
-                        }
                         let each_tip = desc_bool(preset, "TxtC");
                         let placement = if each_tip == Some(true) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
                         settings.insert("grain_placement".into(), placement as u8 as f32);
-                        let mode = abr_grain_mode(desc_enum(preset, "textureBlendMode").as_deref());
-                        settings.insert("grain_mode".into(), mode as u8 as f32);
-                        if each_tip != Some(false) {
-                            let min_d = desc_pct(preset, "minimumDepth").unwrap_or(0.0).clamp(0.0, 1.0);
-                            let (dc, dj, _, df) = dynamic_spec(desc_obj(preset, "textureDepthDynamics"));
-                            apply_control(&mut settings, &mut fades, "grain_depth", dc, 1.0 - min_d, df, &mut notes);
-                            if dj > 0.0 { settings.insert("grain_depth@random".into(), dj); }
+                        let mut depth = desc_pct(preset, "textureDepth").unwrap_or(1.0).clamp(0.0, 1.0);
+                        let least = desc_pct(preset, "minimumDepth").unwrap_or(0.0).clamp(0.0, 1.0);
+                        let (control, jitter, _, fade) = dynamic_spec(desc_obj(preset, "textureDepthDynamics").filter(|_| each_tip != Some(false)));
+                        let code = desc_enum(preset, "textureBlendMode");
+                        if matches!(code.as_deref(), Some("Hght" | "height" | "linearHeight")) {
+                            let held = if control == 0 { 1.0 } else { 0.5 + 0.5 * least };
+                            depth *= (held * (1.0 - 0.5 * jitter)).max(least);
+                        } else {
+                            apply_control(&mut settings, &mut fades, "grain_depth", control, 1.0 - least, fade, &mut notes);
+                            if jitter > 0.0 { settings.insert("grain_depth@random".into(), jitter); }
                         }
+                        let (mode, depth, levels) = grain_response(code.as_deref(), depth, GrainLevels::of_photoshop(preset));
+                        settings.extend([
+                            ("grain_mode".into(), f32::from(mode as u8)), ("grain_depth".into(), depth),
+                            ("grain_invert".into(), f32::from(u8::from(levels.inverted))),
+                            ("grain_brightness".into(), levels.shift.clamp(-1.0, 1.0)), ("grain_contrast".into(), grain_contrast(levels.steepness).clamp(-1.0, 1.0)),
+                        ]);
                     }
                 } else {
                     missing_patterns += 1;
@@ -1006,6 +1046,7 @@ pub fn export_abr(
                 pid
             } else { String::new() };
             if !pid.is_empty() {
+                let [brightness, contrast] = GrainLevels::to_photoshop(grain);
                 let txtr = Descriptor::new("Ptrn").with("Nm  ", abr_text(&pid)).with("Idnt", abr_text(&pid));
                 preset = preset
                     .with("useTexture", Value::Boolean(true))
@@ -1014,8 +1055,8 @@ pub fn export_abr(
                     .with("textureScale", abr_pct(grain.scale))
                     .with("InvT", Value::Boolean(grain.invert))
                     .with("TxtC", Value::Boolean(grain.placement == GrainPlacement::CanvasFixed))
-                    .with("textureBrightness", Value::Integer((grain.brightness * 150.0).round() as i32))
-                    .with("textureContrast", Value::Integer((grain.contrast * 100.0).round() as i32));
+                    .with("textureBrightness", Value::Integer(brightness))
+                    .with("textureContrast", Value::Integer(contrast));
             }
         }
         let tool_opts = Descriptor::new("PbTl")

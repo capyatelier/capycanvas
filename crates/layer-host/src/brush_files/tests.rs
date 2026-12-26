@@ -1270,19 +1270,80 @@ fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
         mode: 1, width: 16, height: 16, name: "Grain".into(), id: "grain".into(), palette: None, depth: 8,
         channels: vec![vec![128; 256]], alpha: None,
     };
-    let preset = |name: &str, each_tip: bool| Descriptor::new("brushPreset")
-        .with("Nm  ", txt(name))
-        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+    let preset = |mode: &str, each_tip: bool| photoshop_round(mode)
         .with("useTexture", Value::Boolean(true))
+        .with("textureBlendMode", en("BlnM", mode))
+        .with("textureDepth", unit_f(b"#Prc", 40.0))
         .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("grain"))))
         .with("TxtC", Value::Boolean(each_tip))
         .with("minimumDepth", unit_f(b"#Prc", 25.0))
         .with("textureDepthDynamics", brvr(2, 40.0, 0.0));
-    let abr = write_v6_folders(2, &[], &[pattern], &[preset("Off", false), preset("On", true)], &[], true).unwrap();
+    let abr = write_v6_folders(2, &[], &[pattern], &[preset("Mltp", false), preset("Mltp", true), preset("Hght", false), preset("Hght", true)], &[], true).unwrap();
     let parsed = read_abr(&abr, "depth.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let depth = |k: usize| ["grain_depth@pressure", "grain_depth@random"].map(|key| parsed.manifest.brushes[k].settings.get(key).copied());
-    assert_eq!(depth(0), [None, None]);
-    assert_eq!(depth(1), [Some(0.75), Some(0.4)]);
+    let depth = |k: usize| ["grain_depth", "grain_depth@pressure", "grain_depth@random"].map(|key| parsed.manifest.brushes[k].settings.get(key).copied());
+    assert_eq!(depth(0), [Some(0.4), None, None]);
+    assert_eq!(depth(1), [Some(0.4), Some(0.75), Some(0.4)]);
+    let height = |held: f32| [Some((12.0 * (held * 255.0).round() / 255.0 - 1.0) / 4.0), None, None];
+    assert_eq!(depth(2), height(0.4));
+    assert_eq!(depth(3), height(0.4 * 0.625 * 0.8));
+}
+
+#[test]
+fn photoshop_textures_lay_down_the_paint_measured_in_photoshop() {
+    let pattern = PsdPattern {
+        mode: 1, width: 16, height: 16, name: "Grain".into(), id: "grain".into(), palette: None, depth: 8,
+        channels: vec![vec![128; 256]], alpha: None,
+    };
+    let preset = |mode: &str, depth: f64, [brightness, contrast]: [i32; 2], inverted: bool| photoshop_round("Textured")
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("grain"))))
+        .with("TxtC", Value::Boolean(true))
+        .with("textureBlendMode", en("BlnM", mode))
+        .with("textureDepth", unit_f(b"#Prc", depth))
+        .with("textureBrightness", Value::Integer(brightness))
+        .with("textureContrast", Value::Integer(contrast))
+        .with("InvT", Value::Boolean(inverted));
+    let read = |bytes: &[u8]| read_abr(bytes, "texture.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let import = |preset: Descriptor| read(&write_v6_folders(2, &[], std::slice::from_ref(&pattern), &[preset], &[], true).unwrap());
+    let laid = |read: &ReadBrushArchive, tip: f32, picture: f32| {
+        let grain = read.imported.pack.brushes[0].painted().unwrap().grain.unwrap();
+        let raw = if grain.invert { 1.0 - picture / 255.0 } else { picture / 255.0 };
+        let steepness = if grain.contrast > 0.0 { 1.0 / (1.0 - 0.9 * grain.contrast) } else { 1.0 + grain.contrast };
+        let gap = 1.0 - ((raw - 0.5) * steepness + 0.5 + grain.brightness).clamp(0.0, 1.0);
+        let (tip, depth) = (tip / 255.0, grain.depth);
+        let paint = match grain.mode {
+            GrainBlendMode::Multiply => tip * (1.0 - depth * gap),
+            GrainBlendMode::Subtract => tip - depth * gap,
+            GrainBlendMode::Height => tip * (1.0 + 4.0 * depth) - 4.0 * depth * gap,
+            mode => panic!("{mode:?}"),
+        };
+        255.0 * paint.clamp(0.0, 1.0)
+    };
+    for (levels, inverted, picture, photoshop) in [
+        ([87, 0], false, 8.0, 95.0), ([87, 0], false, 200.0, 255.0), ([-87, 0], false, 104.0, 17.0), ([150, 0], false, 8.0, 158.0),
+        ([0, 50], false, 104.0, 81.0), ([0, 50], false, 136.0, 145.0), ([0, -50], false, 8.0, 67.0), ([0, -50], false, 248.0, 188.0),
+        ([40, 50], false, 104.0, 161.0), ([40, 50], false, 40.0, 33.0), ([-40, -30], false, 120.0, 82.0), ([-40, -30], false, 248.0, 172.0),
+        ([40, 0], true, 8.0, 207.0), ([0, 50], true, 72.0, 238.0),
+    ] {
+        let imported = import(preset("Mltp", 100.0, levels, inverted));
+        let exported = export_abr(&imported.imported.pack, |_, id| Ok(imported.imported.pictures[id].clone())).unwrap();
+        for read in [&imported, &read(&exported)] {
+            let paint = laid(read, 255.0, picture);
+            assert!((paint - photoshop).abs() <= 3.0, "{levels:?}, inverted {inverted}, on {picture}: {paint}, not {photoshop}");
+        }
+    }
+    for (mode, depth, tip, picture, photoshop, within) in [
+        ("Hght", 0.0, 255.0, 8.0, 0.0, 3.0), ("Hght", 1.0, 255.0, 8.0, 28.0, 3.0), ("Hght", 5.0, 255.0, 8.0, 148.0, 3.0),
+        ("Hght", 5.0, 255.0, 136.0, 20.0, 3.0), ("Hght", 13.0, 255.0, 8.0, 255.0, 3.0), ("Hght", 13.0, 255.0, 152.0, 244.0, 3.0),
+        ("Hght", 13.0, 255.0, 248.0, 148.0, 3.0), ("Hght", 13.0, 186.0, 88.0, 201.0, 27.0), ("Hght", 13.0, 142.0, 104.0, 116.0, 27.0),
+        ("Hght", 25.0, 255.0, 248.0, 255.0, 3.0), ("linearHeight", 1.0, 255.0, 152.0, 15.0, 3.0), ("linearHeight", 5.0, 255.0, 8.0, 151.0, 3.0),
+        ("linearHeight", 5.0, 255.0, 152.0, 63.0, 3.0), ("linearHeight", 10.0, 255.0, 72.0, 240.0, 3.0), ("linearHeight", 13.0, 101.0, 120.0, 82.0, 27.0),
+        ("linearHeight", 13.0, 142.0, 104.0, 130.0, 27.0), ("Sbtr", 100.0, 255.0, 8.0, 247.0, 3.0), ("Sbtr", 100.0, 255.0, 248.0, 7.0, 3.0),
+        ("Sbtr", 50.0, 224.0, 72.0, 188.0, 3.0),
+    ] {
+        let paint = laid(&import(preset(mode, depth, [0, 0], false)), tip, picture);
+        assert!((paint - photoshop).abs() <= within, "{mode} at {depth} %, tip {tip}, on {picture}: {paint}, not {photoshop}");
+    }
 }
 
 #[test]
