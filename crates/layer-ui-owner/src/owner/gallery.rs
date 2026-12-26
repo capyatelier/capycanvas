@@ -2959,7 +2959,7 @@ impl OwnerRuntime {
                     .await;
                 if let Ok(saved) = &result {
                     let meta = ThumbMeta { canvas_size: Some(canvas_size), has_import_report, has_import_notes };
-                    backend.put_thumbnail(&saved.id, saved.modified_ms, saved.bytes, meta, packaged);
+                    backend.put_thumbnail(&saved.id, saved.modified_ms, saved.bytes, meta, packaged).await;
                 }
                 (token, result, preview_thumb)
             },
@@ -3382,7 +3382,11 @@ impl OwnerRuntime {
                 if let (Some(image), Some(lane), Some(backend)) = (cache, &self.gallery.lane, &self.gallery.backend) {
                     let (backend, reference) = (backend.clone(), id.clone());
                     let meta = ThumbMeta { canvas_size: Some(size), ..ThumbMeta::default() };
-                    lane.run(move || backend.put_thumbnail(&reference, modified_ms, bytes, meta, Some(image)));
+                    lane.request_async(
+                        || false,
+                        move || async move { backend.put_thumbnail(&reference, modified_ms, bytes, meta, Some(image)).await },
+                        |_| {},
+                    );
                 }
                 if let Some(file) = self.gallery.state.importables.iter_mut().find(|f| f.id == id && f.modified_ms == modified_ms && f.bytes == bytes) {
                     file.preview_size = Some(size);
@@ -9876,7 +9880,7 @@ mod tests {
             self.inner.read_image_source(id, modified_ms, bytes)
         }
 
-        fn put_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) {
+        fn put_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) -> layer_host::gallery::GalleryFuture<'a, ()> {
             self.inner.put_thumbnail(id, modified_ms, bytes, meta, image)
         }
 
@@ -14257,7 +14261,7 @@ mod tests {
                 path: primary.clone(),
                 access_override: None,
             }]);
-            Arc::new(FolderGallery::with_disk_cache(
+            Arc::new(FolderGallery::with_cache(
                 CountingFsStore { inner: fs_store, open_reads: Arc::clone(open_reads) },
                 ThumbnailCache::new(roots.thumbnails()),
             ))

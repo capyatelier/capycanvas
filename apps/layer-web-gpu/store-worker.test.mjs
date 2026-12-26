@@ -40,7 +40,32 @@ try {
     await directory.getDirectoryHandle('empty',{create:true});const empty=await call('remove',{name:'scheduler/empty'});
     const remaining=await call('list',{name:'scheduler'});
     await call('release',{name:'scheduler'});
-    return {reads:reads.length,bytes:reads.reduce((sum,result)=>sum+result.buffers[0].byteLength,0),elapsed_ms:elapsed,exact,mismatch,strict,corrupt,quota_epoch:facts.epoch,origin:location.origin,removals:[opened,closed,absent,empty],remaining};
+    const thumbCount=66,thumbName=i=>i.toString(16).padStart(16,'0')+'_1000_256.thumb',thumbPayload=i=>{
+      const bytes=new Uint8Array(64);
+      bytes.set([67,84,72,50,64,0,0,0,48,0,0,0,0],0);
+      bytes[13]=i&255;bytes[63]=(i*7)&255;
+      return bytes;
+    };
+    for(let i=0;i<thumbCount;i++) {
+      await call('thumb-write',{name:thumbName(i)},[thumbPayload(i)]);
+    }
+    const t66=performance.now(),beforeReload=await call('thumb-list',{}),thumb66Ms=performance.now()-t66;
+    const firstName=thumbName(0),lastName=thumbName(thumbCount-1);
+    await call('thumb-touch',{name:firstName});
+    await call('thumb-remove',{name:lastName});
+    const thumbsRoot=await(await navigator.storage.getDirectory()).getDirectoryHandle('capy-thumbnails');
+    await thumbsRoot.getFileHandle('.tmp-crash-orphan',{create:true});
+    const reloaded=createStoreWorker(()=>{});
+    const afterReload=await reloaded({operation:'thumb-list',metadata:{},buffers:[]});
+    let orphanGone=false;
+    try{await thumbsRoot.getFileHandle('.tmp-crash-orphan');}catch(error){orphanGone=error.name==='NotFoundError';}
+    const firstRead=await reloaded({operation:'thumb-read',metadata:{name:firstName,max_bytes:1024},buffers:[]});
+    const removedRead=await reloaded({operation:'thumb-read',metadata:{name:lastName,max_bytes:1024},buffers:[]});
+    for(let i=thumbCount-1;i<600;i++) {
+      await call('thumb-write',{name:thumbName(i)},[thumbPayload(i)]);
+    }
+    const t600=performance.now(),listed600=await reloaded({operation:'thumb-list',metadata:{},buffers:[]}),thumb600Ms=performance.now()-t600;
+    return {reads:reads.length,bytes:reads.reduce((sum,result)=>sum+result.buffers[0].byteLength,0),elapsed_ms:elapsed,exact,mismatch,strict,corrupt,quota_epoch:facts.epoch,origin:location.origin,removals:[opened,closed,absent,empty],remaining,thumb_before_reload:beforeReload.entries.length,thumb_after_reload:afterReload.entries.length,thumb_600_count:listed600.entries.length,thumb_list_66_ms:+thumb66Ms.toFixed(2),thumb_list_600_ms:+thumb600Ms.toFixed(2),thumb_header_ok:listed600.entries.every(e=>e.header.length===13&&e.header[0]===67&&e.header[1]===84&&e.header[2]===72&&e.header[3]===50),thumb_first_byte_ok:firstRead.found&&firstRead.buffers[0].byteLength===64&&firstRead.buffers[0][13]===0,thumb_removed_missing:removedRead.found===false,thumb_orphan_cleaned:orphanGone};
   })()`);
   assert.equal(result.reads,100);assert.equal(result.bytes,900);assert.equal(result.exact,true);
   assert.equal(result.mismatch,true,'A different CRC is rejected');assert.equal(result.strict,true,'CRC comparison cannot coerce an incorrect type');
@@ -49,6 +74,13 @@ try {
   assert.deepEqual(result.removals.map(value=>value.scope),Array(4).fill(result.origin),'Removal evidence stays in the actual origin');
   assert.deepEqual(result.removals.map(value=>value.bytes),[9,3,0,0],'Open and closed files report actual bytes; absent files and empty directories report zero');
   assert.deepEqual(result.remaining,[],'Removal closes handles and deletes the actual OPFS entries');
+  assert.equal(result.thumb_before_reload,66,'66 thumbnail cache entries are written to OPFS');
+  assert.equal(result.thumb_after_reload,65,'65 thumbnail cache entries survive into a fresh worker after removing 1');
+  assert.equal(result.thumb_600_count,600,'600 thumbnail cache entries list cleanly in real OPFS');
+  assert.equal(result.thumb_header_ok,true,'every persisted thumbnail returns its 13-byte CTH2 header');
+  assert.equal(result.thumb_first_byte_ok,true,'touched thumbnail preserves exact payload across reload');
+  assert.equal(result.thumb_removed_missing,true,'removed thumbnail stays absent after reload');
+  assert.equal(result.thumb_orphan_cleaned,true,'crashed .tmp- orphan is removed by thumb-list on reload');
   assert.ok(result.elapsed_ms<250,`100 queued small reads took ${result.elapsed_ms.toFixed(2)} ms; expected less than 250 ms`);
   assert.equal(requests.some(path=>path.includes('/pkg/')||path.endsWith('.wasm')),false,'Storage CRC verification loads no app Wasm module');
   assert.deepEqual(browser.errors,[]);

@@ -337,6 +337,8 @@ function memoryOpfsRoot({external=false}={}) {
               if(external)throw Object.assign(Error('SyncAccessHandle is only available in OPFS'),{name:'InvalidStateError'});
               entry.openSync++;entry.maxOpenSync=Math.max(entry.maxOpenSync,entry.openSync);
               return {
+                getSize(){return entry.bytes.byteLength;},
+                read(target,{at=0}={}){const part=entry.bytes.subarray(at,at+target.length);target.set(part);return part.length;},
                 truncate(size){entry.bytes=entry.bytes.slice(0,size);},
                 write(buf,{at=0}={}){const next=new Uint8Array(Math.max(entry.bytes.length,at+buf.byteLength));next.set(entry.bytes,0);next.set(buf,at);entry.bytes=next;entry.modified=Date.now();return buf.byteLength;},
                 flush(){},
@@ -754,4 +756,146 @@ test('added folder failed write cleans up new empty entry, preserves existing fi
   assert.equal((await run('gallery-rename',{from:'PreserveTime.capy',to:'PreservedTime.capy',no_replace:true})).error,undefined);
   const renamedOpfs=await galleryDir.getFileHandle('PreservedTime.capy');
   assert.equal(renamedOpfs._entry.modified,1_700_000_000_000,'OPFS move must preserve modified timestamp');
+});
+
+test('OPFS thumbnail cache RPCs store headers, prioritize reads, touch mtime and bypass gallery locks',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata,buffers)}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+
+  const payload=Uint8Array.of(67,84,72,50,1,0,0,0,2,0,0,0,3,9,8,7,6);
+  const name='000000000000002a_1000_512.thumb';
+  const written=await run('thumb-write',{name},[payload.slice()]);
+  assert.equal(written.error,undefined);
+  assert.ok(Number.isSafeInteger(written.result.modified_ms));
+
+  const thumbsDir=await opfs.getDirectoryHandle('capy-thumbnails');
+  const handle=await thumbsDir.getFileHandle(name);
+  assert.equal(handle._entry.openSync,0);
+  handle._entry.fileArrayBufferCalls=0;
+  await thumbsDir.getFileHandle('.tmp-crashed-write',{create:true});
+
+  const listed=await run('thumb-list',{});
+  assert.equal(listed.error,undefined);
+  assert.equal(listed.result.entries.length,1);
+  assert.equal(listed.result.entries[0].name,name);
+  assert.equal(listed.result.entries[0].size,payload.byteLength);
+  assert.deepEqual(listed.result.entries[0].header,Array.from(payload.slice(0,13)));
+  assert.equal(handle._entry.fileArrayBufferCalls,0,'thumb-list must read only the 13-byte header slice');
+  assert.equal(thumbsDir._files.has('.tmp-crashed-write'),false,'thumb-list must remove leftover .tmp- files when no write is in flight');
+
+  let sharedHeld=true;
+  scope.navigator.locks={request(lockName,options,cb){
+    assert.equal(lockName,'capy-thumbnails-write');
+    if(options.mode==='exclusive'&&options.ifAvailable)return Promise.resolve(cb(sharedHeld?null:{}));
+    return Promise.resolve(cb({}));
+  }};
+  await thumbsDir.getFileHandle('.tmp-other-tab-write',{create:true});
+  const whileBusy=await run('thumb-list',{});
+  assert.equal(whileBusy.result.entries.length,1);
+  assert.equal(thumbsDir._files.has('.tmp-other-tab-write'),true,'thumb-list must leave .tmp- files alone while another tab holds the shared write lock');
+  sharedHeld=false;
+  const afterIdle=await run('thumb-list',{});
+  assert.equal(afterIdle.result.entries.length,1);
+  assert.equal(thumbsDir._files.has('.tmp-other-tab-write'),false,'thumb-list removes .tmp- leftovers once no tab holds the shared write lock');
+  delete scope.navigator.locks;
+
+  const hit=await run('thumb-read',{name,max_bytes:1024});
+  assert.equal(hit.error,undefined);
+  assert.equal(hit.result.found,true);
+  assert.deepEqual(Array.from(hit.result.buffers[0]),Array.from(payload));
+
+  const oversized=await run('thumb-read',{name,max_bytes:8});
+  assert.equal(oversized.result.found,true);
+  assert.equal(oversized.result.oversized,true);
+
+  const missing=await run('thumb-read',{name:'00000000000000ff_1_1.thumb',max_bytes:1024});
+  assert.equal(missing.result.found,false);
+
+  handle._entry.modified=1_000;
+  const touched=await run('thumb-touch',{name});
+  assert.equal(touched.error,undefined);
+  assert.equal(handle._entry.openSync,0);
+  assert.ok(handle._entry.modified>1_000,'thumb-touch must advance lastModified');
+  const afterTouch=await run('thumb-read',{name,max_bytes:1024});
+  assert.deepEqual(Array.from(afterTouch.result.buffers[0]),Array.from(payload));
+
+  const nested=await run('thumb-read',{name:'sub/bad.thumb',max_bytes:1024});
+  assert.equal(nested.error,'Invalid thumbnail cache member');
+
+  replies.length=0;
+  scope.self.onmessage({data:{id:1,request:request('thumb-write',{name:'0000000000000002_1_1.thumb'},[payload.slice()])}});
+  scope.self.onmessage({data:{id:2,request:request('thumb-read',{name,max_bytes:1024})}});
+  scope.self.onmessage({data:{id:3,request:request('thumb-list',{})}});
+  for(let i=0;i<3;i++)await tasks.shift()();
+  assert.deepEqual(replies.map(r=>r.id),[2,3,1],'thumb reads and lists must preempt queued thumb writes');
+
+  assert.equal((await run('thumb-remove',{name})).error,undefined);
+  assert.equal((await run('thumb-read',{name,max_bytes:1024})).result.found,false);
+
+  const manyNames=[];
+  for(let i=0;i<24;i++) {
+    const entryName=`${(i+10).toString(16).padStart(16,'0')}_2000_128.thumb`;
+    manyNames.push(entryName);
+    const bytes=payload.slice();bytes[4]=i;
+    assert.equal((await run('thumb-write',{name:entryName},[bytes])).error,undefined);
+  }
+  let inFlight=0,maxInFlight=0;
+  const pendingReads=[];
+  for(const entryName of manyNames) {
+    const fileHandle=await thumbsDir.getFileHandle(entryName);
+    const origGetFile=fileHandle.getFile.bind(fileHandle);
+    fileHandle.getFile=async()=>{
+      inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
+      await new Promise(resolve=>pendingReads.push(resolve));
+      inFlight--;
+      return origGetFile();
+    };
+  }
+  scope.self.onmessage({data:{id:replies.length+1,request:request('thumb-list',{})}});
+  const parallelRun=tasks.shift()();
+  for(let turn=0;turn<200&&pendingReads.length<16;turn++)await Promise.resolve();
+  assert.equal(maxInFlight,16,'thumb-list must bound header reads to 16 in flight');
+  while(pendingReads.length) {
+    const release=pendingReads.pop();
+    release();
+    for(let turn=0;turn<10;turn++)await Promise.resolve();
+  }
+  await parallelRun;
+  assert.equal(maxInFlight,16,'thumb-list must never exceed 16 concurrent header reads');
+  const parallelReply=replies.at(-1);
+  assert.equal(parallelReply.error,undefined);
+  assert.deepEqual(
+    parallelReply.result.entries.map(e=>e.name),
+    ['0000000000000002_1_1.thumb',...manyNames],
+    'parallel thumb-list must preserve directory iteration order even when later entries finish first',
+  );
+
+  const originalWorker=globalThis.Worker,originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator'),originalBc=globalThis.BroadcastChannel;
+  const locks=[],broadcasts=[],workers=[];
+  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks:{request(lockName,_o,cb){locks.push(lockName);return (typeof _o==='function'?_o:cb)({});}}}});
+  globalThis.BroadcastChannel=class {postMessage(msg){broadcasts.push(msg);}};
+  globalThis.Worker=class {
+    constructor(){this.messages=[];workers.push(this);}
+    postMessage(message){this.messages.push(message);queueMicrotask(()=>this.onmessage({data:{id:message.id,result:{ok:true}}}));}
+    terminate(){}
+  };
+  try {
+    const client=createStoreWorker(()=>{});
+    await client(request('thumb-write',{name},[payload.slice()]));
+    await client(request('thumb-remove',{name}));
+    assert.deepEqual(locks,[],'thumbnail cache operations must not take the capy-gallery lock');
+    assert.deepEqual(broadcasts,[],'thumbnail cache operations must not broadcast gallery mutations');
+  } finally {
+    globalThis.Worker=originalWorker;
+    if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;
+    if(originalBc)globalThis.BroadcastChannel=originalBc;else delete globalThis.BroadcastChannel;
+  }
 });

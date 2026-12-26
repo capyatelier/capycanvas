@@ -87,12 +87,15 @@ pub fn map_opfs_error(error_name: Option<&str>, detail: String, name: &str) -> G
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm::{OpfsGalleryBackend, OpfsStore};
+pub use wasm::{OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use super::{ScanCache, map_opfs_error, safari_eviction_risk};
     use crate::gallery::folder::FolderGallery;
+    use crate::gallery::thumb_cache::{
+        MAX_CACHE_FILE_BYTES, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
+    };
     use crate::gallery::{
         GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry,
         StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel,
@@ -107,6 +110,7 @@ mod wasm {
     use std::collections::HashMap;
     use std::io::Write;
     use std::rc::Rc;
+    use std::sync::Arc;
     use wasm_bindgen::{JsCast, JsValue};
 
     const BROWSER_FOLDER_NAME: &str = "Browser storage";
@@ -389,10 +393,117 @@ mod wasm {
         }
     }
 
+    #[derive(Deserialize)]
+    struct RawThumbListReply { entries: Vec<RawThumbEntry> }
+
+    #[derive(Deserialize)]
+    struct RawThumbEntry { name: String, size: u64, modified_ms: u64, header: Vec<u8> }
+
+    #[derive(Deserialize)]
+    struct RawThumbWriteReply { modified_ms: u64 }
+
+    #[derive(Default)]
+    pub struct OpfsThumbStore;
+
+    impl OpfsThumbStore {
+        pub fn new() -> Self { Self }
+    }
+
+    impl ThumbCacheStore for OpfsThumbStore {
+        fn list(&self) -> GalleryFuture<'_, Result<Vec<StoredThumbEntry>, String>> {
+            Box::pin(async move {
+                let value = layer_web_store::call("thumb-list", json!({}), None)
+                    .await
+                    .map_err(|error| error.message)?;
+                let reply: RawThumbListReply = serde_wasm_bindgen::from_value(value)
+                    .map_err(|error| error.to_string())?;
+                Ok(reply
+                    .entries
+                    .into_iter()
+                    .map(|entry| StoredThumbEntry {
+                        name: entry.name,
+                        len: entry.size,
+                        modified_ms: entry.modified_ms,
+                        header: entry.header,
+                    })
+                    .collect())
+            })
+        }
+
+        fn read<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<Option<Vec<u8>>, String>> {
+            Box::pin(async move {
+                let value = layer_web_store::call(
+                    "thumb-read",
+                    json!({ "name": name, "max_bytes": MAX_CACHE_FILE_BYTES }),
+                    None,
+                )
+                .await
+                .map_err(|error| error.message)?;
+                let found = js_sys::Reflect::get(&value, &JsValue::from_str("found"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !found {
+                    return Ok(None);
+                }
+                let oversized = js_sys::Reflect::get(&value, &JsValue::from_str("oversized"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if oversized {
+                    return Ok(Some(Vec::new()));
+                }
+                let buffers = js_sys::Reflect::get(&value, &JsValue::from_str("buffers"))
+                    .ok()
+                    .map(|b| js_sys::Array::from(&b))
+                    .unwrap_or_default();
+                let array: js_sys::Uint8Array = buffers
+                    .get(0)
+                    .dyn_into()
+                    .map_err(|_| "Missing thumbnail cache read buffer".to_owned())?;
+                Ok(Some(array.to_vec()))
+            })
+        }
+
+        fn write<'a>(&'a self, name: &'a str, bytes: &'a [u8]) -> GalleryFuture<'a, Result<u64, String>> {
+            Box::pin(async move {
+                let value = layer_web_store::call("thumb-write", json!({ "name": name }), Some(bytes))
+                    .await
+                    .map_err(|error| error.message)?;
+                let reply: RawThumbWriteReply = serde_wasm_bindgen::from_value(value)
+                    .map_err(|error| error.to_string())?;
+                Ok(reply.modified_ms)
+            })
+        }
+
+        fn remove<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                layer_web_store::call("thumb-remove", json!({ "name": name }), None)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.message)
+            })
+        }
+
+        fn touch<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                layer_web_store::call("thumb-touch", json!({ "name": name }), None)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.message)
+            })
+        }
+    }
+
     pub type OpfsGalleryBackend = FolderGallery<OpfsStore>;
 
     impl OpfsGalleryBackend {
-        pub fn new() -> Self { FolderGallery::with_memory_cache(OpfsStore::new()) }
+        pub fn new() -> Self {
+            FolderGallery::with_cache(
+                OpfsStore::new(),
+                ThumbnailCache::with_store(Arc::new(OpfsThumbStore::new())),
+            )
+        }
     }
 
     impl Default for OpfsGalleryBackend {

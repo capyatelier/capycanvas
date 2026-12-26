@@ -14,7 +14,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn block<T>(fut: GalleryFuture<'_, T>) -> T { pollster::block_on(fut) }
+fn block<T>(fut: impl std::future::Future<Output = T>) -> T { pollster::block_on(fut) }
 
 fn write_pkg(
     backend: &dyn GalleryBackend,
@@ -765,17 +765,17 @@ fn a_thumbnail_read_often_survives_a_burst_of_new_thumbnails() {
     let dir = temp_dir("thumb-recency");
     let image = small_thumb();
     let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
-    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    block(ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     let entry = cached_thumb_files(&dir)[0].1;
     let cache = ThumbnailCache::with_limit(dir.clone(), entry * 3);
     for n in 1..12 {
-        assert!(cache.get_exact(&photo(0), 1, 100).is_some());
-        cache.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+        assert!(block(cache.get_exact(&photo(0), 1, 100)).is_some());
+        block(cache.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     }
-    let kept: Vec<usize> = (0..12).filter(|&n| cache.get_exact(&photo(n), 1, 100).is_some()).collect();
+    let kept: Vec<usize> = (0..12).filter(|&n| block(cache.get_exact(&photo(n), 1, 100)).is_some()).collect();
     assert_eq!((kept, cached_thumb_files(&dir).len()), (vec![0, 10, 11], 3));
-    cache.invalidate(&photo(0));
-    assert!(cache.get_exact(&photo(0), 1, 100).is_none());
+    block(cache.invalidate(&photo(0)));
+    assert!(block(cache.get_exact(&photo(0), 1, 100)).is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -784,13 +784,13 @@ fn moving_a_thumbnail_in_a_full_cache_keeps_every_other_entry() {
     let dir = temp_dir("thumb-carry-full");
     let image = small_thumb();
     let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
-    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    block(ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     let entry = cached_thumb_files(&dir)[0].1;
     let cache = ThumbnailCache::with_limit(dir.clone(), entry * 2);
-    cache.put(&photo(1), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
-    cache.carry(&photo(0), &photo(2), false);
+    block(cache.put(&photo(1), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
+    block(cache.carry(&photo(0), &photo(2), false));
     let reopened = ThumbnailCache::with_limit(dir.clone(), entry * 2);
-    let kept: Vec<usize> = (0..3).filter(|&n| reopened.get_exact(&photo(n), 1, 100).is_some()).collect();
+    let kept: Vec<usize> = (0..3).filter(|&n| block(reopened.get_exact(&photo(n), 1, 100)).is_some()).collect();
     assert_eq!((kept, cached_thumb_files(&dir).len()), (vec![1, 2], 2));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -802,17 +802,17 @@ fn the_thumbnail_cache_is_capped_by_bytes_not_by_entry_count() {
     let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
     let unbounded = ThumbnailCache::new(dir.clone());
     for n in 0..2_100 {
-        unbounded.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+        block(unbounded.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     }
     let files = cached_thumb_files(&dir);
     assert_eq!(files.len(), 2_100);
     let entry = files[0].1;
     let cap = entry * 500 + entry / 2;
     let capped = ThumbnailCache::with_limit(dir.clone(), cap);
-    capped.put(&photo(2_100), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    block(capped.put(&photo(2_100), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     let files = cached_thumb_files(&dir);
     assert_eq!((files.len(), files.iter().map(|(_, len)| len).sum::<u64>() <= cap), (500, true));
-    assert!(capped.get_exact(&photo(2_100), 1, 100).is_some());
+    assert!(block(capped.get_exact(&photo(2_100), 1, 100)).is_some());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -821,19 +821,19 @@ fn thumbnail_puts_evict_from_the_index_without_listing_the_folder() {
     let dir = temp_dir("thumb-index");
     let image = small_thumb();
     let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
-    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    block(ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     let (first, entry) = cached_thumb_files(&dir)[0].clone();
     let cache = ThumbnailCache::with_limit(dir.clone(), entry * 2);
-    assert!(cache.get_exact(&photo(0), 1, 100).is_some());
+    assert!(block(cache.get_exact(&photo(0), 1, 100)).is_some());
     fs::copy(dir.join(&first), dir.join(format!("{:016x}_1_100.thumb", entry_cache_hash(&photo(1))))).unwrap();
-    cache.put(&photo(2), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    block(cache.put(&photo(2), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     assert_eq!(cached_thumb_files(&dir).len(), 3);
-    assert!(cache.get_exact(&photo(1), 1, 100).is_none());
+    assert!(block(cache.get_exact(&photo(1), 1, 100)).is_none());
     let reopened = ThumbnailCache::with_limit(dir.clone(), entry * 2);
-    assert!(reopened.get_exact(&photo(1), 1, 100).is_some());
-    reopened.put(&photo(3), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    assert!(block(reopened.get_exact(&photo(1), 1, 100)).is_some());
+    block(reopened.put(&photo(3), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
     assert_eq!(cached_thumb_files(&dir).len(), 2);
-    assert!(reopened.get_exact(&photo(3), 1, 100).is_some());
+    assert!(block(reopened.get_exact(&photo(3), 1, 100)).is_some());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -850,19 +850,288 @@ fn opaque_photo_thumbnails_are_cached_as_jpeg_and_transparent_ones_stay_png() {
     let mut sticker = photo.clone();
     sticker[3] = 0;
     let [photo, sticker] = [photo, sticker].map(|pixels| Preview::from_rgba([512, 384], pixels.into()).unwrap());
-    cache.put(&cache_ref("Photo.jpg"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&photo))).unwrap();
-    cache.put(&cache_ref("Sticker.png"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&sticker))).unwrap();
+    block(cache.put(&cache_ref("Photo.jpg"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&photo)))).unwrap();
+    block(cache.put(&cache_ref("Sticker.png"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&sticker)))).unwrap();
     let path = |name: &str| dir.join(format!("{:016x}_1_100.thumb", entry_cache_hash(&cache_ref(name))));
     let (photo_file, sticker_file) = (fs::read(path("Photo.jpg")).unwrap(), fs::read(path("Sticker.png")).unwrap());
     assert_eq!((&photo_file[..4], &sticker_file[..4]), (&b"CTJ1"[..], &b"CTH2"[..]));
     assert!(photo_file.len() * 3 < photo.encoded().len());
-    let decoded = cache.get_exact(&cache_ref("Photo.jpg"), 1, 100).unwrap().image.unwrap().decode().unwrap();
+    let decoded = block(cache.get_exact(&cache_ref("Photo.jpg"), 1, 100)).unwrap().image.unwrap().decode().unwrap();
     assert_eq!([decoded.width, decoded.height], [512, 384]);
     let error: u64 = decoded.rgba.iter().zip(photo.pixels().iter()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
     assert!(error < decoded.rgba.len() as u64 * 3, "mean error {}", error as f64 / decoded.rgba.len() as f64);
     fs::write(path("Photo.jpg"), &photo_file[..photo_file.len() / 2]).unwrap();
-    assert!(cache.get_exact(&cache_ref("Photo.jpg"), 1, 100).unwrap().image.unwrap().decode().is_err());
+    assert!(block(cache.get_exact(&cache_ref("Photo.jpg"), 1, 100)).unwrap().image.unwrap().decode().is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thumbnail_cache_reads_existing_on_disk_cth2_and_ctj1_entries_and_treats_corrupt_entries_as_misses() {
+    let dir = temp_dir("thumb-compat-corrupt");
+    let png_preview = Preview::from_rgba([24, 16], [40, 120, 220, 255].repeat(24 * 16).into()).unwrap();
+    let jpeg_bytes = libjpeg_turbo_rs::Encoder::new(
+        png_preview.pixels(),
+        24,
+        16,
+        libjpeg_turbo_rs::PixelFormat::Rgbx,
+    )
+    .quality(90)
+    .subsampling(libjpeg_turbo_rs::Subsampling::S420)
+    .encode()
+    .unwrap();
+
+    let png_ref = cache_ref("Legacy.capy");
+    let jpeg_ref = cache_ref("LegacyPhoto.jpg");
+    let truncated_ref = cache_ref("Truncated.capy");
+    let bad_magic_ref = cache_ref("BadMagic.capy");
+    let oversized_ref = cache_ref("Oversized.capy");
+
+    let file_path = |id: &GalleryRef| dir.join(format!("{:016x}_5000_2048.thumb", entry_cache_hash(id)));
+
+    let mut raw_png = Vec::new();
+    raw_png.extend_from_slice(b"CTH2");
+    raw_png.extend_from_slice(&320u32.to_le_bytes());
+    raw_png.extend_from_slice(&240u32.to_le_bytes());
+    raw_png.push(0b11);
+    raw_png.extend_from_slice(png_preview.encoded());
+    fs::write(file_path(&png_ref), &raw_png).unwrap();
+
+    let mut raw_jpeg = Vec::new();
+    raw_jpeg.extend_from_slice(b"CTJ1");
+    raw_jpeg.extend_from_slice(&512u32.to_le_bytes());
+    raw_jpeg.extend_from_slice(&384u32.to_le_bytes());
+    raw_jpeg.push(0);
+    raw_jpeg.extend_from_slice(&jpeg_bytes);
+    fs::write(file_path(&jpeg_ref), &raw_jpeg).unwrap();
+
+    fs::write(file_path(&truncated_ref), b"CTH2\x01").unwrap();
+    fs::write(file_path(&bad_magic_ref), b"XXXX\x01\x00\x00\x00\x01\x00\x00\x00\x00abc").unwrap();
+    let mut oversized = raw_png.clone();
+    oversized.resize(layer_core::package::preview::MAX_PREVIEW_BYTES + 64, 0);
+    fs::write(file_path(&oversized_ref), &oversized).unwrap();
+
+    let cache = ThumbnailCache::new(dir.clone());
+    let png_hit = block(cache.get_exact(&png_ref, 5000, 2048)).expect("pre-existing CTH2 entry must load");
+    assert_eq!(
+        png_hit.meta,
+        ThumbMeta { canvas_size: Some([320, 240]), has_import_report: true, has_import_notes: true }
+    );
+    let png_decoded = png_hit.image.unwrap().decode().unwrap();
+    assert_eq!([png_decoded.width, png_decoded.height], [24, 16]);
+
+    let jpeg_hit = block(cache.get_exact(&jpeg_ref, 5000, 2048)).expect("pre-existing CTJ1 entry must load");
+    assert_eq!(jpeg_hit.meta.canvas_size, Some([512, 384]));
+    let jpeg_decoded = jpeg_hit.image.unwrap().decode().unwrap();
+    assert_eq!([jpeg_decoded.width, jpeg_decoded.height], [24, 16]);
+
+    assert!(block(cache.get_exact(&truncated_ref, 5000, 2048)).is_none());
+    assert!(block(cache.get_exact(&bad_magic_ref, 5000, 2048)).is_none());
+    assert!(block(cache.get_exact(&oversized_ref, 5000, 2048)).is_none());
+    assert!(!file_path(&truncated_ref).exists());
+    assert!(!file_path(&bad_magic_ref).exists());
+    assert!(!file_path(&oversized_ref).exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touches() {
+    struct TrackingThumbStore {
+        inner: MemoryThumbStore,
+        touches: AtomicUsize,
+        fail_writes: AtomicBool,
+        forced_modified_ms: Mutex<Option<u64>>,
+    }
+
+    impl ThumbCacheStore for TrackingThumbStore {
+        fn list(&self) -> GalleryFuture<'_, Result<Vec<StoredThumbEntry>, String>> {
+            let forced = *self.forced_modified_ms.lock().unwrap();
+            Box::pin(async move {
+                let mut entries = self.inner.list().await?;
+                if let Some(ms) = forced {
+                    for entry in &mut entries {
+                        entry.modified_ms = ms;
+                    }
+                }
+                Ok(entries)
+            })
+        }
+
+        fn read<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<Option<Vec<u8>>, String>> {
+            self.inner.read(name)
+        }
+
+        fn write<'a>(&'a self, name: &'a str, bytes: &'a [u8]) -> GalleryFuture<'a, Result<u64, String>> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return ready(Err("QuotaExceededError".into()));
+            }
+            let forced = *self.forced_modified_ms.lock().unwrap();
+            Box::pin(async move {
+                let ms = self.inner.write(name, bytes).await?;
+                Ok(forced.unwrap_or(ms))
+            })
+        }
+
+        fn remove<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<(), String>> {
+            self.inner.remove(name)
+        }
+
+        fn touch<'a>(&'a self, name: &'a str) -> GalleryFuture<'a, Result<(), String>> {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+            self.inner.touch(name)
+        }
+    }
+
+    let thumb_store = Arc::new(TrackingThumbStore {
+        inner: MemoryThumbStore::new(),
+        touches: AtomicUsize::new(0),
+        fail_writes: AtomicBool::new(false),
+        forced_modified_ms: Mutex::new(None),
+    });
+
+    let backing = Arc::new(Mutex::new(BTreeMap::<String, MemFile>::new()));
+    struct SharedMemoryStore {
+        files: Arc<Mutex<BTreeMap<String, MemFile>>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl GalleryStore for SharedMemoryStore {
+        fn folders(&self) -> Vec<StoreFolder> {
+            vec![StoreFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::Browser,
+                initial_access: GalleryAccessState::Ready,
+            }]
+        }
+        fn case_insensitive(&self) -> bool { false }
+        fn probe_access<'a>(&'a self, _: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
+            ready(GalleryAccessState::Ready)
+        }
+        fn list<'a>(&'a self, _: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+            if !rel_dir.is_empty() {
+                return ready(Ok(Vec::new()));
+            }
+            let entries = self.files.lock().unwrap().iter().map(|(name, file)| StoreEntry {
+                name: name.clone(),
+                is_dir: false,
+                modified_ms: file.modified_ms,
+                len: file.bytes.len() as u64,
+                cloud: CloudState::Local,
+                local_path: None,
+                dir_stamp_ns: 0,
+            }).collect();
+            ready(Ok(entries))
+        }
+        fn open_read<'a>(&'a self, _: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let bytes = self.files.lock().unwrap().get(rel_path).map(|f| f.bytes.clone());
+            ready(bytes.map(StoreRead::Bytes).ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned())))
+        }
+        fn open_gallery_file<'a>(&'a self, _: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            let file = self.files.lock().unwrap().get(rel_path).cloned();
+            ready(file.map(|f| OpenedGalleryFile {
+                name: rel_path.to_owned(),
+                uri: format!("opfs://capy-gallery/{rel_path}"),
+                local_path: None,
+                bytes_data: Some(f.bytes.clone()),
+                open_native: None,
+                modified_ms: f.modified_ms,
+                bytes: f.bytes.len() as u64,
+            }).ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned())))
+        }
+        fn write_new<'a>(&'a self, _: &'a FolderId, _: &'a str, _: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn replace_checked<'a>(&'a self, _: &'a FolderId, _: &'a str, _: Option<&'a DestinationFingerprint>, _: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn rename_no_replace<'a>(&'a self, _: &'a FolderId, _: &'a str, _: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn remove<'a>(&'a self, _: &'a FolderId, _: &'a str, _: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn mkdir<'a>(&'a self, _: &'a FolderId, _: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+    }
+
+    let pkg = sample_package_bytes([64, 48], [20, 90, 180, 255]);
+    for i in 1..=60 {
+        backing.lock().unwrap().insert(
+            format!("Sketch {i:02}.capy"),
+            MemFile { bytes: pkg.clone(), modified_ms: 10_000 + i as u64 },
+        );
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let first = FolderGallery::with_cache(
+        SharedMemoryStore { files: Arc::clone(&backing), reads: Arc::clone(&reads) },
+        ThumbnailCache::with_store(Arc::clone(&thumb_store) as Arc<dyn ThumbCacheStore>),
+    );
+    let cold = block(first.list(20_000)).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert!(cold.entries.iter().all(|entry| entry.drawing.canvas_size.is_none()));
+    for entry in &cold.entries {
+        let (meta, decoded) = block(first.read_thumbnail(&entry.drawing.id, entry.drawing.modified_ms, entry.drawing.bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.canvas_size, Some([64, 48]));
+        assert_eq!(decoded.map(|d| [d.width, d.height]), Some([4, 4]));
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 60);
+    drop(first);
+
+    let reloaded = FolderGallery::with_cache(
+        SharedMemoryStore { files: Arc::clone(&backing), reads: Arc::clone(&reads) },
+        ThumbnailCache::with_store(Arc::clone(&thumb_store) as Arc<dyn ThumbCacheStore>),
+    );
+    let warm = block(reloaded.list(30_000)).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 60, "reloaded listing must populate canvas sizes without reading .capy files");
+    assert!(warm.entries.iter().all(|entry| entry.drawing.canvas_size == Some([64, 48])));
+    for entry in &warm.entries {
+        let (meta, decoded) = block(reloaded.read_thumbnail(&entry.drawing.id, entry.drawing.modified_ms, entry.drawing.bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.canvas_size, Some([64, 48]));
+        assert_eq!(decoded.map(|d| [d.width, d.height]), Some([4, 4]));
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 60, "reloaded thumbnail reads must hit the persistent cache with zero .capy reads");
+
+    let stale_store = Arc::new(TrackingThumbStore {
+        inner: MemoryThumbStore::new(),
+        touches: AtomicUsize::new(0),
+        fail_writes: AtomicBool::new(false),
+        forced_modified_ms: Mutex::new(Some(1_000)),
+    });
+    let image = small_thumb();
+    let photo = |n: usize| cache_ref(&format!("WebPhoto {n}.jpg"));
+    let seed = ThumbnailCache::with_store(Arc::clone(&stale_store) as Arc<dyn ThumbCacheStore>);
+    block(seed.put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
+    let entry_len = block(stale_store.list()).unwrap()[0].len;
+
+    let capped = ThumbnailCache::with_store_limit(Arc::clone(&stale_store) as Arc<dyn ThumbCacheStore>, entry_len * 2);
+    assert!(block(capped.get_exact(&photo(0), 1, 100)).is_some());
+    assert_eq!(stale_store.touches.load(Ordering::Relaxed), 1, "reading an entry older than the recency interval touches once");
+    assert!(block(capped.get_exact(&photo(0), 1, 100)).is_some());
+    assert_eq!(stale_store.touches.load(Ordering::Relaxed), 1, "immediate repeat reads must not touch again");
+
+    *stale_store.forced_modified_ms.lock().unwrap() = None;
+    block(capped.put(&photo(1), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
+    assert!(block(capped.get_exact(&photo(0), 1, 100)).is_some());
+    block(capped.put(&photo(2), 1, 100, SMALL_THUMB_META, Some(&image))).unwrap();
+    assert!(block(capped.get_exact(&photo(0), 1, 100)).is_some(), "hot entry survives LRU eviction");
+    assert!(block(capped.get_exact(&photo(1), 1, 100)).is_none(), "oldest entry is evicted");
+    assert!(block(capped.get_exact(&photo(2), 1, 100)).is_some());
+
+    stale_store.fail_writes.store(true, Ordering::Relaxed);
+    let quota_gallery = FolderGallery::with_cache(
+        SharedMemoryStore { files: Arc::clone(&backing), reads: Arc::clone(&reads) },
+        ThumbnailCache::with_store(Arc::clone(&stale_store) as Arc<dyn ThumbCacheStore>),
+    );
+    block(quota_gallery.put_thumbnail(&photo(0), 2, 200, SMALL_THUMB_META, Some(image)));
+    assert!(block(capped.get_exact(&photo(0), 1, 100)).is_none(), "a failed put invalidates stale cached versions without failing");
 }
 
 #[test]
@@ -1042,7 +1311,7 @@ fn listing_covers_jfif_and_misleading_content_with_zero_reads_cold_and_warm() {
     let listed = &cold.entries[0].drawing;
     assert!(block(b.read_thumbnail(&id, listed.modified_ms, listed.bytes)).unwrap().is_some());
     let camera = cold.importables.iter().find(|f| f.file_name() == "Camera.jfif").unwrap();
-    b.put_thumbnail(&camera.id, camera.modified_ms, camera.bytes, ThumbMeta { canvas_size: Some([32, 24]), ..ThumbMeta::default() }, None);
+    block(b.put_thumbnail(&camera.id, camera.modified_ms, camera.bytes, ThumbMeta { canvas_size: Some([32, 24]), ..ThumbMeta::default() }, None));
     let after_warm = reads();
     let warm = block(b.list(2_000)).unwrap();
     assert_eq!(reads(), after_warm, "warm listing must open, read or download nothing");
@@ -1504,11 +1773,11 @@ fn the_memory_thumbnail_cache_limits_payload_bytes_without_hiding_files() {
     for index in 0..20 {
         let id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId(format!("{index}.png")) };
         backend.store().put_file(&id.folder, &id.entry.0, vec![1], 100);
-        backend.put_thumbnail(&id, 100, 1, ThumbMeta { canvas_size: Some([512, 512]), ..ThumbMeta::default() }, Some(thumbnail.clone()));
+        block(backend.put_thumbnail(&id, 100, 1, ThumbMeta { canvas_size: Some([512, 512]), ..ThumbMeta::default() }, Some(thumbnail.clone())));
     }
     let files = block(backend.list(100)).unwrap().importables;
     assert_eq!(files.len(), 20);
-    assert_eq!(files.iter().filter(|file| file.preview_size.is_some()).count(), 16);
+    assert_eq!(files.iter().filter(|file| file.preview_size.is_some()).count(), 15);
 }
 
 #[test]
@@ -1531,7 +1800,7 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     assert!(source(&broken).decode(crate::photo_reader::local_preview).is_none());
     assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, None);
 
-    backend.put_thumbnail(&sky.id, sky.modified_ms, sky.bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(&preview)));
+    block(backend.put_thumbnail(&sky.id, sky.modified_ms, sky.bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(&preview))));
     assert_eq!(listed(&block(backend.list(3_000)).unwrap(), "Sky.png").preview_size, Some([512, 256]));
     let ImageThumbSource::Cached(cached) = source(&sky) else { panic!("the decoded thumbnail is served from the cache") };
     assert_eq!([cached.width, cached.height], [512, 256]);

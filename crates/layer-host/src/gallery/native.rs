@@ -541,7 +541,7 @@ pub type NativeGalleryBackend = FolderGallery<FsStore>;
 
 impl NativeGalleryBackend {
     pub fn new(roots: Vec<GalleryFolderRoot>, thumbnails: ThumbnailCache) -> Self {
-        FolderGallery::with_disk_cache(FsStore::new(roots), thumbnails)
+        FolderGallery::with_cache(FsStore::new(roots), thumbnails)
     }
     pub fn with_added_resolver(mut self, resolver: AddedFolderResolver) -> Self {
         self.store_mut().added_resolver = Some(resolver);

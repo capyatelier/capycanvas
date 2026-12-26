@@ -817,7 +817,7 @@ pub type AndroidGalleryBackend<B> = FolderGallery<SafStore<B>>;
 
 impl<B: AndroidGalleryBridge + 'static> AndroidGalleryBackend<B> {
     pub fn new(bridge: Arc<B>, folder_name: String, roots: &crate::storage::StorageRoots) -> Self {
-        FolderGallery::with_disk_cache(SafStore::new(bridge, folder_name, roots), ThumbnailCache::new(roots.thumbnails()))
+        FolderGallery::with_cache(SafStore::new(bridge, folder_name, roots), ThumbnailCache::new(roots.thumbnails()))
     }
     pub fn notify_external_change(&self) { self.store().notify_external_change(); }
 }

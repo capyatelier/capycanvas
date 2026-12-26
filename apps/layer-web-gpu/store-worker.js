@@ -2,12 +2,12 @@ import {createSourceRegistry} from './store-sources.js';
 import {createLegacyRestartReader} from './legacy-restart-store.js';
 import {createFileHandleStore} from './file-handles.js';
 
-const MAX_RANGE_BYTES=8*1024*1024;
+const MAX_RANGE_BYTES=8*1024*1024,THUMB_HEADER_BYTES=13,THUMB_LIST_CONCURRENCY=16;
 const reads=[],writes=[],files=new Map(),ports=new Map();
 const sources=createSourceRegistry({file,parts,connected:owner=>owner==='page'||ports.has(owner)});
 const legacy=createLegacyRestartReader();
 const destinations=createFileHandleStore();
-let root,galleryRoot,galleryNonce=0,scheduled=false,active=false;
+let root,galleryRoot,thumbRoot,galleryNonce=0,scheduled=false,active=false;
 const channel=new MessageChannel();
 channel.port1.onmessage=()=>drain();
 const crcTable=Uint32Array.from({length:256},(_,index)=>{
@@ -35,6 +35,33 @@ async function directory(name,create=false) {
 async function parent(name,create=false) {
   const names=parts(name),leaf=names.pop();
   return [await directory(names.join('/'),create),leaf];
+}
+async function thumbRootHandle() {
+  return thumbRoot??=navigator.storage.getDirectory().then(base=>base.getDirectoryHandle('capy-thumbnails',{create:true})).catch(error=>{thumbRoot=undefined;throw error;});
+}
+function thumbLeaf(name) {
+  const names=parts(name);
+  if(names.length!==1)throw Error('Invalid thumbnail cache member');
+  return names[0];
+}
+async function writeOpfsAtomic(dir,leaf,bytes) {
+  const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
+  const tempHandle=await dir.getFileHandle(tempName,{create:true});
+  try {
+    await writeSyncOrWritable(tempHandle,bytes,true);
+    if(typeof tempHandle.move==='function') {
+      await tempHandle.move(dir,leaf);
+    } else {
+      const existed=Boolean(await galleryExists(dir,leaf));
+      const targetHandle=await dir.getFileHandle(leaf,{create:true});
+      try {await writeSyncOrWritable(targetHandle,bytes,true);}
+      catch(error){if(!existed)await dir.removeEntry(leaf).catch(()=>{});throw error;}
+      await dir.removeEntry(tempName).catch(()=>{});
+    }
+  } catch(error) {
+    await dir.removeEntry(tempName).catch(()=>{});
+    throw error;
+  }
 }
 async function galleryRootHandle(dirKey=null) {
   if(!dirKey) {
@@ -111,23 +138,7 @@ async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKe
       throw error;
     }
   } else {
-    const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
-    const tempHandle=await dir.getFileHandle(tempName,{create:true});
-    try {
-      await writeSyncOrWritable(tempHandle,bytes,true);
-      if(typeof tempHandle.move==='function') {
-        await tempHandle.move(dir,leaf);
-      } else {
-        const existed=Boolean(await galleryExists(dir,leaf));
-        const targetHandle=await dir.getFileHandle(leaf,{create:true});
-        try {await writeSyncOrWritable(targetHandle,bytes,true);}
-        catch(error){if(!existed)await dir.removeEntry(leaf).catch(()=>{});throw error;}
-        await dir.removeEntry(tempName).catch(()=>{});
-      }
-    } catch(error) {
-      await dir.removeEntry(tempName).catch(()=>{});
-      throw error;
-    }
+    await writeOpfsAtomic(dir,leaf,bytes);
   }
   const finalHandle=await dir.getFileHandle(leaf);
   const info=await finalHandle.getFile();
@@ -345,6 +356,82 @@ async function execute(request,owner,accepted) {
       await galleryDir(meta.path,true,meta.dir_key??null);
       return {ok:true};
     }
+    case 'thumb-list': {
+      const scan=async cleanTmp=>{
+        const dir=await thumbRootHandle(),files=[],stale=[];
+        for await(const [name,entry] of dir.entries()) {
+          if(name.startsWith('.tmp-')) {
+            if(cleanTmp)stale.push(name);
+            continue;
+          }
+          if(entry.kind==='file')files.push([name,entry]);
+        }
+        const runPool=async(items,fn)=>{
+          let next=0;
+          const worker=async()=>{while(next<items.length){const index=next++;await fn(items[index],index);}};
+          await Promise.all(Array.from({length:Math.min(THUMB_LIST_CONCURRENCY,items.length)},worker));
+        };
+        if(stale.length)await runPool(stale,name=>dir.removeEntry(name).catch(()=>{}));
+        const entries=new Array(files.length);
+        await runPool(files,async([name,entry],index)=>{
+          try {
+            const info=await entry.getFile();
+            const header=new Uint8Array(await info.slice(0,THUMB_HEADER_BYTES).arrayBuffer());
+            entries[index]={name,size:info.size,modified_ms:Math.max(0,Math.trunc(info.lastModified||0)),header:Array.from(header)};
+          } catch(error){if(error.name!=='NotFoundError')throw error;}
+        });
+        return {entries:entries.filter(Boolean)};
+      };
+      if(typeof navigator?.locks?.request==='function') {
+        return navigator.locks.request('capy-thumbnails-write',{mode:'exclusive',ifAvailable:true},lock=>scan(Boolean(lock)));
+      }
+      return scan(true);
+    }
+    case 'thumb-read': {
+      const leaf=thumbLeaf(meta.name),dir=await thumbRootHandle();
+      let handle;
+      try {handle=await dir.getFileHandle(leaf);}
+      catch(error){if(error.name==='NotFoundError')return {found:false};throw error;}
+      const info=await handle.getFile();
+      if(meta.max_bytes!=null&&info.size>meta.max_bytes)return {found:true,oversized:true};
+      const bytes=new Uint8Array(await info.arrayBuffer());
+      return {found:true,buffers:[bytes]};
+    }
+    case 'thumb-write': {
+      const leaf=thumbLeaf(meta.name),bytes=buffers[0]??new Uint8Array(0);
+      const write=async()=>{
+        const dir=await thumbRootHandle();
+        await writeOpfsAtomic(dir,leaf,bytes);
+        const info=await (await dir.getFileHandle(leaf)).getFile();
+        return {modified_ms:Math.max(0,Math.trunc(info.lastModified||Date.now()))};
+      };
+      if(typeof navigator?.locks?.request==='function') {
+        return navigator.locks.request('capy-thumbnails-write',{mode:'shared'},write);
+      }
+      return write();
+    }
+    case 'thumb-remove': {
+      const leaf=thumbLeaf(meta.name),dir=await thumbRootHandle();
+      try {await dir.removeEntry(leaf);}
+      catch(error){if(error.name!=='NotFoundError')throw error;}
+      return {ok:true};
+    }
+    case 'thumb-touch': {
+      const leaf=thumbLeaf(meta.name),dir=await thumbRootHandle();
+      let handle;
+      try {handle=await dir.getFileHandle(leaf);}
+      catch(error){if(error.name==='NotFoundError')return {ok:false};throw error;}
+      if(typeof handle.createSyncAccessHandle==='function') {
+        const sync=await handle.createSyncAccessHandle();
+        try {
+          if(sync.getSize()>0) {
+            const first=new Uint8Array(1);
+            if(sync.read(first,{at:0})===1){sync.write(first,{at:0});sync.flush();}
+          }
+        } finally {sync.close();}
+      }
+      return {ok:true};
+    }
     default: throw Error('Unknown drawing store operation');
   }
 }
@@ -375,7 +462,7 @@ async function drain() {
 function enqueue(data,port,owner) {
   try {
     const operation=data.request?.operation,accepted=sources.accept(data.request,owner);
-    const priority=operation==='read_source'||operation==='read_at'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
+    const priority=operation==='read_source'||operation==='read_at'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation==='thumb-list'||operation==='thumb-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
     (priority?reads:writes).push({...data,port,owner,accepted});schedule();
   }catch(error){reply({...data,port},undefined,error);}
 }

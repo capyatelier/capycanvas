@@ -4,7 +4,6 @@ pub mod folder;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 pub mod opfs;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod thumb_cache;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -22,9 +21,10 @@ pub use native::{
     GalleryFolderRoot, NativeGalleryBackend, ResolvedAddedFolder,
 };
 #[cfg(target_arch = "wasm32")]
-pub use opfs::{OpfsGalleryBackend, OpfsStore};
-#[cfg(not(target_arch = "wasm32"))]
-pub use thumb_cache::{MAX_THUMBNAIL_CACHE_BYTES, ThumbnailCache};
+pub use opfs::{OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
+pub use thumb_cache::{
+    MAX_THUMBNAIL_CACHE_BYTES, MemoryThumbStore, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
+};
 
 use layer_core::package::ImmutableBacking;
 use layer_core::package::preview::{MAX_PREVIEW_BYTES, MAX_PREVIEW_DIMENSION, Preview};
@@ -640,7 +640,9 @@ pub trait GalleryBackend: GalleryThread {
     fn read_image_source<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         ready(Ok(ImageThumbSource::Unavailable))
     }
-    fn put_thumbnail(&self, _id: &GalleryRef, _modified_ms: u64, _bytes: u64, _meta: ThumbMeta, _image: Option<ThumbImage>) {}
+    fn put_thumbnail<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64, _meta: ThumbMeta, _image: Option<ThumbImage>) -> GalleryFuture<'a, ()> {
+        ready(())
+    }
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;
