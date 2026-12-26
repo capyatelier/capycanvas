@@ -793,6 +793,7 @@ struct OwnerRuntime {
     launch_probe_emitted: bool,
     launch_progress: f32,
     awaiting_document_frame: Option<u64>,
+    withhold_document_snapshot: bool,
     non_canvas_focus: Arc<AtomicBool>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
     recorder: Option<Arc<FrameRecorder>>,
@@ -1514,7 +1515,7 @@ impl OwnerRuntime {
 
     fn stroke_pacing(&self) -> bool {
         let engine = self.session.engine();
-        engine.backend().startup.complete
+        engine.backend().startup.brush_ready
             && self.session.state().layer_tools.tool == layer_ui::LayerCanvasTool::Paint
             && (engine.has_active_stroke() || engine.has_pending_input())
             && !engine.has_pending_document_edits()
@@ -1574,10 +1575,11 @@ impl OwnerRuntime {
     }
 
     fn launch_readiness(&self) -> layer_ui::LaunchReadiness {
+        let backend = self.session.engine().backend();
         layer_ui::LaunchReadiness {
-            canvas: self.session.engine().backend().startup.canvas_ready && !self.gallery.awaits_launch_drawing(),
-            brush: self.session.paint_ready(),
-            chrome: true,
+            canvas: backend.startup.canvas_ready && !self.gallery.awaits_launch_drawing(),
+            chrome: !self.session.uses_glass() || backend.glass_ready(),
+            presenter_generation: backend.presenter_generation(),
             failed: self.session.rendering_suspended() || self.session.state().host_error.is_some(),
         }
     }
@@ -1590,8 +1592,16 @@ impl OwnerRuntime {
         !self.session.launch_state(self.launch_readiness()).finished && self.startup_shaders() > self.launch_progress
     }
 
+    fn canvas_ink_ready(&self) -> bool {
+        self.awaiting_document_frame.is_none() && !self.gallery.awaiting_open_reveal()
+    }
+
+    fn effective_brush_loading(&self) -> Option<layer_ui::BrushLoadingView> {
+        self.session.brush_loading_when(self.canvas_ink_ready())
+    }
+
     fn brush_loading_due(&self) -> bool {
-        self.session.brush_loading() != self.snapshot.brush_loading
+        self.effective_brush_loading() != self.snapshot.brush_loading
     }
 
     fn publish_launch_progress(&mut self) {
@@ -1642,8 +1652,6 @@ impl OwnerRuntime {
         };
         if self.needs_present
             || self.launch_request_due()
-            || self.launch_progress_due()
-            || self.brush_loading_due()
             || self.session.holding_input()
             || self
                 .awaiting_document_frame
@@ -1763,6 +1771,7 @@ impl OwnerRuntime {
         let gallery_shown = gallery.screen == layer_ui::gallery::ScreenMode::Gallery;
         self.session.set_gallery_shown(gallery_shown);
         self.shared.composed_chrome.set_canvas_hidden(gallery_shown);
+        self.shared.composed_chrome.set_uses_glass(self.session.uses_glass());
         if *snap.gallery != gallery {
             snap.gallery = Arc::new(gallery);
         }
@@ -1773,9 +1782,11 @@ impl OwnerRuntime {
             gallery_shown,
             snap.settings.theme,
         );
+        snap.brush_loading = self.effective_brush_loading();
     }
 
     pub(super) fn publish_gallery_transition_now(&mut self) {
+        self.withhold_document_snapshot = false;
         let mut snap = self.snapshot.clone();
         snap.acked_action_seq = self.sync_acked_seq();
         self.sync_tabs_snapshot(&mut snap);
@@ -1844,6 +1855,17 @@ impl OwnerRuntime {
         }
     }
 
+    fn session_paint_ready(&self) -> bool {
+        let engine = self.session.engine();
+        !self.session.workspace_read_only()
+            && self.session.paint_ready()
+            && engine.backend().paint_ready(
+                engine.document(),
+                engine.configured_brush(),
+                engine.transform_preview().is_some(),
+            )
+    }
+
     fn maybe_emit_launch_probe(&mut self) {
         if self.launch_probe_emitted
             || !self.configured_geometry
@@ -1851,15 +1873,11 @@ impl OwnerRuntime {
         {
             return;
         }
+        let paint_ready = self.session_paint_ready();
         let engine = self.session.engine();
         let backend = engine.backend();
-        let brush_ready = backend.paint_ready(
-            engine.document(),
-            engine.configured_brush(),
-            engine.transform_preview().is_some(),
-        );
         if !backend.startup.canvas_ready
-            || !brush_ready
+            || !paint_ready
             || engine.metrics().frames == 0
             || !backend.frames_idle()
         {
@@ -1887,6 +1905,7 @@ impl OwnerRuntime {
 
     fn set_awaiting_document_frame(&mut self, baseline: Option<u64>) {
         self.awaiting_document_frame = baseline;
+        self.withhold_document_snapshot = baseline.is_some();
         self.shared.canvas_geometry.set_content_starting(baseline.is_some());
     }
 
@@ -1982,7 +2001,7 @@ impl OwnerRuntime {
         if force_notify_ui || change.regions != 0 || change.presentation_wake { self.update_cursor(); }
         if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
-        if self.awaiting_document_frame.is_some() {
+        if self.withhold_document_snapshot {
             self.batch_regions |= change.regions;
             self.batch_force_notify |= batched;
             return;
@@ -3409,11 +3428,7 @@ impl OwnerRuntime {
         let frame_period_ns = self.pace_period_ns();
         OwnerQuery {
             startup_complete: engine.backend().startup.complete,
-            paint_ready: engine.backend().paint_ready(
-                engine.document(),
-                engine.configured_brush(),
-                engine.transform_preview().is_some(),
-            ),
+            paint_ready: self.session_paint_ready(),
             frames_rendered: engine.metrics().frames,
             frames_idle: engine.backend().frames_idle() && !self.needs_present && !matches!(self.frame_demand(now_ns), Demand::Work | Demand::Animate),
             only_moving_effects: engine.only_moving_effects() && engine.backend().frames_drawn(),
@@ -3589,11 +3604,15 @@ impl OwnerRuntime {
     }
 
     fn receive_canvas_replies(&mut self) {
-        if !self.is_canvas_idle()
-            && let Err(error) = self.session.renderer_mut().ready()
-            && let Err(stop) = self.stop_canvas(error)
-        {
-            ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
+        if !self.session.rendering_suspended() && !self.session.engine().backend().is_retired() {
+            match self.session.renderer_mut().ready() {
+                Ok(_) => self.publish_launch_progress(),
+                Err(error) => {
+                    if let Err(stop) = self.stop_canvas(error) {
+                        ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
+                    }
+                }
+            }
         }
     }
 
@@ -3686,6 +3705,12 @@ impl OwnerRuntime {
         comp_tx: CompSender,
     ) -> Result<Box<Self>, String> {
         let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
+        let initial_settings = init.platform.system_settings().current();
+        let initial_transparency = saved_settings
+            .as_deref()
+            .map(|saved| layer_ui::Settings::restore_for(init.services.platform(), saved, &localization).transparency)
+            .unwrap_or_default();
+        shared.composed_chrome.set_uses_glass(initial_transparency.uses_glass(initial_settings.high_contrast));
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization, init.memory_budget.clone());
         #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ComposedUi uses Arc across native threads while Wasm chrome handles are single-threaded"))]
         let composed_ui = Arc::new(ComposedUi::new(Arc::clone(&shared.composed_chrome)));
@@ -3884,6 +3909,7 @@ impl OwnerRuntime {
             launch_probe_emitted: false,
             launch_progress: 0.0,
             awaiting_document_frame: None,
+            withhold_document_snapshot: false,
             non_canvas_focus: init.non_canvas_focus,
             chrome: init.chrome,
             status: crate::system_status::StatusSampler::new(status_lane, init.services.clone(), owner_tx.clone()),
@@ -5833,10 +5859,12 @@ mod tests {
         owner.turn();
         owner.worker.show_drawing();
         owner.deliver();
+        let _ = owner.take_frames();
         let mut seen = vec![owner.runtime().snapshot.launch.progress];
         for shaders in [0.25, 0.5, 0.4, 0.75, 1.0] {
             owner.worker.report_startup(layer_render_wgpu::StartupProgress { shaders, ..Default::default() });
             owner.settle(64);
+            assert_eq!(owner.take_frames(), 0);
             seen.push(owner.runtime().snapshot.launch.progress);
         }
         assert_eq!(seen, [0.0, 0.25, 0.5, 0.5, 0.75, layer_ui::LAUNCH_PROGRESS_CAP]);
@@ -5850,6 +5878,7 @@ mod tests {
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.settle(64);
         assert_eq!(owner.runtime().snapshot.brush_loading, None);
+        let _ = owner.take_frames();
 
         owner.worker.report_startup(layer_render_wgpu::StartupProgress {
             canvas_ready: true,
@@ -5859,13 +5888,14 @@ mod tests {
             brush_total: 6,
             ..layer_render_wgpu::StartupProgress::COMPLETE
         });
-        owner.deliver();
-        assert_eq!(owner.frame_demand(), Demand::Work);
-        owner.settle(64);
+        owner.app_mut().rt.receive_canvas_replies();
         assert_eq!(
             owner.runtime().snapshot.brush_loading,
             Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) }),
         );
+        assert_eq!(owner.frame_demand(), Demand::Wait);
+        owner.settle(64);
+        assert_eq!(owner.take_frames(), 0);
 
         owner.worker.report_startup(layer_render_wgpu::StartupProgress {
             canvas_ready: true,
@@ -5880,10 +5910,14 @@ mod tests {
             owner.runtime().snapshot.brush_loading,
             Some(layer_ui::BrushLoadingView { progress: Some(5.0 / 6.0) }),
         );
+        assert_eq!(owner.frame_demand(), Demand::Wait);
+        assert_eq!(owner.take_frames(), 0);
 
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.settle(64);
         assert_eq!(owner.runtime().snapshot.brush_loading, None);
+        assert_eq!(owner.frame_demand(), Demand::Wait);
+        assert_eq!(owner.take_frames(), 0);
     }
 
     #[test]

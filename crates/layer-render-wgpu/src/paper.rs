@@ -359,6 +359,7 @@ struct Bake {
     tile: PaperTile,
     data: wgpu::Buffer,
     priority: startup::Class,
+    startup_generation: Option<u64>,
     used: u64,
     stage: Stage,
     image: Option<ImageInput>,
@@ -522,6 +523,17 @@ impl Papers {
     }
 
     pub fn require(&mut self, device: &PipelineDevice, compiler: Option<&compile::Scope>, binding: &PaperBinding, priority: startup::Class) -> Result<AssetId, GpuRasterError> {
+        self.require_with_generation(device, compiler, binding, priority, None)
+    }
+
+    pub fn require_with_generation(
+        &mut self,
+        device: &PipelineDevice,
+        compiler: Option<&compile::Scope>,
+        binding: &PaperBinding,
+        priority: startup::Class,
+        generation: Option<u64>,
+    ) -> Result<AssetId, GpuRasterError> {
         let tile = PaperTile::new(&binding.surface)?;
         let id = tile.id(&binding.surface);
         self.clock += 1;
@@ -530,11 +542,20 @@ impl Papers {
         let slope = self.slope_programs.get_or_insert_with(|| self.recipes.slope.get_or_init(|| Arc::new(SlopePrograms::new(device))).clone());
         if let Some(compiler) = compiler {
             let programs = self.programs.iter().find(|p| p.id == program).expect("prepared paper program");
-            compiler.require([&programs.probe, &programs.bake, &slope.height_mip], priority);
+            let pipelines = [&programs.probe, &programs.bake, &slope.height_mip];
+            match generation {
+                Some(generation) => { compiler.require_generation(pipelines, priority, generation); }
+                None => { compiler.require(pipelines, priority); }
+            }
         }
         if let Some(bake) = self.bakes.iter_mut().find(|b| b.id == id) {
             bake.priority = bake.priority.min(priority);
             bake.used = clock;
+            match generation {
+                None => bake.startup_generation = None,
+                Some(generation) if bake.startup_generation.is_some() => bake.startup_generation = Some(generation),
+                Some(_) => {}
+            }
             return Ok(id);
         }
         let parameters = match &binding.surface.texture {
@@ -546,8 +567,8 @@ impl Papers {
             contents: &parameters.iter().flatten().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
             usage: wgpu::BufferUsages::STORAGE,
         })?;
-        self.bakes.retain(|b| !(matches!(b.stage, Stage::Waiting) && b.priority == priority && priority != startup::BRUSH && b.surface.texture == binding.surface.texture));
-        self.bakes.push(Bake { id: id.clone(), program, surface: binding.surface.clone(), tile, data, priority, used: clock, stage: Stage::Waiting,image:None,
+        self.bakes.retain(|b| !(matches!(b.stage, Stage::Waiting) && b.priority == priority && priority != startup::BRUSH && priority != startup::STARTUP_BRUSH && b.surface.texture == binding.surface.texture));
+        self.bakes.push(Bake { id: id.clone(), program, surface: binding.surface.clone(), tile, data, priority, startup_generation: generation, used: clock, stage: Stage::Waiting, image: None,
             wants_slope: false, slope: None });
         while self.bakes.len() > CACHED_BAKES {
             let Some(oldest) = self.bakes.iter().enumerate().filter(|(_, b)| matches!(b.stage, Stage::Ready { .. } | Stage::Waiting))
@@ -564,7 +585,26 @@ impl Papers {
         }
         if let Some(bake) = self.bakes.iter_mut().find(|b| b.id == *id) {
             bake.wants_slope = true;
+            bake.startup_generation = None;
         }
+    }
+
+    pub fn retire_startup_bakes(&mut self, generation: u64) {
+        self.bakes.retain(|bake| {
+            !(matches!(bake.stage, Stage::Waiting)
+                && bake.startup_generation.is_some_and(|g| g != generation))
+        });
+    }
+
+    pub fn error(&self, id: &AssetId) -> Option<String> {
+        let bake = self.bakes.iter().find(|b| b.id == *id)?;
+        let program = self.programs.iter().find(|p| p.id == bake.program)?;
+        program.probe.error()
+            .or_else(|| program.bake.error())
+            .or_else(|| self.slope_programs.as_ref().and_then(|s| {
+                s.height_mip.error().or_else(|| bake.wants_slope.then(|| s.slope.error().or_else(|| s.mip.error())).flatten())
+            }))
+            .map(str::to_owned)
     }
 
     pub fn slope(&self, id: &AssetId) -> Option<&wgpu::TextureView> {
@@ -606,7 +646,15 @@ impl Papers {
     }
 
     pub fn any_outstanding(&self, held: Option<&TextureSource>, decoding: bool) -> Option<frame_demand::Outstanding> {
-        self.bakes.iter().filter(|b| Self::eligible(b, held))
+        self.outstanding_where(held, decoding, |b| b.startup_generation.is_none())
+    }
+
+    pub fn startup_outstanding(&self, held: Option<&TextureSource>, decoding: bool) -> Option<frame_demand::Outstanding> {
+        self.outstanding_where(held, decoding, |b| b.startup_generation.is_some())
+    }
+
+    fn outstanding_where(&self, held: Option<&TextureSource>, decoding: bool, include: impl Fn(&Bake) -> bool) -> Option<frame_demand::Outstanding> {
+        self.bakes.iter().filter(|b| include(b) && Self::eligible(b, held))
             .fold(None, |acc, b| frame_demand::Outstanding::either(acc, self.bake_outstanding(b, decoding)))
     }
 
@@ -912,6 +960,7 @@ impl Papers {
             tile,
             data,
             priority: startup::BRUSH,
+            startup_generation: None,
             used,
             stage: Stage::Ready { view, relief: 1.0 },
             image: None,

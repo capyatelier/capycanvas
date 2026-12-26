@@ -22,6 +22,9 @@ impl Transparency {
     pub const fn enabled(self) -> bool {
         !matches!(self, Self::Off)
     }
+    pub const fn uses_glass(self, high_contrast: bool) -> bool {
+        !high_contrast && self.enabled()
+    }
     const fn alphas(self, dark: bool) -> [f32; 4] {
         match (self, dark) {
             (Self::Off, _) => [1.; 4],

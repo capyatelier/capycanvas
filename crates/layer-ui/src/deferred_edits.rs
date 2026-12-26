@@ -520,25 +520,37 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         })
     }
+    fn contact_failure(&self, event: &PenEvent) -> Option<MessageId> {
+        if self.brush_unavailable() {
+            Some(MessageId::COMMON_BRUSH_UNAVAILABLE)
+        } else if self.contact_assets_failed(event) {
+            Some(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED)
+        } else {
+            None
+        }
+    }
+    fn front_contact_failure(&self) -> Option<MessageId> {
+        self.front_held_contact().and_then(|event| self.contact_failure(&event))
+    }
     pub(super) fn brush_asset_hold_deadline(&self) -> Option<Option<u64>> {
-        let event = self.front_held_contact()?;
-        if self.contact_assets_failed(&event) {
+        if self.front_contact_failure().is_some() {
             return Some(None);
         }
+        let event = self.front_held_contact()?;
         self.contact_assets_pending(&event).then(|| self.papers.held_asset_wait
             .filter(|(key, _)| *key == contact_key(&event))
             .map(|(_, since)| since.saturating_add(BRUSH_ASSET_HOLD_TIMEOUT_NS)))
     }
-    fn retire_front_contact(&mut self) {
+    fn retire_front_contact(&mut self, message: MessageId) {
         self.discard_held_contact(0);
         self.papers.held_asset_wait = None;
         self.release_stroke_pinned_masks_if_idle();
-        self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
+        self.raise_message_notice(message);
     }
     pub(super) fn retire_failed_front_contact(&mut self) -> bool {
-        let failed = self.front_held_contact().is_some_and(|event| self.contact_assets_failed(&event));
-        if failed { self.retire_front_contact(); }
-        failed
+        let Some(message) = self.front_contact_failure() else { return false };
+        self.retire_front_contact(message);
+        true
     }
     pub(super) fn poll_brush_asset_hold(&mut self, now_ns: u64) -> u32 {
         self.release_stroke_pinned_masks_if_idle();
@@ -555,7 +567,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => { self.papers.held_asset_wait = Some((key, now_ns)); now_ns }
         };
         if now_ns.saturating_sub(since) >= BRUSH_ASSET_HOLD_TIMEOUT_NS {
-            self.retire_front_contact();
+            self.retire_front_contact(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
             return regions::COMMANDS;
         }
         0
@@ -872,9 +884,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }
     pub(super) fn deferred_edits_runnable(&self) -> bool {
-        self.deferred_edits.front().is_some_and(|edit| self.deferred_edit_retired(edit) || !self.deferred_edit_waits(edit))
+        self.front_contact_failure().is_some()
+            || self.deferred_edits.front().is_some_and(|edit| self.deferred_edit_retired(edit) || !self.deferred_edit_waits(edit))
     }
-    pub(super) fn poll_deferred_edits(&mut self) -> u32 {
+    pub(super) fn poll_deferred_edits(&mut self, admit_pen: bool) -> u32 {
         let mut changed = 0;
         let mut deferred = std::mem::take(&mut self.deferred_edits);
         while let Some(edit) = deferred.front() {
@@ -882,7 +895,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(edit) = deferred.pop_front() { self.release_deferred(&edit); }
                 continue;
             }
-            if self.deferred_edit_waits(edit) {
+            if let EditInput::Pen { event, .. } = &edit.input
+                && starts_contact(event)
+                && let Some(message) = self.contact_failure(event)
+            {
+                self.deferred_edits = deferred;
+                self.retire_front_contact(message);
+                deferred = std::mem::take(&mut self.deferred_edits);
+                changed |= regions::COMMANDS;
+                continue;
+            }
+            if (!admit_pen && matches!(edit.input, EditInput::Pen { .. })) || self.deferred_edit_waits(edit) {
                 break;
             }
             let edit = deferred.pop_front().unwrap();

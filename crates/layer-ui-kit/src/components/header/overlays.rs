@@ -289,6 +289,27 @@ fn paint_notice_toast<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     nr
 }
 
+fn paint_workspace_status<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    theme: &CapyTheme,
+    status: &layer_ui::ManagerStatus,
+    placement: NoticePlacement,
+) -> Rect {
+    let owner = controls.owner;
+    let specs: Vec<_> = status.actions.iter()
+        .map(|action| NoticeActionSpec { label: action.label.as_str(), accent: action.primary, enabled: action.enabled })
+        .collect();
+    let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, |out, idx, rect| {
+        let action = &status.actions[idx];
+        controls.button(OverlayPart::WorkspaceStatusAction { action: action.action.clone() }, action.enabled)
+            .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", &action.label, rect))
+    });
+    out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(WORKSPACE_STATUS_NODE_BASE + 2), owner,
+        || ctk::a11y::label_node("workspace-status", &status.text, rect));
+    rect
+}
+
 pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
 ) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>) {
@@ -322,17 +343,8 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     }
 
     if let Some(status) = view.workspace {
-        let specs: Vec<_> = status.actions.iter()
-            .map(|action| NoticeActionSpec { label: action.label.as_str(), accent: action.primary, enabled: action.enabled })
-            .collect();
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
-        let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, |out, idx, rect| {
-            let action = &status.actions[idx];
-            controls.button(OverlayPart::WorkspaceStatusAction { action: action.action.clone() }, action.enabled)
-                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", &action.label, rect))
-        });
-        out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(WORKSPACE_STATUS_NODE_BASE + 2), owner,
-            || ctk::a11y::label_node("workspace-status", &status.text, rect));
+        let rect = paint_workspace_status(out, &mut controls, theme, status, placement);
         bounds = bounds.union(rect);
         stacked = Some(rect);
     }
@@ -785,6 +797,7 @@ pub struct DialogView<'a, I = (), K = ()> {
     pub presentation: DialogPresentation,
     pub notice: Option<NoticeToast<'a>>,
     pub error: Option<(ErrorBanner<'a>, NoticePlacement)>,
+    pub workspace: Option<(&'a layer_ui::ManagerStatus, NoticePlacement)>,
     pub search: Option<CommandSearchPaint<'a, K>>,
     pub alert: Option<AlertPrompt>,
     pub pages: Vec<PageDialog<'a, I, K>>,
@@ -814,6 +827,10 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let error_rect = view.error.map(|(error, placement)| {
         paint_error_banner(out, &mut controls, theme, loc, error, placement.above_notice(notice_rect.map(rect_to_bounds)))
     });
+    let workspace_rect = view.workspace.take().map(|(status, placement)| {
+        let placement = placement.above_notice(error_rect.or(notice_rect).map(rect_to_bounds));
+        paint_workspace_status(out, &mut controls, theme, status, placement)
+    });
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
     for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
     if let Some(search) = &view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
@@ -821,7 +838,7 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
     if view.search.is_some() || view.alert.is_some() || !view.pages.is_empty() || view.progress.is_some() {
         out.set_base_rect(Rect::new(0.0, 0.0, view.viewport[0], view.viewport[1]), false);
-    } else if let Some(shown) = notice_rect.into_iter().chain(error_rect).reduce(Rect::union) {
+    } else if let Some(shown) = [notice_rect, error_rect, workspace_rect].into_iter().flatten().reduce(Rect::union) {
         out.set_base_rect(shown, false);
     }
     controls.parts
@@ -3278,6 +3295,7 @@ mod tests {
                         presentation: layer_ui::DialogPresentation::Floating,
                         notice: None,
                         error: None,
+                        workspace: None,
                         search: None,
                         alert: None,
                         pages: vec![page],

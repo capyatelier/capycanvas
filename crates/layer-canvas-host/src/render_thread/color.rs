@@ -257,6 +257,7 @@ impl Worker {
                         &preparation.renderer,
                         self.config.format,
                         self.hdr.output.map_or_else(|| self.view_color.surface(), HdrOutput::encoding),
+                        chrome_uses_glass(self.chrome_layer.as_ref()),
                     )?;
                     let sdr = preparation.request.project.composition().color.depth.is_float().then_some(preparation.request.project.output().sdr);
                     self.hdr.apply(&mut presenter, &preparation.renderer, sdr)?;
@@ -284,6 +285,8 @@ impl Worker {
         self.overlays = None;
         candidate.presenter.inherit_target(&self.presenter);
         self.presenter = candidate.presenter;
+        self.report.presenter_generation.fetch_add(1, Ordering::AcqRel);
+        self.launch_frame.request(None);
         self.renderer.set_telemetry_enabled(telemetry);
         self.sync_navigator_visibility();
         self.last_view = None;

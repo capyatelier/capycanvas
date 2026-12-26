@@ -2474,7 +2474,7 @@ impl WgpuRasterizer {
             return None;
         }
         let ready = if let Some(startup) = &mut self.startup {
-            startup.masks.style(&startup.compiler, style, startup::BRUSH);
+            startup.masks.style(&startup.compiler, style, startup::BRUSH, None);
             startup.masks.take_ready().ok().unwrap_or_default()
         } else {
             Vec::new()

@@ -272,8 +272,18 @@ impl Readback {
     }
 }
 
-fn workspace_presenter(renderer: &WgpuRasterizer,format: wgpu::TextureFormat,color: layer_render_wgpu::SdrSurfaceColor) -> Result<ViewportPresenter,String> {
-    let mut presenter=ViewportPresenter::for_surface(renderer,format,color).map_err(error)?;
+fn chrome_uses_glass(chrome: Option<&Arc<dyn ComposedLayer>>) -> bool {
+    chrome.is_none_or(|layer| layer.uses_glass())
+}
+
+fn workspace_presenter(
+    renderer: &WgpuRasterizer,
+    format: wgpu::TextureFormat,
+    color: layer_render_wgpu::SdrSurfaceColor,
+    uses_glass: bool,
+) -> Result<ViewportPresenter, String> {
+    let mut presenter = ViewportPresenter::for_surface(renderer, format, color).map_err(error)?;
+    presenter.set_uses_glass(renderer, uses_glass);
     presenter.prepare_chrome(renderer);
     Ok(presenter)
 }
@@ -1335,6 +1345,7 @@ struct FrameReport {
     presented_drawing: AtomicBool,
     presented_whole: AtomicBool,
     glass_ready: AtomicBool,
+    presenter_generation: AtomicU64,
     renderer_settled: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
@@ -1612,9 +1623,14 @@ impl RenderWorker {
         self.clock.set_recorder(recorder);
     }
     fn chrome_presentation(&self) -> ChromePresentation {
-        ChromePresentation {revision:self.chrome,surround:self.surround,
-            backdrops:self.backdrops.clone(),
-            style:self.backdrop_style,backdrop_hold:self.backdrop_hold,overviews:self.overviews.clone()}
+        ChromePresentation {
+            revision: self.chrome,
+            surround: self.surround,
+            backdrops: self.backdrops.clone(),
+            style: self.backdrop_style,
+            backdrop_hold: self.backdrop_hold,
+            overviews: self.overviews.clone(),
+        }
     }
     pub fn launch_request_due(&self, frame: Option<u64>) -> bool {
         self.launch_requested.as_ref().map(|request| request.frame) != frame
@@ -2153,6 +2169,9 @@ impl RenderWorker {
     }
     pub fn glass_ready(&self) -> bool {
         self.report.glass_ready.load(Ordering::Acquire)
+    }
+    pub fn presenter_generation(&self) -> u64 {
+        self.report.presenter_generation.load(Ordering::Acquire)
     }
     pub fn drawing_complete(&self) -> bool {
         self.drawing_presented()
@@ -2915,9 +2934,11 @@ impl DetachedWorker {
     }
     pub fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
         let _ = self.replies.send(Reply::Startup(self.startup_generation, progress));
+        self.wake.wake_canvas();
     }
     pub fn fail(&self, error: &str) {
         let _ = self.replies.send(Reply::Error(error.into()));
+        self.wake.wake_canvas();
     }
     pub fn received_retain_analyses(&self) -> bool {
         while let Ok(command) = self.commands.try_recv() {
@@ -2944,6 +2965,13 @@ impl DetachedWorker {
     }
     pub fn set_glass_ready(&self, ready: bool) {
         self.report.glass_ready.store(ready, Ordering::Release);
+    }
+    pub fn replace_presenter(&self) {
+        self.report.presenter_generation.fetch_add(1, Ordering::AcqRel);
+        self.pending_launch_cancel();
+    }
+    fn pending_launch_cancel(&self) {
+        wake_canvas(&self.wake, &Arc::new(ChromeStatus::new(0)));
     }
     pub fn hold_picture_until(&self, due: web_time::Instant) {
         publish_host_demand(&self.report, FrameDemand::WaitUntil(due), &self.wake, &Arc::new(ChromeStatus::new(0)));
@@ -3150,6 +3178,7 @@ impl Worker {
         let mut telemetry_enabled = false;
         let mut startup_input = None;
         let mut startup_progress = layer_render_wgpu::StartupProgress::default();
+        let mut document_capture_warmed = false;
         let mut pending_frames: VecDeque<Box<Frame>> = VecDeque::new();
         let mut context_capture: Option<ContextRequest> = None;
         let mut park = None;
@@ -3225,8 +3254,12 @@ impl Worker {
                     .renderer
                     .startup_needs_update(document, brush, *transform)
                 {
+                    self.sync_uses_glass();
+                    let presenter = &mut self.presenter;
                     self.renderer
-                        .prepare_startup(document, brush, *transform)
+                        .prepare_startup_with_presenter(document, brush, *transform, |renderer| {
+                            let _ = presenter.prepare_chrome(renderer);
+                        })
                         .map_err(error)?;
                 }
                 report_startup = Some(*generation);
@@ -3234,9 +3267,16 @@ impl Worker {
             let mut progress = self.renderer.poll_startup().map_err(error)?;
             self.flush_brush_source_deltas(reply)?;
             let presenter_ready = self.prepare_and_report_glass(report);
+            if let Some(failure) = self.presenter.required_error(&self.renderer) {
+                return Err(failure);
+            }
             progress.canvas_ready &= presenter_ready;
             progress.brush_ready &= presenter_ready;
             progress.complete &= presenter_ready;
+            if progress.canvas_ready && !document_capture_warmed {
+                document_capture_warmed = true;
+                self.warm_document_capture();
+            }
             if let Some(generation) = report_startup {
                 if progress != startup_progress {
                     startup_progress = progress;
@@ -3246,7 +3286,6 @@ impl Worker {
                 }
                 if progress.complete {
                     startup_input = None;
-                    self.warm_document_capture();
                 }
             }
             if self.initial_completion.is_none() && let Some(view) = self.last_view {
@@ -3437,7 +3476,7 @@ impl Worker {
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
                         visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
-                        presenting: (self.pending_present && !self.host_present_spent()) || !report.glass_ready.load(Ordering::Acquire) || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
+                        presenting: (self.pending_present && !self.host_present_spent()) || if self.presenter.uses_glass() { !self.presenter.glass_ready() } else { !self.presenter.chrome_ready() } || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
                         polls: [optional.then_some(quiet), self.revisit(stamp, frames_pending)],
                     };
@@ -3936,11 +3975,12 @@ impl Worker {
         }
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
-        let mut presenter = workspace_presenter(&renderer, config.format, hdr_output.map_or_else(|| view_color.surface(), HdrOutput::encoding))?;
+        let mut presenter = workspace_presenter(&renderer, config.format, hdr_output.map_or_else(|| view_color.surface(), HdrOutput::encoding), chrome_uses_glass(chrome.as_ref()))?;
         presenter.set_reduced_motion(requested_reduced_motion);
         presenter.adopt_held(held);
         renderer.set_tab_switch_fading(presenter.tab_switch_fading());
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
+        report.presenter_generation.fetch_add(1, Ordering::AcqRel);
         let worker = Self {
             clock,
             runtime,
@@ -4077,7 +4117,11 @@ impl Worker {
         self.awaiting_switch_handoff = false;
         self.sync_tab_switch_fading();
     }
+    fn sync_uses_glass(&mut self) {
+        self.presenter.set_uses_glass(&self.renderer, chrome_uses_glass(self.chrome_layer.as_ref()));
+    }
     fn prepare_and_report_glass(&mut self, report: &FrameReport) -> bool {
+        self.sync_uses_glass();
         let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
         let glass_ready = self.presenter.glass_ready();
         if report.glass_ready.swap(glass_ready, Ordering::AcqRel) != glass_ready {
@@ -4423,9 +4467,14 @@ impl Worker {
         self.hdr_attempted = true;
         if !self.hdr_float_supported { return Ok(()); }
         let Some(output) = self.child.describe_hdr()? else { return Ok(()); };
-        let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, output.encoding())?;
+        let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, output.encoding(), chrome_uses_glass(self.chrome_layer.as_ref()))?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         self.presenter = presenter;
+        self.report.presenter_generation.fetch_add(1, Ordering::AcqRel);
+        self.launch_frame.request(None);
+        let glass_ready = self.presenter.glass_ready();
+        self.report.glass_ready.store(glass_ready, Ordering::Release);
+        wake_canvas(&self.wake, &self.presented_chrome);
         self.hdr.output = Some(output);
         self.config.format = wgpu::TextureFormat::Rgba16Float;
         self.config.color_space = self.platform.hdr_color_space.1;
@@ -4613,6 +4662,7 @@ impl Worker {
     }
     fn apply_chrome(&mut self, chrome: &ChromePresentation, owned: bool) {
         self.backdrop_hold = chrome.backdrop_hold;
+        self.sync_uses_glass();
         if owned { self.presenter.set_backdrop_hold(chrome.backdrop_hold); } else {
             self.surround = chrome.surround;
             self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);

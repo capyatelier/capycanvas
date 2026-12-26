@@ -37,7 +37,7 @@ fn brush_tips_are_generated_while_an_unrelated_pipeline_is_still_compiling() {
     let style = layer_render::DabStyle::for_brush(
         &layer_core::default_brush(layer_core::DefaultBrushPreset::GouacheFlat), layer_core::StrokeTool::Brush);
     let mut masks = Masks::new();
-    masks.style(&compiler, &style, startup::BRUSH);
+    masks.style(&compiler, &style, startup::BRUSH, None);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut generated = Vec::new();
     while !masks.ready() {

@@ -54,7 +54,11 @@ pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>,
         let mut n = Node::new(Role::Group);
         n.set_label(label.as_ref()); n.set_bounds(vp_rect); n
     };
-    tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, group_node());
+    let mut workspace = group_node();
+    if state.snapshot.as_deref().is_some_and(|s| s.launch.visible) {
+        workspace.set_busy();
+    }
+    tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, workspace);
     tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, group_node());
     let mut root = Node::new(Role::Window);
     root.set_label(crate::header::window_title(state.snapshot.as_deref(), &loc));

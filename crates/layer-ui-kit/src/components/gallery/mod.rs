@@ -296,6 +296,7 @@ pub struct GalleryScreenContent<'a> {
     pub scroll_transforms: &'a StableTransformPool<ScrollAreaKey>,
     pub a11y_root_label: &'a str,
     pub a11y_grid_label: &'a str,
+    pub a11y_busy: bool,
     pub open_badge: &'a str,
     pub device_badge: &'a str,
     pub cloud_badge: &'a str,
@@ -831,11 +832,14 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     }
 
     if ctx.declares_a11y() {
+        let busy = content.a11y_busy;
         if !grid_children.is_empty() {
             let grid_id = gallery_grid_node_id();
             let grid_label = content.a11y_grid_label.to_owned();
             ctx.a11y_owned(None, grid_id, owner, move || {
-                container_node(Role::Grid, "gallery-grid", grid_label, ak_rect(spec.scroll_viewport), grid_children)
+                let mut node = container_node(Role::Grid, "gallery-grid", grid_label, ak_rect(spec.scroll_viewport), grid_children);
+                if busy { node.set_busy(); }
+                node
             });
             root_children.push(grid_id);
         }
@@ -846,7 +850,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             root_id,
             owner,
             move || {
-                container_node(Role::Region, "gallery-screen", root_label, ak_rect(spec.viewport), root_children)
+                let mut node = container_node(Role::Region, "gallery-screen", root_label, ak_rect(spec.viewport), root_children);
+                if busy { node.set_busy(); }
+                node
             },
         );
     }

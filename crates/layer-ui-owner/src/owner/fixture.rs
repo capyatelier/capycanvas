@@ -37,6 +37,7 @@ pub(super) struct DetachedWorkerPool {
     presents_launches: AtomicBool,
     disconnect_next_before_startup: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
+    startup_progress: Mutex<layer_render_wgpu::StartupProgress>,
     switch_intents: Mutex<Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>>>,
 }
 
@@ -51,6 +52,7 @@ impl DetachedWorkerPool {
             presents_launches: AtomicBool::new(false),
             disconnect_next_before_startup: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
+            startup_progress: Mutex::new(layer_render_wgpu::StartupProgress::COMPLETE),
             switch_intents: Mutex::new(Vec::new()),
         }
     }
@@ -91,6 +93,13 @@ impl DetachedWorkerPool {
         }
     }
 
+    pub(super) fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
+        *self.startup_progress.lock().unwrap() = progress;
+        for worker in self.workers.lock().unwrap().iter_mut() {
+            worker.report_startup(progress);
+        }
+    }
+
     pub(super) fn hold_newest_frame(&self) {
         self.hold_newest_frame.store(true, Ordering::Release);
         for worker in self.workers.lock().unwrap().iter_mut() {
@@ -114,7 +123,7 @@ impl DetachedWorkerPool {
         let (renderer, mut worker) = RenderWorker::detached(color, wake, waker);
         renderer.set_test_surface_extent([1280, 800]);
         worker.hold_contexts();
-        worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        worker.report_startup(*self.startup_progress.lock().unwrap());
         worker.show_drawing();
         if self.hold_presented.load(Ordering::Acquire) {
             worker.set_drawing_presented(false);
@@ -140,13 +149,14 @@ impl DetachedWorkerPool {
 
     pub(super) fn handle_commands(&self) {
         let held = self.hold_presented.load(Ordering::Acquire);
+        let startup = *self.startup_progress.lock().unwrap();
         let mut workers = self.workers.lock().unwrap();
         for worker in workers.iter_mut() {
             worker.handle_commands();
             worker.release_held(worker.held().len().saturating_sub(1));
             worker.release_contexts(Default::default());
             worker.hold_contexts();
-            worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            worker.report_startup(startup);
             worker.show_drawing();
             if held {
                 worker.set_drawing_presented(false);
@@ -652,6 +662,13 @@ impl OwnerFixture {
         self.worker.set_glass_ready(!held);
         if let Some(pool) = &self.detached_pool {
             pool.set_hold_glass(held);
+        }
+    }
+
+    pub(super) fn report_startup(&mut self, progress: layer_render_wgpu::StartupProgress) {
+        self.worker.report_startup(progress);
+        if let Some(pool) = &self.detached_pool {
+            pool.report_startup(progress);
         }
     }
 

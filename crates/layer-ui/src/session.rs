@@ -6825,7 +6825,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let fill_changed=self.advance_fill_gesture(now_ns)?;
         self.update_shader_idle();
-        let mut changed = stamp_changed | fill_changed | self.poll_brush_asset_hold(now_ns) | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
+        let mut changed = stamp_changed | fill_changed | self.poll_brush_asset_hold(now_ns) | self.poll_deferred_edits(true) | self.apply_loaded_paper() | self.take_bubble_changes()
             | self.advance_edge_contact(now_ns)?.regions;
         let pinch = self.advance_pinch(now_ns);
         if std::mem::take(&mut self.pressure_meter_changed) { changed |= regions::PRESSURE_CALIBRATION; }
@@ -6916,7 +6916,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let simplified = self.advance_simplify_paths();
         changed |= simplified;
         changed |= self.poll_region_tool()?;
-        changed |= self.poll_deferred_edits();
+        changed |= self.poll_deferred_edits(false);
         self.settle_straight_line_history();
         if std::mem::take(&mut self.operation.changed) {
             changed |= regions::BRUSH;

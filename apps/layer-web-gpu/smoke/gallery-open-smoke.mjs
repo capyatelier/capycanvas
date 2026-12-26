@@ -71,14 +71,18 @@ const departures = recorded => cdp.evaluate(`(async () => {
   const last = pixels.at(-1);
   return pixels.map(data => { let sum = 0; for (let i = 0; i < data.length; i += 4) sum += Math.abs(data[i] - last[i]) + Math.abs(data[i + 1] - last[i + 1]) + Math.abs(data[i + 2] - last[i + 2]); return sum / (data.length / 4 * 3); });
 })()`);
+const canvasSettled = `Boolean(document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]:not([aria-busy="true"])'))`;
+const gallerySettled = `!document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]') && Boolean(document.querySelector('.ctk-a11y [role="grid"]:not([aria-busy="true"])'))`;
+const settledFrames = () => cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
 const open = async name => {
   const tile = await until(control(/Still life/, 'gridcell'), 'the gallery shows Still life');
   await mouse({type: 'mouseMoved', x: tile[0], y: tile[1]});
   frames = [];
   await cdp.call('Page.startScreencast', {format: 'png', everyNthFrame: 1, maxWidth: 1400, maxHeight: 900});
-  await sleep(300);
+  await settledFrames();
   await press(tile);
-  await sleep(4500);
+  await until(canvasSettled, `${name}: canvas settles after opening`);
+  await settledFrames();
   await cdp.call('Page.stopScreencast');
   const recorded = frames;
   frames = null;
@@ -100,11 +104,10 @@ try {
   await loaded;
   await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
   await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  await until(control(/Still life/, 'gridcell'), 'a fresh gallery fills with the starter drawings');
-  await sleep(4000);
+  await until(`${gallerySettled} && Boolean(${control(/Still life/, 'gridcell')})`, 'a fresh gallery fills with the starter drawings');
   const cold = await open('cold open');
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
-  await sleep(3000);
+  await until(`${gallerySettled} && Boolean(${control(/Still life/, 'gridcell')})`, 'returning to the gallery settles');
   const warm = await open('warm open');
   assert.deepEqual(cdp.errors, []);
   console.log(`Gallery open smoke: Still life lands and dissolves into its canvas within ${Math.max(cold, warm).toFixed(1)} levels, cold and warm`);

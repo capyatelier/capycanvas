@@ -2191,6 +2191,7 @@ mod tests {
         let gpu = host.session.engine().backend().0.as_ref().unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut presenter = layer_render_wgpu::ViewportPresenter::for_surface(gpu, format, layer_render_wgpu::SdrSurfaceColor::Srgb).unwrap();
+        pollster::block_on(presenter.prepare(gpu)).unwrap();
         let target = gpu.device().create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 640, height: 480, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
         let navigators = scene::Navigators::new(scene::SlotUnits::Physical);

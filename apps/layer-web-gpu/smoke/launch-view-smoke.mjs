@@ -65,6 +65,9 @@ const paint = async ([x, y]) => {
 };
 const labels = `[...document.querySelectorAll('.ctk-a11y [aria-label]')].map(element => element.getAttribute('aria-label'))`;
 const canvasShown = `${labels}.includes('Drawing canvas')`;
+const launchRevealed = `!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [aria-label="Drawing workspace"]:not([aria-busy="true"])'))`;
+const canvasPaintReady = `Boolean(document.querySelector('.ctk-a11y [aria-label="Drawing canvas"]:not([aria-busy="true"])'))`;
+const gallerySettled = `!document.getElementById('launch') && Boolean(document.querySelector('.ctk-a11y [role="region"]:not([aria-busy="true"])'))`;
 const drawingName = `document.title.split(/ [—–-] /)[0].replace(/^[*•] ?/, '')`;
 const lastView = `(() => { const saved = localStorage.getItem('layer.preferences.v1'); return saved === null ? null : JSON.parse(saved).last_view?.screen ?? 'gallery'; })()`;
 const sampler = `(() => {
@@ -95,7 +98,7 @@ try {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  await until(gallerySettled, 'the gallery reveal settles');
   await cdp.settle();
   await press(newDrawing);
   await press(await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
@@ -103,7 +106,7 @@ try {
   await until(`${lastView} === 'canvas'`, 'the canvas is saved as the last view');
   const name = await until(drawingName, 'the new drawing has a name');
   await until(`${labels}.some(label => label.includes(${JSON.stringify(name)}))`, `the canvas names ${name}`);
-  await new Promise(resolve => setTimeout(resolve, 1000));
+  await until(canvasPaintReady, 'the new canvas is paint-ready');
   await paint([700, 300]);
   await until(`/^[*•]/.test(document.title)`, 'the stroke marks the drawing as changed');
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
@@ -119,25 +122,28 @@ try {
   const reloaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});
   await reloaded;
-  await until(`!document.getElementById('launch') && window.__launchFrames.some(frame => frame.gallery)`, 'the reload shows the gallery');
-  await new Promise(resolve => setTimeout(resolve, 3000));
+  await until(`${launchRevealed} && window.__launchFrames.some(frame => frame.gallery)`, 'the reload shows the gallery');
+  const immediateTile = await until(tile, `the gallery shows ${name} immediately after reveal`);
   const recorded = await cdp.evaluate('window.__launchFrames');
   const canvasFrames = recorded.filter(frame => frame.canvas).length;
   assert.equal(canvasFrames, 0, `reloading from the gallery showed the canvas in ${canvasFrames} of ${recorded.length} frames`);
   assert.ok(recorded.every(frame => frame.splash === 'gallery'), 'the splash takes the gallery colours from its first frame');
 
   await cdp.evaluate(`sessionStorage.setItem('launch-view-drawing', ${JSON.stringify(name)})`);
-  await press(await until(tile, `the gallery shows ${name}`));
-  await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens on the canvas`);
-  await new Promise(resolve => setTimeout(resolve, 1000));
+  await press(immediateTile);
+  await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens on the canvas from an immediate tap`);
+  await until(canvasPaintReady, `${name} is paint-ready after opening`);
   await paint([700, 450]);
-  await new Promise(resolve => setTimeout(resolve, 6000));
+  await until(`/^[*•]/.test(document.title)`, `${name} records the stroke`);
+  await until(`!/^[*•]/.test(document.title)`, `${name} autosaves before reload`);
 
   const restored = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});
   await restored;
-  await until(`!document.getElementById('launch') && window.__launchFrames.some(frame => frame.canvas && frame.named)`, `the reload shows ${name}`);
-  await new Promise(resolve => setTimeout(resolve, 3000));
+  await until(`${launchRevealed} && window.__launchFrames.some(frame => frame.canvas && frame.named)`, `the reload shows ${name}`);
+  await paint([700, 380]);
+  await until(`/^[*•]/.test(document.title)`, `a held first stroke immediately after the reveal marks ${name} as changed`);
+  await until(canvasPaintReady, `${name} completes paint readiness after the held first stroke`);
   const drawingFrames = await cdp.evaluate('window.__launchFrames');
   const named = drawingFrames.findIndex(frame => frame.canvas && frame.named);
   const after = drawingFrames.slice(named);
@@ -145,7 +151,7 @@ try {
   assert.equal(other, 0, `after reloading, ${name} gave way to another view in ${other} of ${after.length} frames`);
   assert.ok(drawingFrames.every(frame => frame.splash === 'canvas'), 'the splash keeps the canvas colours for a canvas launch');
   assert.deepEqual(cdp.errors, []);
-  console.log(`Launch view smoke: none of ${recorded.length} frames after reloading from the gallery showed the canvas; reloading from ${name} reopened it and kept it for all ${after.length} frames after it appeared`);
+  console.log(`Launch view smoke: none of ${recorded.length} frames after reloading from the gallery showed the canvas; immediate tap opened ${name}; reloading from ${name} reopened it, kept it for all ${after.length} frames, and replayed a held first stroke immediately after reveal`);
 } finally {
   await cdp.close();
   server.close();

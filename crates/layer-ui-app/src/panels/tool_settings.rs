@@ -6125,6 +6125,273 @@ mod tests {
         }
     }
 
+    #[test]
+    fn brush_loading_bar_waits_for_launch_fade_and_open_flight_and_resets_on_switches() {
+        let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::BRUSH_LOADING_MIN_SHOWN_NS);
+        let launch_fade = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;
+
+        for reduced in [false, true] {
+            let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+            rig.host.set_reduced_motion(reduced);
+            rig.s.renderer_mut().unready = true;
+            let _ = rig.publish(5_000_000);
+            let mut snap = (*rig.snap).clone();
+            Arc::make_mut(&mut snap.settings).reduced_motion = false;
+            snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.5 };
+            rig.host.update_snapshot(Arc::new(snap.clone()), 10_000_000);
+            let _ = rig.build(10_000_000);
+            assert_eq!(rig.host.next_timer_ns(), None, "reduced={reduced}: no timer under opaque cover");
+
+            snap.launch = layer_ui::LaunchView { visible: false, finished: true, revealing: true, frame: None, progress: 1.0 };
+            let reveal_t = 100_000_000;
+            rig.host.update_snapshot(Arc::new(snap.clone()), reveal_t);
+            if reduced {
+                assert_eq!(rig.host.next_timer_ns(), Some(reveal_t + show));
+            }
+            let _ = rig.build(reveal_t);
+            if reduced {
+                assert_eq!(rig.host.next_timer_ns(), Some(reveal_t + show));
+            } else {
+                assert_eq!(rig.host.next_timer_ns(), None, "delay waits for launch fade");
+                let _ = rig.build(reveal_t + launch_fade / 2);
+                assert_eq!(rig.host.next_timer_ns(), None);
+                let end = reveal_t + launch_fade;
+                let _ = rig.build(end);
+                assert_eq!(rig.host.next_timer_ns(), Some(end + show), "delay starts when launch fade ends");
+                assert!(rig.host.tick_timers(end + show).needs_rebuild);
+                let shown = rig.build(end + show);
+                assert_eq!(rig.loading_texts(&shown), 1);
+            }
+        }
+
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let base = rig.snap.clone();
+        let gallery_snap = |screen, flight| {
+            let mut s = (*base).clone();
+            s.launch = layer_ui::LaunchView::SETTLED;
+            s.glass_prepared = true;
+            s.brush_loading = Some(layer_ui::BrushLoadingView { progress: Some(0.5) });
+            s.gallery = Arc::new(layer_ui::gallery::GalleryView { screen, flight, ..(*s.gallery).clone() });
+            Arc::new(s)
+        };
+        let t0 = 50_000_000;
+        rig.host.update_snapshot(gallery_snap(layer_ui::gallery::ScreenMode::Gallery, None), t0);
+        let _ = rig.build(t0);
+        let open_flight = layer_ui::gallery::GalleryFlight {
+            serial: 1,
+            dispatch_seq: Some(1),
+            direction: layer_ui::gallery::GalleryFlightDirection::Open,
+            phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
+            target: layer_ui::gallery::GalleryFlightTarget::LiveCanvas,
+            instance: None,
+            presented: None,
+            whole: None,
+            capture_pending: false,
+            ready: false,
+            canvas_size: Some([800, 600]),
+            paper_color: None,
+        };
+        rig.host.update_snapshot(gallery_snap(layer_ui::gallery::ScreenMode::Canvas, Some(open_flight.clone())), t0 + 10_000_000);
+        let _ = rig.build(t0 + 10_000_000);
+        assert_eq!(rig.host.next_timer_ns(), None, "delay waits while opening flight is active");
+
+        let mut landed = open_flight;
+        landed.ready = true;
+        rig.host.update_snapshot(gallery_snap(layer_ui::gallery::ScreenMode::Canvas, Some(landed)), t0 + 50_000_000);
+        let mut t = t0 + 50_000_000;
+        for _ in 0..80 {
+            t += 16_000_000;
+            let _ = rig.build(t);
+            if rig.host.next_timer_ns().is_some() { break; }
+        }
+        let landed_due = rig.host.next_timer_ns().expect("timer starts once opening flight lands");
+        assert_eq!(landed_due, t + show);
+
+        let switch_at = t + 200_000_000;
+        let mut doc_switched = (*gallery_snap(layer_ui::gallery::ScreenMode::Canvas, None)).clone();
+        Arc::make_mut(&mut doc_switched.document).document_file.epoch += 1;
+        rig.host.update_snapshot(Arc::new(doc_switched.clone()), switch_at);
+        assert_eq!(rig.host.next_timer_ns(), Some(switch_at + show), "document change resets 400ms timer");
+
+        let ws_at = switch_at + 150_000_000;
+        let mut ws_switched = doc_switched.clone();
+        Arc::make_mut(&mut ws_switched.layout).workspace_id = Some("other-ws".into());
+        rig.host.update_snapshot(Arc::new(ws_switched.clone()), ws_at);
+        assert_eq!(rig.host.next_timer_ns(), Some(ws_at + show), "workspace change resets 400ms timer");
+
+        let brush_at = ws_at + 150_000_000;
+        let mut brush_switched = ws_switched.clone();
+        Arc::make_mut(&mut brush_switched.brush).brush.preset += 1;
+        rig.host.update_snapshot(Arc::new(brush_switched.clone()), brush_at);
+        assert_eq!(rig.host.next_timer_ns(), Some(brush_at + show), "brush change resets 400ms timer");
+
+        let shown_at = brush_at + show;
+        assert!(rig.host.tick_timers(shown_at).needs_rebuild);
+        let built = rig.build(shown_at);
+        assert_eq!(rig.loading_texts(&built), 1);
+        assert_eq!(rig.host.next_timer_ns(), Some(shown_at + min_shown));
+
+        let warm_at = shown_at + 100_000_000;
+        let mut warm_same_slot = brush_switched.clone();
+        Arc::make_mut(&mut warm_same_slot.document).document_file.epoch += 1;
+        warm_same_slot.brush_loading = None;
+        rig.host.update_snapshot(Arc::new(warm_same_slot), warm_at);
+        let _ = rig.build(warm_at);
+        assert!(a11y_bounds(&mut rig.host, "brush-loading-bar").is_none(), "warm switch clears old 500ms hold immediately");
+        assert_eq!(rig.host.next_timer_ns(), None);
+        let settled_warm = rig.build(warm_at + 300_000_000);
+        assert_eq!(rig.loading_texts(&settled_warm), 0, "warm switch shows no loading bar");
+
+        let cold2_at = warm_at + 350_000_000;
+        rig.host.update_snapshot(Arc::new(brush_switched.clone()), cold2_at);
+        assert!(rig.host.tick_timers(cold2_at + show).needs_rebuild);
+        let built = rig.build(cold2_at + show);
+        assert_eq!(rig.loading_texts(&built), 1);
+        let leave_at = cold2_at + show + 100_000_000;
+        rig.host.update_snapshot(gallery_snap(layer_ui::gallery::ScreenMode::Gallery, None), leave_at);
+        let built = rig.build(leave_at);
+        assert_eq!(rig.loading_texts(&built), 0, "leaving Canvas clears loading bar immediately");
+        assert_eq!(rig.host.next_timer_ns(), None);
+    }
+
+    #[test]
+    fn brush_loading_bar_shows_after_card_open_lands_while_drawing_is_not_yet_ready() {
+        let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
+        let min_shown = layer_ui::BRUSH_LOADING_MIN_SHOWN_NS;
+        let key = layer_ui::gallery::DrawingKey::new(7).unwrap();
+        let make_flight = |serial: u64, ready: bool| layer_ui::gallery::GalleryFlight {
+            serial,
+            dispatch_seq: Some(serial),
+            direction: layer_ui::gallery::GalleryFlightDirection::Open,
+            phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
+            target: layer_ui::gallery::GalleryFlightTarget::Card(key),
+            instance: Some(serial),
+            presented: None,
+            whole: None,
+            capture_pending: false,
+            ready,
+            canvas_size: Some([800, 600]),
+            paper_color: None,
+        };
+        for (label, platform, vp) in [
+            ("desktop", Platform::Gtk, [1400.0, 900.0]),
+            ("phone", Platform::Android, [412.0, 915.0]),
+        ] {
+            let mut rig = BarRig::new_for(platform, vp, true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+            let base = rig.snap.clone();
+            let snap_with = |screen, flight, loading, zoom: f32| {
+                let mut s = (*base).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                s.glass_prepared = true;
+                s.brush_loading = loading;
+                Arc::make_mut(&mut s.camera).zoom = zoom;
+                s.gallery = Arc::new(layer_ui::gallery::GalleryView { screen, flight, ..(*s.gallery).clone() });
+                Arc::new(s)
+            };
+            let t0 = 50_000_000u64;
+            rig.host.update_snapshot(snap_with(layer_ui::gallery::ScreenMode::Gallery, None, None, 1.0), t0);
+            let _ = rig.build(t0);
+
+            let t_open = t0 + 16_000_000;
+            rig.host.update_snapshot(
+                snap_with(
+                    layer_ui::gallery::ScreenMode::Canvas,
+                    Some(make_flight(1, false)),
+                    Some(layer_ui::BrushLoadingView { progress: Some(0.25) }),
+                    1.0,
+                ),
+                t_open,
+            );
+            let flying = rig.build(t_open);
+            assert_eq!(rig.loading_texts(&flying), 0, "{label}: no loading bar while card flies");
+            assert_eq!(rig.host.next_timer_ns(), None, "{label}: delay waits while card flies");
+
+            let mut t = t_open;
+            let mut landed_due = None;
+            for _ in 0..80 {
+                t += 16_000_000;
+                let _ = rig.build(t);
+                if let Some(due) = rig.host.next_timer_ns() {
+                    landed_due = Some(due);
+                    break;
+                }
+            }
+            let landed_due = landed_due.unwrap_or_else(|| panic!("{label}: delay must start once card lands even while flight.ready is false"));
+            assert_eq!(landed_due, t + show, "{label}: delay starts on the landing frame");
+            assert!(rig.host.screen_switch().is_animating(), "{label}: open switch is still waiting for drawing ready");
+
+            let retarget_t = t + 100_000_000;
+            rig.host.update_snapshot(
+                snap_with(
+                    layer_ui::gallery::ScreenMode::Canvas,
+                    Some(make_flight(1, false)),
+                    Some(layer_ui::BrushLoadingView { progress: Some(0.5) }),
+                    1.05,
+                ),
+                retarget_t,
+            );
+            let _ = rig.build(retarget_t);
+            assert_eq!(rig.host.next_timer_ns(), Some(landed_due), "{label}: canvas retarget must not reset pending loading timer");
+
+            assert!(rig.host.tick_timers(landed_due).needs_rebuild, "{label}: timer shows loading bar at +400ms");
+            let shown = rig.build(landed_due);
+            assert_eq!(rig.loading_texts(&shown), 1, "{label}: loading bar renders while drawing is not ready");
+            assert!(a11y_bounds(&mut rig.host, "brush-loading-bar").is_some(), "{label}: loading bar a11y visible while drawing is not ready");
+
+            let retarget_shown = landed_due + 100_000_000;
+            rig.host.update_snapshot(
+                snap_with(
+                    layer_ui::gallery::ScreenMode::Canvas,
+                    Some(make_flight(1, false)),
+                    Some(layer_ui::BrushLoadingView { progress: None }),
+                    1.1,
+                ),
+                retarget_shown,
+            );
+            let still_shown = rig.build(retarget_shown);
+            assert_eq!(rig.loading_texts(&still_shown), 1, "{label}: loading bar stays visible across retarget and indeterminate stage");
+
+            let ready_t = landed_due + min_shown + 50_000_000;
+            let _ = rig.host.tick_timers(landed_due + min_shown);
+            rig.host.update_snapshot(
+                snap_with(layer_ui::gallery::ScreenMode::Canvas, Some(make_flight(1, true)), None, 1.1),
+                ready_t,
+            );
+            let _ = rig.build(ready_t);
+            assert!(a11y_bounds(&mut rig.host, "brush-loading-bar").is_none(), "{label}: loading bar a11y clears once ready");
+            let cleared = rig.build(ready_t + 300_000_000);
+            assert_eq!(rig.loading_texts(&cleared), 0, "{label}: loading bar clears once ready after morph");
+
+            let t_back = ready_t + 400_000_000;
+            rig.host.update_snapshot(snap_with(layer_ui::gallery::ScreenMode::Gallery, None, None, 1.0), t_back);
+            let _ = rig.build(t_back);
+            let t_fast = t_back + 16_000_000;
+            rig.host.update_snapshot(
+                snap_with(
+                    layer_ui::gallery::ScreenMode::Canvas,
+                    Some(make_flight(2, false)),
+                    Some(layer_ui::BrushLoadingView { progress: None }),
+                    1.0,
+                ),
+                t_fast,
+            );
+            let mut tf = t_fast;
+            for _ in 0..80 {
+                tf += 16_000_000;
+                let _ = rig.build(tf);
+                if rig.host.next_timer_ns().is_some() { break; }
+            }
+            let fast_ready = tf + show / 2;
+            rig.host.update_snapshot(
+                snap_with(layer_ui::gallery::ScreenMode::Canvas, Some(make_flight(2, true)), None, 1.0),
+                fast_ready,
+            );
+            let no_flash = rig.build(fast_ready);
+            assert_eq!(rig.loading_texts(&no_flash), 0, "{label}: fast open never flashes loading bar");
+            assert_eq!(rig.host.next_timer_ns(), None, "{label}: fast open cancels pending timer");
+        }
+    }
+
     fn same_rect(a: Rect, b: Rect) -> bool {
         [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height].iter().all(|d| d.abs() < 0.5)
     }

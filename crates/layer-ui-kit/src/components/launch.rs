@@ -63,10 +63,10 @@ pub struct LaunchFrame {
 }
 
 impl LaunchTimeline {
-    pub fn sync(&mut self, view: LaunchView, now_ns: u64) {
+    pub fn sync(&mut self, view: LaunchView, now_ns: u64, reduced: bool) {
         if view.visible {
             (self.reveal_ns, self.done) = (None, false);
-        } else if !view.finished || !view.revealing {
+        } else if !view.finished || !view.revealing || reduced {
             self.done = true;
         } else if !self.done {
             self.reveal_ns.get_or_insert(now_ns);

@@ -116,21 +116,26 @@ pub struct SceneComposition {
 
 impl NativeHost {
     pub fn prepare_canvas_presentation(&mut self, presenter: &ViewportPresenter) -> bool {
-        let ready=self.session.engine().backend().0.as_ref().is_some_and(|gpu|presenter.pipelines_ready(gpu));
+        let ready = self.session.engine().backend().0.as_ref().is_some_and(|gpu| presenter.pipelines_ready(gpu));
         if self.chrome_ready != ready {
             self.chrome_ready = ready;
             self.invalidate_snapshot();
         }
-        self.dirty|=!ready || self.session.engine().backend().0.as_ref()
-            .is_some_and(|gpu|!presenter.prepare_color_picker(gpu));
+        self.dirty |= !ready || self.session.engine().backend().0.as_ref()
+            .is_some_and(|gpu| !presenter.prepare_color_picker(gpu));
         ready
     }
     pub fn poll_canvas_presentation(&mut self, presenter: &mut ViewportPresenter) -> Result<(), String> {
         if self.session.rendering_suspended() { return Ok(()); }
+        let uses_glass = self.session.uses_glass();
         let Some(renderer)=self.session.renderer_mut().0.as_mut() else { return Ok(()); };
+        presenter.set_uses_glass(renderer, uses_glass);
         renderer.poll_startup().map_err(|e|e.to_string())?;
         presenter.prepare_paper_lighting(renderer);
         let progress=renderer.poll_startup().map_err(|e|e.to_string())?;
+        if let Some(error) = presenter.required_error(renderer) {
+            return Err(error);
+        }
         self.dirty|=presenter.prepare_paper_lighting(renderer)!=presenter.paper_lighting_drawn();
         if self.startup!=progress {
             self.startup=progress;

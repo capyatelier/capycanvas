@@ -1668,11 +1668,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn brush_loading(&self) -> Option<BrushLoadingView> {
-        if self.paint_ready()
+        self.brush_loading_when(true)
+    }
+
+    pub fn brush_loading_when(&self, canvas_ready: bool) -> Option<BrushLoadingView> {
+        let paint_ready = self.paint_ready();
+        if (paint_ready && canvas_ready)
             || self.brush_unavailable()
             || self.rendering_suspended
             || self.workspace_read_only()
-            || self.drawing_switch_pending
             || self.state.layer_tools.tool != LayerCanvasTool::Paint
             || self.state.workspace.zen_mode
             || self.state.phone.hidden
@@ -1691,7 +1695,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return None;
         }
         let assets_pending = self.brush_assets_pending(self.paints_second_tip(self.selected_stroke_tool()));
-        let progress = (!assets_pending)
+        let progress = (!paint_ready && !assets_pending)
             .then(|| {
                 let engine = &self.engine;
                 engine.backend().brush_loading_progress(

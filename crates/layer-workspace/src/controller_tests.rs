@@ -301,6 +301,12 @@ fn discovering_interrupted_changes_publishes_the_recover_status_in_the_same_poll
     assert_eq!(status.actions.len(), 1);
     assert!(matches!(status.actions[0].action, ManagerAction::RecoverInterrupted));
     assert!(status.actions[0].primary);
+    assert!(!f.controller.view.needs_attention());
+    f.host.session.set_host_attention(false);
+    assert!(f.host.session.launch_state(Default::default()).visible, "passive recovery offer must not bypass launch cover");
+    f.input(serde_json::json!({"type":"form","action":{"type":"recover_interrupted"}}));
+    assert!(f.controller.view.needs_attention());
+    assert!(!f.host.session.launch_state(Default::default()).visible, "modal recovery prompt interrupts launch cover");
 }
 
 fn delete_selected_item_without_reloading(f: &mut Fixture, id: String, page: ManagerPage) {

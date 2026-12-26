@@ -324,16 +324,39 @@ fn hidden_overview_and_picker_stay_optional() {
     pollster::block_on(r.compilation.prepare_all(backdrop.pipelines())).unwrap();
     let quarter = backdrop.quarter_pipelines().map(Clone::clone);
     assert!(quarter.iter().all(|p| !p.ready()));
-    assert!(presenter.pipelines_ready(&r), "quarter glass variants must not hold ordinary glass readiness");
-    assert!(quarter.iter().all(|p| crate::compile::tests::requested(&r.compilation, p, crate::startup::ORDERED)),
-        "quarter glass variants join ordered warm-up so first menus do not wait for idle");
+    assert!(!presenter.pipelines_ready(&r), "glass theme requires quarter glass pipelines");
+    assert!(quarter.iter().all(|p| crate::compile::tests::requested(&r.compilation, p, crate::startup::DOCUMENT)));
+    presenter.set_uses_glass(&r, false);
+    r.compilation.advance();
+    assert!(presenter.pipelines_ready(&r), "opaque theme reveals with quarters withheld once base glass is ready");
+    assert!(presenter.prepare_chrome(&r));
+    assert!(quarter.iter().all(|p| crate::compile::tests::requested(&r.compilation, p, crate::startup::ORDERED)
+        && !crate::compile::tests::requested(&r.compilation, p, crate::startup::DOCUMENT)));
+    presenter.set_uses_glass(&r, true);
+    assert!(!presenter.pipelines_ready(&r));
+    assert!(quarter.iter().all(|p| crate::compile::tests::requested(&r.compilation, p, crate::startup::DOCUMENT)));
     r.shader_idle(false, false);
     drop(batch);
-    crate::test_support::wait_until("quarter glass variants warm immediately after startup without waiting for idle", || {
+    crate::test_support::wait_until("quarter glass variants compile when required", || {
         if quarter.iter().all(crate::Deferred::ready) { return Ok(()); }
         r.compilation.check().unwrap();
         Err(())
     });
+    assert!(presenter.pipelines_ready(&r) && presenter.glass_ready());
+}
+
+#[test]
+fn failed_required_glass_or_display_recipe_reports_required_error() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
+    assert!(presenter.required_error(&r).is_none());
+    let broken = crate::Deferred::pipeline(|_| -> crate::Compilation<wgpu::RenderPipeline> { panic!("required recipe failed") });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.compilation.blocking(|| { broken.compile(); });
+    }));
+    assert!(broken.error().is_some());
+    presenter.surround_pipeline = broken;
+    assert!(presenter.required_error(&r).is_some_and(|e| e.contains("required recipe failed")));
 }
 
 #[test]

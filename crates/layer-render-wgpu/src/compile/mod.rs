@@ -32,6 +32,7 @@ pub enum CompileFrameWake {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Class {
     Required,
+    StartupBrush,
     Validation,
     Ordered,
     Visible,
@@ -167,22 +168,38 @@ impl Scope {
         recipes: impl IntoIterator<Item = &'a Deferred<T>>,
         class: Class,
     ) -> bool {
+        self.require_with_generation(recipes, class, None)
+    }
+    pub fn require_generation<'a, T: Resource>(
+        &self,
+        recipes: impl IntoIterator<Item = &'a Deferred<T>>,
+        class: Class,
+        generation: u64,
+    ) -> bool {
+        self.require_with_generation(recipes, class, Some(generation))
+    }
+    fn require_with_generation<'a, T: Resource>(
+        &self,
+        recipes: impl IntoIterator<Item = &'a Deferred<T>>,
+        class: Class,
+        generation: Option<u64>,
+    ) -> bool {
         recipes.into_iter().fold(true, |ready, recipe| {
             if recipe.ready() {
                 return ready;
             }
-            self.request(recipe, class, None);
+            self.request(recipe, class, generation, true);
             false
         })
     }
     pub fn warm<T: Resource>(&self, recipe: &Deferred<T>, class: Class, generation: u64) {
         if !recipe.ready() {
-            self.request(recipe, class, Some(generation));
+            self.request(recipe, class, Some(generation), false);
         }
     }
-    fn request<T: Resource>(&self, recipe: &Deferred<T>, class: Class, generation: Option<u64>) {
+    fn request<T: Resource>(&self, recipe: &Deferred<T>, class: Class, generation: Option<u64>, wait: bool) {
         let changed=self.with_queue(|q| {
-            let demand=Demand {owner:self.0.id,generation,class};
+            let demand=Demand {owner:self.0.id,generation,class,wait};
             q.live(&demand) && recipe.error().is_none()
                 && q.submit(Key::Recipe(recipe.identity()),demand,recipe.is_independent(),||platform::pipeline(recipe.clone()))
         });
@@ -209,6 +226,7 @@ impl Scope {
                     owner: self.0.id,
                     generation: None,
                     class,
+                    wait: true,
                 },
                 false,
                 || work,
@@ -224,6 +242,9 @@ impl Scope {
     }
     pub fn pending(&self) -> usize {
         self.with_queue(|q| q.pending(self.0.id))
+    }
+    pub fn pending_class(&self, class: Class) -> usize {
+        self.with_queue(|q| q.pending_class(self.0.id, class))
     }
     pub fn finished(&self) -> u64 {
         self.with_queue(|q| q.finished)
@@ -335,13 +356,21 @@ impl Needs {
         self.render.iter().all(Deferred::ready) && self.compute.iter().all(Deferred::ready)
     }
     pub fn failed(&self) -> bool {
-        self.render.iter().any(|recipe| recipe.error().is_some()) || self.compute.iter().any(|recipe| recipe.error().is_some())
+        self.error().is_some()
+    }
+    pub fn error(&self) -> Option<String> {
+        self.render.iter().find_map(|recipe| recipe.error().map(str::to_owned))
+            .or_else(|| self.compute.iter().find_map(|recipe| recipe.error().map(str::to_owned)))
     }
     pub fn covers(&self, style: &layer_render::DabStyle) -> bool {
         self.styles.contains(style) && self.ready()
     }
     pub fn require(&self, scope: &Scope, class: Class) -> bool {
         scope.require(&self.render, class) & scope.require(&self.compute, class)
+    }
+    pub fn require_generation(&self, scope: &Scope, class: Class, generation: u64) -> bool {
+        scope.require_generation(&self.render, class, generation)
+            & scope.require_generation(&self.compute, class, generation)
     }
     pub fn warm(&self, scope: &Scope, class: Class, generation: u64) {
         for recipe in &self.render { scope.warm(recipe, class, generation); }
@@ -411,6 +440,7 @@ struct Demand {
     owner: u64,
     generation: Option<u64>,
     class: Class,
+    wait: bool,
 }
 struct Entry<W> {
     work: Option<W>,
@@ -545,7 +575,10 @@ impl<W> Queue<W> {
             }
         });
         if !entry.demands.iter().any(|d| {
-            d.owner == demand.owner && d.generation == demand.generation && d.class == demand.class
+            d.owner == demand.owner
+                && d.generation == demand.generation
+                && d.class == demand.class
+                && d.wait == demand.wait
         }) {
             entry.demands.push(demand);
             changed = true;
@@ -692,7 +725,7 @@ impl<W> Queue<W> {
                 continue;
             }
             let failed = !matches!(key, Key::Recipe(_)) && error.clone().is_some_and(|error| self.failure_wakes(&demand, error));
-            if (demand.generation.is_none() || failed)
+            if (demand.wait || failed)
                 && let Some(wake) = self.owners.get(&demand.owner).and_then(|owner| owner.wake.clone())
             {
                 wakes.push((demand.owner, wake));
@@ -707,19 +740,27 @@ impl<W> Queue<W> {
                 (e.work.is_some() || e.running)
                     && e.demands
                         .iter()
-                        .any(|d| {
-                            d.owner == owner
-                                && d.generation.is_none()
-                                && d.class.required()
-                                && self.live(d)
-                        })
+                        .any(|d| d.owner == owner && d.wait && d.class.required() && self.live(d))
+            })
+            .count()
+    }
+    fn pending_class(&self, owner: u64, class: Class) -> usize {
+        self.entries
+            .values()
+            .filter(|e| {
+                (e.work.is_some() || e.running)
+                    && e.demands
+                        .iter()
+                        .any(|d| d.owner == owner && d.wait && d.class == class && self.live(d))
             })
             .count()
     }
     fn outstanding(&self, owner: u64) -> bool {
         self.entries.values().any(|e| {
             (e.work.is_some() || e.running)
-                && e.demands.iter().any(|d| d.owner == owner && d.generation.is_none() && self.live(d))
+                && e.demands.iter().any(|d| {
+                    d.owner == owner && d.wait && self.live(d)
+                })
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -927,7 +968,7 @@ pub mod web_pacer {
         }
 
         pub fn declare_required(&mut self, recipe: usize, now: Instant) {
-            let demand = Demand { owner: self.owner, generation: None, class: Class::Required };
+            let demand = Demand { owner: self.owner, generation: None, class: Class::Required, wait: true };
             if self.queue.submit(Key::Recipe(recipe), demand, true, || ()) {
                 self.wake_if_needed(now);
             }
@@ -935,7 +976,7 @@ pub mod web_pacer {
 
         pub fn declare_optional(&mut self, recipe: usize, now: Instant) {
             let generation = self.queue.owners[&self.owner].generation;
-            let demand = Demand { owner: self.owner, generation: Some(generation), class: Class::Visible };
+            let demand = Demand { owner: self.owner, generation: Some(generation), class: Class::Visible, wait: false };
             if self.queue.submit(Key::Recipe(recipe), demand, true, || ()) {
                 self.wake_if_needed(now);
             }

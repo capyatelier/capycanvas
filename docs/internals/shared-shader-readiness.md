@@ -18,13 +18,19 @@ failures on pipelines requested by a later transform frame.
 
 ## Order
 
-Android declares its viewport and configured chrome during renderer installation,
-before startup admits the selected brush. Startup declares the selected brush's stroke
-kernels, helpers and document work; brush readiness and the launch cover wait for
-those only. The physical eraser's own kernels, such as a Watercolor eraser's stamp
-resolve, compile next at Visible priority, and an eraser contact that arrives first
-waits for them like any other uncovered style. Required
-recipes share declaration order. Native document dependencies include the display
+Every host declares startup dependencies in one batch and generation advance:
+full presenter glass (base plus quarters for glass themes; base Required with
+quarters warmed at Ordered for opaque or high-contrast themes), then the drawing display set (scene,
+display effects, paper lighting and the current lit/unlit viewport pipeline),
+then edit commit pipelines (`current`: native writeback, live transform and
+retouch), and finally the selected brush's stroke kernels, helpers, masks and
+brush papers in a generation-scoped startup-brush class behind Required and
+ahead of Validation. A later Required demand (HDR or presenter replacement,
+open transform, paper lighting or document switch) preempts queued brush work,
+and a brush switch drops unstarted demands from the older generation. The
+physical eraser's own kernels compile at Visible priority and deferred
+watercolor kernels at Ordered priority. The launch cover waits for the drawing
+and glass, not the brush. Native document dependencies include the display
 hierarchy's reduction kernels. Transform, warp, region tools and other brushes
 prepare on first use. Unused filter programs retain recipes. Shared pipeline
 recipes deduplicate work and prepared handles survive tool changes; a first

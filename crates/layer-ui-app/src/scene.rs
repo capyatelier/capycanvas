@@ -1077,9 +1077,9 @@ pub(crate) fn update_snapshot(
     if let Some(closing) = state.closing_document.as_mut() {
         next = closing.overlay_live(next);
     }
-    state.launch.sync(next.launch, now_ns);
     state.platform = next.settings.platform;
     let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
+    state.launch.sync(next.launch, now_ns, reduced_motion);
     state.shell.set_reduced_motion(reduced_motion);
     components.set_reduced_motion(reduced_motion);
     let snap_changed = state.snapshot.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &next));
@@ -1406,9 +1406,11 @@ pub(crate) fn build_scene_inner(
         state.screen_switch.retarget(tile_rect, bounds.hero_rect(has_presented), now_ns, motion_tokens);
     }
     let glass_prepared = !theme.uses_glass() || snapshot.as_deref().is_some_and(|s| s.glass_prepared);
+    let switch_was_animating = state.screen_switch.is_animating();
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
     if !switch_sample.active {
         state.settle_gallery_flight();
+        motion_settled |= switch_was_animating;
     }
     if !switch_sample.active && let Some(closing) = state.closing_document.take() {
         state.snapshot = Some(closing.latest);
@@ -1517,9 +1519,14 @@ pub(crate) fn build_scene_inner(
     let gallery_sidebar_width = state.gallery_sidebar_resize.as_ref().map_or(saved_sidebar_width, crate::gallery::SidebarResize::width);
     state.gallery_sidebar_width = gallery_sidebar_width;
     let zen_effect = assembly.effects.push(Some(canvas_chrome_effect), zen_opacity);
+    let launch_was_covering = state.launch.covers();
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
+    motion_settled |= launch_was_covering && !state.launch.covers();
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
     let launch = launch.map(|frame| (launch_effect, frame));
+    if let Some(snap) = snapshot.as_deref() {
+        crate::host::sync_brush_loading_notice_in(state, components, snap, false, now_ns);
+    }
     damage.begin_frame();
 
     if state.popups.open_menu_key().is_some() && state.layout.theme.as_ref() != Some(&theme) {
@@ -1671,7 +1678,7 @@ pub(crate) fn build_scene_inner(
     });
     let brush_loading_bar = snapshot
         .as_deref()
-        .filter(|snap| !snap.launch.visible && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas)
+        .filter(|snap| crate::host::canvas_uncovered(state, snap, now_ns))
         .zip(state.brush_loading_notice.shown())
         .zip(resolved_owned.as_deref())
         .map(|((snap, loading), resolved)| {

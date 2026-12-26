@@ -408,6 +408,7 @@ impl WgpuRasterizer {
     fn term_counts(&self, decodes: bool, term: &'static str) -> bool { decodes || !matches!(term, "held decode results" | "decodes") }
     fn record(&self, outlook: &mut Outlook, term: &'static str, state: Outstanding) {
         match state {
+            Outstanding::Runnable if term == "startup" => outlook.worker = true,
             Outstanding::Runnable if matches!(term, "settling" | "stamp display") => outlook.local = true,
             Outstanding::Runnable => outlook.frame = true,
             Outstanding::Blocked(input) if !self.wakes(input) => outlook.local = true,
@@ -429,12 +430,16 @@ impl WgpuRasterizer {
         outlook
     }
     fn outlook_with(&self, decodes: bool, worker: bool, stamp: Stamp) -> Outlook {
-        let worker = worker && (self.region_step_runnable() || self.completion_edge());
+        let extra_worker = worker && (self.region_step_runnable() || self.completion_edge());
         let mut outlook = self.terms_outlook(decodes, stamp);
-        if !worker && !outlook.host() && self.scene_tiers.display.settle() { outlook = self.terms_outlook(decodes, stamp); }
+        let mut worker_ready = worker && (outlook.worker || extra_worker);
+        if !worker_ready && !outlook.host() && self.scene_tiers.display.settle() {
+            outlook = self.terms_outlook(decodes, stamp);
+            worker_ready = worker && (outlook.worker || extra_worker);
+        }
         #[cfg(debug_assertions)]
-        if !worker && !outlook.host() { self.assert_blocked_inputs_outstanding(); }
-        Outlook { worker, ..outlook }
+        if !worker_ready && !outlook.host() { self.assert_blocked_inputs_outstanding(); }
+        Outlook { worker: worker_ready, ..outlook }
     }
     pub fn outlook(&self, stamp: Stamp) -> Outlook { self.outlook_with(false, true, stamp) }
     pub fn host_demand(outlook: Outlook, stamp: Stamp) -> FrameDemand {

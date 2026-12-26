@@ -251,11 +251,11 @@ impl Default for CanvasGpuOpening {
 }
 
 type OverlayPipelineCache = (wgpu::Device, Vec<((wgpu::TextureFormat, SurfaceColorSpace, u32), TexelPipeline)>);
-#[derive(Default)]
 pub struct ComposedChrome {
     composing: AtomicBool,
     canvas_idle: AtomicBool,
     canvas_hidden: AtomicBool,
+    uses_glass: AtomicBool,
     slots: Arc<Mutex<ChromeSlots>>,
     present: Mutex<Option<Present>>,
     pending_configure: Mutex<Option<ChromeConfigure>>,
@@ -264,6 +264,18 @@ pub struct ComposedChrome {
     next_feedback: AtomicU64,
     canvas_gpu: Mutex<CanvasGpuOpening>,
     overlay_pipelines: Mutex<Option<OverlayPipelineCache>>,
+}
+
+impl Default for ComposedChrome {
+    fn default() -> Self {
+        Self {
+            composing: Default::default(), canvas_idle: Default::default(), canvas_hidden: Default::default(),
+            uses_glass: AtomicBool::new(true), slots: Default::default(), present: Default::default(),
+            pending_configure: Default::default(), configure_committer: Default::default(),
+            feedback_requester: Default::default(), next_feedback: Default::default(),
+            canvas_gpu: Default::default(), overlay_pipelines: Default::default(),
+        }
+    }
 }
 
 impl ComposedChrome {
@@ -381,6 +393,8 @@ impl ComposedChrome {
     pub fn canvas_idle(&self) -> bool { self.canvas_idle.load(Ordering::Acquire) }
     pub fn set_canvas_hidden(&self, hidden: bool) { self.canvas_hidden.store(hidden, Ordering::Release); }
     pub fn canvas_hidden(&self) -> bool { self.canvas_hidden.load(Ordering::Acquire) }
+    pub fn set_uses_glass(&self, uses_glass: bool) { self.uses_glass.store(uses_glass, Ordering::Release); }
+    pub fn uses_glass(&self) -> bool { self.uses_glass.load(Ordering::Acquire) }
     pub fn wake_ui(&self) { if let Some(wake) = self.slots.lock().unwrap().ui_wake.clone() { wake(); } }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
     pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }

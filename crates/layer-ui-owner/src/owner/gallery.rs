@@ -998,6 +998,14 @@ impl OwnerGallery {
         self.is_enabled() && self.launch_pending() && self.state.screen == ScreenMode::Canvas
     }
 
+    pub(super) fn awaiting_open_reveal(&self) -> bool {
+        self.flight.as_ref().is_some_and(|flight| {
+            flight.direction == GalleryFlightDirection::Open
+                && flight.phase == GalleryFlightPhase::Adopted
+                && !flight.ready
+        })
+    }
+
     pub(super) fn settle_launch(&mut self) {
         self.launch = Launch::Decided;
     }
@@ -12268,6 +12276,115 @@ mod tests {
     }
 
     #[test]
+    fn launch_gate_reveals_with_brush_withheld_waits_for_quarters_and_drains_idle_gallery_replies() {
+        let (dir, roots) = temp_roots("launch-brush-vs-quarters");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            400,
+            300,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
+        pollster::block_on(backend.write_package(
+            &target,
+            None,
+            "Browser",
+            Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
+        )).unwrap();
+
+        let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let canvas_only = layer_render_wgpu::StartupProgress {
+            canvas_ready: true,
+            brush_ready: false,
+            brush_unavailable: false,
+            complete: false,
+            shaders: 1.0,
+            brush_done: 0,
+            brush_total: 4,
+        };
+        owner.worker.report_startup(canvas_only);
+        owner.worker.show_drawing();
+        owner.worker.set_glass_ready(false);
+        owner.settle(8);
+        assert!(!owner.worker.complete_launch_frame(), "glass theme must wait for quarter glass");
+        assert!(!owner.runtime().snapshot.launch.finished);
+
+        owner.worker.set_glass_ready(true);
+        owner.deliver();
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame(), "cover lifts once glass and canvas are ready even with brush withheld");
+        owner.settle(8);
+        assert!(owner.runtime().snapshot.launch.finished);
+        assert!(owner.runtime().is_canvas_idle());
+        assert!(!owner.session().engine().backend().startup.brush_ready);
+
+        let frames_before = owner.session().engine().metrics().frames;
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.turn();
+        assert!(owner.session().engine().backend().startup.brush_ready, "idle Gallery drains live worker replies on wake without polling");
+        assert_eq!(owner.session().engine().metrics().frames, frames_before, "idle Gallery must not tick canvas frames on worker reply");
+        assert_eq!(owner.frame_demand(), ctk_runtime::model::Demand::Wait);
+
+        owner.app_mut().rt.session.set_workspace_access(layer_ui::WorkspaceAccess::Loading);
+        assert!(!owner.runtime().query().paint_ready, "query paint_ready requires a writable workspace");
+        owner.app_mut().rt.session.set_workspace_access(layer_ui::WorkspaceAccess::Writable);
+        assert!(owner.runtime().query().paint_ready);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opaque_theme_reveals_with_quarters_and_brush_withheld_and_invalidates_replaced_presenter() {
+        let mut owner = OwnerFixture::new([800, 600]);
+        owner.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::Transparency,
+                value: layer_ui::PreferenceValue::Choice(0),
+            },
+        });
+        owner.settle(8);
+        assert!(!owner.session().uses_glass());
+
+        let canvas_only = layer_render_wgpu::StartupProgress {
+            canvas_ready: true,
+            brush_ready: false,
+            complete: false,
+            shaders: 1.0,
+            ..Default::default()
+        };
+        owner.worker.report_startup(canvas_only);
+        owner.worker.show_drawing();
+        owner.worker.set_glass_ready(false);
+        owner.deliver();
+        owner.turn();
+        let before_replace = owner.runtime().session.launch_state(owner.runtime().launch_readiness()).frame;
+        assert!(before_replace.is_some(), "opaque theme reveals with quarters and brush both withheld");
+
+        owner.worker.replace_presenter();
+        let after_replace = owner.runtime().session.launch_state(owner.runtime().launch_readiness()).frame;
+        assert!(after_replace.is_some() && after_replace != before_replace, "true-to-true presenter replacement invalidates pending launch ticket");
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(8);
+        assert!(!owner.runtime().snapshot.launch.finished, "stale pre-replacement launch ticket must be rejected");
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(8);
+        assert!(owner.runtime().snapshot.launch.finished);
+    }
+
+    #[test]
     fn canvas_ready_waits_until_the_whole_drawing_is_presented() {
         let (dir, roots) = temp_roots("canvas-ready-presented");
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
@@ -12365,6 +12482,105 @@ mod tests {
             owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready),
             "open flight must become ready once every visible tile is presented"
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_open_publishes_toolbar_actions_and_brush_loading_while_first_frame_is_held() {
+        let (dir, roots) = temp_roots("gallery-open-held-first-frame");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        write_capy(&primary.join("Slow.capy"), [400, 300], true);
+
+        let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && owner.runtime().gallery.state.drawings.iter().any(|d| d.name == "Slow")
+        }));
+        reveal_launch(&mut owner);
+        owner.settle(16);
+        let target = owner_drawing_ref(&owner, "Slow");
+        let _ = owner.ui_messages();
+
+        owner.set_hold_presented(true);
+        owner.set_hold_whole(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.runtime().awaiting_document_frame.is_some()
+        }));
+        owner.settle(8);
+        let _ = owner.ui_messages();
+
+        assert_eq!(
+            owner.runtime().snapshot.brush_loading,
+            Some(layer_ui::BrushLoadingView { progress: None }),
+            "opened drawing whose first frame is still pending must keep brush_loading active until ink can appear"
+        );
+
+        owner.report_startup(layer_render_wgpu::StartupProgress {
+            canvas_ready: true,
+            brush_ready: false,
+            complete: false,
+            brush_done: 2,
+            brush_total: 6,
+            ..layer_render_wgpu::StartupProgress::COMPLETE
+        });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) })
+            }),
+            "brush loading progress must publish while first frame is pending, got {:?}",
+            owner.runtime().snapshot.brush_loading
+        );
+        let published_progress = owner.ui_messages().into_iter().any(|msg| match msg {
+            UiMsg::Snapshot(snap) => snap.brush_loading == Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) }),
+            _ => false,
+        });
+        assert!(published_progress, "brush loading progress snapshot must reach the UI while awaiting_document_frame");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::EditBrush });
+        assert!(
+            settle_until(&mut owner, |owner| owner.runtime().snapshot.brush_settings.is_some()),
+            "toolbar action must publish immediately while first frame is pending"
+        );
+        assert!(owner.runtime().awaiting_document_frame.is_some());
+        let published_editor = owner.ui_messages().into_iter().any(|msg| match msg {
+            UiMsg::Snapshot(snap) => snap.brush_settings.is_some(),
+            _ => false,
+        });
+        assert!(published_editor, "toolbar action snapshot must reach the UI without waiting for first frame");
+
+        owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().snapshot.brush_loading == Some(layer_ui::BrushLoadingView { progress: None })
+            }),
+            "brush_loading stays active after brush_ready while first frame is still held, got {:?}",
+            owner.runtime().snapshot.brush_loading
+        );
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none()));
+        assert!(owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.ready));
+        assert_eq!(
+            owner.runtime().snapshot.brush_loading,
+            Some(layer_ui::BrushLoadingView { progress: None }),
+            "brush_loading stays active while visible tiles are still completing"
+        );
+
+        owner.set_hold_whole(false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)
+                && owner.runtime().snapshot.brush_loading.is_none()
+        }));
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

@@ -644,6 +644,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     fn owns_chrome(&self) -> bool { true }
     fn canvas_idle(&self) -> bool { self.chrome.canvas_idle() }
     fn canvas_hidden(&self) -> bool { self.chrome.canvas_hidden() }
+    fn uses_glass(&self) -> bool { self.chrome.uses_glass() }
     fn wake_ui(&self) { self.chrome.wake_ui(); }
 
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {

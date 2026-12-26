@@ -885,6 +885,7 @@ impl GalleryScreenComponent {
             scroll_transforms: &self.scroll_transforms,
             a11y_root_label: gallery.title(),
             a11y_grid_label: gallery.title(),
+            a11y_busy: state.launch.covers() || state.screen_switch.is_animating() || state.pending_open().is_some(),
             open_badge: open_badge.as_ref(),
             device_badge: device_badge.as_ref(),
             cloud_badge: cloud_badge.as_ref(),
@@ -6861,6 +6862,120 @@ mod tests {
         assert_eq!(glass_rails(&fade_start), vec![0.0, 0.0]);
         let fade_end = no_cover_host.build_scene(viewport, 2.0, Some(true), 60_000_000 + fade_ns);
         assert_eq!(glass_rails(&fade_end), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn gallery_presents_and_activates_workspace_status_actions_on_desktop_and_phone() {
+        use crate::tests::OutcomeActions;
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        for (platform, viewport, scale) in [(Platform::Gtk, [1200.0_f32, 800.0_f32], 1.0), (Platform::Android, [390.0, 844.0], 2.0)] {
+            let mut session = test_session_with_preset(platform, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+            let base = apply_host_measurements(&mut session, viewport, scale, 1);
+            let mut host = WorkspaceHost::with_platform(platform);
+            let mut snap = (*base).clone();
+            snap.launch = layer_ui::LaunchView::SETTLED;
+            snap.gallery = Arc::new(GalleryView { screen: ScreenMode::Gallery, ..GalleryView::default() });
+            let recover_btn = layer_ui::ManagerButton::new(&loc, layer_ui::ManagerAction::RecoverInterrupted, true, true);
+            let mut passive_snap = snap.clone();
+            passive_snap.workspace_manager = Some(Arc::new(layer_ui::WorkspaceView {
+                interrupted: 1,
+                status: Some(layer_ui::ManagerStatus {
+                    text: format!("1 · {}", recover_btn.label),
+                    error: false,
+                    actions: vec![recover_btn.clone()],
+                }),
+                ..Default::default()
+            }));
+            host.update_snapshot(Arc::new(passive_snap), 5_000_000);
+            let _ = host.build_scene(viewport, scale, Some(true), 8_000_000);
+            let passive_tree = host.build_accessibility_tree();
+            assert!(
+                !passive_tree.nodes.iter().any(|(_, node)| node.author_id() == Some("workspace-status") || node.label() == Some(recover_btn.label.as_str())),
+                "{platform:?}: passive interrupted recovery offer must not appear on Gallery"
+            );
+            let retry_btn = layer_ui::ManagerButton::new(&loc, layer_ui::ManagerAction::RetryStorage, true, true);
+            snap.workspace_manager = Some(Arc::new(layer_ui::WorkspaceView {
+                error: Some("Storage unavailable".into()),
+                status: Some(layer_ui::ManagerStatus {
+                    text: "Storage unavailable".into(),
+                    error: true,
+                    actions: vec![retry_btn.clone()],
+                }),
+                ..Default::default()
+            }));
+            host.update_snapshot(Arc::new(snap), 10_000_000);
+            let _ = host.build_scene(viewport, scale, Some(true), 20_000_000);
+            let tree = host.build_accessibility_tree();
+            let (btn_id, _) = tree.nodes.iter()
+                .find(|(_, node)| node.label() == Some(retry_btn.label.as_str()))
+                .expect("workspace status action button exposed on Gallery");
+            let out = host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: *btn_id,
+                data: None,
+            }, 30_000_000);
+            assert!(out.into_ui_actions().any(|a| matches!(
+                a,
+                layer_ui::UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::Input { input: layer_ui::WorkspaceInput::Retry } }
+            )), "{platform:?}: clicking Gallery workspace status dispatches Retry");
+        }
+    }
+
+    #[test]
+    fn launch_reveal_shows_no_flash_across_themes_and_reduced_motion() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [390.0_f32, 844.0_f32];
+        let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+        let reveal_ns = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;
+        for (dark, transparency, high_contrast, reduced) in [
+            (false, layer_ui::Transparency::Medium, false, false),
+            (true, layer_ui::Transparency::Medium, false, false),
+            (true, layer_ui::Transparency::Off, false, false),
+            (true, layer_ui::Transparency::Medium, true, false),
+            (false, layer_ui::Transparency::Medium, false, true),
+        ] {
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            host.set_reduced_motion(reduced);
+            let mut snap = (*base).clone();
+            {
+                let s = Arc::make_mut(&mut snap.settings);
+                s.theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+                s.settings.transparency = transparency;
+                s.high_contrast = high_contrast;
+                s.reduced_motion = reduced;
+                s.palette = s.settings.palette(s.theme, s.platform, None);
+            }
+            snap.gallery = Arc::new(GalleryView {
+                screen: ScreenMode::Canvas,
+                active_drawing: Some(sample_ref("Alpha")),
+                ..GalleryView::default()
+            });
+            snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.7 };
+            snap.glass_prepared = transparency != layer_ui::Transparency::Off && !high_contrast;
+            host.update_snapshot(Arc::new(snap.clone()), 10_000_000);
+            let covered = host.build_scene(viewport, 2.0, Some(dark), 20_000_000);
+            let cover_alpha = |built: &crate::BuiltScene| {
+                built.scene.display_list.commands.iter().rev()
+                    .find(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.width >= viewport[0] - 1.0 && rect.height >= viewport[1] - 1.0))
+                    .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+            };
+            assert_eq!(cover_alpha(&covered), Some(1.0));
+            snap.launch = layer_ui::LaunchView { visible: false, finished: true, revealing: true, frame: None, progress: 1.0 };
+            host.update_snapshot(Arc::new(snap), 100_000_000);
+            let first = host.build_scene(viewport, 2.0, Some(dark), 100_000_000);
+            if reduced {
+                assert!(!first.animating);
+            } else {
+                assert!(cover_alpha(&first).is_some_and(|a| a > 0.9));
+                let mid = host.build_scene(viewport, 2.0, Some(dark), 100_000_000 + reveal_ns / 2);
+                assert!(cover_alpha(&mid).is_some_and(|a| a > 0.05 && a < 0.95));
+                let end = host.build_scene(viewport, 2.0, Some(dark), 100_000_000 + reveal_ns);
+                assert!(!end.animating || cover_alpha(&end).is_none_or(|a| a <= 0.01));
+            }
+        }
     }
 
     #[test]

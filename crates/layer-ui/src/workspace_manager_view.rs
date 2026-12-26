@@ -325,7 +325,10 @@ impl WorkspaceView {
         (!sections.is_empty()).then(|| ContextMenu { title: row.title.clone(), sections })
     }
     pub fn needs_attention(&self) -> bool {
-        self.error.is_some() || self.prompt.is_some() || self.status.as_ref().is_some_and(|status| !status.actions.is_empty())
+        self.dialog_open()
+            || self.error.is_some()
+            || self.owner_lost
+            || self.status.as_ref().is_some_and(|status| status.error)
     }
 }
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -508,5 +511,37 @@ impl WorkspaceView {
         for pin in self.rows.iter_mut().filter_map(|row| row.pin.as_mut()) {
             pin.enabled = manager_editing;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_recovery_offer_does_not_need_attention_while_modal_and_errors_do() {
+        let loc = Localizer::shared(crate::UiLanguage::English);
+        let mut view = WorkspaceView { interrupted: 2, ..Default::default() };
+        view.present_status(&loc, Vec::new());
+        assert!(view.status.as_ref().is_some_and(|s| !s.error && !s.actions.is_empty()));
+        assert!(!view.needs_attention(), "passive recovery offer must not interrupt launch");
+
+        view.error = Some("storage failed".into());
+        view.present_status(&loc, vec![ManagerButton::new(&loc, ManagerAction::RetryStorage, true, true)]);
+        assert!(view.needs_attention());
+        view.error = None;
+        view.present_status(&loc, Vec::new());
+        assert!(!view.needs_attention());
+
+        view.prompt = Some(ManagerPrompt::confirm("Recover", "Choose", "OK"));
+        assert!(view.needs_attention());
+        view.prompt = None;
+
+        view.page = Some(ManagerPage::Workspaces);
+        assert!(view.needs_attention());
+        view.page = None;
+
+        view.owner_lost = true;
+        assert!(view.needs_attention());
     }
 }

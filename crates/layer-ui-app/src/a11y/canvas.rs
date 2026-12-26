@@ -20,6 +20,13 @@ pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
     let mut canvas = labeled_node(Role::Pane, "drawing-canvas", bootstrap.drawing_canvas.as_ref(), None);
     canvas.set_bounds(viewport_ak_rect(state.last_viewport));
     if modal_open { canvas.set_disabled(); } else { canvas.add_action(Action::Focus); }
+    if state.snapshot.as_deref().is_some_and(|s| s.brush_loading.is_some() || !s.workspace_ready)
+        || state.launch.covers()
+        || state.screen_switch.is_animating()
+        || state.pending_open().is_some()
+    {
+        canvas.set_busy();
+    }
     tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID, canvas);
 
 }

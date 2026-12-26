@@ -99,6 +99,7 @@ pub(crate) struct Recorder {
     pub(crate) evaluation: EvaluationContext,
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
+    pub(crate) clear_painting_unready_on_submit: bool,
     pub(crate) brush_unavailable: bool,
     pub(crate) brush_progress: Option<(u16, u16)>,
     pub(crate) prepare_asset_fails: bool,
@@ -351,6 +352,9 @@ impl CanvasRenderer for Recorder {
         self.released_assets.push(asset.clone());
     }
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+        if std::mem::take(&mut self.clear_painting_unready_on_submit) {
+            self.painting_unready = false;
+        }
         self.evaluation.elapsed = packet.time_seconds;
         self.rebuilds += usize::from(packet.reset_layers);
         self.submitted_canvas_transition = Some(self.canvas_transition);

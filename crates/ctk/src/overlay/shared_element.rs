@@ -598,12 +598,11 @@ impl ScreenSwitch {
         self.clock.at(now_ns)
     }
 
-    fn opening_done_ns(&self, now_ns: u64, motion: SharedElementMotion) -> Option<u64> {
+    fn opening_landed_ns(&self, now_ns: u64, motion: SharedElementMotion) -> Option<u64> {
         let SwitchState::Opening {
             start_p,
             start_v,
             start_ns,
-            stand_in_ready_ns: Some(ready_ns),
             chrome_shown_ns: Some(chrome_ns),
             reduced_motion,
             ..
@@ -613,9 +612,28 @@ impl ScreenSwitch {
         };
         let (_, travel_done, travel_end_ns) =
             travel(start_p, start_v, 1.0, start_ns, now_ns, reduced_motion, motion);
+        let landed_ns = travel_end_ns.max(chrome_ns);
+        (travel_done && now_ns >= landed_ns).then_some(landed_ns)
+    }
+
+    fn opening_done_ns(&self, now_ns: u64, motion: SharedElementMotion) -> Option<u64> {
+        let SwitchState::Opening { stand_in_ready_ns: Some(ready_ns), .. } = self.state else {
+            return None;
+        };
+        let landed_ns = self.opening_landed_ns(now_ns, motion)?;
         let glide_end_ns = self.glide.map_or(0, |glide| glide.start_ns.saturating_add(dur_ns(motion.retarget_glide)));
-        let done_ns = ready_ns.max(travel_end_ns).max(glide_end_ns).max(chrome_ns);
-        (travel_done && now_ns >= done_ns).then_some(done_ns)
+        let done_ns = ready_ns.max(landed_ns).max(glide_end_ns);
+        (now_ns >= done_ns).then_some(done_ns)
+    }
+
+    pub fn primary_landed(&self, now_ns: u64, motion: SharedElementMotion) -> bool {
+        match self.state {
+            SwitchState::Settled(ScreenTarget::Primary) | SwitchState::Revealing(_) => true,
+            SwitchState::Opening { .. } => self.opening_landed_ns(self.clock.at(now_ns), motion).is_some(),
+            SwitchState::Settled(ScreenTarget::Secondary)
+            | SwitchState::Closing { .. }
+            | SwitchState::Scrubbing { .. } => false,
+        }
     }
 
     pub fn advance(&mut self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
@@ -1727,6 +1745,45 @@ mod tests {
                 }
             }
             assert!(settled_secondary);
+        }
+    }
+
+    #[test]
+    fn primary_landed_holds_once_open_flight_and_chrome_finish_even_before_primary_ready() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 120.0, 220.0, 160.0);
+        let canvas = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let resized = Rect::new(10.0, 0.0, 1260.0, 800.0);
+        for reduced in [false, true] {
+            let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+            assert!(!sw.primary_landed(0, motion));
+            sw.begin_open(Some((7, Some(tile))), canvas, reduced, false, 0, motion);
+            assert!(!sw.primary_landed(16_000_000, motion));
+
+            let mut t = 0u64;
+            for _ in 0..80 {
+                t += FRAME_NS;
+                let _ = sw.advance(t, motion);
+                assert!(!sw.primary_landed(t, motion), "reduced={reduced}: chrome not ready yet");
+            }
+
+            sw.note_chrome_ready(t);
+            assert!(!sw.primary_landed(t, motion));
+            t += CHROME_FADE_NS;
+            let _ = sw.advance(t, motion);
+            assert!(sw.primary_landed(t, motion), "reduced={reduced}: landed once travel and chrome finish");
+            assert!(sw.is_animating(), "reduced={reduced}: still waiting for primary ready");
+
+            sw.retarget_open_canvas(resized, t, motion);
+            assert!(sw.primary_landed(t, motion), "reduced={reduced}: retarget glide must not un-land primary");
+
+            sw.note_primary_ready(t);
+            t += FRAME_NS * 10;
+            let _ = sw.advance(t, motion);
+            assert!(sw.primary_landed(t, motion), "reduced={reduced}: stays landed during reveal");
+
+            sw.begin_close(Some((7, Some(tile))), resized, reduced, t, motion);
+            assert!(!sw.primary_landed(t, motion), "reduced={reduced}: closing un-lands primary");
         }
     }
 }

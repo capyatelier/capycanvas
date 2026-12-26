@@ -70,6 +70,7 @@ pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn owns_chrome(&self) -> bool { false }
     fn canvas_idle(&self) -> bool { false }
     fn canvas_hidden(&self) -> bool { false }
+    fn uses_glass(&self) -> bool { true }
     fn wake_ui(&self) {}
     fn latest(&self) -> Option<ComposedFrame>;
     fn damage_since(&self, shown: u64, frame: &ComposedFrame) -> ComposedDamage;

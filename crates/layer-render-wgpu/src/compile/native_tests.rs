@@ -138,7 +138,7 @@ fn final_shutdown_joins_pools_created_while_another_pool_is_finishing() {
 fn submit_unowned(coordinator: &native::Coordinator, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
     coordinator.with_queue(|queue| {
         let id = queue.next();
-        queue.submit(Key::Job(id), Demand { owner: 0, generation: None, class: DOCUMENT }, false, || platform::task(work));
+        queue.submit(Key::Job(id), Demand { owner: 0, generation: None, class: DOCUMENT, wait: true }, false, || platform::task(work));
     });
     coordinator.notify();
 }

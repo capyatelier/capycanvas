@@ -120,6 +120,17 @@ fn notice_in_popups(ctx: &CapyCtx<'_>) -> bool {
         && (ctx.frame().canvas_chrome == ctk::Presence::Hidden || resolved_notice_placement(ctx).window)
 }
 
+fn gallery_workspace_status<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a layer_ui::ManagerStatus> {
+    (ctx.frame().canvas_chrome == ctk::Presence::Hidden)
+        .then(|| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref())
+        .flatten()
+        .filter(|status| status.error)
+}
+
+fn workspace_status_in_popups(ctx: &CapyCtx<'_>) -> bool {
+    gallery_workspace_status(ctx).is_some()
+}
+
 pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let loc = loc.as_ref();
@@ -293,7 +304,7 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
-    }) || notice_in_popups(ctx) || error_in_popups(ctx)
+    }) || notice_in_popups(ctx) || error_in_popups(ctx) || workspace_status_in_popups(ctx)
         || ctx.state().phone.sheet.retiring_kind().is_some_and(|kind| {
             matches!(kind, layer_ui::PhoneSheetKind::CommandSearch | layer_ui::PhoneSheetKind::CanvasPanel(_))
         })
@@ -321,6 +332,7 @@ pub(crate) fn phone_scrim_visible(ctx: &CapyCtx<'_>) -> bool {
     (kind == layer_ui::PhoneSheetKind::CommandSearch
         && ctx.state().phone.sheet.active() == Some(layer_ui::PhoneSheetKind::CommandSearch))
         || notice_in_popups(ctx)
+        || workspace_status_in_popups(ctx)
 }
 
 pub(crate) fn build_phone_scrim(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
@@ -331,31 +343,38 @@ pub(crate) fn build_phone_scrim(inputs: &mut crate::scene::BuildInputs<'_, '_>, 
             && ctx.frame().snapshot.is_some_and(|s| s.command_search.is_some() && ctx.state().command_search.field().is_open())
     });
     let show_notice = inputs.read(notice_in_popups);
-    if !active_search && !show_notice { return; }
+    let show_workspace = inputs.read(workspace_status_in_popups);
+    if !active_search && !show_notice && !show_workspace { return; }
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let viewport = inputs.read(|ctx| ctx.frame().viewport);
+    let placement = (show_notice || show_workspace).then(|| inputs.read(popup_notice_placement));
     let notice_key = if show_notice {
-        let placement = inputs.read(popup_notice_placement);
         let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
         let transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
-        notice.map(|n| (n, placement, transform))
+        notice.zip(placement).map(|(n, p)| (n, p, transform))
+    } else {
+        None
+    };
+    let workspace_key = if show_workspace {
+        inputs.read_ref(gallery_workspace_status).zip(placement)
     } else {
         None
     };
     inputs.publish(
-        (out, mount, phone, active_search, loc, theme, viewport, notice_key),
-        |ctx, (out, mount, phone, active_search, loc, theme, viewport, notice_key)| {
+        (out, mount, phone, active_search, loc, theme, viewport, notice_key, workspace_key),
+        |ctx, (out, mount, phone, active_search, loc, theme, viewport, notice_key, workspace_key)| {
             let state = ctx.state();
             let overlay = out.begin_overlay();
             let mut missing = Vec::new();
             let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
-            let mut parts = if let Some((notice, placement, transform)) = notice_key.as_ref() {
+            let mut parts = if notice_key.is_some() || workspace_key.is_some() {
                 let area = Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] };
                 mount_dialogs(out, ComponentKey::PhoneScrim, mount, loc.as_ref(), &theme, DialogView::<DialogItem, PropertyTarget> {
                     area, viewport, presentation: DialogPresentation::Floating,
-                    notice: Some(NoticeToast { notice, placement: *placement, transform: *transform }),
-                    error: None, search: None, alert: None, pages: Vec::new(), progress: None, transforms: &transforms,
+                    notice: notice_key.as_ref().map(|(notice, placement, transform)| NoticeToast { notice, placement: *placement, transform: *transform }),
+                    error: None, workspace: workspace_key.as_ref().map(|(status, placement)| (status, *placement)),
+                    search: None, alert: None, pages: Vec::new(), progress: None, transforms: &transforms,
                 }, &mut missing)
             } else {
                 out.set_base_rect(Rect::ZERO, false);
@@ -543,6 +562,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             .then(|| ctx.frame().snapshot?.host.notice.as_ref())
             .flatten()
     });
+    let screen_workspace = inputs.read_ref(gallery_workspace_status);
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let screen_error = inputs.read_ref(|ctx| error_in_popups(ctx).then(|| ctx.frame().snapshot?.host.host_error.as_ref()).flatten());
     let copied = inputs.read(error_copied);
@@ -563,9 +583,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
     let notice = screen_notice.as_ref().map(|notice| NoticeToast { notice, placement: notice_placement, transform: notice_transform });
     let error = screen_error.as_ref().map(|message| (ErrorBanner { message, copied }, notice_placement));
+    let workspace = screen_workspace.as_ref().map(|status| (status, notice_placement));
     let mut missing = Vec::new();
     let parts = if let Some(phone) = phone {
-        let mut view = DialogView { area: wa, viewport, presentation: alert, notice, error, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
+        let mut view = DialogView { area: wa, viewport, presentation: alert, notice, error, workspace, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
         if let Some(parts) = build_phone_popup(out, mount, phone, frame, state.phone.tool_preview.as_ref(), loc, theme, &mut view, &mut missing) {
             parts
         } else {
@@ -575,7 +596,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             parts
         }
     } else {
-        let view = DialogView { area: wa, viewport, presentation: alert, notice, error, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
+        let view = DialogView { area: wa, viewport, presentation: alert, notice, error, workspace, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
         let overlay = out.begin_overlay();
         let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view, &mut missing);
         out.end_overlay(overlay);
@@ -882,7 +903,7 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
         return Update::intent(AppIntent::from(action));
     }
     if ctx.snapshot().is_some_and(modal_open) { return Update::consumed(); }
-    if matches!(part, P::NoticeAction { .. }) {
+    if matches!(part, P::NoticeAction { .. } | P::WorkspaceStatusAction { .. }) {
         return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
@@ -1231,10 +1252,10 @@ fn build_phone_popup(
         paint_alert_prompt_sheet, paint_page_alert_sheet, paint_page_form_scroll, paint_page_surface,
         paint_progress_sheet,
     };
-    let base = |out: &mut CapyPaintCtx<'_>, notice: Option<NoticeToast<'_>>, pages: Vec<PageDialog<'_, DialogItem, PropertyTarget>>, missing: &mut Vec<u64>| {
-        if notice.is_none() && view.error.is_none() && pages.is_empty() { return ctk::PartTable::new(); }
+    let base = |out: &mut CapyPaintCtx<'_>, notice: Option<NoticeToast<'_>>, workspace: Option<(&layer_ui::ManagerStatus, NoticePlacement)>, pages: Vec<PageDialog<'_, DialogItem, PropertyTarget>>, missing: &mut Vec<u64>| {
+        if notice.is_none() && view.error.is_none() && workspace.is_none() && pages.is_empty() { return ctk::PartTable::new(); }
         mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, DialogView {
-            area: view.area, viewport: view.viewport, presentation: view.presentation, notice, error: view.error, search: None, alert: None, pages, progress: None, transforms: view.transforms,
+            area: view.area, viewport: view.viewport, presentation: view.presentation, notice, error: view.error, workspace, search: None, alert: None, pages, progress: None, transforms: view.transforms,
         }, missing)
     };
 
@@ -1242,7 +1263,7 @@ fn build_phone_popup(
 
     if alert_as_sheet && let Some(progress) = view.progress.take() {
         let overlay = out.begin_overlay();
-        let mut parts = base(out, view.notice.take(), std::mem::take(&mut view.pages), missing);
+        let mut parts = base(out, view.notice.take(), view.workspace.take(), std::mem::take(&mut view.pages), missing);
         let dialog = layer_ui_kit::components::header::ids::PROGRESS_DIALOG_NODE_ID;
         phone_alert_motion(out, phone, theme, dialog, (view.transforms)(dialog), |out| {
             paint_progress_sheet(out, &mut parts, ComponentKey::Popups, mount, phone, theme, &progress);
@@ -1253,7 +1274,7 @@ fn build_phone_popup(
 
     if alert_as_sheet && let Some(prompt) = view.alert.take() {
         let overlay = out.begin_overlay();
-        let mut parts = base(out, view.notice.take(), std::mem::take(&mut view.pages), missing);
+        let mut parts = base(out, view.notice.take(), view.workspace.take(), std::mem::take(&mut view.pages), missing);
         let dialog = match &prompt {
             AlertPrompt::CloseConfirm { .. } => layer_ui_kit::components::header::ids::CLOSE_CONFIRM_DIALOG_NODE_ID,
             AlertPrompt::WorkspaceCloseRecovery => layer_ui_kit::components::header::ids::WORKSPACE_CLOSE_DIALOG_NODE_ID,
@@ -1270,7 +1291,7 @@ fn build_phone_popup(
         if alert_as_sheet && matches!(top.intent.frame, layer_ui::DialogFrame::Alert { .. }) {
             let (layer, top) = (view.pages.len() - 1, view.pages.pop().unwrap());
             let overlay = out.begin_overlay();
-            let mut parts = base(out, view.notice.take(), std::mem::take(&mut view.pages), missing);
+            let mut parts = base(out, view.notice.take(), view.workspace.take(), std::mem::take(&mut view.pages), missing);
             let dialog = layer_ui_kit::components::header::ids::page_dialog_node(layer);
             phone_alert_motion(out, phone, theme, dialog, (view.transforms)(dialog), |out| {
                 paint_page_alert_sheet(out, &mut parts, ComponentKey::Popups, mount, phone, loc, theme, layer, &top, missing);
@@ -1280,7 +1301,7 @@ fn build_phone_popup(
         }
         if view.pages.len() == 1 && let Some(picker) = frame.snapshot.and_then(|s| s.tool_picker.as_deref()) && let Some(preview) = picker.phone_preview.as_ref() {
             let (top, overlay) = (view.pages.pop().unwrap(), out.begin_overlay());
-            let mut parts = base(out, view.notice.take(), Vec::new(), missing);
+            let mut parts = base(out, view.notice.take(), view.workspace.take(), Vec::new(), missing);
             let (full, dialog) = (Rect::from_size(phone.viewport), layer_ui_kit::components::header::ids::page_dialog_node(0));
             let mut lifted = None;
             paint_page_surface(out, &mut parts, ComponentKey::Popups, mount, &top, dialog, view, theme, |out, parts, page| {

@@ -107,8 +107,8 @@ impl NativeHost {
         let progress = self.shader_progress();
         layer_ui::LaunchReadiness {
             canvas: self.session.engine().backend().0.is_some() && progress.canvas_ready,
-            brush: progress.brush_ready,
             chrome: self.chrome_ready,
+            presenter_generation: 0,
             failed: self.error.is_some(),
         }
     }

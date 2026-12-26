@@ -215,6 +215,7 @@ fn schedule_save(shared: &Shared, queue: &mut Queue<Work>) {
                 owner: 0,
                 generation: None,
                 class: Class::Visible,
+                wait: false,
             },
             false,
             || Work(Box::new(move || {

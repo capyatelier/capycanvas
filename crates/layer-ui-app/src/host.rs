@@ -305,28 +305,73 @@ fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
 
+fn brush_loading_key(snap: &UiSnapshot) -> u64 {
+    ctk::hash_key((
+        snap.document.document_file.epoch,
+        snap.document.document_file.drawing,
+        snap.document_id,
+        snap.layout.workspace_id.as_deref(),
+        snap.workspace_adoption_serial,
+        snap.brush.brush.preset,
+        snap.brush.brush.base,
+        snap.brush.brush.tool,
+    ))
+}
+
+pub(crate) fn canvas_uncovered(state: &HostState, snap: &UiSnapshot, now_ns: u64) -> bool {
+    snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas
+        && !snap.launch.visible
+        && !state.launch.covers()
+        && state.screen_switch.primary_landed(now_ns, layer_ui_kit::CAPY_METRICS.motion.shared_element())
+        && state.pending_open().is_none()
+}
+
+pub(crate) fn sync_brush_loading_notice_in(
+    state: &mut HostState,
+    components: &mut Components<CapyComponent>,
+    snap: &UiSnapshot,
+    due: bool,
+    now_ns: u64,
+) -> bool {
+    let was_shown = state.brush_loading_notice.shown().is_some();
+    let uncovered = canvas_uncovered(state, snap, now_ns);
+    let loading = snap.brush_loading.filter(|_| uncovered);
+    let next = state.brush_loading_notice.step(brush_loading_key(snap), loading, uncovered, due, now_ns);
+    components.schedule(brush_loading_timer(), next.map(|at| (at, ctk::Update::intent(AppIntent::BrushLoadingDue))));
+    let changed = was_shown != state.brush_loading_notice.shown().is_some();
+    state.pending_full_redraw |= changed;
+    changed
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum BrushLoadingNotice {
     #[default]
     Idle,
-    Pending { since_ns: u64 },
-    Visible { since_ns: u64, loading: layer_ui::BrushLoadingView, settled: bool },
+    Pending { since_ns: u64, key: u64 },
+    Visible { since_ns: u64, key: u64, loading: layer_ui::BrushLoadingView, settled: bool },
 }
 
 impl BrushLoadingNotice {
-    fn step(&mut self, loading: Option<layer_ui::BrushLoadingView>, due: bool, now_ns: u64) -> Option<u64> {
-        *self = match (*self, loading) {
-            (Self::Idle, Some(_)) => Self::Pending { since_ns: now_ns },
-            (Self::Pending { .. }, Some(loading)) if due => Self::Visible { since_ns: now_ns, loading, settled: false },
-            (Self::Visible { since_ns, settled, .. }, Some(loading)) => Self::Visible { since_ns, loading, settled: settled || due },
-            (Self::Visible { since_ns, loading, settled: false }, None) if !due => {
-                Self::Visible { since_ns, loading: layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) }, settled: false }
+    fn step(&mut self, key: u64, loading: Option<layer_ui::BrushLoadingView>, uncovered: bool, due: bool, now_ns: u64) -> Option<u64> {
+        *self = if !uncovered {
+            Self::Idle
+        } else {
+            match (*self, loading) {
+                (Self::Idle, Some(_)) => Self::Pending { since_ns: now_ns, key },
+                (Self::Pending { key: prev, .. }, Some(_)) if prev != key => Self::Pending { since_ns: now_ns, key },
+                (Self::Pending { .. }, Some(loading)) if due => Self::Visible { since_ns: now_ns, key, loading, settled: false },
+                (pending @ Self::Pending { .. }, Some(_)) => pending,
+                (Self::Visible { key: prev, .. }, Some(_)) if prev != key => Self::Pending { since_ns: now_ns, key },
+                (Self::Visible { key: prev, .. }, None) if prev != key => Self::Idle,
+                (Self::Visible { since_ns, settled, .. }, Some(loading)) => Self::Visible { since_ns, key, loading, settled: settled || due },
+                (Self::Visible { since_ns, loading, settled: false, .. }, None) if !due => {
+                    Self::Visible { since_ns, key, loading: layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) }, settled: false }
+                }
+                (_, None) => Self::Idle,
             }
-            (pending @ Self::Pending { .. }, Some(_)) => pending,
-            (_, None) => Self::Idle,
         };
         match *self {
-            Self::Pending { since_ns } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_SHOW_DELAY_NS)),
+            Self::Pending { since_ns, .. } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_SHOW_DELAY_NS)),
             Self::Visible { since_ns, settled: false, .. } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_MIN_SHOWN_NS)),
             _ => None,
         }
@@ -2781,13 +2826,7 @@ impl WorkspaceHost {
     }
 
     fn sync_brush_loading_notice(&mut self, snap: &UiSnapshot, due: bool, now_ns: u64) -> bool {
-        let was_shown = self.state.brush_loading_notice.shown().is_some();
-        let loading = snap.brush_loading.filter(|_| !snap.launch.visible && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas);
-        let next = self.state.brush_loading_notice.step(loading, due, now_ns);
-        self.components.schedule(brush_loading_timer(), next.map(|at| (at, ctk::Update::intent(AppIntent::BrushLoadingDue))));
-        let changed = was_shown != self.state.brush_loading_notice.shown().is_some();
-        self.state.pending_full_redraw |= changed;
-        changed
+        sync_brush_loading_notice_in(&mut self.state, &mut self.components, snap, due, now_ns)
     }
 
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
@@ -2802,7 +2841,6 @@ impl WorkspaceHost {
         for slot in layer_ui::CanvasBarSlot::ALL {
             self.schedule_bar_reveal(slot, &next, now_ns);
         }
-        self.sync_brush_loading_notice(&next, false, now_ns);
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
@@ -2873,6 +2911,7 @@ impl WorkspaceHost {
             && self.state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) != crate::popup::active_document_id_str(&next)
         { self.pending_layer_context = None; }
         let mut changed = scene::update_snapshot(&mut self.state, &mut self.components, next.clone(), now_ns) | toolbar_changed;
+        changed |= self.sync_brush_loading_notice(&next, false, now_ns);
         let invalidated_lanes = self.state.phone.take_invalidated_lanes();
         for lane in ctk::ContactLane::ALL {
             if invalidated_lanes[lane.index()] && self.components.has_lane_capture(lane) {

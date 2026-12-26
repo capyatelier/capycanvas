@@ -1157,3 +1157,63 @@ fn first_stroke_waiting_for_tip_handles_cancel_failure_timeout_drawing_switch_an
     assert!(pinned.papers.uploaded_tips.contains(&tip_id));
     assert!(pinned.papers.resident_mask_bytes() <= crate::paper_library::RESIDENT_MASK_BYTES + 16 * 16);
 }
+
+#[test]
+fn brush_kernel_failure_after_held_down_retires_contact_with_notice_and_unblocks_queued_action() {
+    let mut s = held_session();
+    let diameter = s.state.brush.diameter;
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Move, 0.5));
+    assert!(s.holding_input());
+    s.dispatch(UiAction::SetBrushSize { value: diameter * 4. }).unwrap();
+    assert_eq!(s.state.brush.diameter, diameter, "action waits behind held Down");
+
+    s.renderer_mut().brush_unavailable = true;
+    assert_ne!(s.frame_demand(), layer_render::FrameDemand::Wait);
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(!s.holding_input());
+    assert_eq!(
+        s.state.notice.as_ref().map(|n| n.text.as_str()),
+        Some(s.localization().text(MessageId::COMMON_BRUSH_UNAVAILABLE).as_ref())
+    );
+    assert_eq!(s.state.brush.diameter, diameter * 4., "queued action ran after failed contact retired");
+    assert_eq!(s.engine.metrics().committed_strokes, 0);
+
+    s.pen(event(&s, 3, PenPhase::Move, 0.5));
+    s.pen(event(&s, 4, PenPhase::Up, 0.5));
+    assert!(!s.holding_input());
+    assert_eq!(s.engine.metrics().committed_strokes, 0);
+}
+
+#[test]
+fn held_contact_becoming_ready_during_render_stays_held_until_next_frame_renders_it() {
+    let mut s = held_session();
+    let checkpoint = s.engine.checkpoint();
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Cancel, 0.5));
+    assert!(s.holding_input());
+
+    s.renderer_mut().clear_painting_unready_on_submit = true;
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(!s.renderer_mut().painting_unready);
+    assert!(s.holding_input());
+    assert!(!s.engine.has_pending_input());
+    assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+
+    s.frame(30_000_000, 30_000_000).unwrap();
+    assert!(!s.holding_input());
+    assert!(!s.engine.has_active_stroke());
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    assert_ne!(s.engine.checkpoint(), checkpoint);
+    s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+
+    s.pen(event(&s, 3, PenPhase::Down, 0.5));
+    s.frame(40_000_000, 40_000_000).unwrap();
+    s.pen(event(&s, 4, PenPhase::Up, 0.5));
+    s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert_eq!(s.deferred_edits.len(), 1);
+    s.frame(50_000_000, 50_000_000).unwrap();
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+}

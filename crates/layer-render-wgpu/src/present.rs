@@ -491,7 +491,8 @@ pub struct ViewportPresenter {
     presented_motion: Option<([f32; 24], crate::pixel_rect::DocRect, u64)>,
     motion_views: Option<[wgpu::TextureView; 2]>,
     overlays_changed: bool,
-    backdrop: Option<crate::backdrop_blur::BackdropBlur>,
+    uses_glass: bool,
+    pub(crate) backdrop: Option<crate::backdrop_blur::BackdropBlur>,
     elevated_backdrops: Vec<ElevatedBackdropSlot>,
     glass_source: GlassSource,
     still: Option<BackdropStill>,
@@ -1302,7 +1303,7 @@ impl ViewportPresenter {
         (lit, showing.then(|| self.shown_pipeline(renderer, lit)))
     }
 
-    fn shown_pipeline(&self, renderer: &WgpuRasterizer, lit: bool) -> &crate::Deferred<wgpu::RenderPipeline> {
+    pub(crate) fn shown_pipeline(&self, renderer: &WgpuRasterizer, lit: bool) -> &crate::Deferred<wgpu::RenderPipeline> {
         if lit { self.paper_pipeline(renderer) } else { &self.pipeline }
     }
 
@@ -1322,16 +1323,34 @@ impl ViewportPresenter {
         self.picker.prepare(&renderer.compilation)
     }
 
+    fn required_pipelines<'a>(&'a self, renderer: &'a WgpuRasterizer) -> (bool, Vec<&'a crate::Deferred<wgpu::RenderPipeline>>, Vec<&'a crate::Deferred<wgpu::RenderPipeline>>) {
+        let wants_viewport = !self.standalone_overview && renderer.presentation.document.is_some();
+        let (lit, pipeline) = if wants_viewport {
+            let lit = lit_paper(renderer);
+            (lit, Some(self.shown_pipeline(renderer, lit)))
+        } else {
+            self.viewport_pipeline(renderer)
+        };
+        let elevated = self.elevated_backdrops.iter().find(|e| !e.blur.regions().is_empty());
+        let fixed = pipeline.into_iter()
+            .chain([&self.surround_pipeline, &self.cursor_pipeline, &self.recipes.transition.pipeline])
+            .chain(self.overview_pipeline.iter().filter(|_| self.standalone_overview))
+            .chain(self.backdrop.iter().flat_map(|backdrop| backdrop.pipelines()))
+            .chain(elevated.into_iter().flat_map(|e| e.blur.pipelines().chain(e.blur.quarter_pipelines())))
+            .collect();
+        let themed = self.backdrop.iter()
+            .filter(|_| self.uses_glass)
+            .flat_map(|backdrop| backdrop.quarter_pipelines())
+            .collect();
+        (lit, fixed, themed)
+    }
+
     pub fn pipelines_ready(&self, renderer: &WgpuRasterizer) -> bool {
-        let (lit, pipeline) = self.viewport_pipeline(renderer);
-        if pipeline.is_none()
-            && !self.standalone_overview
-            && renderer.presentation.document.is_some()
-        {
-            renderer.compilation.require([self.shown_pipeline(renderer, lit_paper(renderer))], crate::startup::DOCUMENT);
-        }
-        if !self.standalone_overview && renderer.presentation.document.is_some() && lit_paper(renderer) {
-            renderer.compilation.warm(&self.pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
+        let wants_viewport = !self.standalone_overview && renderer.presentation.document.is_some();
+        let (lit, fixed, themed) = self.required_pipelines(renderer);
+        let generation = renderer.compilation.generation();
+        if wants_viewport && lit {
+            renderer.compilation.warm(&self.pipeline, crate::startup::ANTICIPATED, generation);
         }
         let overview = self.standalone_overview || !self.overviews.is_empty();
         if !self.standalone_overview && !self.overviews.is_empty() {
@@ -1339,20 +1358,26 @@ impl ViewportPresenter {
                 .compilation
                 .require(self.overview_pipeline.iter(), crate::startup::OTHER);
         }
-        let elevated = self.elevated_backdrops.iter().find(|e| !e.blur.regions().is_empty());
-        let ready = renderer.compilation.require(pipeline.into_iter().chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
-            .chain(self.overview_pipeline.iter().filter(|_| self.standalone_overview))
-            .chain(self.backdrop.iter().flat_map(|backdrop|backdrop.pipelines()))
-            .chain(elevated.into_iter().flat_map(|e|e.blur.pipelines().chain(e.blur.quarter_pipelines()))),crate::startup::DOCUMENT);
+        let ready = renderer.compilation.require(fixed, crate::startup::DOCUMENT)
+            & renderer.compilation.require_generation(themed, crate::startup::DOCUMENT, generation);
         for pipeline in self.overview_pipeline.iter().filter(|_| !overview)
             .chain(self.recipes.overviews[1].get().filter(|_| !self.standalone_overview)) {
-            renderer.compilation.warm(pipeline, crate::startup::OTHER, renderer.compilation.generation());
+            renderer.compilation.warm(pipeline, crate::startup::OTHER, generation);
         }
-        for pipeline in self.backdrop.iter().filter(|_| elevated.is_none()).flat_map(|b| b.quarter_pipelines()) {
-            renderer.compilation.warm(pipeline, crate::startup::ORDERED, renderer.compilation.generation());
+        if !self.uses_glass && self.elevated_backdrops.iter().all(|e| e.blur.regions().is_empty())
+            && let Some(backdrop) = &self.backdrop
+        {
+            for pipeline in backdrop.quarter_pipelines() {
+                renderer.compilation.warm(pipeline, crate::startup::ORDERED, generation);
+            }
         }
         self.picker.prepare(&renderer.compilation);
         ready && (!lit || renderer.paper_shade().is_some())
+    }
+
+    pub fn required_error(&self, renderer: &WgpuRasterizer) -> Option<String> {
+        let (_, fixed, themed) = self.required_pipelines(renderer);
+        fixed.into_iter().chain(themed).find_map(|recipe| recipe.error().map(str::to_owned))
     }
 
     /// The host configures its surface with the matching, advertised color space.
@@ -1526,6 +1551,7 @@ impl ViewportPresenter {
             presented_motion: None,
             motion_views: None,
             overlays_changed: false,
+            uses_glass: true,
             backdrop: None,
             elevated_backdrops: Vec::new(),
             glass_source: GlassSource::None,
@@ -1917,15 +1943,30 @@ impl ViewportPresenter {
         }
     }
 
+    pub fn set_uses_glass(&mut self, renderer: &WgpuRasterizer, uses_glass: bool) {
+        if self.uses_glass == uses_glass {
+            return;
+        }
+        self.uses_glass = uses_glass;
+        if uses_glass {
+            self.backdrop_blur(renderer);
+        }
+        self.pipelines_ready(renderer);
+    }
+
+    pub fn uses_glass(&self) -> bool {
+        self.uses_glass
+    }
+
     pub fn prepare_chrome(&mut self, renderer: &WgpuRasterizer) -> bool {
         self.prepare_overviews(renderer);
         self.backdrop_blur(renderer);
-        if !self.pipelines_ready(renderer) {return false;}
-        self.chrome_ready()
+        if !self.pipelines_ready(renderer) { return false; }
+        if self.uses_glass { self.glass_ready() } else { self.chrome_ready() }
     }
 
     pub fn chrome_ready(&self) -> bool {
-        self.backdrop.as_ref().is_some_and(|backdrop|backdrop.pipelines().into_iter().all(crate::Deferred::ready))
+        self.backdrop.as_ref().is_some_and(|backdrop| backdrop.pipelines().into_iter().all(crate::Deferred::ready))
     }
 
     pub fn backdrop_frames(&self) -> [u64; 2] {

@@ -31,11 +31,17 @@ impl Masks {
                 .collect(),
         )
     }
+    pub fn reset_requests(&mut self) {
+        for mask in &mut self.0 {
+            mask.requested = false;
+        }
+    }
     pub fn style(
         &mut self,
         compiler: &compile::Scope,
         style: &layer_render::DabStyle,
         priority: startup::Class,
+        generation: Option<u64>,
     ) {
         let key = WgpuRasterizer::texture_set_key(style);
         for id in style
@@ -48,7 +54,10 @@ impl Masks {
         {
             if let Some(mask) = self.0.iter_mut().find(|m| m.id == id) {
                 mask.requested = true;
-                compiler.require([&mask.pixels], priority);
+                match generation {
+                    Some(generation) => { compiler.require_generation([&mask.pixels], priority, generation); }
+                    None => { compiler.require([&mask.pixels], priority); }
+                }
             }
         }
     }

@@ -67,8 +67,8 @@ pub enum CanvasNotice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaunchReadiness {
     pub canvas: bool,
-    pub brush: bool,
     pub chrome: bool,
+    pub presenter_generation: u64,
     pub failed: bool,
 }
 
@@ -153,19 +153,29 @@ impl<R: CanvasRenderer> UiSession<R> {
         if changed && !self.launch_finished { self.changed(regions::HOST, false) } else { UiChange::default() }
     }
 
+    pub fn uses_glass(&self) -> bool {
+        self.state.settings.transparency.uses_glass(self.state.high_contrast)
+    }
+
     pub fn launch_state(&self, readiness: LaunchReadiness) -> LaunchView {
         let blocked = readiness.failed || self.launch_blocked();
         let workspace = self.state.workspace_ready && !self.workspace_read_only();
         let canvas = readiness.canvas && self.engine.backend().showing_drawing();
-        let ready = workspace && canvas && readiness.brush && readiness.chrome;
-        let identity = [self.engine.document().owner, self.state.document_file.epoch,
-            self.renderer_generation, self.state.camera.revision, self.engine.document().revision];
+        let ready = workspace && canvas && readiness.chrome;
+        let identity = [
+            self.engine.document().owner,
+            self.state.document_file.epoch,
+            self.renderer_generation,
+            readiness.presenter_generation,
+            self.state.camera.revision,
+            self.engine.document().revision,
+        ];
         let frame = (!self.launch_finished && !blocked && ready).then(|| {
             use sha2::Digest;
             const MAX_EXACT_JSON_INTEGER: u64 = (1 << 53) - 1;
             let mut digest = sha2::Sha256::new();
             for field in identity { digest.update(field.to_le_bytes()); }
-            digest.update([u8::from(workspace), u8::from(canvas), u8::from(readiness.brush),
+            digest.update([u8::from(workspace), u8::from(canvas),
                 u8::from(readiness.chrome), u8::from(readiness.failed)]);
             (u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()) & MAX_EXACT_JSON_INTEGER).max(1)
         });
@@ -636,7 +646,7 @@ mod tests {
     use super::*;
     use crate::session::test_support::*;
 
-    const LAUNCH_READY: LaunchReadiness = LaunchReadiness { canvas: true, brush: true, chrome: true, failed: false };
+    const LAUNCH_READY: LaunchReadiness = LaunchReadiness { canvas: true, chrome: true, presenter_generation: 1, failed: false };
 
     fn launching() -> UiSession<Recorder> {
         let mut app = launching_session(Platform::Windows);
@@ -647,13 +657,12 @@ mod tests {
 
     #[test]
     fn launch_waits_for_each_dependency_and_then_a_ready_presentation() {
-        for missing in 0..4 {
+        for missing in 0..3 {
             let mut app = launching();
             let mut readiness = LAUNCH_READY;
             match missing {
                 0 => { app.set_workspace_access(WorkspaceAccess::Loading); }
                 1 => readiness.canvas = false,
-                2 => readiness.brush = false,
                 _ => readiness.chrome = false,
             }
             let pending = app.launch_state(readiness);
@@ -676,7 +685,7 @@ mod tests {
         let mut app = launching();
         let old = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert_eq!(old as f64 as u64, old);
-        let unready = LaunchReadiness { brush: false, ..LAUNCH_READY };
+        let unready = LaunchReadiness { chrome: false, ..LAUNCH_READY };
         assert!(!app.launch_presented(old, unready));
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert_eq!(old, current);
@@ -686,6 +695,19 @@ mod tests {
         app.set_workspace_access(WorkspaceAccess::Writable);
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert!(app.launch_presented(current, LAUNCH_READY));
+    }
+
+    #[test]
+    fn launch_invalidates_pending_ticket_on_true_to_true_presenter_replacement() {
+        let mut app = launching();
+        let first = app.launch_state(LAUNCH_READY).frame.unwrap();
+        let replaced = LaunchReadiness { presenter_generation: LAUNCH_READY.presenter_generation + 1, ..LAUNCH_READY };
+        let second = app.launch_state(replaced).frame.unwrap();
+        assert_ne!(first, second);
+        assert!(!app.launch_presented(first, replaced));
+        assert!(!app.launch_finished);
+        assert!(app.launch_presented(second, replaced));
+        assert!(app.launch_finished);
     }
 
     #[test]

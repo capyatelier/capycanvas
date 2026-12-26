@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 pub(super) use crate::compile::{Class, Needs};
-pub(super) use Class::{Required as DOCUMENT, Required as BRUSH, Validation as VALIDATION, Ordered as ORDERED, Visible as OTHER, Anticipated as ANTICIPATED, Background as BACKGROUND};
+pub(super) use Class::{Required as DOCUMENT, Required as BRUSH, StartupBrush as STARTUP_BRUSH, Validation as VALIDATION, Ordered as ORDERED, Visible as OTHER, Anticipated as ANTICIPATED, Background as BACKGROUND};
 pub use crate::compile::Activity as ShaderActivity;
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::compile::{finish_shader_compiler_shutdown, stop_shader_compilers};
@@ -411,11 +411,12 @@ pub(super) struct Startup {
     pub(super) masks: builtin_masks::Masks,
     pub(super) document_key: Option<Arc<ShaderDocument>>,
     brush: Option<ShaderBrushKey>,
+    brush_generation: u64,
     transform: bool,
     pub(super) document: Needs,
     pub(super) current: Needs,
     pub(super) strokes: Needs,
-    papers: Vec<(layer_core::paper::PaperBinding, AssetId)>,
+    pub(crate) papers: Vec<(layer_core::paper::PaperBinding, AssetId)>,
     effects: Option<(mpsc::Receiver<Result<effects::Effects, String>>, u64)>,
     effects_ready: bool,
     pub(super) host_catalog_pending: bool,
@@ -506,6 +507,7 @@ impl Startup {
             masks: builtin_masks::Masks::new(),
             document_key: None,
             brush: None,
+            brush_generation: 0,
             transform: false,
             document: Needs::default(),
             current: Needs::default(),
@@ -530,30 +532,32 @@ impl Startup {
         self.current.render.extend(render.iter().cloned());
         self.current.compute.extend(compute.iter().cloned());
     }
-    fn brush_remaining(&self, papers: &paper::Papers) -> u16 {
+    pub(crate) fn brush_remaining(&self, papers: &paper::Papers) -> u16 {
         let mut seen = Vec::new();
         let mut add = |id: usize, ready: bool| {
             if !ready && !seen.contains(&id) {
                 seen.push(id);
             }
         };
-        for needs in [&self.document, &self.current, &self.strokes] {
+        for needs in [&self.current, &self.strokes] {
             for r in &needs.render { add(r.identity(), r.ready()); }
             for c in &needs.compute { add(c.identity(), c.ready()); }
         }
-        let effects = usize::from(!self.effects_ready);
         let masks = self.masks.remaining();
         let papers = self.papers.iter().filter(|(_, id)| papers.view(id).is_none()).count();
-        (seen.len() + effects + masks + papers).min(u16::MAX as usize) as u16
+        (seen.len() + masks + papers).min(u16::MAX as usize) as u16
     }
 }
 impl WgpuRasterizer {
     pub(crate) fn startup_outstanding(&self) -> Option<frame_demand::Outstanding> {
-        let startup = self.startup.as_ref().filter(|s| s.brush.is_some() && !s.finished)?;
+        let startup_bakes = self.papers.startup_outstanding(self.held_paper_texture().as_ref(), self.image_decode_waiting());
+        let Some(startup) = self.startup.as_ref().filter(|s| s.brush.is_some() && !s.finished) else {
+            return startup_bakes;
+        };
         let finishable = startup.brush_ready && startup.compiler.pending() == 0;
-        if finishable && startup.host_catalog_pending { return None; }
+        if finishable && startup.host_catalog_pending { return startup_bakes; }
         if finishable { return Some(frame_demand::Outstanding::Runnable); }
-        let mut state = None;
+        let mut state = startup_bakes;
         for (_, id) in &startup.papers {
             state = frame_demand::Outstanding::either(state, self.papers.outstanding_for(id, self.image_decode_waiting()));
         }
@@ -632,21 +636,42 @@ impl WgpuRasterizer {
                 || s.transform != transform
         })
     }
-    /// Prepares the document, selected brush and current transform before input.
     pub fn prepare_startup(
         &mut self,
         document: &Document,
         brush: &BrushSnapshot,
         transform: bool,
     ) -> Result<(), GpuRasterError> {
+        self.prepare_startup_with_presenter(document, brush, transform, |_| {})
+    }
+
+    pub fn prepare_startup_with_presenter(
+        &mut self,
+        document: &Document,
+        brush: &BrushSnapshot,
+        transform: bool,
+        mut presenter: impl FnMut(&Self),
+    ) -> Result<(), GpuRasterError> {
         self.activate_presentation(document.scene());
         let Some(mut startup) = self.startup.take() else {
             return Ok(());
         };
-        let prepared = self.prepare_startup_into(&mut startup, document, brush, transform);
+        let _batch = startup.compiler.batch();
+        let generation = startup.compiler.advance();
+        startup.finished = false;
+        startup.brush_ready = false;
+        startup.brush_generation = generation;
+        let display = self.prepare_startup_display(&mut startup, document);
         self.startup = Some(startup);
-        prepared?;
+        display?;
         self.update_paper_lighting(document.scene())?;
+        presenter(self);
+        let Some(mut startup) = self.startup.take() else {
+            return Ok(());
+        };
+        let paint = self.prepare_startup_paint(&mut startup, document, brush, transform, generation);
+        self.startup = Some(startup);
+        paint?;
         self.declare_context(document, brush);
         Ok(())
     }
@@ -680,79 +705,20 @@ impl WgpuRasterizer {
         }
         for family in idle { family.warm(&self.context_compilation, BACKGROUND, generation); }
     }
-    fn prepare_startup_into(
+    fn prepare_startup_display(
         &mut self,
         startup: &mut Startup,
         document: &Document,
-        brush: &BrushSnapshot,
-        transform: bool,
     ) -> Result<(), GpuRasterError> {
-        let _batch = startup.compiler.batch();
-        startup.finished = false;
-        startup.brush_ready = false;
-        let generation = startup.compiler.advance();
-        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
-        let styles = [StrokeTool::Brush, StrokeTool::Eraser].map(|tool| layer_render::DabStyle {
-            selection: document.working.selection.clone().map(Arc::new),
-            ..brush_style(document, brush, tool)
-        });
-        let reach = if mask || styles.iter().all(|s| s.is_stamp()) {
-            dry_material::Reach::NONE
-        } else {
-            dry_material::Reach::of(brush)
-        };
-        let [painting, erasing] = &styles;
-        let mut strokes = Needs::default();
-        strokes.stroke(self, painting, reach, mask, true);
-        if painting.symmetry.is_some() { strokes.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, reach, mask, true); }
-        strokes.require(&startup.compiler, BRUSH);
-        let mut eraser = Needs::default();
-        eraser.stroke(self, erasing, reach, mask, true);
-        let mut current = Needs::default();
-        if let Some(native) = &self.native_edit {
-            current.compute.extend(native.required_pipelines(document.composition().color.depth).cloned());
-        }
-        for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
-            needs.style_helpers(self, style, mask, true);
-        }
-        strokes.require(&startup.compiler, BRUSH);
-        if !mask && watercolor::simulates(painting) {
-            for deferred in watercolor::pipelines(self).deferred_kernels() {
-                startup.compiler.warm(deferred, ORDERED, generation);
-            }
-        }
-        eraser.warm(&startup.compiler, OTHER, generation);
-        startup.papers.clear();
-        for style in &styles {
-            startup.masks.style(&startup.compiler, style, BRUSH);
-            let doc_paper = (style.execution == BrushExecution::Watercolor).then(|| style.paper.clone()).flatten();
-            for binding in doc_paper.into_iter().chain(Self::style_paper_bindings(style)) {
-                let id = self.papers.require(&self.device, Some(&startup.compiler), &binding, BRUSH)?;
-                if !startup.papers.iter().any(|(_, existing)| *existing == id) {
-                    startup.papers.push((binding, id));
-                }
-            }
-        }
-        // Live transforms do not change document revision or brush settings.
-        // They still need their own shaders before an interactive frame runs.
-        if transform {
-            current.transform(self);
-        }
-        if let Some(retouch) = self.retouch.as_ref().filter(|r| r.prepared()) {
-            let (render, compute) = retouch.pipelines();
-            current.render.extend(render);
-            current.compute.extend(compute);
-        }
-        current.require(&startup.compiler, BRUSH);
         if startup.document_key.as_ref().is_none_or(|key| !key.matches(document)) {
             let shader = ShaderDocument::new(document);
             let mut required = Needs::default();
             required
                 .render
-                .extend(self.scene_pipelines.for_scene(self,document.scene(),&[]).cloned());
+                .extend(self.scene_pipelines.for_scene(self, document.scene(), &[]).cloned());
             if self.device.portable_blend() { required.compute.extend(self.portable_blend.pipelines.iter().cloned()); }
-            required.compute.extend([self.scene_pipelines.constant.2.clone(),self.scene_pipelines.fold.pipeline.clone()]);
-            if shader.key.watercolor {required.compute.push(self.pipelines.watercolor_compute.1.clone());}
+            required.compute.extend([self.scene_pipelines.constant.2.clone(), self.scene_pipelines.fold.pipeline.clone()]);
+            if shader.key.watercolor { required.compute.push(self.pipelines.watercolor_compute.1.clone()); }
             required.compute.extend(self.transforms.as_ref().unwrap().placement_pipelines());
             if self.native_edit.is_some() {
                 let mip = self.display_pipelines.get_or_insert_with(|| self.recipes.display.clone());
@@ -783,7 +749,7 @@ impl WgpuRasterizer {
             required.require(&startup.compiler, DOCUMENT);
             startup.document = required;
             startup.document_key = Some(Arc::new(shader));
-            let chains = scene::effect_chains(document.scene(),scene::EffectPreparation::Display);
+            let chains = scene::effect_chains(document.scene(), scene::EffectPreparation::Display);
             let cached = self.scene.as_ref().map(|s| &s.effects).or(self.validated_effects.as_ref());
             let blend_space = document.composition().blend;
             if !chains.iter().all(|(layers, execution)| cached.is_some_and(|cache| cache.chain_ready(document.scene(), layers, *execution, blend_space))) {
@@ -842,12 +808,83 @@ impl WgpuRasterizer {
                 startup.effects_ready = true;
             }
         }
+        Ok(())
+    }
+
+    fn prepare_startup_paint(
+        &mut self,
+        startup: &mut Startup,
+        document: &Document,
+        brush: &BrushSnapshot,
+        transform: bool,
+        generation: u64,
+    ) -> Result<(), GpuRasterError> {
+        let mut current = Needs::default();
+        if let Some(native) = &self.native_edit {
+            current.compute.extend(native.required_pipelines(document.composition().color.depth).cloned());
+        }
+        if transform {
+            current.transform(self);
+        }
+        if let Some(retouch) = self.retouch.as_ref().filter(|r| r.prepared()) {
+            let (render, compute) = retouch.pipelines();
+            current.render.extend(render);
+            current.compute.extend(compute);
+        }
+        current.require(&startup.compiler, DOCUMENT);
+
+        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
+        let styles = [StrokeTool::Brush, StrokeTool::Eraser].map(|tool| layer_render::DabStyle {
+            selection: document.working.selection.clone().map(Arc::new),
+            ..brush_style(document, brush, tool)
+        });
+        let reach = if mask || styles.iter().all(|s| s.is_stamp()) {
+            dry_material::Reach::NONE
+        } else {
+            dry_material::Reach::of(brush)
+        };
+        let [painting, erasing] = &styles;
+        let mut strokes = Needs::default();
+        strokes.stroke(self, painting, reach, mask, true);
+        if painting.symmetry.is_some() {
+            strokes.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, reach, mask, true);
+        }
+        strokes.require_generation(&startup.compiler, STARTUP_BRUSH, generation);
+        let mut eraser = Needs::default();
+        eraser.stroke(self, erasing, reach, mask, true);
+        for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
+            needs.style_helpers(self, style, mask, true);
+        }
+        strokes.require_generation(&startup.compiler, STARTUP_BRUSH, generation);
+        if !mask && watercolor::simulates(painting) {
+            for deferred in watercolor::pipelines(self).deferred_kernels() {
+                startup.compiler.warm(deferred, ORDERED, generation);
+            }
+        }
+        eraser.warm(&startup.compiler, OTHER, generation);
+        startup.masks.reset_requests();
+        startup.papers.clear();
+        for style in &styles {
+            startup.masks.style(&startup.compiler, style, STARTUP_BRUSH, Some(generation));
+            let doc_paper = (style.execution == BrushExecution::Watercolor).then(|| style.paper.clone()).flatten();
+            for binding in doc_paper.into_iter().chain(Self::style_paper_bindings(style)) {
+                let id = self.papers.require_with_generation(&self.device, Some(&startup.compiler), &binding, STARTUP_BRUSH, Some(generation))?;
+                if !startup.papers.iter().any(|(_, existing)| *existing == id) {
+                    startup.papers.push((binding, id));
+                }
+            }
+        }
+        self.papers.retire_startup_bakes(generation);
+        let brush_key = ShaderBrushKey::new(document, brush);
+        let reset_progress = startup.brush.as_ref() != Some(&brush_key) || startup.transform != transform || startup.brush_total == 0;
         startup.current = current;
         startup.strokes = strokes;
-        startup.brush = Some(ShaderBrushKey::new(document, brush));
+        startup.brush = Some(brush_key);
         startup.transform = transform;
-        startup.brush_total = startup.brush_remaining(&self.papers);
-        startup.brush_done = 0;
+        if reset_progress {
+            startup.brush_total = startup.brush_remaining(&self.papers);
+            startup.brush_done = 0;
+        }
         Ok(())
     }
     pub fn poll_startup(&mut self) -> Result<StartupProgress, GpuRasterError> {
@@ -869,8 +906,9 @@ impl WgpuRasterizer {
             return Ok(StartupProgress::COMPLETE);
         }
         if let Some(startup) = &mut self.startup {
-            for (binding,id) in &mut startup.papers {
-                *id=self.papers.require(&self.device,Some(&startup.compiler),binding,BRUSH)?;
+            let brush_generation = startup.brush_generation;
+            for (binding, id) in &mut startup.papers {
+                *id = self.papers.require_with_generation(&self.device, Some(&startup.compiler), binding, STARTUP_BRUSH, Some(brush_generation))?;
             }
             let masks = startup.masks.take_ready()?;
             for (id, mask) in masks {
@@ -913,19 +951,36 @@ impl WgpuRasterizer {
                 }
             }
         }
+        if let Some(error) = startup.document.error() {
+            return Err(GpuRasterError::Effect(error));
+        }
+        if startup.transform && let Some(error) = startup.current.error() {
+            return Err(GpuRasterError::Effect(error));
+        }
+        if let Some(lit) = &self.paper_lighting
+            && let Some(id) = paper::PaperTile::id_for(&lit.binding)
+            && let Some(error) = self.papers.error(&id)
+        {
+            return Err(GpuRasterError::Effect(error));
+        }
         let canvas_ready = startup.document.ready() && startup.document_key.is_some() && startup.effects_ready
             && (!startup.transform || startup.current.ready());
         let brush_ready = canvas_ready && startup.current.ready() && startup.strokes.ready() && startup.masks.ready()
             && startup.papers.iter().all(|(_,id)| self.papers.view(id).is_some());
         startup.brush_ready = brush_ready;
-        startup.brush_unavailable = !brush_ready && (startup.current.failed() || startup.strokes.failed());
+        startup.brush_unavailable = !brush_ready && (
+            startup.current.failed()
+                || startup.strokes.failed()
+                || startup.papers.iter().any(|(_, id)| self.papers.error(id).is_some())
+        );
         startup.finished = brush_ready
             && !startup.host_catalog_pending
             && startup.compiler.pending() == 0;
         let pending = startup.compiler.pending();
-        startup.shader_peak = startup.shader_peak.max(pending);
+        let display_pending = startup.compiler.pending_class(Class::Required);
+        startup.shader_peak = startup.shader_peak.max(display_pending);
         if startup.shader_peak > 0 {
-            startup.shaders = startup.shaders.max(1.0 - pending as f32 / startup.shader_peak as f32);
+            startup.shaders = startup.shaders.max(1.0 - display_pending as f32 / startup.shader_peak as f32);
         }
         if brush_ready {
             startup.brush_done = startup.brush_total;
@@ -940,7 +995,7 @@ impl WgpuRasterizer {
             brush_ready,
             brush_unavailable: startup.brush_unavailable,
             complete: startup.finished,
-            shaders: if startup.finished || startup.brush_unavailable && pending == 0 { 1.0 } else { startup.shaders },
+            shaders: if (canvas_ready && display_pending == 0) || startup.finished || startup.brush_unavailable && pending == 0 { 1.0 } else { startup.shaders },
             brush_done: startup.brush_done,
             brush_total: startup.brush_total,
         };
@@ -1644,6 +1699,23 @@ mod gpu_tests {
         let healthy = Deferred::new(|| 3u32);
         assert!(!r.compilation.require([&healthy], BRUSH));
         crate::test_support::wait_until("another kernel compiles", || healthy.ready().then_some(()).ok_or(()));
+    }
+
+    #[test]
+    fn failed_required_display_recipe_fails_poll_startup() {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let document = Document::new(layer_core::PortableId::random(), 64, 64,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut startup = Startup::new(r.compilation.clone()).unwrap();
+        startup.document_key = Some(Arc::new(ShaderDocument::new(&document)));
+        let broken = Deferred::pipeline(|_| -> crate::Compilation<wgpu::ComputePipeline> { panic!("display recipe failed") });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.compilation.blocking(|| { broken.compile(); });
+        }));
+        startup.document.compute.push(broken);
+        r.startup = Some(startup);
+        let err = r.poll_startup().unwrap_err();
+        assert!(err.to_string().contains("display recipe failed"), "{err}");
     }
     #[test]
     fn restore_readiness_admits_the_integer_normalizer_without_the_float_recipe() {
@@ -2357,6 +2429,68 @@ mod gpu_tests {
             "a startup job finishing after brush readiness leaves the woken host a frame that completes startup: {:?}",r.outstanding_terms());
         assert!(r.poll_startup().unwrap().complete);
         drop(r);drop(reference);finish_shader_compiler_shutdown();
+    }
+
+    #[test]
+    fn startup_runnable_wakes_worker_without_demanding_host_canvas_frames() {
+        let color = Default::default();
+        let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut r = crate::test_support::staged_renderer(&reference, color);
+        let (wake, woken) = mpsc::channel();
+        r.set_preparation_wake(Arc::new(move || { let _ = wake.send(()); }));
+        let doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+        );
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        let assert_worker_only = |r: &WgpuRasterizer| {
+            let stamp = r.stamp();
+            let outlook = r.outlook(stamp);
+            assert_eq!(WgpuRasterizer::host_demand(outlook, stamp), layer_render::FrameDemand::Wait);
+            assert_eq!(r.host_frame_demand(), layer_render::FrameDemand::Wait);
+            assert_eq!(
+                crate::frame_demand::classify(&crate::frame_demand::DemandState::worker(stamp.ns, outlook, Default::default())),
+                crate::frame_demand::Demand::Runnable,
+            );
+            assert_eq!(r.frame_demand(), layer_render::FrameDemand::Work);
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        r.prepare_startup(&doc, &brush, false).unwrap();
+        let mut saw_startup_bake_runnable = false;
+        loop {
+            if r.startup_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
+                saw_startup_bake_runnable = true;
+                assert!(r.paper_work_outstanding().is_none());
+                assert_worker_only(&r);
+            }
+            let progress = r.poll_startup().unwrap();
+            if r.startup_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
+                saw_startup_bake_runnable = true;
+                assert!(r.paper_work_outstanding().is_none());
+                assert_worker_only(&r);
+            }
+            if progress.brush_ready { break; }
+            assert!(std::time::Instant::now() < deadline, "Pencil startup timed out");
+            let _ = woken.recv_timeout(Duration::from_millis(5));
+        }
+        assert!(saw_startup_bake_runnable);
+        r.prepare_startup(&doc, &brush, false).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let job = r.startup.as_ref().unwrap().compiler.enqueue(BRUSH, move || held.recv().map_err(|e| e.to_string()));
+        let progress = r.poll_startup().unwrap();
+        assert!(progress.brush_ready && !progress.complete);
+        release.send(()).unwrap();
+        while !r.startup.as_ref().unwrap().compiler.job_ready(job) {
+            woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).expect("startup job wake");
+        }
+        assert_eq!(r.startup_outstanding(), Some(crate::frame_demand::Outstanding::Runnable));
+        assert_worker_only(&r);
+        assert!(r.poll_startup().unwrap().complete);
+        drop(r);
+        drop(reference);
+        finish_shader_compiler_shutdown();
     }
 
     #[test]

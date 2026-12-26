@@ -924,7 +924,7 @@ fn workspace_presenter_prepares_chrome_before_first_panel_parameters() {
             (wgpu::TextureFormat::Rgba8UnormSrgb, layer_render_wgpu::SdrSurfaceColor::Srgb),
             (wgpu::TextureFormat::Rgba16Float, layer_render_wgpu::SdrSurfaceColor::WindowsScrgb),
         ] {
-            let mut presenter = workspace_presenter(renderer, format, color).unwrap();
+            let mut presenter = workspace_presenter(renderer, format, color, true).unwrap();
             assert!(!presenter.chrome_ready(), "{kind}/{format:?}: cold chrome must prepare asynchronously");
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             while !presenter.prepare_chrome(renderer) {
@@ -4268,6 +4268,84 @@ fn navigator_only_refresh_does_not_stall_composed_chrome_presents() {
     assert!(
         harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
         "composed UI frame after Navigator-only refresh must present immediately without waiting for the 240ms canvas quiet window"
+    );
+    harness.stop();
+}
+
+#[test]
+fn ui_frames_present_at_once_while_startup_brush_is_still_compiling() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome startup brush test"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let mut harness = QuietWorker::start_with_first_present(
+        [128, 128],
+        [128, 128],
+        false,
+        CanvasPlatform::test(),
+        0,
+        Some(chrome.clone()),
+        |_| {},
+    );
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+    harness.worker.clock.observe(1_000_000_000, 120_000_000);
+    std::thread::sleep(Duration::from_millis(260));
+    chrome.publish(&texture, 0);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
+        "baseline idle canvas must be past the 240ms quiet window"
+    );
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.finish_startup_catalog();
+    let pencil = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+    harness.worker.prepare_startup(harness.document.clone(), pencil, false).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_unready = false;
+    let mut presented_while_compiling = false;
+    while !harness.worker.startup.complete {
+        let _ = harness.worker.ready().unwrap();
+        assert_ne!(
+            harness.worker.next_frame(),
+            FrameDemand::Work,
+            "StartupBrush work must not demand a host canvas frame"
+        );
+        if !harness.worker.startup.brush_ready {
+            saw_unready = true;
+            if !presented_while_compiling {
+                chrome.publish(&texture, 0);
+                assert!(
+                    harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
+                    "UI frame must present at once while StartupBrush is still compiling"
+                );
+                presented_while_compiling = true;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "StartupBrush must complete without host canvas frames: {:?}", harness.worker.startup);
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
+        while harness.woke_rx.try_recv().is_ok() {}
+    }
+    assert!(saw_unready && presented_while_compiling, "test must observe UI present before StartupBrush finishes");
+    assert!(harness.worker.startup.brush_ready);
+    assert_ne!(harness.worker.next_frame(), FrameDemand::Work);
+
+    chrome.publish(&texture, 0);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
+        "UI frame after StartupBrush completes must present immediately without resetting the quiet window"
     );
     harness.stop();
 }
@@ -8110,4 +8188,36 @@ fn tab_switch_holds_incoming_navigator_publication_until_canvas_handoff_presents
         .expect("Navigator overview must publish as soon as B's canvas handoff presents");
     assert_eq!(published.generation, 7, "published Navigator must carry its target generation");
     assert_eq!(published.document_extent, extent, "published Navigator must carry its rendered document extent");
+}
+
+#[test]
+fn stale_startup_reply_is_ignored_and_presenter_replacement_bumps_generation() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        64,
+        64,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+    let (mut worker, _commands, _chrome, replies) = channels(document.composition().color);
+    worker.prepare_startup(document.clone(), brush.clone(), false).unwrap();
+    let gen1 = worker.startup_generation;
+    worker.prepare_startup(document, brush, false).unwrap();
+    let gen2 = worker.startup_generation;
+    assert_ne!(gen1, gen2);
+    replies.send(Reply::Startup(gen1, layer_render_wgpu::StartupProgress::COMPLETE)).unwrap();
+    worker.ready().unwrap();
+    assert!(!worker.startup.canvas_ready && !worker.startup.brush_ready);
+    replies.send(Reply::Startup(gen2, layer_render_wgpu::StartupProgress { canvas_ready: true, brush_ready: false, ..Default::default() })).unwrap();
+    worker.ready().unwrap();
+    assert!(worker.startup.canvas_ready && !worker.startup.brush_ready);
+
+    struct DummyWaker;
+    impl ctk_loop::LoopWaker for DummyWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+    let (detached_worker, detached) = RenderWorker::detached(Default::default(), Arc::new(NoopWake), Arc::new(DummyWaker));
+    let g0 = detached_worker.presenter_generation();
+    detached.set_glass_ready(true);
+    detached.replace_presenter();
+    assert_eq!(detached_worker.presenter_generation(), g0 + 1);
+    assert!(detached_worker.glass_ready());
 }

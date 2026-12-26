@@ -1,25 +1,25 @@
 use super::*;
 
-const CLASSES:[Class;6]=[Class::Required,Class::Validation,Class::Ordered,Class::Visible,Class::Anticipated,Class::Background];
+const CLASSES:[Class;7]=[Class::Required,Class::StartupBrush,Class::Validation,Class::Ordered,Class::Visible,Class::Anticipated,Class::Background];
 
 #[test]
 fn every_compile_class_completes_but_wakes_only_real_waiters_and_required_failures() {
     let mut missing=Vec::new();
-    for class in CLASSES {for failed in [false,true] {for generation in [None,Some(0)] {
+    for class in CLASSES {for failed in [false,true] {for (generation,wait) in [(None,true),(Some(0),true),(Some(0),false)] {
         let mut queue=Queue::<()>::new(1);
         let owner=queue.owner();
         let called=Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count=called.clone();
         queue.owners.get_mut(&owner).unwrap().wake=Some(Arc::new(move||{count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}));
-        queue.submit(Key::Job(1),Demand {owner,generation,class},false,||());
+        queue.submit(Key::Job(1),Demand {owner,generation,class,wait},false,||());
         let job=queue.take(Instant::now(),true).unwrap();
         let wakes=queue.finish(job.key,job.class,job.independent,if failed {Err(Failed::Durable("compile failure".into()))}else {Ok(())});
         assert!(!queue.entries.contains_key(&Key::Job(1)));
         assert_eq!(queue.check(owner).is_err(),failed && class.required());
         for (_,wake) in wakes {wake();}
         let actual=called.load(std::sync::atomic::Ordering::Relaxed);
-        let expected=usize::from(generation.is_none() || failed && class.required());
-        if actual!=expected {missing.push((class,failed,generation,actual,expected));}
+        let expected=usize::from(wait || failed && class.required());
+        if actual!=expected {missing.push((class,failed,generation,wait,actual,expected));}
     }}}
     assert!(missing.is_empty(),"compile completion wake classes differ: {missing:?}");
 }
@@ -30,7 +30,7 @@ fn an_optional_warming_failure_neither_wakes_nor_fails_its_owner() {
         let mut queue=Queue::<()>::new(1);
         let owner=queue.owner();
         queue.owners.get_mut(&owner).unwrap().wake=Some(Arc::new(||{}));
-        for class in classes {queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class},false,||());}
+        for class in classes {queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class,wait:false},false,||());}
         let job=queue.take(Instant::now(),true).unwrap();
         assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("compile failure".into()))).is_empty(),"{classes:?}");
         assert!(queue.check(owner).is_ok(),"{classes:?}");
@@ -42,7 +42,7 @@ fn stale_generations_and_retired_compile_owners_receive_no_completion() {
     for class in CLASSES {for retire in [false,true] {
         let mut queue=Queue::<()>::new(1);let owner=queue.owner();
         queue.owners.get_mut(&owner).unwrap().wake=Some(Arc::new(||panic!("a retired demand woke")));
-        queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class},false,||());
+        queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class,wait:class == Class::StartupBrush},false,||());
         let job=queue.take(Instant::now(),true).unwrap();
         if retire {queue.owners.remove(&owner);}else {queue.owners.get_mut(&owner).unwrap().generation+=1;}
         assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("stale failure".into()))).is_empty());
@@ -244,7 +244,7 @@ fn a_background_compile_that_fails_once_retries_after_a_backoff_and_succeeds() {
 fn a_required_compile_that_keeps_failing_gives_up_and_fails_only_that_recipe() {
     let mut queue=Queue::<()>::new(1);
     let owner=queue.owner();
-    queue.submit(Key::Job(1),Demand {owner,generation:None,class:Class::Required},false,||());
+    queue.submit(Key::Job(1),Demand {owner,generation:None,class:Class::Required,wait:true},false,||());
     for attempt in 1..native::COMPILE_ATTEMPTS {
         let job=queue.take(Instant::now()+Duration::from_secs(3600),true).expect("the retry is scheduled");
         assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Retry {message:"internal".into(),attempt,work:()})).is_empty());

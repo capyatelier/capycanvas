@@ -3099,6 +3099,9 @@ fn brush_loading_view_reports_real_progress_or_text_only_and_hides_when_ready_or
     assert_eq!(s.brush_loading(), None);
 
     s.renderer_mut().painting_unready = true;
+    s.drawing_switch_pending = true;
+    assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: None }));
+    s.drawing_switch_pending = false;
     assert_eq!(s.brush_loading(), Some(BrushLoadingView { progress: None }));
 
     s.renderer_mut().brush_progress = Some((0, 1));

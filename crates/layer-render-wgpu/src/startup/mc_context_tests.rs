@@ -302,13 +302,13 @@ fn context_selection_stroke_declaration_covers_selected_brush_startup() {
             ..Default::default()
         });
         let declared = demanded(renderer, ANTICIPATED);
-        let before = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, BRUSH);
+        let before = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, STARTUP_BRUSH);
         document.working.selection = Some(layer_core::Selection::polygon(vec![
             layer_core::Point { x: 0., y: 0. }, layer_core::Point { x: 64., y: 0. },
             layer_core::Point { x: 64., y: 64. }, layer_core::Point { x: 0., y: 64. },
         ]).unwrap());
         renderer.prepare_startup(document, brush, false).unwrap();
-        let after = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, BRUSH);
+        let after = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, STARTUP_BRUSH);
         let added: HashSet<_> = after.difference(&before).copied().collect();
         assert!(!added.is_empty());
         assert!(added.is_subset(&declared), "unwarmed selected-brush recipes: {:?}",
@@ -322,11 +322,11 @@ fn context_size_warming_covers_the_real_resized_brush_startup() {
     fixture(|renderer, document, brush, batch| {
         renderer.prepare_context(document, brush, PreparationContext::default());
         let declared = demanded(renderer, BACKGROUND);
-        let before = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, BRUSH);
+        let before = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, STARTUP_BRUSH);
         let mut resized = brush.clone();
         resized.diameter = 128.;
         renderer.prepare_startup(document, &resized, false).unwrap();
-        let after = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, BRUSH);
+        let after = compile::tests::demands(&renderer.startup.as_ref().unwrap().compiler, STARTUP_BRUSH);
         let added: HashSet<_> = after.difference(&before).copied().collect();
         assert!(!added.is_empty(), "the resize must cross a material-kernel size boundary");
         assert!(added.is_subset(&declared), "unwarmed resized-brush recipes: {:?}",
