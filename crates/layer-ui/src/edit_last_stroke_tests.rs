@@ -567,13 +567,27 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
 }
 
 #[test]
+fn the_brush_editor_hint_points_at_the_canvas_beside_it() {
+    let l = Localizer::shared(UiLanguage::English);
+    for (bounds, viewport, phone, expected) in [
+        ([780., 56., 596., 800.], [1400., 900.], false, "← Draw on the canvas to try"),
+        ([24., 56., 596., 800.], [1400., 900.], false, "Draw on the canvas to try →"),
+        ([0., 420., 390., 424.], [390., 844.], true, "↑ Draw on the canvas to try"),
+        ([444., 0., 400., 390.], [844., 390.], true, "← Draw on the canvas to try"),
+    ] {
+        let [x, y, width, height] = bounds;
+        assert_eq!(crate::brush_settings::pad_hint(Bounds { x, y, width, height }, Some(viewport), phone, &l).as_ref(), expected);
+    }
+}
+
+#[test]
 fn edit_last_stroke_outline_label_search_alias_and_removed_framing_statuses() {
     let mut s = session(Platform::Gtk);
     s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
-    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    assert_eq!(view.pad_hint.as_ref(), "← Draw on the canvas to try");
     let bar = view.edit_last_stroke.as_ref().unwrap();
     assert!(!bar.active);
     assert_eq!(bar.label.as_ref(), "Update last stroke");
@@ -581,7 +595,7 @@ fn edit_last_stroke_outline_label_search_alias_and_removed_framing_statuses() {
 
     invoke(&mut s, CommandId::EditLastStroke);
     let view = s.state.brush_settings.as_ref().unwrap();
-    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    assert_eq!(view.pad_hint.as_ref(), "← Draw on the canvas to try");
     let bar = view.edit_last_stroke.as_ref().unwrap();
     assert!(bar.active);
     assert_eq!(bar.label.as_ref(), "Update last stroke");
@@ -601,7 +615,7 @@ fn edit_last_stroke_outline_label_search_alias_and_removed_framing_statuses() {
     s.sync_camera();
     s.refresh_brush_settings();
     let view = s.state.brush_settings.as_ref().unwrap();
-    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    assert_eq!(view.pad_hint.as_ref(), "← Draw on the canvas to try");
     let bar = view.edit_last_stroke.as_ref().unwrap();
     assert_eq!(bar.status, None);
 

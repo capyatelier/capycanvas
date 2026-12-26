@@ -1997,6 +1997,19 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub pad_ground: bool,
     pub meta: Option<&'a crate::brush_library::BrushMeta>,
     pub bounds: crate::Bounds,
+    pub viewport: Option<[f32; 2]>,
+}
+
+pub(crate) fn pad_hint(bounds: crate::Bounds, viewport: Option<[f32; 2]>, phone: bool, localizer: &Localizer) -> Arc<str> {
+    let text = localizer.text(MessageId::BRUSH_EDIT_LAST_STROKE_HINT);
+    let (left, right) = (bounds.x, viewport.map_or(0., |[width, _]| width - bounds.x - bounds.width));
+    if phone && bounds.y > left.max(right) {
+        format!("↑ {text}")
+    } else if right > left {
+        format!("{text} →")
+    } else {
+        format!("← {text}")
+    }.into()
 }
 
 pub(crate) struct DormantSettings<'a> {
@@ -2053,7 +2066,7 @@ pub(crate) fn unavailable_view(
         naming: false,
         pad_in_color: false,
         pad_ground: false,
-        pad_hint: localizer.text(MessageId::BRUSH_EDIT_LAST_STROKE_HINT),
+        pad_hint: Arc::from(""),
         can_undo: false,
         can_redo: false,
         undo_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_UNDO).to_string(),
@@ -2940,7 +2953,7 @@ pub(crate) fn view(
         naming: session.naming,
         pad_in_color: input.pad_in_color,
         pad_ground: input.pad_ground,
-        pad_hint: localizer.text(MessageId::BRUSH_EDIT_LAST_STROKE_HINT),
+        pad_hint: pad_hint(input.bounds, input.viewport, session.phone, localizer),
         can_undo: history.can(false),
         can_redo: history.can(true),
         undo_tooltip: undo_step_tooltip(history, false, localizer),

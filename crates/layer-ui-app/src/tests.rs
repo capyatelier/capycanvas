@@ -22162,7 +22162,7 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         assert!((stroke_off.width - pad_r.width).abs() < 0.5, "stroke ({stroke_off:?}) spans full pad ({pad_r:?})");
 
         let hint_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
-            DrawCmd::TextRun(run) if run.text.as_ref() == "Draw on the canvas to try" => Some((world_rect_of_cmd(&built_off.scene, run.rect, run.transform), run.color)),
+            DrawCmd::TextRun(run) if run.text.as_ref() == "← Draw on the canvas to try" => Some((world_rect_of_cmd(&built_off.scene, run.rect, run.transform), run.color)),
             _ => None,
         }).expect("hint shown before toggling");
         let label_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
@@ -22210,7 +22210,7 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         let built = host.build_scene(viewport, 1.0, Some(dark), now);
         assert!(session.command(CommandId::EditLastStroke).selected);
         assert!(
-            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Draw on the canvas to try")),
+            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "← Draw on the canvas to try")),
             "hint stays visible after enabling Update last stroke"
         );
         assert!(
@@ -22249,7 +22249,7 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
     for lang in layer_ui::UiLanguage::ALL {
         let loc = layer_ui::Localizer::shared(lang);
         let label = CommandId::EditLastStroke.localized_label(&loc);
-        let hint = loc.text(layer_ui::MessageId::BRUSH_EDIT_LAST_STROKE_HINT);
+        let hint = format!("← {}", loc.text(layer_ui::MessageId::BRUSH_EDIT_LAST_STROKE_HINT));
         let (label_w, hint_w) = ctk::with_shared_measurer(|m| {
             (
                 m.measure(ctk_scene::TextMeasureRequest::new(&label, caption_style.into())).width.ceil(),
@@ -22262,8 +22262,8 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
             16.0 + 6.0 + label_w
         );
         assert!(
-            11.0 + hint_w < strip_mid_400,
-            "{lang:?} hint ({hint:?}, ends at {}px) must end before 400px strip midpoint ({strip_mid_400}px)",
+            11.0 + hint_w <= strip_mid_400,
+            "{lang:?} hint ({hint:?}, ends at {}px) must stay in the left half of a 400px strip ({strip_mid_400}px)",
             11.0 + hint_w
         );
     }

@@ -130,6 +130,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     view.bounds = bounds;
                     view.narrow = narrow;
                     view.phone = phone;
+                    view.pad_hint = brush_settings::pad_hint(bounds, Some(viewport), phone, &self.state.localization);
                     view.tile_scale = floating_brush_settings_scale(narrow, phone, DrawerScale::floating_panel(viewport));
                 }
                 return Ok(if changed_layout {
@@ -160,6 +161,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && let Some(view) = self.state.brush_settings.as_mut()
                 {
                     view.bounds = bounds;
+                    view.pad_hint = brush_settings::pad_hint(bounds, Some(viewport), false, &self.state.localization);
                 }
                 if let Some(pos) = committed
                     && self.state.workspace.layout.brush_settings_position != Some(pos)
@@ -1741,6 +1743,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }),
             meta: self.tools.brushes.get(&preset).and_then(|own| own.meta.as_ref()),
             bounds,
+            viewport,
         };
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);
         view.tile_scale = tile_scale;

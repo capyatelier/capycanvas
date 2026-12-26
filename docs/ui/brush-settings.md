@@ -61,8 +61,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   handles (plain drag with a mouse, hold-then-drag on touch and pen, stationary
   hold opens the row menu). A preview strip (`DrawerScale::brush_preview_height`,
   81 px in the floating window, 64 px unscaled) spans the panel under the
-  header on the Settings page, with the quiet **Draw on the canvas to try** hint
-  at the top left and the compact **Update last stroke** checkbox (or its status)
+  header on the Settings page, with the quiet **Draw on the canvas to try** hint,
+  whose arrow points at the canvas beside the panel, at the top left and the compact **Update last stroke** checkbox (or its status)
   at the bottom right of the strip (absent on the Brushes page);
   the section list sits below it on the left with the brush **Engine** (`brush_type`)
   label and quiet edit button pinned at the bottom of the sidebar, and the page
