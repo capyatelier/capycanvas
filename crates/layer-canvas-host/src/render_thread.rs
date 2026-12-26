@@ -1836,7 +1836,7 @@ impl RenderWorker {
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
-            held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None,
+            held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
         };
         (worker, detached)
     }
@@ -2852,10 +2852,14 @@ pub struct DetachedWorker {
     held_live_outcomes: VecDeque<layer_render::LiveEditOutcome>,
     held_frames: Option<Vec<Frame>>,
     proof_lut: Option<Arc<layer_color::ProofLut>>,
+    color_samples: Vec<u64>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl DetachedWorker {
+    pub fn answer_color_samples(&mut self, rgba: [f32; 4]) {
+        for request_id in self.color_samples.drain(..) { let _ = self.replies.send(Reply::ColorSample(Ok(layer_render::ColorSample { request_id, rgba, layer: None }))); }
+    }
     pub fn hold_snapshots(&mut self) { self.held_snapshots.get_or_insert_with(Vec::new); }
     pub fn answer_snapshots(&mut self, answer: impl Fn(&layer_render::SnapshotRequest) -> Result<layer_render::SnapshotResult, String>) -> usize {
         let held = self.held_snapshots.as_mut().map(std::mem::take).unwrap_or_default();
@@ -2896,6 +2900,7 @@ impl DetachedWorker {
                     reply.send(Ok(()));
                 }
                 Command::Hidden(hidden) => self.hidden = hidden,
+                Command::ColorSample(request) => self.color_samples.push(request.request_id),
                 _ => {}
             }
         }

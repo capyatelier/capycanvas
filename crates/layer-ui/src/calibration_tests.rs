@@ -212,7 +212,7 @@ fn calibration_touch_loupe_samples_released_contact_without_changing_paint_color
     picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, [400., 400.]);
     assert!(s.eyedropper.calibration.is_some());
     picker_hold_frame(&mut s);
-    assert_eq!(s.color_picker_overlay().unwrap().center, [400., 356.]);
+    assert_eq!(s.color_picker_overlay().unwrap().center, [400., 333.]);
     assert_eq!(s.color_picker_overlay().unwrap().sample, [400., 400.]);
     picker_pointer(&mut s, 8, ContactPhase::Move, PointerKind::Touch, [420., 430.]);
     let point = s.state.camera.input_transform().map(Point { x: 420., y: 430. });

@@ -4545,7 +4545,7 @@ mod tests {
                     host.prepare_canvas_frame(due, due, true).unwrap();
                     let overlay = host.session.color_picker_overlay();
                     if flags == SampleFlags::NONE {
-                        let expected_offset = (320. / 25.4) * 10.;
+                        let expected_offset = (320. / 25.4) * 10. + 23. * 2.;
                         assert!((overlay.unwrap().center[1] - (450. - expected_offset)).abs() < 0.001);
                     } else {
                         assert!(overlay.is_none());

@@ -569,7 +569,7 @@ fn pending_presentation_keeps_picker_changes_even_when_the_view_and_cursor_are_u
     let geometry = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
     let mut previous = Presentation { view, geometry, cursor: Vec::new(), picker: None };
     let mut picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.],
-        sample: [160., 180.], scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
+        sample: [160., 180.], scale: 2., radius: 69., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
     assert!(!previous.matches(view, geometry, &[], Some(picker)));
     previous.picker = Some(picker);
     assert!(previous.matches(view, geometry, &[], Some(picker)));
@@ -597,7 +597,7 @@ fn presenting_frame(presentation: Presentation) -> Command {
 fn deferred_artwork_cannot_replay_an_older_picker_after_a_newer_presentation() {
     let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.], sample: [160., 180.],
-        scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
+        scale: 2., radius: 69., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
     let presentation = |shown: bool| Presentation { view, geometry: Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. },
         cursor: Vec::new(), picker: shown.then_some(picker) };
     for shown in [false, true] {

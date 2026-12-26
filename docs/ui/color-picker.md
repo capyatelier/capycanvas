@@ -237,8 +237,9 @@ the settings drawer open. Hold timing, movement slop and sequence
 ownership belong to each client; sampling, preview, acceptance and cancellation belong
 to shared Rust.
 The lift is 10 mm from a reliable logical monitor height and its physical height,
-clamped to 36–64 logical pixels, or 44 when those facts are unavailable. Shells
-convert the result using the actual canvas scale.
+plus 23 logical pixels, clamped to 59–87 logical pixels, or 67 when those facts
+are unavailable. Edit Color's picker uses the same lift. Shells convert the
+result using the actual canvas scale.
 
 Entering the picker retires existing navigation contacts, including a resting
 palm. Their later movement cannot resume navigation, and their pending hold
@@ -249,9 +250,19 @@ Consumed contacts are identified by pointer kind and ID together; a touch must
 not capture a mouse or pen that has the same numeric ID.
 Focus loss and surface teardown also cancel captured native contacts.
 
-The loupe has a 2× interior, a tiny central cross, and a 14-logical-pixel split ring with the
+The loupe is `LOUPE_RADIUS`, 69 logical pixels, from its center to its edge. It
+has a 2× interior, a tiny central cross, and a 21-logical-pixel split ring with the
 candidate on top and the original selected color below. Fine edge reflections
-give it a glass appearance, with no thick outer stroke or shadow. The interior
+give it a glass appearance, with no thick outer stroke or shadow.
+It opens and closes with the color wheel's compare spring (`COMPARE_SPRING`). Under
+a finger it grows up from its lower edge, which stays where it is; for a mouse or
+pen it grows from its center. It is placed at its full size, so clamping at a
+viewport edge does not depend on the spring. It closes in its last color, on lift,
+on cancellation and when a second finger takes over, and is gone the first time it
+reaches zero. Input never waits for it: painting and navigation work while it
+closes, and a new hold carries on from its current size and speed. With reduced
+motion it appears and disappears at once. The pipette cursor never animates.
+`ColorLoupe` gives the shape at any size; the canvas owner runs the spring. The interior
 circle uses analytic antialiasing, and the tiny crosshair has a thin white
 keyline. Hover updates the color wheel as a reversible preview and does not
 change brush state or color history. Cancellation, pointer exit and committed
@@ -259,8 +270,7 @@ colors invalidate pending preview results and refresh synchronously.
 Apple stages motion-published previews into their own snapshot field, so only the
 color panel re-evaluates, and rasterizes preview wheel fields on a serial worker with
 the same one-running, one-pending policy. The Mac and iPad apps send `cursor_leave`
-when hover ends (a pointer cancel would end picking) and arm the finger hold with
-UIKit's 0.5 s timing and 10 pt slop. The loupe stays
+when hover ends (a pointer cancel would end picking). The loupe stays
 on the canvas GPU path; preview work never mutates brush colors or history.
 Sampling uses artwork coordinates independent of canvas zoom, rotation, flips,
 selection boundaries and display/proof transforms. The zoomed interior is a

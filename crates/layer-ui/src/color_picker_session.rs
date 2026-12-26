@@ -114,16 +114,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             ColorPickerAction::Style { style } => self.state.color_picker.style = style,
-            ColorPickerAction::Editor { original, touch_offset } => {
-                if !touch_offset.is_finite() || touch_offset < 0. {
-                    return Err("Invalid touch offset".into());
-                }
+            ColorPickerAction::Editor { original } => {
                 original.validate()?;
                 self.cancel_picker();
                 self.start_picker()?;
                 self.eyedropper.editor = true;
                 self.eyedropper.picking.original = Some(original);
-                self.eyedropper.picking.touch_offset = touch_offset;
                 self.state.color_picker.picked = None;
             }
             ColorPickerAction::Source { layer } => {
@@ -241,7 +237,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.eyedropper.picking.touch = Some(id);
             self.eyedropper.picking.held_at = self.eyedropper.calibration.is_none().then_some(position);
-            self.eyedropper.picking.touch_offset = self.eyedropper.finger_offset.unwrap_or_else(|| crate::finger_loupe_offset(None, self.surface_scale()));
             self.picker_position(position);
             let change = self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true);
             reply.change = reply.change.merged(change);
@@ -378,9 +373,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut center = position;
         if picking.touch.is_some() {
-            center[1] -= picking.touch_offset;
+            center[1] -= self.eyedropper.finger_offset.unwrap_or_else(|| crate::finger_loupe_offset(None, scale));
         }
-        let radius = 46. * scale;
+        let radius = crate::LOUPE_RADIUS * scale;
         for (i, value) in center.iter_mut().enumerate() {
             *value = value.clamp(
                 radius + 2. * scale,
@@ -393,7 +388,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Physical surface geometry and document-linear colors; display-only GPU
     /// lens samples the existing artwork texture without a CPU image readback.
-    pub fn color_picker_overlay(&self) -> Option<ColorPickerOverlay> {
+    pub fn color_loupe(&self) -> Option<crate::ColorLoupe> {
         let picking = &self.eyedropper.picking;
         if self.targeted_curve.is_some() || picking.previous.is_none() || picking.finishing || self.state.settings_open {
             return None;
@@ -403,15 +398,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         let old = picking.original?;
         let new = self.state.color_picker.preview.unwrap_or(old);
         let space = self.engine.document().composition().color.space;
-        Some(ColorPickerOverlay {
+        let full = ColorPickerOverlay {
             sample_color_only: self.eyedropper.calibration.is_some(),
             center,
             sample: position,
             scale,
+            radius: crate::LOUPE_RADIUS,
             classic,
             layer: self.eyedropper.layer && self.picker_layer_available(),
             original: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { old.linear_in(space).ok()? },
             candidate: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { new.linear_in(space).ok()? },
-        })
+        };
+        Some(crate::ColorLoupe { full, finger: picking.touch.is_some() })
+    }
+
+    pub fn color_picker_overlay(&self) -> Option<ColorPickerOverlay> {
+        self.color_loupe().map(|loupe| loupe.full)
     }
 }

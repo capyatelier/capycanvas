@@ -99,7 +99,7 @@ pub use session_recovery::{SessionCapture,SessionRestore,SessionDocumentState,Se
 mod workspace_update;
 pub use workspace_update::*;
 mod eyedropper;
-pub use eyedropper::{COLOR_SAMPLE_WIDTHS, ColorPickerAction, ColorPickerState, ColorPickerStyle, PickerPreview, finger_loupe_offset};
+pub use eyedropper::{COLOR_SAMPLE_WIDTHS, ColorLoupe, ColorPickerAction, ColorPickerState, ColorPickerStyle, LOUPE_RADIUS, PickerPreview, finger_loupe_offset};
 mod export;
 pub use export::{
     ExportBackground, ExportChoice, ExportChoices, ExportDraft, ExportDraftAction, ExportForm,

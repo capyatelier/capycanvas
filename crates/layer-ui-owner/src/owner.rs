@@ -758,6 +758,7 @@ struct OwnerRuntime {
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
     pan_momentum: crate::owner_state::CanvasPanMomentum,
+    loupe: crate::owner_state::CanvasLoupe,
     action_seq: ctk::AckedSeq,
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
@@ -1632,7 +1633,7 @@ impl OwnerRuntime {
         } else {
             demand
         };
-        let demand = if self.pan_momentum.is_coasting() {
+        let demand = if self.pan_momentum.is_coasting() || self.loupe.is_moving() {
             demand.sooner(Demand::Animate)
         } else if let Some(due) = self.pan_momentum.next_deadline_ns() {
             demand.sooner(Demand::WaitUntil(due))
@@ -2788,10 +2789,10 @@ impl OwnerRuntime {
         self.cursor_dirty = false;
         self.session.update_canvas_cursor(&mut self.cursor);
         self.session.append_layer_overlay(&mut self.cursor.segments);
-        let picker = self.session.color_picker_overlay();
+        let loupe = self.session.color_loupe();
         let renderer = self.session.renderer_mut();
-        if renderer.cursor != self.cursor.segments || renderer.picker != picker {
-            renderer.picker = picker;
+        if renderer.cursor != self.cursor.segments || self.loupe.target != loupe {
+            self.loupe.target = loupe;
             std::mem::swap(&mut renderer.cursor, &mut self.cursor.segments);
             self.needs_present = true;
         }
@@ -2897,6 +2898,8 @@ impl OwnerRuntime {
         if self.cursor_dirty {
             self.update_cursor();
         }
+        let reduced_motion = self.session.state().reduced_motion;
+        self.session.renderer_mut().picker = self.loupe.frame(presentation_ns, reduced_motion);
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
         self.session.observe_ink(self.recorder.as_ref().is_some_and(|recorder| recorder.observing()));
@@ -3842,6 +3845,7 @@ impl OwnerRuntime {
             touch_seq: 0,
             pinch_anchor: None,
             pan_momentum: crate::owner_state::CanvasPanMomentum::default(),
+            loupe: Default::default(),
             action_seq: ctk::AckedSeq::new(),
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Default,
@@ -18826,6 +18830,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_held_finger_grows_the_color_glass_and_a_second_finger_navigates_while_it_shrinks() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(64);
+        let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, position_physical: [f32; 2]| {
+            let t = owner.clock.now_ns();
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id, phase, position_physical, time: InputTimestamp { event_ns: t, receipt_ns: t }, route: ContactRoute::Direct,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+            }]));
+        };
+        let glass = |owner: &super::fixture::OwnerFixture| owner.session().engine().backend().picker.map_or(0., |glass| glass.radius);
+        let rest = |owner: &mut super::fixture::OwnerFixture| {
+            let mut radii = Vec::new();
+            while owner.runtime().loupe.is_moving() {
+                owner.take_frames();
+                owner.turn();
+                assert!(owner.take_frames() > 0, "every step of the spring is presented");
+                radii.push(glass(owner));
+                assert!(radii.len() < 60, "{radii:?}");
+            }
+            owner.worker.answer_color_samples([1.; 4]);
+            owner.settle(8);
+            owner.take_frames();
+            for _ in 0..30 { owner.turn(); }
+            assert_eq!(owner.take_frames(), 0, "a glass at rest asks for no frames");
+            radii
+        };
+
+        touch(&mut owner, 1, ContactPhase::Down, [600., 400.]);
+        owner.turn();
+        owner.clock.advance_ms(u64::from(owner.session().touch_policy().hold_ms));
+        for _ in 0..4 { if !owner.runtime().loupe.is_moving() { owner.turn(); } }
+        let grown = rest(&mut owner);
+        assert!(grown.iter().any(|radius| *radius > 80.) && grown.last() == Some(&layer_ui::LOUPE_RADIUS), "{grown:?}");
+
+        touch(&mut owner, 2, ContactPhase::Down, [800., 400.]);
+        owner.turn();
+        assert!(owner.session().color_picker_overlay().is_none() && owner.runtime().loupe.is_moving());
+        let zoom = owner.state().camera.zoom;
+        touch(&mut owner, 2, ContactPhase::Move, [900., 400.]);
+        owner.turn();
+        assert!(owner.state().camera.zoom > zoom * 1.1 && glass(&owner) > 0., "both fingers navigate while the glass shrinks");
+        let shrunk = rest(&mut owner);
+        assert!(shrunk.last() == Some(&0.) && owner.session().engine().backend().picker.is_none(), "{shrunk:?}");
     }
 
     #[test]

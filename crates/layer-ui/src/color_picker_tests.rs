@@ -1,9 +1,9 @@
 #[test]
 fn finger_loupe_offset_uses_monitor_height_then_surface_scale() {
     for scale in [0.5, 1., 2., 3.] {
-        for (height, expected) in [(None, 44.), (Some([1000., 250.]), 40.),
-            (Some([1000., 1000.]), 36.), (Some([2000., 100.]), 64.),
-            (Some([1000., 0.]), 44.), (Some([1000., -1.]), 44.)] {
+        for (height, expected) in [(None, 67.), (Some([1000., 250.]), 63.),
+            (Some([1000., 1000.]), 59.), (Some([2000., 100.]), 87.),
+            (Some([1000., 0.]), 67.), (Some([1000., -1.]), 67.)] {
             assert_eq!(finger_loupe_offset(height, scale), expected * scale);
         }
     }
@@ -203,7 +203,7 @@ fn color_picker_editor_picks_publish_the_sample_without_changing_paint_or_histor
         let history = s.state.color_library.history.clone();
         let space = s.engine.document().composition().color.space;
         let draft = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.9, 0.3, 1.]).unwrap();
-        s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: draft, touch_offset: 0. } }).unwrap();
+        s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: draft } }).unwrap();
         assert!(s.state.color_picker.editor);
         let hover = event(&s, 1, PenPhase::Hover, 0.);
         let point = [hover.surface_position.x, hover.surface_position.y];
@@ -215,7 +215,10 @@ fn color_picker_editor_picks_publish_the_sample_without_changing_paint_or_histor
         s.frame(1, 1).unwrap();
         picker_reply(&mut s, [0.2, 0.4, 0.8, 1.]);
         assert!(s.state.color_picker.preview.is_some());
-        assert_eq!(s.state.color_picker.sample_point, Some(s.color_picker_overlay().unwrap().sample));
+        let glass = s.color_picker_overlay().unwrap();
+        assert_eq!(s.state.color_picker.sample_point, Some(glass.sample));
+        let lift = if kind == PointerKind::Touch { finger_loupe_offset(None, 1.) } else { 0. };
+        assert_eq!(glass.center, [point[0], point[1] - lift], "a finger never covers the glass");
         assert_eq!(*s.state.preview_colors(), original);
         assert_eq!(s.color_picker_overlay().unwrap().original, draft.linear_in(space).unwrap());
         if kind == PointerKind::Mouse {
@@ -232,14 +235,13 @@ fn color_picker_editor_picks_publish_the_sample_without_changing_paint_or_histor
         assert_eq!(s.renderer_mut().dabs, 0);
     }
     let mut s = session(Platform::Gtk);
-    s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: layer_core::color::RgbColor::WHITE, touch_offset: 0. } }).unwrap();
+    s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: layer_core::color::RgbColor::WHITE } }).unwrap();
     s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.)));
     assert_ne!(s.frame(1, 1).unwrap().regions & crate::regions::COLOR_PREVIEW, 0, "a moved sample republishes the picker");
     assert_eq!(s.frame(2, 2).unwrap().regions & crate::regions::COLOR_PREVIEW, 0);
     key(&mut s, "Escape", true, false, false);
     assert!(!s.state.color_picker.editor);
     assert!(s.state.color_picker.picked.is_none());
-    assert!(s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: layer_core::color::RgbColor::WHITE, touch_offset: f32::NAN } }).is_err());
 }
 
 #[test]
@@ -364,7 +366,7 @@ fn color_picker_touch_tracks_one_contact_toggles_source_and_commits_on_lift() {
     picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, [250., 300.]);
     picker_hold_frame(&mut s);
     let ring = s.color_picker_overlay().unwrap();
-    assert_eq!(ring.center, [250., 256.]);
+    assert_eq!(ring.center, [250., 233.]);
     assert_eq!(ring.sample, [250., 300.]);
     assert_eq!(s.state.color_picker.sample_point, Some(ring.sample));
     assert_eq!(s.state.color_picker.loupe_point, Some(ring.center));
@@ -385,7 +387,7 @@ fn color_picker_touch_tracks_one_contact_toggles_source_and_commits_on_lift() {
     );
     assert!(s.state.color_picker.layer);
     assert_eq!(s.color_picker_overlay().unwrap().sample, [300., 350.]);
-    assert_eq!(s.color_picker_overlay().unwrap().center, [300., 306.]);
+    assert_eq!(s.color_picker_overlay().unwrap().center, [300., 283.]);
     assert!(s.color_picker_overlay().unwrap().layer);
     picker_pointer(
         &mut s,
@@ -470,7 +472,7 @@ fn color_picker_retires_touches_that_predate_toolbar_entry() {
 
 #[test]
 fn color_picker_touch_samples_the_contact_under_an_edge_clamped_loupe() {
-    for (contact, center) in [([990., 500.], [952., 456.]), ([30., 400.], [48., 356.]), ([500., 60.], [500., 48.])] {
+    for (contact, center) in [([990., 500.], [929., 433.]), ([30., 400.], [71., 333.]), ([500., 60.], [500., 71.])] {
         let mut s = session(Platform::Gtk);
         s.dispatch(UiAction::SetZoom { zoom: 4. }).unwrap();
         picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, contact);
@@ -478,6 +480,11 @@ fn color_picker_touch_samples_the_contact_under_an_edge_clamped_loupe() {
         let ring = s.color_picker_overlay().unwrap();
         assert_eq!((ring.center, ring.sample), (center, contact));
         assert_eq!((s.state.color_picker.sample_point, s.state.color_picker.loupe_point), (Some(contact), Some(center)));
+        for share in [0., 0.4, 1., 1.25] {
+            let glass = s.color_loupe().unwrap().at(share);
+            assert_eq!(([glass.center[0], glass.center[1] + glass.radius], glass.radius), ([center[0], center[1] + crate::LOUPE_RADIUS], crate::LOUPE_RADIUS * share),
+                "{contact:?} {share}: the glass grows up from its lower edge, in the place its full size takes");
+        }
         s.frame(1, 1).unwrap();
         let aim = s.state.camera.input_transform().map(layer_core::Point { x: contact[0], y: contact[1] });
         assert_eq!(s.renderer_mut().sample_requests.last().unwrap().position, [aim.x.floor() as u32, aim.y.floor() as u32]);

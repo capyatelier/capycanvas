@@ -939,7 +939,7 @@ pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
 
 
 
-const COMPARE_SPRING: ctk::SpringParams = ctk::SpringParams::new(0.4, 1.0, 1150.0);
+pub const COMPARE_SPRING: ctk::SpringParams = ctk::SpringParams::new(0.4, 1.0, 1150.0);
 const HELD_THUMB_GROWTH: f32 = 0.4;
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 use super::*;
 
 fn picker() -> layer_render::ColorPickerOverlay {
-    layer_render::ColorPickerOverlay {sample_color_only: false, center: [32.; 2], sample: [32.; 2], scale: 1., classic: false,
+    layer_render::ColorPickerOverlay {sample_color_only: false, center: [32.; 2], sample: [32.; 2], scale: 1., radius: 28., classic: false,
         layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4]}
 }
 

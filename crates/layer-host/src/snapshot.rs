@@ -875,7 +875,7 @@ mod tests {
             host.session.renderer_mut().0=Some(Box::new(layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap()));
             assert!(update(&mut host)["color_preview"].is_object());
             let original=host.session.state().colors.definition();
-            host.dispatch(UiAction::ColorPicker {action:ColorPickerAction::Editor {original,touch_offset:0.}}).unwrap();
+            host.dispatch(UiAction::ColorPicker {action:ColorPickerAction::Editor {original}}).unwrap();
             let opened=update(&mut host);
             assert_eq!(opened["color_preview"]["picker"]["editor"],true);
             let camera=&host.session.state().camera;

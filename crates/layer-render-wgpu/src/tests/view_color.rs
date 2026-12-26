@@ -176,7 +176,7 @@ fn presentation_wakes_for_visible_changes_and_skips_unchanged_frames() {
     draw(&mut p, &r, v);
     let mut picker = layer_render::ColorPickerOverlay {
         sample_color_only: false,
-        center: [100., 100.], scale: 1., classic: false, sample: [120., 120.],
+        center: [100., 100.], scale: 1., radius: 46., classic: false, sample: [120., 120.],
         layer: false, original: [0.2, 0.2, 0.2, 1.], candidate: [0.5, 0.5, 0.5, 1.],
     };
     p.set_color_picker(Some(picker));
@@ -199,6 +199,41 @@ fn presentation_wakes_for_visible_changes_and_skips_unchanged_frames() {
     draw(&mut p, &r, v);
     frame(&mut r, &mut source(RgbSpace::Srgb, [5000, 17000, 45000, 33000]));
     draw(&mut p, &r, v);
+}
+
+#[test]
+fn the_color_glass_and_its_ring_take_the_radius_they_are_given() {
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    frame(&mut r, &mut source(RgbSpace::Srgb, [17000, 45000, 5000, 65535]));
+    let target = texture(&r, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut p = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
+    p.set_target_retention(crate::TargetRetention::Kept);
+    let mut shown = |radius: Option<f32>| {
+        p.set_color_picker(radius.map(|radius| layer_render::ColorPickerOverlay {
+            sample_color_only: false, center: [128.5; 2], sample: [128.5; 2], scale: 1., radius, classic: false, layer: false,
+            original: [0., 0., 1., 1.], candidate: [1., 0., 0., 1.],
+        }));
+        pollster::block_on(p.prepare(&r)).unwrap();
+        p.present(&r, &target.create_view(&Default::default()), view([256; 2]), [0.2, 0.2, 0.2, 1.]).unwrap();
+        crate::layer_tests::page_bytes(&r, &target)
+    };
+    let bare = shown(None);
+    for radius in [69., 86., 34.5] {
+        let glass = shown(Some(radius));
+        let inner = radius * 48. / 69.;
+        for y in 0..256 {
+            let at = (y * 256 + 128) * 4;
+            let (distance, pixel) = ((y as f32 - 128.).abs(), &glass[at..at + 4]);
+            if distance > radius + 1. {
+                assert_eq!(pixel, &bare[at..at + 4], "{radius}: nothing {distance} from the center");
+            } else if (6. ..inner - 1.).contains(&distance) {
+                close(pixel, bare[at..at + 4].try_into().unwrap(), &format!("{radius}: the artwork {distance} from the center"));
+            } else if (inner + 2. ..radius - 2.).contains(&distance) {
+                close(pixel, if y < 128 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }, &format!("{radius}: the ring {distance} from the center"));
+            }
+        }
+    }
+    assert_eq!(shown(None), bare, "nothing of the glass stays behind");
 }
 
 fn overview_base(layer: &mut Document, base: Option<layer_core::authored::PaintBase>) {

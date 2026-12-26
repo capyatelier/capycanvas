@@ -1898,6 +1898,7 @@ pub struct ColorPickerOverlay {
     pub center: [f32; 2],
     pub sample: [f32; 2],
     pub scale: f32,
+    pub radius: f32,
     pub classic: bool,
     pub layer: bool,
     pub original: [f32; 4],

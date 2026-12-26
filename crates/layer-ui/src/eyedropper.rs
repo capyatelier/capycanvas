@@ -2,15 +2,30 @@
 //! sample can be in flight; neither pointer events nor frames wait for it.
 use crate::{ColorState, LayerCanvasTool};
 use layer_core::color::{RgbColor, RgbSpace};
-use layer_render::{CanvasRenderer, ColorSampleArea, ColorSampleRequest, ColorSampleSource};
+use layer_render::{CanvasRenderer, ColorPickerOverlay, ColorSampleArea, ColorSampleRequest, ColorSampleSource};
 use serde::{Deserialize, Serialize};
 
 pub const COLOR_SAMPLE_WIDTHS: [u32; 5] = layer_core::ARTWORK_SAMPLE_WIDTHS;
 
+pub const LOUPE_RADIUS: f32 = 69.;
+
 pub fn finger_loupe_offset(logical_height_and_mm: Option<[f32; 2]>, scale: f32) -> f32 {
-    logical_height_and_mm.filter(|[_, mm]| *mm > 0.).map_or(44., |[height, mm]| {
-        (height * 10. / mm).clamp(36., 64.)
+    logical_height_and_mm.filter(|[_, mm]| *mm > 0.).map_or(67., |[height, mm]| {
+        (height * 10. / mm + 23.).clamp(59., 87.)
     }) * scale
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorLoupe {
+    pub full: ColorPickerOverlay,
+    pub finger: bool,
+}
+impl ColorLoupe {
+    pub fn at(self, share: f32) -> ColorPickerOverlay {
+        let Self { full, finger } = self;
+        let drop = if finger { full.radius * full.scale * (1. - share) } else { 0. };
+        ColorPickerOverlay { center: [full.center[0], full.center[1] + drop], radius: full.radius * share, ..full }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +42,7 @@ pub enum ColorPickerAction {
     Settings { anchor: crate::DrawerAnchor },
     Style { style: ColorPickerStyle },
     Source { layer: bool },
-    Editor { original: RgbColor, #[serde(default)] touch_offset: f32 },
+    Editor { original: RgbColor },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ColorPickerState {
@@ -63,7 +78,6 @@ pub(crate) struct Picking {
     pub published_point: [Option<[f32; 2]>; 2],
     pub touch: Option<u64>,
     pub held_at: Option<[f32; 2]>,
-    pub touch_offset: f32,
     pub finishing: bool,
     pub consumed: Vec<(crate::PointerKind, u64)>,
 }

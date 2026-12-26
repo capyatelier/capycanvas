@@ -81,6 +81,33 @@ struct SuppressedTail {
     host_momentum: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CanvasLoupe {
+    pub(crate) target: Option<layer_ui::ColorLoupe>,
+    shown: Option<layer_ui::ColorLoupe>,
+    radius: ctk::DragSettle,
+}
+
+impl CanvasLoupe {
+    pub(crate) fn is_moving(&self) -> bool { self.radius.is_moving() }
+
+    pub(crate) fn frame(&mut self, now_ns: u64, reduced: bool) -> Option<layer_render::ColorPickerOverlay> {
+        self.shown = self.target.or(self.shown);
+        let shown = self.shown?;
+        let full = shown.full.radius;
+        let target = if self.target.is_some() { full } else { 0.0 };
+        if self.radius.target() != target {
+            let mut spec = ctk::settle::free_spec(layer_ui_kit::components::charts::COMPARE_SPRING);
+            spec.no_overshoot = self.target.is_none();
+            let (from, velocity) = (self.radius.sample(now_ns), self.radius.motion_velocity(now_ns));
+            self.radius.spring_to(&spec, from, target, velocity, now_ns, reduced || shown.full.classic);
+        }
+        let radius = self.radius.sample(now_ns);
+        self.radius.finish(now_ns);
+        (radius > 0.0).then(|| shown.at(radius / full))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CanvasPanMomentum {
     active: Option<ActivePan>,
@@ -542,4 +569,98 @@ pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
     session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32,
 ) -> Result<layer_ui::UiChange, String> {
     CanvasPanMomentum::default().scroll(session, scroll, scale, scroll.time_ns)
+}
+
+#[cfg(test)]
+mod loupe_tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn loupe(finger: bool, classic: bool) -> layer_ui::ColorLoupe {
+        layer_ui::ColorLoupe { finger, full: layer_render::ColorPickerOverlay {
+            sample_color_only: false, center: [300.0, 166.0], sample: [300.0; 2], scale: 2.0, radius: layer_ui::LOUPE_RADIUS,
+            classic, layer: false, original: [0.0, 0.0, 0.0, 1.0], candidate: [1.0; 4],
+        } }
+    }
+
+    fn radii(canvas: &mut CanvasLoupe, from_ms: u64) -> Vec<f32> {
+        let mut radii = Vec::new();
+        for frame in 0.. {
+            radii.push(canvas.frame((from_ms + frame * 8) * MS, false).map_or(0.0, |glass| glass.radius));
+            if !canvas.is_moving() { return radii; }
+            assert!(frame < 100, "the glass never comes to rest: {radii:?}");
+        }
+        radii
+    }
+
+    #[test]
+    fn the_glass_springs_out_of_the_finger_and_ends_at_its_first_zero() {
+        for finger in [true, false] {
+            let target = loupe(finger, false);
+            let mut canvas = CanvasLoupe { target: Some(target), ..Default::default() };
+            let mut opening = canvas;
+            let grown = radii(&mut opening, 0);
+            let peak = grown.iter().copied().fold(0.0, f32::max);
+            assert!((80.0..90.0).contains(&peak) && grown.last() == Some(&69.0), "{grown:?}");
+            for at in (0..400).step_by(20) {
+                let Some(glass) = canvas.frame(at * MS, false) else { assert_eq!(at, 0); continue };
+                let still = if finger { [glass.center[0], glass.center[1] + glass.radius * 2.0] } else { glass.center };
+                let expected = if finger { [300.0, 304.0] } else { [300.0, 166.0] };
+                assert!((still[0] - expected[0]).abs().max((still[1] - expected[1]).abs()) < 0.001, "finger {finger}, {at} ms: {still:?}");
+            }
+
+            canvas = opening;
+            canvas.target = None;
+            assert_eq!(canvas.frame(1000 * MS, false), Some(target.full), "the glass keeps its last color as it closes");
+            assert!(canvas.is_moving());
+            for skipped in (80..400).step_by(20) {
+                assert_eq!({ canvas }.frame((1000 + skipped) * MS, false), None, "{skipped} ms: a late frame never sees the glass bounce back");
+            }
+            let shrunk = radii(&mut canvas, 1000);
+            assert!(shrunk.windows(2).all(|pair| pair[1] <= pair[0]) && shrunk.last() == Some(&0.0), "{shrunk:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_hold_carries_on_from_the_size_and_speed_of_the_closing_glass() {
+        let mut canvas = CanvasLoupe { target: Some(loupe(true, false)), ..Default::default() };
+        radii(&mut canvas, 0);
+        canvas.target = None;
+        let before = [0, 20, 24].map(|at| canvas.frame((1000 + at) * MS, false).unwrap().radius);
+        let mut moved = loupe(true, false);
+        moved.full.center[0] += 200.0;
+        canvas.target = Some(moved);
+        let after = [24, 28].map(|at| canvas.frame((1000 + at) * MS, false).unwrap());
+        assert_eq!((after[0].center[0], after[0].radius), (500.0, before[2]));
+        let (speed, carried) = (before[2] - before[1], after[1].radius - after[0].radius);
+        assert!(speed < -4.0 && (carried - speed).abs() < 1.0, "{speed} then {carried}");
+        assert_eq!(radii(&mut canvas, 1032).last(), Some(&69.0));
+    }
+
+    #[test]
+    fn a_moving_finger_does_not_restart_the_glass() {
+        let grow = |drift: f32| {
+            let mut canvas = CanvasLoupe::default();
+            (0..40).map(|step| {
+                let mut target = loupe(true, false);
+                target.full.center[0] += drift * step as f32;
+                canvas.target = Some(target);
+                canvas.frame(step * 8 * MS, false).map(|glass| (glass.center[0] - drift * step as f32, glass.radius))
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(grow(3.0), grow(0.0));
+    }
+
+    #[test]
+    fn low_motion_and_the_pipette_show_and_hide_at_once() {
+        for (classic, reduced) in [(true, false), (false, true)] {
+            let mut canvas = CanvasLoupe { target: Some(loupe(false, classic)), ..Default::default() };
+            assert_eq!(canvas.frame(0, reduced), canvas.target.map(|loupe| loupe.full));
+            assert!(!canvas.is_moving());
+            canvas.target = None;
+            assert_eq!(canvas.frame(MS, reduced), None);
+            assert!(!canvas.is_moving());
+        }
+    }
 }

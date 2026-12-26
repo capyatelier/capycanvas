@@ -190,7 +190,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             ColorEditorDialogAction::Pick { .. } => {
                 let dialog = self.color_editor.as_ref().ok_or("The color editor is not open")?;
-                Ok(vec![UiAction::ColorPicker { action: ColorPickerAction::Editor { original: dialog.session.editor.value(), touch_offset: 0. } }])
+                Ok(vec![UiAction::ColorPicker { action: ColorPickerAction::Editor { original: dialog.session.editor.value() } }])
             }
             ColorEditorDialogAction::Apply { .. } | ColorEditorDialogAction::Cancel { .. } => {
                 let apply = matches!(action, ColorEditorDialogAction::Apply { .. });
