@@ -62,10 +62,10 @@ impl PendingEffect {
 
 impl Evaluator<'_> {
     pub(super) fn begin_effect(
-        &mut self, input: &graph::Node, chain: &[(OccurrenceHandle, u64, u32)], masks: &[Option<graph::Node>],
+        &mut self, input: &graph::Node, chain: &[(OccurrenceHandle, u64)], masks: &[Option<graph::Node>],
         output: Option<Target>,
     ) -> Result<Result<Value, Box<PendingEffect>>, GpuRasterError> {
-        let handles: Vec<_> = chain.iter().map(|(handle, _, _)| *handle).collect();
+        let handles: Vec<_> = chain.iter().map(|(handle, _)| *handle).collect();
         let effect = self.packet.scene.effect(handles[0]).unwrap();
         if super::cell_plan::resolution(self.packet.scene, &handles, self.cache.plan.level, self.cache.detail(self.r, self.packet)) == super::cell_plan::Resolution::Native {
             return self.native_effect(&handles, output).map(Ok);

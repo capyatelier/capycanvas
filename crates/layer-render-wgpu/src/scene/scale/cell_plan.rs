@@ -18,7 +18,7 @@ pub(super) fn resolution(scene: SceneView<'_>, chain: &[OccurrenceHandle], level
     if detail == Detail::Gesture { Resolution::Display } else { Resolution::Native }
 }
 
-fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)], level: i32, detail: Detail) -> Resolution {
+fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64)], level: i32, detail: Detail) -> Resolution {
     resolution(scene, &chain.iter().map(|(handle, ..)| *handle).collect::<Vec<_>>(), level, detail)
 }
 
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(unattached, [BTreeSet::new(), BTreeSet::from([ink, behind, mask])], "the effect's scope and mask are read on its native grid");
         let scene = doc.scene();
         let source = Arc::new(Expression::Source { id: ink, frame: source_frame(None, scene, ink), extent: scene.target_extent(ink), outside: 0, pigment_only: false, tone: 0 });
-        let converted = Arc::new(Expression::Effect { input: source.clone(), chain: vec![(threshold, 0, 0)], masks: vec![None], radius: Some(0) });
+        let converted = Arc::new(Expression::Effect { input: source.clone(), chain: vec![(threshold, 0)], masks: vec![None], radius: Some(0) });
         let both = Expression::Combine { front: converted, back: source, blend: layer_core::LayerBlend::Multiply as u32, flags: 0 };
         assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 1, Detail::Rest).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);
         assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 0, Detail::Rest).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);

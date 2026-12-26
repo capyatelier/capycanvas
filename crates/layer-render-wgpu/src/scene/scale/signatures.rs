@@ -345,8 +345,7 @@ impl Prepared {
         };
         let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color));context.tag(&packet.blend_space);
         let effects=reads.effects.iter().filter_map(|handle|packet.scene.effect(*handle).map(|effect|(*handle,effect))).map(|(handle,effect)| {
-            let mut version=effect_version(effect)?;
-            if effect.animated() {version=ContentVersion::derive(u128::from(crate::effects::effective_phase(packet.scene,handle,packet.time_seconds).to_bits()),&[version]);}
+            let version=ContentVersion::derive(u128::from(crate::effects::effective_phase(packet.scene,handle,packet.time_seconds).to_bits()),&[effect_version(effect)?]);
             let (opacity,blend,coverage)=crate::effects::occurrence_controls(packet.scene,handle);
             let version=ContentVersion::derive(recipe(&(opacity.to_bits(),blend.code(),coverage.to_bits())),&[version]);
             Ok((handle,Definition {version,global:effect.program.analysis().is_some() || effect.program.passes.iter().any(|pass|matches!(pass.sampling,layer_core::EffectSampling::Document))}))
@@ -602,8 +601,8 @@ impl Prepared {
             E::Combine {front,back,blend,flags}=>{name.add(&(7,blend,flags));inputs.push(child(front,region,global));inputs.push(child(back,region,global));},
             E::Effect {input,chain,masks,..}=>{
                 name.add(&8);let mut footprint=region;let mut entire=global;
-                for (handle,_,flags) in chain {
-                    let effect=scene.effect(*handle).ok_or(GpuRasterError::StaleExpression)?;let definition=s.effects.get(handle).ok_or(GpuRasterError::Invariant("effect signature definition is missing"))?;name.add(&(handle,flags,scene.visible(*handle)));inputs.push(definition.version.clone());entire|=definition.global;
+                for (handle,_) in chain {
+                    let effect=scene.effect(*handle).ok_or(GpuRasterError::StaleExpression)?;let definition=s.effects.get(handle).ok_or(GpuRasterError::Invariant("effect signature definition is missing"))?;name.add(&(handle,scene.visible(*handle)));inputs.push(definition.version.clone());entire|=definition.global;
                     if !entire {footprint=crate::effects::read_region(effect,footprint,input_level).unwrap_or_else(||input.support(scene,scene.composition().size,input_level));}
                 }
                 inputs.push(child(input,footprint,entire));
@@ -661,7 +660,7 @@ impl Prepared {
             E::Combine {front,back,blend,flags}=>{name.add(&(7,blend,flags));child(front,&mut inputs)?;child(back,&mut inputs)?;},
             E::Effect {input,chain,masks,..}=>{
                 name.add(&8);child(input,&mut inputs)?;
-                for (handle,_,flags) in chain {name.add(&(handle,flags,scene.visible(*handle)));let definition=s.effects.get(handle).ok_or(if scene.effect(*handle).is_some() {GpuRasterError::Invariant("effect signature definition is missing")}else {GpuRasterError::StaleExpression})?;inputs.push(definition.version.clone());}
+                for (handle,_) in chain {name.add(&(handle,scene.visible(*handle)));let definition=s.effects.get(handle).ok_or(if scene.effect(*handle).is_some() {GpuRasterError::Invariant("effect signature definition is missing")}else {GpuRasterError::StaleExpression})?;inputs.push(definition.version.clone());}
                 for mask in masks {match mask {Some(mask)=>child(mask,&mut inputs)?,None=>inputs.push(ContentVersion::derive(0,&[]))}}
             },
         }
@@ -1447,7 +1446,7 @@ pub(super) mod tests {
         let owner=document.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Effect(application),"Blur")).unwrap();
         document.artwork.stacks.get_mut(document.composition().result).unwrap().entries.push(owner);
         document=Document::from_artwork(document.artwork.clone()).unwrap();
-        let node=Arc::new(graph::Expression::Effect {input,chain:vec![(owner,0,0)],masks:vec![],radius:Some(3)});
+        let node=Arc::new(graph::Expression::Effect {input,chain:vec![(owner,0)],masks:vec![],radius:Some(3)});
         let before=version(&prepared(&document),&node);
         data.tiles.insert(key(3),tile());install(&mut document,target,data.clone());
         assert_eq!(before.matches(&version(&prepared(&document),&node)),Some(true));

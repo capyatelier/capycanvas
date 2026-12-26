@@ -1702,6 +1702,29 @@ fn animated_filters_move_on_the_reduced_grid_and_match_native_reduction() {
     }
 }
 
+#[test]
+fn a_playing_filter_redraws_its_pages_instead_of_adding_new_ones() {
+    let extent = [1024, 768];
+    for id in ["vhs", "ripple"] {
+        let mut doc = document_at(extent);
+        paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new((rgba8_source(extent, |x, y| [(x / 4) as u8, (y / 3) as u8, 90, 255])).into()));
+        let current = effect(&mut doc, id); insert_occurrence(&mut doc, current, 0);
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut frame = packet(doc.scene(), extent);
+        let mut shown = Vec::new();
+        for time in [0.5, 0.75, 1., 1.25] {
+            frame.time_seconds = time;
+            submit_published(&mut r, frame);
+            let pages = r.scale_display.as_ref().unwrap().pages.lock().unwrap().bytes();
+            shown.push((display_pixels(&r), pages));
+        }
+        for pair in shown[1..].windows(2) {
+            assert!(pair[0].0 != pair[1].0, "{id} plays");
+            assert_eq!(pair[0].1, pair[1].1, "{id} keeps its page memory while it plays");
+        }
+    }
+}
+
 fn walked_scratch(cache: &Cache) -> u64 {
     cache.output.iter().chain(&cache.exact_tile).map(|image| texture_bytes(&image.texture)).sum::<u64>()
         + cache.overview.iter().chain(&cache.previous).map(|cache| walked_scratch(cache)).sum::<u64>()

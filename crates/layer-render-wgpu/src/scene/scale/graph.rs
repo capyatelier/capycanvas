@@ -13,7 +13,7 @@ pub(super) enum Expression {
     Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32, pigment_only: bool, tone: u32 },
     Opacity { input: Node, opacity: u32 },
     Combine { front: Node, back: Node, blend: u32, flags: u32 },
-    Effect { input: Node, chain: Vec<(OccurrenceHandle, u64, u32)>, masks: Vec<Option<Node>>, radius: Option<u32> },
+    Effect { input: Node, chain: Vec<(OccurrenceHandle, u64)>, masks: Vec<Option<Node>>, radius: Option<u32> },
 }
 #[derive(PartialEq, Eq, Hash)]
 enum Fields<'a> {
@@ -25,7 +25,7 @@ enum Fields<'a> {
     Source(SourceTarget, SourceFrame, [u32; 2], u32, bool, u32),
     Opacity(u32),
     Combine(u32, u32),
-    Effect(&'a [(OccurrenceHandle, u64, u32)], usize, Option<u32>),
+    Effect(&'a [(OccurrenceHandle, u64)], usize, Option<u32>),
 }
 static DETACHED: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| Arc::new(Expression::Color([0; 4])));
 impl PartialEq for Expression {
@@ -195,7 +195,7 @@ impl Expression {
                 else if flags & 16 != 0 { inputs[1] }
                 else { inputs[0].union(inputs[1]) }
             },
-            Self::Effect { chain, .. } => chain.iter().fold(inputs[0], |support, (handle, _, _)| {
+            Self::Effect { chain, .. } => chain.iter().fold(inputs[0], |support, (handle, _)| {
                 let effect = scene.effect(*handle).unwrap();
                 if effect.program.kind == layer_core::EffectKind::Generator { PixelRect::full(extent).into() }
                 else { crate::effects::pass_input_support(effect, effect.program.passes.len(), support, level).unwrap_or(support) }
@@ -295,7 +295,6 @@ struct Inputs {
     scene: (u64, u64, [u64; 2]),
     authored: Authored,
     scope: Option<layer_core::authored::SceneScope>,
-    phases: Vec<(OccurrenceHandle, u32)>,
     inspect_mask: Option<OccurrenceHandle>,
     blend_space: layer_core::BlendSpace,
     plan: display_mips::Plan,
@@ -320,8 +319,6 @@ impl Inputs {
             authored: Authored { compositions: artwork.compositions.clone(), stacks: artwork.stacks.clone(), occurrences: artwork.occurrences.clone(),
                 objects: artwork.objects.clone(), vectors: artwork.vectors.clone(), effects: artwork.effects.clone() },
             scope: scene.scope().cloned(),
-            phases: scene.order().iter().filter(|handle| scene.effect(**handle).is_some())
-                .map(|handle| (*handle, crate::effects::effective_phase(scene, *handle, packet.time_seconds).to_bits())).collect(),
             inspect_mask: packet.inspect_mask, blend_space: packet.blend_space, plan, active, sources: framed, object_moving: sources.object_moving,
             motion_split: sources.motion_split.clone(), moving: sources.moving.clone(), prepared: sources.prepared.clone(),
         }
@@ -560,9 +557,7 @@ impl stack::Compositor for Builder<'_> {
     fn effect(&mut self, indices: &[OccurrenceHandle], input: Self::Image) -> Result<Self::Image, GpuRasterError> {
         let radius = indices.iter().try_fold(0u32, |radius, i| radius.checked_add(
             crate::effects::damage_radius(self.packet.scene.effect(*i).unwrap(), self.level)?));
-        let chain = indices.iter().map(|i| {
-            (*i, self.effects.map_or(0, |effects| effects[i].1), crate::effects::effective_phase(self.packet.scene,*i,self.packet.time_seconds).to_bits())
-        }).collect();
+        let chain = indices.iter().map(|i| (*i, self.effects.map_or(0, |effects| effects[i].1))).collect();
         let masks = indices.iter().map(|i| {
             let layer = self.packet.scene.occurrence(*i).unwrap();
             (self.packet.scene.effect(*i).unwrap().program.kind == layer_core::EffectKind::Adjustment
