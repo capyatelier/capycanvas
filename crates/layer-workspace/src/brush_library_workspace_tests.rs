@@ -61,6 +61,7 @@ impl SqliteTestStore {
     fn new(prefix: &str) -> Self {
         let dir = crate::test_support::temp_dir(prefix);
         let worker = StoreWorker::shared(&dir).unwrap();
+        pollster::block_on(worker.execute(StoreRequest::List)).unwrap();
         Self { worker, db_path: dir.join("workspaces.sqlite3") }
     }
 }
@@ -1950,7 +1951,6 @@ fn managed_brush_export_and_backup_restore() {
 #[test]
 fn sqlite_store_reader_loads_beta_brush_library_without_modifying_bytes() {
     let store = SqliteTestStore::new("beta-brushes-read-only");
-    let _ = pollster::block_on(store.execute(StoreRequest::Editing { language: UiLanguage::English })).unwrap();
     let gpen = DefaultBrushPreset::GPen as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
     let smudge = DefaultBrushPreset::Smudge as u32;
