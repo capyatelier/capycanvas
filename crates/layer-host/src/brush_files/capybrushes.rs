@@ -7,9 +7,9 @@ use layer_ui::brush_pack::{
     manifest_version, parse_manifest_strict, BrushArchiveManifest, BrushImportRefusal, BrushPack, PackManifest,
     BRUSH_ARCHIVE_RECIPE_VERSION, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA, MAX_PACK_PICTURES,
 };
-use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES};
+use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
 const PICTURE_BYTES: usize = 32 << 20;
@@ -22,7 +22,7 @@ fn fits(kind: BrushAssetKind, name: &str, png: &[u8]) -> bool {
 }
 
 pub fn write_capybrushes(
-    output: &mut impl Write, pack: &BrushPack, mut load: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
+    output: &mut Vec<u8>, pack: &BrushPack, mut load: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
 ) -> Result<(), BrushImportRefusal> {
     let mut pack = pack.clone();
     let (mut names, mut images) = (BTreeMap::new(), BTreeMap::new());
@@ -35,18 +35,18 @@ pub fn write_capybrushes(
         }
         images.insert(checksum, png);
     }
-    pack.rename_pictures(&names);
+    pack.rename_pictures(&names).map_err(|_| BrushImportRefusal::MemoryBudget)?;
     let mut files = vec![("mimetype".to_owned(), BRUSHES_MIMETYPE.to_vec()), ("manifest.json".to_owned(), pack.manifest().map_err(|_| BrushImportRefusal::DamagedFile)?)];
     for brush in &pack.brushes {
         files.push((format!("brushes/{}.json", brush.recipe.id().ok_or(BrushImportRefusal::DamagedFile)?), brush.recipe.text().as_bytes().to_vec()));
     }
-    let limit = if pack.library.is_some() { BRUSH_ASSET_ENTRIES } else { MAX_PACK_PICTURES };
-    let bytes: usize = files.iter().map(|(_, file)| file.len()).chain(images.values().map(Vec::len)).sum();
-    if images.len() > limit || pack.library.is_none() && bytes as u64 > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
     files.extend(images.into_iter().map(|(name, png)| (format!("images/{name}.png"), png)));
     let mut readers: Vec<_> = files.iter().map(|(_, file)| Cursor::new(file.as_slice())).collect();
     let mut members: Vec<_> = files.iter().zip(&mut readers).map(|((name, file), input)| InputMember { name, length: file.len() as u64, crc32: crc32(file), input }).collect();
-    write_archive(output, &mut members, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::Unreadable)
+    write_archive(output, &mut members, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::Unreadable)?;
+    drop(files);
+    let read = read_capybrushes(&mut Cursor::new(output), &mut BrushJobBudget::for_process(), &AtomicBool::new(false))?;
+    read.skipped.first().map_or(Ok(()), |(_, why)| Err(*why))
 }
 
 pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushes, BrushImportRefusal> {
@@ -115,7 +115,7 @@ fn read_recipes<R: Read + Seek>(
             Reading::Recipe(recipe) if recipe.main.engine.stays_in_the_app() && !manifest.is_backup() => (Some(recipe.name), Err(BrushImportRefusal::DamagedFile)),
             Reading::Recipe(recipe) => {
                 let found = recipe.pictures().try_for_each(|(used, name)| usable(used, name));
-                (Some(recipe.name.clone()), found.map(|()| SavedRecipe::from(&*recipe)))
+                (Some(recipe.name.clone()), found.and_then(|()| SavedRecipe::try_from(&*recipe).map_err(|_| BrushImportRefusal::DamagedFile)))
             }
             Reading::NeedsNewer { name, images } => {
                 let found = images.iter().try_for_each(|name| usable(PictureUse::Original, name));
@@ -158,7 +158,7 @@ fn read_beta<R: Read + Seek>(
     }
     read.skip_unknown(&manifest.skipped);
     read.pack = manifest.into_pack().map_err(|_| BrushImportRefusal::DamagedFile)?;
-    read.pack.rename_pictures(&names);
+    read.pack.rename_pictures(&names).map_err(|_| BrushImportRefusal::MemoryBudget)?;
     Ok(read)
 }
 
@@ -169,7 +169,7 @@ mod tests {
     use crate::brush_files::tests::as_recipe;
     use layer_core::DefaultBrushPreset;
     use layer_ui::brush_library::{BrushLibraryOp, SetKey};
-    use layer_ui::brush_pack::{BrushExportTarget, ImportPackFilePlan, PortableBrushRef, RestoreBackupMode};
+    use layer_ui::brush_pack::{BrushExportTarget, ImportPackFilePlan, PackedBrush, PortableBrushRef, RestoreBackupMode, MAX_BRUSH_JOB_BRUSHES};
     use layer_ui::{Localizer, PenInput, SavedBrushTexture, SavedBrushTip, Tool, ToolMemory, ToolSlotMemory, UiLanguage};
     use serde_json::{json, Value as Json};
 
@@ -270,7 +270,7 @@ mod tests {
         };
 
         let checksums = BTreeMap::from([(tip_id.clone(), sha256_hex(&tip_png)), (tex_id.clone(), sha256_hex(&tex_png))]);
-        let painted = |mut pack: BrushPack| { pack.rename_pictures(&checksums); as_recipe(&pack.brushes[0].painted().unwrap()) };
+        let painted = |mut pack: BrushPack| { pack.rename_pictures(&checksums).unwrap(); as_recipe(&pack.brushes[0].painted().unwrap()) };
 
         let pack = tools.capture_brush_pack(&BrushExportTarget::Set { set: SetKey::Own(set_id) }, &loc).unwrap();
         let mut pack_bytes = Vec::new();
@@ -576,6 +576,108 @@ mod tests {
         let saved = serde_json::to_value(&copies).unwrap();
         let texts: Vec<_> = copies.own_brush_uids().map(|(id, new)| (new, saved["brushes"][id.to_string()]["recipe"].as_str().unwrap().to_owned())).collect();
         assert!(texts.iter().any(|(new, copied)| *new != old && *copied == text.replace(&old.to_string(), &new.to_string())), "{texts:?}");
+    }
+
+    const MINE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn padded(extra: Json) -> layer_core::recipe::Recipe {
+        let text = json!({"format": "capy.brush", "version": 1, "id": MINE, "name": "Mine", "tool": "brush", "extra": extra,
+            "parts": [{"id": "main", "engine": "stamp", "tip": {"shape": "round"}, "settings": {}}]}).to_string();
+        let recipe = match recipe::read(text.as_bytes()) { Reading::Recipe(recipe) => recipe, other => panic!("{other:?}") };
+        *recipe
+    }
+
+    fn of_size(bytes: usize) -> String {
+        let text = |padding: usize| recipe::write(&padded(json!({"padding": ""}))).replace("\"padding\":\"", &format!("\"padding\":\"{}", "a".repeat(padding)));
+        text(bytes - text(0).len())
+    }
+
+    fn with_mine(recipe: &str) -> (ToolMemory, u32) {
+        let id = layer_ui::OWN_BRUSH_FIRST;
+        let own = json!({"base": DefaultBrushPreset::Paintbrush as u32, "name": "Mine", "recipe": recipe});
+        (serde_json::from_value(json!({"brushes": {id.to_string(): own}})).unwrap(), id)
+    }
+
+    fn unused(_: BrushAssetKind, _: &str) -> Result<Vec<u8>, BrushImportRefusal> { Err(BrushImportRefusal::MissingAsset) }
+
+    #[test]
+    fn a_brush_that_is_as_large_as_a_file_can_hold_never_grows() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let (mut tools, id) = with_mine(&of_size(recipe::table::RECIPE_BYTES));
+        let rename = |name: &str| BrushLibraryOp::RenameBrush { id, name: name.into() };
+        let apply = |tools: &mut ToolMemory, op: BrushLibraryOp| op.apply(tools, &mut ToolSlotMemory::default(), &loc).map(|_| ());
+        apply(&mut tools, rename("Nice")).unwrap();
+        for target in [BrushExportTarget::Brush { id }, BrushExportTarget::LibraryBackup] {
+            let mut file = Vec::new();
+            write_capybrushes(&mut file, &tools.capture_brush_pack(&target, &loc).unwrap(), unused).unwrap();
+            let read = read(&file).unwrap();
+            assert_eq!((read.pack.brushes.len(), read.pack.brushes[0].name.as_str(), read.skipped), (1, "Nice", vec![]));
+        }
+        tools.set_override(id, "size@pressure", 0.73, &loc).unwrap();
+        let before = serde_json::to_value(&tools).unwrap();
+        let too_large = Err(BrushImportRefusal::MemoryBudget.message(&loc));
+        for op in [rename("Nice again"), BrushLibraryOp::UpdateDefault { id }, BrushLibraryOp::DuplicateBrush { id, save_as_new: false }] {
+            assert_eq!(apply(&mut tools, op.clone()), too_large, "{op:?}");
+            assert!(serde_json::to_value(&tools).unwrap() == before, "{op:?}");
+        }
+        assert_eq!(tools.capture_brush_pack(&BrushExportTarget::Brush { id }, &loc).map(|_| ()), too_large);
+    }
+
+    #[test]
+    fn a_brush_that_the_library_could_not_open_again_is_skipped_by_name() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let plain = recipe::write(&padded(json!({})));
+        let mut file = Vec::new();
+        write_capybrushes(&mut file, &with_mine(&plain).0.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap(), unused).unwrap();
+        let mut files = unzip(&file);
+        files[2].1 = plain.replacen('{', &format!("{{\"extra\":{{\"numbers\":[1e14{}]}},", ",1e14".repeat(150_000)), 1).into_bytes();
+        let Reading::Recipe(recipe) = recipe::read(&files[2].1) else { panic!() };
+        let read = read(&zip(&files)).unwrap();
+        assert_eq!((read.pack.brushes.len(), read.skipped), (0, vec![("Mine".to_owned(), BrushImportRefusal::DamagedFile)]));
+        let mut imported = ReadBrushes::default();
+        assert!(!imported.add_brush(&recipe));
+        assert_eq!((imported.pack.brushes.len(), imported.skipped), (0, vec![("Mine".to_owned(), BrushImportRefusal::MemoryBudget)]));
+    }
+
+    #[test]
+    fn a_backup_holds_a_brush_whose_recipe_the_app_cannot_read() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let (tools, id) = with_mine(&of_size(recipe::table::RECIPE_BYTES + 1));
+        let mut file = Vec::new();
+        write_capybrushes(&mut file, &tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap(), unused).unwrap();
+        let read = read(&file).unwrap();
+        assert_eq!(read.skipped, []);
+        let again = restored(read.pack);
+        let (copy, uid) = again.own_brush_uids().next().unwrap();
+        assert_eq!((&serde_json::to_value(&again).unwrap()["brushes"][copy.to_string()]["name"], uid.to_string().as_str()), (&json!("Mine"), MINE));
+        assert_eq!(as_recipe(&again.brush(copy).unwrap()), as_recipe(&tools.brush(id).unwrap()));
+        assert_eq!(serde_json::to_value(&tools).unwrap()["brushes"][id.to_string()]["recipe"].as_str().unwrap().len(), recipe::table::RECIPE_BYTES + 1);
+    }
+
+    #[test]
+    fn a_pack_that_the_app_could_not_open_is_not_written() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let (tools, _) = with_mine(&of_size(1000));
+        let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let written = |pack: &BrushPack, png: &[u8]| write_capybrushes(&mut Vec::new(), pack, |_, _| Ok(png.to_vec()));
+        assert_eq!(written(&backup, &[]), Ok(()));
+
+        let text = backup.brushes[0].recipe.text();
+        let numbered = |i: usize| PackedBrush { recipe: text.replace(MINE, &format!("{i:032x}")).into(), ..backup.brushes[0].clone() };
+        let many = BrushPack { brushes: (0..=MAX_BRUSH_JOB_BRUSHES).map(numbered).collect(), ..backup.clone() };
+        assert_eq!(written(&many, &[]), Err(BrushImportRefusal::TooManyBrushes));
+
+        let with_picture = |change: &dyn Fn(&mut Json), png: &[u8]| {
+            let mut json: Json = serde_json::from_str(text).unwrap();
+            change(&mut json);
+            let recipe = json.to_string().replace("PICTURE", &sha256_hex(png)).into();
+            written(&BrushPack { brushes: vec![PackedBrush { recipe, ..backup.brushes[0].clone() }], ..backup.clone() }, png)
+        };
+        let tip = |json: &mut Json| json["parts"][0]["tip"] = json!({"shape": "images", "images": [{"id": "1", "image": "PICTURE"}]});
+        assert_eq!(with_picture(&tip, &sample_tip_and_texture().0.1), Ok(()));
+        assert_eq!(with_picture(&tip, b"no picture"), Err(BrushImportRefusal::InvalidImage));
+        let original = |json: &mut Json| json["source"] = json!({"app": "clip_studio", "importer": "1", "values": {}, "images": [{"id": "1", "image": "PICTURE"}]});
+        assert_eq!(with_picture(&original, &vec![0; PICTURE_BYTES + 1]), Err(BrushImportRefusal::DamagedFile));
     }
 
     #[test]

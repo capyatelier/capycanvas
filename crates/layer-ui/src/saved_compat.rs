@@ -399,7 +399,7 @@ fn complete_editing(english:&Localizer)->EditingState {
     editing.eraser_active = Some(charcoal);
     let own = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
-    editing.tools.update_default(own).unwrap();
+    editing.tools.update_default(own, english).unwrap();
     editing.tools.set_brush_type(own, crate::BrushType::DryMedia).unwrap();
     if let Some(brush) = editing.tools.brushes.get_mut(&own) {
         brush.uid = Some(PortableId::random());

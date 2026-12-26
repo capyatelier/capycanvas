@@ -2187,9 +2187,10 @@ impl ToolMemory {
         args.set("name", self.label(id, localizer).unwrap_or_default().chars().take(BRUSH_NAME_LIMIT - 5).collect::<String>());
         let stem = localizer.format(MessageId::WORKSPACE_COPY_NAME, &args).chars().take(BRUSH_NAME_LIMIT).collect::<String>();
         let name = self.free_name_in_set(&stem, destination, localizer);
-        let copy = self.alloc_brush_id()?;
         recipe.name.clone_from(&name);
-        self.brushes.insert(copy, OwnBrush { original: Some(id), meta, ..OwnBrush::from_recipe(base, name, &recipe) });
+        let recipe = crate::brush_recipes::saved(&recipe, localizer)?;
+        let copy = self.alloc_brush_id()?;
+        self.brushes.insert(copy, OwnBrush { original: Some(id), meta, ..OwnBrush::from_recipe(base, name, recipe) });
         if let Some(panel) = self.panel.get(&id).cloned() { self.panel.insert(copy, panel); }
         let resolved = crate::brush_library::ResolvedLibrary::of(self);
         if self.members.contains_key(&destination) || resolved.set_of(copy) != Some(destination) {
@@ -2222,13 +2223,14 @@ impl ToolMemory {
     }
     pub(crate) fn rename(&mut self, id: u32, name: &str, localizer: &Localizer) -> Result<(), String> {
         self.check_name(id, name, localizer)?;
+        self.brushes[&id].recipe_named(id, name.trim(), localizer)?;
         self.brushes.entry(id).and_modify(|own| {
             own.name = name.trim().into();
             own.generation = own.generation.wrapping_add(1);
         });
         Ok(())
     }
-    pub(crate) fn update_default(&mut self, id: u32) -> Result<(), String> {
+    pub(crate) fn update_default(&mut self, id: u32, localizer: &Localizer) -> Result<(), String> {
         if !self.has_changes(id) {
             return Err("This brush has no changes".into());
         }
@@ -2238,7 +2240,7 @@ impl ToolMemory {
         let mut recipe = self.recipe_with(id, |key| !crate::tool_settings::is_working_setting(key))?;
         if let Some(own) = self.brushes.get_mut(&id) {
             recipe.name.clone_from(&own.name);
-            own.put(&recipe);
+            own.put(crate::brush_recipes::saved(&recipe, localizer)?);
         }
         self.clear_changes(id);
         Ok(())

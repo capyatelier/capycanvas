@@ -1,9 +1,9 @@
-use crate::brush_pack::{base_of, set_or_remove};
+use crate::brush_pack::{BrushImportRefusal, base_of, set_or_remove};
 use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
 use crate::tool_settings::{StrokeUse, borrow_second_tip_image, dynamic_for, every_id, is_second_tip_setting, paints_color_for, settle_for, value};
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
-use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, PenInput};
+use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, Localizer, PenInput};
 use layer_core::authored::PortableId;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
@@ -247,15 +247,15 @@ impl PartialEq for Kept {
 }
 
 impl OwnBrush {
-    pub(crate) fn from_recipe(base: u32, name: String, recipe: &Recipe) -> Self {
-        Self { base, name, recipe: Some(recipe.into()), ..Self::default() }
+    pub(crate) fn from_recipe(base: u32, name: String, recipe: SavedRecipe) -> Self {
+        Self { base, name, recipe: Some(recipe), ..Self::default() }
     }
 
     pub(crate) fn images(&self) -> crate::SavedBrushImages<'_> {
         crate::SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
     }
 
-    pub(crate) fn put(&mut self, recipe: &Recipe) { (self.recipe, self.kept) = (Some(recipe.into()), Kept::default()); }
+    pub(crate) fn put(&mut self, recipe: SavedRecipe) { (self.recipe, self.kept) = (Some(recipe), Kept::default()); }
 
     pub(crate) fn known_base(&self) -> u32 {
         let Some(recipe) = self.recipe.as_ref().filter(|_| preset(self.base).is_err()) else { return self.base };
@@ -283,14 +283,20 @@ impl OwnBrush {
                 Some(saved) => saved.read(&self.name),
                 None => self.converted(number, &BrushFields::default()).ok().map(|old| old.recipe),
             };
-            let saved = |recipe: &Recipe| self.recipe.clone().filter(|saved| saved.id().is_some()).unwrap_or_else(|| recipe.into());
-            recipe.and_then(|recipe| Look::of(saved(&recipe), &recipe)).unwrap_or_else(|| {
+            let kept = self.recipe.clone().filter(|saved| saved.id().is_some() && (recipe.is_some() || saved.is_readable()));
+            let saved = |recipe: &Recipe| kept.clone().or_else(|| recipe.try_into().ok());
+            recipe.and_then(|recipe| Look::of(saved(&recipe)?, &recipe)).unwrap_or_else(|| {
                 let base = self.known_base();
                 let brush = defaults(preset(base).unwrap_or(DefaultBrushPreset::Paintbrush));
                 let plain = from_snapshot(&brush, &self.portable_id(number).to_string(), &self.name, recipe_tool(tool(base)), &picture_name).recipe;
-                Look { saved: saved(&plain), brush, curves: CurveOverrides::new() }
+                Look { saved: saved(&plain).expect("a built-in brush can be saved"), brush, curves: CurveOverrides::new() }
             })
         })
+    }
+
+    pub(crate) fn recipe_named(&self, number: u32, name: &str, l: &Localizer) -> Result<SavedRecipe, String> {
+        let kept = &self.look(number).saved;
+        kept.read(name).map_or_else(|| Ok(kept.clone()), |recipe| saved(&Recipe { name: name.into(), ..recipe }, l))
     }
 
     fn as_the_beta_painted(&self, unsaved: &BrushFields) -> Result<(BrushFields, [BrushSnapshot; 2]), String> {
@@ -347,7 +353,7 @@ impl OwnBrush {
         let recipe_of = |brush: &BrushSnapshot| from_snapshot(brush, &id, &self.name, recipe_tool(tool(self.base)), &picture_name);
         let Converted { mut recipe, mut left_out } = recipe_of(&brush);
         draw_curves(&mut recipe, own.curves.values().filter_map(CurveChoice::points));
-        let look = Look::of((&recipe).into(), &recipe).ok_or("This brush has no recipe")?;
+        let look = Look::of((&recipe).try_into()?, &recipe).ok_or("This brush has no recipe")?;
         let wanted = recipe_of(&changed).recipe;
         let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.added_to(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
             differences(&recipe_of(&BrushSnapshot { second_brush: changed.second_brush.clone(), second_color: changed.second_color.clone(), ..now }).recipe, &wanted)
@@ -368,6 +374,10 @@ impl OwnBrush {
         woken.settings.extend(second_strength.map(|strength| ("second_strength".to_owned(), strength)));
         Ok(OldBrush { recipe, left_out, woken })
     }
+}
+
+pub(crate) fn saved(recipe: &Recipe, l: &Localizer) -> Result<SavedRecipe, String> {
+    recipe.try_into().map_err(|_| BrushImportRefusal::MemoryBudget.message(l))
 }
 
 pub fn adopt_recipes(tools: &mut Json, touched: impl IntoIterator<Item = u32>) {
@@ -417,8 +427,9 @@ impl ToolMemory {
         let unsaved = self.values(id).overrides;
         let Some(own) = self.brushes.get_mut(&id).filter(|own| own.recipe.is_none() && unsaved != BrushFields::default()) else { return };
         let Ok(OldBrush { recipe, woken, .. }) = own.converted(id, &unsaved) else { return };
-        if woken == BrushFields::default() && SavedRecipe::from(&recipe) == own.look(id).saved { return; }
-        own.put(&recipe);
+        let Ok(recipe) = SavedRecipe::try_from(&recipe) else { return };
+        if woken == BrushFields::default() && recipe == own.look(id).saved { return; }
+        own.put(recipe);
         self.set_changes(id, woken.added_to(&unsaved));
     }
 

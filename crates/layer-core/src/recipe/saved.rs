@@ -50,6 +50,8 @@ impl SavedRecipe {
         found
     }
 
+    pub fn is_readable(&self) -> bool { !matches!(read_saved(self.text.as_bytes(), ""), Reading::Mistakes(_)) }
+
     pub fn read(&self, name: &str) -> Option<Recipe> {
         if let Reading::Recipe(recipe) = read_saved(self.text.as_bytes(), name) { Some(*recipe) } else { None }
     }
@@ -59,6 +61,11 @@ impl From<String> for SavedRecipe {
     fn from(text: String) -> Self { Self { text: text.into() } }
 }
 
-impl From<&Recipe> for SavedRecipe {
-    fn from(recipe: &Recipe) -> Self { Self { text: write(recipe).into() } }
+impl TryFrom<&Recipe> for SavedRecipe {
+    type Error = &'static str;
+
+    fn try_from(recipe: &Recipe) -> Result<Self, Self::Error> {
+        let Reading::Recipe(readable) = read_saved(write(recipe).as_bytes(), &recipe.name) else { return Err("This brush is too large to save") };
+        Ok(write(&readable).into())
+    }
 }

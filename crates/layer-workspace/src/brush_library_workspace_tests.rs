@@ -2170,7 +2170,7 @@ fn run_hand_pairs_and_beta_second_tips_store<S: RawStoreInspect>(store: S, platf
         };
         let compiled = layer_core::recipe::compile(&recipe, &layer_ui::brush_recipes::picture_asset).unwrap().brush;
         let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
-        let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+        let saved_recipe = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
         raw["tools"]["brushes"][id.to_string()] = serde_json::json!({
             "base": DefaultBrushPreset::Paintbrush as u32,
             "name": recipe.name,

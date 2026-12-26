@@ -587,7 +587,7 @@ fn converted_liquify_copies_keep_deformation_strength_separate_from_watercolor_p
     let wash = tools.duplicate(wash, &en).unwrap();
     tools.set_override(wash, "paint", 0.25, &en).unwrap();
     let copy = tools.duplicate(wash, &en).unwrap();
-    tools.update_default(wash).unwrap();
+    tools.update_default(wash, &crate::Localizer::shared(crate::UiLanguage::English)).unwrap();
     for id in [wash, copy] { assert_eq!(tools.brush(id).unwrap().wet_mix.amount_of_paint, 0.25); }
 
     let clear = DefaultBrushPreset::ClearWater as u32;
@@ -607,7 +607,7 @@ fn copying_a_custom_wash_keeps_its_edited_character() {
         tools.set_override(own, "watercolor_character_scale", value, &en).unwrap();
         let before = tools.brush(own).unwrap().contact.unwrap();
         let copy = tools.duplicate(own, &en).unwrap();
-        tools.update_default(own).unwrap();
+        tools.update_default(own, &crate::Localizer::shared(crate::UiLanguage::English)).unwrap();
         for id in [own, copy] { assert_eq!(tools.brush(id).unwrap().contact.unwrap(), before); }
         if value > 0. { assert!(before.ridge > 0. && before.hair_drag > 0.); }
     }

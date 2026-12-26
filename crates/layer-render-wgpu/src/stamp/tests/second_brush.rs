@@ -1731,7 +1731,7 @@ fn hand_pairs_through_library_store_match_file_stamps_and_pixels_at_two_sizes() 
             other => panic!("{name}: strict reader refused fixture: {other:?}"),
         };
         let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
-        let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+        let saved_recipe = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
         brushes_json.insert(
             id.to_string(),
             serde_json::json!({

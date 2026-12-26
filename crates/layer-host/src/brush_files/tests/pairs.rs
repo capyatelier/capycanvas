@@ -232,7 +232,7 @@ fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
             let name = &read.manifest.brushes[idx].name;
             let recipe = imported.recipe.read(name).unwrap_or_else(|| panic!("{label} {name}: unreadable recipe"));
             let id = layer_ui::OWN_BRUSH_FIRST + idx as u32;
-            let saved_recipe = layer_core::recipe::SavedRecipe::from(&recipe);
+            let saved_recipe = layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap();
             brushes_json.insert(
                 id.to_string(),
                 json!({

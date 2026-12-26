@@ -366,7 +366,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             };
             let mut brush = imported_brush(name, settings, tip);
             let recipe = imported.convert(&mut brush, &assets, budget)?;
-            imported.pack.brushes.push((&from_photoshop(recipe, told, Vec::new())).into());
+            if !imported.add_brush(&from_photoshop(recipe, told, Vec::new())) { continue; }
             manifest.brushes.push(brush);
         }
     } else {
@@ -620,7 +620,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     push_note(&mut notes, BrushImportNote::SecondBrushMissing { brush: brush.name.clone() });
                 }
             }
-            imported.pack.brushes.push((&from_photoshop(recipe, preset.clone(), missing)).into());
+            if !imported.add_brush(&from_photoshop(recipe, preset.clone(), missing)) { continue; }
             manifest.brushes.push(brush);
         }
         for (idx, sample) in abr.samples.iter().enumerate() {
@@ -634,7 +634,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             budget.charge_brushes(1)?;
             let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::Image { asset });
             let recipe = imported.convert(&mut brush, &assets, budget)?;
-            imported.pack.brushes.push((&from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } }), Vec::new())).into());
+            if !imported.add_brush(&from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } }), Vec::new())) { continue; }
             manifest.brushes.push(brush);
         }
         if missing_tips > 0 {

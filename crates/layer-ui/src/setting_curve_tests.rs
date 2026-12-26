@@ -62,7 +62,7 @@ fn a_shared_curve_edit_moves_only_settings_that_follow_it_until_one_rejoins() {
     tools.set_curve(id, flow, vec![[0., 0.], [0.5, 0.9], [1., 1.]]).unwrap();
     assert!(!tools.follows_shared_curve(id, flow), "drawing the shared shape keeps an own curve");
     tools.use_shared_curve(id, flow).unwrap();
-    tools.update_default(id).unwrap();
+    tools.update_default(id, &english()).unwrap();
     assert!(!tools.saved_curves(id).unwrap().contains_key(&flow));
     assert!((at_half(&tools, Flow) - 0.9).abs() < 0.02);
 }
@@ -169,7 +169,7 @@ fn a_drawn_curve_keeps_its_points_in_a_copy_and_when_changes_are_saved() {
     let copy = tools.duplicate(paintbrush, &english()).unwrap();
     assert_eq!(tools.saved_curves(copy).unwrap().get(&flow), Some(&curve_points(&points[0])));
     tools.set_curve(copy, flow, points[1].clone()).unwrap();
-    tools.update_default(copy).unwrap();
+    tools.update_default(copy, &english()).unwrap();
     assert_eq!(tools.saved_curves(copy).unwrap().get(&flow), Some(&curve_points(&points[1])));
 }
 

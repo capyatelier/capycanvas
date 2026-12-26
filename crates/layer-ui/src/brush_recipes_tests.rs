@@ -465,7 +465,7 @@ fn a_rule_keeps_its_condition_through_unsaved_and_saved_changes() {
         let turn = before.iter().position(|rule| rule.target == "angle" && !rule.when.is_empty()).unwrap();
         tools.overrides.insert(id, BTreeMap::from([(TURN.into(), 0.5)]));
         assert_eq!(tools.brushes[&id].converted(id, &BrushFields { settings: tools.overrides[&id].clone(), ..Default::default() }).unwrap().woken, BrushFields::default());
-        tools.update_default(id).unwrap();
+        tools.update_default(id, &Localizer::shared(UiLanguage::English)).unwrap();
         let mut after = saved(&tools);
         assert_ne!(after[turn].effect, before[turn].effect);
         after[turn].effect = before[turn].effect.clone();
@@ -483,7 +483,7 @@ fn a_slider_step_keeps_the_prepared_motion_kernels() {
     };
     let recipe = from_snapshot(&imported, ID, "Imported", recipe::Tool::Brush, &picture_name).recipe;
     let mut tools = ToolMemory::default();
-    tools.brushes.insert(OWN, OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, "Imported".into(), &recipe));
+    tools.brushes.insert(OWN, OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, "Imported".into(), (&recipe).try_into().unwrap()));
     let kernels = |tools: &ToolMemory| tools.brush(OWN).unwrap().motion_kernels.0.unwrap();
     let before = kernels(&tools);
     tools.overrides.entry(OWN).or_default().insert("opacity".into(), 0.4);

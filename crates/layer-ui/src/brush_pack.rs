@@ -2,7 +2,7 @@ use crate::brush_library::{
     default_set_order, library_tool, seed_set_order_from_legacy, BrushMeta, BrushSetFamily, OwnSet,
     ResolvedLibrary, SetKey, SET_NAME_LIMIT,
 };
-use crate::brush_recipes::{Look, NEEDS_NEWER, OldBrush, brush_type, recipe_tool, saved_curves};
+use crate::brush_recipes::{Look, NEEDS_NEWER, OldBrush, brush_type, recipe_tool, saved, saved_curves};
 use crate::brush_settings::{BrushFields, BrushType, SavedBrushImages, SavedBrushTexture, SavedBrushTip};
 use crate::lenient;
 use crate::localization::{Localizer, MessageId};
@@ -406,7 +406,7 @@ impl BrushArchiveManifest {
             let OldBrush { recipe, woken, .. } = own.converted(OWN_BRUSH_FIRST, &changes)?;
             if woken != BrushFields::default() { library.brushes.entry(id).or_default().changes = woken.added_to(&changes); }
             let set = self.sets.iter().position(|set| old.set == Some(PortableSetRef::Own(set.uid)));
-            brushes.push((place.get(&id).copied().unwrap_or(usize::MAX), PackedBrush { recipe: (&recipe).into(), name: old.name, base, set, meta: old.meta.unwrap_or_default() }));
+            brushes.push((place.get(&id).copied().unwrap_or(usize::MAX), PackedBrush { recipe: (&recipe).try_into()?, name: old.name, base, set, meta: old.meta.unwrap_or_default() }));
         }
         brushes.sort_by_key(|(place, _)| *place);
         Ok(BrushPack {
@@ -562,7 +562,7 @@ impl ToolMemory {
             (Ok(mut recipe), _) => {
                 recipe.name.clone_from(&name);
                 if let Some(maker) = &meta.maker { recipe.info.entry("author").or_insert_with(|| maker.as_str().into()); }
-                (&recipe).into()
+                saved(&recipe, l)?
             }
             (Err(why), Some(look)) if why == NEEDS_NEWER => look.saved.clone(),
             (Err(why), _) => return Err(why),
@@ -579,7 +579,7 @@ impl ToolMemory {
     }
 
     pub fn capture_brush_pack(&self, target: &BrushExportTarget, l: &Localizer) -> Result<BrushPack, String> {
-        if *target == BrushExportTarget::LibraryBackup { self.capture_backup() } else { Ok(self.capture_shared(target, l)?.0) }
+        if *target == BrushExportTarget::LibraryBackup { self.capture_backup(l) } else { Ok(self.capture_shared(target, l)?.0) }
     }
 
     pub(crate) fn capture_shared(&self, target: &BrushExportTarget, l: &Localizer) -> Result<(BrushPack, Option<String>), String> {
@@ -621,7 +621,7 @@ impl ToolMemory {
         })
     }
 
-    fn capture_backup(&self) -> Result<BrushPack, String> {
+    fn capture_backup(&self, l: &Localizer) -> Result<BrushPack, String> {
         let mut woken = self.clone();
         for &id in self.brushes.keys() { woken.wake(id); }
         let resolved = ResolvedLibrary::of(self);
@@ -632,9 +632,7 @@ impl ToolMemory {
         }
         for (&id, own) in &woken.brushes {
             let set = resolved.set_of(id).and_then(|key| self.sets.keys().position(|&set| key == SetKey::Own(set)));
-            let saved = &own.look(id).saved;
-            let recipe = saved.read(&own.name).map_or_else(|| saved.clone(), |recipe| (&Recipe { name: own.name.clone(), ..recipe }).into());
-            pack.brushes.push(PackedBrush { recipe, name: own.name.clone(), base: own.base, set, meta: own.meta.clone().unwrap_or_default() });
+            pack.brushes.push(PackedBrush { recipe: own.recipe_named(id, &own.name, l)?, name: own.name.clone(), base: own.base, set, meta: own.meta.clone().unwrap_or_default() });
         }
         let listed = |ids: &Vec<u32>| ids.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect();
         let mut library = PackedLibrary {
@@ -793,13 +791,14 @@ impl BrushPack {
         painted.chain(found.into_iter().map(|(kind, name)| (name, kind))).collect()
     }
 
-    pub fn rename_pictures(&mut self, names: &BTreeMap<String, String>) {
+    pub fn rename_pictures(&mut self, names: &BTreeMap<String, String>) -> Result<(), String> {
         for brush in &mut self.brushes {
             let Some(mut recipe) = brush.recipe.read(&brush.name).filter(|recipe| recipe.pictures().any(|(_, name)| names.contains_key(name))) else { continue };
             recipe.rename_pictures(names);
-            brush.recipe = (&recipe).into();
+            brush.recipe = (&recipe).try_into()?;
         }
         for known in self.library.iter_mut().flat_map(|library| library.brushes.values_mut()) { known.changes.rename_pictures(names); }
+        Ok(())
     }
 
     pub fn keep_changes_with(&mut self, mut usable: impl FnMut(BrushAssetKind, &str) -> bool) {
@@ -841,19 +840,21 @@ impl PackedBrush {
         Ok(crate::tool_settings::settled(self.base, Look::read(&self.recipe, &self.name)?.brush))
     }
 
-    fn own(&self, name: String, id: PortableId, meta: BrushMeta) -> Result<OwnBrush, String> {
+    fn own(&self, name: String, id: PortableId, meta: BrushMeta, l: &Localizer) -> Result<OwnBrush, String> {
         let recipe = match self.recipe.read(&self.name) {
-            Some(recipe) => Some((&Recipe { id: id.to_string(), name: name.clone(), ..recipe }).into()),
+            Some(recipe) => Some(saved(&Recipe { id: id.to_string(), name: name.clone(), ..recipe }, l)?),
             None => self.recipe.with_id(id),
         };
         Ok(OwnBrush { base: self.base, name, recipe: Some(recipe.ok_or(NEEDS_NEWER)?), meta: Some(meta).filter(|meta| !meta.is_empty()), generation: 1, ..OwnBrush::default() })
     }
 }
 
-impl From<&Recipe> for PackedBrush {
-    fn from(recipe: &Recipe) -> Self {
-        let (name, recipe) = (recipe.name.clone(), SavedRecipe::from(recipe));
-        Self { base: base_of(&recipe), recipe, name, set: None, meta: BrushMeta::default() }
+impl TryFrom<&Recipe> for PackedBrush {
+    type Error = &'static str;
+
+    fn try_from(recipe: &Recipe) -> Result<Self, Self::Error> {
+        let (name, recipe) = (recipe.name.clone(), SavedRecipe::try_from(recipe)?);
+        Ok(Self { base: base_of(&recipe), recipe, name, set: None, meta: BrushMeta::default() })
     }
 }
 
@@ -1153,7 +1154,7 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
             let resolved = ResolvedLibrary::of(tools);
             let taken: HashSet<String> = resolved.brushes_of(dest_set).iter().filter_map(|&id| tools.label(id, l)).map(|s| s.trim().to_lowercase()).collect();
             let id = tools.alloc_brush_id()?;
-            tools.brushes.insert(id, brush.own(unique_name_in_taken(&brush.name, &taken), PortableId::random(), meta)?);
+            tools.brushes.insert(id, brush.own(unique_name_in_taken(&brush.name, &taken), PortableId::random(), meta, l)?);
             let mut members = resolved.brushes_of(dest_set).to_vec();
             members.push(id);
             tools.members.insert(dest_set, members);
@@ -1192,7 +1193,7 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, pack: &BrushPack, mod
     for brush in &pack.brushes {
         let uid = brush.recipe.id().ok_or("A brush has no ID")?;
         let id = match uid_index.resolve_brush(uid, PortableIdentityMode::UniqueMatch).map_err(str::to_string)? { Some(id) => id, None => tools.alloc_brush_id()? };
-        let updated = brush.own(brush.name.clone(), uid, brush.meta.clone())?;
+        let updated = brush.own(brush.name.clone(), uid, brush.meta.clone(), l)?;
         let kept = tools.brushes.get(&id).map(|own| (own.generation, OwnBrush { generation: updated.generation, ..own.clone() }));
         if !kept.as_ref().is_some_and(|(_, own)| crate::brush_library::same_own_brush(id, own, &updated)) {
             let generation = kept.map_or(updated.generation, |(generation, _)| generation.wrapping_add(1));

@@ -1016,7 +1016,7 @@ pub fn read_sut(
         let mut recipe = imported.convert(&mut brush, &assets, budget)?;
         missing_materials |= !missing.is_empty();
         recipe.source = source("clip_studio", Original { values: values::of_row(vt, vr), images: Vec::new(), missing }, None);
-        imported.pack.brushes.push((&recipe).into());
+        if !imported.add_brush(&recipe) { continue; }
         manifest.brushes.push(brush);
     }
 

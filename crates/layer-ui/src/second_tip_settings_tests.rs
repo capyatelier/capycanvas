@@ -154,7 +154,7 @@ fn second_tip_changes_follow_reset_defaults_copies_type_changes_and_undo() {
     assert_eq!(tools.values(own), before);
     delta.apply(&mut tools, own, true);
     assert_eq!(tools.values(own).overrides, after.overrides);
-    tools.update_default(own).unwrap();
+    tools.update_default(own, &english()).unwrap();
     assert!(tools.second_tips.is_empty());
     assert_eq!(tools.tip_of(own, crate::TipTarget::Second), Ok(leaf_tip()));
     let copy = tools.duplicate(own, &l).unwrap();
@@ -1086,7 +1086,7 @@ fn imported_linear_burn_pair_shows_its_join_toggles_off_and_back_and_size_change
     let own = crate::tools::OWN_BRUSH_FIRST;
     let base = DefaultBrushPreset::Paintbrush as u32;
     s.try_mutate_session(|m| {
-        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), &orig));
+        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), layer_core::recipe::SavedRecipe::try_from(&*orig).unwrap()));
         Ok(())
     }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
@@ -1137,7 +1137,7 @@ fn brush_with_second_color_and_second_brush_edits_only_second_brush_and_keeps_se
     let own = crate::tools::OWN_BRUSH_FIRST;
     let base = DefaultBrushPreset::Paintbrush as u32;
     s.try_mutate_session(|m| {
-        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), &orig));
+        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), layer_core::recipe::SavedRecipe::try_from(&*orig).unwrap()));
         Ok(())
     }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: own }).unwrap();

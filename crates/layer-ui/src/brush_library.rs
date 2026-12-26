@@ -4,7 +4,7 @@ use crate::toolbar_preview::SliderBookmarks;
 use crate::tools::{self, OwnBrush, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
 use crate::UiAction;
 use layer_core::authored::PortableId;
-use layer_core::recipe::{Recipe, RecipeChange};
+use layer_core::recipe::{RecipeChange, SavedRecipe};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
@@ -1094,9 +1094,10 @@ impl BrushValuesDelta {
         self.baseline.is_none() && (self.recipe.is_empty() || self.changed_recipe(current, preset, redo).is_some())
     }
 
-    fn changed_recipe(&self, current: &ToolMemory, preset: u32, redo: bool) -> Option<Recipe> {
+    fn changed_recipe(&self, current: &ToolMemory, preset: u32, redo: bool) -> Option<SavedRecipe> {
         let recipe = current.look(preset)?.saved.read("")?;
-        if redo { self.recipe.apply(&recipe) } else { self.recipe.clone().inverted().apply(&recipe) }
+        let changed = if redo { self.recipe.apply(&recipe) } else { self.recipe.clone().inverted().apply(&recipe) };
+        (&changed?).try_into().ok()
     }
 
     pub fn can_apply(&self, current: &ToolMemory, preset: u32, redo: bool) -> bool {
@@ -1109,7 +1110,7 @@ impl BrushValuesDelta {
         apply_nested_map(&mut current.eraser_values, preset, &self.eraser_values, redo);
         let recipe = (!self.recipe.is_empty()).then(|| self.changed_recipe(current, preset, redo)).flatten();
         if let Some(own) = current.brushes.get_mut(&preset) {
-            if let Some(recipe) = recipe { own.put(&recipe); }
+            if let Some(recipe) = recipe { own.put(recipe); }
             if let Some((bg, ag)) = self.generation { step_generation(&mut own.generation, bg, ag, redo); }
         }
         current.refresh_compiled_curves(preset);
@@ -2006,7 +2007,7 @@ impl BrushLibraryOp {
             }
             Self::UpdateDefault { id } => {
                 let name = tools.label(*id, l).unwrap_or_default();
-                tools.update_default(*id)?;
+                tools.update_default(*id, l)?;
                 (r.changed, r.label, r.target_brush, r.target_set, r.effect) = (true, format_name_msg(l, MessageId::BRUSH_LIBRARY_STEP_SAVE, &name), Some(*id), tools.set_of(*id), BrushOpEffect::UpdatedDefault(*id));
             }
             Self::DeleteBrush { id } => {

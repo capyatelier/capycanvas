@@ -27,7 +27,7 @@ use layer_core::{
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
-    PackSet, PortableSetRef,
+    PackSet, PackedBrush, PortableSetRef,
 };
 use layer_ui::paper_library::sha256_hex;
 use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, SavedBrushTexture, SavedBrushTip, Tool};
@@ -1118,7 +1118,7 @@ fn import_brush_in<R: Read + Seek>(
         Some(Err(err)) => return Err(err),
     };
     let (brush, recipe) = joined(main, second, assets, imported, budget, flags)?;
-    imported.pack.brushes.push((&recipe).into());
+    imported.pack.brushes.push(PackedBrush::try_from(&recipe).map_err(|_| BrushEntryError::Damaged)?);
     Ok(brush)
 }
 

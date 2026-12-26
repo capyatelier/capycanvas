@@ -19,7 +19,7 @@ use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAP
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
     BrushArchiveManifest, BrushImportNote, BrushImportRefusal, BrushPack, MAX_BRUSH_JOB_BRUSHES,
-    ManifestError, PackAsset, PackBrush, PackSet, PackedSet, PortableBrushRef, PortableSetRef, canonical_asset_path,
+    ManifestError, PackAsset, PackBrush, PackSet, PackedBrush, PackedSet, PortableBrushRef, PortableSetRef, canonical_asset_path,
 };
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
@@ -97,6 +97,15 @@ pub struct ReadBrushes {
 impl ReadBrushes {
     fn skip_unknown(&mut self, names: &BTreeSet<String>) {
         self.skipped.extend(names.iter().map(|name| (name.clone(), BrushImportRefusal::UnsupportedVersion)));
+    }
+
+    fn add_brush(&mut self, recipe: &Recipe) -> bool {
+        let Ok(brush) = PackedBrush::try_from(recipe) else {
+            self.skipped.push((recipe.name.clone(), BrushImportRefusal::MemoryBudget));
+            return false;
+        };
+        self.pack.brushes.push(brush);
+        true
     }
 
     pub fn add_picture(&mut self, png: Vec<u8>) -> String {
