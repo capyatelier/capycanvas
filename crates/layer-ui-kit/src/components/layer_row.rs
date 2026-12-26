@@ -431,21 +431,19 @@ impl<'a> LayerRowView<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn paint<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, loc: Option<&Localizer>, interaction: &LayerRowInteraction,
-        thumbnail: Option<u64>, mask_thumbnail: Option<u64>, dragging: bool,
+        thumbnail: Option<u64>, mask_thumbnail: Option<u64>,
         mut element: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use {LayerIconTone as Tone, LayerRowControl as C, super::ElementKind as E};
         let fitted = theme.fit_layer_row_width(self.row.width);
         let theme = &fitted;
         let (layer, row, slots, ic) = (self.layer, self.row, self.slots, theme.metrics.icon);
-        let state = interaction.row.with(Interaction::SELECTED, layer.selected);
         element(E::ListRow, row, Some(&layer.label));
         if let Some(loc) = loc {
             for (control, rect) in self.controls() {
                 element(E::Button, rect, Some(&loc.text(control.label(layer))));
             }
         }
-        paint_layer_row_frame(ctx, theme, row, dragging, state);
         let visible = layer.visible && !layer.visibility_blocked;
         paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
             ic.md, if layer.visibility_blocked { Tone::Blocked } else { Tone::Row }, interaction.get(C::Visibility));
@@ -986,7 +984,7 @@ pub fn paint_layer_connection<T, O>(
     }
     match kind {
         LayerConnectionKind::Clip => {
-            let line = Rect::new(thumb_x - 3.5, y_top, 2.0, y_bottom - y_top);
+            let line = Rect::new(thumb_x - 5.0, y_top, 2.0, y_bottom - y_top);
             ctx.declare(line)
                 .fill(c.relationship)
                 .radii(Radii::uniform(1.0))
@@ -1139,7 +1137,7 @@ mod tests {
             assert_eq!(geometry.row, row.translate(-52.0, -4.0));
             assert_eq!(geometry.thumb, view.slots.thumb.translate(-52.0, -4.0));
             assert_eq!(geometry.grip, view.slots.grip.map(|r| r.translate(-52.0, -4.0)));
-            view.paint(ctx, theme, Some(&Localizer::shared(layer_ui::UiLanguage::English)), &LayerRowInteraction::default(), None, None, false,
+            view.paint(ctx, theme, Some(&Localizer::shared(layer_ui::UiLanguage::English)), &LayerRowInteraction::default(), None, None,
                 |kind, rect, _| reported.push((kind, rect)));
         });
         assert!(!commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })));
@@ -1291,6 +1289,47 @@ mod tests {
         layer.depth = 1;
         let s1 = LayerRowSlots::for_layer(row, &layer, m);
         assert!((s1.thumb.x - s0.thumb.x - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn clip_line_clears_selected_thumbnail_border_by_2px_and_left_neighbor_at_every_depth_and_layout() {
+        let list = Rect::new(0.0, 0.0, 242.0, 120.0);
+        for scale in [None, Some(layer_ui::DrawerScale::from_factor(1.25))] {
+            let theme = CapyTheme::dark_default().for_drawer(scale);
+            let m = &theme.metrics;
+            for compact in [false, true] {
+                for depth in 0..=4 {
+                    let mut clipped = LayerState { depth, selected: true, content_selected: true, ..group_row(1) };
+                    clipped.group = false;
+                    let mut base = LayerState { depth, ..group_row(2) };
+                    base.group = false;
+                    let layers = [clipped, base];
+                    let conn = LayerConnection { kind: LayerRelationKind::Clip, from: 1, to: 2, depth };
+                    let row = Rect::new(list.x, list.y, list.width, m.layer_row_height);
+                    let slots = LayerRowSlots::for_mode(row, &layers[0], m, compact);
+                    let left_neighbor = if compact { slots.eye } else { slots.sel };
+                    let cmds = paint_with(|ctx, _| {
+                        paint_layer_connections_mode(ctx, &theme, list, &layers, &[conn], 0..2, compact, |_| 0.0);
+                        let view = LayerRowView::with_mode(row, &layers[0], m, None, None, compact);
+                        view.paint(ctx, &theme, None, &LayerRowInteraction::default(), None, None, |_, _, _| {});
+                    });
+                    let clip_rect = cmds.iter().find_map(|c| match c {
+                        DrawCmd::QuadSdf { rect, fill, .. } if *fill == theme.palette.relationship.0 => Some(*rect),
+                        _ => None,
+                    }).expect("clip line quad");
+                    let border_left = cmds.iter().find_map(|c| match c {
+                        DrawCmd::StrokeQuad { rect, width, offset, align: StrokeAlign::Outside, color, .. }
+                            if *color == theme.palette.accent.0 => Some(rect.x - (*offset + *width)),
+                        _ => None,
+                    }).expect("selected thumbnail accent stroke");
+                    assert!((clip_rect.width - 2.0).abs() < 0.01);
+                    assert!((border_left - clip_rect.max_x() - 2.0).abs() < 0.01,
+                        "compact={compact} depth={depth} scale={scale:?}: gap={}", border_left - clip_rect.max_x());
+                    assert!(clip_rect.x - left_neighbor.max_x() >= 2.0 - 0.01,
+                        "compact={compact} depth={depth} scale={scale:?}: left_gap={}", clip_rect.x - left_neighbor.max_x());
+                }
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_p
 use layer_ui_kit::components::layer_row::{
     LayerFooterSlots, LayerHeaderSlots, LayerRowSemantics, LayerRowControl, LayerRowInteraction, LayerRowView,
     layer_swipe_tone, paint_add_paper_row, paint_layer_connections_mode, paint_layer_drag_ghost, paint_layer_drop_hint,
-    paint_layer_footer_button,
+    paint_layer_footer_button, paint_layer_row_frame,
 };
 use layer_ui_kit::components::swipe::SwipeTray;
 use layer_ui_kit::metrics::layers::*;
@@ -788,10 +788,30 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
         let rows = list.rows(-scope.offset_y, list_vp.height);
         let row_keys = layers.iter().map(|layer| Some(layer.id)).chain(add_paper.map(|_| None));
         let motion = list.animate(&mut ctx.paint, ("layers", document), row_keys, rows.clone(), m.motion.list());
+        let prepared: Vec<_> = rows.clone().map(|idx| {
+            let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+            let Some(layer) = layers.get(idx) else {
+                return (idx, row_r, None);
+            };
+            let swipe = LayerSwipePolicy::for_layer(layer, row_r.width);
+            let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), ctk::settle::CAROUSEL_SPRING));
+            let dragging = state.drag_row.is_some_and(|(id, _)| id == layer.id);
+            let row_node = layer_row_node_id(ctx.panel_mount, document, layer.id);
+            let row_state = ctx
+                .interaction_for_part(&super::PanelPartKey::LayerRow { document, layer: layer.id }, Some(row_node))
+                .with(Interaction::SELECTED, layer.selected);
+            let resting = offset == 0.0 && !dragging;
+            if resting {
+                let bg_scope = motion.row(idx, row_r)
+                    .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key(("row-bg", document, layer.id))));
+                paint_layer_row_frame(&mut ctx.paint, ctx.theme, row_r, false, row_state);
+                bg_scope.end(&mut ctx.paint);
+            }
+            (idx, row_r, Some((swipe, offset, dragging, row_state, resting)))
+        }).collect();
         paint_layer_connections_mode(&mut ctx.paint, ctx.theme, list_vp, layers, &snapshot.document.layer_tools.connections,
             rows.start.min(layers.len())..rows.end.min(layers.len()), compact, |index| motion.offset(index));
-        for idx in rows {
-            let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+        for (idx, row_r, prepared_row) in prepared {
             let row_key = layers.get(idx).map(|layer| layer.id);
             let row_scope = motion.row(idx, row_r)
                 .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key((document, row_key))));
@@ -810,8 +830,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                 continue;
             }
             let layer = &layers[idx];
-            let swipe = LayerSwipePolicy::for_layer(layer, row_r.width);
-            let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), ctk::settle::CAROUSEL_SPRING));
+            let (swipe, offset, dragging, row_state, resting) = prepared_row.unwrap();
             let tray = SwipeTray::new(row_r, swipe.reveal_width(), offset, layer.swipe_actions.len());
             if tray.is_shown() {
                 for (ai, sa) in layer.swipe_actions.iter().enumerate() {
@@ -831,9 +850,10 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                 if !anchor.is_empty() { opacity_anchor = Some((anchor, layer)); }
             }
             let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe, progress: swipe_progress(offset, swipe.reveal_width(), SWIPE_ACTION_WIDTH) };
+            if !resting { paint_layer_row_frame(&mut ctx.paint, ctx.theme, row_r, dragging, row_state); }
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout);
             if row_rename.is_some() { rename_box = row_rename; }
-            if state.drag_row.is_some_and(|(id, _)| id == layer.id) { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
+            if dragging { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
             if let Some(hint) = state.drop_hint && hint.target == layer.id {
                 paint_layer_drop_hint(&mut ctx.paint, ctx.theme, row_r, thumb_r, hint.position);
             }
@@ -974,8 +994,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
-    ctx.with_inventory(|paint, theme, record|
-        view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, state.drag_row.is_some_and(|(id, _)| id == layer.id), record));
+    ctx.with_inventory(|paint, theme, record| view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, record));
 
     if idx < 512 && ctx.declares_a11y() && body_hit.is_some() {
         let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn };
@@ -1899,5 +1918,103 @@ mod tests {
         doc2.dispatch_user_action(insert_blur).unwrap();
         doc2.dispatch_user_action(insert_solid).unwrap();
         assert_eq!(doc2.engine().checkpoint(), doc2_cp, "stale Doc1 Selection Clear and Filter Insert must drop on Doc2");
+    }
+
+    #[test]
+    fn clip_line_paints_in_front_of_row_fills_and_behind_content_in_normal_and_compact_layouts() {
+        use ctk_scene::StrokeAlign;
+        use layer_ui::{BubbleAction, BubbleGrab, ContactPhase, Panel, ToolbarControl};
+
+        let verify = |frame: &BuiltScene, row_bounds: Rect, label: &str, dark: bool, compact: bool| {
+            let theme = if dark {
+                layer_ui_kit::CapyTheme::dark_default()
+            } else {
+                layer_ui_kit::CapyTheme::light_default()
+            };
+            let cmds = &frame.scene.display_list.commands;
+            let row_fill_idx = cmds.iter().position(|cmd| matches!(
+                cmd,
+                DrawCmd::QuadSdf { fill, .. }
+                    if *fill == theme.palette.selection.0
+                        && (cmd.world_bounds(&frame.scene.transforms).y - row_bounds.y).abs() < 1.0
+                        && (cmd.world_bounds(&frame.scene.transforms).width - row_bounds.width).abs() < 1.0
+            )).expect("selected row background fill");
+            let (clip_idx, clip_rect) = cmds.iter().enumerate().find_map(|(i, cmd)| match cmd {
+                DrawCmd::QuadSdf { fill, .. } if *fill == theme.palette.relationship.0 => {
+                    let r = cmd.world_bounds(&frame.scene.transforms);
+                    ((r.width - 2.0).abs() < 0.01 && r.y <= row_bounds.max_y() && r.max_y() >= row_bounds.y).then_some((i, r))
+                }
+                _ => None,
+            }).expect("clip line quad");
+            let (thumb_border_idx, border_left) = cmds.iter().enumerate().find_map(|(i, cmd)| match cmd {
+                DrawCmd::StrokeQuad { align: StrokeAlign::Outside, color, .. }
+                    if *color == theme.palette.accent.0 =>
+                {
+                    let r = cmd.world_bounds(&frame.scene.transforms);
+                    row_bounds.contains(midway(r)).then_some((i, r.x))
+                }
+                _ => None,
+            }).expect("selected thumbnail accent stroke");
+            let title_idx = cmds.iter().position(|cmd| matches!(
+                cmd,
+                DrawCmd::TextRun(run) if run.text.as_ref() == label && row_bounds.contains(midway(cmd.world_bounds(&frame.scene.transforms)))
+            )).expect("selected row title");
+
+            assert!(row_fill_idx < clip_idx, "compact={compact} dark={dark}: clip line ({clip_idx}) must paint in front of row fill ({row_fill_idx})");
+            assert!(clip_idx < thumb_border_idx, "compact={compact} dark={dark}: clip line ({clip_idx}) must stay behind thumbnail ({thumb_border_idx})");
+            assert!(clip_idx < title_idx, "compact={compact} dark={dark}: clip line ({clip_idx}) must stay behind title ({title_idx})");
+            assert!((border_left - clip_rect.max_x() - 2.0).abs() < 0.01,
+                "compact={compact} dark={dark}: expected 2 px gap to selected thumbnail border, got {}", border_left - clip_rect.max_x());
+        };
+
+        for dark in [false, true] {
+            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: true } }).unwrap();
+            let clipped_label = session.state().layers[0].label.clone();
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(apply_host_measurements(&mut session, VIEWPORT, 1., 1), 0);
+            let (frame, inventory) = host.build_scene_with_inventory(VIEWPORT, 1., Some(dark), 1);
+            let row = inventory.panels["Layers"].elements.iter()
+                .find(|e| e.kind == ElementKind::ListRow && e.text.as_deref() == Some(clipped_label.as_str()))
+                .expect("normal layout clipped row");
+            verify(&frame, Rect::from_array(row.rect), &clipped_label, dark, false);
+
+            let mut compact_session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+            compact_session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: true } }).unwrap();
+            let clipped_id = compact_session.state().layers[0].id;
+            let clipped_label = compact_session.state().layers[0].label.clone();
+            let layout = &compact_session.state().workspace.layout;
+            let grab = layout.panels.iter().find_map(|cfg| {
+                let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                tiles.iter().find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+                    .map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+            }).or_else(|| layout.header.entries().find_map(|e| match e.item {
+                layer_ui::HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Layers } } => Some(BubbleGrab::Header { id: e.id }),
+                _ => None,
+            })).expect("Painter Layers control");
+            for (phase, pos) in [(ContactPhase::Down, [100., 24.]), (ContactPhase::Move, [720., 450.]), (ContactPhase::Up, [720., 450.])] {
+                compact_session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport: VIEWPORT, velocity: None } }).unwrap();
+            }
+            let snap = apply_host_measurements(&mut compact_session, VIEWPORT, 1., 1);
+            let bubble = snap.bubbles.iter().find(|b| b.view.kind == layer_ui::BubbleKind::Layers).unwrap();
+            if bubble.view.card.is_none() {
+                compact_session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble.view.id, position: [720., 450.] } }).unwrap();
+            }
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            host.update_snapshot(apply_host_measurements(&mut compact_session, VIEWPORT, 1., 2), 0);
+            if let Some(measure) = crate::bubbles::BubblesController::measure_card(host.snapshot().map(|v| &**v), &layer_ui_kit::CAPY_METRICS) {
+                compact_session.dispatch(measure).unwrap();
+                host.update_snapshot(apply_host_measurements(&mut compact_session, VIEWPORT, 1., 3), 2);
+            }
+            let frame = host.build_scene(VIEWPORT, 1., Some(dark), 3);
+            let tree = host.build_accessibility_tree();
+            let row_author = format!("layer-row-{clipped_id}");
+            let b = tree.nodes.iter()
+                .find_map(|(_, n)| (n.author_id() == Some(row_author.as_str())).then(|| n.bounds()).flatten())
+                .expect("compact bubble clipped row");
+            let row_bounds = Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+            verify(&frame, row_bounds, &clipped_label, dark, true);
+        }
     }
 }

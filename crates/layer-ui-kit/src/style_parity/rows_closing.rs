@@ -137,7 +137,7 @@ fn painted() -> Vec<Row> {
         row!("painted.shadow.panel.alpha", "squircle.rs panel OutsetShadowNode RGBA(0, 0, 0, 0.16)", |_d| n(0.16), |d| n(d.theme.palette.shadow.0[3])),
         row!("painted.shadow.panel.blur", "squircle.rs panel OutsetShadowNode blur 8", |_d| n(8.0), |d| n(d.theme.metrics.elevation.panel_blur)),
         row!("painted.shadow.panel.offset", "squircle.rs panel OutsetShadowNode dy 2", |_d| n(2.0), |d| n(d.theme.metrics.elevation.panel_offset)),
-        src!("painted.connection.width.layer", "layers/connections.rs set_line_width(2.)", |_d| n(2.0), "components/layer_row.rs", "Rect::new(thumb_x - 3.5, y_top, 2.0, y_bottom - y_top)", |_d| n(2.0)),
+        src!("painted.connection.width.layer", "layers/connections.rs set_line_width(2.)", |_d| n(2.0), "components/layer_row.rs", "Rect::new(thumb_x - 5.0, y_top, 2.0, y_bottom - y_top)", |_d| n(2.0)),
         src!("painted.connection.width.effect", "layers/connections.rs set_line_width(1.)", |_d| n(1.0), "components/layer_row.rs", "ctx.declare(Rect::new(x - 0.5, y_top, 1.0, upper_h))", |_d| n(1.0)),
         src!("painted.swatch.rim.alpha", "tool_panels.rs ink.set_alpha(ink.alpha() * 0.25) when not highlighted", |_d| n(0.25), C, "(c.text.with_alpha(0.25), 1.0)", |_d| n(0.25)),
         src!("painted.glass.tint.light", "transparency_choice.rs tint 0.8 on a light panel", |_d| n(0.8), F, "const GLASS_TINT: [f32; 2] = [0.8, 0.55];", |_d| n(0.8)),
