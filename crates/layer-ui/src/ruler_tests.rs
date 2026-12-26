@@ -654,18 +654,18 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()
     };
     for (kind, own, rest) in [
-        (RulerKind::Straight, Some("Straighten"), vec!["Pause guide", "Show guides"]),
-        (RulerKind::Parallel, None, vec!["Pause guide", "Show guides"]),
-        (RulerKind::Radial, None, vec!["Pause guide", "Center on page", "Show guides"]),
-        (RulerKind::Symmetry, Some("Mirror ×2"), vec!["Pause guide", "Center on page", "Show guides"]),
-        (RulerKind::Perspective, Some("1 point"), vec!["Pause guide", "Center on page", "Show guides"]),
-        (RulerKind::Ellipse, Some("1:1"), vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Straight, vec!["Straighten"], vec!["Pause guide", "Show guides"]),
+        (RulerKind::Parallel, vec![], vec!["Pause guide", "Show guides"]),
+        (RulerKind::Radial, vec![], vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Symmetry, vec!["Mirror ×2"], vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Perspective, vec!["1 point"], vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Ellipse, vec!["1:1", "Rings"], vec!["Pause guide", "Center on page", "Show guides"]),
     ] {
         pick_ruler(&mut s, kind);
         if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
         let bar = s.state.canvas_bar.clone().unwrap();
         let labels: Vec<_> = bar.items.iter().map(|i| i.label.as_ref()).filter(|l| !l.is_empty()).collect();
-        assert_eq!(labels, own.into_iter().collect::<Vec<_>>(), "{kind:?}");
+        assert_eq!(labels, own, "{kind:?}");
         assert_eq!(more(&s)[..rest.len()], rest, "{kind:?}");
         assert_eq!(more(&s).iter().any(|label| label == "New symmetry guide"), kind == RulerKind::Symmetry, "{kind:?}: {:?}", more(&s));
         assert_eq!(more(&s).iter().any(|label| label == "New perspective guide"), kind == RulerKind::Perspective, "{kind:?}: {:?}", more(&s));
@@ -4320,6 +4320,8 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
         center: mid,
         axis_a: Point { x: 16., y: 0. },
         axis_b: Point { x: 0., y: 10. },
+        rings: false,
+        wall_center: None,
     });
     s.put_ruler(small).unwrap();
     s.select_ruler(small);
@@ -4358,14 +4360,14 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
     assert!(!s.tool_uses_ruler(RulerKind::Ellipse), "Path ignores Ellipse ruler");
 
-    let large_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 240., y: 0. }, axis_b: Point { x: 0., y: 160. } };
+    let large_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 240., y: 0. }, axis_b: Point { x: 0., y: 160. }, rings: false, wall_center: None };
     let segs = crate::session::rulers::guide_lines(large_ellipse, layer_core::Rect { min: Point::default(), max: s.page_size() }, 1., true);
     let curve = layer_core::GuideCurve::Ellipse { center: mid, axis_a: Point { x: 240., y: 0. }, axis_b: Point { x: 0., y: 160. } };
     for [a, b] in &segs {
         let m = Point { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) };
         assert!(curve.at(curve.follow(None, m)).distance(m) <= 0.26);
     }
-    let tiny_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 4., y: 0. }, axis_b: Point { x: 0., y: 3. } };
+    let tiny_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 4., y: 0. }, axis_b: Point { x: 0., y: 3. }, rings: false, wall_center: None };
     assert!(crate::session::rulers::guide_lines(tiny_ellipse, layer_core::Rect { min: Point::default(), max: s.page_size() }, 1., true).len() < 24);
 }
 
@@ -4380,7 +4382,7 @@ fn ellipse_ruler_guides_painting_vector_lines_and_vector_eraser_and_disables_sha
     };
     let guide = layer_core::Ruler::new(
         layer_core::authored::PortableId::random(),
-        layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 140., y: 0. }, axis_b: Point { x: 0., y: 90. } },
+        layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 140., y: 0. }, axis_b: Point { x: 0., y: 90. }, rings: false, wall_center: None },
     );
     s.put_ruler(guide).unwrap();
     invoke(&mut s, CommandId::Pen);
@@ -4719,4 +4721,170 @@ fn ellipse_ruler_one_to_one_is_independent_from_figure_tools() {
     guide_drag(&mut s, &[[300., 200.], [540., 300.]]);
     let (_, oa, ob) = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
     assert!((oa.x.hypot(oa.y) - ob.x.hypot(ob.y)).abs() > 50., "Rectangle 1:1 does not lock Ellipse ruler");
+}
+
+#[test]
+fn ellipse_rings_toggle_wall_center_faint_rings_painting_vector_and_symmetry() {
+    let mut s = page_session();
+    let mid = page_middle(&s);
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let persp_id = s.selected_ruler().unwrap().id;
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseCircle }).unwrap();
+    guide_drag(&mut s, &[[mid.x - 60., mid.y + 80.], [mid.x + 60., mid.y + 180.]]);
+    let wall_ruler = s.selected_ruler().unwrap();
+    assert!(!wall_ruler.geometry.ellipse_rings(), "Rings starts off");
+    let wc = wall_ruler.geometry.ellipse_wall_center().expect("wall_center saved even when Rings is off");
+    assert!(!s.state.tool_settings.iter().any(|c| c.id == rulers::GUIDE_LINES), "Lines hidden while Rings is off");
+
+    let rows = s.state.tool_settings_panel().rows;
+    let sq = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Option(ToolOption::Checklist { id: "ellipse-circle", .. }, _))).unwrap();
+    let rings_row = rows.iter().position(|r| matches!(r, crate::ToolPanelRow::Option(ToolOption::Checklist { id: "ellipse-rings", .. }, _))).unwrap();
+    assert_eq!(rings_row, sq + 1, "Rings sits right after 1:1 in Tool panel");
+    let guide_bar = s.state.canvas_bar.as_ref().unwrap();
+    let labels: Vec<_> = guide_bar.items.iter().map(|i| i.label.as_ref()).filter(|l| !l.is_empty()).collect();
+    assert_eq!(labels, ["1:1", "Rings"]);
+
+    let mut segs_off = Vec::new();
+    s.append_ruler_overlay(&mut segs_off);
+    let faint_count = |segs: &[layer_render::CursorSegment]| segs.iter().filter(|seg| (seg.distance as u32 & 63) > 0 && ((seg.distance as u32 & 63) as f32 / 63.) < 0.5).count();
+    let faint_off = faint_count(&segs_off);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+    assert!(s.state.tool_settings.iter().any(|c| c.id == rulers::GUIDE_LINES), "Lines shown when Rings is on");
+
+    invoke(&mut s, CommandId::Undo);
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings(), "Rings toggle is saved and undoable");
+    invoke(&mut s, CommandId::Redo);
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: persp_id } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: wall_ruler.id } }).unwrap();
+
+    let mut segs_on = Vec::new();
+    s.append_ruler_overlay(&mut segs_on);
+    assert!(faint_count(&segs_on) > faint_off + 20, "faint rings appear when Rings is on");
+
+    s.set_guide_look(rulers::GUIDE_LINES, 0.).unwrap();
+    let mut segs_zero = Vec::new();
+    s.append_ruler_overlay(&mut segs_zero);
+    assert_eq!(faint_count(&segs_zero), 0, "Lines=0 hides faint rings");
+    s.set_guide_look(rulers::GUIDE_LINES, 10.).unwrap();
+
+    let ring_start = Point { x: wc.x + 150., y: wc.y + 30. };
+    let expected_curve = s.selected_ruler().unwrap().geometry.ellipse_ring_curve(ring_start, s.ruler_unit()).expect("wall ring curve");
+
+    invoke(&mut s, CommandId::Pen);
+    s.engine.backend_mut().canvas_batches.clear();
+    let mut seq = 1u64;
+    let send = |s: &mut UiSession<Recorder>, seq: &mut u64, phase: PenPhase, p: Point, t: u64| {
+        let mut ev = event(s, *seq, phase, 0.8);
+        ev.device_id = 1;
+        ev.surface_position = on_surface(s, p);
+        ev.timestamp_ns = t;
+        ev.flags = layer_engine::SampleFlags::PRIMARY;
+        s.pen(ev);
+        *seq += 1;
+    };
+    let t0 = expected_curve.follow(None, ring_start);
+    send(&mut s, &mut seq, PenPhase::Down, ring_start, 10_000_000);
+    for step in 1..=10 {
+        let pt = expected_curve.at(t0 + step as f64 * 0.12);
+        send(&mut s, &mut seq, PenPhase::Move, Point { x: pt.x + 18., y: pt.y - 12. }, 10_000_000 + step * 8_000_000);
+        s.frame(10_000_000 + step * 8_000_000, 10_000_000 + step * 8_000_000).unwrap();
+    }
+    let end_pt = expected_curve.at(t0 + 1.2);
+    send(&mut s, &mut seq, PenPhase::Up, end_pt, 120_000_000);
+    for step in 0..6 { s.frame(130_000_000 + step * 16_000_000, 130_000_000 + step * 16_000_000).unwrap(); }
+    let dabs: Vec<_> = s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect();
+    assert!(dabs.len() > 5);
+    for dab in &dabs {
+        let on = expected_curve.at(expected_curve.follow(None, dab.center));
+        assert!(on.distance(dab.center) < 0.5, "painted dab follows perspective wall ring: err={}", on.distance(dab.center));
+    }
+
+    s.engine.backend_mut().canvas_batches.clear();
+    send(&mut s, &mut seq, PenPhase::Down, wc, 300_000_000);
+    send(&mut s, &mut seq, PenPhase::Move, Point { x: wc.x + 80., y: wc.y + 40. }, 320_000_000);
+    send(&mut s, &mut seq, PenPhase::Up, Point { x: wc.x + 80., y: wc.y + 40. }, 340_000_000);
+    for step in 0..6 { s.frame(350_000_000 + step * 16_000_000, 350_000_000 + step * 16_000_000).unwrap(); }
+    assert!(s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).any(|d| d.center.distance(wc) > 50.), "start at wall center draws freehand");
+
+    layer(&mut s, LayerAction::NewVector);
+    let vlayer = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::Pen);
+    send(&mut s, &mut seq, PenPhase::Down, ring_start, 500_000_000);
+    for step in 1..=8 {
+        let pt = expected_curve.at(t0 + step as f64 * 0.14);
+        send(&mut s, &mut seq, PenPhase::Move, Point { x: pt.x + 15., y: pt.y + 10. }, 500_000_000 + step * 8_000_000);
+        s.frame(500_000_000 + step * 8_000_000, 500_000_000 + step * 8_000_000).unwrap();
+    }
+    send(&mut s, &mut seq, PenPhase::Up, expected_curve.at(t0 + 1.12), 580_000_000);
+    for step in 0..4 { s.frame(590_000_000 + step * 16_000_000, 590_000_000 + step * 16_000_000).unwrap(); }
+    let vpath = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().next().unwrap().1.clone();
+    for seg in vpath.geometry.segments() {
+        let pt = Point { x: seg.point(0.5)[0] as f32, y: seg.point(0.5)[1] as f32 };
+        let on = expected_curve.at(expected_curve.follow(None, pt));
+        assert!(on.distance(pt) < 1.0, "vector layer follows perspective wall ring: err={}", on.distance(pt));
+    }
+
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    invoke(&mut s, CommandId::Pen);
+    s.engine.backend_mut().canvas_batches.clear();
+    send(&mut s, &mut seq, PenPhase::Down, ring_start, 700_000_000);
+    send(&mut s, &mut seq, PenPhase::Move, expected_curve.at(t0 + 0.5), 720_000_000);
+    send(&mut s, &mut seq, PenPhase::Up, expected_curve.at(t0 + 0.5), 740_000_000);
+    for step in 0..6 { s.frame(750_000_000 + step * 16_000_000, 750_000_000 + step * 16_000_000).unwrap(); }
+    assert!(s.engine.backend().last_style.as_ref().unwrap().symmetry.is_some(), "symmetry copies work with Rings");
+}
+
+#[test]
+fn wall_ellipse_center_mark_draws_and_grabs_at_wall_center_and_moves_whole_guide() {
+    let mut s = page_session();
+    let mid = page_middle(&s);
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let persp_id = s.selected_ruler().unwrap().id;
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseCircle }).unwrap();
+    guide_drag(&mut s, &[[mid.x - 160., mid.y - 120.], [mid.x + 140., mid.y + 160.]]);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+
+    let wall_ruler = s.selected_ruler().unwrap();
+    let (center, _, _) = wall_ruler.geometry.ellipse().unwrap();
+    let wc = wall_ruler.geometry.ellipse_wall_center().expect("wall ellipse keeps projected hub");
+    assert!(wc.distance(center) > 5.0, "foreshortened wall hub differs from geometric midpoint");
+    assert_eq!(wall_ruler.geometry.center(), Some(wc));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: persp_id } }).unwrap();
+    invoke(&mut s, CommandId::DeleteRuler);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: wall_ruler.id } }).unwrap();
+
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    let map = s.document_to_logical();
+    let sight_centers: Vec<Point> = segs
+        .iter()
+        .filter(|seg| (seg.marker - 5.).abs() < 0.01)
+        .map(|seg| Point { x: (seg.from[0] + seg.to[0]) * 0.5, y: (seg.from[1] + seg.to[1]) * 0.5 })
+        .collect();
+    let wc_screen = { let [x, y] = map(wc); Point { x, y } };
+    let center_screen = { let [x, y] = map(center); Point { x, y } };
+    assert!(sight_centers.iter().any(|p| p.distance(wc_screen) < 0.5), "center cross draws at wall_center: {sight_centers:?} vs {wc_screen:?}");
+    assert!(sight_centers.iter().all(|p| p.distance(center_screen) > 1.0), "center cross does not draw at geometric midpoint");
+    assert!(s.rulers_at(wc, true).iter().any(|(r, g)| r.id == wall_ruler.id && matches!(g, rulers::Grab::EllipseCenter)));
+    assert!(wall_ruler.geometry.ellipse_ring_curve(wc, s.ruler_unit()).is_none(), "drawn cross sits inside the hub dead zone");
+
+    let delta = Point { x: 45., y: -30. };
+    let from = Point { x: wc.x + (wc.x - center.x).signum() * 2., y: wc.y };
+    guide_drag(&mut s, &[[from.x, from.y], [from.x + delta.x, from.y + delta.y]]);
+    let moved = s.selected_ruler().unwrap();
+    let (moved_center, _, _) = moved.geometry.ellipse().unwrap();
+    let moved_wc = moved.geometry.ellipse_wall_center().unwrap();
+    assert!(moved_wc.distance(Point { x: wc.x + delta.x, y: wc.y + delta.y }) < 1.0, "dragging from wall_center moves hub");
+    assert!(moved_center.distance(Point { x: center.x + delta.x, y: center.y + delta.y }) < 1.0, "dragging from wall_center moves whole ellipse");
 }

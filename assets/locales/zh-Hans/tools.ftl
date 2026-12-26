@@ -189,6 +189,7 @@ tool-perspective-add-line = 添加辅助线
 tool-perspective-add-line-prompt = 点按放置辅助线
 tool-perspective-delete-line = 删除辅助线
 tool-control-ruler-lines = 线条数
+tool-ruler-rings = 同心圆
 tool-setting-angle = 笔尖角度
 tool-setting-taper-type = 锥度类型
 tool-setting-taper-start = 起始锥度

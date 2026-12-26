@@ -189,6 +189,7 @@ tool-perspective-add-line = Çizgi ekle
 tool-perspective-add-line-prompt = Çizginin yerine dokun
 tool-perspective-delete-line = Çizgiyi sil
 tool-control-ruler-lines = Çizgiler
+tool-ruler-rings = Halkalar
 tool-setting-angle = Uç açısı
 tool-setting-taper-type = İncelme türü
 tool-setting-taper-start = Başta incelme

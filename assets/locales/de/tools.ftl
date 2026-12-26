@@ -189,6 +189,7 @@ tool-perspective-add-line = Linie hinzufügen
 tool-perspective-add-line-prompt = Für die Linie tippen
 tool-perspective-delete-line = Linie löschen
 tool-control-ruler-lines = Linien
+tool-ruler-rings = Ringe
 tool-setting-angle = Spitzenwinkel
 tool-setting-taper-type = Verjüngungsart
 tool-setting-taper-start = Anfangsverjüngung

@@ -672,7 +672,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("figure-mode", true), ("figure_square", true), ("perspective-face", true),
         ("size", true), ("figure_points", true), ("figure_inner_radius", false), ("opacity", false),
     ]),
-    ("ruler", &[("snap_rulers", true), ("ellipse-circle", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
+    ("ruler", &[("snap_rulers", true), ("ellipse-circle", true), ("ellipse-rings", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
         ("perspective-face", false),
         ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false),
         ("perspective-grid", false), ("ruler_grid_size", false), ("perspective-grid-snap", false), ("perspective-grid-square", false),
@@ -837,7 +837,7 @@ pub fn option_setting_id(option: &ToolOption) -> Option<&'static str> {
 pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
     match id {
         "selection-source" => CanvasBarFace::ChoiceIcon,
-        "close-gaps" | "ellipse-circle" => CanvasBarFace::Toggle,
+        "close-gaps" | "ellipse-circle" | "ellipse-rings" => CanvasBarFace::Toggle,
         "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" => CanvasBarFace::ChoiceWord,
         "figure-mode" | "vector-eraser-mode" | "selection-mode" => CanvasBarFace::ChoiceMode,
         "tonal-tones" => CanvasBarFace::ToneStrip,
@@ -884,6 +884,7 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
         ToolOption::Checklist { .. } => Some(match id {
             "perspective-grid-snap" => "ruler-snap",
             "ellipse-circle" => "aspect-ratio",
+            "ellipse-rings" => "ruler-ellipse",
             _ => "reference",
         }),
         ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,

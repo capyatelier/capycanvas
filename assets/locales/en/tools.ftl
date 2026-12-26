@@ -189,6 +189,7 @@ tool-perspective-add-line = Add line
 tool-perspective-add-line-prompt = Tap where the line goes
 tool-perspective-delete-line = Delete line
 tool-control-ruler-lines = Lines
+tool-ruler-rings = Rings
 tool-setting-angle = Tip angle
 tool-setting-taper-type = Taper type
 tool-setting-taper-start = Taper start

@@ -189,6 +189,7 @@ tool-perspective-add-line = 선 추가
 tool-perspective-add-line-prompt = 선이 지날 곳을 탭
 tool-perspective-delete-line = 선 삭제
 tool-control-ruler-lines = 선 수
+tool-ruler-rings = 동심원
 tool-setting-angle = 팁 각도
 tool-setting-taper-type = 테이퍼 종류
 tool-setting-taper-start = 테이퍼 시작

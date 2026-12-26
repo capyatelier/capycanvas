@@ -285,6 +285,8 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[0.0,0.0],"axis_b":[0.0,10.0]}}]),
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[10.0,10.0]}}]),
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[0.0,10.0],"wall_center":[30.0,10.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[0.0,10.0],"wall_center":[40.0,10.0]}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"radius":200.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":0.0,"bend":1.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":200.0,"bend":1.5}}}]),
@@ -294,9 +296,18 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
     let ellipse_artwork = editable(guides(ellipse_expected.clone()));
     assert_eq!(
         ellipse_artwork.guides.iter().next().unwrap().2.rulers,
-        [crate::Ruler::new(id, RulerGeometry::Ellipse { center: Point { x: 120., y: 80. }, axis_a: Point { x: 40., y: 30. }, axis_b: Point { x: -15., y: 20. } })]
+        [crate::Ruler::new(id, RulerGeometry::Ellipse { center: Point { x: 120., y: 80. }, axis_a: Point { x: 40., y: 30. }, axis_b: Point { x: -15., y: 20. }, rings: false, wall_center: None })]
     );
     assert_eq!(saved(&ellipse_artwork), ellipse_expected);
+    let rings_expected = json!([{"id":id,"geometry":{"kind":"ellipse","center":[120.0,80.0],"axis_a":[40.0,30.0],"axis_b":[-15.0,20.0],"rings":true,"wall_center":[130.0,85.0]}}]);
+    let rings_artwork = editable(guides(rings_expected.clone()));
+    assert_eq!(
+        rings_artwork.guides.iter().next().unwrap().2.rulers,
+        [crate::Ruler::new(id, RulerGeometry::Ellipse { center: Point { x: 120., y: 80. }, axis_a: Point { x: 40., y: 30. }, axis_b: Point { x: -15., y: 20. }, rings: true, wall_center: Some(Point { x: 130., y: 85. }) })]
+    );
+    assert_eq!(saved(&rings_artwork), rings_expected);
+    let rings_false_in = json!([{"id":id,"geometry":{"kind":"ellipse","center":[120.0,80.0],"axis_a":[40.0,30.0],"axis_b":[-15.0,20.0],"rings":false}}]);
+    assert_eq!(saved(&editable(guides(rings_false_in))), ellipse_expected);
     for bad in invalid {
         let outcome = open(backing(guides(bad.clone())), Default::default(), &AtomicBool::new(false)).unwrap();
         assert!(

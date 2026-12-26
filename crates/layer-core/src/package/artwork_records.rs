@@ -307,7 +307,12 @@ fn encode_guides(guides:&Guides)->Result<Value,String> {
         let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
             RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections}),
             RulerGeometry::Perspective(perspective)=>encode_perspective(perspective)?,
-            RulerGeometry::Ellipse {center,axis_a,axis_b}=>json!({"kind":"ellipse","center":v::encode_point(center)?,"axis_a":v::encode_point(axis_a)?,"axis_b":v::encode_point(axis_b)?})};
+            RulerGeometry::Ellipse {center,axis_a,axis_b,rings,wall_center}=>{
+                let mut obj=json!({"kind":"ellipse","center":v::encode_point(center)?,"axis_a":v::encode_point(axis_a)?,"axis_b":v::encode_point(axis_b)?}).as_object().unwrap().clone();
+                set_bool(&mut obj,"rings",rings,false);
+                if let Some(wc)=wall_center {obj.insert("wall_center".into(),v::encode_point(wc)?);}
+                Value::Object(obj)
+            }};
         let mut ruler=json!({"id":id,"geometry":geometry}).as_object().unwrap().clone();set_bool(&mut ruler,"paused",*paused,false);
         if let Some(layer)=layer {ruler.insert("layer".into(),json!(layer));}
         rulers.push(Value::Object(ruler));
@@ -327,8 +332,9 @@ fn decode_guides(value:&Value)->DecodeResult<Guides> {
                 let sections=u8::try_from(sections).map_err(|_|DecodeError::Unsupported("Too many symmetry sections".into()))?;
                 RulerGeometry::Symmetry {center:v::parse_point(v::required(data,"center")?)?,end:v::parse_point(v::required(data,"end")?)?,mode,sections}},
             "perspective"=>RulerGeometry::Perspective(decode_perspective(geometry)?),
-            "ellipse"=> {let data=fields(geometry,&["kind","center","axis_a","axis_b"])?;
-                let geometry=RulerGeometry::Ellipse {center:v::parse_point(v::required(data,"center")?)?,axis_a:v::parse_point(v::required(data,"axis_a")?)?,axis_b:v::parse_point(v::required(data,"axis_b")?)?};
+            "ellipse"=> {let data=fields(geometry,&["kind","center","axis_a","axis_b","rings","wall_center"])?;
+                let wall_center=data.get("wall_center").map(v::parse_point).transpose()?;
+                let geometry=RulerGeometry::Ellipse {center:v::parse_point(v::required(data,"center")?)?,axis_a:v::parse_point(v::required(data,"axis_a")?)?,axis_b:v::parse_point(v::required(data,"axis_b")?)?,rings:bool_field(data,"rings",false)?,wall_center};
                 geometry.validate().map_err(|e|DecodeError::Invalid(e.to_string()))?;
                 geometry},
             name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};

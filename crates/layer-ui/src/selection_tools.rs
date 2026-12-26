@@ -338,7 +338,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 |e| opts.corners(Point::default(), e, mods),
                 0.001, Point::default(),
                 |c0, c1, _| super::figures::FigureOptions::default().shape(shape, [c0.x.into(), c0.y.into()], [c1.x.into(), c1.y.into()]),
-            ).map_or_else(Vec::new, |(geom, _)| super::figures::flatten_geometry(&geom, 0.25));
+            ).map_or_else(Vec::new, |(geom, _, _)| super::figures::flatten_geometry(&geom, 0.25));
         }
         let (start, end) = opts.corners(*start, *end, mods);
         // Use image-space precision, independent of view zoom, for the committed mask.

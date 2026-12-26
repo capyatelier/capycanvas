@@ -189,6 +189,7 @@ tool-perspective-add-line = 線を追加
 tool-perspective-add-line-prompt = 線を通す場所をタップ
 tool-perspective-delete-line = 線を削除
 tool-control-ruler-lines = 本数
+tool-ruler-rings = 同心円
 tool-setting-angle = 先端の角度
 tool-setting-taper-type = 入り抜きの種類
 tool-setting-taper-start = 入り

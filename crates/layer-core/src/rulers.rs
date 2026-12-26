@@ -19,6 +19,12 @@ pub const PERSPECTIVE_LENS_MIN_MM: f32 = 10.;
 pub const PERSPECTIVE_LENS_MAX_MM: f32 = 500.;
 const GRID_MIN_SCREEN_PX: f64 = 4.;
 const GRID_MAX_LINES_PER_AXIS: i64 = 4096;
+const ELLIPSE_RING_DEAD_ZONE_FRAC: f64 = 0.02;
+const ELLIPSE_RING_DEAD_ZONE_PX: f32 = 4.;
+const ELLIPSE_RING_HORIZON_CUTOFF: f64 = 0.995;
+const ELLIPSE_RING_MIN_GAP_PX: f32 = 12.;
+
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,7 +165,15 @@ pub enum RulerGeometry {
     Radial { center: Point },
     Symmetry { center: Point, end: Point, mode: SymmetryMode, sections: u8 },
     Perspective(Perspective),
-    Ellipse { center: Point, axis_a: Point, axis_b: Point },
+    Ellipse {
+        center: Point,
+        axis_a: Point,
+        axis_b: Point,
+        #[serde(default, skip_serializing_if = "is_false")]
+        rings: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wall_center: Option<Point>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,6 +241,20 @@ fn clip_ray(origin: Point, d: Point, bounds: Rect) -> Option<[Point; 2]> {
         }
     }
     (range[0] <= range[1]).then(|| range.map(|t| add(origin, d, t)))
+}
+fn clip_segment([a, b]: [Point; 2], bounds: Rect) -> Option<[Point; 2]> {
+    let d = sub(b, a);
+    let mut range = [0.0f32, 1.0f32];
+    for (o, v, lo, hi) in [(a.x, d.x, bounds.min.x, bounds.max.x), (a.y, d.y, bounds.min.y, bounds.max.y)] {
+        if v.abs() < 1e-6 {
+            if o < lo || o > hi { return None; }
+        } else {
+            let (t0, t1) = ((lo - o) / v, (hi - o) / v);
+            range[0] = range[0].max(t0.min(t1));
+            range[1] = range[1].min(t0.max(t1));
+        }
+    }
+    (range[0] <= range[1]).then(|| range.map(|t| add(a, d, t)))
 }
 fn horizon_place(through: Point, axis: Point, page: Point) -> Affine {
     let h = if axis.x < 0. || (axis.x == 0. && axis.y < 0.) { Point { x: -axis.x, y: -axis.y } } else { axis };
@@ -1852,6 +1880,27 @@ impl GuideCurve {
         for i in 0..=n { pts.push(self.at(from + (to - from) * (i as f64 / n as f64))); }
         pts.windows(2).map(|w| [w[0], w[1]]).collect()
     }
+    pub fn sample_segments_clipped(self, from: f64, to: f64, bounds: Rect, doc_per_px: f32) -> Vec<[Point; 2]> {
+        if (to - from).abs() <= 1e-7 { return Vec::new(); }
+        if let Self::Ellipse { center, axis_a, axis_b } = self {
+            let rx = axis_a.x.abs() + axis_b.x.abs();
+            let ry = axis_a.y.abs() + axis_b.y.abs();
+            if center.x + rx < bounds.min.x || center.x - rx > bounds.max.x
+                || center.y + ry < bounds.min.y || center.y - ry > bounds.max.y
+            {
+                return Vec::new();
+            }
+        }
+        let n = self.steps(from, to, GUIDE_LINE_TOLERANCE_PX * f64::from(doc_per_px.max(1e-4))).min(4096);
+        let mut out = Vec::new();
+        let mut prev = self.at(from);
+        for i in 1..=n {
+            let next = self.at(from + (to - from) * (i as f64 / n as f64));
+            if let Some(seg) = clip_segment([prev, next], bounds) { out.push(seg); }
+            prev = next;
+        }
+        out
+    }
     pub fn follow(self, last: Option<f64>, point: Point) -> f64 {
         const PHI: f64 = 0.618_033_988_749_894_9;
         let ((px, py), limit) = ((f64::from(point.x), f64::from(point.y)), self.limit());
@@ -1901,6 +1950,111 @@ impl GuideCurve {
     }
 }
 
+struct EllipseWall {
+    center: Point,
+    axis_a: Point,
+    axis_b: Point,
+    a2: f64,
+    b2: f64,
+    s: f64,
+    ct: f64,
+    st: f64,
+    hub: Point,
+}
+
+impl EllipseWall {
+    fn new(center: Point, axis_a: Point, axis_b: Point, wall_center: Option<Point>) -> Option<Self> {
+        let a2 = f64::from(axis_a.x).powi(2) + f64::from(axis_a.y).powi(2);
+        let b2 = f64::from(axis_b.x).powi(2) + f64::from(axis_b.y).powi(2);
+        if !(a2.is_finite() && b2.is_finite() && a2 > 1e-12 && b2 > 1e-12) { return None; }
+        let (s, ct, st, hub) = if let Some(wc) = wall_center {
+            let (dx, dy) = (f64::from(wc.x - center.x), f64::from(wc.y - center.y));
+            let p = (dx * f64::from(axis_a.x) + dy * f64::from(axis_a.y)) / a2;
+            let q = (dx * f64::from(axis_b.x) + dy * f64::from(axis_b.y)) / b2;
+            let s = p.hypot(q);
+            if !s.is_finite() || s >= 1.0 - 1e-6 { return None; }
+            if s > 1e-6 { (s, p / s, q / s, wc) } else { (0.0, 1.0, 0.0, center) }
+        } else {
+            (0.0, 1.0, 0.0, center)
+        };
+        Some(Self { center, axis_a, axis_b, a2, b2, s, ct, st, hub })
+    }
+
+    fn radius(&self, point: Point) -> Option<f64> {
+        let (dx, dy) = (f64::from(point.x - self.center.x), f64::from(point.y - self.center.y));
+        let x = (dx * f64::from(self.axis_a.x) + dy * f64::from(self.axis_a.y)) / self.a2;
+        let y = (dx * f64::from(self.axis_b.x) + dy * f64::from(self.axis_b.y)) / self.b2;
+        if self.s == 0.0 {
+            let r = x.hypot(y);
+            return r.is_finite().then_some(r);
+        }
+        let xp = self.ct * x + self.st * y;
+        let yp = -self.st * x + self.ct * y;
+        let denom = 1.0 - self.s * xp;
+        if denom <= 1e-9 { return None; }
+        let u = (xp - self.s) / denom;
+        let v = (1.0 - self.s * self.s).sqrt() * yp / denom;
+        let r = u.hypot(v);
+        (r.is_finite() && r * self.s < ELLIPSE_RING_HORIZON_CUTOFF).then_some(r)
+    }
+
+    fn curve(&self, r: f64) -> Option<GuideCurve> {
+        if !(r > 0.0 && r.is_finite() && r * self.s < ELLIPSE_RING_HORIZON_CUTOFF) { return None; }
+        if self.s == 0.0 {
+            let f = r as f32;
+            return Some(GuideCurve::Ellipse {
+                center: self.center,
+                axis_a: Point { x: self.axis_a.x * f, y: self.axis_a.y * f },
+                axis_b: Point { x: self.axis_b.x * f, y: self.axis_b.y * f },
+            });
+        }
+        let rs = r * self.s;
+        let k = 1.0 - rs * rs;
+        let one_s2 = 1.0 - self.s * self.s;
+        let xc = self.s * (1.0 - r * r) / k;
+        let rx = r * one_s2 / k;
+        let ry = r * (one_s2 / k).sqrt();
+        let (ax, ay, bx, by) = (f64::from(self.axis_a.x), f64::from(self.axis_a.y), f64::from(self.axis_b.x), f64::from(self.axis_b.y));
+        let (ux, uy) = (self.ct * ax + self.st * bx, self.ct * ay + self.st * by);
+        let (vx, vy) = (-self.st * ax + self.ct * bx, -self.st * ay + self.ct * by);
+        let center_r = Point {
+            x: self.center.x + (xc * ux) as f32,
+            y: self.center.y + (xc * uy) as f32,
+        };
+        let (axis_a, axis_b) = orthogonal_axes(
+            Point { x: (rx * ux) as f32, y: (rx * uy) as f32 },
+            Point { x: (ry * vx) as f32, y: (ry * vy) as f32 },
+        );
+        if !(center_r.x.is_finite() && center_r.y.is_finite()
+            && axis_a.x.hypot(axis_a.y) > 1e-6 && axis_b.x.hypot(axis_b.y) > 1e-6)
+        {
+            return None;
+        }
+        Some(GuideCurve::Ellipse { center: center_r, axis_a, axis_b })
+    }
+
+    fn wall_point(&self, u: f64, v: f64) -> Option<Point> {
+        let denom = 1.0 + self.s * u;
+        if denom <= 1e-9 { return None; }
+        let xp = (u + self.s) / denom;
+        let yp = (1.0 - self.s * self.s).sqrt() * v / denom;
+        let x = self.ct * xp - self.st * yp;
+        let y = self.st * xp + self.ct * yp;
+        let pt = Point {
+            x: self.center.x + (x * f64::from(self.axis_a.x) + y * f64::from(self.axis_b.x)) as f32,
+            y: self.center.y + (x * f64::from(self.axis_a.y) + y * f64::from(self.axis_b.y)) as f32,
+        };
+        (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
+    }
+
+    fn ring_gap(&self, r1: f64, r2: f64) -> f32 {
+        [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+            .into_iter()
+            .filter_map(|(du, dv)| Some(self.wall_point(du * r1, dv * r1)?.distance(self.wall_point(du * r2, dv * r2)?)))
+            .fold(f32::INFINITY, f32::min)
+    }
+}
+
 impl RulerGeometry {
     pub fn kind(self) -> RulerKind {
         match self {
@@ -1923,7 +2077,8 @@ impl RulerGeometry {
     }
     pub fn center(self) -> Option<Point> {
         match self {
-            Self::Radial { center } | Self::Symmetry { center, .. } | Self::Ellipse { center, .. } => Some(center),
+            Self::Radial { center } | Self::Symmetry { center, .. } => Some(center),
+            Self::Ellipse { center, wall_center, .. } => Some(wall_center.unwrap_or(center)),
             Self::Perspective(p) => Some(p.origin()),
             _ => None,
         }
@@ -1937,17 +2092,87 @@ impl RulerGeometry {
         Some(p)
     }
     pub fn ellipse(self) -> Option<(Point, Point, Point)> {
-        let Self::Ellipse { center, axis_a, axis_b } = self else { return None };
+        let Self::Ellipse { center, axis_a, axis_b, .. } = self else { return None };
         Some((center, axis_a, axis_b))
     }
+    pub fn ellipse_rings(self) -> bool {
+        matches!(self, Self::Ellipse { rings: true, .. })
+    }
+    pub fn ellipse_wall_center(self) -> Option<Point> {
+        let Self::Ellipse { wall_center, .. } = self else { return None };
+        wall_center
+    }
     pub fn ellipse_from_live_shape(shape: crate::authored::vector::LiveShape) -> Self {
+        Self::ellipse_from_live_shape_on_wall(shape, None)
+    }
+    pub fn ellipse_from_live_shape_on_wall(shape: crate::authored::vector::LiveShape, wall_center: Option<Point>) -> Self {
         let (sin, cos) = shape.rotation.sin_cos();
         let (rx, ry) = (shape.size[0] * 0.5, shape.size[1] * 0.5);
-        Self::Ellipse {
-            center: Point { x: shape.center[0] as f32, y: shape.center[1] as f32 },
-            axis_a: Point { x: (rx * cos) as f32, y: (rx * sin) as f32 },
-            axis_b: Point { x: (-ry * sin) as f32, y: (ry * cos) as f32 },
+        let center = Point { x: shape.center[0] as f32, y: shape.center[1] as f32 };
+        let axis_a = Point { x: (rx * cos) as f32, y: (rx * sin) as f32 };
+        let axis_b = Point { x: (-ry * sin) as f32, y: (ry * cos) as f32 };
+        let wall_center = wall_center.filter(|&wc| {
+            EllipseWall::new(center, axis_a, axis_b, Some(wc))
+                .is_some_and(|w| w.s >= 1e-4 && w.s < 1.0 - 1e-4)
+        });
+        Self::Ellipse { center, axis_a, axis_b, rings: false, wall_center }
+    }
+    pub fn ellipse_ring_curve(self, point: Point, doc_per_px: f32) -> Option<GuideCurve> {
+        let Self::Ellipse { center, axis_a, axis_b, rings: true, wall_center } = self else { return None };
+        let wall = EllipseWall::new(center, axis_a, axis_b, wall_center)?;
+        let r = wall.radius(point)?;
+        if r <= ELLIPSE_RING_DEAD_ZONE_FRAC || point.distance(wall.hub) <= ELLIPSE_RING_DEAD_ZONE_PX * doc_per_px {
+            return None;
         }
+        wall.curve(r)
+    }
+    pub fn ellipse_ring_lines(self, bounds: Rect, count: u8, doc_per_px: f32) -> Vec<[Point; 2]> {
+        if count == 0 { return Vec::new(); }
+        let Self::Ellipse { center, axis_a, axis_b, rings: true, wall_center } = self else { return Vec::new() };
+        let Some(wall) = EllipseWall::new(center, axis_a, axis_b, wall_center) else { return Vec::new() };
+        let min_gap = ELLIPSE_RING_MIN_GAP_PX * doc_per_px.max(1e-4);
+        let horizon_cap = if wall.s > 0.0 { (ELLIPSE_RING_HORIZON_CUTOFF - 1e-4) / wall.s } else { f64::INFINITY };
+        let mut max_r = 1.0_f64;
+        for corner in bounds.corners() {
+            match wall.radius(corner) {
+                Some(r) => max_r = max_r.max(r),
+                None if wall.s > 0.0 => max_r = horizon_cap,
+                None => {}
+            }
+        }
+        max_r = max_r.min(horizon_cap);
+        let n = f64::from(count);
+        let dr = if max_r <= n { 1.0 / (n / max_r).round().max(1.0) } else { (max_r / n).ceil().max(1.0) };
+        let mut radii = Vec::new();
+        let inner_dr = dr.min(0.5);
+        let mut last = 1.0;
+        let hub_min = min_gap.max(ELLIPSE_RING_DEAD_ZONE_PX * doc_per_px);
+        let mut k = 1u32;
+        while k <= 64 {
+            let r = 1.0 - f64::from(k) * inner_dr;
+            if r <= ELLIPSE_RING_DEAD_ZONE_FRAC { break; }
+            if wall.ring_gap(r, last) >= min_gap && wall.ring_gap(0.0, r) >= hub_min {
+                radii.push(r);
+                last = r;
+            }
+            k += 1;
+        }
+        let mut last = 1.0;
+        for k in 1u32..=64 {
+            let r = 1.0 + f64::from(k) * dr;
+            if r > max_r + 1e-6 || r * wall.s >= ELLIPSE_RING_HORIZON_CUTOFF { break; }
+            if wall.ring_gap(last, r) >= min_gap {
+                radii.push(r);
+                last = r;
+            }
+        }
+        let mut out = Vec::new();
+        for r in radii {
+            if let Some(curve) = wall.curve(r) {
+                out.extend(curve.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px));
+            }
+        }
+        out
     }
     pub fn from_drag(kind: RulerKind, start: Point, end: Point) -> Self {
         match kind {
@@ -1960,6 +2185,8 @@ impl RulerGeometry {
                 center: Point { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 },
                 axis_a: Point { x: (end.x - start.x).abs() * 0.5, y: 0. },
                 axis_b: Point { x: 0., y: (end.y - start.y).abs() * 0.5 },
+                rings: false,
+                wall_center: None,
             },
         }
     }
@@ -1967,7 +2194,10 @@ impl RulerGeometry {
         match self {
             Self::Symmetry { mode, sections, .. } => Self::Symmetry { center: start, end, mode, sections },
             Self::Perspective(p) => Self::Perspective(p.transformed(Affine::translation(sub(start, p.origin())))),
-            Self::Ellipse { axis_a, axis_b, .. } => Self::Ellipse { center: start, axis_a, axis_b },
+            Self::Ellipse { center, axis_a, axis_b, rings, wall_center } => {
+                let delta = sub(start, center);
+                Self::Ellipse { center: start, axis_a, axis_b, rings, wall_center: wall_center.map(|wc| add(wc, delta, 1.)) }
+            }
             _ => Self::from_drag(self.kind(), start, end),
         }
     }
@@ -1981,10 +2211,11 @@ impl RulerGeometry {
         if let Self::Perspective(p) = self {
             return Self::Perspective(p.transformed(Affine::around(pivot, [1., 1.], angle - p.angle(), Point::default())));
         }
-        if let Self::Ellipse { center, axis_a, axis_b } = self {
+        if let Self::Ellipse { center, axis_a, axis_b, rings, wall_center } = self {
             let (sin, cos) = (angle - axis_a.y.atan2(axis_a.x)).sin_cos();
             let rot = |v: Point| Point { x: v.x * cos - v.y * sin, y: v.x * sin + v.y * cos };
-            return Self::Ellipse { center, axis_a: rot(axis_a), axis_b: rot(axis_b) };
+            let wall_center = wall_center.map(|wc| add(center, rot(sub(wc, center)), 1.));
+            return Self::Ellipse { center, axis_a: rot(axis_a), axis_b: rot(axis_b), rings, wall_center };
         }
         let (a, Some(b)) = self.handles() else { return self };
         let half = if self.center().is_some() { 0. } else { 0.5 };
@@ -1996,8 +2227,8 @@ impl RulerGeometry {
     }
     pub fn translated(self, delta: Point) -> Self {
         if let Self::Perspective(p) = self { return Self::Perspective(p.transformed(Affine::translation(delta))); }
-        if let Self::Ellipse { center, axis_a, axis_b } = self {
-            return Self::Ellipse { center: add(center, delta, 1.), axis_a, axis_b };
+        if let Self::Ellipse { center, axis_a, axis_b, rings, wall_center } = self {
+            return Self::Ellipse { center: add(center, delta, 1.), axis_a, axis_b, rings, wall_center: wall_center.map(|wc| add(wc, delta, 1.)) };
         }
         let (a, b) = self.handles();
         let shift = |p: Point| Point { x: p.x + delta.x, y: p.y + delta.y };
@@ -2005,22 +2236,25 @@ impl RulerGeometry {
     }
     pub fn transformed(self, affine: Affine) -> Self {
         if let Self::Perspective(p) = self { return Self::Perspective(p.transformed(affine)); }
-        if let Self::Ellipse { center, axis_a, axis_b } = self {
+        if let Self::Ellipse { center, axis_a, axis_b, rings, wall_center } = self {
             let (axis_a, axis_b) = orthogonal_axes(linear(affine, axis_a), linear(affine, axis_b));
-            return Self::Ellipse { center: affine.map(center), axis_a, axis_b };
+            return Self::Ellipse { center: affine.map(center), axis_a, axis_b, rings, wall_center: wall_center.map(|wc| affine.map(wc)) };
         }
         let (a, b) = self.handles();
         self.with_handles(affine.map(a), affine.map(b.unwrap_or(a)))
     }
     pub fn validate(self) -> Result<(), DocumentError> {
         if let Self::Perspective(p) = self { return p.validate(); }
-        if let Self::Ellipse { center, axis_a, axis_b } = self {
+        if let Self::Ellipse { center, axis_a, axis_b, wall_center, .. } = self {
             let finite = |p: Point| (p.x * p.x + p.y * p.y).is_finite();
-            if !finite(center) || !finite(axis_a) || !finite(axis_b) {
+            if !finite(center) || !finite(axis_a) || !finite(axis_b) || wall_center.is_some_and(|wc| !finite(wc)) {
                 return Err(DocumentError::InvalidRuler("Invalid ruler coordinates"));
             }
             let (la, lb) = (axis_a.x.hypot(axis_a.y), axis_b.x.hypot(axis_b.y));
             if la < 0.001 || lb < 0.001 || dot(axis_a, axis_b).abs() > 1e-3 * la * lb {
+                return Err(DocumentError::InvalidRuler("Invalid ellipse ruler"));
+            }
+            if wall_center.is_some() && EllipseWall::new(center, axis_a, axis_b, wall_center).is_none() {
                 return Err(DocumentError::InvalidRuler("Invalid ellipse ruler"));
             }
             return Ok(());
@@ -2042,7 +2276,7 @@ impl RulerGeometry {
             let delta = sub(point, p.origin());
             return if p.is_isometric() { delta.x.hypot(delta.y) } else { p.horizon_axis().map_or(delta.x.hypot(delta.y), |u| cross(u, delta).abs()) };
         }
-        if let Self::Ellipse { center, axis_a, axis_b } = self {
+        if let Self::Ellipse { center, axis_a, axis_b, .. } = self {
             let curve = GuideCurve::Ellipse { center, axis_a, axis_b };
             return curve.at(curve.follow(None, point)).distance(point);
         }
@@ -2205,7 +2439,12 @@ impl RulerConstraint {
     }
     pub fn clipped(self, bounds: Rect) -> Option<[Point; 2]> { clip_ray(self.origin, self.direction?, bounds) }
     pub fn clipped_lines(self, bounds: Rect, doc_per_px: f32) -> Vec<[Point; 2]> {
-        if let Some(c) = self.curve { return c.limit().map_or_else(Vec::new, |l| c.sample_segments(-l, l, doc_per_px)); }
+        if let Some(c) = self.curve {
+            return match c.limit() {
+                Some(l) => c.sample_segments(-l, l, doc_per_px),
+                None => c.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px),
+            };
+        }
         if let Some((place, fe)) = self.fisheye {
             return (0..self.choice_count as usize).filter_map(|i| fisheye_curve_from_bent(place, fe, self.choice_origins[i], self.choices[i]))
                 .flat_map(|c| c.limit().map_or_else(Vec::new, |l| c.sample_segments(-l, l, doc_per_px))).collect();
@@ -2258,13 +2497,20 @@ where
                     else { point.distance(c.origin) };
                 (d, c)
             }
-            RulerGeometry::Ellipse { center, axis_a, axis_b } => {
-                let curve = GuideCurve::Ellipse { center, axis_a, axis_b };
-                let t = curve.follow(None, point);
-                let on = curve.at(t);
-                let distance = on.distance(point);
-                if distance > reach { return None; }
-                (distance, RulerConstraint::curved(on, curve, Some(t)))
+            RulerGeometry::Ellipse { center, axis_a, axis_b, rings, wall_center } => {
+                if rings {
+                    let curve = r.geometry.ellipse_ring_curve(point, reach / 12.)?;
+                    let t = curve.follow(None, point);
+                    let on = curve.at(t);
+                    (reach + point.distance(wall_center.unwrap_or(center)), RulerConstraint::curved(on, curve, Some(t)))
+                } else {
+                    let curve = GuideCurve::Ellipse { center, axis_a, axis_b };
+                    let t = curve.follow(None, point);
+                    let on = curve.at(t);
+                    let distance = on.distance(point);
+                    if distance > reach { return None; }
+                    (distance, RulerConstraint::curved(on, curve, Some(t)))
+                }
             }
         };
         Some((distance, constraint))
@@ -3639,7 +3885,7 @@ mod tests {
 
     #[test]
     fn ellipse_ruler_transforms_validates_and_competes_like_straight() {
-        let ellipse = RulerGeometry::Ellipse { center: p(200., 200.), axis_a: p(80., 0.), axis_b: p(0., 40.) };
+        let ellipse = RulerGeometry::Ellipse { center: p(200., 200.), axis_a: p(80., 0.), axis_b: p(0., 40.), rings: false, wall_center: None };
         assert!(ellipse.validate().is_ok());
         assert_eq!(ellipse.center(), Some(p(200., 200.)));
         let sheared = ellipse.transformed(Affine([1.5, 0.4, 0.3, 0.8, 10., -20.]));
@@ -3964,5 +4210,111 @@ mod tests {
         let cb = RulerConstraint::curved(ring_b.at(0.), ring_b, Some(0.));
         assert!(ca.same_resolved(ca, ring_a.at(0.3), 1., 6.));
         assert!(!ca.same_resolved(cb, ring_b.at(0.3), 1., 6.));
+    }
+
+    #[test]
+    fn ellipse_rings_follow_flat_and_perspective_wall_with_dead_zone_horizon_cutoff_and_min_gap() {
+        use crate::authored::vector::{LiveShape, ShapeKind};
+        let tilt = 0.5_f32;
+        let (sin, cos) = tilt.sin_cos();
+        let flat = RulerGeometry::Ellipse {
+            center: p(400., 300.),
+            axis_a: p(100. * cos, 100. * sin),
+            axis_b: p(-50. * sin, 50. * cos),
+            rings: true,
+            wall_center: None,
+        };
+        assert!(flat.validate().is_ok());
+        assert!(flat.ellipse_ring_curve(p(400., 300.), 1.).is_none());
+        assert!(flat.ellipse_ring_curve(p(400. + 1.5 * cos, 300. + 1.5 * sin), 1.).is_none(), "within 2% is freehand");
+        let small = RulerGeometry::Ellipse { center: p(400., 300.), axis_a: p(60., 0.), axis_b: p(0., 60.), rings: true, wall_center: None };
+        assert!(small.ellipse_ring_curve(p(403.5, 300.), 1.).is_none(), "within 4px is freehand even past 2%");
+        assert!(small.ellipse_ring_curve(p(405.0, 300.), 1.).is_some());
+
+        for r in [0.4_f32, 1.0, 2.3] {
+            let start = p(400. + r * 100. * cos, 300. + r * 100. * sin);
+            let curve = flat.ellipse_ring_curve(start, 1.).unwrap();
+            for step in 0..16 {
+                let a = step as f32 * std::f32::consts::TAU / 16.;
+                let expected = p(
+                    400. + r * (100. * cos * a.cos() - 50. * sin * a.sin()),
+                    300. + r * (100. * sin * a.cos() + 50. * cos * a.sin()),
+                );
+                let on = curve.at(curve.follow(None, expected));
+                assert!(on.distance(expected) < 1e-2, "flat ring r={r} step={step}: {on:?} vs {expected:?}");
+            }
+        }
+
+        let page = p(800., 600.);
+        let two = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
+        let floor_map = two.face(PerspectiveFace::Floor, p(400., 460.), page.x).unwrap();
+        let wall_c = p(220., 220.);
+        let wall_r = 200.;
+        let (_, live) = LiveShape {
+            kind: ShapeKind::Ellipse,
+            center: [f64::from(wall_c.x), f64::from(wall_c.y)],
+            size: [f64::from(wall_r * 2.), f64::from(wall_r * 2.)],
+            rotation: 0.,
+        }.projected(floor_map, 0.25).unwrap();
+        let proj_wc = floor_map.map(wall_c).unwrap();
+        let mut wall_ellipse = RulerGeometry::ellipse_from_live_shape_on_wall(live.unwrap(), Some(proj_wc));
+        assert!(!wall_ellipse.ellipse_rings());
+        assert!(wall_ellipse.ellipse_wall_center().is_some(), "perspective floor saves wall_center even with Rings off");
+        assert_eq!(wall_ellipse.center(), Some(proj_wc));
+        let (center, axis_a, axis_b) = wall_ellipse.ellipse().unwrap();
+        assert!(proj_wc.distance(center) > 1.0, "foreshortened wall center shifts away from screen center");
+        if let RulerGeometry::Ellipse { rings, .. } = &mut wall_ellipse { *rings = true; }
+        assert!(wall_ellipse.validate().is_ok());
+
+        for r in [0.35_f32, 0.65, 1.5, 2.2] {
+            let start = floor_map.map(p(wall_c.x + r * wall_r * 0.6_f32.cos(), wall_c.y + r * wall_r * 0.6_f32.sin())).unwrap();
+            let curve = wall_ellipse.ellipse_ring_curve(start, 1.).expect("ring before horizon");
+            for step in 0..24 {
+                let a = step as f32 * std::f32::consts::TAU / 24.;
+                let expected = floor_map.map(p(wall_c.x + r * wall_r * a.cos(), wall_c.y + r * wall_r * a.sin())).unwrap();
+                let on = curve.at(curve.follow(None, expected));
+                assert!(on.distance(expected) < 0.05, "wall ring r={r} step={step}: err={}", on.distance(expected));
+            }
+        }
+
+        assert!(wall_ellipse.ellipse_ring_curve(proj_wc, 1.).is_none(), "wall center is freehand");
+        assert!(wall_ellipse.ellipse_ring_curve(p(proj_wc.x + 3.5, proj_wc.y), 1.).is_none(), "within 4px of wall center is freehand");
+        assert!(wall_ellipse.ellipse_ring_curve(p(400., 50.), 1.).is_none(), "above horizon is freehand");
+
+        let wall = EllipseWall::new(center, axis_a, axis_b, wall_ellipse.ellipse_wall_center()).unwrap();
+        let past_r = 0.997 / wall.s;
+        let past_pt = wall.wall_point(past_r, 0.).unwrap();
+        assert!(wall_ellipse.ellipse_ring_curve(past_pt, 1.).is_none(), "r*s >= 0.995 is freehand");
+        let near_r = 0.98 / wall.s;
+        let near_pt = wall.wall_point(near_r, 0.).unwrap();
+        assert!(wall_ellipse.ellipse_ring_curve(near_pt, 1.).is_some(), "r*s < 0.995 snaps");
+
+        let bounds = Rect { min: p(0., 0.), max: page };
+        assert!(wall_ellipse.ellipse_ring_lines(bounds, 0, 1.).is_empty());
+        let fine = wall_ellipse.ellipse_ring_lines(bounds, 10, 1.);
+        let coarse = wall_ellipse.ellipse_ring_lines(bounds, 10, 4.);
+        assert!(!fine.is_empty());
+        assert!(coarse.len() < fine.len(), "zooming out skips crowded faint rings");
+        for [a, b] in &fine {
+            for pt in [*a, *b] {
+                assert!(pt.x >= -0.01 && pt.x <= page.x + 0.01 && pt.y >= -0.01 && pt.y <= page.y + 0.01);
+                let r = wall.radius(pt).expect("no faint ring past horizon cutoff");
+                assert!(r * wall.s < ELLIPSE_RING_HORIZON_CUTOFF);
+            }
+        }
+
+        let moved = wall_ellipse.translated(p(20., -15.));
+        assert!(moved.validate().is_ok() && moved.ellipse_rings());
+        assert_eq!(moved.ellipse_wall_center(), Some(p(proj_wc.x + 20., proj_wc.y - 15.)));
+        let turned = wall_ellipse.turned_to(0.4, p(400., 300.));
+        assert!(turned.validate().is_ok() && turned.ellipse_rings());
+        let scaled = wall_ellipse.transformed(Affine([1.2, 0.1, -0.05, 0.9, 10., 20.]));
+        assert!(scaled.validate().is_ok() && scaled.ellipse_rings());
+
+        let bad_wc = RulerGeometry::Ellipse {
+            center: p(100., 100.), axis_a: p(50., 0.), axis_b: p(0., 30.),
+            rings: true, wall_center: Some(p(160., 100.)),
+        };
+        assert!(bad_wc.validate().is_err(), "wall_center outside ellipse is invalid");
     }
 }

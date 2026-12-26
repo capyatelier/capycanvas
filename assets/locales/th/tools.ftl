@@ -189,6 +189,7 @@ tool-perspective-add-line = เพิ่มเส้น
 tool-perspective-add-line-prompt = แตะตำแหน่งเส้น
 tool-perspective-delete-line = ลบเส้น
 tool-control-ruler-lines = เส้น
+tool-ruler-rings = วงแหวน
 tool-setting-angle = มุมปลาย
 tool-setting-taper-type = แบบเรียวปลาย
 tool-setting-taper-start = เรียวต้นเส้น

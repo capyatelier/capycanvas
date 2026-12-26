@@ -56,7 +56,7 @@ fn settings_bar_items_shares_ruler_and_gradient_keys_and_preserves_inactive_outl
         let (key, entries) = s.state.settings_bar_items().expect("ruler settings");
         assert_eq!(key, "ruler");
         let visible: Vec<_> = entries.iter().filter(|e| e.visible).map(|e| e.id.as_str()).collect();
-        assert_eq!(visible, vec!["snap_rulers", "ellipse-circle", "ruler-guide", "show_rulers", "delete_ruler"]);
+        assert_eq!(visible, vec!["snap_rulers", "ellipse-circle", "ellipse-rings", "ruler-guide", "show_rulers", "delete_ruler"]);
         let shown: Vec<_> = entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.as_str()).collect();
         assert_eq!(shown, vec!["snap_rulers", "show_rulers", "delete_ruler"]);
     }

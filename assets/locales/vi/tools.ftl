@@ -189,6 +189,7 @@ tool-perspective-add-line = Thêm đường
 tool-perspective-add-line-prompt = Chạm vị trí đặt đường
 tool-perspective-delete-line = Xóa đường
 tool-control-ruler-lines = Đường
+tool-ruler-rings = Vòng
 tool-setting-angle = Góc đầu nét
 tool-setting-taper-type = Kiểu thon nét
 tool-setting-taper-start = Thon đầu nét

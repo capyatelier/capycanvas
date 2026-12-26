@@ -55,6 +55,7 @@ pub enum RulerAction {
     DeletePerspectiveLine { index: u8 },
     DeletePerspectivePoint { slot: u8 },
     ToggleEllipseCircle,
+    ToggleEllipseRings,
     Select { guide: PortableId },
     Layer { layer: Option<PortableId> },
     Color { color: HexColor },
@@ -161,7 +162,7 @@ impl Drag {
         }
         let delta = Point { x: self.current.x - self.press.x, y: self.current.y - self.press.y };
         let follow = |p: Point| Point { x: p.x + delta.x, y: p.y + delta.y };
-        if let RulerGeometry::Ellipse { center, axis_a, axis_b } = geometry {
+        if let RulerGeometry::Ellipse { center, axis_a, axis_b, rings, wall_center } = geometry {
             if let Grab::EllipseAxis { axis, sign, stem } = self.part {
                 let (orig_v, other_v) = if axis == 0 { (axis_a, axis_b) } else { (axis_b, axis_a) };
                 let (orig_len, other_len) = (orig_v.x.hypot(orig_v.y).max(1e-6), other_v.x.hypot(other_v.y).max(1e-6));
@@ -178,15 +179,24 @@ impl Drag {
                 let orient = if orig_u.x * other_v.y - orig_u.y * other_v.x >= 0. { 1. } else { -1. };
                 let d_vec = Point { x: u.x * new_len * sign, y: u.y * new_len * sign };
                 let o_vec = Point { x: -u.y * orient * new_other, y: u.x * orient * new_other };
-                let (axis_a, axis_b) = if axis == 0 { (d_vec, o_vec) } else { (o_vec, d_vec) };
-                return RulerGeometry::Ellipse { center, axis_a, axis_b };
+                let (new_a, new_b) = if axis == 0 { (d_vec, o_vec) } else { (o_vec, d_vec) };
+                let wall_center = wall_center.map(|wc| {
+                    let d = Point { x: wc.x - center.x, y: wc.y - center.y };
+                    let a2 = (axis_a.x * axis_a.x + axis_a.y * axis_a.y).max(1e-12);
+                    let b2 = (axis_b.x * axis_b.x + axis_b.y * axis_b.y).max(1e-12);
+                    let p = (d.x * axis_a.x + d.y * axis_a.y) / a2;
+                    let q = (d.x * axis_b.x + d.y * axis_b.y) / b2;
+                    Point { x: center.x + new_a.x * p + new_b.x * q, y: center.y + new_a.y * p + new_b.y * q }
+                });
+                return RulerGeometry::Ellipse { center, axis_a: new_a, axis_b: new_b, rings, wall_center };
             }
             if self.part == Grab::EllipseCreate {
                 let end = if exact { FigureShape::Ellipse.constrained_end(self.press, self.current) } else { self.current };
                 return RulerGeometry::from_drag(RulerKind::Ellipse, self.press, end);
             }
-            let to = caught_center(geometry, self.existing.then_some(center), follow(center), unit, page);
-            return geometry.translated(Point { x: to.x - center.x, y: to.y - center.y });
+            let hub = wall_center.unwrap_or(center);
+            let to = caught_center(geometry, self.existing.then_some(hub), follow(hub), unit, page);
+            return geometry.translated(Point { x: to.x - hub.x, y: to.y - hub.y });
         }
         if let (a, Some(b)) = geometry.handles() && self.turns() {
             let (fixed, held) = if self.part == Grab::Start { (b, a) } else { (a, b) };
@@ -199,9 +209,9 @@ impl Drag {
     }
 }
 
-fn ellipse_handles(center: Point, axis_a: Point, axis_b: Point, unit: f32, active: Option<(u8, f32, f32)>) -> Vec<(Point, Grab, Option<Point>)> {
+fn ellipse_handles(center: Point, axis_a: Point, axis_b: Point, wall_center: Option<Point>, unit: f32, active: Option<(u8, f32, f32)>) -> Vec<(Point, Grab, Option<Point>)> {
     let (la, lb) = (axis_a.x.hypot(axis_a.y), axis_b.x.hypot(axis_b.y));
-    let mut out = vec![(center, Grab::EllipseCenter, None)];
+    let mut out = vec![(wall_center.unwrap_or(center), Grab::EllipseCenter, None)];
     if la.min(lb) >= ELLIPSE_HANDLE_MIN_PX * unit && !active.is_some_and(|(_, _, s)| s > 0.) {
         for (axis, v) in [(0, axis_a), (1, axis_b)] {
             for sign in [1., -1.] {
@@ -229,9 +239,9 @@ impl GuideGrip {
         let nearest = |spots: &mut dyn Iterator<Item = (Point, Grab)>| {
             spots.filter(|(at, _)| at.distance(p) <= self.reach).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)))
         };
-        if let RulerGeometry::Ellipse { center, axis_a, axis_b } = geometry {
+        if let RulerGeometry::Ellipse { center, axis_a, axis_b, wall_center, .. } = geometry {
             let unit = self.reach / HIT_DISTANCE;
-            let handles = ellipse_handles(center, axis_a, axis_b, unit, None);
+            let handles = ellipse_handles(center, axis_a, axis_b, wall_center, unit, None);
             return nearest(&mut handles.into_iter().map(|(at, grab, _)| (at, grab))).or_else(|| {
                 if self.handles_only { return None; }
                 let curve = layer_core::GuideCurve::Ellipse { center, axis_a, axis_b };
@@ -295,7 +305,7 @@ pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, unit: f32, gapp
         if perspective.is_isometric() { return Vec::new(); }
         return perspective.horizon_axis().map_or_else(Vec::new, |u| perspective.bend_piece(perspective.origin(), u, Some(bounds), unit));
     }
-    if let RulerGeometry::Ellipse { center, axis_a, axis_b } = geometry {
+    if let RulerGeometry::Ellipse { center, axis_a, axis_b, .. } = geometry {
         return layer_core::GuideCurve::Ellipse { center, axis_a, axis_b }.sample_segments(0., std::f64::consts::TAU, unit);
     }
     let line = |origin, direction| RulerConstraint::single(origin, Some(direction)).clipped(bounds);
@@ -491,6 +501,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 self.rulers.selected_line = None;
             }
             RulerAction::ToggleEllipseCircle => self.rulers.ellipse_circle = !self.rulers.ellipse_circle,
+            RulerAction::ToggleEllipseRings => self.change_ruler(|r| if let RulerGeometry::Ellipse { rings, .. } = &mut r.geometry { *rings = !*rings; })?,
             RulerAction::Select { guide } => {
                 let ruler = self.engine.document().rulers().find(|r| r.id == guide).ok_or("Select a guide first")?;
                 self.select_ruler(ruler);
@@ -715,7 +726,9 @@ impl<B: CanvasRenderer> UiSession<B> {
             [
                 Some(setting(GUIDE_OPACITY, MessageId::TOOL_SETTING_OPACITY, GuideLook::opacity_control(), look.opacity)),
                 Some(setting(GUIDE_THICKNESS, MessageId::BRUSH_SETTINGS_THICKNESS, GuideLook::thickness_control(), look.thickness)),
-                geometry.and_then(|g| g.perspective()).filter(|p| p.grid.is_none()).map(|_| setting(GUIDE_LINES, MessageId::TOOL_CONTROL_RULER_LINES, GuideLook::lines_control(), f32::from(look.lines))),
+                (geometry.and_then(|g| g.perspective()).is_some_and(|p| p.grid.is_none())
+                    || geometry.is_some_and(RulerGeometry::ellipse_rings))
+                    .then(|| setting(GUIDE_LINES, MessageId::TOOL_CONTROL_RULER_LINES, GuideLook::lines_control(), f32::from(look.lines))),
             ].into_iter().flatten()
         });
         if self.rulers.matching.is_some() || self.rulers.prompt.is_some() { return look_items.collect(); }
@@ -832,6 +845,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             .chain(ruler.then(|| self.perspective_edge_sets()).flatten())
             .chain(ruler.then(|| self.perspective_grid_options()).into_iter().flatten())
             .chain(self.ellipse_circle_option())
+            .chain(self.ellipse_rings_option())
             .chain(self.guide_layers())
             .chain(ruler.then(|| self.guide_colors()))
             .collect()
@@ -850,6 +864,22 @@ impl<B: CanvasRenderer> UiSession<B> {
                 label: self.localization().text(MessageId::TOOLBAR_1_1), icon: "",
                 selected: self.rulers.ellipse_circle,
                 action: UiAction::Ruler { action: RulerAction::ToggleEllipseCircle },
+                tap_action: None, preview: None, changed: false,
+            }],
+        })
+    }
+    fn ellipse_rings_option(&self) -> Option<ToolOption> {
+        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) { return None; }
+        let ruler = self.selected_ruler().filter(|r| r.geometry.kind() == RulerKind::Ellipse)?;
+        Some(ToolOption::Checklist {
+            id: "ellipse-rings",
+            label: std::sync::Arc::from(""),
+            before: Some(GUIDE_OPACITY),
+            items: vec![ToolSetItem {
+                enabled: true, disabled_reason: None, tooltip: None,
+                label: self.localization().text(MessageId::TOOL_RULER_RINGS), icon: "",
+                selected: ruler.geometry.ellipse_rings(),
+                action: UiAction::Ruler { action: RulerAction::ToggleEllipseRings },
                 tap_action: None, preview: None, changed: false,
             }],
         })
@@ -986,7 +1016,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         }).filter(|hits| !hits.guides.is_empty() || !hits.points.is_empty())
     }
     fn guide_grip(&self, handles_only: bool) -> GuideGrip { GuideGrip { reach: self.ruler_reach(), bounds: self.page_bounds(), handles_only } }
-    fn rulers_at(&self, p: Point, handles_only: bool) -> Vec<(Ruler, Grab)> {
+    pub(super) fn rulers_at(&self, p: Point, handles_only: bool) -> Vec<(Ruler, Grab)> {
         if !self.rulers.visible { return Vec::new(); }
         let grip = self.guide_grip(handles_only);
         let mut found: Vec<_> = self.engine.document().rulers().rev().filter_map(|r| {
@@ -1152,10 +1182,10 @@ impl<B: CanvasRenderer> UiSession<B> {
                 |c0, c1, _| self.figure_options.shape(FigureShape::Ellipse, [c0.x.into(), c0.y.into()], [c1.x.into(), c1.y.into()]),
             );
             let original = self.rulers.drag.as_ref().unwrap().original;
-            self.rulers.preview = projected.and_then(|(_, live)| live).map(|live| Ruler {
-                geometry: RulerGeometry::ellipse_from_live_shape(live),
+            self.rulers.preview = projected.and_then(|(_, live, wc)| live.map(|live| Ruler {
+                geometry: RulerGeometry::ellipse_from_live_shape_on_wall(live, wc),
                 ..original
-            });
+            }));
             return true;
         }
         let drag = self.rulers.drag.as_ref().unwrap();
@@ -1226,6 +1256,13 @@ impl<B: CanvasRenderer> UiSession<B> {
             if let RulerGeometry::Perspective(perspective) = ruler.geometry {
                 self.append_perspective_overlay(segments, ruler, perspective, color, bounds, view);
             }
+            if ruler.geometry.ellipse_rings() {
+                let width = (look.thickness * 0.85).max(0.75);
+                let alpha = look.opacity * 0.25;
+                for [from, to] in ruler.geometry.ellipse_ring_lines(bounds, look.lines, unit) {
+                    segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, width));
+                }
+            }
             for [from, to] in guide_lines(ruler.geometry, bounds, unit, true) { segments.push(line(map(from), map(to), color)); }
             if let RulerGeometry::Radial { center } = ruler.geometry && !editing {
                 let [x, y] = map(center);
@@ -1253,13 +1290,13 @@ impl<B: CanvasRenderer> UiSession<B> {
                 self.append_perspective_handles(segments, ruler, perspective, shade(ruler), view);
                 continue;
             }
-            if let RulerGeometry::Ellipse { center, axis_a, axis_b } = ruler.geometry {
+            if let RulerGeometry::Ellipse { center, axis_a, axis_b, wall_center, .. } = ruler.geometry {
                 let active = self.rulers.drag.as_ref().filter(|d| d.original.id == ruler.id).and_then(|d| match d.part {
                     Grab::EllipseAxis { axis, sign, stem } => Some((axis, sign, stem)),
                     _ => None,
                 });
                 let color = shade(ruler);
-                for (at, grab, stem_from) in ellipse_handles(center, axis_a, axis_b, unit, active) {
+                for (at, grab, stem_from) in ellipse_handles(center, axis_a, axis_b, wall_center, unit, active) {
                     if let Some(end) = stem_from { segments.push(mark(map(end), map(at), color, look.opacity * 0.6)); }
                     append_guide_handle(segments, map(at), selected, grab == Grab::EllipseCenter);
                 }

@@ -1478,4 +1478,53 @@ mod tests {
             assert!(top_y < center[1] - 60. * unit, "case {i}: full 80px ink stays after 21px lift (top_y={top_y})");
         }
     }
+
+    #[test]
+    fn ellipse_rings_pause_same_ring_keeps_ink() {
+        let mut s = page_session();
+        let center = Point { x: 600., y: 500. };
+        let ellipse = Ruler::new(
+            layer_core::authored::PortableId::random(),
+            RulerGeometry::Ellipse {
+                center,
+                axis_a: Point { x: 120., y: 0. },
+                axis_b: Point { x: 0., y: 80. },
+                rings: true,
+                wall_center: None,
+            },
+        );
+        s.layer_edit(s.engine.document().ruler_edit(vec![ellipse]).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+        s.select_brush(DefaultBrushPreset::Pencil as u32).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let start = Point { x: center.x + 180., y: center.y };
+        let curve = ellipse.geometry.ellipse_ring_curve(start, unit).unwrap();
+        let t_start = curve.follow(None, start);
+        let t0 = 1_000_000_000u64;
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.backend_mut().reset_submits = 0;
+        let undo_before = s.engine.undo_len();
+
+        s.pen(pen_event_at(&s, 1, PenPhase::Down, [start.x, start.y], t0, 0.7, SampleFlags::PRIMARY));
+        for step in 1u64..=10 {
+            let pt = curve.at(t_start + step as f64 * 0.08);
+            s.pen(pen_event_at(&s, 1 + step, PenPhase::Move, [pt.x, pt.y], t0 + step * 8_000_000, 0.7, SampleFlags::PRIMARY));
+        }
+        s.frame(t0 + 90_000_000, t0 + 90_000_000).unwrap();
+        s.pen(pen_event_at(&s, 12, PenPhase::Move, [start.x, start.y], t0 + 100_000_000, 0.7, SampleFlags::PRIMARY));
+        s.frame(t0 + 100_000_000, t0 + 100_000_000).unwrap();
+        s.frame(t0 + 650_000_000, t0 + 650_000_000).unwrap();
+        let short_pt = curve.at(t_start + 0.16);
+        s.pen(pen_event_at(&s, 13, PenPhase::Move, [short_pt.x, short_pt.y], t0 + 660_000_000, 0.7, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 14, PenPhase::Up, [short_pt.x, short_pt.y], t0 + 670_000_000, 0.7, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0 + 680_000_000);
+
+        assert_eq!(s.engine.backend().reset_submits, 0);
+        assert_eq!(s.engine.undo_len(), undo_before + 1);
+        let far_pt = curve.at(t_start + 0.75);
+        let dabs = canvas_dabs(&s);
+        assert!(dabs.iter().any(|d| d.center.distance(far_pt) < 12.), "full arc before pause stays after shorter pull and lift");
+        assert!(dabs.iter().all(|d| curve.at(curve.follow(None, d.center)).distance(d.center) < 1.0));
+    }
 }

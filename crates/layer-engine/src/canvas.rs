@@ -18891,6 +18891,8 @@ mod tests {
             center: Point { x: 256., y: 256. },
             axis_a: Point { x: 150., y: 0. },
             axis_b: Point { x: 0., y: 90. },
+            rings: false,
+            wall_center: None,
         };
         let oval = GuideCurve::Ellipse { center: Point { x: 256., y: 256. }, axis_a: Point { x: 150., y: 0. }, axis_b: Point { x: 0., y: 90. } };
         eng.apply_edit(rulers_edit(eng.document(), vec![Ruler::new(layer_core::authored::PortableId::from_bytes([2; 16]), oval_geom)])).unwrap();

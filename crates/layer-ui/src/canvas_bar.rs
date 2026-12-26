@@ -542,7 +542,7 @@ pub(super) struct CanvasBarKey {
     symmetry: Option<(layer_core::SymmetryMode, u8)>,
     perspective: Option<layer_core::PerspectivePreset>,
     perspective_pick: Option<PerspectivePick>,
-    ellipse_circle: bool,
+    ellipse_flags: [bool; 2],
     snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
@@ -889,17 +889,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// A guide selected with the Ruler or Move tool.
     fn guide_plan(&self) -> Option<Plan> {
         if !self.guide_bar_tool() { return None; }
-        let own = match self.selected_ruler()?.geometry.kind() {
-            RulerKind::Straight => Some(PlanItem::Command(CommandId::StraightenToGuide)),
-            RulerKind::Symmetry => Some(PlanItem::Menu(CanvasBarMenu::Symmetry)),
-            RulerKind::Perspective => Some(PlanItem::Menu(CanvasBarMenu::Perspective)),
-            RulerKind::Ellipse => Some(PlanItem::RulerToggle("ellipse-circle", MessageId::TOOLBAR_1_1, RulerAction::ToggleEllipseCircle, self.rulers.ellipse_circle)),
-            RulerKind::Parallel | RulerKind::Radial => None,
-        };
+        let ruler = self.selected_ruler()?;
+        let mut items = vec![PlanItem::Command(CommandId::SnapRulers)];
+        match ruler.geometry.kind() {
+            RulerKind::Straight => items.push(PlanItem::Command(CommandId::StraightenToGuide)),
+            RulerKind::Symmetry => items.push(PlanItem::Menu(CanvasBarMenu::Symmetry)),
+            RulerKind::Perspective => items.push(PlanItem::Menu(CanvasBarMenu::Perspective)),
+            RulerKind::Ellipse => items.extend([
+                PlanItem::RulerToggle("ellipse-circle", MessageId::TOOLBAR_1_1, RulerAction::ToggleEllipseCircle, self.rulers.ellipse_circle),
+                PlanItem::RulerToggle("ellipse-rings", MessageId::TOOL_RULER_RINGS, RulerAction::ToggleEllipseRings, ruler.geometry.ellipse_rings()),
+            ]),
+            RulerKind::Parallel | RulerKind::Radial => {}
+        }
+        items.push(PlanItem::Command(CommandId::DeleteRuler));
         Some(Plan {
             kind: CanvasBarKind::Guide,
             label: None,
-            items: [PlanItem::Command(CommandId::SnapRulers)].into_iter().chain(own).chain([PlanItem::Command(CommandId::DeleteRuler)]).collect(),
+            items,
             completion: Vec::new(),
             placement: Some(CanvasBarPlacement::ToolSettings),
         })
@@ -1399,9 +1405,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     fisheye: p.fisheye_active(),
                 }
             }),
-            ellipse_circle: plan.kind == CanvasBarKind::Guide
-                && self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse)
-                && self.rulers.ellipse_circle,
+            ellipse_flags: match self.selected_ruler().filter(|_| plan.kind == CanvasBarKind::Guide) {
+                Some(r) if r.geometry.kind() == RulerKind::Ellipse => [self.rulers.ellipse_circle, r.geometry.ellipse_rings()],
+                _ => [false; 2],
+            },
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),
@@ -2403,7 +2410,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     ..ContextMenuItem::submenu(item.label.as_ref(), Vec::new())
                 }]
             }
-            (ToolOption::Choice { segmented: true, items, .. }, None) if items.len() == 1 => {
+            (ToolOption::Choice { segmented: true, label, items, .. }, None) if items.len() == 1 && *label == items[0].label => {
                 let choice = &items[0];
                 let action = choice.enabled.then(|| wrap(choice.action.clone())).flatten();
                 vec![ContextMenuItem {

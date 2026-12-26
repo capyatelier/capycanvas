@@ -189,6 +189,7 @@ tool-perspective-add-line = Añadir línea
 tool-perspective-add-line-prompt = Toca donde va la línea
 tool-perspective-delete-line = Eliminar línea
 tool-control-ruler-lines = Líneas
+tool-ruler-rings = Anillos
 tool-setting-angle = Ángulo de la punta
 tool-setting-taper-type = Tipo de estrechamiento
 tool-setting-taper-start = Estrechamiento inicial

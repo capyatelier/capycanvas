@@ -189,6 +189,7 @@ tool-perspective-add-line = Ajouter une ligne
 tool-perspective-add-line-prompt = Touchez où placer la ligne
 tool-perspective-delete-line = Supprimer la ligne
 tool-control-ruler-lines = Lignes
+tool-ruler-rings = Anneaux
 tool-setting-angle = Angle de la pointe
 tool-setting-taper-type = Type d’effilement
 tool-setting-taper-start = Effilement au début

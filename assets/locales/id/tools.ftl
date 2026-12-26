@@ -311,6 +311,7 @@ tool-perspective-add-line = Tambah garis
 tool-perspective-add-line-prompt = Ketuk posisi garis
 tool-perspective-delete-line = Hapus garis
 tool-control-ruler-lines = Garis
+tool-ruler-rings = Cincin
 tool-setting-angle = Sudut ujung
 tool-setting-taper-type = Jenis peruncingan
 tool-setting-taper-start = Peruncingan awal

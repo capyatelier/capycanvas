@@ -189,6 +189,7 @@ tool-perspective-add-line = Добавить линию
 tool-perspective-add-line-prompt = Коснитесь места линии
 tool-perspective-delete-line = Удалить линию
 tool-control-ruler-lines = Линии
+tool-ruler-rings = Кольца
 tool-setting-angle = Угол наконечника
 tool-setting-taper-type = Тип сужения
 tool-setting-taper-start = Сужение в начале

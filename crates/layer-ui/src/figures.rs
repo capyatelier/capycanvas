@@ -218,7 +218,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         min_size: f32,
         offset: Point,
         build: impl FnOnce(Point, Point, f32) -> Option<layer_core::authored::vector::LiveShape>,
-    ) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
+    ) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>, Option<Point>)> {
         let [start, end] = self.layer_interaction.path.as_slice() else { return None };
         let (face, map, guide) = self.shape_face(*start, *end, self.shape_drag_square())?;
         let end = self.grid_crossing(guide, Some(face), *end);
@@ -230,11 +230,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         let map_local = if offset == Point::default() { map } else {
             map.then(layer_core::Projective::from_affine(layer_core::Affine::translation(Point { x: -offset.x, y: -offset.y })))?
         };
+        let wall_center = map_local.map(Point { x: shape.center[0] as f32, y: shape.center[1] as f32 });
         let (geom, live) = shape.projected(map_local, OVERLAP_TOLERANCE)?;
         if guide.active_fisheye().is_some_and(|fe| fe.bend > 1e-5) {
-            return guide.bend_path(&geom, offset, OVERLAP_TOLERANCE).map(|bent| (bent, None));
+            return guide.bend_path(&geom, offset, OVERLAP_TOLERANCE).map(|bent| (bent, None, None));
         }
-        Some((geom, live))
+        Some((geom, live, wall_center))
     }
     fn projected_figure(&self, figure: &Figure) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
         if matches!(figure.shape, FigureShape::Line | FigureShape::Path) { return None; }
@@ -250,7 +251,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 if let layer_core::authored::vector::ShapeKind::Rectangle { radii } = &mut shape.kind { for r in radii { *r /= f64::from(scale); } }
                 Some(shape)
             },
-        )
+        ).map(|(geom, live, _)| (geom, live))
     }
     pub(super) fn figure_path(&self, figure: &Figure, id: layer_core::authored::vector::ItemId) -> Result<layer_core::authored::vector::PathItem, String> {
         use layer_core::authored::vector::*;

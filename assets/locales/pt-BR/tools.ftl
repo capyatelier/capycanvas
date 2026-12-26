@@ -189,6 +189,7 @@ tool-perspective-add-line = Adicionar linha
 tool-perspective-add-line-prompt = Toque onde a linha passa
 tool-perspective-delete-line = Excluir linha
 tool-control-ruler-lines = Linhas
+tool-ruler-rings = Anéis
 tool-setting-angle = Ângulo da ponta
 tool-setting-taper-type = Tipo de afinamento
 tool-setting-taper-start = Afinamento inicial
