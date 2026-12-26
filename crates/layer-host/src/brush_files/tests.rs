@@ -1644,13 +1644,13 @@ fn brush_sizes_given_in_pixels_import_past_the_slider_limit() {
 mod procreate_pressure;
 
 #[test]
-fn clip_studio_three_point_pressure_graphs_bend_towards_their_middle_point() {
+fn clip_studio_pressure_graphs_bend_towards_their_middle_points() {
     let graphs = [
         ("Cel", &[(0.0, 0.0), (0.493421, 0.0), (1.0, 1.0)][..], 0.2544),
         ("Pencil", &[(0.0, 0.0), (0.993421, 0.0), (1.0, 1.0)], 0.0877),
         ("Chalk", &[(0.0, 0.0), (0.684211, 0.0), (1.0, 1.0)], 0.1700),
         ("Pastel", &[(0.0, 0.0), (0.881579, 0.122699), (1.0, 1.0)], 0.1648),
-        ("Four", &[(0.0, 0.0), (0.25, 0.6), (0.75, 0.4), (1.0, 1.0)], 0.5),
+        ("Four", &[(0.0, 0.0), (0.164, 0.055), (0.263, 0.828), (1.0, 1.0)], 0.8164),
     ];
     let db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", graphs.iter().zip(1..).map(|(graph, id)| vec![SqlValue::Text(graph.0.into()), SqlValue::Int(id)]).collect()),

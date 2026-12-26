@@ -128,11 +128,10 @@ fn curve_record(record: &[u8]) -> Option<Vec<(f64, f64)>> {
 }
 
 fn bent_curve(raw: &[(f64, f64)]) -> Option<Vec<(f32, f32)>> {
-    let &[(0.0, 0.0), (a, b), (1.0, 1.0)] = raw else { return None };
-    (a > 0.0 && a < 1.0 && (0.0..=1.0).contains(&b)).then(|| {
-        let points = [[0.0, 0.0], [a, b], [1.0, 1.0]];
-        (0..16).map(|i| f64::from(i) / 15.0).map(|x| (x as f32, curve_at(&points, x) as f32)).collect()
-    })
+    let points: Vec<[f64; 2]> = raw.iter().map(|&(x, y)| [x, y]).collect();
+    (points.len() > 2 && points[0][0] == 0.0 && points[points.len() - 1][0] == 1.0
+        && points.windows(2).all(|pair| pair[0][0] < pair[1][0]) && points.iter().all(|point| (0.0..=1.0).contains(&point[1])))
+        .then(|| (0..16).map(|i| f64::from(i) / 15.0).map(|x| (x as f32, curve_at(&points, x) as f32)).collect())
 }
 
 fn tidy_curve(raw: Vec<(f64, f64)>) -> Option<Vec<(f32, f32)>> {
