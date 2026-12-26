@@ -104,14 +104,17 @@ gh run list --repo capyatelier/capycanvas --workflow release.yml \
 
 Select a branch or existing tag containing the candidate. Confirm the run's
 `headSha` equals `CAPY_RELEASE_COMMIT`, since `main` can advance before dispatch.
-Every job checks out that run's immutable source revision. Manual runs always
-produce unsigned packages, including when an existing tag is selected. They do
-not import release signing credentials, upload to stores, deploy or create a
-GitHub Release. No release-environment approval is needed for a dry run. Only a
-tag run requires the version's AppStream release notes; a dry run checks them
-when they exist.
-Use a revision containing this dry-run workflow: older tags execute their
-historical workflow, whose manual tag dispatch could publish.
+Every job checks out that run's immutable source revision. Manual runs default
+to `publish=false` and produce unsigned packages, including when an existing
+tag is selected; they do not import release signing credentials, upload to
+stores, deploy or create a GitHub Release, and no release-environment approval
+is needed. Passing `-f publish=true` on a version tag signs and publishes the
+selected `platforms` behind the `release` environment approval click without
+creating a GitHub Release; passing `-f publish=true` on a branch still runs as
+an unsigned dry run. Only a signed non-beta tag requires the version's AppStream
+release notes; dry runs check them when they exist.
+Use a revision containing this workflow: older tags execute their historical
+workflow.
 
 For Windows package checks, use `gh workflow run release.yml -f windows-packages-only=true -f source_ref=<full-commit-sha>`.
 That mode builds the existing x64 and ARM64 portable ZIP, installer and MSIX
@@ -458,15 +461,17 @@ The `[workspace.package]` table in the root `Cargo.toml` holds the one applicati
 version. Every crate inherits it, the About page shows it, and each host derives
 its own numbers from it at build time:
 
-| Value | Rule | For 1.0.0 |
-| --- | --- | --- |
-| Android `versionName`, Apple `CFBundleShortVersionString`, package file names | The version | `1.0.0` |
-| Android `versionCode`, Apple `CFBundleVersion` | major × 1,000,000 + minor × 1,000 + patch | `1000000` |
-| MSIX package version | major.minor.patch.0 | `1.0.0.0` |
+| Value | Rule | For 1.2.0 beta 1 | For 1.2.0 |
+| --- | --- | --- | --- |
+| Android `versionName`, About page, workspace snapshot version | The version or beta label | `1.2.0-beta.1` | `1.2.0` |
+| Apple `CFBundleShortVersionString` | Plain `MAJOR.MINOR.PATCH` | `1.2.0` | `1.2.0` |
+| Android `versionCode`, Apple `CFBundleVersion` | `major × 10,000,000 + minor × 100,000 + patch × 1,000 + slot` (`1–989` betas, `990` release, `991–999` reserved) | `10200001` | `10200990` |
+| MSIX package version | `major.minor.patch.0` (releases only) | not uploaded | `1.2.0.0` |
 
-- Versions are plain `MAJOR.MINOR.PATCH`, with a nonzero major part for the
-  Microsoft Store and minor and patch parts below 1,000. Test status belongs to
-  a distribution channel, never to the version.
+- `Cargo.toml` always holds plain `MAJOR.MINOR.PATCH`, with `1 ≤ major ≤ 209`,
+  `minor ≤ 99` and `patch ≤ 99`. `tools/build/build_number.py` is the single
+  source of truth for store build numbers (`1–989` for `-beta.N`, `990` for the
+  release, `991–999` reserved and unused).
 - Text people read drops a zero patch part: the website's release headings and
   download buttons (`displayVersion` in capycanvas-web), GitHub release titles,
   store "What's New" text and release-note prose say "1.1" for `1.1.0`. Tags,
@@ -475,19 +480,43 @@ its own numbers from it at build time:
   keep the full version.
 - `main` carries the next minor version from the moment the previous release
   is tagged from it; patches set theirs on their release branch.
-- About shows the plain version when `CAPY_PUBLIC_RELEASE=true`, which the
-  release workflow sets for tag pushes. Other builds show it as a development
-  version of the commit, with `*` when tracked files differ from it and `dbg`
-  when unoptimized: `1.2.0-dev+12ae790db* dbg`. A copy that is not its own Git
-  checkout, such as the Flatpak sandbox or a web deploy's archive, shows the
-  plain version unless given `CAPY_SOURCE_REVISION` from
-  `tools/build/source-revision.sh`.
+- About shows `CAPY_BETA_VERSION` (for example `1.2.0-beta.37`) when set, else
+  the plain version when `CAPY_PUBLIC_RELEASE=true`, else a development version
+  of the commit, with `*` when tracked files differ from it and `dbg` when
+  unoptimized: `1.2.0-dev+12ae790db* dbg`. `CAPY_BETA_VERSION` also feeds the
+  workspace store's snapshot version marker so each beta and release captures a
+  version copy before writing. A copy that is not its own Git checkout, such as
+  the Flatpak sandbox or a web deploy's archive, shows the plain version unless
+  given `CAPY_SOURCE_REVISION` from `tools/build/source-revision.sh`.
 - Every build that leaves the project, including a store test upload, gets a new
-  version. Stores reject a reused number, and a skipped number is harmless.
+  build number. Stores reject a reused number, and a skipped number is harmless.
 - The AppStream release entry's `<description>` holds the release notes: a short
   paragraph and a list of what changed, in words a painter knows. Linux software
   centers show it, the GitHub Release starts with it, and the release workflow
-  refuses a version without it.
+  refuses a release tag without it.
+
+### Beta builds
+
+Run **Actions → Push beta** (`.github/workflows/beta.yml`) to ship an on-demand
+beta for any subset of native platforms (`android`, `ipad`, `mac`, `linux`,
+`windows`). It checks that the target commit sits on `main` or `vX.Y`, creates
+the next annotated `vX.Y.Z-beta.N` tag recording the selected platforms and
+Play open-testing option, and dispatches `release.yml` on that tag with
+`publish=true`.
+
+- Every beta push pauses for the `release` environment approval click, builds
+  only the selected platforms, and never creates a GitHub Release.
+- Android uploads to Play internal testing (and promotes to Play open testing
+  when ticked, or later via **Actions → Promote Android testing release** on
+  the beta tag) and publishes the Play-signed APK under
+  `downloads.capycanvas.art/beta-downloads/android/index.html`.
+- iPad and Mac upload to TestFlight and run `apps/layer-apple-gpu/testflight.py`
+  to wait for processing, set `en-US` What's New notes, attach beta groups, and
+  submit for external beta review when needed.
+- Web stays on its own **Deploy beta** workflow in `capycanvas-release`.
+- Betas skip the saved-data fixture gate and are use at your own risk; workspace
+  store version copies are taken before each new beta or release writes (up to
+  10 retained copies).
 
 ## Continuous integration
 

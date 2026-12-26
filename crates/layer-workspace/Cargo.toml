@@ -14,6 +14,7 @@ required-features = ["native"]
 native = ["dep:rusqlite", "dep:async-channel", "dep:libc", "dep:layer-host", "dep:pollster"]
 
 [dependencies]
+layer-build-info = { path = "../layer-build-info" }
 layer-ui = { path = "../layer-ui" }
 layer-core = { path = "../layer-core" }
 layer-render = { path = "../layer-render" }

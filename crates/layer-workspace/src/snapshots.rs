@@ -1,7 +1,7 @@
 use crate::{BrowserDatabase, ErrorKind, StoreError, StoreRequest, StoreResponse, content_id, new_id};
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = layer_build_info::VERSION;
 const BYTE_BUDGET: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +140,8 @@ mod tests {
         let name = format!("workspaces.damaged.{}",crate::new_id());
         assert!(!super::managed_name(&name));
         assert!(super::managed_name(&super::name("1.0.15")));
+        assert!(super::managed_name(&super::name("1.2.0-beta.37")));
+        assert_eq!(super::VERSION, layer_build_info::VERSION);
     }
     use super::*;
     #[test]

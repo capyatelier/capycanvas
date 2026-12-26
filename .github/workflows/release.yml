@@ -1,10 +1,19 @@
 name: Release
-run-name: ${{ github.event_name == 'workflow_dispatch' && 'Release dry run' || 'Release' }} — ${{ github.ref_name }}
+run-name: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && (contains(github.ref_name, '-beta.') && 'Beta' || 'Release') || 'Release dry run' }} — ${{ github.ref_name }}
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      publish:
+        description: Sign and publish when dispatched on a version tag
+        default: false
+        type: boolean
+      platforms:
+        description: Space-separated platforms (android ipad mac linux windows); empty uses the tag message or all
+        required: false
+        default: ""
+        type: string
       windows-packages-only:
         description: Build only the unsigned Windows packages
         default: false
@@ -16,18 +25,32 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.event_name == 'push' && 'release' || (inputs.windows-packages-only && format('windows-packages-{0}', inputs.source_ref || github.sha) || format('release-dry-run-{0}', github.ref)) }}
+  group: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && format('release-{0}', github.ref_name) || (inputs.windows-packages-only && format('windows-packages-{0}', inputs.source_ref || github.sha) || format('release-dry-run-{0}', github.ref)) }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.99.0"
-  SIGNED: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-  CAPY_PUBLIC_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+  SIGNED: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+  CAPY_PUBLIC_RELEASE: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
 jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      label: ${{ steps.version.outputs.label }}
+      beta: ${{ steps.version.outputs.beta }}
+      beta_version: ${{ steps.version.outputs.beta_version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      platforms: ${{ steps.version.outputs.platforms }}
+      has_web: ${{ steps.version.outputs.has_web }}
+      has_android: ${{ steps.version.outputs.has_android }}
+      has_linux: ${{ steps.version.outputs.has_linux }}
+      has_windows: ${{ steps.version.outputs.has_windows }}
+      has_apple: ${{ steps.version.outputs.has_apple }}
+      has_apple_store: ${{ steps.version.outputs.has_apple_store }}
+      apple_platforms: ${{ steps.version.outputs.apple_platforms }}
+      apple_store_platforms: ${{ steps.version.outputs.apple_store_platforms }}
+      play_open_testing: ${{ steps.version.outputs.play_open_testing }}
       notes: ${{ steps.version.outputs.notes }}
       rust: ${{ steps.version.outputs.rust }}
       publish: ${{ steps.version.outputs.publish }}
@@ -37,33 +60,20 @@ jobs:
           ref: ${{ inputs.windows-packages-only && inputs.source_ref || github.sha }}
           fetch-depth: 0
       - id: version
+        env:
+          PLATFORMS_INPUT: ${{ inputs.platforms }}
+          WINDOWS_PACKAGES_ONLY: ${{ inputs.windows-packages-only }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python3 tools/build/release_version.py
           echo "rust=$RUST_VERSION" >> "$GITHUB_OUTPUT"
           echo "publish=$SIGNED" >> "$GITHUB_OUTPUT"
-          {
-            echo 'notes<<NOTES'
-            python3 - "$version" <<'PY'
-          import os, sys, xml.etree.ElementTree as ET
-          sys.path.insert(0, "tools/build")
-          from android_publish import validate_notes
-          notes = ET.parse("apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml").find(f"releases/release[@version='{sys.argv[1]}']/description")
-          if notes is None:
-              sys.exit(f"Describe the {sys.argv[1]} release in the AppStream metainfo" if os.environ["SIGNED"] == "true" else 0)
-          text = lambda element: " ".join("".join(element.itertext()).split())
-          notes = "\n\n".join(text(block) if block.tag == "p" else "\n".join(f"- {text(item)}" for item in block) for block in notes)
-          validate_notes(notes)
-          print(notes)
-          PY
-            echo NOTES
-          } >> "$GITHUB_OUTPUT"
       - if: env.SIGNED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
+          LABEL: ${{ steps.version.outputs.label }}
         run: |
-          test "$GITHUB_REF_NAME" = "v$VERSION"
+          test "$GITHUB_REF_NAME" = "v$LABEL"
           branch="v${VERSION%.*}"
           for base in main "$branch"; do
             status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" -q .status 2>/dev/null) || continue
@@ -72,7 +82,7 @@ jobs:
           echo "::error::Tag a commit on main or on the $branch release branch."
           exit 1
       - name: Require saved-data fixtures
-        if: env.SIGNED == 'true'
+        if: env.SIGNED == 'true' && steps.version.outputs.beta != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -94,7 +104,7 @@ jobs:
           exit 1
 
   web:
-    if: ${{ !inputs.windows-packages-only }}
+    if: needs.version.outputs.has_web == 'true'
     needs: version
     runs-on: ubuntu-24.04
     steps:
@@ -114,7 +124,7 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    if: ${{ !inputs.windows-packages-only }}
+    if: needs.version.outputs.has_linux == 'true'
     needs: version
     runs-on: ubuntu-24.04
     environment: ${{ needs.version.outputs.publish == 'true' && 'release' || '' }}
@@ -123,8 +133,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y flatpak librsvg2-common zstd
       - name: Enable Flatpak build namespaces on the hosted runner
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: bash packaging/flatpak/build.sh
-      - if: env.SIGNED == 'true'
+      - env:
+          CAPY_BETA_VERSION: ${{ needs.version.outputs.beta_version }}
+        run: bash packaging/flatpak/build.sh
+      - if: env.SIGNED == 'true' && needs.version.outputs.beta != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -137,6 +149,7 @@ jobs:
           FLATPAK_GPG_PRIVATE_KEY: ${{ needs.version.outputs.publish == 'true' && secrets.FLATPAK_GPG_PRIVATE_KEY || '' }}
           FLATPAK_GPG_PASSPHRASE: ${{ needs.version.outputs.publish == 'true' && secrets.FLATPAK_GPG_PASSPHRASE || '' }}
           FLATPAK_GPG_FINGERPRINT: ${{ vars.FLATPAK_GPG_FINGERPRINT }}
+          CAPY_BETA_VERSION: ${{ needs.version.outputs.beta_version }}
         run: bash packaging/flatpak/export.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -145,7 +158,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: ${{ !inputs.windows-packages-only }}
+    if: needs.version.outputs.has_android == 'true'
     needs: version
     runs-on: ubuntu-24.04
     environment: ${{ needs.version.outputs.publish == 'true' && 'release' || '' }}
@@ -168,11 +181,13 @@ jobs:
           base64 --decode <<< "${KEYSTORE:?}" > "$RUNNER_TEMP/upload.p12"
           echo "CAPY_UPLOAD_KEYSTORE=$RUNNER_TEMP/upload.p12" >> "$GITHUB_ENV"
           echo "CAPY_UPLOAD_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD:?}" >> "$GITHUB_ENV"
-      - run: ./gradlew :gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity
+      - env:
+          CAPY_BETA_VERSION: ${{ needs.version.outputs.beta_version }}
+        run: ./gradlew :gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity -PcapyVersionCode=${{ needs.version.outputs.build_number }} -PcapyVersionName=${{ needs.version.outputs.label }}
         working-directory: apps/layer-android
       - run: |
           mkdir dist
-          mv apps/layer-android/gpu/build/outputs/bundle/release/gpu-release.aab "dist/capycanvas-${{ needs.version.outputs.version }}-android.aab"
+          mv apps/layer-android/gpu/build/outputs/bundle/release/gpu-release.aab "dist/capycanvas-${{ needs.version.outputs.label }}-android.aab"
       - name: Preserve the bundle before Play consumes its version
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -181,6 +196,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: needs.version.outputs.has_windows == 'true'
     needs: version
     runs-on: windows-2025
     strategy:
@@ -213,6 +229,8 @@ jobs:
           ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
           ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
           PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          CAPY_BETA_VERSION: ${{ needs.version.outputs.beta_version }}
+          IS_BETA: ${{ needs.version.outputs.beta }}
         run: |
           $sign = @{}
           if ($env:SIGNED -eq 'true') {
@@ -229,19 +247,26 @@ jobs:
           }
           ./apps/layer-windows-gpu/packaging/package.ps1 -Architecture ${{ matrix.architecture }} @sign
           $portable = (Get-ChildItem artifacts/windows/distribution -Recurse -Filter result.json).FullName
-          ./apps/layer-windows-gpu/packaging/package-msix.ps1 -PortableResultFile $portable
-          $msix = (Get-ChildItem artifacts/windows/msix -Recurse -Filter result.json).FullName
-          ./apps/layer-windows-gpu/packaging/test-msix.ps1 -ResultFile $msix
+          $beta = $env:IS_BETA -eq 'true'
+          if (-not $beta) {
+            ./apps/layer-windows-gpu/packaging/package-msix.ps1 -PortableResultFile $portable
+            $msix = (Get-ChildItem artifacts/windows/msix -Recurse -Filter result.json).FullName
+            ./apps/layer-windows-gpu/packaging/test-msix.ps1 -ResultFile $msix
+          }
           if ('${{ matrix.architecture }}' -eq 'x64') {
-            $unpacked = (Get-Content (Get-Item artifacts/windows/msix-review/*/result.json).FullName -Raw | ConvertFrom-Json).unpacked
-            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe) -WithoutGpu
+            if (-not $beta) {
+              $unpacked = (Get-Content (Get-Item artifacts/windows/msix-review/*/result.json).FullName -Raw | ConvertFrom-Json).unpacked
+              ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe) -WithoutGpu
+            }
             Expand-Archive (Get-Content $portable -Raw | ConvertFrom-Json).archive artifacts/windows/portable-review
             ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Get-ChildItem artifacts/windows/portable-review -Recurse -Filter CapyCanvas.exe).FullName -WithoutGpu
           }
           ./apps/layer-windows-gpu/packaging/package-installer.ps1 -PortableResultFile $portable @sign
           $setup = (Get-ChildItem artifacts/windows/installer -Recurse -Filter result.json).FullName
           New-Item -ItemType Directory dist | Out-Null
-          foreach ($result in @($portable, $msix)) { Copy-Item (Get-Content $result -Raw | ConvertFrom-Json).archive dist }
+          if (-not $beta) {
+            foreach ($result in @($portable, $msix)) { Copy-Item (Get-Content $result -Raw | ConvertFrom-Json).archive dist }
+          }
           Copy-Item (Get-Content $setup -Raw | ConvertFrom-Json).installer dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -250,14 +275,14 @@ jobs:
           if-no-files-found: error
 
   apple:
-    if: ${{ !inputs.windows-packages-only }}
+    if: needs.version.outputs.has_apple == 'true'
     needs: version
     runs-on: xcode-27
     environment: ${{ needs.version.outputs.publish == 'true' && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [ipad, mac, mac-store]
+        platform: ${{ fromJSON(needs.version.outputs.apple_platforms) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
@@ -274,7 +299,9 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
         run: bash apps/layer-apple-gpu/import-signing.sh
-      - run: apps/layer-apple-gpu/release.sh ${{ matrix.platform }}
+      - env:
+          CAPY_BETA_VERSION: ${{ needs.version.outputs.beta_version }}
+        run: apps/layer-apple-gpu/release.sh ${{ matrix.platform }}
       - if: matrix.platform != 'mac'
         run: ditto -c -k --keepParent dist/apple-${{ matrix.platform }}/*.xcarchive dist/${{ matrix.platform }}-archive.zip
       - if: matrix.platform != 'mac'
@@ -300,7 +327,7 @@ jobs:
           if-no-files-found: warn
 
   android-publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.has_android == 'true' && needs.android.result == 'success' && (needs.version.outputs.beta == 'true' || ((needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.apple.result == 'success' || needs.apple.result == 'skipped'))) }}
     needs: [version, flatpak, web, android, windows, apple]
     runs-on: ubuntu-24.04
     environment: release
@@ -313,8 +340,7 @@ jobs:
         with:
           name: android-bundle-package
           path: dist
-      - if: env.SIGNED == 'true'
-        id: google
+      - id: google
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -322,42 +348,44 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/androidpublisher
       - name: Upload the preserved bundle as an internal draft
-        if: env.SIGNED == 'true'
         env:
           TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.label }}
           NOTES: ${{ needs.version.outputs.notes }}
         run: python3 tools/build/android_publish.py upload "$VERSION" "dist/capycanvas-$VERSION-android.aab"
-      - if: env.SIGNED == 'true'
-        env:
+      - env:
           TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.label }}
         run: |
           export JAVA_HOME="${JAVA_HOME_25_X64:?}"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 tools/build/android_apk.py download "$VERSION" "dist/capycanvas-$VERSION-android.apk"
-      - if: env.SIGNED == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk-package
           path: dist/*.apk
           if-no-files-found: error
       - name: Roll out the verified build to internal testers
-        if: env.SIGNED == 'true'
         env:
           TOKEN: ${{ steps.google.outputs.access_token }}
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.label }}
         run: python3 tools/build/android_publish.py promote "$VERSION" internal
+      - name: Promote the beta build to Play open testing
+        if: needs.version.outputs.beta == 'true' && needs.version.outputs.play_open_testing == 'true'
+        env:
+          TOKEN: ${{ steps.google.outputs.access_token }}
+          VERSION: ${{ needs.version.outputs.label }}
+        run: python3 tools/build/android_publish.py promote "$VERSION" beta
 
   apple-publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.has_apple_store == 'true' && needs.apple.result == 'success' && (needs.version.outputs.beta == 'true' || ((needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped'))) }}
     needs: [version, flatpak, web, android, windows, apple]
     runs-on: xcode-27
     environment: release
     strategy:
       fail-fast: false
       matrix:
-        platform: [ipad, mac-store]
+        platform: ${{ fromJSON(needs.version.outputs.apple_store_platforms) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -377,10 +405,66 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
         run: bash apps/layer-apple-gpu/import-signing.sh
       - run: bash apps/layer-apple-gpu/release.sh ${{ matrix.platform }} publish
+      - name: Distribute the beta build on TestFlight
+        if: needs.version.outputs.beta == 'true'
+        env:
+          LABEL: ${{ needs.version.outputs.label }}
+          NOTES: ${{ needs.version.outputs.notes }}
+        run: python3 apps/layer-apple-gpu/testflight.py "${{ matrix.platform }}" "$LABEL"
+
+  beta-downloads:
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && ((needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success') || (needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success')) }}
+    needs: [version, android-publish, windows]
+    runs-on: ubuntu-24.04
+    environment: cloudflare
+    concurrency:
+      group: cloudflare-downloads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/capycanvas-web
+          path: target/capycanvas-web
+          persist-credentials: false
+          sparse-checkout: site/scripts/allow-downloads.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - if: needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apk-package
+          path: dist/android
+      - name: Publish the Android beta download page
+        if: needs.version.outputs.has_android == 'true' && needs.android-publish.result == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
+          LABEL: ${{ needs.version.outputs.label }}
+        run: node tools/build/publish_beta_downloads.mjs android "$LABEL" dist/android/*.apk
+      - if: needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'windows-*-package'
+          path: dist/windows
+          merge-multiple: true
+      - name: Publish the Windows beta download page
+        if: needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
+          LABEL: ${{ needs.version.outputs.label }}
+        run: node tools/build/publish_beta_downloads.mjs windows "$LABEL" dist/windows/*.exe
 
   summary:
     if: ${{ always() }}
-    needs: [version, flatpak, web, android, windows, apple, android-publish, apple-publish]
+    needs: [version, flatpak, web, android, windows, apple, android-publish, apple-publish, beta-downloads]
     runs-on: ubuntu-24.04
     steps:
       - name: Record every job and the tested revision
@@ -388,36 +472,41 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           SOURCE_REF: ${{ inputs.windows-packages-only && inputs.source_ref || github.sha }}
           WINDOWS_PACKAGES_ONLY: ${{ inputs.windows-packages-only }}
+          PLATFORMS: ${{ needs.version.outputs.platforms }}
+          LABEL: ${{ needs.version.outputs.label }}
+          IS_BETA: ${{ needs.version.outputs.beta }}
         run: |
           mkdir report
           python3 - <<'PYCODE'
           import json, os, pathlib
           results = json.loads(os.environ['RESULTS'])
           publish = os.environ['SIGNED'] == 'true'
-          excluded = 'Hardware required: renderer pixel/reference suites, GPU timestamp/timing and pipeline-cache qualification, native canvas UI journeys, physical pen/touch, HDR, device loss and performance. CPU models and Windows WARP tests do not qualify hardware rendering. Signing and store uploads are exercised only by tag pushes; processing and App Review are checked separately.'
+          beta = os.environ.get('IS_BETA', 'false') == 'true'
+          excluded = 'Hardware required: renderer pixel/reference suites, GPU timestamp/timing and pipeline-cache qualification, native canvas UI journeys, physical pen/touch, HDR, device loss and performance. CPU models and Windows WARP tests do not qualify hardware rendering. Signing and store uploads are exercised only by signed tag runs; processing and App Review are checked separately.'
           stores = {'archives': ['ipad-archive', 'mac-store-archive'], 'archive_job_result': results.get('apple', {}).get('result', 'skipped'), 'upload_job_result': results.get('apple-publish', {}).get('result', 'skipped'), 'unsigned_dry_run': not publish}
-          report = {'apple_stores': stores, 'commit': os.environ['SOURCE_REF'], 'workflow_commit': os.environ['GITHUB_SHA'], 'ref': os.environ['GITHUB_REF'], 'publish': publish, 'windows_packages_only': os.environ.get('WINDOWS_PACKAGES_ONLY', 'false') == 'true', 'jobs': {name: job['result'] for name, job in results.items()}, 'hardware_checks': excluded}
+          report = {'apple_stores': stores, 'commit': os.environ['SOURCE_REF'], 'workflow_commit': os.environ['GITHUB_SHA'], 'ref': os.environ['GITHUB_REF'], 'label': os.environ.get('LABEL', ''), 'beta': beta, 'platforms': json.loads(os.environ.get('PLATFORMS') or '[]'), 'publish': publish, 'windows_packages_only': os.environ.get('WINDOWS_PACKAGES_ONLY', 'false') == 'true', 'jobs': {name: job['result'] for name, job in results.items()}, 'hardware_checks': excluded}
           pathlib.Path('report/results.json').write_text(json.dumps(report, indent=2) + '\n')
+          heading = ('Beta' if beta else 'Release') if publish else 'Release dry run'
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write(f"{'Release' if publish else 'Release dry run'} at `{report['commit']}`\n\n| Job | Result |\n| --- | --- |\n")
+              summary.write(f"{heading} `{report['label']}` at `{report['commit']}`\n\n| Job | Result |\n| --- | --- |\n")
               for name, result in report['jobs'].items():
                   summary.write(f'| {name} | {result} |\n')
               summary.write('\nApple Store archive build: ' + stores['archive_job_result'] + ' (`ipad-archive`, `mac-store-archive`). ' + ('Store uploads are listed above and do not hold back the GitHub Release.' if publish else 'Unsigned dry run: no Store export, signing or upload.') + '\n\n' + excluded + '\n')
           PYCODE
-      - if: needs.windows.result == 'success' && (inputs.windows-packages-only || (needs.apple.result == 'success' && needs.web.result == 'success' && needs.flatpak.result == 'success' && needs.android.result == 'success'))
+      - if: needs.version.result == 'success' && (needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.apple.result == 'success' || needs.apple.result == 'skipped')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-package'
           path: report/packages
           merge-multiple: true
-      - if: github.event_name == 'workflow_dispatch' && needs.apple.result == 'success'
+      - if: needs.version.outputs.publish != 'true' && needs.apple.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-archive'
           merge-multiple: true
           path: report/packages
       - run: |
-          if [[ -d report/packages ]]; then (cd report/packages && sha256sum -- * > ../SHA256SUMS); fi
+          if [[ -d report/packages ]] && compgen -G 'report/packages/*' > /dev/null; then (cd report/packages && sha256sum -- * > ../SHA256SUMS); fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -425,21 +514,32 @@ jobs:
           path: |
             report/results.json
             report/SHA256SUMS
-          if-no-files-found: error
+          if-no-files-found: warn
       - name: Require successful packages
         env:
           RESULTS: ${{ toJSON(needs) }}
+          PLATFORMS: ${{ needs.version.outputs.platforms }}
+          HAS_WEB: ${{ needs.version.outputs.has_web }}
           WINDOWS_PACKAGES_ONLY: ${{ inputs.windows-packages-only }}
         run: |
           python3 - <<'PYCODE'
           import json, os, sys
           results = json.loads(os.environ['RESULTS'])
-          required = {'version', 'windows'} if os.environ.get('WINDOWS_PACKAGES_ONLY', 'false') == 'true' else set(results) - {'android-publish', 'apple-publish'}
+          required = {'version'}
+          if os.environ.get('WINDOWS_PACKAGES_ONLY', 'false') == 'true':
+              required.add('windows')
+          else:
+              selected = json.loads(os.environ.get('PLATFORMS') or '[]')
+              if 'android' in selected: required.add('android')
+              if 'linux' in selected: required.add('flatpak')
+              if 'windows' in selected: required.add('windows')
+              if 'ipad' in selected or 'mac' in selected: required.add('apple')
+              if os.environ.get('HAS_WEB', 'false') == 'true': required.add('web')
           sys.exit(any(results[name]['result'] != 'success' for name in required))
           PYCODE
 
   release:
-    if: ${{ !cancelled() && needs.summary.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' }}
+    if: ${{ !cancelled() && needs.summary.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && needs.version.outputs.beta != 'true' }}
     needs: [version, summary]
     runs-on: ubuntu-24.04
     permissions:

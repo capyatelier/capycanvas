@@ -1191,12 +1191,10 @@ fn transparency_label(value: crate::Transparency, localizer: &Localizer) -> Stri
     localizer.text([MessageId::SETTINGS_OFF, MessageId::SETTINGS_LOW, MessageId::SETTINGS_MEDIUM, MessageId::SETTINGS_HIGH][index]).to_string()
 }
 pub(crate) fn build_version() -> String {
-    version_label(layer_build_info::revision(), cfg!(debug_assertions))
+    version_label(layer_build_info::beta_version(), layer_build_info::revision(), cfg!(debug_assertions))
 }
-fn version_label(revision: &str, unoptimized: bool) -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    if revision.is_empty() { return version.into(); }
-    format!("{version}-dev+{revision}{}", if unoptimized { "\u{a0}dbg" } else { "" })
+fn version_label(beta: &str, revision: &str, unoptimized: bool) -> String {
+    layer_build_info::display_version(env!("CARGO_PKG_VERSION"), beta, revision, unoptimized)
 }
 
 fn preference_choice_search(kind: &PreferenceKind) -> String {
@@ -2607,12 +2605,13 @@ mod copy_tests {
     #[test]
     fn about_version_names_the_source_revision_outside_public_releases() {
         let version = env!("CARGO_PKG_VERSION");
-        assert_eq!(version_label("", true), version);
-        assert_eq!(version_label("12ae790db", false), format!("{version}-dev+12ae790db"));
-        assert_eq!(version_label("12ae790db*", true), format!("{version}-dev+12ae790db*\u{a0}dbg"));
+        assert_eq!(version_label(&format!("{version}-beta.37"), "12ae790db", true), format!("{version}-beta.37"));
+        assert_eq!(version_label("", "", true), version);
+        assert_eq!(version_label("", "12ae790db", false), format!("{version}-dev+12ae790db"));
+        assert_eq!(version_label("", "12ae790db*", true), format!("{version}-dev+12ae790db*\u{a0}dbg"));
         let shown = Settings::default().pages(Platform::Gtk).into_iter().flat_map(|page| page.groups).flat_map(|group| group.rows)
             .find_map(|row| match (row.id, row.kind) { (PreferenceId::Version, PreferenceKind::Info { value }) => Some(value), _ => None });
-        assert_eq!(shown.unwrap(), version_label(layer_build_info::revision(), cfg!(debug_assertions)));
+        assert_eq!(shown.unwrap(), version_label(layer_build_info::beta_version(), layer_build_info::revision(), cfg!(debug_assertions)));
     }
 
     fn accent_row(settings: &Settings, system: Option<HexColor>) -> (Vec<Swatch>, u32, String) {

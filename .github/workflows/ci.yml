@@ -31,7 +31,9 @@ jobs:
             base_commit=$BEFORE
           fi
           sh .githooks/check-commit-messages.sh release-inputs "$base_commit" "$GITHUB_SHA"
-      - run: python3 -m unittest discover -s tools/build -p 'test_android_*.py'
+      - run: python3 -m unittest discover -s tools/build -p 'test_*.py'
+      - run: python3 -m unittest discover -s apps/layer-apple-gpu/tests -p 'test_*.py'
+      - run: node --test tools/build/release-workflow.test.mjs
       - run: |
           python3 -m venv artifacts/visual-python
           artifacts/visual-python/bin/pip install -r tools/visual/requirements.txt

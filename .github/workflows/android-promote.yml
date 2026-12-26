@@ -25,8 +25,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          test "$GITHUB_REF_NAME" = "v$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          label="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_NAME" = "v$version" ]; then
+            python3 tools/build/build_number.py "$label" > /dev/null
+          elif [[ "$GITHUB_REF_NAME" == "v$version-beta."* ]]; then
+            python3 tools/build/build_number.py "$label" > /dev/null
+          else
+            echo "::error::Tag $GITHUB_REF_NAME must be v$version or v$version-beta.N."
+            exit 1
+          fi
+          echo "version=$label" >> "$GITHUB_OUTPUT"
           branch="v${version%.*}"
           for base in main "$branch"; do
             status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" -q .status 2>/dev/null) || continue

@@ -1,0 +1,177 @@
+name: Push beta
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to release as a beta
+        required: true
+        default: main
+        type: string
+      android:
+        description: Build and publish Android (Play testing + beta APK page)
+        default: false
+        type: boolean
+      ipad:
+        description: Build and publish iPad (TestFlight)
+        default: false
+        type: boolean
+      mac:
+        description: Build and publish Mac (TestFlight)
+        default: false
+        type: boolean
+      linux:
+        description: Build and publish Linux (Flatpak beta)
+        default: false
+        type: boolean
+      windows:
+        description: Build and publish Windows (beta installer page)
+        default: false
+        type: boolean
+      play_open_testing:
+        description: Also promote the Android beta to Google Play open testing
+        default: false
+        type: boolean
+      notes:
+        description: Optional short beta notes (max 500 chars)
+        required: false
+        default: ""
+        type: string
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: push-beta
+  cancel-in-progress: false
+jobs:
+  push:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ inputs.ref }}
+          ANDROID: ${{ inputs.android }}
+          IPAD: ${{ inputs.ipad }}
+          MAC: ${{ inputs.mac }}
+          LINUX: ${{ inputs.linux }}
+          WINDOWS: ${{ inputs.windows }}
+          PLAY_OPEN_TESTING: ${{ inputs.play_open_testing }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          platforms=()
+          [[ "$ANDROID" == "true" ]] && platforms+=(android)
+          [[ "$IPAD" == "true" ]] && platforms+=(ipad)
+          [[ "$MAC" == "true" ]] && platforms+=(mac)
+          [[ "$LINUX" == "true" ]] && platforms+=(linux)
+          [[ "$WINDOWS" == "true" ]] && platforms+=(windows)
+          if (( ${#platforms[@]} == 0 )); then
+            echo "::error::Select at least one platform."
+            exit 1
+          fi
+          if [[ "$PLAY_OPEN_TESTING" == "true" && "$ANDROID" != "true" ]]; then
+            echo "::error::Play open testing requires Android to be selected."
+            exit 1
+          fi
+          if [[ -n "$NOTES" ]]; then
+            python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools/build")
+          from android_publish import validate_notes
+          validate_notes(os.environ["NOTES"])
+          PY
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_REF" --jq .sha)
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha" | sed -n 's/^version = "\(.*\)"$/\1/p')
+          if [[ -z "$version" ]]; then
+            echo "::error::Cannot read Cargo.toml version at $sha."
+            exit 1
+          fi
+          python3 tools/build/build_number.py "$version" > /dev/null
+          branch="v${version%.*}"
+          on_allowed_branch=false
+          for base in main "$branch"; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$sha" -q .status 2>/dev/null) || continue
+            if [[ "$status" == "identical" || "$status" == "behind" ]]; then
+              on_allowed_branch=true
+              break
+            fi
+          done
+          if [[ "$on_allowed_branch" != "true" ]]; then
+            echo "::error::Target commit $sha must be on main or on the $branch release branch."
+            exit 1
+          fi
+          next_n=$(git ls-remote --tags origin "refs/tags/v$version-beta.*" | python3 - "$version" <<'PY'
+          import re, sys
+          version = re.escape(sys.argv[1])
+          pattern = re.compile(rf"refs/tags/v{version}-beta\.([1-9]\d*)$")
+          highest = 0
+          for line in sys.stdin:
+              parts = line.strip().split()
+              if len(parts) < 2 or parts[1].endswith("^{}"):
+                  continue
+              match = pattern.fullmatch(parts[1])
+              if match:
+                  highest = max(highest, int(match[1]))
+          next_n = highest + 1
+          if next_n > 989:
+              sys.exit(f"No beta slots remain for {sys.argv[1]} (next would be {next_n})")
+          print(next_n)
+          PY
+          )
+          label="$version-beta.$next_n"
+          tag="v$label"
+          python3 tools/build/build_number.py "$label" > /dev/null
+          platform_list="${platforms[*]}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "platforms=$platform_list" >> "$GITHUB_OUTPUT"
+      - name: Create and push annotated beta tag
+        env:
+          SHA: ${{ steps.prepare.outputs.sha }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          LABEL: ${{ steps.prepare.outputs.label }}
+          PLATFORMS: ${{ steps.prepare.outputs.platforms }}
+          PLAY_OPEN_TESTING: ${{ inputs.play_open_testing }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          git fetch --depth=1 origin "$SHA"
+          message=$(printf 'Beta %s\n\nPlatforms: %s\nPlay-Open-Testing: %s' "$LABEL" "$PLATFORMS" "$PLAY_OPEN_TESTING")
+          if [[ -n "$NOTES" ]]; then
+            message=$(printf '%s\n\n%s' "$message" "$NOTES")
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$TAG" "$SHA" -m "$message"
+          git push origin "refs/tags/$TAG"
+      - name: Dispatch release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.prepare.outputs.sha }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          PLATFORMS: ${{ steps.prepare.outputs.platforms }}
+          PLAY_OPEN_TESTING: ${{ inputs.play_open_testing }}
+        run: |
+          gh workflow run release.yml --ref "$TAG" -f publish=true -f platforms="$PLATFORMS"
+          run_url=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 3
+            run_url=$(gh run list --workflow release.yml --event workflow_dispatch --commit "$SHA" --limit 10 \
+              --json headBranch,url \
+              --jq "[.[] | select(.headBranch == \"$TAG\")][0].url // \"\"")
+            if [[ -n "$run_url" ]]; then
+              break
+            fi
+          done
+          echo "Dispatched $TAG ($PLATFORMS): ${run_url:-check Actions tab}"
+          {
+            echo "### Beta dispatched: \`$TAG\`"
+            echo ""
+            echo "- **Commit:** \`$SHA\`"
+            echo "- **Platforms:** \`$PLATFORMS\`"
+            echo "- **Play open testing:** \`$PLAY_OPEN_TESTING\`"
+            if [[ -n "$run_url" ]]; then
+              echo "- **Release run (approve here):** $run_url"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

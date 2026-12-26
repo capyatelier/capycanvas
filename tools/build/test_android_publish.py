@@ -12,7 +12,7 @@ import android_publish
 
 
 VERSION = "1.0.11"
-CODE = "1000011"
+CODE = "10011990"
 RELEASE = {
     "name": "Uploaded bundle",
     "status": "completed",
@@ -61,7 +61,7 @@ class AndroidPublishTests(unittest.TestCase):
         self.enterContext(patch("builtins.print"))
 
     def test_alpha_promotes_only_exact_completed_internal_version(self):
-        older = dict(RELEASE, versionCodes=["1000010"])
+        older = dict(RELEASE, versionCodes=["10010990"])
         play = PlayFixture([older, RELEASE], [older])
         before = copy.deepcopy(play.source)
         android_publish.promote(play, VERSION, ["alpha"])
@@ -93,14 +93,14 @@ class AndroidPublishTests(unittest.TestCase):
                              for method, path, body in play.calls))
 
     def test_missing_duplicate_and_mixed_bundle_source_releases_are_refused(self):
-        for releases in ([], [dict(RELEASE, versionCodes=["1000010"])],
-                         [dict(RELEASE, versionCodes=[CODE, "1000010"])],
+        for releases in ([], [dict(RELEASE, versionCodes=["10010990"])],
+                         [dict(RELEASE, versionCodes=[CODE, "10010990"])],
                          [dict(RELEASE, versionCodes=[])], [RELEASE, RELEASE]):
             with self.subTest(releases=releases):
                 self.assert_refused(PlayFixture(releases), "single-bundle internal release")
 
     def test_newer_internal_or_alpha_release_is_never_replaced(self):
-        newer = dict(RELEASE, versionCodes=["1000012"])
+        newer = dict(RELEASE, versionCodes=["10012990"])
         for source, target in (([RELEASE, newer], []), ([RELEASE], [newer])):
             with self.subTest(source=source, target=target):
                 self.assert_refused(PlayFixture(source, target), "newer testing build")
@@ -154,7 +154,7 @@ class AndroidPublishTests(unittest.TestCase):
 
     def test_a_newer_build_on_any_target_track_refuses_every_track(self):
         play = PlayFixture([RELEASE])
-        play.targets["production"]["releases"] = [dict(RELEASE, versionCodes=["1000012"])]
+        play.targets["production"]["releases"] = [dict(RELEASE, versionCodes=["10012990"])]
         with self.assertRaisesRegex(ValueError, "newer testing build"):
             android_publish.promote(play, VERSION, ["alpha", "beta", "production"])
         self.assertFalse(any(method == "PUT" or ":commit" in path for method, path, body in play.calls))
@@ -215,8 +215,8 @@ class AndroidUploadTests(unittest.TestCase):
         self.assertEqual(track["releases"][0]["releaseNotes"], [{"language": "en-US", "text": notes}])
 
     def test_upload_drafts_exact_bundle_and_keeps_completed_internal_release(self):
-        completed = dict(RELEASE, versionCodes=["1000010"])
-        stale = dict(RELEASE, status="draft", versionCodes=["1000009"])
+        completed = dict(RELEASE, versionCodes=["10010990"])
+        stale = dict(RELEASE, status="draft", versionCodes=["10009990"])
         play = self.play([completed, stale])
         before = copy.deepcopy(play.source)
         self.upload(play)
@@ -247,7 +247,7 @@ class AndroidUploadTests(unittest.TestCase):
         self.assertEqual(play.source["releases"], [RELEASE])
 
     def test_wrong_uploaded_version_or_hash_never_updates_track(self):
-        for uploaded in (dict(self.metadata, versionCode=1000012),
+        for uploaded in (dict(self.metadata, versionCode=10012990),
                          dict(self.metadata, sha256="0" * 64), {"versionCode": int(CODE)}):
             with self.subTest(uploaded=uploaded):
                 play = self.play(uploaded=uploaded)
@@ -266,7 +266,7 @@ class AndroidUploadTests(unittest.TestCase):
                              for method, path, body in play.calls))
 
     def test_newer_internal_version_refuses_before_uploading_bundle(self):
-        play = self.play([dict(RELEASE, versionCodes=["1000012"])])
+        play = self.play([dict(RELEASE, versionCodes=["10012990"])])
         with self.assertRaisesRegex(ValueError, "newer testing build"):
             self.upload(play)
         self.assertEqual(play.calls, [("POST", "edits", {}),
@@ -298,10 +298,30 @@ class AndroidUploadTests(unittest.TestCase):
                 self.assertEqual(play.calls, [])
 
 
+    def test_beta_label_uploads_and_promotes_internal_then_open_testing(self):
+        beta_label = "1.2.0-beta.37"
+        beta_code = "10200037"
+        beta_meta = {"versionCode": int(beta_code), "sha256": hashlib.sha256(self.data).hexdigest()}
+        play = self.play(uploaded=beta_meta)
+        android_publish.upload(play, beta_label, self.bundle, "Beta notes")
+        draft = next(body for method, path, body in play.calls if method == "PUT")["releases"][0]
+        self.assertEqual(draft["name"], beta_label)
+        self.assertEqual(draft["versionCodes"], [beta_code])
+
+        internal = PlayFixture([draft])
+        android_publish.promote(internal, beta_label, ["internal"])
+        completed = next(body for method, path, body in internal.calls if method == "PUT")["releases"][0]
+        self.assertEqual(completed["status"], "completed")
+
+        open_testing = PlayFixture([completed])
+        android_publish.promote(open_testing, beta_label, ["beta"])
+        self.assertIn(("PUT", "edits/edit/tracks/beta", {"track": "beta", "releases": [completed]}), open_testing.calls)
+
+
 class PlayRequestTests(unittest.TestCase):
     def test_media_upload_uses_upload_endpoint_and_preserves_bytes(self):
         payload = b"AAB\x00\xff"
-        with patch.object(android_publish.urllib.request, "urlopen", return_value=io.BytesIO(b'{"versionCode": 1000011}')) as urlopen:
+        with patch.object(android_publish.urllib.request, "urlopen", return_value=io.BytesIO(b'{"versionCode": 10011990}')) as urlopen:
             result = android_publish.Play("test-token").request("POST", "edits/edit/bundles?uploadType=media", payload)
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/art.capycanvas.editor/edits/edit/bundles?uploadType=media")
@@ -310,7 +330,7 @@ class PlayRequestTests(unittest.TestCase):
         self.assertEqual(request.get_header("Content-type"), "application/octet-stream")
         self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
         self.assertEqual(urlopen.call_args.kwargs, {"timeout": 180})
-        self.assertEqual(result, {"versionCode": 1000011})
+        self.assertEqual(result, {"versionCode": 10011990})
 
     def test_json_track_request_and_empty_commit_use_standard_endpoint(self):
         for method, path, body in (("PUT", "edits/edit/tracks/internal", {"track": "internal", "releases": []}),

@@ -14,6 +14,7 @@ APP = Path(__file__).resolve().parent
 ROOT = APP.parents[1]
 sys.path.insert(0, str(ROOT / "tools/build"))
 from app_names import write_names
+from build_number import build_number as compute_build_number, parse as parse_version
 from icon_assets import write_mac_app_icon
 
 NAME = "Capy Canvas"
@@ -25,11 +26,6 @@ PLATFORMS = {"ipad": IOS, "mac": MAC, "mac-store": MAC}
 
 def output(*command):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def build_number(version):
-    major, minor, patch = (int(part) for part in re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version).groups())
-    return str(major * 1_000_000 + minor * 1_000 + patch)
 
 
 def toolchain(sdk):
@@ -85,11 +81,13 @@ def bundle(platform, archive, version):
     licenses.mkdir(exist_ok=True)
     for name in ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md"]:
         shutil.copy2(ROOT / name, licenses / name)
-    build = build_number(version)
+    parsed = parse_version(version)
+    short_version = parsed.base
+    build = str(compute_build_number(version))
     info |= toolchain(spec["sdk"]) | {
         "CFBundleDisplayName": NAME,
         "CFBundleName": NAME,
-        "CFBundleShortVersionString": version,
+        "CFBundleShortVersionString": short_version,
         "CFBundleSupportedPlatforms": [spec["platform"]],
         "CFBundleVersion": build,
         "ITSAppUsesNonExemptEncryption": False,
@@ -101,7 +99,7 @@ def bundle(platform, archive, version):
         "ApplicationPath": f"Applications/{NAME}.app",
         "Architectures": ["arm64"],
         "CFBundleIdentifier": info["CFBundleIdentifier"],
-        "CFBundleShortVersionString": version,
+        "CFBundleShortVersionString": short_version,
         "CFBundleVersion": build,
     }
     if os.environ.get("CAPY_APPLE_TEAM"):
