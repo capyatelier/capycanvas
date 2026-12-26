@@ -511,7 +511,7 @@ impl DabStyle {
 
     pub fn wet_microbatch_k(&self) -> usize {
         let eff_spacing = self.spacing / self.wet_substeps() as f32;
-        if eff_spacing >= 0.08 { 1 } else { 3.min(MAX_WET_STAMP_PLOTS / self.copies()) }
+        layer_core::BrushWetMix::stamps_at_once(eff_spacing).min(MAX_WET_STAMP_PLOTS / self.copies())
     }
 
     pub fn ink_bounds(&self, known: impl Fn(&AssetId) -> Option<TipBounds>) -> std::sync::Arc<[TipBounds]> {

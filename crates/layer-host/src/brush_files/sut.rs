@@ -24,8 +24,9 @@ use layer_ui::brush_pack::{
 };
 use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::FRAC_PI_2;
 use std::io::Cursor;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 const PNG_CANDIDATES: usize = 32;
@@ -269,6 +270,7 @@ type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
 type LayerPixels<P> = (u32, u32, Vec<P>);
 type ReadLayer<P> = (Option<(u32, u32)>, Option<LayerPixels<P>>);
 type TexCacheEntry = (String, f32, bool);
+type TipCacheEntry = (String, bool, bool, Rc<TipPrint>);
 
 fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
     if let (Some(path), Some(data)) = (table.col("OriginalPath"), table.col("FileData")) {
@@ -679,17 +681,12 @@ const SMEAR: i64 = 2;
 const CLOSEST_STAMPS: f32 = 0.02;
 const STAMPS_KEPT_AT_FULL_STRETCH: f32 = 14.0;
 
-pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32, tip_fill: f32) -> [(&'static str, f32); 5] {
-    let spacing = spacing.max(CLOSEST_STAMPS);
-    let steps = BrushWetMix::substeps(spacing) as f32;
+pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32, bare: BareCanvas) -> [(&'static str, f32); 5] {
     let kept_stamps = STAMPS_KEPT_AT_FULL_STRETCH * stretch;
     let kept_per_stamp = kept_stamps / (1.0 + kept_stamps);
     let kept = kept_per_stamp.powf(BrushWetMix::PULL_STEP_DIAMETERS / spacing);
-    let overlap = (1.0 - 4.0 / PI * spacing).max(0.0);
-    let built_up = density / (1.0 - (1.0 - density) * overlap * tip_fill);
-    let laid_per_stamp = built_up * (1.0 - overlap) / (1.0 - built_up * overlap);
-    let laid_per_step = (1.0 - (1.0 - laid_per_stamp * (1.0 - kept_per_stamp)).powf(1.0 / steps)) / (1.0 - kept_per_stamp.powf(1.0 / steps));
-    let fresh = (0.6 * laid_per_step + 0.4 * laid_per_stamp) * (1.0 - kept);
+    let (laid, picked_up) = (density * bare.weighted, (1.0 - density) * bare.whole_footprint);
+    let fresh = (1.0 - kept) * laid / (laid + picked_up).max(f32::EPSILON);
     let mut pull = (kept / (1.0 - fresh).max(f32::EPSILON)).min(1.0);
     if fresh > 1.0 - 0.8 * pull {
         pull = (kept / 0.8).sqrt().min(1.0);
@@ -698,7 +695,8 @@ pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32
     let load = fresh / room;
     let (charge, dilution) = if load < density {
         let dilution = (1.0 - load / density) / (1.0 - 0.75 * load / density);
-        ((density / (1.0 - 0.75 * dilution)).min(1.0), dilution)
+        let charge = density / (1.0 - 0.75 * dilution);
+        if charge < 1.0 { (charge, dilution) } else { (1.0, 1.0 - load) }
     } else {
         ((density + load.min(1.0)) / 2.0, 0.0)
     };
@@ -707,9 +705,77 @@ pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32
     [("charge", charge), ("dilution", dilution), ("pull", pull), ("over_paint", over_paint), ("average_pickup", 1.0)]
 }
 
-fn mean_ink(pixels: &[u8]) -> f32 {
-    let (sum, inked) = pixels.iter().filter(|&&ink| ink > 0).fold((0u64, 0u64), |(sum, inked), &ink| (sum + u64::from(ink), inked + 1));
-    sum as f32 / (255 * inked.max(1)) as f32
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BareCanvas {
+    pub weighted: f32,
+    pub whole_footprint: f32,
+}
+
+impl BareCanvas {
+    fn mean(all: impl Iterator<Item = Self>) -> Self {
+        let (count, sum) = all.fold((0.0, [0.0; 2]), |(count, [a, b]), one| (count + 1.0, [a + one.weighted, b + one.whole_footprint]));
+        if count == 0.0 { return Self { weighted: 1.0, whole_footprint: 1.0 }; }
+        Self { weighted: sum[0] / count, whole_footprint: sum[1] / count }
+    }
+}
+
+const PRINT_SIDE: u32 = 48;
+
+pub(super) struct TipPrint(Vec<f32>);
+
+impl TipPrint {
+    pub(super) fn of_image(w: u32, h: u32, ink: &[u8]) -> Self {
+        let scale = PRINT_SIDE as f32 / w.max(h).max(1) as f32;
+        let [across, down] = [w, h].map(|side| ((side as f32 * scale).round() as u32).max(1));
+        let small = box_resize_gray(w, h, ink, across, down);
+        let [left, top] = [across, down].map(|side| (PRINT_SIDE - side) / 2);
+        let mut print = vec![0.0; (PRINT_SIDE * PRINT_SIDE) as usize];
+        for (at, ink) in small.into_iter().enumerate() {
+            let (x, y) = (left + at as u32 % across, top + at as u32 / across);
+            print[(y * PRINT_SIDE + x) as usize] = f32::from(ink) / 255.0;
+        }
+        Self(print)
+    }
+
+    pub(super) fn round(hardness: f32) -> Self {
+        let radius = PRINT_SIDE as f32 / 2.0;
+        Self((0..PRINT_SIDE * PRINT_SIDE).map(|at| {
+            let [x, y] = [at % PRINT_SIDE, at / PRINT_SIDE].map(|v| v as f32 + 0.5 - radius);
+            let edge = ((radius - x.hypot(y)) / (radius * (1.0 - hardness)).max(1.0)).clamp(0.0, 1.0);
+            edge * edge * (3.0 - 2.0 * edge)
+        }).collect())
+    }
+
+    fn ink_at(&self, x: f32, y: f32) -> f32 {
+        let (left, top) = (x.floor(), y.floor());
+        let ink = |x: f32, y: f32| {
+            let inside = [x, y].iter().all(|v| (0.0..PRINT_SIDE as f32).contains(v));
+            if inside { self.0[y as usize * PRINT_SIDE as usize + x as usize] } else { 0.0 }
+        };
+        let row = |y: f32| ink(left, y) + (ink(left + 1.0, y) - ink(left, y)) * (x - left);
+        row(top) + (row(top + 1.0) - row(top)) * (y - top)
+    }
+
+    pub(super) fn bare_canvas(&self, spacing: f32, heading: f32) -> BareCanvas {
+        let bare = |spacing: f32, at_once: u32| {
+            let step = spacing * PRINT_SIDE as f32;
+            let (sin, cos) = heading.sin_cos();
+            let stamps = (std::f32::consts::SQRT_2 / spacing).ceil() as u32;
+            self.0.iter().enumerate().filter(|(_, ink)| **ink > 0.0).map(move |(at, &ink)| {
+                let [x, y] = [at as u32 % PRINT_SIDE, at as u32 / PRINT_SIDE].map(|v| v as f32);
+                let missed = |n: u32| 1.0 - self.ink_at(x + cos * step * n as f32, y - sin * step * n as f32);
+                let (all, _) = (1..=stamps + at_once).rev().fold((0.0, 1.0), |(all, clear), n| {
+                    let clear = clear * missed(n);
+                    (all + if n <= at_once { clear } else { 0.0 }, clear)
+                });
+                (ink, all / at_once as f32)
+            })
+        };
+        let step = spacing / BrushWetMix::substeps(spacing) as f32;
+        let (kept, inked) = bare(step, BrushWetMix::stamps_at_once(step) as u32).fold((0.0, 0.0), |(kept, inked), (ink, missed)| (kept + ink * ink * missed, inked + ink));
+        let (whole, touched) = bare(spacing, 1).fold((0.0, 0.0), |(whole, touched), (_, missed)| (whole + missed, touched + 1.0));
+        BareCanvas { weighted: kept / inked.max(f32::EPSILON), whole_footprint: whole / f32::max(touched, 1.0) }
+    }
 }
 
 type Responses = Vec<(u8, PenInput, &'static str, Vec<[f32; 2]>)>;
@@ -818,7 +884,7 @@ pub fn read_sut(
     let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
-    let mut tip_cache: HashMap<String, Option<(String, bool, bool, f32)>> = HashMap::new();
+    let mut tip_cache: HashMap<String, Option<TipCacheEntry>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
     let (mut skipped_non_brush, mut missing_materials, mut budget_truncated) = (0usize, false, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
@@ -976,12 +1042,12 @@ pub fn read_sut(
                 ribbon = Some((bar, strip, along as f32 / across as f32));
             }
         }
-        let mut tip_ink = 1.0;
+        let mut prints = Vec::new();
         let tip = if let Some((bar, ..)) = &ribbon {
             SavedBrushTip::Image { asset: bar.clone() }
         } else {
             let tip_cap = if keys.len() > LARGE_TIP_COUNT_LIMIT { MAX_TIP_SIDE } else { MAX_STORED_TIP_SIDE };
-            let (mut tip_assets, mut ink_sum) = (Vec::new(), 0.0);
+            let mut tip_assets = Vec::new();
             for key in &keys {
                 let hit = fit_or_stop!(lookup_cached(&mut tip_cache, &format!("{turned} {tip_cap} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
@@ -990,19 +1056,16 @@ pub fn read_sut(
                     let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
                     let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
                     let (asset, ds) = store_tip_asset(w, h, &pixels, tip_cap, &mut assets, budget)?;
-                    Ok(Some((asset, is_thumb, ds, mean_ink(&pixels))))
+                    Ok(Some((asset, is_thumb, ds, Rc::new(TipPrint::of_image(w, h, &pixels)))))
                 }));
-                if let Some((asset, is_thumb, ds, ink)) = hit {
+                if let Some((asset, is_thumb, ds, print)) = hit {
                     any_thumb_tip |= *is_thumb;
                     any_downsampled |= *ds;
                     tip_assets.push(asset.clone());
-                    ink_sum += ink;
+                    prints.push(print.clone());
                 } else {
                     missing_materials = true;
                 }
-            }
-            if !tip_assets.is_empty() {
-                tip_ink = ink_sum / tip_assets.len() as f32;
             }
             match tip_assets.len() {
                 0 => SavedBrushTip::Round,
@@ -1012,7 +1075,7 @@ pub fn read_sut(
         };
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
             settings.insert("hardness".into(), hardness);
-            tip_ink = hardness;
+            prints = vec![Rc::new(TipPrint::round(hardness))];
         }
         settings.insert("roundness".into(), if thickness > 1.0 { 1.0 / thickness } else { thickness.max(FLATTEST_TIP) });
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
@@ -1163,8 +1226,12 @@ pub fn read_sut(
             let share = |column: &str| num(column).map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let mode = num("brushwatercolor").map_or(0, |v| v as i64);
             let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
-            let spacing = settings.get("spacing").copied().unwrap_or(0.1);
-            let mixing = paint_mixing(share("brushmixcolor"), density, share("brushmixcolorextension"), spacing, 0.85 + 0.15 * tip_ink);
+            let spacing = settings.get("spacing").copied().unwrap_or(0.1).max(CLOSEST_STAMPS);
+            settings.insert("spacing".into(), spacing);
+            let angle = settings.get("angle").copied().unwrap_or(0.0);
+            let headings = if settings.get("angle_follow") == Some(&1.0) { vec![angle] } else { vec![angle, angle + FRAC_PI_2] };
+            let bare = BareCanvas::mean(prints.iter().flat_map(|print| headings.iter().map(|&heading| print.bare_canvas(spacing, heading))));
+            let mixing = paint_mixing(share("brushmixcolor"), density, share("brushmixcolorextension"), spacing, bare);
             settings.extend(mixing.map(|(key, value)| (key.into(), value)));
             settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
             if density == 0.0 {

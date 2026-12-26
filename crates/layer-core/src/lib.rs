@@ -1537,6 +1537,10 @@ impl BrushWetMix {
             || self.driven
     }
 
+    pub fn stamps_at_once(spacing: f32) -> usize {
+        if spacing >= 0.08 { 1 } else { 3 }
+    }
+
     pub fn substeps(spacing: f32) -> usize {
         if spacing > 0.06 && spacing <= 0.35 { (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize } else { 1 }
     }
