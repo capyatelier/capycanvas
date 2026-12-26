@@ -17,6 +17,9 @@ class FakeASC:
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, body))
+        resource = path.removeprefix(testflight.API_BASE + "/")
+        if resource.count("/") >= 2 and "?" in resource and "filter" in resource.split("?", 1)[1]:
+            raise AssertionError(f"App Store Connect refuses filters on related resources: {method} {path}")
         if not self.responses:
             raise AssertionError(f"Unexpected ASC call: {method} {path}")
         expected_method, prefix, reply = self.responses.pop(0)
@@ -107,7 +110,7 @@ class TestFlightDistributeTests(unittest.TestCase):
             ("GET", "apps?", {"data": [{"id": "app-1"}]}),
             ("GET", "builds?", {"data": [{"id": "b-1", "attributes": {"version": "10200001", "processingState": "PROCESSING"}}]}),
             ("GET", "builds?", {"data": [{"id": "b-1", "attributes": {"version": "10200001", "processingState": "VALID"}}]}),
-            ("GET", "builds/b-1/betaBuildLocalizations?", {"data": [{"id": "loc-1"}]}),
+            ("GET", "builds/b-1/betaBuildLocalizations?", {"data": [{"id": "loc-de", "attributes": {"locale": "de-DE"}}, {"id": "loc-1", "attributes": {"locale": "en-US"}}]}),
             ("PATCH", "betaBuildLocalizations/loc-1", {}),
             ("GET", "apps/app-1/betaGroups?", {
                 "data": [
@@ -142,7 +145,7 @@ class TestFlightDistributeTests(unittest.TestCase):
         client = FakeASC([
             ("GET", "apps?", {"data": [{"id": "app-1"}]}),
             ("GET", "builds?", {"data": [{"id": "b-2", "attributes": {"version": "10200002", "processingState": "VALID"}}]}),
-            ("GET", "builds/b-2/betaBuildLocalizations?", {"data": []}),
+            ("GET", "builds/b-2/betaBuildLocalizations?", {"data": [{"id": "loc-de", "attributes": {"locale": "de-DE"}}]}),
             ("POST", "betaBuildLocalizations", {}),
             ("GET", "apps/app-1/betaGroups?", {
                 "data": [{"id": "g-auto", "attributes": {"name": "Internal", "isInternalGroup": True, "hasAccessToAllBuilds": True}}],

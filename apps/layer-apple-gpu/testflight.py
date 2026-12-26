@@ -167,8 +167,8 @@ def wait_for_build(client, app_id: str, short_version: str, version_build: str, 
 
 
 def set_whats_new(client, build_id: str, notes: str) -> None:
-    query = urllib.parse.urlencode({"filter[locale]": "en-US"})
-    existing = client.request("GET", f"builds/{build_id}/betaBuildLocalizations?{query}").get("data", [])
+    localizations = client.request("GET", f"builds/{build_id}/betaBuildLocalizations?limit=50").get("data", [])
+    existing = [item for item in localizations if item.get("attributes", {}).get("locale") == "en-US"]
     if existing:
         loc_id = existing[0]["id"]
         client.request("PATCH", f"betaBuildLocalizations/{loc_id}", {
