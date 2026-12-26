@@ -586,6 +586,23 @@ fn metal_hardware_plain_passes_coalesce_into_one_native_cb_before_submit() {
 }
 
 #[test]
+fn native_encoders_that_only_a_burst_needed_are_destroyed_by_later_submissions() {
+    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
+    let submit = |count: usize| {
+        let buffers = (0..count).map(|_| dev.create_command_encoder(&None).unwrap().finish(&wgt::CommandBufferDescriptor { label: None }).0).collect::<Vec<_>>();
+        let index = q.submit(&buffers).unwrap();
+        dev.poll(wgt::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap();
+        dev.command_allocator.free()
+    };
+    let steady = submit(2);
+    let burst = submit(24);
+    assert!(burst >= 24, "the burst used {burst} native encoders");
+    assert_eq!(submit(2), burst, "one small submission already destroyed native encoders");
+    for _ in 0..64 { submit(2); }
+    assert!(submit(2) <= steady, "unused native encoders stay in the pool");
+}
+
+#[test]
 fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finished() {
     let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
     let cp = empty_compute_pipe(&dev);

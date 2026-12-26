@@ -524,6 +524,16 @@ upstream `wgpu-core` defers native encoder creation. Checked by
 in the command above, which counts checkouts for 256 and 2,048 retained
 encoders on the noop device.
 
+`wgpu-idle-command-encoders.patch` destroys a native encoder that stays in the
+device's free pool while 64 others are returned to it, at most one for each
+returned encoder. Upstream keeps every encoder that was ever needed at once, and
+Direct3D 12 command allocators never shrink: on Intel UHD 620 each one keeps
+25–33 MB, so a short burst left more than 1 GB in use. Encoders that later
+submissions reuse stay in the pool. Remove this patch when upstream bounds the
+pool. Checked by
+`native_encoders_that_only_a_burst_needed_are_destroyed_by_later_submissions`
+in the command above.
+
 The Vulkan HAL adds `SharedDemandRefresh`, advertised only by Android surfaces
 with shared-image color-attachment and copy-destination support and present
 fences. It acquires one image once, retains `SHARED_PRESENT_KHR` layout, retires

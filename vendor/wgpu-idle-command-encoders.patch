@@ -1,0 +1,118 @@
+diff --git a/wgpu-core/src/command/allocator.rs b/wgpu-core/src/command/allocator.rs
+index 6d54c8b0fc..6f9cf9847e 100644
+--- a/wgpu-core/src/command/allocator.rs
++++ b/wgpu-core/src/command/allocator.rs
+@@ -2,6 +2,19 @@ use alloc::{boxed::Box, vec::Vec};
+ 
+ use crate::lock::{rank, Mutex};
+ 
++const UNUSED_RELEASES: usize = 64;
++
++struct FreeEncoder {
++    encoder: Box<dyn hal::DynCommandEncoder>,
++    released: usize,
++}
++
++#[derive(Default)]
++struct FreeEncoders {
++    stack: Vec<FreeEncoder>,
++    releases: usize,
++}
++
+ /// A pool of free [`wgpu_hal::CommandEncoder`]s, owned by a `Device`.
+ ///
+ /// Each encoder in this list is in the "closed" state.
+@@ -13,21 +26,17 @@ use crate::lock::{rank, Mutex};
+ /// [ce]: hal::CommandEncoder
+ /// [cb]: hal::Api::CommandBuffer
+ pub(crate) struct CommandAllocator {
+-    free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
++    free_encoders: Mutex<FreeEncoders>,
+     #[cfg(test)]
+     acquired: core::sync::atomic::AtomicUsize,
+-    #[cfg(test)]
+-    released: core::sync::atomic::AtomicUsize,
+ }
+ 
+ impl CommandAllocator {
+     pub(crate) fn new() -> Self {
+         Self {
+-            free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
++            free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Default::default()),
+             #[cfg(test)]
+             acquired: Default::default(),
+-            #[cfg(test)]
+-            released: Default::default(),
+         }
+     }
+ 
+@@ -35,7 +44,12 @@ impl CommandAllocator {
+     pub(crate) fn acquisitions_and_leases(&self) -> [usize; 2] {
+         use core::sync::atomic::Ordering::Acquire;
+         let acquired = self.acquired.load(Acquire);
+-        [acquired, acquired - self.released.load(Acquire)]
++        [acquired, acquired - self.free_encoders.lock().releases]
++    }
++
++    #[cfg(test)]
++    pub(crate) fn free(&self) -> usize {
++        self.free_encoders.lock().stack.len()
+     }
+ 
+     /// Return a fresh [`wgpu_hal::CommandEncoder`] in the "closed" state.
+@@ -52,8 +66,8 @@ impl CommandAllocator {
+         #[cfg(test)]
+         self.acquired.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+         let mut free_encoders = self.free_encoders.lock();
+-        match free_encoders.pop() {
+-            Some(encoder) => Ok(encoder),
++        match free_encoders.stack.pop() {
++            Some(free) => Ok(free.encoder),
+             None => unsafe {
+                 let hal_desc = hal::CommandEncoderDescriptor { label: None, queue };
+                 device.create_command_encoder(&hal_desc)
+@@ -63,9 +77,13 @@ impl CommandAllocator {
+ 
+     /// Add `encoder` back to the free pool.
+     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
+-        #[cfg(test)]
+-        self.released.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+         let mut free_encoders = self.free_encoders.lock();
+-        free_encoders.push(encoder);
++        free_encoders.releases += 1;
++        let released = free_encoders.releases;
++        free_encoders.stack.push(FreeEncoder { encoder, released });
++        let unused = (released - free_encoders.stack[0].released >= UNUSED_RELEASES)
++            .then(|| free_encoders.stack.remove(0));
++        drop(free_encoders);
++        drop(unused);
+     }
+ }
+diff --git a/wgpu-core/src/command/plain_pass_tests.rs b/wgpu-core/src/command/plain_pass_tests.rs
+index f3d7ceaf47..5bc0f957b0 100644
+--- a/wgpu-core/src/command/plain_pass_tests.rs
++++ b/wgpu-core/src/command/plain_pass_tests.rs
+@@ -585,6 +585,23 @@ fn metal_hardware_plain_passes_coalesce_into_one_native_cb_before_submit() {
+     ]) >= 3);
+ }
+ 
++#[test]
++fn native_encoders_that_only_a_burst_needed_are_destroyed_by_later_submissions() {
++    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
++    let submit = |count: usize| {
++        let buffers = (0..count).map(|_| dev.create_command_encoder(&None).unwrap().finish(&wgt::CommandBufferDescriptor { label: None }).0).collect::<Vec<_>>();
++        let index = q.submit(&buffers).unwrap();
++        dev.poll(wgt::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap();
++        dev.command_allocator.free()
++    };
++    let steady = submit(2);
++    let burst = submit(24);
++    assert!(burst >= 24, "the burst used {burst} native encoders");
++    assert_eq!(submit(2), burst, "one small submission already destroyed native encoders");
++    for _ in 0..64 { submit(2); }
++    assert!(submit(2) <= steady, "unused native encoders stay in the pool");
++}
++
+ #[test]
+ fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finished() {
+     let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
