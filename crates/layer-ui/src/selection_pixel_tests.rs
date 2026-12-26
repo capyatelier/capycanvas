@@ -429,26 +429,35 @@ mod selection_pixel_checks {
         assert_ne!(pixels(&s), untouched, "with no guide selected, Delete clears the selected pixels");
         invoke(&mut s, CommandId::Undo);
 
-        invoke(&mut s, CommandId::Ruler);
-        send(&mut s, PenPhase::Down, [600., 600.]);
-        send(&mut s, PenPhase::Up, [800., 700.]);
-        invoke(&mut s, CommandId::Move);
-        assert!(s.command(CommandId::DeleteRuler).enabled);
-        press(&mut s, "BackSpace", false);
-        assert!(s.engine.document().rulers().next().is_none(), "Move also deletes the selected guide");
-        assert_eq!(pixels(&s), untouched);
+        for key_name in ["Delete", "BackSpace"] {
+            invoke(&mut s, CommandId::Ruler);
+            send(&mut s, PenPhase::Down, [600., 600.]);
+            send(&mut s, PenPhase::Up, [800., 700.]);
+            invoke(&mut s, CommandId::Move);
+            assert!(s.command(CommandId::DeleteRuler).enabled);
+            press(&mut s, key_name, false);
+            assert!(s.engine.document().rulers().next().is_none(), "Move deletes the selected guide with {key_name}");
+            assert_eq!(pixels(&s), untouched);
+        }
 
         invoke(&mut s, CommandId::Ruler);
         send(&mut s, PenPhase::Down, [600., 600.]);
         send(&mut s, PenPhase::Up, [800., 700.]);
-        invoke(&mut s, CommandId::Brush);
-        assert!(s.command(CommandId::DeleteRuler).enabled, "the guide stays selected");
-        press(&mut s, "Delete", false);
-        assert_eq!(s.engine.document().rulers().count(), 1, "painting tools leave guides alone");
-        assert_ne!(pixels(&s), untouched, "Delete clears the selected pixels");
-        invoke(&mut s, CommandId::Undo);
-        submitted(&mut s);
-        assert_eq!(pixels(&s), untouched);
+        for tool in [
+            LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline },
+            LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline },
+            LayerCanvasTool::Paint,
+        ] {
+            s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+            assert!(!s.command(CommandId::DeleteRuler).enabled, "{tool:?} does not offer DeleteRuler");
+            assert!(s.command(CommandId::PauseRuler).enabled, "PauseRuler stays available in {tool:?}");
+            press(&mut s, "Delete", false);
+            assert_eq!(s.engine.document().rulers().count(), 1, "{tool:?} leaves guides alone");
+            assert_ne!(pixels(&s), untouched, "Delete clears the selected pixels in {tool:?}");
+            invoke(&mut s, CommandId::Undo);
+            submitted(&mut s);
+            assert_eq!(pixels(&s), untouched);
+        }
 
         assert!(!press(&mut s, "Delete", true).handled, "a focused text field keeps Delete");
         s.state.customization.header_editing = true;

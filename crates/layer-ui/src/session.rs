@@ -3414,7 +3414,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ShowRulers | CommandId::NewSymmetryRuler | CommandId::NewPerspectiveRuler => idle,
             CommandId::SnapRulers => idle && self.rulers.visible,
-            CommandId::DeleteRuler | CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
+            CommandId::DeleteRuler => idle && self.guide_bar_tool() && self.selected_ruler().is_some(),
+            CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
             CommandId::CenterRuler => idle && self.selected_ruler().is_some_and(|r| r.geometry.center().is_some()),
             CommandId::CompleteSelection => self.layer_interaction.tool == (LayerCanvasTool::Selection { kind: SelectionTool::Polygon }) && self.layer_interaction.path.len() >= 3,
             CommandId::CancelSelection => {

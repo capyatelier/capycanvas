@@ -316,7 +316,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 self.add_perspective(copy)?;
             }
             CommandId::DeleteRuler => {
-                let selected = self.selected_ruler().ok_or("Select a guide first")?;
+                let selected = self.selected_ruler().filter(|_| self.guide_bar_tool()).ok_or("Select a guide first")?;
                 self.edit_rulers(|rulers| rulers.retain(|r| r.id != selected.id))?;
                 self.rulers.selected = None;
                 self.rulers.edge_target = None;
