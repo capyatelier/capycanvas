@@ -1697,6 +1697,15 @@ pub struct ToolSettingsList<'a> {
     width: f32,
     gap: f32,
     metrics: &'a CapyMetrics,
+    title: Option<&'a str>,
+}
+
+fn choice_untitled(row: &ToolPanelRow, title: Option<&str>) -> bool {
+    matches!(
+        row,
+        ToolPanelRow::Option(ToolOption::Choice { label, segmented: false, columns: None, .. }, None)
+            if title == Some(label.as_ref())
+    )
 }
 
 impl<'a> ToolSettingsList<'a> {
@@ -1706,11 +1715,19 @@ impl<'a> ToolSettingsList<'a> {
     }
 
     pub fn new(rows: &'a [ToolPanelRow], width: f32, metrics: &'a CapyMetrics) -> Self {
-        Self { rows, width, gap: metrics.spacing.sm, metrics }
+        Self { rows, width, gap: metrics.spacing.sm, metrics, title: None }
+    }
+
+    pub fn with_title(rows: &'a [ToolPanelRow], width: f32, metrics: &'a CapyMetrics, title: &'a str) -> Self {
+        Self { rows, width, gap: metrics.spacing.sm, metrics, title: Some(title) }
     }
 
     fn row_extent(&self, row: &ToolPanelRow, top: f32) -> (f32, f32) {
-        let height = tool_row_height(row, self.width, self.metrics);
+        let height = if choice_untitled(row, self.title) {
+            self.metrics.control_height
+        } else {
+            tool_row_height(row, self.width, self.metrics)
+        };
         (height, top + height + self.gap)
     }
 
@@ -1770,7 +1787,13 @@ impl<'a> ToolSettingsList<'a> {
             let (height, next_top) = self.row_extent(row, top);
             if top + height >= scroll - OVERSCAN {
                 let rect = Rect::new(viewport.x, viewport.y + top, self.width, height);
-                place_tool_row(row, rect, self.metrics, |bounds, field| visit(i, bounds, field));
+                if let ToolPanelRow::Option(ToolOption::Choice { label, items, .. }, None) = row
+                    && choice_untitled(row, self.title)
+                {
+                    visit(i, rect, ToolField::Menu(label, ToolChoices::Items(items), 5, CapyMenuButton::ChoiceField));
+                } else {
+                    place_tool_row(row, rect, self.metrics, |bounds, field| visit(i, bounds, field));
+                }
             }
             top = next_top;
         }
@@ -1815,6 +1838,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
             ToolOption::Numeric(_) => number_h,
             ToolOption::Range { .. } => range_h,
             ToolOption::Action { .. } => btn_size,
+            ToolOption::Button { .. } => btn_size,
             ToolOption::Property { .. } | ToolOption::Levels { .. } => 0.,
         },
         R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * measure_row_h - gap,
@@ -1864,6 +1888,7 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                 };
                 field(r, control);
             }
+            ToolOption::Button { item, .. } => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Button, 3)),
             ToolOption::Checklist { label, items, .. } => {
                 let top = if label.is_empty() { rect.y } else {
                     field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(label, TextRole::Body));
@@ -1957,6 +1982,7 @@ pub fn place_tool_options<'a>(
                 }
             },
             ToolOption::Checklist { items, .. } => (if vertical { r } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Check { compact: true }, 4)),
+            ToolOption::Button { item, .. } => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Button, 3)),
             ToolOption::Gradient(control) => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Gradient(control)),
             ToolOption::Action { state, checkable } if vertical => {
                 let s = if *checkable && state.icon.is_none() { ToolControlStyle::Check { compact: true } } else { ToolControlStyle::Button };
@@ -2230,7 +2256,7 @@ fn tool_options_slot_sizes_for(
                 (items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH).max(tile_size),
             ],
             ToolOption::Choice { .. } | ToolOption::Gradient(_) if vertical => [rect.width.min(tbm::OPTION_DROPDOWN_WIDTH), tile_size],
-            ToolOption::Action { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
+            ToolOption::Action { .. } | ToolOption::Button { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
             ToolOption::Checklist { items, .. } => {
                 let extra = if vertical { 0.0 } else { clearance * 2.0 };
                 let w = items.iter().map(|i| measure_text_width_shared(&i.label, m.typography.label).ceil() + m.control_height + m.spacing.lg).sum::<f32>() + extra;
@@ -2254,6 +2280,7 @@ fn tool_options_slot_sizes_for(
                 let icon = layer_ui::tool_option_icon(id, opt);
                 let label = match opt {
                     ToolOption::Choice { label, .. } => label.as_ref(),
+                    ToolOption::Button { item, .. } => item.label.as_ref(),
                     ToolOption::Action { state, .. } => state.label.as_ref(),
                     _ => "",
                 };
@@ -3356,7 +3383,7 @@ mod tests {
                 items: vec![choice_item("In", true), choice_item("Out", false)],
             },
             ToolOption::Checklist {
-                id: "flags", label: "Flags".into(),
+                id: "flags", label: "Flags".into(), before: None,
                 items: vec![choice_item("Anti-alias", true)],
             },
             ToolOption::Gradient(Box::new(gradient)),
@@ -3417,5 +3444,59 @@ mod tests {
         let bar_ctrl = super::super::header::canvas_bar_control_rect(bar_slot, &theme);
         assert_eq!(bar_ctrl.x - bar_slot.x, 5.0);
         assert_eq!(bar_ctrl.y - bar_slot.y, 5.0);
+    }
+
+    #[test]
+    fn tool_option_button_and_unlabeled_popover_rows_collapse_caption_height() {
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let item = layer_ui::ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: "Fit grid to a square…".into(), icon: "",
+            selected: false, action: layer_ui::UiAction::Invoke { command: layer_ui::CommandId::CenterRuler },
+            tap_action: None, preview: None, changed: false,
+        };
+        let btn_row = ToolPanelRow::Option(
+            ToolOption::Button { id: "perspective-grid-square", before: None, item: item.clone() },
+            None,
+        );
+        assert_eq!(tool_row_height(&btn_row, 220., m), m.control_height);
+        let mut saw_button = false;
+        place_tool_row(&btn_row, Rect::new(0., 0., 220., m.control_height), m, |_, field| {
+            if matches!(field, ToolField::Buttons(ToolChoices::One(_), ToolControlStyle::Button, 3)) {
+                saw_button = true;
+            }
+        });
+        assert!(saw_button, "ToolOption::Button paints with ToolControlStyle::Button");
+
+        let grid_choice = ToolPanelRow::Option(
+            ToolOption::Choice {
+                id: "perspective-grid", label: "Grid".into(), segmented: false, labeled: false,
+                columns: None, beside: None, before: None, heading: None, reset: None, items: vec![item],
+            },
+            None,
+        );
+        let rows = [grid_choice];
+        let panel_list = ToolSettingsList::new(&rows, 220., m);
+        assert_eq!(panel_list.height(), m.typography.label.line_height + m.control_height);
+        let pop_list = ToolSettingsList::with_title(&rows, 220., m, "Grid");
+        assert_eq!(pop_list.height(), m.control_height);
+        let mut menu_label = None;
+        pop_list.fields(Rect::new(0., 0., 220., pop_list.height()), 0., |_, _, field| {
+            assert!(!matches!(field, ToolField::Text(..) | ToolField::Caption(..)), "matching pop-up choice emits no caption");
+            if let ToolField::Menu(label, _, 5, CapyMenuButton::ChoiceField) = field {
+                menu_label = Some(label.to_string());
+            }
+        });
+        assert_eq!(menu_label.as_deref(), Some("Grid"), "choice keeps its name for screen readers");
+
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let slider = [ToolPanelRow::Number(layer_ui::ToolPanelNumber {
+            setting: layer_ui::TonalOptions::default().softness_control(&loc),
+            entry: ToolPanelEntry::Slider,
+            reset: None,
+        })];
+        let slider_label = match &slider[0] { ToolPanelRow::Number(n) => n.setting.label.clone(), _ => unreachable!() };
+        let slider_pop = ToolSettingsList::with_title(&slider, 220., m, &slider_label);
+        assert_eq!(slider_pop.height(), m.slider_row_height(), "single slider pop-ups keep their normal layout");
     }
 }

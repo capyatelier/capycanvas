@@ -506,7 +506,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(ToolSetItem { label: layer.name.clone(), icon: "reference", enabled: true, disabled_reason: None, tooltip: None,
                 action: UiAction::Layer { action: LayerAction::Reference { id: occurrence_token(*id) } }, tap_action: None, selected: layer.reference, preview: None, changed: false })
         }).collect();
-        controls.push(ToolOption::Checklist { id: "reference-layers", label: self.localization().text(MessageId::COMMAND_SELECTION_REFERENCE), items });
+        controls.push(ToolOption::Checklist { id: "reference-layers", label: self.localization().text(MessageId::COMMAND_SELECTION_REFERENCE), before: None, items });
         controls
     }
     pub(super) fn lines_from(&self, source: RegionSource) -> RegionSource {

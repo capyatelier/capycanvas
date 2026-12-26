@@ -13,6 +13,8 @@ const ISO_COS30: f32 = 0.866_025_4;
 const FULL_FRAME_DIAGONAL_MM: f64 = 43.27;
 pub const PERSPECTIVE_LENS_MIN_MM: f32 = 10.;
 pub const PERSPECTIVE_LENS_MAX_MM: f32 = 500.;
+const GRID_MIN_SCREEN_PX: f64 = 4.;
+const GRID_MAX_LINES_PER_AXIS: i64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +36,9 @@ pub enum PerspectivePreset { OnePoint, TwoPoint, ThreePoint, Isometric }
 pub enum PerspectiveFace { Floor, Left, Right }
 impl PerspectiveFace {
     pub const ALL: [Self; 3] = [Self::Floor, Self::Left, Self::Right];
+    pub fn index(self) -> usize {
+        match self { Self::Floor => 0, Self::Left => 1, Self::Right => 2 }
+    }
     pub fn slots(self) -> [usize; 2] {
         match self { Self::Floor => [0, 1], Self::Left => [0, 2], Self::Right => [1, 2] }
     }
@@ -41,6 +46,18 @@ impl PerspectiveFace {
         match (a.min(b), a.max(b)) { (0, 1) => Some(Self::Floor), (0, 2) => Some(Self::Left), (1, 2) => Some(Self::Right), _ => None }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerspectiveGrid {
+    pub face: PerspectiveFace,
+    pub corner: Point,
+    pub size: f32,
+    #[serde(default)]
+    pub snap: bool,
+}
+
+fn default_squares() -> [f32; 3] { Perspective::DEFAULT_SQUARES }
+fn is_default_squares(s: &[f32; 3]) -> bool { *s == Perspective::DEFAULT_SQUARES }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerspectiveCamera {
@@ -99,6 +116,10 @@ pub struct Perspective {
     pub eye: Option<f32>,
     #[serde(default)]
     pub off: PerspectiveOff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<PerspectiveGrid>,
+    #[serde(default = "default_squares", skip_serializing_if = "is_default_squares")]
+    pub squares: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,6 +152,7 @@ pub struct RulerConstraint {
     pub origin: Point,
     pub direction: Option<Point>,
     choices: [Point; 3],
+    choice_origins: [Point; 3],
     choice_count: u8,
     on_point: bool,
 }
@@ -222,7 +244,69 @@ fn matched_sides(t0: PerspectiveTarget, t1: PerspectiveTarget, page: Point) -> O
     }
 }
 
+struct GridFrame {
+    map: crate::Projective,
+    inv: [f64; 9],
+    size: f64,
+    min_doc: f64,
+}
+impl GridFrame {
+    fn new(map: crate::Projective, size: f64, doc_per_px: f64) -> Option<Self> {
+        let inv = crate::Projective::invert(map.wide())?;
+        if !(size > 0. && size.is_finite() && doc_per_px > 0. && doc_per_px.is_finite()) { return None; }
+        Some(Self { map, inv, size, min_doc: GRID_MIN_SCREEN_PX * doc_per_px })
+    }
+    fn t_at(&self, [x, y]: [f64; 2]) -> f64 { self.inv[6] * x + self.inv[7] * y + self.inv[8] }
+    fn to_flat(&self, [x, y]: [f64; 2], sign: f64) -> Option<[f64; 2]> {
+        let t = self.t_at([x, y]);
+        (t * sign >= crate::projective::MIN_WEIGHT_RATIO).then(|| [
+            (self.inv[0] * x + self.inv[1] * y + self.inv[2]) / t,
+            (self.inv[3] * x + self.inv[4] * y + self.inv[5]) / t,
+        ])
+    }
+    fn line_t_min(&self, axis: usize, coord: f64) -> f64 {
+        let row = axis * 3;
+        let gx = self.inv[row] - coord * self.inv[6];
+        let gy = self.inv[row + 1] - coord * self.inv[7];
+        crate::projective::MIN_WEIGHT_RATIO.max(self.min_doc * gx.hypot(gy) / self.size)
+    }
+    fn line_drawn_at(&self, axis: usize, k: f64, pt: [f64; 2], sign: f64) -> bool {
+        self.t_at(pt) * sign >= self.line_t_min(axis, k * self.size) - 1e-9
+    }
+    fn count_t_min(&self, axis: usize, bounds: Rect) -> f64 {
+        let row = axis * 3;
+        let (a0, a1, a2) = (self.inv[row], self.inv[row + 1], self.inv[row + 2]);
+        let (t0, t1, t2) = (self.inv[6], self.inv[7], self.inv[8]);
+        let gt = t0.hypot(t1);
+        let floor = crate::projective::MIN_WEIGHT_RATIO;
+        if gt <= 1e-12 {
+            return floor.max(self.min_doc * a0.hypot(a1) / self.size);
+        }
+        let cross = a0 * t1 - a1 * t0;
+        let (wx0, wy0) = (t2 * a0 - a2 * t0, t2 * a1 - a2 * t1);
+        let w_min = if cross.abs() <= 1e-12 {
+            wx0.hypot(wy0)
+        } else {
+            let x_vp = (wy0 / cross).clamp(f64::from(bounds.min.x), f64::from(bounds.max.x));
+            let y_vp = (-wx0 / cross).clamp(f64::from(bounds.min.y), f64::from(bounds.max.y));
+            (cross * y_vp + wx0).hypot(-cross * x_vp + wy0)
+        };
+        floor
+            .max(self.min_doc * (cross.abs() / gt) / self.size)
+            .max((self.min_doc * w_min / self.size).sqrt())
+    }
+}
+
+fn grid_corner_scale(map: crate::Projective) -> f64 {
+    let m = map.wide();
+    let (g, h) = (m[6], m[7]);
+    let l0 = (m[0] - m[2] * g).hypot(m[3] - m[5] * g);
+    let l1 = (m[1] - m[2] * h).hypot(m[4] - m[5] * h);
+    l0.max(l1)
+}
+
 impl Perspective {
+    pub const DEFAULT_SQUARES: [f32; 3] = [1.; 3];
     pub fn origin(self) -> Point { self.place.map(Point::default()) }
     pub fn horizon_axis(self) -> Option<Point> { unit(linear(self.place, Point { x: 1., y: 0. })) }
     pub fn angle(self) -> f32 { self.place.0[1].atan2(self.place.0[0]) }
@@ -465,7 +549,8 @@ impl Perspective {
                 let PerspectivePoints::Three { left, right, .. } = base.points else { return None };
                 let inv = base.place.inverse()?;
                 let upright = match target { PerspectiveTarget::Point(pt) => Some(inv.map(pt)), PerspectiveTarget::Parallel(_) => None };
-                (Self { points: PerspectivePoints::Three { left, right, upright }, ..base }, [Some(2), None, None])
+                let next = Self { points: PerspectivePoints::Three { left, right, upright }, grid: None, ..base }.carry_grid(base, page);
+                (next, [Some(2), None, None])
             } else {
                 if slot >= 2 || !matches!(base.points, PerspectivePoints::Two { .. } | PerspectivePoints::Three { .. }) { return None; }
                 let MatchedSides { place, left, right, slots: [landed, _] } = matched_sides(target, base.targets()[1 - slot], page)?;
@@ -476,13 +561,19 @@ impl Perspective {
                     _ => PerspectivePoints::Three { left, right, upright: up },
                 };
                 let eye = points.needs_eye().then(|| base.camera_d().or(base.eye).unwrap_or_else(|| Self::default_eye(base.place, page.x)));
-                let mut off = base.off;
+                let (mut off, mut squares) = (base.off, base.squares);
                 if landed != slot {
                     let (a, b) = (off.contains(0), off.contains(1));
                     off.set(0, b);
                     off.set(1, a);
+                    squares.swap(1, 2);
                 }
-                (Self { place, points, eye, off }, [Some(landed), None, None])
+                let mut next = Self { place, points, eye, off, grid: None, squares };
+                if let Some(g) = base.grid {
+                    let face = if landed != slot { match g.face { PerspectiveFace::Left => PerspectiveFace::Right, PerspectiveFace::Right => PerspectiveFace::Left, f => f } } else { g.face };
+                    next = next.carry_grid_as(base, face, page);
+                }
+                (next, [Some(landed), None, None])
             }
         } else {
             let t0 = *pairs.first()?;
@@ -491,7 +582,7 @@ impl Perspective {
                     let PerspectiveTarget::Point(p0) = t0 else { return None };
                     let place = horizon_place(p0, Point { x: 1., y: 0. }, page);
                     let depth = place.inverse()?.map(p0).x;
-                    (Self { place, points: PerspectivePoints::One { depth }, eye: Some(Self::default_eye(place, page.x)), off: PerspectiveOff::EMPTY }, [Some(0), None, None])
+                    (Self { place, points: PerspectivePoints::One { depth }, eye: Some(Self::default_eye(place, page.x)), off: PerspectiveOff::EMPTY, grid: None, squares: Self::DEFAULT_SQUARES }, [Some(0), None, None])
                 }
                 Some(t1) => {
                     let MatchedSides { place, left, right, slots: [s0, s1] } = matched_sides(t0, t1, page)?;
@@ -501,7 +592,7 @@ impl Perspective {
                         _ => PerspectivePoints::Two { left, right },
                     };
                     let eye = points.needs_eye().then(|| Self::default_eye(place, page.x));
-                    (Self { place, points, eye, off: PerspectiveOff::EMPTY }, [Some(s0), Some(s1), t2.map(|_| 2)])
+                    (Self { place, points, eye, off: PerspectiveOff::EMPTY, grid: None, squares: Self::DEFAULT_SQUARES }, [Some(s0), Some(s1), t2.map(|_| 2)])
                 }
             }
         };
@@ -515,21 +606,66 @@ impl Perspective {
     pub fn has_face(self) -> bool {
         PerspectiveFace::ALL.into_iter().any(|face| self.face_enabled(face))
     }
-    pub fn constraint(self, point: Point) -> Option<RulerConstraint> {
-        let (mut choices, mut choice_count, mut on_point) = ([Point::default(); 3], 0usize, false);
+    pub fn constraint(self, point: Point, grid: Option<(f32, f32)>) -> Option<RulerConstraint> {
+        let grid = grid.and_then(|(w, u)| Some((self.grid.filter(|g| g.snap)?.face, self.grid_frame(w, u)?)));
+        let (mut choices, mut choice_origins, mut choice_count, mut on_point) = ([Point::default(); 3], [point; 3], 0usize, false);
         for (slot, target) in self.targets().into_iter().enumerate() {
             if self.off.contains(slot) { continue; }
-            match Self::target_direction(target, point) {
-                Some(d) => if !choices[..choice_count].iter().any(|&c| cross(c, d).abs() < 1e-3) { choices[choice_count] = d; choice_count += 1; },
+            let snapped = grid.as_ref().and_then(|(face, frame)| {
+                let const_axis = 1 - face.slots().iter().position(|&s| s == slot)?;
+                let fl = frame.to_flat([f64::from(point.x), f64::from(point.y)], 1.)?;
+                let base = (fl[const_axis] / frame.size).floor();
+                [base, base + 1.].into_iter().filter_map(|k| {
+                    let mut pt = fl;
+                    pt[const_axis] = k * frame.size;
+                    let xy = frame.map.map_f64(pt)?;
+                    if !frame.line_drawn_at(const_axis, k, xy, 1.) { return None; }
+                    let at = Point { x: xy[0] as f32, y: xy[1] as f32 };
+                    let d = Self::target_direction(target, at)?;
+                    Some((cross(sub(point, at), d).abs(), at, d))
+                }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at, d)| (at, d))
+            });
+            match snapped.or_else(|| Self::target_direction(target, point).map(|d| (point, d))) {
+                Some((at, d)) => if !choices[..choice_count].iter().any(|&c| cross(c, d).abs() < 1e-3) {
+                    (choices[choice_count], choice_origins[choice_count]) = (d, at);
+                    choice_count += 1;
+                },
                 None => on_point = true,
             }
         }
         if choice_count == 0 && !on_point { return None; }
-        let direction = (choice_count == 1 && !on_point).then_some(choices[0]);
-        Some(RulerConstraint { origin: point, direction, choices, choice_count: choice_count as u8, on_point })
+        let direction = (choice_count == 1 && !on_point && choice_origins[0].distance(point) <= 1e-3).then_some(choices[0]);
+        Some(RulerConstraint { origin: point, direction, choices, choice_origins, choice_count: choice_count as u8, on_point })
     }
-    pub fn face(self, face: PerspectiveFace, start: Point, page_width: f32) -> Option<crate::Projective> {
-        if !self.face_enabled(face) { return None; }
+    pub fn snap_grid_crossing(self, point: Point, page_width: f32, doc_per_px: f32) -> Option<Point> {
+        let frame = self.grid.filter(|g| g.snap).and_then(|_| self.grid_frame(page_width, doc_per_px))?;
+        let [u, v] = frame.to_flat([f64::from(point.x), f64::from(point.y)], 1.)?;
+        let (u0, v0) = ((u / frame.size).floor(), (v / frame.size).floor());
+        [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].into_iter().filter_map(|(du, dv)| {
+            let (ku, kv) = (u0 + du, v0 + dv);
+            let xy = frame.map.map_f64([ku * frame.size, kv * frame.size])?;
+            (frame.line_drawn_at(0, ku, xy, 1.) && frame.line_drawn_at(1, kv, xy, 1.))
+                .then_some(Point { x: xy[0] as f32, y: xy[1] as f32 })
+        }).min_by(|a, b| a.distance(point).total_cmp(&b.distance(point)))
+    }
+    pub fn snap_grid_along(self, origin: Point, dir: Point, raw: Point, page_width: f32, doc_per_px: f32) -> Option<Point> {
+        let (g, frame) = (self.grid.filter(|g| g.snap)?, self.grid_frame(page_width, doc_per_px)?);
+        let targets = self.targets();
+        let axis = (0..2).find(|&ax| Self::target_direction(targets[g.face.slots()[ax]], origin).is_some_and(|d| cross(d, dir).abs() < 1e-2))?;
+        let proj = add(origin, dir, dot(sub(raw, origin), dir));
+        let flat = frame.to_flat([f64::from(proj.x), f64::from(proj.y)], 1.)?;
+        let other = 1 - axis;
+        let k_other = flat[other] / frame.size;
+        let base = (flat[axis] / frame.size).floor();
+        [base, base + 1.].into_iter().filter_map(|k| {
+            let mut pt = flat;
+            pt[axis] = k * frame.size;
+            let xy = frame.map.map_f64(pt)?;
+            (frame.line_drawn_at(axis, k, xy, 1.) && frame.line_drawn_at(other, k_other, xy, 1.))
+                .then_some(Point { x: xy[0] as f32, y: xy[1] as f32 })
+        }).min_by(|a, b| a.distance(proj).total_cmp(&b.distance(proj)))
+    }
+    fn face_map_with_ratio(self, face: PerspectiveFace, start: Point, page_width: f32, ratio: f64) -> Option<crate::Projective> {
         let inv = self.place.inverse()?;
         let targets = self.targets();
         let [s0, s1] = face.slots();
@@ -563,11 +699,208 @@ impl Perspective {
         let apply = |[x, y, w]: [f64; 3]| [a * x + c * y + tx * w, b * x + dd * y + ty * w, w];
         let proj = crate::Projective::from_cols([
             apply(guide_col(s0)),
-            apply(guide_col(s1)),
+            apply(guide_col(s1).map(|v| v * ratio)),
             apply([f64::from(sg.x), f64::from(sg.y), 1.]),
         ])?;
         proj.inverse()?;
         Some(proj)
+    }
+    fn face_map(self, face: PerspectiveFace, start: Point, page_width: f32) -> Option<crate::Projective> {
+        self.face_map_with_ratio(face, start, page_width, f64::from(self.squares[face.index()]))
+    }
+    pub fn face(self, face: PerspectiveFace, start: Point, page_width: f32) -> Option<crate::Projective> {
+        self.face_enabled(face).then(|| self.face_map(face, start, page_width)).flatten()
+    }
+    pub fn has_square_mark(self, face: PerspectiveFace) -> bool {
+        (self.squares[face.index()] - 1.).abs() > 1e-4
+    }
+    pub fn grid_corner(self) -> Option<Point> {
+        self.grid.map(|g| self.place.map(g.corner))
+    }
+    pub fn grid_map(self, page_width: f32) -> Option<crate::Projective> {
+        let g = self.grid?;
+        self.face_map(g.face, self.place.map(g.corner), page_width)
+    }
+    fn grid_frame(self, page_width: f32, doc_per_px: f32) -> Option<GridFrame> {
+        let g = self.grid?;
+        GridFrame::new(self.grid_map(page_width)?, f64::from(g.size), f64::from(doc_per_px.max(1e-4)))
+    }
+    pub fn grid_size_px(self, page_width: f32) -> Option<f32> {
+        let g = self.grid?;
+        let scale = grid_corner_scale(self.grid_map(page_width)?);
+        let px = f64::from(g.size) * scale;
+        (px.is_finite() && px > 0.).then_some(px as f32)
+    }
+    pub fn with_grid_size_px(mut self, px: f32, page_width: f32) -> Self {
+        if !(px.is_finite() && px > 0.) { return self; }
+        let Some(map) = self.grid_map(page_width) else { return self };
+        let scale = grid_corner_scale(map);
+        if let Some(g) = &mut self.grid && scale > 1e-6 {
+            let next = (f64::from(px) / scale) as f32;
+            if next.is_finite() && next > 0. { g.size = next; }
+        }
+        self
+    }
+    fn place_grid(mut self, face: PerspectiveFace, preferred: Option<Point>, px: Option<f32>, snap: bool, page: Point) -> Self {
+        let Some(inv) = self.place.inverse() else { return self };
+        let floor = face == PerspectiveFace::Floor && !self.is_isometric();
+        let start = if floor { Point { x: page.x * 0.5, y: page.y * 0.875 } } else { Point { x: page.x * 0.25, y: page.y * 0.75 } };
+        let candidates = [
+            preferred,
+            Some(start),
+            Some(Point { x: page.x * 0.5, y: page.y * 0.875 }),
+            Some(Point { x: page.x * 0.25, y: page.y * 0.75 }),
+            Some(Point { x: page.x * 0.75, y: page.y * 0.75 }),
+            Some(Point { x: page.x * 0.5, y: page.y * 0.25 }),
+            Some(Point { x: page.x * 0.5, y: page.y * 0.5 }),
+        ];
+        let Some((corner_doc, map)) = candidates.into_iter().flatten().find_map(|pt| {
+            self.face_map(face, pt, page.x).map(|map| (pt, map))
+        }) else { return self };
+        let px = px.unwrap_or_else(|| (page.x.min(page.y) / if floor { 6. } else { 12. }).round().max(1.));
+        let scale = grid_corner_scale(map);
+        let size = (f64::from(px) / scale) as f32;
+        if scale > 1e-6 && size.is_finite() && size > 0. {
+            self.grid = Some(PerspectiveGrid { face, corner: inv.map(corner_doc), size, snap });
+        }
+        self
+    }
+    pub fn with_grid_face(mut self, face: Option<PerspectiveFace>, page: Point) -> Self {
+        let Some(face) = face else { self.grid = None; return self; };
+        if self.grid.is_some_and(|g| g.face == face) { return self; }
+        let (corner, px, snap) = (self.grid.map(|g| self.place.map(g.corner)), self.grid_size_px(page.x), self.grid.is_some_and(|g| g.snap));
+        self.place_grid(face, corner, px, snap, page)
+    }
+    pub fn carry_grid(self, from: Self, page: Point) -> Self {
+        match from.grid {
+            Some(g) => self.carry_grid_as(from, g.face, page),
+            None => self,
+        }
+    }
+    fn carry_grid_as(mut self, from: Self, face: PerspectiveFace, page: Point) -> Self {
+        let Some(g) = from.grid else { return self };
+        self.grid = None;
+        self.place_grid(face, Some(from.place.map(g.corner)), from.grid_size_px(page.x), g.snap, page)
+    }
+    pub fn move_grid_corner(mut self, target_doc: Point, page_width: f32, doc_per_px: f32) -> Self {
+        let (Some(mut g), Some(inv_place), Some(frame)) = (self.grid, self.place.inverse(), self.grid_frame(page_width, doc_per_px)) else { return self };
+        let (mut x, mut y) = (f64::from(target_doc.x), f64::from(target_doc.y));
+        let sign = if frame.t_at([x, y]) < 0. { -1. } else { 1. };
+        let both_drawn = |pt: [f64; 2]| {
+            frame.to_flat(pt, sign).is_some_and(|[u, v]| {
+                frame.line_drawn_at(0, u / frame.size, pt, sign) && frame.line_drawn_at(1, v / frame.size, pt, sign)
+            })
+        };
+        if !both_drawn([x, y]) {
+            let grad_sq = frame.inv[6] * frame.inv[6] + frame.inv[7] * frame.inv[7];
+            if grad_sq <= 1e-24 { return self; }
+            let (dx, dy) = (sign * frame.inv[6] / grad_sq, sign * frame.inv[7] / grad_sq);
+            let mut lo = (crate::projective::MIN_WEIGHT_RATIO - frame.t_at([x, y]) * sign).max(0.);
+            let mut hi = lo + 0.05;
+            while !both_drawn([x + dx * hi, y + dy * hi]) {
+                lo = hi;
+                hi *= 2.;
+                if hi > 1e6 { return self; }
+            }
+            for _ in 0..32 {
+                let mid = (lo + hi) * 0.5;
+                if both_drawn([x + dx * mid, y + dy * mid]) { hi = mid; } else { lo = mid; }
+            }
+            let step = hi + 1e-4;
+            x += dx * step;
+            y += dy * step;
+        }
+        let next_size = (frame.size * frame.t_at([x, y]).abs()) as f32;
+        let next_doc = Point { x: x as f32, y: y as f32 };
+        if !(next_size.is_finite() && next_size > 0. && (next_doc.x * next_doc.x + next_doc.y * next_doc.y).is_finite()) {
+            return self;
+        }
+        g.corner = inv_place.map(next_doc);
+        g.size = next_size;
+        let cand = Self { grid: Some(g), ..self };
+        if cand.grid_map(page_width).is_some() { self = cand; }
+        self
+    }
+    fn mark_square_fit(mut self, start: Point, end: Point, page_width: f32, doc_per_px: f32) -> Option<(Self, [Point; 4])> {
+        let (mut g, inv_place) = (self.grid?, self.place.inverse()?);
+        let m0 = self.face_map_with_ratio(g.face, start, page_width, 1.)?;
+        let (_, c1) = Self::fit_face_rect(m0, start, end, |e| (Point::default(), e))?;
+        let (au, av) = (f64::from(c1.x).abs(), f64::from(c1.y).abs());
+        if !(au > 1e-3 && av > 1e-3 && au.is_finite() && av.is_finite()) { return None; }
+        let (ratio, size) = ((av / au) as f32, au as f32);
+        if !(ratio.is_finite() && ratio > 0. && size.is_finite() && size > 0.) { return None; }
+        self.squares[g.face.index()] = ratio;
+        g.corner = inv_place.map(start);
+        g.size = size;
+        self.grid = Some(g);
+        self.validate().ok()?;
+        let frame = self.grid_frame(page_width, doc_per_px)?;
+        let (su, sv) = (if c1.x < 0. { -1. } else { 1. }, if c1.y < 0. { -1. } else { 1. });
+        let far = frame.map.map_f64([su * frame.size, sv * frame.size])?;
+        if !frame.line_drawn_at(0, su, far, 1.) || !frame.line_drawn_at(1, sv, far, 1.) {
+            return None;
+        }
+        let s = g.size;
+        let (su, sv) = (su as f32, sv as f32);
+        let corners = [Point::default(), Point { x: su * s, y: 0. }, Point { x: su * s, y: sv * s }, Point { x: 0., y: sv * s }];
+        let mut quad = [Point::default(); 4];
+        for (dst, pt) in quad.iter_mut().zip(corners) { *dst = frame.map.map(pt)?; }
+        Some((self, quad))
+    }
+    pub fn mark_square_quad(self, start: Point, end: Point, page_width: f32, doc_per_px: f32) -> Option<[Point; 4]> {
+        self.mark_square_fit(start, end, page_width, doc_per_px).map(|(_, quad)| quad)
+    }
+    pub fn mark_square(self, start: Point, end: Point, page_width: f32, doc_per_px: f32) -> Option<Self> {
+        self.mark_square_fit(start, end, page_width, doc_per_px).map(|(p, _)| p)
+    }
+    pub fn reset_square(mut self, face: PerspectiveFace) -> Self {
+        self.squares[face.index()] = 1.;
+        self
+    }
+    pub fn grid_lines(self, bounds: Rect, page_width: f32, doc_per_px: f32) -> Vec<(usize, [Point; 2])> {
+        let Some(frame) = self.grid_frame(page_width, doc_per_px) else { return Vec::new() };
+        let corners = bounds.corners().map(|p| [f64::from(p.x), f64::from(p.y)]);
+        let mut out = Vec::new();
+        for const_axis in 0..2 {
+            let t_count = (frame.count_t_min(const_axis, bounds) - 1e-9).max(crate::projective::MIN_WEIGHT_RATIO);
+            let poly = crate::projective::clip_convex(&corners, |pt| frame.t_at(pt) - t_count);
+            if poly.len() < 3 { continue; }
+            let flat: Vec<[f64; 2]> = poly.iter().filter_map(|&pt| frame.to_flat(pt, 1.)).collect();
+            if flat.len() < 3 { continue; }
+            let other = 1 - const_axis;
+            let (lo, hi) = flat.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[const_axis]), b.max(p[const_axis])));
+            let k_lo = (lo / frame.size).ceil() as i64;
+            let k_hi = (hi / frame.size).floor() as i64;
+            if k_lo > k_hi || k_hi.saturating_sub(k_lo) > GRID_MAX_LINES_PER_AXIS { continue; }
+            for k in k_lo..=k_hi {
+                let c = (k as f64) * frame.size;
+                let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in 0..flat.len() {
+                    let (p, q) = (flat[i], flat[(i + 1) % flat.len()]);
+                    let (dp, dq) = (p[const_axis] - c, q[const_axis] - c);
+                    if dp.abs() <= 1e-9 { a = a.min(p[other]); b = b.max(p[other]); }
+                    if (dp < 0. && dq > 0.) || (dp > 0. && dq < 0.) {
+                        let v = p[other] + (q[other] - p[other]) * (-dp / (dq - dp));
+                        a = a.min(v);
+                        b = b.max(v);
+                    }
+                }
+                if b - a <= 1e-6 { continue; }
+                let mk = |o| if const_axis == 0 { [c, o] } else { [o, c] };
+                let (Some(mut pa), Some(mut pb)) = (frame.map.map_f64(mk(a)), frame.map.map_f64(mk(b))) else { continue };
+                let min_t = frame.line_t_min(const_axis, c);
+                let (ta, tb) = (frame.t_at(pa) - min_t, frame.t_at(pb) - min_t);
+                if ta < -1e-9 && tb < -1e-9 { continue; }
+                if ta < -1e-9 || tb < -1e-9 {
+                    let frac = (-ta / (tb - ta)).clamp(0., 1.);
+                    let cut = [pa[0] + (pb[0] - pa[0]) * frac, pa[1] + (pb[1] - pa[1]) * frac];
+                    if ta < -1e-9 { pa = cut; } else { pb = cut; }
+                }
+                let (p0, p1) = (Point { x: pa[0] as f32, y: pa[1] as f32 }, Point { x: pb[0] as f32, y: pb[1] as f32 });
+                if p0.distance(p1) > 1e-3 { out.push((other, [p0, p1])); }
+            }
+        }
+        out
     }
     pub fn fit_face_rect(
         map: crate::Projective,
@@ -755,7 +1088,8 @@ impl Perspective {
             let (u, v) = (Point { x: cos, y: sin }, Point { x: -sin, y: cos });
             (u, v, dot(sub(g.origin(), mid), v))
         });
-        match kind {
+        let squares = Self::DEFAULT_SQUARES;
+        let mut next = match kind {
             PerspectivePreset::OnePoint => {
                 let place = was.map_or(Affine::translation(mid), |g| g.place);
                 let gw = w / scale_x(place);
@@ -768,7 +1102,7 @@ impl Perspective {
                     }
                 };
                 let eye = Some(was.and_then(|g| g.camera_d().or(g.eye)).unwrap_or_else(|| Self::default_eye(place, w)));
-                Self { place, points: PerspectivePoints::One { depth }, eye, off: PerspectiveOff::EMPTY }
+                Self { place, points: PerspectivePoints::One { depth }, eye, off: PerspectiveOff::EMPTY, grid: None, squares }
             }
             PerspectivePreset::TwoPoint => {
                 let place = was.map_or(Affine::translation(mid), |g| g.place);
@@ -787,7 +1121,7 @@ impl Perspective {
                     }
                     _ => (Some(-side), Some(side)),
                 };
-                Self { place, points: PerspectivePoints::Two { left, right }, eye: None, off: PerspectiveOff::EMPTY }
+                Self { place, points: PerspectivePoints::Two { left, right }, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares }
             }
             PerspectivePreset::ThreePoint => {
                 let (u, v, hy) = tilted(was);
@@ -800,14 +1134,18 @@ impl Perspective {
                     points: PerspectivePoints::Three { left: Some(-side), right: Some(side), upright: Some(Point { x: 0., y: -(f * f / lift + lift) }) },
                     eye: None,
                     off: PerspectiveOff::EMPTY,
+                    grid: None,
+                    squares,
                 }
             }
             PerspectivePreset::Isometric => {
                 let (u, v, hy) = tilted(was);
                 let origin = add(mid, v, hy);
-                Self { place: Affine([u.x, u.y, v.x, v.y, origin.x, origin.y]), points: PerspectivePoints::Isometric, eye: None, off: PerspectiveOff::EMPTY }
+                Self { place: Affine([u.x, u.y, v.x, v.y, origin.x, origin.y]), points: PerspectivePoints::Isometric, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares }
             }
-        }
+        };
+        if let Some(prev) = was { next = next.carry_grid(prev, page_size); }
+        next
     }
     fn limit_side(x: f32, other: Option<f32>, is_right: bool, gw: f32) -> Option<f32> {
         let (gap, lim) = (PERSPECTIVE_SIDE_GAP * gw, PERSPECTIVE_SIDE_LIMIT * gw);
@@ -911,6 +1249,12 @@ impl Perspective {
         if let Some(eye) = self.eye && (!(eye.is_finite() && eye > 0.) || !self.points.needs_eye()) {
             return Err(DocumentError::InvalidRuler("Invalid perspective eye distance"));
         }
+        if !self.squares.iter().all(|s| s.is_finite() && *s > 0.) {
+            return Err(DocumentError::InvalidRuler("Invalid perspective square ratio"));
+        }
+        if let Some(grid) = self.grid && (!finite_pt(grid.corner) || !(grid.size.is_finite() && grid.size > 0.)) {
+            return Err(DocumentError::InvalidRuler("Invalid perspective grid"));
+        }
         match self.points {
             PerspectivePoints::One { depth } if !depth.is_finite() => return Err(DocumentError::InvalidRuler("Invalid ruler coordinates")),
             PerspectivePoints::Two { left, right } | PerspectivePoints::Three { left, right, .. } => {
@@ -975,7 +1319,7 @@ impl RulerGeometry {
             RulerKind::Parallel => Self::Parallel { start, end },
             RulerKind::Radial => Self::Radial { center: start },
             RulerKind::Symmetry => Self::Symmetry { center: start, end, mode: SymmetryMode::Mirror, sections: 2 },
-            RulerKind::Perspective => Self::Perspective(Perspective { place: Affine::translation(start), points: PerspectivePoints::One { depth: 0. }, eye: None, off: PerspectiveOff::EMPTY }),
+            RulerKind::Perspective => Self::Perspective(Perspective { place: Affine::translation(start), points: PerspectivePoints::One { depth: 0. }, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: Perspective::DEFAULT_SQUARES }),
         }
     }
     pub fn with_handles(self, start: Point, end: Point) -> Self {
@@ -1046,10 +1390,13 @@ impl RulerGeometry {
 
 impl RulerConstraint {
     pub fn single(origin: Point, direction: Option<Point>) -> Self {
-        Self { origin, direction, choices: [Point::default(); 3], choice_count: 0, on_point: false }
+        Self { origin, direction, choices: [Point::default(); 3], choice_origins: [origin; 3], choice_count: 0, on_point: false }
     }
     pub fn is_perspective(self) -> bool { self.choice_count > 0 || self.on_point }
     pub fn has_choices(self) -> bool { self.choice_count > 1 || self.on_point }
+    pub fn has_grid_snap(self) -> bool {
+        (0..self.choice_count as usize).any(|i| self.choice_origins[i].distance(self.origin) > 1e-3)
+    }
     pub fn resolve(&mut self, point: Point) { self.resolve_at(point, 1.); }
     pub fn resolve_at(&mut self, point: Point, screen_per_doc: f32) {
         if self.direction.is_some() { return; }
@@ -1059,10 +1406,13 @@ impl RulerConstraint {
         }
         if point.distance(self.origin) * screen_per_doc <= PERSPECTIVE_CHOOSE_PX { return; }
         let Some(m) = unit(sub(point, self.origin)) else { return };
-        self.direction = nearest_direction(
+        if let Some((idx, d)) = nearest_direction(
             m,
-            self.choices[..self.choice_count as usize].iter().copied().map(|d| ((), Some(d))).chain(self.on_point.then_some(((), None))),
-        ).map(|(_, d)| d);
+            (0..self.choice_count as usize).map(|i| (Some(i), Some(self.choices[i]))).chain(self.on_point.then_some((None, None))),
+        ) {
+            if let Some(i) = idx { self.origin = self.choice_origins[i]; }
+            self.direction = Some(d);
+        }
     }
     pub fn project(self, point: Point) -> Point {
         let Some(d) = self.direction else { return if self.is_perspective() { self.origin } else { point }; };
@@ -1077,15 +1427,18 @@ impl RulerConstraint {
     pub fn clipped(self, bounds: Rect) -> Option<[Point; 2]> { clip_ray(self.origin, self.direction?, bounds) }
     pub fn clipped_lines(self, bounds: Rect) -> Vec<[Point; 2]> {
         if let Some(d) = self.direction { return clip_ray(self.origin, d, bounds).into_iter().collect(); }
-        self.choices[..self.choice_count as usize].iter().filter_map(|&d| clip_ray(self.origin, d, bounds)).collect()
+        (0..self.choice_count as usize).filter_map(|i| clip_ray(self.choice_origins[i], self.choices[i], bounds)).collect()
     }
 }
 
-pub fn choose_ruler<I, R>(rulers: I, point: Point, reach: f32) -> Option<RulerConstraint>
+pub fn choose_ruler<I: IntoIterator<Item = R>, R: std::borrow::Borrow<Ruler>>(
+    rulers: I,
+    point: Point,
+    reach: f32,
+    grid: Option<(f32, f32)>,
+) -> Option<RulerConstraint>
 where
-    I: IntoIterator<Item = R>,
     I::IntoIter: DoubleEndedIterator,
-    R: std::borrow::Borrow<Ruler>,
 {
     if !point.x.is_finite() || !point.y.is_finite() || !reach.is_finite() || reach < 0. { return None; }
     rulers.into_iter().rev().filter_map(|r| {
@@ -1101,7 +1454,7 @@ where
             RulerGeometry::Parallel { .. } => (reach + delta.x.hypot(delta.y), RulerConstraint::single(point, unit(sub(b?, a)))),
             RulerGeometry::Radial { .. } => (reach + delta.x.hypot(delta.y), RulerConstraint::single(a, unit(delta))),
             RulerGeometry::Symmetry { .. } => return None,
-            RulerGeometry::Perspective(guide) => (reach + point.distance(guide.origin()), guide.constraint(point)?),
+            RulerGeometry::Perspective(guide) => (reach + point.distance(guide.origin()), guide.constraint(point, grid)?),
         };
         Some((distance, constraint))
     }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, snap)| snap)
@@ -1205,16 +1558,16 @@ mod tests {
     #[test]
     fn constraints_are_local_stable_and_compose_with_affine_views() {
         let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
-        assert!(choose_ruler([line], p(30., 40.), 12.).is_none());
-        let snap = choose_ruler([line], p(30., 14.), 12.).unwrap();
+        assert!(choose_ruler([line], p(30., 40.), 12., None).is_none());
+        let snap = choose_ruler([line], p(30., 14.), 12., None).unwrap();
         near(snap.project(p(200., 60.)), p(200., 10.));
         let parallel = Ruler::new(identity(2), RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) });
-        let snap = choose_ruler([parallel, line], p(30., 40.), 12.).unwrap();
+        let snap = choose_ruler([parallel, line], p(30., 40.), 12., None).unwrap();
         near(snap.project(p(40., 40.)), p(35., 45.));
-        let snap = choose_ruler([parallel, line], p(30., 14.), 12.).unwrap();
+        let snap = choose_ruler([parallel, line], p(30., 14.), 12., None).unwrap();
         near(snap.project(p(40., 80.)), p(40., 10.));
         let radial = Ruler::new(identity(3), RulerGeometry::Radial { center: p(5., 5.) });
-        let mut snap = choose_ruler([radial], p(5., 5.), 12.).unwrap();
+        let mut snap = choose_ruler([radial], p(5., 5.), 12., None).unwrap();
         assert_eq!(snap.direction, None);
         snap.resolve(p(15., 15.));
         snap.resolve(p(0., 50.));
@@ -1231,8 +1584,8 @@ mod tests {
     fn a_symmetry_guide_never_steers_a_stroke() {
         let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
         let mirror = Ruler::new(identity(2), RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 0.)));
-        assert!(choose_ruler([mirror], p(50., 50.), 12.).is_none());
-        assert!(choose_ruler([line, mirror], p(50., 10.), 12.).is_some());
+        assert!(choose_ruler([mirror], p(50., 50.), 12., None).is_none());
+        assert!(choose_ruler([line, mirror], p(50., 10.), 12., None).is_some());
     }
     #[test]
     fn symmetry_guides_keep_their_sections_while_they_move_and_turn() {
@@ -1450,7 +1803,7 @@ mod tests {
         let g1 = Perspective::preset(PerspectivePreset::OnePoint, page, None);
         let r1 = Ruler::new(identity(1), RulerGeometry::Perspective(g1));
         let start = p(200., 400.);
-        let mut snap = choose_ruler([r1], start, 12.).unwrap();
+        let mut snap = choose_ruler([r1], start, 12., None).unwrap();
         assert!(snap.has_choices() && snap.direction.is_none());
         near(snap.project(p(204., 402.)), start);
         snap.resolve_at(p(205., 400.), 1.);
@@ -1458,32 +1811,32 @@ mod tests {
         snap.resolve_at(p(207., 400.), 1.);
         near(snap.direction.unwrap(), p(1., 0.));
 
-        let mut on_vp = choose_ruler([r1], p(400., 250.), 12.).unwrap();
+        let mut on_vp = choose_ruler([r1], p(400., 250.), 12., None).unwrap();
         assert!(on_vp.has_choices());
         on_vp.resolve_at(p(400., 260.), 1.);
         near(on_vp.direction.unwrap(), p(0., 1.));
-        let mut on_vp_diag = choose_ruler([r1], p(400., 250.), 12.).unwrap();
+        let mut on_vp_diag = choose_ruler([r1], p(400., 250.), 12., None).unwrap();
         on_vp_diag.resolve_at(p(410., 260.), 1.);
         near(on_vp_diag.direction.unwrap(), unit(p(1., 1.)).unwrap());
 
         let mut horizon_only = g1;
         horizon_only.off.set(2, true);
-        let snap = choose_ruler([Ruler::new(identity(2), RulerGeometry::Perspective(horizon_only))], p(200., 250.), 12.).unwrap();
+        let snap = choose_ruler([Ruler::new(identity(2), RulerGeometry::Perspective(horizon_only))], p(200., 250.), 12., None).unwrap();
         assert!(snap.is_perspective() && !snap.has_choices() && snap.direction.is_some(), "coinciding depth and across count as one");
 
         let mut single_dir = g1;
         single_dir.off.set(1, true);
         single_dir.off.set(2, true);
-        let single_snap = choose_ruler([Ruler::new(identity(5), RulerGeometry::Perspective(single_dir))], start, 12.).unwrap();
+        let single_snap = choose_ruler([Ruler::new(identity(5), RulerGeometry::Perspective(single_dir))], start, 12., None).unwrap();
         assert!(single_snap.is_perspective() && !single_snap.has_choices() && single_snap.direction.is_some());
         assert_eq!(single_snap.clipped_lines(Rect { min: p(0., 0.), max: page }).len(), 1);
 
         let mut all_off = g1;
         for slot in 0..3 { all_off.off.set(slot, true); }
-        assert!(choose_ruler([Ruler::new(identity(3), RulerGeometry::Perspective(all_off))], start, 12.).is_none());
+        assert!(choose_ruler([Ruler::new(identity(3), RulerGeometry::Perspective(all_off))], start, 12., None).is_none());
 
         let straight = Ruler::new(identity(4), RulerGeometry::Straight { start: p(0., 400.), end: p(800., 400.) });
-        let beat = choose_ruler([r1, straight], p(200., 403.), 12.).unwrap();
+        let beat = choose_ruler([r1, straight], p(200., 403.), 12., None).unwrap();
         assert!(!beat.is_perspective() && !beat.has_choices() && beat.direction == Some(p(1., 0.)));
 
         let bounds = Rect { min: p(0., 0.), max: page };
@@ -1597,6 +1950,8 @@ mod tests {
             points: PerspectivePoints::Three { left: Some(-5.), right: Some(5.), upright: Some(p(0., 6.25)) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let cam = g3.camera(10.).unwrap();
         assert!((cam.eye - 5.).abs() < 1e-5);
@@ -1608,6 +1963,8 @@ mod tests {
             points: PerspectivePoints::Three { left: Some(-3.), right: Some(13.), upright: Some(p(1., 12.)) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let cam_l = leaning.camera(10.).unwrap();
         let d_sq = 48.0f32;
@@ -1624,6 +1981,8 @@ mod tests {
             points: PerspectivePoints::Two { left: Some(100.), right: Some(500.) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         assert!(same_side.camera(800.).is_none());
         assert!(same_side.face(PerspectiveFace::Floor, p(0., 200.), 800.).is_some());
@@ -1633,6 +1992,8 @@ mod tests {
             points: PerspectivePoints::Three { left: Some(-500.), right: Some(500.), upright: Some(p(0., 300.)) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         assert!(too_close_up.camera(800.).is_none());
         assert!(too_close_up.face(PerspectiveFace::Left, p(100., 200.), 800.).is_some());
@@ -1649,6 +2010,8 @@ mod tests {
             points: PerspectivePoints::Two { left: Some(-400.), right: Some(900.) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let expected_d = (400.0f32 * 900.).sqrt();
         let deleted = g2.delete_point(0);
@@ -1667,6 +2030,8 @@ mod tests {
             points: PerspectivePoints::One { depth: 0. },
             eye: Some(1000.),
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let floor1 = g1.face(PerspectiveFace::Floor, p(400., 500.), 800.).unwrap();
         let [c0, c1, c2, c3] = [p(0., 0.), p(200., 0.), p(200., 200.), p(0., 200.)].map(|q| floor1.map(q).unwrap());
@@ -1682,6 +2047,8 @@ mod tests {
             points: PerspectivePoints::Two { left: Some(-1000.), right: Some(1000.) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let floor2 = g2.face(PerspectiveFace::Floor, p(400., 500.), 800.).unwrap();
         let [f0, f1, f2, f3] = [p(0., 0.), p(200., 0.), p(200., 200.), p(0., 200.)].map(|q| floor2.map(q).unwrap());
@@ -1719,6 +2086,8 @@ mod tests {
             points: PerspectivePoints::Two { left: Some(-900.), right: Some(1100.) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         let g3 = Perspective::preset(PerspectivePreset::ThreePoint, p(800., 600.), None);
         let iso = Perspective::preset(PerspectivePreset::Isometric, p(800., 600.), None);
@@ -1924,7 +2293,7 @@ mod tests {
             near(pb, Point { x: center_doc.x + (pa.x - center_doc.x) * ratio, y: center_doc.y + (pa.y - center_doc.y) * ratio });
         }
 
-        let bad_two = Perspective { place: Affine::translation(p(400., 300.)), points: PerspectivePoints::Two { left: Some(50.), right: Some(250.) }, eye: None, off: PerspectiveOff::EMPTY };
+        let bad_two = Perspective { place: Affine::translation(p(400., 300.)), points: PerspectivePoints::Two { left: Some(50.), right: Some(250.) }, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: Perspective::DEFAULT_SQUARES };
         assert!(bad_two.lens_mm(page).is_none());
         let fixed_two = bad_two.with_lens(50., page);
         assert!(fixed_two.validate().is_ok());
@@ -1935,6 +2304,8 @@ mod tests {
             points: PerspectivePoints::Three { left: Some(-600.), right: Some(1200.), upright: Some(p(0., 300.)) },
             eye: None,
             off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
         };
         assert!(bad_three.lens_mm(page).is_none());
         let fixed_three = bad_three.with_lens(35., page);
@@ -2061,5 +2432,294 @@ mod tests {
         near(ol, vp_l);
         near(or, p(1100., 180.));
         near(ou2, vp_u);
+    }
+    #[test]
+    fn perspective_grid_map_cutoff_corner_move_marked_square_and_line_budget() {
+        let page = p(800., 600.);
+        let bounds = Rect { min: Point::default(), max: page };
+        let g2 = Perspective::preset(PerspectivePreset::TwoPoint, page, None)
+            .with_grid_face(Some(PerspectiveFace::Floor), page)
+            .with_grid_size_px(64., page.x);
+        assert!((g2.grid_size_px(page.x).unwrap() - 64.).abs() < 1e-2);
+        let lines = g2.grid_lines(bounds, page.x, 1.);
+        assert!(!lines.is_empty());
+        assert!(lines.iter().any(|(a, _)| *a == 0) && lines.iter().any(|(a, _)| *a == 1));
+        let frame = g2.grid_frame(page.x, 1.).unwrap();
+        for &(axis, [a, b]) in &lines {
+            assert!(a.y > 300. && b.y > 300., "floor grid stops before the horizon");
+            let const_axis = 1 - axis;
+            for pt in [a, b] {
+                let xy = [f64::from(pt.x), f64::from(pt.y)];
+                let fl = frame.to_flat(xy, 1.).unwrap();
+                let k = (fl[const_axis] / frame.size).round();
+                assert!(frame.t_at(xy) >= frame.line_t_min(const_axis, k * frame.size) - 1e-4);
+            }
+        }
+
+        let map0 = g2.grid_map(page.x).unwrap();
+        let s0 = g2.grid.unwrap().size;
+        let next_corner = map0.map(p(s0 * 2., s0)).unwrap();
+        let moved = g2.move_grid_corner(next_corner, page.x, 1.);
+        near(moved.grid_corner().unwrap(), next_corner);
+        assert!(moved.grid_size_px(page.x).unwrap() < 64., "squares shrink toward the horizon");
+        let map1 = moved.grid_map(page.x).unwrap();
+        let s1 = moved.grid.unwrap().size;
+        near(map1.map(p(s1, s1)).unwrap(), map0.map(p(s0 * 3., s0 * 2.)).unwrap());
+        let moved_lines = moved.grid_lines(bounds, page.x, 1.);
+        assert_eq!(moved_lines.len(), lines.len(), "moving corner keeps the same drawn lines");
+        for ((a0, [p0, q0]), (a1, [p1, q1])) in lines.iter().zip(&moved_lines) {
+            assert_eq!(a0, a1);
+            assert!((p0.distance(*p1) < 0.25 && q0.distance(*q1) < 0.25) || (p0.distance(*q1) < 0.25 && q0.distance(*p1) < 0.25), "cutoff stays fixed when moving corner");
+        }
+
+        let held_floor = g2.move_grid_corner(p(400., 302.), page.x, 1.);
+        let held_corner = held_floor.grid_corner().unwrap();
+        assert!(held_corner.y > 305., "near horizon on floor side stays held off horizon");
+        let cxy = [f64::from(held_corner.x), f64::from(held_corner.y)];
+        let [cu, cv] = frame.to_flat(cxy, 1.).unwrap();
+        assert!(frame.line_drawn_at(0, cu / frame.size, cxy, 1.) && frame.line_drawn_at(1, cv / frame.size, cxy, 1.));
+
+        let held_ceil = g2.move_grid_corner(p(400., 298.), page.x, 1.);
+        assert!(held_ceil.grid_corner().unwrap().y < 295., "past horizon stays held off on ceiling side");
+        let ceil = g2.move_grid_corner(p(400., 75.), page.x, 1.);
+        near(ceil.grid_corner().unwrap(), p(400., 75.));
+        assert!((ceil.grid_size_px(page.x).unwrap() - 64.).abs() < 0.2, "mirrored ceiling keeps real size");
+        let ceil_lines = ceil.grid_lines(bounds, page.x, 1.);
+        assert!(!ceil_lines.is_empty() && ceil_lines.iter().all(|(_, [a, b])| a.y < 300. && b.y < 300.), "ceiling grid lies above horizon");
+
+        let no_cam = Perspective {
+            place: Affine::translation(p(400., 300.)),
+            points: PerspectivePoints::Two { left: Some(50.), right: Some(250.) },
+            eye: None,
+            off: PerspectiveOff::EMPTY,
+            grid: None,
+            squares: Perspective::DEFAULT_SQUARES,
+        }.with_grid_face(Some(PerspectiveFace::Floor), page);
+        assert!(no_cam.camera(page.x).is_none());
+        let start = p(400., 480.);
+        let end = p(560., 420.);
+        let marked = no_cam.mark_square(start, end, page.x, 1.).unwrap();
+        assert!(marked.has_square_mark(PerspectiveFace::Floor));
+        let face_map = marked.face(PerspectiveFace::Floor, start, page.x).unwrap();
+        let end_flat = face_map.inverse().unwrap().map(end).unwrap();
+        assert!((end_flat.x.abs() - end_flat.y.abs()).abs() < 1e-2, "marked square feeds directly into face() so 1:1 matches it");
+        let marked_off = marked.with_grid_face(None, page);
+        assert_eq!(marked_off.squares, marked.squares, "marked square survives turning grid off");
+
+        let affine = Affine([1.2, 0.1, -0.05, 0.85, -40., 30.]);
+        let stretched = g2.transformed(affine);
+        let p_before = g2.grid_map(page.x).unwrap().map(p(s0, s0)).unwrap();
+        let p_after = stretched.grid_map(page.x).unwrap().map(p(stretched.grid.unwrap().size, stretched.grid.unwrap().size)).unwrap();
+        near(p_after, affine.map(p_before));
+
+        let iso = Perspective::preset(PerspectivePreset::Isometric, page, None)
+            .with_grid_face(Some(PerspectiveFace::Floor), page)
+            .with_grid_size_px(40., page.x);
+        assert!(!iso.grid_lines(bounds, page.x, 1.).is_empty());
+        assert!(iso.grid_lines(bounds, page.x, 12.).is_empty(), "parallel grid hides when zoomed below 4 px");
+
+        let big = p(4000., 4000.);
+        let small_grid = Perspective::preset(PerspectivePreset::TwoPoint, big, None)
+            .with_grid_face(Some(PerspectiveFace::Floor), big)
+            .with_grid_size_px(24., big.x);
+        let big_bounds = Rect { min: Point::default(), max: big };
+        let zoomed_out = small_grid.grid_lines(big_bounds, big.x, 5.);
+        assert!(zoomed_out.len() < 400, "small grid on 4000x4000 page zoomed out stays bounded: {}", zoomed_out.len());
+        let pan_slice = Rect { min: p(1200., 2200.), max: p(2400., 3000.) };
+        let zoomed_in = small_grid.grid_lines(pan_slice, big.x, 1.);
+        assert!(zoomed_in.len() < 400, "small grid on 4000x4000 page zoomed in stays bounded: {}", zoomed_in.len());
+    }
+    #[test]
+    fn perspective_grid_carry_square_mark_lifetime_and_snapping() {
+        let page = p(800., 600.);
+        let mut base = Perspective::preset(PerspectivePreset::TwoPoint, page, None)
+            .with_grid_face(Some(PerspectiveFace::Floor), page)
+            .with_grid_size_px(60., page.x);
+        base.grid.as_mut().unwrap().snap = true;
+        let corner0 = base.grid_corner().unwrap();
+        let marked = base.mark_square(p(400., 480.), p(540., 440.), page.x, 1.).unwrap();
+        assert!(marked.has_square_mark(PerspectiveFace::Floor));
+        let mark_val = marked.squares;
+        let px0 = marked.grid_size_px(page.x).unwrap();
+
+        for preset in [PerspectivePreset::OnePoint, PerspectivePreset::ThreePoint, PerspectivePreset::Isometric] {
+            let switched = Perspective::preset(preset, page, Some(marked));
+            assert_eq!(switched.squares, Perspective::DEFAULT_SQUARES, "preset {preset:?} resets marked squares");
+            let g = switched.grid.expect("preset carries grid");
+            assert_eq!(g.face, PerspectiveFace::Floor);
+            assert!(g.snap, "preset preserves snap");
+            assert!((switched.grid_size_px(page.x).unwrap() - px0).abs() < 0.5, "preset {preset:?} preserves px size at corner");
+        }
+        let one_carried = Perspective::preset(PerspectivePreset::OnePoint, page, Some(base));
+        near(one_carried.grid_corner().unwrap(), corner0);
+        assert!((one_carried.grid_size_px(page.x).unwrap() - 60.).abs() < 0.5);
+
+        let moved_pt = marked.move_point(0, p(0., 300.), p(60., 300.), page, 9.);
+        assert_eq!(moved_pt.squares, mark_val, "moving a point keeps marked square");
+        let lensed = marked.with_lens(35., page);
+        assert_eq!(lensed.squares, mark_val, "Lens keeps marked square");
+        let turned = marked.with_turn(0.6, page.x);
+        assert_eq!(turned.squares, mark_val, "Turn keeps marked square");
+        let sp = marked.station_point(page.x).unwrap();
+        let stationed = marked.move_station(sp, p(sp.x, sp.y + 40.), page);
+        assert_eq!(stationed.squares, mark_val, "station point keeps marked square");
+
+        let t_left = match_pair([p(200., 400.), p(0., 350.)], [p(200., 200.), p(0., 250.)], page.x).unwrap();
+        let t_right = match_pair([p(600., 400.), p(800., 340.)], [p(600., 160.), p(800., 180.)], page.x).unwrap();
+        let (matched_all, _) = Perspective::from_matched(&[t_left, t_right], page, None).unwrap();
+        assert_eq!(matched_all.squares, Perspective::DEFAULT_SQUARES, "full match resets marked squares");
+        let carried_match = matched_all.carry_grid(marked, page);
+        assert_eq!(carried_match.grid.unwrap().face, PerspectiveFace::Floor);
+        assert!(carried_match.grid.unwrap().snap);
+        assert!((carried_match.grid_size_px(page.x).unwrap() - px0).abs() < 0.5, "carry_grid preserves px size");
+
+        let (matched_one, _) = Perspective::from_matched(&[t_right], page, Some((marked, 1))).unwrap();
+        assert_eq!(matched_one.squares, mark_val, "matching one direction keeps marked square");
+        assert!(matched_one.grid.is_some());
+        assert!((matched_one.grid_size_px(page.x).unwrap() - px0).abs() < 0.5, "single-direction match preserves grid px size");
+
+        let probe = p(435., 490.);
+        let snap = base.constraint(probe, Some((page.x, 1.))).unwrap();
+        assert!(snap.has_grid_snap());
+        let frame = base.grid_frame(page.x, 1.).unwrap();
+        for (i, origin) in snap.choice_origins.iter().enumerate().take(2) {
+            let [u, v] = frame.to_flat([f64::from(origin.x), f64::from(origin.y)], 1.).unwrap();
+            let coord = if i == 0 { v } else { u };
+            assert!((coord / frame.size - (coord / frame.size).round()).abs() < 1e-3, "grid choice {i} sits on grid line");
+        }
+        near(snap.choice_origins[2], probe);
+
+        let crossing = base.snap_grid_crossing(probe, page.x, 1.).unwrap();
+        let [cu, cv] = frame.to_flat([f64::from(crossing.x), f64::from(crossing.y)], 1.).unwrap();
+        assert!((cu / frame.size - (cu / frame.size).round()).abs() < 1e-3);
+        assert!((cv / frame.size - (cv / frame.size).round()).abs() < 1e-3);
+
+        let dir0 = Perspective::target_direction(base.targets()[0], crossing).unwrap();
+        let along = base.snap_grid_along(crossing, dir0, p(crossing.x + dir0.x * 100., crossing.y + dir0.y * 100.), page.x, 1.).unwrap();
+        let [au, av] = frame.to_flat([f64::from(along.x), f64::from(along.y)], 1.).unwrap();
+        assert!((au / frame.size - (au / frame.size).round()).abs() < 1e-3);
+        assert!((av / frame.size - (av / frame.size).round()).abs() < 1e-3);
+        let dir_up = Perspective::target_direction(base.targets()[2], crossing).unwrap();
+        assert!(base.snap_grid_along(crossing, dir_up, p(crossing.x, crossing.y - 80.), page.x, 1.).is_none(), "non-grid direction does not snap");
+
+        let past_cutoff = p(400., 302.);
+        assert!(!base.constraint(past_cutoff, Some((page.x, 1.))).unwrap().has_grid_snap(), "past cutoff catches nothing");
+        assert!(base.snap_grid_crossing(past_cutoff, page.x, 1.).is_none());
+        assert!(base.snap_grid_along(past_cutoff, dir0, past_cutoff, page.x, 1.).is_none());
+
+        let mut unsnapped = base;
+        unsnapped.grid.as_mut().unwrap().snap = false;
+        assert!(!unsnapped.constraint(probe, Some((page.x, 1.))).unwrap().has_grid_snap());
+        assert!(unsnapped.snap_grid_crossing(probe, page.x, 1.).is_none());
+    }
+
+    #[test]
+    fn perspective_grid_per_line_spacing_and_starting_place() {
+        let seg_dist = |[a, b]: [Point; 2], [c, d]: [Point; 2]| -> f32 {
+            let pt_seg = |q: Point, u: Point, v: Point| -> f32 {
+                let (dx, dy) = (v.x - u.x, v.y - u.y);
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 1e-9 { ((q.x - u.x) * dx + (q.y - u.y) * dy) / len2 } else { 0. }.clamp(0., 1.);
+                q.distance(p(u.x + dx * t, u.y + dy * t))
+            };
+            pt_seg(a, c, d).min(pt_seg(b, c, d)).min(pt_seg(c, a, b)).min(pt_seg(d, a, b))
+        };
+        let check_neighbors = |guide: Perspective, page: Point, tag: &str| {
+            let bounds = Rect { min: p(0., 0.), max: page };
+            let lines = guide.grid_lines(bounds, page.x, 1.);
+            for axis in 0..2 {
+                let segs: Vec<[Point; 2]> = lines.iter().filter(|(a, _)| *a == axis).map(|(_, s)| *s).collect();
+                assert!(segs.len() >= 2, "{tag} axis {axis}: expected drawn lines");
+                for pair in segs.windows(2) {
+                    let gap = seg_dist(pair[0], pair[1]);
+                    assert!(gap >= 3.9, "{tag} axis {axis}: neighbor gap {gap:.2} px < 4 px between {:?} and {:?}", pair[0], pair[1]);
+                }
+            }
+            lines
+        };
+
+        let page1440 = p(1440., 960.);
+        let one = Perspective::preset(PerspectivePreset::OnePoint, page1440, None)
+            .with_grid_face(Some(PerspectiveFace::Floor), page1440);
+        let one_corner = one.grid_corner().unwrap();
+        near(one_corner, p(720., 840.));
+        assert!((one.grid_size_px(page1440.x).unwrap() - 160.).abs() < 0.5);
+        assert!(one_corner.distance(p(720., 480.)) > 100.);
+
+        let one_lines = check_neighbors(one, page1440, "1pt floor 1440");
+        let row_min_y = one_lines.iter().filter(|(a, _)| *a == 1).map(|(_, [x, y])| x.y.min(y.y)).fold(f32::INFINITY, f32::min);
+        let mid_ray_min_y = one_lines.iter().filter(|(a, [x, y])| *a == 0 && (x.x - 720.).abs().min((y.x - 720.).abs()) < 150.)
+            .map(|(_, [x, y])| x.y.min(y.y)).fold(f32::INFINITY, f32::min);
+        let corner_ray_min_y = one_lines.iter().filter(|(a, [x, y])| *a == 0 && (x.x < 120. || y.x < 120.))
+            .map(|(_, [x, y])| x.y.min(y.y)).fold(f32::INFINITY, f32::min);
+        assert!(mid_ray_min_y > 480. && mid_ray_min_y < row_min_y - 10., "center rays reach closer to horizon than last row: mid={mid_ray_min_y} row={row_min_y}");
+        assert!(corner_ray_min_y > mid_ray_min_y + 2., "corner rays stop earlier than center rays: corner={corner_ray_min_y} mid={mid_ray_min_y}");
+        check_neighbors(one.with_grid_size_px(32., page1440.x), page1440, "1pt floor 1440 dense");
+
+        let mut one_snap = one;
+        one_snap.grid.as_mut().unwrap().snap = true;
+        let frame = one_snap.grid_frame(page1440.x, 1.).unwrap();
+        let strip_y = (mid_ray_min_y + row_min_y) * 0.5;
+        let strip = p(740., strip_y);
+        let c = one_snap.constraint(strip, Some((page1440.x, 1.))).unwrap();
+        assert!(c.choice_origins[0].distance(strip) > 1e-2, "depth stroke catches drawn ray in ray-only strip");
+        near(c.choice_origins[1], strip);
+        assert!(one_snap.snap_grid_crossing(strip, page1440.x, 1.).is_none(), "crossings need both directions");
+        let dir0 = Perspective::target_direction(one_snap.targets()[0], strip).unwrap();
+        assert!(one_snap.snap_grid_along(strip, dir0, strip, page1440.x, 1.).is_none(), "along-line crossings need both directions");
+        let clamped = one_snap.move_grid_corner(strip, page1440.x, 1.).grid_corner().unwrap();
+        let cxy = [f64::from(clamped.x), f64::from(clamped.y)];
+        let [cu, cv] = frame.to_flat(cxy, 1.).unwrap();
+        assert!(frame.line_drawn_at(0, cu / frame.size, cxy, 1.) && frame.line_drawn_at(1, cv / frame.size, cxy, 1.));
+        assert!(clamped.y > strip.y, "corner handle cannot enter ray-only strip");
+
+        let side = Perspective::preset(PerspectivePreset::OnePoint, page1440, None)
+            .with_grid_face(Some(PerspectiveFace::Left), page1440);
+        let side_c0 = side.grid_corner().unwrap();
+        let side_px0 = side.grid_size_px(page1440.x).unwrap();
+        let mirrored_side = p(page1440.x - side_c0.x, side_c0.y);
+        let right_wall = side.move_grid_corner(mirrored_side, page1440.x, 1.);
+        near(right_wall.grid_corner().unwrap(), mirrored_side);
+        assert!((right_wall.grid_size_px(page1440.x).unwrap() - side_px0).abs() < 0.2, "mirrored side wall keeps size");
+        let right_lines = right_wall.grid_lines(Rect { min: p(0., 0.), max: page1440 }, page1440.x, 1.);
+        assert!(!right_lines.is_empty() && right_lines.iter().all(|(_, [a, b])| a.x > 720. && b.x > 720.), "right wall grid lies on pen's side");
+        let back_left = right_wall.move_grid_corner(side_c0, page1440.x, 1.);
+        near(back_left.grid_corner().unwrap(), side_c0);
+        assert!((back_left.grid_size_px(page1440.x).unwrap() - side_px0).abs() < 0.2);
+        let left_lines = back_left.grid_lines(Rect { min: p(0., 0.), max: page1440 }, page1440.x, 1.);
+        assert!(!left_lines.is_empty() && left_lines.iter().all(|(_, [a, b])| a.x < 720. && b.x < 720.), "left wall grid lies back on pen's side");
+
+        for (preset, name) in [(PerspectivePreset::OnePoint, "1pt"), (PerspectivePreset::TwoPoint, "2pt"), (PerspectivePreset::ThreePoint, "3pt")] {
+            for face in PerspectiveFace::ALL {
+                let g = Perspective::preset(preset, page1440, None).with_grid_face(Some(face), page1440);
+                check_neighbors(g, page1440, &format!("{name} {face:?}"));
+            }
+        }
+
+        for (size_page, floor_px, wall_px) in [(p(90., 60.), 10., 5.), (p(3600., 2400.), 400., 200.)] {
+            let pf = Perspective::preset(PerspectivePreset::TwoPoint, size_page, None)
+                .with_grid_face(Some(PerspectiveFace::Floor), size_page);
+            near(pf.grid_corner().unwrap(), p(size_page.x * 0.5, size_page.y * 0.875));
+            assert!((pf.grid_size_px(size_page.x).unwrap() - floor_px).abs() < 0.5);
+            for face in [PerspectiveFace::Left, PerspectiveFace::Right] {
+                let pw = Perspective::preset(PerspectivePreset::TwoPoint, size_page, None)
+                    .with_grid_face(Some(face), size_page);
+                near(pw.grid_corner().unwrap(), p(size_page.x * 0.25, size_page.y * 0.75));
+                assert!((pw.grid_size_px(size_page.x).unwrap() - wall_px).abs() < 0.5);
+            }
+            for face in PerspectiveFace::ALL {
+                let iso = Perspective::preset(PerspectivePreset::Isometric, size_page, None)
+                    .with_grid_face(Some(face), size_page);
+                near(iso.grid_corner().unwrap(), p(size_page.x * 0.25, size_page.y * 0.75));
+                assert!((iso.grid_size_px(size_page.x).unwrap() - wall_px).abs() < 0.5);
+            }
+        }
+        let page = p(800., 600.);
+        for face in [PerspectiveFace::Left, PerspectiveFace::Right] {
+            let one_face = Perspective::preset(PerspectivePreset::OnePoint, page, None)
+                .with_grid_face(Some(face), page);
+            near(one_face.grid_corner().unwrap(), p(200., 450.));
+            assert!((one_face.grid_size_px(page.x).unwrap() - 50.).abs() < 0.5);
+        }
     }
 }

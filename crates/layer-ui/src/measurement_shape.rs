@@ -20,7 +20,7 @@ fn property(value:&PropertyControl)->impl Serialize+'_ {
 }
 fn option(out:&mut Vec<u8>,value:&ToolOption) {
     match value {
-        ToolOption::Checklist {id,label,items}=>write(out,&(id,label,items.iter().map(|item|&item.label).collect::<Vec<_>>())),
+        ToolOption::Checklist {id,label,items,..}=>write(out,&(id,label,items.iter().map(|item|&item.label).collect::<Vec<_>>())),
         ToolOption::Numeric(value)=>write(out,&setting(value)),
         ToolOption::Range {id,label,bounds}=>write(out,&(id,label,bounds.iter().map(setting).collect::<Vec<_>>())),
         ToolOption::Gradient(value)=>write(out,&property(value)),
@@ -36,6 +36,7 @@ fn option(out:&mut Vec<u8>,value:&ToolOption) {
         ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items,reset:_}=>
             write(out,&(id,label,labeled,segmented,columns,beside,before,heading,tool_items(items))),
         ToolOption::Action {state,checkable}=>write(out,&(state.id,&state.label,state.icon,checkable)),
+        ToolOption::Button {id,item,..}=>write(out,&(id,&item.label,item.icon)),
     }
 }
 fn scope(value:&HistogramView)->impl Serialize+'_ {(&value.sources,&value.channels,&value.labels)}

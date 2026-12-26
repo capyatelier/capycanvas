@@ -302,14 +302,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_erase();
+                let override_ruler = self.engine.take_ruler_override(event.sequence);
                 let Some(layer) = self.vector_erasing_layer(self.erasing_event(&event)) else { return Ok(()) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let document = self.engine.document();
                 let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let offset = document.scene().occurrence_offset64(layer);
-                let ruler = (self.rulers.visible && self.rulers.snapping)
-                    .then(|| layer_core::choose_ruler(document.working_rulers(), raw, self.ruler_reach()))
-                    .flatten();
+                let ruler = override_ruler.or_else(|| {
+                    (self.rulers.visible && self.rulers.snapping)
+                        .then(|| layer_core::choose_ruler(document.working_rulers(), raw, self.ruler_reach(), None))
+                        .flatten()
+                });
                 let p = ruler.map_or(raw, |r| r.project(raw));
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
                 let mode = self.state.settings.vector_eraser.mode();
@@ -389,8 +392,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 self.cancel_vector_line();
                 self.vector_lines.recent_snap = None;
-                let Some(layer) = self.vector_drawing_layer() else { return Ok(()) };
-                if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
+                let Some(layer) = self.vector_drawing_layer() else { self.engine.take_ruler_override(event.sequence); return Ok(()) };
+                if self.engine.document().is_locked(layer) { self.engine.take_ruler_override(event.sequence); return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let brush = self.engine.configured_brush();
                 let space = self.engine.document().composition().color.space;
                 let [r, g, b, a] = brush.color_rgba_linear;

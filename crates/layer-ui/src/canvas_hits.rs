@@ -118,7 +118,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (0u8, doc.owner, doc.revision, doc.working.generation, self.engine.checkpoint(),
             std::mem::discriminant(&self.layer_interaction.tool), self.layer_interaction.tool.selection_tool().is_some(),
             self.state.brush.tool, self.selection_masks.target(), self.rulers.visible,
-            (self.rulers.station_point, self.rulers.selected, self.rulers.matching.is_some()),
+            (self.rulers.station_point, self.rulers.selected, self.rulers.matching.is_some(), self.rulers.prompt.is_some()),
             self.clone_disc().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(&mut h);
         if let Some(m) = &self.rulers.matching {
             (m.target, m.edges.len()).hash(&mut h);

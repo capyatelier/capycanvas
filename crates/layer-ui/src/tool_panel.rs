@@ -213,9 +213,13 @@ impl UiState {
                     rows.push(option(taper_opt));
                     taper_emitted = true;
                 }
-                let opening = |own: bool| self.tool_extra.iter().filter(move |o| matches!(o,
-                    ToolOption::Choice { id: opt_id, before: Some(id), heading, .. }
-                        if *id == control.id && heading.is_some() == own && *opt_id != crate::tool_settings::TAPER));
+                let opening = |own: bool| self.tool_extra.iter().filter(move |o| match o {
+                    ToolOption::Choice { id: opt_id, before: Some(id), heading, .. } => {
+                        *id == control.id && heading.is_some() == own && *opt_id != crate::tool_settings::TAPER
+                    }
+                    ToolOption::Checklist { before: Some(id), .. } | ToolOption::Button { before: Some(id), .. } => !own && *id == control.id,
+                    _ => false,
+                });
                 if group.is_empty() { rows.extend(opening(false).map(option)); }
                 for choice in opening(true) {
                     if let ToolOption::Choice { id, heading: Some(text), .. } = choice { rows.push(ToolPanelRow::Heading { id, text: text.clone() }); }

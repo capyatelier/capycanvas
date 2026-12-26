@@ -1698,6 +1698,8 @@ fn perspective_direct_manipulation_dragging_edges_rest_and_away_arrows() {
         points: layer_core::PerspectivePoints::Two { left: Some(-page.x * 0.25), right: Some(page.x * 0.25) },
         eye: None,
         off: Default::default(),
+        grid: None,
+        squares: layer_core::Perspective::DEFAULT_SQUARES,
     };
     let id = s.selected_ruler().unwrap().id;
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two_in_view))).unwrap();
@@ -1738,6 +1740,8 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
         points: layer_core::PerspectivePoints::Three { left: Some(-2400.), right: Some(2400.), upright: Some(Point { x: 0., y: 2400. }) },
         eye: None,
         off: Default::default(),
+        grid: None,
+        squares: layer_core::Perspective::DEFAULT_SQUARES,
     };
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(tilted))).unwrap();
 
@@ -1769,6 +1773,8 @@ fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_
         points: layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
         eye: None,
         off: Default::default(),
+        grid: None,
+        squares: layer_core::Perspective::DEFAULT_SQUARES,
     };
     s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(offscreen_horizon))).unwrap();
     let fallback_marks = s.perspective_away_marks(offscreen_horizon);
@@ -3109,4 +3115,524 @@ fn perspective_match_picture_parallel_cancel_keys_move_tool_and_edge_sets() {
     guide_drag(&mut s, &[[200., 200.], [0., 250.]]);
     invoke(&mut s, CommandId::ApplyTransform);
     assert!(s.rulers.matching.is_none());
+}
+
+#[test]
+fn perspective_grid_replaces_fan_keeps_horizon_and_bounds_segments_when_moving_large_page() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    s.state.settings.guide_look.lines = 12;
+    let mut fan_segs = Vec::new();
+    s.append_ruler_overlay(&mut fan_segs);
+
+    let ruler = s.selected_ruler().unwrap();
+    let p = ruler.geometry.perspective().unwrap()
+        .with_grid_face(Some(layer_core::PerspectiveFace::Floor), s.page_size())
+        .with_grid_size_px(64., s.page_size().x);
+    s.put_ruler(layer_core::Ruler { geometry: layer_core::RulerGeometry::Perspective(p), ..ruler }).unwrap();
+    let mut grid_segs = Vec::new();
+    s.append_ruler_overlay(&mut grid_segs);
+    let mid_y = s.document_to_logical()(Point { x: 0., y: s.page_size().y * 0.5 })[1];
+    assert!(grid_segs.iter().any(|seg| seg.marker < 0. && (seg.from[1] - mid_y).abs() < 1. && (seg.to[1] - mid_y).abs() < 1.), "horizon stays when grid shows");
+    assert_eq!(grid_segs.iter().filter(|seg| seg.marker < 0. && seg.from[1] < mid_y - 2. && seg.to[1] < mid_y - 2.).count(), 0, "fan lines above horizon disappear when Floor grid shows");
+    assert!(fan_segs.iter().filter(|seg| seg.marker < 0. && seg.from[1] < mid_y - 2.).count() > 0, "without grid, fan lines cross above horizon");
+
+    s.state.settings.guide_look.lines = 0;
+    let mut grid_zero_lines = Vec::new();
+    s.append_ruler_overlay(&mut grid_zero_lines);
+    assert_eq!(grid_zero_lines.len(), grid_segs.len(), "grid ignores Lines setting");
+
+    let mut s = UiSession::new(
+        Recorder::default(),
+        Document::new(layer_core::PortableId::random(), 4000, 4000, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }),
+        [1200, 800],
+        Platform::Gtk,
+    ).unwrap();
+    s.set_viewport([1200., 800.], [1200, 800]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let ruler = s.selected_ruler().unwrap();
+    let small = ruler.geometry.perspective().unwrap()
+        .with_grid_face(Some(layer_core::PerspectiveFace::Floor), s.page_size())
+        .with_grid_size_px(40., s.page_size().x);
+    s.put_ruler(layer_core::Ruler { geometry: layer_core::RulerGeometry::Perspective(small), ..ruler }).unwrap();
+    for (zoom, target) in [(0.2f32, Point { x: 2000., y: 2000. }), (1., Point { x: 2000., y: 3200. }), (3., Point { x: 2000., y: 3200. })] {
+        s.state.camera.zoom = zoom;
+        let at = on_surface(&s, target);
+        s.state.camera.translation[0] += 600. - at.x;
+        s.state.camera.translation[1] += 400. - at.y;
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        let line_count = segs.iter().filter(|seg| seg.marker < 0.).count();
+        assert!(line_count > 10 && line_count < 400, "zoom {zoom} at {target:?}: expected visible bounded grid segments, got {line_count}");
+    }
+}
+
+#[test]
+fn perspective_grid_tool_panel_more_popover_names_dimming_and_lines_hiding() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let panel_ids = |s: &UiSession<Recorder>| -> Vec<&'static str> {
+        s.state.tool_settings_panel().rows.into_iter().filter_map(|row| match row {
+            ToolPanelRow::Number(n) => Some(n.setting.id),
+            ToolPanelRow::Option(ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. }, _) => Some(id),
+            _ => None,
+        }).collect()
+    };
+    let grid_choice = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-grid", .. })).unwrap() {
+        ToolOption::Choice { items, .. } => items.clone(),
+        _ => unreachable!(),
+    };
+    let ids = panel_ids(&s);
+    let edge_i = ids.iter().position(|&id| id == "perspective-edge-sets").unwrap();
+    let grid_i = ids.iter().position(|&id| id == "perspective-grid").unwrap();
+    assert_eq!(grid_i, edge_i + 1, "Grid sits right under Edge sets");
+    assert!(ids.contains(&super::rulers::GUIDE_LINES), "Lines shows when grid is off");
+    assert!(!ids.contains(&"ruler_grid_size") && !ids.contains(&"perspective-grid-snap") && !ids.contains(&"perspective-grid-square"));
+    let items2 = grid_choice(&s);
+    let labels = |items: &[ToolSetItem]| items.iter().map(|i| i.label.to_string()).collect::<Vec<_>>();
+    assert_eq!(labels(&items2), ["Off", "Floor", "Left wall", "Right wall"]);
+    assert!(items2[0].selected);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 1 } }).unwrap();
+    let dimmed: Vec<bool> = grid_choice(&s).iter().map(|i| i.enabled).collect();
+    assert_eq!(dimmed, [true, false, true, false], "Grid shares Face dimming when a direction is off");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: 1 } }).unwrap();
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::OnePoint } }).unwrap();
+    assert_eq!(labels(&grid_choice(&s)), ["Off", "Floor", "Side wall", "Front"]);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::Isometric } }).unwrap();
+    assert_eq!(labels(&grid_choice(&s)), ["Off", "Floor", "Left wall", "Right wall"]);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+
+    assert!(CanvasBarEditorGroup::GuideGrid.offered_in(&s.state), "more menu offers Grid even when off");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    let ids_on = panel_ids(&s);
+    let gi = ids_on.iter().position(|&id| id == "perspective-grid").unwrap();
+    assert_eq!(&ids_on[gi..gi + 5], ["perspective-grid", "ruler_grid_size", "perspective-grid-square", "perspective-grid-snap", "ruler_angle"]);
+    assert!(!ids_on.contains(&super::rulers::GUIDE_LINES), "Lines hides while grid shows");
+    let snap_checked = match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Checklist { id: "perspective-grid-snap", .. })).unwrap() {
+        ToolOption::Checklist { items, .. } => items[0].selected,
+        _ => unreachable!(),
+    };
+    assert!(!snap_checked, "Snap to grid starts off");
+    let square_label = match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Button { id: "perspective-grid-square", .. })).unwrap() {
+        ToolOption::Button { item, .. } => item.label.to_string(),
+        _ => unreachable!(),
+    };
+    assert_eq!(square_label, "Fit grid to a square…");
+
+    let rows = s.state.tool_settings_panel().rows;
+    let group_ids: Vec<&'static str> = rows.iter().filter(|row| CanvasBarEditorGroup::GuideGrid.matches_row(row)).filter_map(|row| match row {
+        ToolPanelRow::Number(n) => Some(n.setting.id),
+        ToolPanelRow::Option(ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. }, _) => Some(id),
+        _ => None,
+    }).collect();
+    assert_eq!(group_ids, ["perspective-grid", "ruler_grid_size", "perspective-grid-square", "perspective-grid-snap"]);
+
+    let grid_control = s.state.tool_settings.iter().find(|c| c.id == "ruler_grid_size").unwrap().numeric.clone();
+    assert_eq!(grid_control.max, 65_536.);
+    assert_eq!(grid_control.soft_max, f64::from(s.page_size().x.min(s.page_size().y)) * 0.5);
+    assert_eq!(grid_control.resolve(291.6, NumericOperation::Format).unwrap().text, "292 px");
+    let big = (grid_control.soft_max + 200.) as f32;
+    s.set_ruler_control("ruler_grid_size", big, true).unwrap();
+    let after_big = s.state.tool_settings.iter().find(|c| c.id == "ruler_grid_size").unwrap();
+    assert!((after_big.value - big).abs() < 0.5);
+    let formatted_big = after_big.numeric.resolve(f64::from(after_big.value), NumericOperation::Format).unwrap();
+    assert_eq!(formatted_big.fill, 1.0);
+    let at_end = after_big.numeric.resolve(f64::from(after_big.value), NumericOperation::Position { position: 1.0 }).unwrap();
+    assert!((at_end.value - f64::from(after_big.value)).abs() < 1e-3, "slider at end does not pull down larger size");
+    invoke(&mut s, CommandId::Undo);
+
+    let mut closed = sketch_session();
+    setup_perspective(&mut closed, layer_core::PerspectivePreset::TwoPoint);
+    let more_labels = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.as_ref().unwrap();
+        s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()
+    };
+    assert!(more_labels(&closed).iter().any(|l| l == "Grid"), "closed tool panel has Grid row when off");
+    closed.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    assert!(more_labels(&closed).iter().any(|l| l == "Grid"), "closed tool panel keeps one Grid row when on");
+
+    let undo_before = s.engine.undo_len();
+    s.set_ruler_control("ruler_grid_size", 80., false).unwrap();
+    s.set_ruler_control("ruler_grid_size", 96., true).unwrap();
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+    assert!((s.selected_ruler().unwrap().geometry.perspective().unwrap().grid_size_px(s.page_size().x).unwrap() - 96.).abs() < 0.5);
+    invoke(&mut s, CommandId::Undo);
+    assert!((s.selected_ruler().unwrap().geometry.perspective().unwrap().grid_size_px(s.page_size().x).unwrap() - 96.).abs() > 1.);
+}
+
+#[test]
+fn perspective_grid_corner_handle_drag_cutoff_and_move_tool() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    s.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+    let p0 = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let c0 = p0.grid_corner().unwrap();
+    let map0 = p0.grid_map(s.page_size().x).unwrap();
+    let s0 = p0.grid.unwrap().size;
+
+    let has_corner_square = |s: &UiSession<Recorder>, at: Point| {
+        let log = s.document_to_logical()(at);
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.iter().any(|seg| seg.marker == 2. && ((seg.from[0] + seg.to[0]) * 0.5 - log[0]).abs() < 2. && ((seg.from[1] + seg.to[1]) * 0.5 - log[1]).abs() < 2.)
+    };
+    assert!(has_corner_square(&s, c0), "Ruler tool shows corner handle");
+
+    let next_c = map0.map(Point { x: s0 * 2., y: s0 }).unwrap();
+    let undo_before = s.engine.undo_len();
+    guide_drag(&mut s, &[[c0.x, c0.y], [next_c.x, next_c.y]]);
+    assert_eq!(s.engine.undo_len(), undo_before + 1, "corner drag is one undo step");
+    let p1 = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(p1.grid_corner().unwrap().distance(next_c) < 1.);
+    assert!(p1.grid_size_px(s.page_size().x).unwrap() < 64., "size at corner shrinks toward horizon");
+    let map1 = p1.grid_map(s.page_size().x).unwrap();
+    let s1 = p1.grid.unwrap().size;
+    assert!(map1.map(Point { x: s1, y: s1 }).unwrap().distance(map0.map(Point { x: s0 * 3., y: s0 * 2. }).unwrap()) < 1., "squares keep their real size");
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.selected_ruler().unwrap().geometry.perspective().unwrap().grid_corner().unwrap().distance(c0) < 1.);
+
+    let mid_y = s.page_size().y * 0.5;
+    guide_drag(&mut s, &[[c0.x, c0.y], [c0.x, mid_y + 2.]]);
+    let held = s.selected_ruler().unwrap().geometry.perspective().unwrap().grid_corner().unwrap();
+    assert!(held.y > mid_y + 5., "corner stays held off the horizon on the pen's side");
+    invoke(&mut s, CommandId::Undo);
+
+    let mirror_y = s.page_size().y - c0.y;
+    guide_pen(&mut s, 21, PenPhase::Down, [c0.x, c0.y]);
+    guide_pen(&mut s, 22, PenPhase::Move, [c0.x, mirror_y]);
+    let ceil = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(ceil.grid_corner().unwrap().distance(Point { x: c0.x, y: mirror_y }) < 1.);
+    assert!((ceil.grid_size_px(s.page_size().x).unwrap() - 64.).abs() < 0.5, "mirrored ceiling keeps real size");
+    let ceil_lines = ceil.grid_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, s.page_size().x, s.ruler_unit());
+    assert!(!ceil_lines.is_empty() && ceil_lines.iter().all(|(_, [a, b])| a.y < mid_y && b.y < mid_y), "ceiling grid lies above horizon");
+    guide_pen(&mut s, 23, PenPhase::Move, [c0.x, c0.y]);
+    guide_pen(&mut s, 24, PenPhase::Up, [c0.x, c0.y]);
+    let back_floor = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(back_floor.grid_corner().unwrap().distance(c0) < 1.);
+    assert!((back_floor.grid_size_px(s.page_size().x).unwrap() - 64.).abs() < 0.5);
+    let floor_lines = back_floor.grid_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, s.page_size().x, s.ruler_unit());
+    assert!(!floor_lines.is_empty() && floor_lines.iter().all(|(_, [a, b])| a.y > mid_y && b.y > mid_y), "dragging back puts grid below horizon");
+
+    invoke(&mut s, CommandId::Move);
+    assert!(!has_corner_square(&s, c0), "Move tool hides grid corner handle");
+    guide_drag(&mut s, &[[c0.x, c0.y], [c0.x + 60., c0.y + 40.]]);
+    assert!(guides(&s)[0].geometry.perspective().unwrap().grid_corner().unwrap().distance(c0) < 1., "Move tool cannot drag grid corner");
+
+    invoke(&mut s, CommandId::Ruler);
+    s.select_ruler(guides(&s)[0]);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::OnePoint } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: None } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    let one0 = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let vp0 = one0.targets()[0];
+    let c1 = one0.grid_corner().unwrap();
+    guide_drag(&mut s, &[[c1.x, c1.y], [c1.x + 50., c1.y - 30.]]);
+    let one1 = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert_eq!(one1.targets()[0], vp0, "dragging 1-point floor corner leaves the vanishing point untouched");
+    assert!(one1.grid_corner().unwrap().distance(Point { x: c1.x + 50., y: c1.y - 30. }) < 1.);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: None } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    let side0 = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let sc0 = side0.grid_corner().unwrap();
+    let spx0 = side0.grid_size_px(s.page_size().x).unwrap();
+    let mid_x = s.page_size().x * 0.5;
+    let mirror_x = s.page_size().x - sc0.x;
+    guide_pen(&mut s, 31, PenPhase::Down, [sc0.x, sc0.y]);
+    guide_pen(&mut s, 32, PenPhase::Move, [mirror_x, sc0.y]);
+    let right_side = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(right_side.grid_corner().unwrap().distance(Point { x: mirror_x, y: sc0.y }) < 1.);
+    assert!((right_side.grid_size_px(s.page_size().x).unwrap() - spx0).abs() < 0.5, "mirrored 1-point side wall keeps real size");
+    let right_lines = right_side.grid_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, s.page_size().x, s.ruler_unit());
+    assert!(!right_lines.is_empty() && right_lines.iter().all(|(_, [a, b])| a.x > mid_x && b.x > mid_x), "right wall grid lies on pen's side");
+    guide_pen(&mut s, 33, PenPhase::Move, [sc0.x, sc0.y]);
+    guide_pen(&mut s, 34, PenPhase::Up, [sc0.x, sc0.y]);
+    let back_side = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(back_side.grid_corner().unwrap().distance(sc0) < 1.);
+    assert!((back_side.grid_size_px(s.page_size().x).unwrap() - spx0).abs() < 0.5);
+    let left_lines = back_side.grid_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, s.page_size().x, s.ruler_unit());
+    assert!(!left_lines.is_empty() && left_lines.iter().all(|(_, [a, b])| a.x < mid_x && b.x < mid_x), "dragging back puts side wall grid on left");
+}
+
+#[test]
+fn perspective_grid_mark_square_prompt_overlay_face_1_1_reset_and_match_carry() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let ruler_id = s.selected_ruler().unwrap().id;
+    let no_cam = layer_core::Perspective {
+        place: layer_core::Affine::translation(page_middle(&s)),
+        points: layer_core::PerspectivePoints::Two { left: Some(50.), right: Some(250.) },
+        eye: None,
+        off: Default::default(),
+        grid: None,
+        squares: layer_core::Perspective::DEFAULT_SQUARES,
+    }.with_grid_face(Some(layer_core::PerspectiveFace::Floor), s.page_size());
+    s.put_ruler(layer_core::Ruler::new(ruler_id, layer_core::RulerGeometry::Perspective(no_cam))).unwrap();
+    s.refresh_tools();
+    assert!(s.selected_ruler().unwrap().geometry.perspective().unwrap().camera(s.page_size().x).is_none());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).unwrap();
+    let bar = s.state.canvas_bar.as_ref().unwrap();
+    assert_eq!(bar.context.kind, CanvasBarKind::Picker);
+    assert_eq!(bar.label.as_deref(), Some("Drag across something square"));
+    assert_eq!(bar.completion.len(), 1);
+    assert!(s.canvas_bar_menu(bar.context, 0).is_none(), "prompt bar has no more menu");
+    assert!(s.state.settings_bar.is_none());
+
+    key(&mut s, "escape", true, false, false);
+    assert!(s.rulers.prompt.is_none());
+    assert_eq!(s.state.canvas_bar.as_ref().unwrap().context.kind, CanvasBarKind::Guide);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).unwrap();
+    let undo_before = s.engine.undo_len();
+    let (start, end) = (Point { x: 400., y: 480. }, Point { x: 560., y: 420. });
+    guide_pen(&mut s, 1, PenPhase::Down, [start.x, start.y]);
+    guide_pen(&mut s, 2, PenPhase::Move, [end.x, end.y]);
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    let quad = no_cam.mark_square_quad(start, end, s.page_size().x, s.ruler_unit()).unwrap();
+    let map = s.document_to_logical();
+    for i in 0..4 {
+        let (a, b) = (map(quad[i]), map(quad[(i + 1) % 4]));
+        assert!(segs.iter().any(|seg| (seg.from[0] - a[0]).hypot(seg.from[1] - a[1]) < 1. && (seg.to[0] - b[0]).hypot(seg.to[1] - b[1]) < 1.), "side {i} shows while dragging Mark square");
+    }
+    guide_pen(&mut s, 3, PenPhase::Up, [end.x, end.y]);
+    assert!(s.rulers.prompt.is_none(), "lifting ends Mark square prompt");
+    assert_eq!(s.engine.undo_len(), undo_before + 1, "Mark square commits in one undo step");
+
+    let marked = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(marked.has_square_mark(layer_core::PerspectiveFace::Floor));
+    assert!(marked.grid_corner().unwrap().distance(start) < 1.);
+    let square_btn = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Button { id: "perspective-grid-square", .. })).unwrap() {
+        ToolOption::Button { item, .. } => item.label.to_string(),
+        _ => unreachable!(),
+    };
+    assert_eq!(square_btn(&s), "Reset proportions");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    assert_eq!(square_btn(&s), "Fit grid to a square…", "other face without mark still says Fit grid to a square…");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    assert_eq!(square_btn(&s), "Reset proportions");
+
+    let face_map = marked.face(layer_core::PerspectiveFace::Floor, start, s.page_size().x).unwrap();
+    let flat_end = face_map.inverse().unwrap().map(end).unwrap();
+    assert!((flat_end.x.abs() - flat_end.y.abs()).abs() < 1e-2, "1:1 shape on marked face uses the mark even when Lens is unset");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: None } }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.perspective().unwrap().has_square_mark(layer_core::PerspectiveFace::Floor), "mark survives turning grid off");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ResetPerspectiveSquare }).unwrap();
+    assert!(!s.selected_ruler().unwrap().geometry.perspective().unwrap().has_square_mark(layer_core::PerspectiveFace::Floor));
+    assert_eq!(square_btn(&s), "Fit grid to a square…");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+    let px_before = s.selected_ruler().unwrap().geometry.perspective().unwrap().grid_size_px(s.page_size().x).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).unwrap();
+    guide_drag(&mut s, &[[200., 400.], [0., 350.]]);
+    guide_drag(&mut s, &[[200., 200.], [0., 250.]]);
+    guide_drag(&mut s, &[[600., 400.], [800., 340.]]);
+    guide_drag(&mut s, &[[600., 160.], [800., 180.]]);
+    let preview_g = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert!(preview_g.grid.is_some(), "tracing preview already carries over the grid");
+    assert!(preview_g.grid.unwrap().snap);
+    assert!((preview_g.grid_size_px(s.page_size().x).unwrap() - px_before).abs() < 0.5);
+    invoke(&mut s, CommandId::ApplyTransform);
+    let done_g = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    assert_eq!(done_g.grid.unwrap().face, layer_core::PerspectiveFace::Floor);
+    assert!(done_g.grid.unwrap().snap);
+    assert_eq!(done_g.squares, layer_core::Perspective::DEFAULT_SQUARES, "full Match picture resets marked squares");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.rulers.prompt.is_none() || s.selected_ruler().unwrap().geometry.perspective().unwrap().grid.is_some(), "Undo acts on document while prompt is up");
+
+    let mut s1 = page_session();
+    setup_perspective(&mut s1, layer_core::PerspectivePreset::OnePoint);
+    s1.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    let unit = s1.ruler_unit();
+    let mid = page_middle(&s1);
+    let floor_before = s1.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let undo_before = s1.engine.undo_len();
+    let prompt_segs = |s: &UiSession<Recorder>| {
+        let mut out = Vec::new();
+        s.append_prompt_overlay(&mut out);
+        out.len()
+    };
+    s1.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).unwrap();
+    let start = Point { x: mid.x - 40. * unit, y: mid.y + 28. * unit };
+    for (label, end) in [
+        ("past horizon", Point { x: mid.x + 60. * unit, y: mid.y - 22. * unit }),
+        ("3 px below horizon", Point { x: mid.x + 60. * unit, y: mid.y + 3. * unit }),
+    ] {
+        guide_pen(&mut s1, 41, PenPhase::Down, [start.x, start.y]);
+        guide_pen(&mut s1, 42, PenPhase::Move, [end.x, end.y]);
+        assert_eq!(prompt_segs(&s1), 0, "{label}: invalid drag shows no preview");
+        guide_pen(&mut s1, 43, PenPhase::Up, [end.x, end.y]);
+        assert!(s1.rulers.prompt.is_some(), "{label}: prompt stays up");
+        assert_eq!(s1.engine.undo_len(), undo_before, "{label}: leaves undo unchanged");
+        assert_eq!(s1.selected_ruler().unwrap().geometry.perspective().unwrap(), floor_before, "{label}: leaves grid and squares unchanged");
+    }
+    let down_end = Point { x: mid.x + 80. * unit, y: mid.y + 120. * unit };
+    guide_pen(&mut s1, 44, PenPhase::Down, [start.x, start.y]);
+    guide_pen(&mut s1, 45, PenPhase::Move, [down_end.x, down_end.y]);
+    assert_eq!(prompt_segs(&s1), 4, "same start ending further down shows 4-side preview");
+    guide_pen(&mut s1, 46, PenPhase::Up, [down_end.x, down_end.y]);
+    assert!(s1.rulers.prompt.is_none(), "valid drag commits and closes prompt");
+    assert_eq!(s1.engine.undo_len(), undo_before + 1);
+    assert!(s1.selected_ruler().unwrap().geometry.perspective().unwrap().has_square_mark(layer_core::PerspectiveFace::Floor));
+
+    s1.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    let wall_before = s1.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let wall_undo = s1.engine.undo_len();
+    s1.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).unwrap();
+    let w_start = Point { x: mid.x - 28. * unit, y: mid.y + 40. * unit };
+    let w_past = Point { x: mid.x + 22. * unit, y: mid.y + 120. * unit };
+    guide_pen(&mut s1, 51, PenPhase::Down, [w_start.x, w_start.y]);
+    guide_pen(&mut s1, 52, PenPhase::Move, [w_past.x, w_past.y]);
+    assert_eq!(prompt_segs(&s1), 0, "wall end past vanishing point shows no preview");
+    guide_pen(&mut s1, 53, PenPhase::Up, [w_past.x, w_past.y]);
+    assert!(s1.rulers.prompt.is_some(), "wall end past point leaves prompt up");
+    assert_eq!(s1.engine.undo_len(), wall_undo);
+    assert_eq!(s1.selected_ruler().unwrap().geometry.perspective().unwrap(), wall_before);
+}
+
+#[test]
+fn perspective_grid_snap_strokes_zero_hook_tap_rechoose_shapes_selections_line_path_and_auto() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    s.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+    let guide = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+    let page_w = s.page_size().x;
+    let unit = s.ruler_unit();
+    let map = guide.grid_map(page_w).unwrap();
+    let inv = map.inverse().unwrap();
+    let gsize = guide.grid.unwrap().size;
+    let is_grid_coord = |v: f32| (v / gsize - (v / gsize).round()).abs() < 0.03;
+
+    s.select_brush(layer_core::DefaultBrushPreset::GPen as u32).unwrap();
+    invoke(&mut s, CommandId::Brush);
+    for step in 0..8 { s.frame(step * 16_000_000, step * 16_000_000).unwrap(); }
+    let press = map.map(Point { x: gsize * 0.35, y: gsize * 0.35 }).unwrap();
+    let pen_at = |s: &UiSession<Recorder>, seq, phase, pt: Point, ts| {
+        let mut e = event(s, seq, phase, 0.8);
+        e.device_id = 1;
+        e.timestamp_ns = ts;
+        e.surface_position = on_surface(s, pt);
+        e.flags = layer_engine::SampleFlags::PRIMARY;
+        e
+    };
+
+    s.cursor_input(Some(pen_at(&s, 1, PenPhase::Hover, press, 1_000_000)));
+    let hover = s.hover_ruler_constraint().unwrap();
+    assert!(hover.has_grid_snap(), "hover snaps grid directions to nearest visible grid lines");
+    let mut hover_segs = Vec::new();
+    s.append_ruler_overlay(&mut hover_segs);
+    let strong_count = hover_segs.iter().filter(|seg| seg.marker < 0. && ((seg.distance as u32 & 63) as f32 / 63.) >= 0.99).count();
+    assert_eq!(strong_count, 4, "horizon + 3 strong hover lines");
+
+    let dir0 = layer_core::Perspective::target_direction(guide.targets()[0], press).unwrap();
+    s.engine.backend_mut().recorded_dabs.clear();
+    let t0 = 500_000_000u64;
+    s.pen(pen_at(&s, 10, PenPhase::Down, press, t0));
+    assert!(s.held_perspective_constraint().is_some(), "Waiting holds Down until direction is chosen");
+    let move1 = Point { x: press.x + dir0.x * 16. * unit, y: press.y + dir0.y * 16. * unit };
+    let move2 = Point { x: press.x + dir0.x * 70. * unit, y: press.y + dir0.y * 70. * unit };
+    s.pen(pen_at(&s, 11, PenPhase::Move, move1, t0 + 8_000_000));
+    s.pen(pen_at(&s, 12, PenPhase::Move, move2, t0 + 16_000_000));
+    s.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+    assert!(s.active_ruler_constraint().is_some_and(|c| c.direction.is_some()), "drawing shows resolved grid line strong");
+    s.pen(pen_at(&s, 13, PenPhase::Up, move2, t0 + 24_000_000));
+    for step in 0..8 { s.frame(t0 + 32_000_000 + step * 16_000_000, t0 + 32_000_000 + step * 16_000_000).unwrap(); }
+    assert!(!s.engine.backend().recorded_dabs.is_empty());
+    for dab in &s.engine.backend().recorded_dabs {
+        let flat = inv.map(dab.center).unwrap();
+        assert!(is_grid_coord(flat.y), "every dab including first lies on grid line with zero hook: flat={flat:?} gsize={gsize}");
+    }
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    let t1 = t0 + 500_000_000;
+    s.pen(pen_at(&s, 20, PenPhase::Down, press, t1));
+    s.pen(pen_at(&s, 21, PenPhase::Up, press, t1 + 10_000_000));
+    for step in 0..8 { s.frame(t1 + 20_000_000 + step * 16_000_000, t1 + 20_000_000 + step * 16_000_000).unwrap(); }
+    assert!(!s.engine.backend().recorded_dabs.is_empty(), "tap still paints");
+    let tap_dab = s.engine.backend().recorded_dabs[0].center;
+    assert!(tap_dab.distance(press) < 1., "tap stays at exact real press");
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    let t2 = t1 + 500_000_000;
+    s.pen(pen_at(&s, 30, PenPhase::Down, press, t2));
+    s.pen(pen_at(&s, 31, PenPhase::Move, move2, t2 + 10_000_000));
+    s.pen(pen_at(&s, 32, PenPhase::Move, press, t2 + 20_000_000));
+    s.frame(t2 + 30_000_000, t2 + 30_000_000).unwrap();
+    s.frame(t2 + 250_000_000, t2 + 250_000_000).unwrap();
+    assert!(s.held_perspective_constraint().is_some(), "returning to real press withdraws into Held");
+    let dir1 = layer_core::Perspective::target_direction(guide.targets()[1], press).unwrap();
+    let other_end = Point { x: press.x + dir1.x * 60. * unit, y: press.y + dir1.y * 60. * unit };
+    s.pen(pen_at(&s, 33, PenPhase::Move, other_end, t2 + 260_000_000));
+    s.pen(pen_at(&s, 34, PenPhase::Up, other_end, t2 + 270_000_000));
+    for step in 0..8 { s.frame(t2 + 280_000_000 + step * 16_000_000, t2 + 280_000_000 + step * 16_000_000).unwrap(); }
+    assert!(!s.engine.backend().recorded_dabs.is_empty());
+    for dab in &s.engine.backend().recorded_dabs {
+        let flat = inv.map(dab.center).unwrap();
+        assert!(is_grid_coord(flat.x), "rechosen direction starts on grid line with zero hook: flat={flat:?}");
+    }
+
+    let past_cutoff = Point { x: s.page_size().x * 0.5, y: s.page_size().y * 0.5 + 2. };
+    s.cursor_input(Some(pen_at(&s, 39, PenPhase::Hover, past_cutoff, t2 + 395_000_000)));
+    assert!(s.hover_ruler_constraint().is_some_and(|c| !c.has_grid_snap()), "hover past cutoff catches no grid line");
+
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(s.hover_ruler_constraint().is_none(), "Snap to guides off disables grid snapping");
+    invoke(&mut s, CommandId::SnapRulers);
+
+    layer(&mut s, LayerAction::NewVector);
+    let vlayer = s.engine.document().working.occurrence.unwrap();
+    let shape_a = map.map(Point { x: gsize * 0.25, y: gsize * 0.25 }).unwrap();
+    let shape_b = map.map(Point { x: gsize * 1.85, y: gsize * 1.15 }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline } } }).unwrap();
+    guide_drag(&mut s, &[[shape_a.x, shape_a.y], [shape_b.x, shape_b.y]]);
+    let paths: Vec<_> = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().map(|(_, p)| p.clone()).collect();
+    assert_eq!(paths.len(), 1, "Auto places shape on grid face immediately");
+    for anchor in paths[0].geometry.subpaths()[0].anchors() {
+        let flat = inv.map(Point { x: anchor.point()[0] as f32, y: anchor.point()[1] as f32 }).unwrap();
+        assert!(is_grid_coord(flat.x) && is_grid_coord(flat.y), "shape corner snaps to grid crossing: {flat:?}");
+    }
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Left) } }).unwrap();
+    for step in 0..4 { s.frame(t2 + 400_000_000 + step * 16_000_000, t2 + 400_000_000 + step * 16_000_000).unwrap(); }
+    assert_eq!(s.effective_face(guide), Some(layer_core::PerspectiveFace::Left), "explicit Face wins over Grid");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: None } }).unwrap();
+    assert_eq!(s.effective_face(guide), Some(layer_core::PerspectiveFace::Floor), "Auto uses Grid face");
+    let mut off_guide = guide;
+    off_guide.off.set(0, true);
+    assert_eq!(s.effective_face(off_guide), None, "Auto drops Grid face if one of its directions is off");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Rectangle } } }).unwrap();
+    guide_drag(&mut s, &[[shape_a.x, shape_a.y], [shape_b.x, shape_b.y]]);
+    assert!(s.engine.document().working.selection.is_some(), "Selection on grid face commits");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline } } }).unwrap();
+    let line_end = Point { x: press.x + dir0.x * 120. * unit, y: press.y + dir0.y * 120. * unit };
+    guide_drag(&mut s, &[[press.x, press.y], [line_end.x, line_end.y]]);
+    let line_path = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().last().unwrap().1.clone();
+    for anchor in line_path.geometry.subpaths()[0].anchors() {
+        let flat = inv.map(Point { x: anchor.point()[0] as f32, y: anchor.point()[1] as f32 }).unwrap();
+        assert!(is_grid_coord(flat.x) && is_grid_coord(flat.y), "Line lands on grid crossings: {flat:?}");
+    }
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+    guide_drag(&mut s, &[[shape_a.x, shape_a.y], [shape_a.x, shape_a.y]]);
+    let path_next = map.map(Point { x: gsize * 1.9, y: gsize * 0.1 }).unwrap();
+    guide_drag(&mut s, &[[path_next.x, path_next.y], [path_next.x, path_next.y]]);
+    invoke(&mut s, CommandId::FinishPath);
+    let drawn_path = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().last().unwrap().1.clone();
+    for anchor in drawn_path.geometry.subpaths()[0].anchors() {
+        let flat = inv.map(Point { x: anchor.point()[0] as f32, y: anchor.point()[1] as f32 }).unwrap();
+        assert!(is_grid_coord(flat.x) && is_grid_coord(flat.y), "straight Path anchors snap to grid crossings: {flat:?}");
+    }
 }

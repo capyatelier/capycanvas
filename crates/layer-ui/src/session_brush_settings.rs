@@ -1589,7 +1589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_tip_mode(self.state.brush.base, brush, stroke) as u8 } else { choice.value(brush) };
             if choice.toggle {
-                ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
+                ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
             } else {
                 dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
                     .map(|(value, label)| {

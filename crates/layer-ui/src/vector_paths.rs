@@ -59,17 +59,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.interaction.modifiers.shift { return to_local(FigureShape::Line.constrained_end(prev_doc, raw_doc)); }
             if prev.out_handle() != [0., 0.] { return raw; }
             if self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
-                && let Some(mut snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), prev_doc, self.ruler_reach())
+                && let Some(mut snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), prev_doc, self.ruler_reach(), None)
             {
                 snap.origin = prev_doc;
                 snap.resolve_at(raw_doc, 1. / self.ruler_unit());
-                return to_local(snap.project(raw_doc));
+                return to_local(self.grid_crossing_along(snap, prev_doc, snap.project(raw_doc)));
             }
             return raw;
         }
         if !self.interaction.modifiers.shift && self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
-            && let Some(snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), raw_doc, self.ruler_reach())
+            && let Some(snap) = layer_core::choose_ruler(self.engine.document().working_rulers(), raw_doc, self.ruler_reach(), None)
         {
+            if snap.is_perspective() && let Some(g) = self.working_perspective() {
+                return to_local(self.grid_crossing(g, None, raw_doc));
+            }
             return to_local(snap.project(raw_doc));
         }
         raw

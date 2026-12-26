@@ -757,7 +757,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                     }
                 }
             }
-            ToolOption::Checklist { id, .. } => { bar_checklists.insert(id); }
+            ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. } => { bar_checklists.insert(id); }
             ToolOption::Gradient(_) => { has_gradient = true; }
             ToolOption::Action { state, .. } => { bar_commands.insert(state.id); }
             ToolOption::Property { .. } | ToolOption::Levels { .. } => {}
@@ -798,7 +798,10 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                                 for &id in group.setting_ids() {
                                     bar_numeric.insert(id);
                                 }
-                                bar_choices.extend(group.choice_id());
+                                for &id in group.option_ids() {
+                                    bar_choices.insert(id);
+                                    bar_checklists.insert(id);
+                                }
                             }
                         }
                         UiAction::Control { input } => {
@@ -919,7 +922,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                 ToolOption::Range { id, .. } => {
                     assert!(bar_ranges.contains(id), "{tag}: unreachable range {id}");
                 }
-                ToolOption::Checklist { id, .. } => {
+                ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. } => {
                     assert!(bar_checklists.contains(id), "{tag}: unreachable checklist {id}");
                 }
                 ToolOption::Gradient(_) => {
@@ -1202,6 +1205,7 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
                     ToolOption::Range { label, .. }
                     | ToolOption::Choice { label, .. }
                     | ToolOption::Checklist { label, .. } => label.as_ref(),
+                    ToolOption::Button { item, .. } => item.label.as_ref(),
                     ToolOption::Gradient(c) => c.label.as_str(),
                     ToolOption::Property { control, .. } => control.label.as_str(),
                     ToolOption::Levels { .. } => item.label.as_ref(),
@@ -1329,7 +1333,7 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         let icon = crate::tool_option_icon(id, &empty).unwrap_or_else(|| panic!("{id}: missing tool_option_icon"));
         assert!(crate::icon_ships(icon), "{id}: tool_option_icon {icon:?} does not ship");
     }
-    let checklist = ToolOption::Checklist { id: "perspective-directions", label: "".into(), items: Vec::new() };
+    let checklist = ToolOption::Checklist { id: "perspective-directions", label: "".into(), before: None, items: Vec::new() };
     assert!(crate::icon_ships(crate::tool_option_icon("perspective-directions", &checklist).unwrap()));
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
     invoke(&mut s, CommandId::DeleteRuler);

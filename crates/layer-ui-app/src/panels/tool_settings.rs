@@ -139,6 +139,9 @@ fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option
         (Some(CanvasBarFace::Action), ToolOption::Choice { items, .. }) if items.len() == 1 => {
             Some((ToolChoiceItem::Choice(&items[0]), items[0].disabled_reason.as_deref(), false))
         }
+        (_, ToolOption::Button { item, .. }) => {
+            Some((ToolChoiceItem::Choice(item), item.disabled_reason.as_deref(), false))
+        }
         (_, ToolOption::Action { state, checkable }) => {
             Some((ToolChoiceItem::Command(state), state.disabled_reason.as_deref(), *checkable))
         }
@@ -150,6 +153,7 @@ fn bar_item_name(item: &CanvasBarItem) -> &str {
     match &item.option {
         ToolOption::Numeric(s) => &s.label,
         ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } | ToolOption::Checklist { label, .. } => label,
+        ToolOption::Button { item, .. } => &item.label,
         ToolOption::Gradient(c) => &c.label,
         ToolOption::Property { control, .. } => &control.label,
         ToolOption::Levels(_) => &item.label,
@@ -376,7 +380,6 @@ impl ToolSettingsPanel {
         ctx.panel_clip = vp;
         let m = ctx.theme.metrics;
         let (width, content_width) = layer_ui_kit::components::number_row::PanelPopover::titled_width(vp);
-        let list = ToolSettingsList::new(&rows, content_width, &m);
         let title = group.title(
             rows.iter().filter_map(|row| match row {
                 layer_ui::ToolPanelRow::Number(n) => Some(n.setting.label.as_ref()),
@@ -384,6 +387,7 @@ impl ToolSettingsPanel {
             }),
             &ctx.snapshot.settings.localization,
         );
+        let list = ToolSettingsList::with_title(&rows, content_width, &m, &title);
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
         );
@@ -577,7 +581,7 @@ impl ToolSettingsPanel {
                                 paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, d.caption, state.with(Interaction::DISABLED, !enabled), rec);
                             });
                         },
-                        ToolOption::Action { .. } => unreachable!(),
+                        ToolOption::Action { .. } | ToolOption::Button { .. } => unreachable!(),
                     }
                 }
                 paint_reorder_grip(&mut ctx.paint, ctx.theme, row.grip);
@@ -867,7 +871,7 @@ impl ToolSettingsPanel {
                 };
                 paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, draw, state);
             }
-            (_, ToolOption::Action { .. }) => unreachable!(),
+            (_, ToolOption::Action { .. } | ToolOption::Button { .. }) => unreachable!(),
         }
     }
 
@@ -2263,23 +2267,23 @@ mod tests {
             layer_ui::ToolPanelRow::Segmented { id: "color-mixing", reset: None, items, .. } if items[0].selected)));
     }
 
-    fn sketch_host(viewport: [f32; 2]) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
+    fn sketch_host(viewport: [f32; 2]) -> (Box<UiSession<TestRenderer>>, Box<WorkspaceHost>, Arc<UiSnapshot>, u64) {
         sketch_host_on(Platform::Gtk, viewport)
     }
 
-    fn sketch_host_on(platform: Platform, viewport: [f32; 2]) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
-        let mut s = UiSession::blank_localized(
+    fn sketch_host_on(platform: Platform, viewport: [f32; 2]) -> (Box<UiSession<TestRenderer>>, Box<WorkspaceHost>, Arc<UiSnapshot>, u64) {
+        let mut s = Box::new(UiSession::blank_localized(
             TestRenderer,
             viewport.map(|v| v as u32),
             platform,
             Localizer::shared(UiLanguage::English),
-        ).unwrap();
+        ).unwrap());
         let layout = layer_ui::WorkspacePreset::Painter.layout(platform);
         let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
         s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
         let _ = s.finish_workspace_startup();
         s.set_host_attention(true);
-        let mut host = WorkspaceHost::with_platform(platform);
+        let mut host = Box::new(WorkspaceHost::with_platform(platform));
         host.set_accessibility_active(true);
         let snap = Arc::new(snapshot_of(&mut s));
         host.update_snapshot(snap.clone(), 1);

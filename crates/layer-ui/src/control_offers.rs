@@ -400,6 +400,7 @@ impl OfferBuilder {
     fn push_option(&mut self, target: u32, option: &ToolOption) {
         match option {
             ToolOption::Action { state, .. } if state.enabled => self.push_action(target, UiAction::Invoke { command: state.id }),
+            ToolOption::Button { item, .. } if item.enabled => self.push_action(target, item.action.clone()),
             ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => {
                 for item in items.iter().filter(|i| i.enabled) { self.push_action(target, item.action.clone()); }
             }
@@ -950,7 +951,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             for &group in CanvasBarEditorGroup::for_bar_kind(bar.context.kind).iter().filter(|g| g.offered_in(&self.state)) {
                 builder.push_kind(target, OfferKind::OpenBarEditor(bar.context, group));
                 for &id in group.setting_ids() { builder.push_setting(target, id); }
-                for opt in self.state.tool_extra.iter().filter(|o| matches!(o, ToolOption::Choice { id, .. } if Some(*id) == group.choice_id())) {
+                for opt in self.state.tool_extra.iter().filter(|o| matches!(
+                    o,
+                    ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. } if group.option_ids().contains(id)
+                )) {
                     builder.push_option(target, opt);
                 }
             }

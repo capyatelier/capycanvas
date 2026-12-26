@@ -290,6 +290,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     editor: Editor,
     input: InputConsumer<PenEvent>,
     queued_contacts: VecDeque<((u64, u64), ContactSettings, Option<crate::live_edit::ProvisionalLiveContact>)>,
+    ruler_overrides: Vec<(u64, layer_core::RulerConstraint)>,
     contact_settings: Option<ContactSettings>,
     view: ViewState,
     transforms: VecDeque<ViewTransform>,
@@ -433,6 +434,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             editor: Editor::new(document),
             input,
             queued_contacts: VecDeque::new(),
+            ruler_overrides: Vec::new(),
             contact_settings: None,
             view,
             transforms,
@@ -534,7 +536,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
-        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
+        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,ruler_overrides:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
@@ -631,6 +633,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn replace_document_idle(&mut self, document: Document) {
         self.editor = Editor::new(document);
         self.queued_contacts.clear();
+        self.ruler_overrides.clear();
         self.contact_settings = None;
         self.clone_stroke = None;
         self.retouch_points.clear();
@@ -1278,7 +1281,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let ruler = self.active_stroke.as_ref().map_or_else(
             || {
                 self.settings.ruler_snapping.and_then(|reach| {
-                    layer_core::choose_ruler(self.document().working_rulers(), point.position, reach)
+                    layer_core::choose_ruler(self.document().working_rulers(), point.position, reach, None)
                 })
             },
             |active| active.ruler,
@@ -2439,6 +2442,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// A stroke's selected guide remains fixed until that stroke ends.
     pub fn set_ruler_snapping(&mut self, reach: Option<f32>) {
         self.settings.ruler_snapping = reach.filter(|r| r.is_finite() && *r >= 0.);
+    }
+    pub fn set_ruler_override(&mut self, down_sequence: u64, constraint: layer_core::RulerConstraint) {
+        self.ruler_overrides.retain(|(seq, _)| *seq != down_sequence);
+        self.ruler_overrides.push((down_sequence, constraint));
+    }
+    pub fn take_ruler_override(&mut self, down_sequence: u64) -> Option<layer_core::RulerConstraint> {
+        let pos = self.ruler_overrides.iter().rposition(|(seq, _)| *seq == down_sequence)?;
+        Some(self.ruler_overrides.remove(pos).1)
     }
     pub fn active_ruler_constraint(&self) -> Option<layer_core::RulerConstraint> {
         self.active_stroke.as_ref().and_then(|s| s.ruler)
@@ -3902,6 +3913,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn discard_unsubmitted_input(&mut self) {
         while self.input.pop().is_some() {}
         self.queued_contacts.clear();
+        self.ruler_overrides.clear();
         self.contact_settings = None;
         self.handed_rasters = Default::default();
         self.fail_unsubmitted_edits("Renderer stopped before raster submission");
@@ -4205,6 +4217,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 (self.settings.clone(), None)
             };
             if self.active_stroke.is_some() {
+                self.take_ruler_override(event.sequence);
                 if let Some(dropped) = provisional {
                     self.live_edit.fail_settles_for(dropped.target_generation, true);
                 }
@@ -4461,10 +4474,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.settings.ruler_snapping.filter(|_| style.execution.mirrors()).and_then(|_| self.document().symmetry())
     }
 
-    pub(crate) fn snap_to_ruler(&self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>) -> Option<layer_core::RulerConstraint> {
+    pub(crate) fn snap_to_ruler(&mut self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>) -> Option<layer_core::RulerConstraint> {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
-            self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach))
+            self.take_ruler_override(event.sequence).or_else(|| {
+                self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach, None))
+            })
         } else { active };
         if let Some(snap) = &mut ruler {
             if !event.flags.contains(SampleFlags::PREDICTED) {

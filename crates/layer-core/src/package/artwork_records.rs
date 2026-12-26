@@ -2,7 +2,7 @@ use super::{effect_records, legacy_color_mode, selection_records, manifest::Mani
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
-    BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
+    BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveFace, PerspectiveGrid, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
 use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -169,6 +169,11 @@ const PERSPECTIVE_DIRECTIONS: [(PerspectiveDirection, &str); 5] = [
     (PerspectiveDirection::Right, "right"),
     (PerspectiveDirection::Upright, "upright"),
 ];
+const PERSPECTIVE_FACES: [(PerspectiveFace, &str); 3] = [
+    (PerspectiveFace::Floor, "floor"),
+    (PerspectiveFace::Left, "left"),
+    (PerspectiveFace::Right, "right"),
+];
 fn encode_perspective(p:Perspective)->Result<Value,String> {
     p.validate().map_err(|e|e.to_string())?;
     let mut map=json!({"kind":"perspective","place":p.place.0.map(f64::from)}).as_object().unwrap().clone();
@@ -193,15 +198,29 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
         let off:Vec<_>=(0..3).filter(|&slot|p.off.contains(slot)).map(|slot|Value::String(PERSPECTIVE_DIRECTIONS.iter().find(|(d,_)|*d==dirs[slot]).unwrap().1.into())).collect();
         map.insert("off".into(),Value::Array(off));
     }
+    if let Some(grid)=p.grid {
+        let face=PERSPECTIVE_FACES.iter().find(|(f,_)|*f==grid.face).unwrap().1;
+        let mut obj=json!({"face":face,"corner":v::encode_point(grid.corner)?,"size":f64::from(grid.size)}).as_object().unwrap().clone();
+        set_bool(&mut obj,"snap",grid.snap,false);
+        map.insert("grid".into(),Value::Object(obj));
+    }
+    if p.squares!=Perspective::DEFAULT_SQUARES {
+        let mut obj=Map::new();
+        for (face,name) in PERSPECTIVE_FACES {
+            let ratio=p.squares[face.index()];
+            if ratio!=1. {obj.insert(name.into(),f64::from(ratio).into());}
+        }
+        if !obj.is_empty() {map.insert("squares".into(),Value::Object(obj));}
+    }
     Ok(Value::Object(map))
 }
 fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
     let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"points")?)?;
     let (data,points)=match kind {
-        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
-        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
-        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
-        "isometric"=>{let data=fields(geometry,&["kind","place","points","off"])?;(data,PerspectivePoints::Isometric)}
+        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off","grid","squares"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
+        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off","grid","squares"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
+        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off","grid","squares"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
+        "isometric"=>{let data=fields(geometry,&["kind","place","points","off","grid","squares"])?;(data,PerspectivePoints::Isometric)}
         name=>return Err(DecodeError::Unsupported(format!("Unknown perspective points {name}"))),
     };
     let values=v::array(v::required(data,"place")?,6)?;let mut place=[0.;6];for (slot,value) in place.iter_mut().zip(values) {*slot=v::finite_f32(value)?;}
@@ -219,8 +238,30 @@ fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
             off.set(slot,true);
         }
     }
+    let grid=data.get("grid").map(|value|{
+        let g=fields(value,&["face","corner","size","snap"])?;
+        let face_name=v::string(v::required(g,"face")?)?;
+        let face=PERSPECTIVE_FACES.iter().find(|(_,s)|*s==face_name).map(|(f,_)|*f)
+            .ok_or_else(||DecodeError::Unsupported(format!("Unknown perspective face {face_name}")))?;
+        let corner=v::parse_point(v::required(g,"corner")?)?;
+        let size=v::finite_f32(v::required(g,"size")?)?;
+        if !(size.is_finite() && size>0.) {return Err("Invalid perspective grid size".into());}
+        let snap=g.get("snap").map(v::boolean).transpose()?.unwrap_or(false);
+        Ok::<_,DecodeError>(PerspectiveGrid {face,corner,size,snap})
+    }).transpose()?;
+    let mut squares=Perspective::DEFAULT_SQUARES;
+    if let Some(value)=data.get("squares") {
+        let s=fields(value,&["floor","left","right"])?;
+        for (face,name) in PERSPECTIVE_FACES {
+            if let Some(val)=s.get(name) {
+                let ratio=v::finite_f32(val)?;
+                if !(ratio.is_finite() && ratio>0.) {return Err("Invalid perspective square ratio".into());}
+                squares[face.index()]=ratio;
+            }
+        }
+    }
     if let PerspectivePoints::Two {left:Some(l),right:Some(r)}|PerspectivePoints::Three {left:Some(l),right:Some(r),..}=points && l==r {return Err("Ruler endpoints must be distinct".into());}
-    Ok(Perspective {place,points,eye,off})
+    Ok(Perspective {place,points,eye,off,grid,squares})
 }
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}

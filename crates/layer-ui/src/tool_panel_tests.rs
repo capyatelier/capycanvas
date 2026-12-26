@@ -4,6 +4,7 @@ fn tool_panel_signature(view: &ToolPanelView) -> Vec<String> {
     let option = |o: &ToolOption| match o {
         ToolOption::Choice { id, segmented, columns, .. } => format!("{id}{}{}", if *segmented { "|seg" } else { "" }, columns.map_or(String::new(), |c| format!("|{c}col"))),
         ToolOption::Checklist { id, .. } => format!("{id}|checks"),
+        ToolOption::Button { id, .. } => format!("{id}|btn"),
         ToolOption::Gradient(_) => "gradient".into(),
         other => format!("{other:?}"),
     };
@@ -29,6 +30,7 @@ fn assert_tool_panel_actions_are_scoped(s: &mut UiSession<Recorder>, view: &Tool
     let scoped = |action: &UiAction| controls.wrap_action(ControlSurface::ToolPanel, action.clone()).is_some();
     let items = |o: &ToolOption| match o {
         ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter().filter(|i| i.enabled).all(|i| scoped(&i.action)),
+        ToolOption::Button { item, .. } => !item.enabled || scoped(&item.action),
         _ => true,
     };
     for row in &view.rows {

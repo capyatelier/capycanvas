@@ -150,7 +150,13 @@ pub enum ChoiceReset {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[expect(clippy::large_enum_variant, reason = "Tool option publications retain inline range fields without allocating")]
 pub enum ToolOption {
-    Checklist { id: &'static str, label: std::sync::Arc<str>, items: Vec<ToolSetItem> },
+    Checklist {
+        id: &'static str,
+        label: std::sync::Arc<str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<&'static str>,
+        items: Vec<ToolSetItem>,
+    },
     Gradient(Box<PropertyControl>),
     Property {
         layer: u64,
@@ -186,6 +192,12 @@ pub enum ToolOption {
         reset: Option<ChoiceReset>,
         items: Vec<ToolSetItem>,
     },
+    Button {
+        id: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<&'static str>,
+        item: ToolSetItem,
+    },
     Action {
         state: CommandState,
         checkable: bool,
@@ -194,7 +206,11 @@ pub enum ToolOption {
 
 impl ToolOption {
     pub fn anchor(&self) -> Option<&'static str> {
-        match self { Self::Choice { beside, before, .. } => beside.or(*before), _ => None }
+        match self {
+            Self::Choice { beside, before, .. } => beside.or(*before),
+            Self::Checklist { before, .. } | Self::Button { before, .. } => *before,
+            _ => None,
+        }
     }
     pub(crate) fn with_choice_reset(mut self, choice_reset: Option<ChoiceReset>) -> Self {
         if let Self::Choice { reset, .. } = &mut self { *reset = choice_reset; }
@@ -203,7 +219,8 @@ impl ToolOption {
     /// Values, selection and presentation copy do not invalidate native editors.
     pub fn same_schema(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Checklist { id:a, items:x, .. }, Self::Checklist { id:b, items:y, .. }) => a==b && x.len()==y.len() && x.iter().zip(y).all(|(a,b)|a.action==b.action),
+            (Self::Checklist { id:a, before:m, items:x, .. }, Self::Checklist { id:b, before:n, items:y, .. }) => a==b && m==n && x.len()==y.len() && x.iter().zip(y).all(|(a,b)|a.action==b.action),
+            (Self::Button { id: a, before: m, item: x }, Self::Button { id: b, before: n, item: y }) => a == b && m == n && x.action == y.action,
             (Self::Gradient(a),Self::Gradient(b))=>a.key==b.key && a.gradient.as_ref().map(|c|&c.destination)==b.gradient.as_ref().map(|c|&c.destination),
             (
                 Self::Property { layer: al, epoch: ae, trial_serial: at, control: ac, .. },
@@ -795,6 +812,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "stamp_lightness_jitter" | "stroke_lightness_jitter" => "blend-lightness",
         "stamp_secondary_jitter" | "stroke_secondary_jitter" => "color-swap",
         "angle" | "transform_angle" | "ruler_angle" => "angle",
+        "ruler_grid_size" => "size",
         "ruler_lens" => "zoom-in",
         "ruler_turn" => "rotate-right",
         "rotation_jitter" => "rotation-variation",

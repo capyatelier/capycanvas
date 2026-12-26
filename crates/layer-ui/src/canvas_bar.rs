@@ -189,6 +189,7 @@ pub enum CanvasBarEditorGroup {
     CropSize,
     CropAngle,
     PathWidth,
+    GuideGrid,
     GuideAngle,
     GuideLook,
 }
@@ -203,6 +204,7 @@ impl CanvasBarEditorGroup {
             Self::CropSize => MessageId::TOOL_CONTROL_GROUP_SIZE,
             Self::CropAngle => MessageId::TOOL_CONTROL_CROP_STRAIGHTEN,
             Self::PathWidth => MessageId::RESOURCES_PATH_WIDTH,
+            Self::GuideGrid => MessageId::TOOL_PERSPECTIVE_GRID,
             Self::GuideAngle => MessageId::TOOL_CONTROL_TRANSFORM_ANGLE,
             Self::GuideLook => MessageId::SETTINGS_PAGE_APPEARANCE,
         })
@@ -225,16 +227,18 @@ impl CanvasBarEditorGroup {
             Self::CropSize => &["crop_width", "crop_height"],
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
+            Self::GuideGrid => &["ruler_grid_size"],
             Self::GuideAngle => &["ruler_angle", "ruler_lens", "ruler_turn"],
             Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS, super::rulers::GUIDE_LINES],
         }
     }
 
-    pub fn choice_id(self) -> Option<&'static str> {
+    pub fn option_ids(self) -> &'static [&'static str] {
         match self {
-            Self::TransformPosition => Some("transform-reference"),
-            Self::GuideLook => Some(super::rulers::GUIDE_COLOR),
-            _ => None,
+            Self::TransformPosition => &["transform-reference"],
+            Self::GuideGrid => &["perspective-grid", "perspective-grid-square", "perspective-grid-snap"],
+            Self::GuideLook => &[super::rulers::GUIDE_COLOR],
+            _ => &[],
         }
     }
 
@@ -248,21 +252,27 @@ impl CanvasBarEditorGroup {
             ],
             CanvasBarKind::Crop => &[Self::CropSize, Self::CropAngle],
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => &[Self::PathWidth],
-            CanvasBarKind::Guide => &[Self::GuideAngle, Self::GuideLook],
+            CanvasBarKind::Guide => &[Self::GuideGrid, Self::GuideAngle, Self::GuideLook],
             _ => &[],
         }
     }
 
     pub fn offered_in(self, state: &UiState) -> bool {
         self.setting_ids().iter().any(|id| state.tool_settings.iter().any(|s| s.id == *id))
+            || self.option_ids().iter().any(|id| state.tool_extra.iter().any(|o| matches!(
+                o,
+                ToolOption::Choice { id: oid, .. } | ToolOption::Checklist { id: oid, .. } | ToolOption::Button { id: oid, .. } if oid == id
+            )))
     }
 
     pub fn matches_row(self, row: &crate::ToolPanelRow) -> bool {
         match row {
             crate::ToolPanelRow::Number(n) => self.setting_ids().contains(&n.setting.id),
-            crate::ToolPanelRow::Option(ToolOption::Choice { id, .. }, _) => Some(*id) == self.choice_id(),
+            crate::ToolPanelRow::Option(ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. }, _) => {
+                self.option_ids().contains(id)
+            }
             crate::ToolPanelRow::Grid { choice: ToolOption::Choice { id, .. }, numbers, .. } => {
-                Some(*id) == self.choice_id()
+                self.option_ids().contains(id)
                     || numbers.iter().any(|n| self.setting_ids().contains(&n.setting.id))
             }
             _ => false,
@@ -359,7 +369,7 @@ impl CanvasBarItem {
                     enabled: items.iter().any(|item| item.enabled),
                 })
             }
-            ToolOption::Checklist { id, label, items } => Some(CanvasBarDropdown {
+            ToolOption::Checklist { id, label, items, .. } => Some(CanvasBarDropdown {
                 menu: CanvasBarMenuId::Choice(id), label, caption: label, tooltip: label,
                 icon: self.icon, enabled: items.iter().any(|item| item.enabled),
             }),
@@ -634,6 +644,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
                 }
             }
             ToolOption::Checklist { id, label, .. } => (id, label).hash(&mut hash),
+            ToolOption::Button { id, item, .. } => (id, &item.label, item.icon).hash(&mut hash),
             ToolOption::Action { state, checkable } => (state.id, &state.label, state.icon, checkable).hash(&mut hash),
             ToolOption::Gradient(control) => (&control.key, &control.label).hash(&mut hash),
             ToolOption::Property { control, .. } => {
@@ -966,6 +977,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         if self.vector_simplify.is_some() { return None; }
+        if let Some(message) = self.perspective_prompt_caption() {
+            return Some(Plan {
+                kind: CanvasBarKind::Picker,
+                label: Some(CanvasBarCaption::Message(message)),
+                items: Vec::new(),
+                completion: vec![PlanItem::Button(CommandId::CancelTransform, MessageId::TOOLBAR_CANCEL)],
+                placement: Some(CanvasBarPlacement::BottomEdge),
+            });
+        }
         if self.targeted_curve.is_some() {
             return Some(Plan {kind:CanvasBarKind::Picker,label:Some(CanvasBarCaption::Message(MessageId::RESOURCES_CURVE_TARGETED_PROMPT)),
                 items:Vec::new(),completion:vec![PlanItem::Button(CommandId::Eyedropper,MessageId::COMMON_DONE)],placement:Some(CanvasBarPlacement::BottomEdge)});
@@ -1507,6 +1527,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.content_bounds.baking()
             || self.targeted_curve.is_some()
             || self.rulers.matching.is_some()
+            || self.rulers.prompt.is_some()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths));
         let language = self.localization().language();
@@ -1628,6 +1649,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.content_bounds.baking()
             || self.targeted_curve.is_some()
             || self.rulers.matching.is_some()
+            || self.rulers.prompt.is_some()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| {
                 matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths)
@@ -2310,6 +2332,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     enabled: state.enabled && action.is_some(),
                     action,
                     ..ContextMenuItem::submenu(state.label.as_ref(), Vec::new())
+                }]
+            }
+            (ToolOption::Button { item, .. }, None) => {
+                let action = item.enabled.then(|| wrap(item.action.clone())).flatten();
+                vec![ContextMenuItem {
+                    selected: None,
+                    enabled: item.enabled && action.is_some(),
+                    action,
+                    ..ContextMenuItem::submenu(item.label.as_ref(), Vec::new())
                 }]
             }
             (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }, None) => {

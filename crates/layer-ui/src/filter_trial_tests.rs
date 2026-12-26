@@ -928,6 +928,7 @@ fn all_57_bundled_filters_project_every_applicable_parameter_and_branch() {
                 ToolOption::Levels { .. } => item.label.as_ref(),
                 ToolOption::Gradient(c) => c.label.as_str(),
                 ToolOption::Choice { label, .. } | ToolOption::Checklist { label, .. } => label.as_ref(),
+                ToolOption::Button { item, .. } => item.label.as_ref(),
                 ToolOption::Numeric(f) => f.label.as_ref(),
                 ToolOption::Range { label, .. } => label.as_ref(),
                 ToolOption::Action { state, .. } => state.label.as_ref(),

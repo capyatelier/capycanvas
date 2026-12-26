@@ -214,8 +214,9 @@ impl<B: CanvasRenderer> UiSession<B> {
         build: impl FnOnce(Point, Point, f32) -> Option<layer_core::authored::vector::LiveShape>,
     ) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
         let [start, end] = self.layer_interaction.path.as_slice() else { return None };
-        let (_, map, guide) = self.shape_face(*start, *end, self.shape_drag_square())?;
-        let (c0, c1) = layer_core::Perspective::fit_face_rect(map, *start, *end, constrain)?;
+        let (face, map, guide) = self.shape_face(*start, *end, self.shape_drag_square())?;
+        let end = self.grid_crossing(guide, Some(face), *end);
+        let (c0, c1) = layer_core::Perspective::fit_face_rect(map, *start, end, constrain)?;
         let scale = guide.place.0[0].hypot(guide.place.0[1]).max(1e-6);
         if (c1.x - c0.x).abs().min((c1.y - c0.y).abs()) < min_size / scale { return None; }
         let shape = build(c0, c1, scale)?;
@@ -296,7 +297,10 @@ impl<B: CanvasRenderer> UiSession<B> {
         if self.shape_waiting() { return None; }
         let (start, end) = if shape == FigureShape::Line {
             if self.interaction.modifiers.shift { (*start, shape.constrained_end(*start, *end)) }
-            else if let Some(snap) = self.rulers.shape_drag.and_then(|d| d.line) { (snap.project(*start), snap.project(*end)) }
+            else if let Some(snap) = self.rulers.shape_drag.and_then(|d| d.line) {
+                let at = |pt| self.grid_crossing_along(snap, snap.origin, snap.project(pt));
+                (at(*start), at(*end))
+            }
             else { (*start, *end) }
         } else {
             (*start, if self.shape_drag_square() && self.shape_face(*start, *end, true).is_none() { shape.constrained_end(*start, *end) } else { *end })

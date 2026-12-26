@@ -472,8 +472,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.selection_tools.contact = true;
                 if self.layer_interaction.path.is_empty() { self.layer_interaction.symmetry = self.working_symmetry(); }
                 if kind.geometric() {
-                    self.layer_interaction.path = vec![p, p];
-                    self.begin_shape_drag(p, false);
+                    let start = self.begin_shape_drag(p, false);
+                    self.layer_interaction.path = vec![start, start];
                 } else {
                     self.selection_tools.hover = Some(p);
                 }

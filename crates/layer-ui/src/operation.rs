@@ -1279,6 +1279,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn transform_hit_snapshot(&self) -> Option<super::canvas_hits::TransformHit> {
         use super::canvas_hits::TransformHit as Hit;
+        if self.rulers.prompt.is_some() { return Some(Hit::All); }
         if let Some(c) = &self.operation.crop {
             return Some(if c.straighten { Hit::All } else { Hit::Active {
                 basis: Affine::IDENTITY, inverse: Affine::IDENTITY, handles: c.frame.handles().map(|(_, p)| p).collect(), corners: None, reach: self.ruler_reach(),

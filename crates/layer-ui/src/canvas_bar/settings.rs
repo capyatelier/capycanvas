@@ -665,7 +665,9 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("size", true), ("figure_points", true), ("figure_inner_radius", false), ("opacity", false),
     ]),
     ("ruler", &[("snap_rulers", true), ("ruler-guide", true), ("show_rulers", true), ("delete_ruler", true),
-        ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false), ("ruler_angle", false), ("ruler_lens", false), ("ruler_turn", false),
+        ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false),
+        ("perspective-grid", false), ("ruler_grid_size", false), ("perspective-grid-snap", false), ("perspective-grid-square", false),
+        ("ruler_angle", false), ("ruler_lens", false), ("ruler_turn", false),
         ("ruler-layer", false), ("pause_ruler", false), ("center_ruler", false), ("new_symmetry_ruler", false), ("new_perspective_ruler", false),
         ("guide-color", false), ("guide_opacity", false), ("guide_thickness", false), ("guide_lines", false),
     ]),
@@ -816,7 +818,7 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
 pub fn option_setting_id(option: &ToolOption) -> Option<&'static str> {
     match option {
         ToolOption::Numeric(field) => Some(field.id),
-        ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
+        ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. } => Some(*id),
         ToolOption::Gradient(_) => Some("gradient"),
         ToolOption::Action { state, .. } => command_setting_id(state.id),
         ToolOption::Property { .. } | ToolOption::Levels { .. } => None,
@@ -839,7 +841,7 @@ pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
             ToolOption::Gradient(_) => CanvasBarFace::GradientStrip,
             ToolOption::Checklist { .. } => CanvasBarFace::Checklist,
             ToolOption::Action { checkable: true, .. } => CanvasBarFace::Toggle,
-            ToolOption::Action { checkable: false, .. } => CanvasBarFace::Action,
+            ToolOption::Action { checkable: false, .. } | ToolOption::Button { .. } => CanvasBarFace::Action,
             ToolOption::Choice { segmented: true, .. } => CanvasBarFace::ChoiceMode,
             ToolOption::Choice { segmented: false, .. } => CanvasBarFace::ChoiceWord,
             ToolOption::Property { .. } | ToolOption::Levels { .. } => CanvasBarFace::ScalarName,
@@ -857,7 +859,7 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
         ToolOption::Choice { items, .. } => {
             if id == "close-gaps" {
                 Some("close-gap")
-            } else if matches!(id, "perspective-face" | "perspective-edge-sets") {
+            } else if matches!(id, "perspective-face" | "perspective-edge-sets" | "perspective-grid") {
                 Some("ruler-perspective")
             } else if id == "tonal-tones" {
                 items.iter().find(|c| c.selected && !c.icon.is_empty()).map(|c| c.icon).or(Some("tonal-select"))
@@ -867,9 +869,10 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
                     .map(|c| c.icon)
             }
         }
+        ToolOption::Button { item, .. } => (!item.icon.is_empty()).then_some(item.icon).or_else(|| (id == "perspective-grid-square").then_some("ruler-perspective")),
         ToolOption::Numeric(field) => Some(tool_setting_icon(field.id)),
         ToolOption::Range { bounds, .. } => Some(tool_setting_icon(bounds[0].id)),
-        ToolOption::Checklist { .. } => Some("reference"),
+        ToolOption::Checklist { .. } => Some(if id == "perspective-grid-snap" { "ruler-snap" } else { "reference" }),
         ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,
     }
 }
@@ -1008,6 +1011,7 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
         }
         ToolOption::Numeric(field) => (icon, false, field.label.clone()),
         ToolOption::Range { label, .. } | ToolOption::Checklist { label, .. } => (icon, false, label.clone()),
+        ToolOption::Button { item, .. } => (icon, false, item.label.clone()),
         ToolOption::Gradient(control) => (Some("gradient"), false, control.label.as_str().into()),
         ToolOption::Property { .. } | ToolOption::Levels { .. } => unreachable!("tool settings never bind filter properties"),
     };
@@ -1293,7 +1297,7 @@ fn panel_row_setting_ids(panel: &crate::ToolPanelView) -> Vec<&'static str> {
             ToolPanelRow::Range { id, .. } => push(id),
             ToolPanelRow::Option(opt, _) => match opt {
                 ToolOption::Numeric(s) => push(s.id),
-                ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => push(id),
+                ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } | ToolOption::Button { id, .. } => push(id),
                 ToolOption::Gradient(_) => push("gradient"),
                 ToolOption::Action { state, .. } if state.id != CommandId::EditBrush => {
                     if let Some(id) = command_setting_id(state.id) { push(id); }

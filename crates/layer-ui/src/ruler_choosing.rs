@@ -41,7 +41,7 @@ pub(super) enum RechooseTarget { Paint, VectorLine, VectorErase }
 
 enum RechoosePhase {
     Drawing { back: ReturnToStart, estimated: BTreeSet<u64> },
-    Held,
+    Held { tap: bool },
 }
 
 struct PerspectiveRechoose {
@@ -66,7 +66,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         (r.device_id == event.device_id && (event.phase != PenPhase::Down || event.flags.contains(SampleFlags::PREDICTED))).then_some(r.target)
     }
     pub(super) fn held_perspective_constraint(&self) -> Option<RulerConstraint> {
-        self.rulers.choosing.active.as_ref().filter(|r| matches!(r.phase, RechoosePhase::Held)).map(|r| r.constraint)
+        self.rulers.choosing.active.as_ref().filter(|r| matches!(r.phase, RechoosePhase::Held { .. })).map(|r| r.constraint)
     }
     fn alloc_rechoose_seq(&mut self) -> u64 {
         let seq = self.rulers.choosing.next_seq;
@@ -101,11 +101,11 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     fn withdraw_perspective_rechoose(&mut self) -> Result<(), PenEvent> {
         let Some(r) = self.rulers.choosing.active.as_ref() else { return Ok(()) };
-        if matches!(r.phase, RechoosePhase::Held) { return Ok(()); }
+        if matches!(r.phase, RechoosePhase::Held { .. }) { return Ok(()); }
         let (target, first, last_ts) = (r.target, r.first, r.last_ts);
         let cancel = self.rechoose_cancel_event(first, last_ts);
         self.deliver_paint_event(target, cancel)?;
-        if let Some(r) = self.rulers.choosing.active.as_mut() { r.phase = RechoosePhase::Held; }
+        if let Some(r) = self.rulers.choosing.active.as_mut() { r.phase = RechoosePhase::Held { tap: false }; }
         self.pen_contact = true;
         self.layer_interaction.changed = true;
         Ok(())
@@ -113,7 +113,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn cancel_perspective_rechoose(&mut self) -> bool {
         let Some(r) = self.rulers.choosing.active.take() else { return false };
         match r.phase {
-            RechoosePhase::Held => self.pen_contact = false,
+            RechoosePhase::Held { .. } => self.pen_contact = false,
             RechoosePhase::Drawing { .. } => {
                 let cancel = self.rechoose_cancel_event(r.first, r.last_ts);
                 let _ = self.deliver_paint_event(r.target, cancel);
@@ -132,7 +132,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             r.first.twist_radians = event.twist_radians;
             r.first.distance = event.distance;
             r.first.flags = SampleFlags((r.first.flags.0 & !SampleFlags::ESTIMATED.0) | (event.flags.0 & SampleFlags::ESTIMATED.0));
-            if matches!(r.phase, RechoosePhase::Held) { return None; }
+            if matches!(r.phase, RechoosePhase::Held { .. }) { return None; }
             event.sequence = r.active_down_seq;
             return Some(event);
         }
@@ -149,16 +149,29 @@ impl<B: CanvasRenderer> UiSession<B> {
         if event.phase == PenPhase::Down && !predicted {
             if let Some(r) = self.rulers.choosing.active.as_ref() {
                 if r.device_id != event.device_id {
-                    return if matches!(r.phase, RechoosePhase::Held) { Ok(()) } else { self.deliver_paint_event(target, event) };
+                    return if matches!(r.phase, RechoosePhase::Held { .. }) { Ok(()) } else { self.deliver_paint_event(target, event) };
                 }
-                if matches!(r.phase, RechoosePhase::Held) { self.pen_contact = false; }
+                if matches!(r.phase, RechoosePhase::Held { .. }) { self.pen_contact = false; }
                 self.rulers.choosing.active = None;
             }
             let constraint = (self.rulers.visible && self.rulers.snapping).then(|| {
                 let origin = self.state.camera.input_transform().map(event.surface_position);
-                layer_core::choose_ruler(self.engine.document().working_rulers(), origin, self.ruler_reach())
-            }).flatten().filter(|snap| snap.has_choices());
-            let accepted = target != RechooseTarget::Paint || self.engine.stroke_refusal(&event).is_none();
+                layer_core::choose_ruler(self.engine.document().working_rulers(), origin, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit())))
+            }).flatten().filter(|snap| snap.has_choices() || snap.has_grid_snap());
+            let accepted = match target {
+                RechooseTarget::Paint => self.engine.stroke_refusal(&event).is_none(),
+                RechooseTarget::VectorLine => self.vector_drawing_layer().is_some_and(|l| !self.engine.document().is_locked(l)),
+                RechooseTarget::VectorErase => self.vector_erasing_layer(self.erasing_event(&event)).is_some_and(|l| !self.engine.document().is_locked(l)),
+            };
+            if accepted && let Some(constraint) = constraint.filter(|snap| snap.has_grid_snap()) {
+                self.rulers.choosing.active = Some(PerspectiveRechoose {
+                    device_id: event.device_id, first: event, orig_first_seq: event.sequence, active_down_seq: event.sequence,
+                    last_ts: event.timestamp_ns, constraint, target, phase: RechoosePhase::Held { tap: true },
+                });
+                self.pen_contact = true;
+                self.layer_interaction.changed = true;
+                return Ok(());
+            }
             self.deliver_paint_event(target, event)?;
             let started = match target {
                 RechooseTarget::Paint => accepted,
@@ -176,16 +189,25 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         let Some(r) = self.rulers.choosing.active.as_ref() else { return self.deliver_paint_event(target, event) };
         if r.device_id != event.device_id {
-            return if matches!(r.phase, RechoosePhase::Held) { Ok(()) } else { self.deliver_paint_event(target, event) };
+            return if matches!(r.phase, RechoosePhase::Held { .. }) { Ok(()) } else { self.deliver_paint_event(target, event) };
         }
-        let (target, held, start_surface) = (r.target, matches!(r.phase, RechoosePhase::Held), r.first.surface_position);
-        if predicted { return if held { Ok(()) } else { self.deliver_paint_event(target, event) }; }
+        let (target, held_tap, start_surface) = (r.target, match r.phase { RechoosePhase::Held { tap } => Some(tap), _ => None }, r.first.surface_position);
+        if predicted { return if held_tap.is_some() { Ok(()) } else { self.deliver_paint_event(target, event) }; }
         let scale = self.surface_scale().max(1e-6);
         match event.phase {
             PenPhase::Move => {
                 let dist_px = event.surface_position.distance(start_surface) / scale;
-                if held {
-                    if dist_px <= RECHOOSE_REST_PX {
+                if let Some(tap) = held_tap {
+                    if dist_px <= if tap { layer_core::PERSPECTIVE_CHOOSE_PX } else { RECHOOSE_REST_PX } {
+                        if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
+                        return Ok(());
+                    }
+                    let override_ruler = r.constraint.has_grid_snap().then(|| {
+                        let mut resolved = r.constraint;
+                        resolved.resolve_at(self.state.camera.input_transform().map(event.surface_position), 1. / self.ruler_unit().max(1e-6));
+                        resolved
+                    });
+                    if override_ruler.is_some_and(|c| c.direction.is_none()) {
                         if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
                         return Ok(());
                     }
@@ -193,7 +215,8 @@ impl<B: CanvasRenderer> UiSession<B> {
                     let (ts, first) = (event.timestamp_ns.max(r.last_ts), r.first);
                     let down_seq = self.alloc_rechoose_seq();
                     let down = PenEvent { phase: PenPhase::Down, timestamp_ns: ts, sequence: down_seq, view_revision: event.view_revision, flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0), ..first };
-                    self.deliver_paint_event(target, down).map_err(|_| event)?;
+                    if let Some(chosen) = override_ruler { self.engine.set_ruler_override(down_seq, chosen); }
+                    self.deliver_paint_event(target, down).map_err(|_| { self.engine.take_ruler_override(down_seq); event })?;
                     if target != RechooseTarget::Paint { self.pen_contact = false; }
                     if let Some(r) = self.rulers.choosing.active.as_mut() {
                         let mut estimated = BTreeSet::new();
@@ -206,8 +229,9 @@ impl<B: CanvasRenderer> UiSession<B> {
                 }
                 if let Some(r) = self.rulers.choosing.active.as_mut() {
                     r.last_ts = r.last_ts.max(event.timestamp_ns);
+                    let can_rechoose = r.constraint.has_choices();
                     if let RechoosePhase::Drawing { back, estimated } = &mut r.phase {
-                        back.sample(event.surface_position, dist_px, 1. / scale);
+                        if can_rechoose { back.sample(event.surface_position, dist_px, 1. / scale); }
                         if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
                     }
                 }
@@ -216,12 +240,22 @@ impl<B: CanvasRenderer> UiSession<B> {
             PenPhase::Up | PenPhase::Cancel => {
                 let r = self.rulers.choosing.active.take().unwrap();
                 match r.phase {
-                    RechoosePhase::Held => { self.pen_contact = false; Ok(()) }
-                    RechoosePhase::Drawing { back, .. } if event.phase == PenPhase::Up && back.discards(event.surface_position.distance(start_surface) / scale) => {
-                        let cancel = self.rechoose_cancel_event(event, event.timestamp_ns.max(r.last_ts));
-                        self.deliver_paint_event(target, cancel)
+                    RechoosePhase::Held { tap: true } if event.phase == PenPhase::Up => {
+                        self.pen_contact = false;
+                        if self.deliver_paint_event(r.target, r.first).is_err() {
+                            self.rulers.choosing.active = Some(r);
+                            self.pen_contact = true;
+                            return Err(event);
+                        }
+                        if r.target != RechooseTarget::Paint { self.pen_contact = false; }
+                        self.deliver_paint_event(r.target, event)
                     }
-                    RechoosePhase::Drawing { .. } => self.deliver_paint_event(target, event),
+                    RechoosePhase::Held { .. } => { self.pen_contact = false; Ok(()) }
+                    RechoosePhase::Drawing { back, .. } if event.phase == PenPhase::Up && r.constraint.has_choices() && back.discards(event.surface_position.distance(start_surface) / scale) => {
+                        let cancel = self.rechoose_cancel_event(event, event.timestamp_ns.max(r.last_ts));
+                        self.deliver_paint_event(r.target, cancel)
+                    }
+                    RechoosePhase::Drawing { .. } => self.deliver_paint_event(r.target, event),
                 }
             }
             PenPhase::Down | PenPhase::Hover => Ok(()),

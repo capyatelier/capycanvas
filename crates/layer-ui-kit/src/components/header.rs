@@ -1101,6 +1101,16 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             layer_ui::PropertyKind::Curve => 240.0,
         },
         ToolOption::Levels { .. } => 300.0,
+        ToolOption::Button { item, .. } => {
+            let icon = spec.icon.or_else(|| (!item.icon.is_empty()).then_some(item.icon));
+            if spec.icon_only && icon.is_some() {
+                spec.tile_size
+            } else {
+                let caption = if spec.label.is_empty() { item.label.as_ref() } else { spec.label };
+                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+                ((text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
+            }
+        }
         ToolOption::Action { state, checkable } => {
             let text_toggle = !spec.icon_only && face == Some(layer_ui::CanvasBarFace::Toggle) && !spec.label.is_empty();
             let icon = (!text_toggle).then(|| spec.icon.or(state.icon)).flatten();
@@ -3084,6 +3094,7 @@ mod tests {
             MessageId::TOOL_PERSPECTIVE_MATCH_OTHER_SIDE,
             MessageId::TOOL_PERSPECTIVE_MATCH_UPRIGHTS,
             MessageId::TOOL_PERSPECTIVE_MATCH_DONE,
+            MessageId::TOOL_PERSPECTIVE_MARK_SQUARE_PROMPT,
         ];
         let named = [
             MessageId::TOOL_PERSPECTIVE_MATCH_DIRECTION_FIRST,

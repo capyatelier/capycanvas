@@ -3002,7 +3002,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
-        } else if self.rulers.matching.is_some() && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
+        } else if (self.rulers.matching.is_some() || self.rulers.prompt.is_some()) && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform) {
             self.state.localization.text(if id == CommandId::ApplyTransform { MessageId::COMMON_DONE } else { MessageId::TOOLBAR_CANCEL })
         } else if self.cropping() && matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform) {
             match id {
@@ -3383,7 +3383,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ApplyTransform => {
                 idle && ((self.operation.active() && !self.region_tools.applying_transform() && !self.content_bounds.baking()) || self.match_can_done())
             }
-            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some()),
+            CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some()),
             CommandId::ResetTransform => idle && self.operation.active(),
             CommandId::TransformFlipHorizontal
             | CommandId::TransformFlipVertical
@@ -6981,6 +6981,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.rulers.matching.is_some() && matches!(command, CommandId::ApplyTransform | CommandId::CancelTransform) {
             self.finish_match_picture(command == CommandId::ApplyTransform)?;
+            self.refresh_tools();
+            return Ok((BRUSH | DOCUMENT | COMMANDS, true));
+        }
+        if self.rulers.prompt.is_some() && command == CommandId::CancelTransform {
+            self.cancel_perspective_prompt();
             self.refresh_tools();
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
         }

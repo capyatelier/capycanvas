@@ -154,7 +154,7 @@ impl VectorStroke {
 }
 
 impl<B: CanvasRenderer> CanvasEngine<B> {
-    pub fn begin_vector_stroke(&self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64) -> VectorStroke {
+    pub fn begin_vector_stroke(&mut self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64) -> VectorStroke {
         let mut stroke = VectorStroke::new(id, self.stroke_brush(&event), self.configured_pressure_curve().clone(), offset,
             self.instant_feedback(), self.view().document_to_surface, tolerance);
         if event.flags.contains(SampleFlags::EXACT) {
@@ -165,7 +165,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.push_vector_stroke(&mut stroke, event);
         stroke
     }
-    pub fn push_vector_stroke(&self, stroke: &mut VectorStroke, event: PenEvent) -> bool {
+    pub fn push_vector_stroke(&mut self, stroke: &mut VectorStroke, event: PenEvent) -> bool {
         if event.flags.contains(SampleFlags::CORRECTION) { return stroke.correct(event); }
         if !matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up) { return false; }
         let mut transform = self.event_transform(&event);

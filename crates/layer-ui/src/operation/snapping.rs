@@ -83,7 +83,7 @@ impl Snapping {
         let candidate = held.or_else(|| {
             self.rulers.iter().filter_map(|ruler| {
                 let at = if matches!(ruler.geometry, RulerGeometry::Straight { .. }) { position } else { origin };
-                let mut constraint = layer_core::choose_ruler(std::slice::from_ref(ruler), at, 6. * units)?;
+                let mut constraint = layer_core::choose_ruler(std::slice::from_ref(ruler), at, 6. * units, None)?;
                 constraint.resolve_at(position, 1. / units.max(1e-6));
                 constraint.direction?;
                 let distance = length(project(constraint)?);

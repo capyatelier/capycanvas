@@ -40,6 +40,10 @@ pub enum RulerAction {
     PerspectiveDirection { slot: u8 },
     PerspectiveEdge { slot: Option<u8> },
     PerspectiveFace { face: Option<PerspectiveFace> },
+    PerspectiveGrid { face: Option<PerspectiveFace> },
+    PerspectiveGridSnap,
+    StartMarkSquare,
+    ResetPerspectiveSquare,
     ToggleStationPoint,
     StartMatchPicture,
     DeletePerspectivePoint { slot: u8 },
@@ -88,6 +92,7 @@ pub(super) enum Grab {
     PerspectiveEdge { dir: Option<usize>, target: Option<usize> },
     PerspectiveAway(usize),
     PerspectiveStation,
+    PerspectiveGridCorner,
 }
 impl Grab {
     fn is_body(self) -> bool { matches!(self, Self::Body | Self::PerspectiveHorizon) }
@@ -119,6 +124,11 @@ impl Drag {
                 Grab::PerspectiveHorizon => perspective.move_horizon(self.press, self.current, page, PERSPECTIVE_CATCH_PX * unit),
                 Grab::PerspectiveEdge { dir: Some(dir), target } => perspective.set_edge(dir, self.press, self.current, target, page.x, unit),
                 Grab::PerspectiveStation => perspective.move_station(self.press, self.current, page),
+                Grab::PerspectiveGridCorner => {
+                    let corner = perspective.grid_corner().unwrap_or(self.press);
+                    let target = Point { x: corner.x + (self.current.x - self.press.x), y: corner.y + (self.current.y - self.press.y) };
+                    perspective.move_grid_corner(target, page.x, unit)
+                }
                 _ => perspective,
             });
         }
@@ -231,6 +241,7 @@ pub(super) struct RulerInteraction {
     pub(super) preview: Option<Ruler>,
     pub(super) drag: Option<Drag>,
     pub(super) matching: Option<super::perspective_guides::PerspectiveMatch>,
+    pub(super) prompt: Option<super::perspective_guides::PerspectivePrompt>,
     pub(super) shape_drag: Option<super::perspective_guides::ShapeDrag>,
     pub(super) choosing: super::ruler_choosing::RulerChoosing,
 }
@@ -249,6 +260,7 @@ impl Default for RulerInteraction {
             preview: None,
             drag: None,
             matching: None,
+            prompt: None,
             shape_drag: None,
             choosing: Default::default(),
         }
@@ -355,6 +367,13 @@ impl<B: CanvasRenderer> UiSession<B> {
             RulerAction::PerspectiveFace { face } => {
                 self.rulers.face = face;
             }
+            RulerAction::PerspectiveGrid { face } => {
+                let page = self.page_size();
+                self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry { *p = p.with_grid_face(face, page); })?;
+            }
+            RulerAction::PerspectiveGridSnap => self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry && let Some(g) = &mut p.grid { g.snap = !g.snap; })?,
+            RulerAction::StartMarkSquare => self.start_mark_square()?,
+            RulerAction::ResetPerspectiveSquare => self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry && let Some(g) = p.grid { *p = p.reset_square(g.face); })?,
             RulerAction::ToggleStationPoint => {
                 self.rulers.station_point = !self.rulers.station_point;
             }
@@ -538,6 +557,20 @@ impl<B: CanvasRenderer> UiSession<B> {
             Some(setting("ruler_angle", MessageId::TOOL_CONTROL_TRANSFORM_ANGLE, numeric, angle))
         });
         let page = self.page_size();
+        let grid_size = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. })
+            .then(|| geometry.and_then(|g| g.perspective()).and_then(|p| p.grid_size_px(page.x))).flatten()
+            .map(|px| {
+                let soft_max = (f64::from(page.x.min(page.y)) * 0.5).floor().clamp(2., 65_536.);
+                let soft_min = 4f64.min(soft_max * 0.5).max(1.);
+                let control = NumericControl {
+                    kind: NumericKind::Slider,
+                    mapping: NumericMapping::Log,
+                    soft_min,
+                    soft_max,
+                    ..NumericControl::whole_pixels(1., 65_536.)
+                };
+                setting("ruler_grid_size", MessageId::TOOL_PERSPECTIVE_GRID_SIZE, control, px.clamp(1., 65_536.))
+            });
         let lens = geometry.and_then(|g| g.perspective()).filter(|p| !p.is_isometric()).map(|p| {
             let mm = p.lens_mm(page);
             let numeric = NumericControl {
@@ -563,11 +596,11 @@ impl<B: CanvasRenderer> UiSession<B> {
             [
                 Some(setting(GUIDE_OPACITY, MessageId::TOOL_SETTING_OPACITY, GuideLook::opacity_control(), look.opacity)),
                 Some(setting(GUIDE_THICKNESS, MessageId::BRUSH_SETTINGS_THICKNESS, GuideLook::thickness_control(), look.thickness)),
-                geometry.and_then(|g| g.perspective()).map(|_| setting(GUIDE_LINES, MessageId::TOOL_CONTROL_RULER_LINES, GuideLook::lines_control(), f32::from(look.lines))),
+                geometry.and_then(|g| g.perspective()).filter(|p| p.grid.is_none()).map(|_| setting(GUIDE_LINES, MessageId::TOOL_CONTROL_RULER_LINES, GuideLook::lines_control(), f32::from(look.lines))),
             ].into_iter().flatten()
         });
-        if self.rulers.matching.is_some() { return look_items.collect(); }
-        sections.into_iter().chain(angle).chain(lens).chain(turn).chain(look_items).collect()
+        if self.rulers.matching.is_some() || self.rulers.prompt.is_some() { return look_items.collect(); }
+        sections.into_iter().chain(grid_size).chain(angle).chain(lens).chain(turn).chain(look_items).collect()
     }
     pub(super) fn set_guide_look(&mut self, id: &str, value: f32) -> Result<bool, String> {
         let control = self.ruler_controls().into_iter().find(|c| c.id == id).ok_or("Choose the Ruler tool first")?;
@@ -599,6 +632,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         };
         ruler.geometry = match (ruler.geometry.symmetry(), ruler.geometry.perspective(), shown_angle(ruler.geometry), ruler.geometry.angle()) {
             (Some(guide), ..) if id == "ruler_sections" => repeating(ruler.geometry, guide.mode, value as u8),
+            (_, Some(perspective), ..) if id == "ruler_grid_size" => RulerGeometry::Perspective(perspective.with_grid_size_px(value, self.page_size().x)),
             (_, Some(perspective), ..) if id == "ruler_lens" => RulerGeometry::Perspective(perspective.with_lens(value, self.page_size())),
             (_, Some(perspective), ..) if id == "ruler_turn" => RulerGeometry::Perspective(perspective.with_turn(value, self.page_size().x)),
             (_, _, Some(shown), Some(angle)) if id == "ruler_angle" && wrapped(value - shown, TAU) > ANGLE_ERROR => ruler.geometry.turned_to(angle + value - shown, self.page_middle()),
@@ -642,14 +676,18 @@ impl<B: CanvasRenderer> UiSession<B> {
         let missing = |id: PortableId| !self.engine.document().rulers().any(|r| r.id == id);
         let (preview, selected) = (self.rulers.preview.is_some_and(|r| missing(r.id)), self.rulers.selected.is_some_and(missing));
         let matching = self.rulers.matching.as_ref().is_some_and(|m| missing(m.ruler.id));
+        let prompt = self.rulers.prompt.is_some_and(|super::perspective_guides::PerspectivePrompt::MarkSquare { guide, .. }| {
+            !self.engine.document().rulers().any(|r| r.id == guide && r.geometry.perspective().is_some_and(|g| g.grid.is_some()))
+        });
         if matching { self.cancel_match_picture(); }
+        if prompt { self.cancel_perspective_prompt(); }
         if preview { self.undo_ruler_preview(); }
         if selected { self.rulers.selected = None; }
         let switched = layer_changed && self.follow_layer_guide();
         if switched { self.layer_interaction.changed = true; }
         let face_stale = self.shape_uses_perspective_face()
             && self.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-face", .. })) != self.perspective_face_option().as_ref();
-        if matching || preview || selected || switched || face_stale { self.refresh_tools(); }
+        if matching || prompt || preview || selected || switched || face_stale { self.refresh_tools(); }
     }
     fn follow_layer_guide(&mut self) -> bool {
         let Some(selected) = self.rulers.selected.and_then(|id| self.engine.document().rulers().find(|r| r.id == id)) else { return false };
@@ -663,7 +701,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         true
     }
     pub(super) fn ruler_options(&self) -> Vec<ToolOption> {
-        if self.rulers.matching.is_some() { return vec![self.guide_colors()]; }
+        if self.rulers.matching.is_some() || self.rulers.prompt.is_some() { return vec![self.guide_colors()]; }
         let ruler = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
         let saved = ruler.then(|| self.saved_guides()).flatten();
         saved
@@ -671,6 +709,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             .chain(self.symmetry_modes())
             .chain(self.perspective_directions())
             .chain(ruler.then(|| self.perspective_edge_sets()).flatten())
+            .chain(ruler.then(|| self.perspective_grid_options()).into_iter().flatten())
             .chain(self.guide_layers())
             .chain(ruler.then(|| self.guide_colors()))
             .collect()
@@ -783,6 +822,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn ruler_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
         if self.rulers.matching.is_some() { return self.match_pen(event, p); }
+        if self.rulers.prompt.is_some() { return self.prompt_pen(event, p); }
         self.ruler_contact(event, p, false).map(|_| ())
     }
     pub(super) fn operation_ruler_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
@@ -790,7 +830,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.ruler_contact(event, p, true)
     }
     pub(super) fn guide_hits(&self) -> Option<GuideHits> {
-        (self.guide_bar_tool() && self.rulers.visible).then(|| {
+        (self.guide_bar_tool() && self.rulers.visible && self.rulers.prompt.is_none()).then(|| {
             let mut points: Vec<_> = self.station_mark().map(|m| m.at).into_iter().collect();
             points.extend(self.match_hit_points());
             let guides = if self.rulers.matching.is_some() {
@@ -886,7 +926,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                             if dir.is_some() { drag.back.sample(p, dist_px, 1. / unit); }
                             drag.moved = dir.is_some();
                         }
-                        Grab::PerspectivePoint(_) | Grab::PerspectiveAway(_) | Grab::PerspectiveStation => drag.moved |= dist >= PERSPECTIVE_POINT_SLOP * unit,
+                        Grab::PerspectivePoint(_) | Grab::PerspectiveAway(_) | Grab::PerspectiveStation | Grab::PerspectiveGridCorner => drag.moved |= dist >= PERSPECTIVE_POINT_SLOP * unit,
                         _ => drag.moved |= dist > slop,
                     }
                 }
@@ -966,13 +1006,16 @@ impl<B: CanvasRenderer> UiSession<B> {
         if point.x < bounds.min.x || point.x > bounds.max.x || point.y < bounds.min.y || point.y > bounds.max.y { return None; }
         if uses_face {
             let mut guide = self.shape_perspective()?;
-            if let Some(face) = self.active_face(guide) {
+            let eff = self.effective_face(guide);
+            let at = eff.map_or(point, |f| self.grid_crossing(guide, Some(f), point));
+            if let Some(face) = eff {
                 let [a, b] = face.slots();
                 for slot in 0..3 { if slot != a && slot != b { guide.off.set(slot, true); } }
             }
-            return guide.constraint(point);
+            return guide.constraint(at, None);
         }
-        layer_core::choose_ruler(self.engine.document().working_rulers(), point, self.ruler_reach()).filter(|snap| snap.is_perspective())
+        layer_core::choose_ruler(self.engine.document().working_rulers(), point, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit())))
+            .filter(|snap| snap.is_perspective())
     }
     pub(super) fn active_ruler_constraint(&self) -> Option<RulerConstraint> {
         self.held_perspective_constraint()
@@ -1027,6 +1070,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
         }
         self.append_match_overlay(segments);
+        self.append_prompt_overlay(segments);
     }
 }
 

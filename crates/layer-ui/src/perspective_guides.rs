@@ -40,6 +40,11 @@ pub(super) fn perspective_point_reach(reach: f32) -> f32 {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum PerspectivePrompt {
+    MarkSquare { guide: PortableId, drag: Option<[Point; 2]> },
+}
+
+#[derive(Clone, Copy)]
 enum MatchDrag {
     New { start: Point, end: Point },
     End { edge: usize, end_index: usize, press: Point, current: Point },
@@ -127,10 +132,12 @@ fn away_mark_on_ray(from: Point, to: Point, view: Rect, covers: &[Bounds]) -> Op
 pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
     let targets = perspective.targets();
     let point_reach = if handles_only { reach } else { perspective_point_reach(reach) };
+    let grid_corner = (!handles_only).then(|| perspective.grid_corner()).flatten()
+        .filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveGridCorner));
     let point = perspective.settable().iter().copied().filter_map(|slot| match targets[slot] {
         PerspectiveTarget::Point(pt) => (pt.distance(p) <= point_reach).then_some((pt, Grab::PerspectivePoint(slot))),
         _ => None,
-    }).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
+    }).chain(grid_corner).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
     if point.is_some() || handles_only { return point; }
     let (Some(u), false) = (perspective.horizon_axis(), perspective.is_isometric()) else { return None };
     let o = perspective.origin();
@@ -208,7 +215,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             selected: !guide.off.contains(slot), action: UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: slot as u8 } },
             tap_action: None, preview: None, changed: false,
         }).collect();
-        Some(ToolOption::Checklist { id: "perspective-directions", label: self.localization().text(MessageId::TOOL_PERSPECTIVE_DIRECTIONS), items })
+        Some(ToolOption::Checklist { id: "perspective-directions", label: self.localization().text(MessageId::TOOL_PERSPECTIVE_DIRECTIONS), before: None, items })
     }
     pub(super) fn perspective_edge_sets(&self) -> Option<ToolOption> {
         let guide = self.selected_ruler()?.geometry.perspective()?;
@@ -239,16 +246,14 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn active_face(&self, guide: Perspective) -> Option<PerspectiveFace> {
         self.rulers.face.filter(|&face| guide.face_enabled(face))
     }
-    pub(super) fn perspective_face_option(&self) -> Option<ToolOption> {
-        let guide = self.shape_perspective().filter(|_| self.shape_uses_perspective_face())?;
-        let (l, chosen) = (self.localization(), self.active_face(guide));
-        let item = |id, face: Option<PerspectiveFace>| {
-            let enabled = face.is_none_or(|f| guide.face_enabled(f));
-            ToolSetItem {
-                enabled, disabled_reason: None, tooltip: None, label: l.text(id), icon: "",
-                selected: chosen == face, action: UiAction::Ruler { action: RulerAction::PerspectiveFace { face } },
-                tap_action: None, preview: None, changed: false,
-            }
+    pub(super) fn effective_face(&self, guide: Perspective) -> Option<PerspectiveFace> {
+        self.active_face(guide).or_else(|| guide.grid.map(|g| g.face).filter(|&f| guide.face_enabled(f)))
+    }
+    fn perspective_face_items(&self, guide: Perspective, none: MessageId, chosen: Option<PerspectiveFace>, action: impl Fn(Option<PerspectiveFace>) -> RulerAction) -> Vec<ToolSetItem> {
+        let l = self.localization();
+        let item = |id, face: Option<PerspectiveFace>| ToolSetItem {
+            enabled: face.is_none_or(|f| guide.face_enabled(f)), disabled_reason: None, tooltip: None, label: l.text(id), icon: "",
+            selected: chosen == face, action: UiAction::Ruler { action: action(face) }, tap_action: None, preview: None, changed: false,
         };
         let (first, second, a, b) = match guide.points {
             PerspectivePoints::One { .. } => (MessageId::TOOL_PERSPECTIVE_SIDE_WALL, MessageId::TOOL_PERSPECTIVE_FRONT, PerspectiveFace::Left, PerspectiveFace::Right),
@@ -257,13 +262,27 @@ impl<B: CanvasRenderer> UiSession<B> {
                 (MessageId::TOOL_PERSPECTIVE_LEFT_WALL, MessageId::TOOL_PERSPECTIVE_RIGHT_WALL, PerspectiveFace::from_slots(left, 2).unwrap(), PerspectiveFace::from_slots(right, 2).unwrap())
             }
         };
-        let items = vec![
-            item(MessageId::TOOL_PERSPECTIVE_AUTO, None),
-            item(MessageId::TOOL_PERSPECTIVE_FLOOR, Some(PerspectiveFace::Floor)),
-            item(first, Some(a)),
-            item(second, Some(b)),
-        ];
-        Some(guide_choice("perspective-face", l.text(MessageId::TOOL_PERSPECTIVE_FACE), None, items).with_choice_reset(Some(ChoiceReset::Item(0))))
+        vec![item(none, None), item(MessageId::TOOL_PERSPECTIVE_FLOOR, Some(PerspectiveFace::Floor)), item(first, Some(a)), item(second, Some(b))]
+    }
+    pub(super) fn perspective_face_option(&self) -> Option<ToolOption> {
+        let guide = self.shape_perspective().filter(|_| self.shape_uses_perspective_face())?;
+        let items = self.perspective_face_items(guide, MessageId::TOOL_PERSPECTIVE_AUTO, self.active_face(guide), |face| RulerAction::PerspectiveFace { face });
+        Some(guide_choice("perspective-face", self.localization().text(MessageId::TOOL_PERSPECTIVE_FACE), None, items).with_choice_reset(Some(ChoiceReset::Item(0))))
+    }
+    pub(super) fn perspective_grid_options(&self) -> Vec<ToolOption> {
+        let Some(guide) = self.selected_ruler().and_then(|r| r.geometry.perspective()) else { return Vec::new() };
+        let l = self.localization();
+        let items = self.perspective_face_items(guide, MessageId::SETTINGS_OFF, guide.grid.map(|g| g.face), |face| RulerAction::PerspectiveGrid { face });
+        let mut out = vec![guide_choice("perspective-grid", l.text(MessageId::TOOL_PERSPECTIVE_GRID), None, items).with_choice_reset(Some(ChoiceReset::Item(0)))];
+        let Some(grid) = guide.grid else { return out };
+        let item = |label: std::sync::Arc<str>, selected, action| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label, icon: "", selected,
+            action: UiAction::Ruler { action }, tap_action: None, preview: None, changed: false,
+        };
+        let (label_id, action) = if guide.has_square_mark(grid.face) { (MessageId::TOOL_PERSPECTIVE_RESET_SQUARE, RulerAction::ResetPerspectiveSquare) } else { (MessageId::TOOL_PERSPECTIVE_MARK_SQUARE, RulerAction::StartMarkSquare) };
+        out.push(ToolOption::Button { id: "perspective-grid-square", before: Some("ruler_angle"), item: item(l.text(label_id), false, action) });
+        out.push(ToolOption::Checklist { id: "perspective-grid-snap", label: std::sync::Arc::from(""), before: Some("ruler_angle"), items: vec![item(l.text(MessageId::TOOL_PERSPECTIVE_SNAP_TO_GRID), grid.snap, RulerAction::PerspectiveGridSnap)] });
+        out
     }
     pub(super) fn shape_drag_square(&self) -> bool {
         match self.layer_interaction.tool {
@@ -276,27 +295,41 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
     }
     pub(super) fn shape_waiting(&self) -> bool {
-        self.rulers.shape_drag.is_some_and(|d| d.held || (d.guide.is_some_and(|g| self.active_face(g).is_none()) && !d.moved))
+        self.rulers.shape_drag.is_some_and(|d| d.held || (d.guide.is_some_and(|g| self.effective_face(g).is_none()) && !d.moved))
     }
-    pub(super) fn begin_shape_drag(&mut self, p: Point, is_line: bool) {
-        let (guide, line) = if is_line {
+    pub(super) fn grid_crossing(&self, guide: Perspective, face: Option<PerspectiveFace>, p: Point) -> Point {
+        guide.grid.filter(|g| g.snap && face.is_none_or(|f| g.face == f))
+            .and_then(|_| guide.snap_grid_crossing(p, self.page_size().x, self.ruler_unit()))
+            .unwrap_or(p)
+    }
+    pub(super) fn grid_crossing_along(&self, snap: RulerConstraint, origin: Point, raw: Point) -> Point {
+        let Some(dir) = snap.direction.filter(|_| snap.is_perspective()) else { return raw };
+        self.working_perspective()
+            .and_then(|g| g.snap_grid_along(origin, dir, raw, self.page_size().x, self.ruler_unit()))
+            .unwrap_or(raw)
+    }
+    pub(super) fn begin_shape_drag(&mut self, p: Point, is_line: bool) -> Point {
+        let (guide, line, start) = if is_line {
             let snap = (self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight))
-                .then(|| layer_core::choose_ruler(self.engine.document().working_rulers(), p, self.ruler_reach()))
+                .then(|| layer_core::choose_ruler(self.engine.document().working_rulers(), p, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit()))))
                 .flatten();
-            (None, snap)
+            (None, snap, p)
         } else {
-            (self.shape_perspective(), None)
+            let guide = self.shape_perspective();
+            let start = guide.map_or(p, |g| self.effective_face(g).map_or(p, |f| self.grid_crossing(g, Some(f), p)));
+            (guide, None, start)
         };
         self.rulers.shape_drag = (guide.is_some() || line.is_some()).then(|| ShapeDrag {
-            guide, line, start: p, moved: false, held: false,
+            guide, line, start, moved: false, held: false,
             corridor: guide.map_or(0, |g| 7 & !g.off.mask()),
             bend: if guide.is_some() { FaceBend::Start } else { FaceBend::Straight },
             last_face: None, back: ReturnToStart::default(),
         });
+        start
     }
     pub(super) fn update_shape_drag(&mut self, p: Point, shift: bool, is_up: bool) {
         let (px_per_doc, page_w, square) = (1. / self.ruler_unit(), self.page_size().x, self.shape_drag_square());
-        let locked = self.rulers.shape_drag.and_then(|d| d.guide).and_then(|g| self.active_face(g));
+        let locked = self.rulers.shape_drag.and_then(|d| d.guide).and_then(|g| self.effective_face(g));
         let Some(drag) = self.rulers.shape_drag.as_mut() else { return };
         let dist_px = drag.start.distance(p) * px_per_doc;
         if drag.held {
@@ -359,7 +392,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let Some(drag) = self.rulers.shape_drag.as_mut() else { return false };
         if !drag.back.advance(now_ns) { return false; }
         (drag.held, drag.moved, drag.back, drag.last_face) = (true, false, ReturnToStart::default(), None);
-        if let Some(line) = &mut drag.line && line.has_choices() { line.direction = None; }
+        if let Some(line) = &mut drag.line && line.has_choices() { line.direction = None; line.origin = drag.start; }
         else if let Some(guide) = drag.guide { (drag.corridor, drag.bend) = (7 & !guide.off.mask(), FaceBend::Start); }
         self.layer_interaction.changed = true;
         true
@@ -369,13 +402,13 @@ impl<B: CanvasRenderer> UiSession<B> {
         if drag.held { return true; }
         let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
         let dist_px = drag.start.distance(end) / self.ruler_unit();
-        if let Some(guide) = drag.guide { self.active_face(guide).is_none() && (drag.back.discards(dist_px) || !drag.moved) }
+        if let Some(guide) = drag.guide { self.effective_face(guide).is_none() && (drag.back.discards(dist_px) || !drag.moved) }
         else { !self.interaction.modifiers.shift && drag.line.is_some_and(|l| l.has_choices()) && drag.back.discards(dist_px) }
     }
     pub(super) fn shape_face(&self, start: Point, end: Point, square: bool) -> Option<(PerspectiveFace, Projective, Perspective)> {
         let (drag, page_w) = (self.rulers.shape_drag?, self.page_size().x);
         let guide = drag.guide?;
-        let face = self.active_face(guide).or_else(|| match drag.bend {
+        let face = self.effective_face(guide).or_else(|| match drag.bend {
             FaceBend::Bent(face) => Some(face),
             _ => guide.face_for_drag(start, end, page_w, square, drag.last_face),
         })?;
@@ -401,7 +434,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
         if self.shape_waiting() {
             for slot in 0..3 { if !guide.off.contains(slot) { emit_slot(drag.start, slot); } }
-        } else if let FaceBend::Leg { first, elbow } = drag.bend && self.active_face(guide).is_none() {
+        } else if let FaceBend::Leg { first, elbow } = drag.bend && self.effective_face(guide).is_none() {
             emit_slot(drag.start, first);
             for slot in 0..3 { if slot != first && !guide.off.contains(slot) { emit_slot(elbow, slot); } }
         } else if let Some((face, _, _)) = self.shape_face(drag.start, end, self.shape_drag_square()) {
@@ -426,6 +459,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn station_mark(&self) -> Option<StationMark> {
         if self.rulers.matching.is_some()
+            || self.rulers.prompt.is_some()
             || !self.rulers.station_point
             || !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. })
         {
@@ -478,17 +512,20 @@ impl<B: CanvasRenderer> UiSession<B> {
             }).or_else(|| self.active_edge_target(p))
         }).flatten()
     }
+    fn enter_perspective_mode(&mut self, saved: Ruler) -> Result<(), String> {
+        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
+            self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } })?;
+            self.select_ruler(saved);
+        }
+        (self.rulers.drag, self.rulers.preview, self.rulers.matching, self.rulers.prompt) = (None, None, None, None);
+        Ok(())
+    }
     pub(super) fn start_match_picture(&mut self) -> Result<(), String> {
         let ruler = self.selected_ruler().ok_or("Select a guide first")?;
         let guide = ruler.geometry.perspective().ok_or("Select a guide first")?;
         let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
         let target = self.active_edge_target(guide);
-        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
-            self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } })?;
-            self.select_ruler(saved);
-        }
-        self.rulers.drag = None;
-        self.rulers.preview = None;
+        self.enter_perspective_mode(saved)?;
         self.rulers.matching = Some(PerspectiveMatch {
             ruler: saved, target, edges: Vec::new(), history: Vec::new(), active_pair: 0, slots: [None; 3], drag: None,
         });
@@ -507,8 +544,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         let Some(m) = self.rulers.matching.as_ref() else { return };
         let edges = m.draft_edges(unit).unwrap_or_else(|| m.edges.clone());
         let pairs: Vec<_> = edges.as_chunks::<2>().0.iter().filter_map(|pair| match_pair(pair[0], pair[1], page.x)).collect();
-        let single = m.target.and_then(|slot| m.ruler.geometry.perspective().map(|base| (base, slot)));
-        let solved = Perspective::from_matched(&pairs, page, single);
+        let base = m.ruler.geometry.perspective();
+        let single = base.zip(m.target);
+        let solved = Perspective::from_matched(&pairs, page, single).map(|(g, slots)| {
+            let g = if single.is_none() && let Some(prev) = base { g.carry_grid(prev, page) } else { g };
+            (g, slots)
+        });
         let ruler = m.ruler;
         self.rulers.preview = solved.map(|(g, _)| Ruler { geometry: RulerGeometry::Perspective(g), ..ruler });
         if let Some(m) = self.rulers.matching.as_mut() {
@@ -545,7 +586,59 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.layer_interaction.changed = true;
         true
     }
+    pub(super) fn start_mark_square(&mut self) -> Result<(), String> {
+        let ruler = self.selected_ruler().filter(|r| r.geometry.perspective().is_some_and(|p| p.grid.is_some())).ok_or("Turn the grid on first")?;
+        let saved = self.engine.document().rulers().find(|r| r.id == ruler.id).unwrap_or(ruler);
+        self.enter_perspective_mode(saved)?;
+        self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide: saved.id, drag: None });
+        Ok(())
+    }
+    pub(super) fn cancel_perspective_prompt(&mut self) -> bool {
+        let was = self.rulers.prompt.take().is_some();
+        if was { self.layer_interaction.changed = true; }
+        was
+    }
+    pub(super) fn perspective_prompt_caption(&self) -> Option<MessageId> {
+        self.rulers.prompt.map(|PerspectivePrompt::MarkSquare { .. }| MessageId::TOOL_PERSPECTIVE_MARK_SQUARE_PROMPT)
+    }
+    pub(super) fn prompt_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
+        let (unit, page_w) = (self.ruler_unit(), self.page_size().x);
+        let Some(PerspectivePrompt::MarkSquare { guide, drag }) = self.rulers.prompt else { return Ok(()) };
+        match event.phase {
+            PenPhase::Down => self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: Some([p, p]) }),
+            PenPhase::Move => if let Some([start, _]) = drag { self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: Some([start, p]) }); },
+            PenPhase::Up => {
+                let saved = self.engine.document().rulers().find(|r| r.id == guide);
+                if let Some([start, _]) = drag && start.distance(p) >= MATCH_MIN_EDGE_PX * unit
+                    && let Some(saved) = saved && let Some(updated) = saved.geometry.perspective().and_then(|g| g.mark_square(start, p, page_w, unit))
+                {
+                    self.rulers.prompt = None;
+                    let next = Ruler { geometry: RulerGeometry::Perspective(updated), ..saved };
+                    self.put_ruler(next)?;
+                    self.select_ruler(next);
+                    self.refresh_tools();
+                } else {
+                    self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: None });
+                }
+            }
+            PenPhase::Cancel => self.rulers.prompt = Some(PerspectivePrompt::MarkSquare { guide, drag: None }),
+            PenPhase::Hover => return Ok(()),
+        }
+        self.layer_interaction.changed = true;
+        Ok(())
+    }
+    pub(super) fn append_prompt_overlay(&self, segments: &mut Vec<CursorSegment>) {
+        let Some(PerspectivePrompt::MarkSquare { guide, drag: Some([start, end]) }) = self.rulers.prompt else { return };
+        let Some(p) = self.engine.document().rulers().find(|r| r.id == guide).and_then(|r| r.geometry.perspective()) else { return };
+        let Some(quad) = p.mark_square_quad(start, end, self.page_size().x, self.ruler_unit()) else { return };
+        let (map, look) = (self.document_to_logical(), self.state.settings.guide_look);
+        for i in 0..4 { segments.push(CursorSegment::guide(map(quad[i]), map(quad[(i + 1) % 4]), look.color.0, look.opacity, look.thickness * 1.5)); }
+    }
     pub(super) fn match_picture_key(&mut self, key: &str) -> Result<bool, String> {
+        if self.rulers.prompt.is_some() {
+            if key == "escape" { self.cancel_perspective_prompt(); self.refresh_tools(); return Ok(true); }
+            return Ok(false);
+        }
         if self.rulers.matching.is_none() { return Ok(false); }
         match key {
             "enter" => if self.match_can_done() { self.finish_match_picture(true)?; },
@@ -687,13 +780,40 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         if let Some(MatchDrag::New { start, end }) = m.drag { emit([start, end], true, false); }
     }
+    pub(super) fn visible_page_bounds(&self, bounds: Rect) -> Rect {
+        let [w, h] = self.state.camera.viewport;
+        if w == 0 || h == 0 { return bounds; }
+        let inv = self.state.camera.input_transform();
+        let corners = [
+            Point { x: 0., y: 0. },
+            Point { x: w as f32, y: 0. },
+            Point { x: w as f32, y: h as f32 },
+            Point { x: 0., y: h as f32 },
+        ].map(|p| inv.map(p));
+        let view = Rect::around(corners);
+        let min = Point { x: bounds.min.x.max(view.min.x), y: bounds.min.y.max(view.min.y) };
+        let max = Point { x: bounds.max.x.min(view.max.x), y: bounds.max.y.min(view.max.y) };
+        if min.x >= max.x || min.y >= max.y { Rect::default() } else { Rect { min, max } }
+    }
     pub(super) fn append_perspective_overlay(&self, segments: &mut Vec<CursorSegment>, ruler: &Ruler, p: Perspective, color: HexColor, bounds: Rect, view: Rect) {
         let (map, look, editing) = (self.document_to_logical(), self.state.settings.guide_look, self.guide_bar_tool());
         let picked = self.picked_perspective_slot(ruler, p);
-        for &slot in p.fan_slots() {
-            let alpha = look.opacity * if picked == Some(slot) { 0.55 } else { 0.25 };
-            for [from, to] in p.fan_lines(slot, bounds, look.lines) {
-                segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, (look.thickness * 0.85).max(0.75)));
+        if let Some(grid) = p.grid {
+            let visible = self.visible_page_bounds(bounds);
+            if !visible.is_empty() {
+                let slots = grid.face.slots();
+                let width = (look.thickness * 0.85).max(0.75);
+                for (axis, [from, to]) in p.grid_lines(visible, self.page_size().x, self.ruler_unit()) {
+                    let alpha = look.opacity * if picked == Some(slots[axis]) { 0.55 } else { 0.3 };
+                    segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, width));
+                }
+            }
+        } else {
+            for &slot in p.fan_slots() {
+                let alpha = look.opacity * if picked == Some(slot) { 0.55 } else { 0.25 };
+                for [from, to] in p.fan_lines(slot, bounds, look.lines) {
+                    segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, (look.thickness * 0.85).max(0.75)));
+                }
             }
         }
         if editing && self.rulers.selected == Some(ruler.id) && let Some(horizon) = p.horizon_line(bounds) && let Some(u) = p.horizon_axis() {
@@ -732,11 +852,12 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn append_perspective_handles(&self, segments: &mut Vec<CursorSegment>, ruler: &Ruler, p: Perspective, color: HexColor, view: Rect) {
         let (map, look, selected) = (self.document_to_logical(), self.state.settings.guide_look, self.rulers.selected == Some(ruler.id));
         let (targets, picked) = (p.targets(), self.picked_perspective_slot(ruler, p));
+        let busy = self.rulers.matching.is_some() || self.rulers.prompt.is_some();
         for &slot in p.settable() {
             let PerspectiveTarget::Point(pt) = targets[slot] else { continue };
             let at = map(pt);
             if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
-                if !selected || self.rulers.matching.is_some() {
+                if !selected || busy {
                     super::rulers::append_guide_handle(segments, at, false, false);
                 } else {
                     let is_picked = picked == Some(slot);
@@ -745,6 +866,16 @@ impl<B: CanvasRenderer> UiSession<B> {
                     if is_picked {
                         super::filter_handles::append_square_handle(segments, at, half + 3., false);
                     }
+                }
+            }
+        }
+        if selected && !busy && matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) && let Some(corner) = p.grid_corner() {
+            let at = map(corner);
+            if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
+                let half = super::operation::HANDLE_HALF_SIZE;
+                super::filter_handles::append_square_handle(segments, at, half, true);
+                if self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveGridCorner) {
+                    super::filter_handles::append_square_handle(segments, at, half + 3., false);
                 }
             }
         }
