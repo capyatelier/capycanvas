@@ -103,7 +103,7 @@ impl FakeOwner {
 
     fn query(&self) -> OwnerQuery {
         OwnerQuery {
-            startup_complete: true, paint_ready: true, frames_rendered: 1, frames_idle: true, frames_drawn: true, region_cache_prepared: true,
+            startup_complete: true, paint_ready: true, frames_rendered: 1, frames_idle: true, only_moving_effects: false, frames_drawn: true, region_cache_prepared: true,
             compiling_shaders: false, navigator_resize_pending: false, workspace_save_pending: false, ui_snapshot_deferred: false,
             thumbnails_pending: false, pending_document_edits: false, document_revision: self.checkpoint, camera_revision: 0,
             active_canvas: self.canvas, active_brush_preset: self.preset, active_brush_diameter: self.diameter, camera_zoom: self.zoom,

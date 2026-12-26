@@ -1808,6 +1808,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         };
         engine.sooner(backend)
     }
+    pub fn only_moving_effects(&self) -> bool {
+        self.presented_scene().has_animated_effects() && !self.has_pending_input() && !self.has_active_stroke()
+            && !self.wet.flowing() && !self.document_edits_queued() && !self.waits_on_backend()
+    }
     fn waits_on_backend(&self) -> bool {
         self.backend.waits_for_frame_slot() || self.pending_frame.as_ref().is_some_and(|frame| frame.held)
             && !self.cancels_held_contact()

@@ -3393,6 +3393,7 @@ impl OwnerRuntime {
             ),
             frames_rendered: engine.metrics().frames,
             frames_idle: engine.backend().frames_idle() && !self.needs_present && !matches!(self.frame_demand(now_ns), Demand::Work | Demand::Animate),
+            only_moving_effects: engine.only_moving_effects() && engine.backend().frames_drawn(),
             frames_drawn: engine.backend().frames_drawn(),
             region_cache_prepared: engine.backend().region_cache_prepared(),
             compiling_shaders: engine.backend().compiling_shaders(),

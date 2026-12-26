@@ -225,6 +225,7 @@ pub struct OwnerQuery {
     pub paint_ready: bool,
     pub frames_rendered: u64,
     pub frames_idle: bool,
+    pub only_moving_effects: bool,
     pub frames_drawn: bool,
     pub region_cache_prepared: bool,
     pub compiling_shaders: bool,

@@ -84,3 +84,17 @@ fn an_opened_file_is_the_active_drawing_before_the_next_request_runs() {
     film.close();
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn a_moving_filter_is_filmed_while_it_animates() {
+    let directory = std::env::temp_dir().join(format!("capy-film-moving-{}", std::process::id()));
+    let mut film = Film::launch();
+    assert_eq!(film.ask(json!({"do": "canvas", "width": 400, "height": 300})), json!({"ok": true}));
+    assert_eq!(film.ask(json!({"do": "act", "action": {"type": "effect", "action": {"op": "insert", "effect": "vhs"}}})), json!({"ok": true}));
+    let filmed = film.ask(json!({"do": "play", "cues": [], "until_s": 0.5, "fps": 30, "frames": directory}));
+    assert_eq!(filmed["frames"], 15, "{filmed}");
+    film.close();
+    let frames = [2, 12].map(|frame| picture(&directory.join(format!("{frame:05}.png"))));
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(frames[0] != frames[1], "the tape noise stood still");
+}

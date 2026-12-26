@@ -145,7 +145,7 @@ pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl F
         let now = Instant::now();
         if query.compiling_shaders { deadline = (deadline + (now - polled)).min(limit); }
         polled = now;
-        let idle = |query: &OwnerQuery| query.frames_idle && !query.pending_document_edits && !query.workspace_busy
+        let idle = |query: &OwnerQuery| (query.frames_idle || query.only_moving_effects) && !query.pending_document_edits && !query.workspace_busy
             && !query.workspace_save_pending && !query.ui_snapshot_deferred && !query.thumbnails_pending
             && !query.navigator_resize_pending && settled(query);
         if idle(&query) && app.sync_compositor() {
@@ -156,7 +156,7 @@ pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl F
         if Instant::now() >= deadline {
             return Err(timed_out.into());
         }
-        step();
+        if !query.only_moving_effects || query.compiling_shaders { step(); }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
