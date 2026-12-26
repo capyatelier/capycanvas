@@ -183,6 +183,7 @@ pub fn read_brush_file<R: Read + Seek>(
 
 pub(super) fn stamp_brush_base() -> BTreeMap<String, f32> {
     BTreeMap::from([
+        ("opacity".into(), 1.0),
         ("roundness".into(), 1.0),
         ("squash_direction".into(), 0.0),
         ("angle".into(), 0.0),

@@ -179,6 +179,12 @@ fn read_photoshop(presets: &[Descriptor]) -> ReadBrushArchive {
 }
 
 #[test]
+fn a_photoshop_brush_that_names_no_opacity_paints_at_full_opacity() {
+    let brush = read_photoshop(&[photoshop_round("Plain")]).imported.pack.brushes[0].painted().unwrap();
+    assert_eq!((brush.opacity, brush.flow), (1.0, 1.0));
+}
+
+#[test]
 fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export() {
     let preset = |control| photoshop_round("Controlled")
         .with("useTipDynamics", Value::Boolean(true))
