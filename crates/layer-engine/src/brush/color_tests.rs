@@ -53,7 +53,7 @@ fn document_hsl_dynamics_match_independent_encoded_reference_vectors() {
             [-0.4, -0.2, 0.07],
             [0.7057836734693879, 0.9030204081632653, 0.21697959183673476],
         ),
-        ([0.5, 0.5, 0.5], [0.7, 0.3, 0.1], [0.528, 0.48, 0.72]),
+        ([0.5, 0.5, 0.5], [0.7, 0.3, 0.1], [0.6, 0.6, 0.6]),
         (
             [0.1, 0.8, 0.8],
             [0.4, -0.2, 0.3],
@@ -95,6 +95,27 @@ fn document_hsl_dynamics_match_independent_encoded_reference_vectors() {
                     assert_eq!(layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush).opacity, brush.opacity);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn black_gray_and_white_paint_stays_neutral_when_a_brush_changes_its_color() {
+    use layer_core::{AmplitudeLaw, BrushColorDynamics};
+    for law in [AmplitudeLaw::Symmetric, AmplitudeLaw::OneSided] {
+        for gray in [0., 0.2, 0.75, 1.] {
+            let mut brush = adjusted_brush(RgbSpace::Srgb, [gray; 3], [0.3, 0.4, -0.1]);
+            brush.shape.amplitude_law = law;
+            brush.color_dynamics = BrushColorDynamics {
+                stamp_hue_jitter: 0.2, stamp_saturation_jitter: 0.5, stamp_lightness_jitter: 0.3,
+                stroke_hue_jitter: 0.1, stroke_saturation_jitter: 0.3, stroke_lightness_jitter: 0.2,
+                ..Default::default()
+            };
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            let mut dabs = emit(&mut generator, &brush);
+            generator.append(point(300.), &brush, &mut dabs);
+            assert!(dabs.len() > 4);
+            for [r, g, b, _] in dabs.iter().map(|dab| dab.color_rgba_linear) { assert_eq!((r, g), (g, b), "{law:?} {gray}"); }
         }
     }
 }

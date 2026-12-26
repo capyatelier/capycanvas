@@ -3454,7 +3454,8 @@ fn resolve_one_sided_color(
         let (h0, s0) = if delta <= 1e-5 { (0.0, 0.0) } else {
             (hue_turns(enc.map(f64::from), f64::from(val), f64::from(delta)) as f32, delta / val)
         };
-        let (h, s, v) = ((h0 + dh).rem_euclid(1.0), (sk * s0 + sb).clamp(0.0, 1.0), (vk * val + vb).clamp(0.0, 1.0));
+        let s = if s0 == 0.0 { 0.0 } else { (sk * s0 + sb).clamp(0.0, 1.0) };
+        let (h, v) = ((h0 + dh).rem_euclid(1.0), (vk * val + vb).clamp(0.0, 1.0));
         enc = [5.0, 3.0, 1.0].map(|n| {
             let k = 6.0 * (h + n / 6.0).rem_euclid(1.0);
             v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
@@ -3491,8 +3492,8 @@ fn resolve_color(
         let (low, high) = (encoded.into_iter().fold(0.0_f64, f64::min), encoded.into_iter().fold(1.0_f64, f64::max));
         let span = high - low;
         let (h, s, l) = rgb_to_hsl(encoded.map(|v| (v - low) / span));
-        let rgb = hsl_to_rgb((h + f64::from(hue)).rem_euclid(1.0), (s + f64::from(sat)).clamp(0.0, 1.0),
-            (l + f64::from(lit)).clamp(0.0, 1.0));
+        let s = if s == 0.0 { 0.0 } else { (s + f64::from(sat)).clamp(0.0, 1.0) };
+        let rgb = hsl_to_rgb((h + f64::from(hue)).rem_euclid(1.0), s, (l + f64::from(lit)).clamp(0.0, 1.0));
         linear = rgb.map(|v| space.decode(v * span + low) as f32);
     }
     [linear[0], linear[1], linear[2], mix_color(primary[3], sec[3], secondary_mix) * opacity.clamp(0.0, 1.0)]
