@@ -25639,6 +25639,38 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_shown_after_the_canvas_stopped_twice_is_painted_again() {
+        let (dir, roots) = temp_roots("shown-after-canvas-stopped");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        create_saved_drawing(&mut owner, "First");
+        let first = owner.runtime().drawing_tabs.selected();
+        create_saved_drawing(&mut owner, "Second");
+        let second = owner.runtime().drawing_tabs.selected();
+        let painted = |o: &OwnerFixture, tab| {
+            o.runtime().drawing_tabs.selected() == tab
+                && o.runtime().awaiting_document_frame.is_none()
+                && o.session().engine().backend().drawing_complete()
+        };
+
+        owner.disconnect_next_spawn_before_startup();
+        owner.send(OwnerMsg::SelectDrawingTab(first.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().canvas_respawned && painted(o, first)), "the first failure restarts the canvas");
+        owner.disconnect_next_spawn_before_startup();
+        owner.send(OwnerMsg::SelectDrawingTab(second.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == second && o.canvas_stopped()), "the second failure stops it");
+        owner.send(OwnerMsg::SelectDrawingTab(first.to_string()));
+        assert!(settle_until(&mut owner, |o| painted(o, first)), "a new canvas paints the next drawing");
+        assert_eq!(owner.host_error(), None);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settled_host_drops_reclaimed_borrowed_texture_on_failed_last_close_without_replaying_travel() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let (dir, roots) = temp_roots("r8-settled-host-consumed-close");

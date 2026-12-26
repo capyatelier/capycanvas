@@ -750,7 +750,6 @@ struct OwnerRuntime {
     needs_present: bool,
     pending_regions: u32,
     waiting_for_worker: bool,
-    canvas_stopped: bool,
     canvas_respawned: bool,
     navigation_input_ns: u64,
     view_ui_ns: u64,
@@ -1413,7 +1412,7 @@ impl OwnerRuntime {
     }
 
     fn sync_navigator(&mut self, now_ns: u64) -> Result<(), String> {
-        if self.is_canvas_idle() || self.canvas_stopped {
+        if self.is_canvas_idle() || self.session.rendering_suspended() {
             return self.session.renderer_mut().set_navigator(None).map_err(|e| e.to_string());
         }
         let extent = self.navigator.extent(now_ns);
@@ -1437,7 +1436,7 @@ impl OwnerRuntime {
     }
 
     fn forward_navigator(&mut self, now_ns: u64) -> Option<u64> {
-        if self.is_canvas_idle() || self.canvas_stopped {
+        if self.is_canvas_idle() || self.session.rendering_suspended() {
             if self.host_textures.has_navigator_image() || self.navigator.forwarded != (0, 0) {
                 self.reset_navigator_host(true);
                 let _ = self.session.renderer_mut().set_navigator(None);
@@ -1619,11 +1618,11 @@ impl OwnerRuntime {
 
     fn frame_demand(&self, now_ns: u64) -> Demand {
         let canvas_idle = self.is_canvas_idle();
-        self.shared.composed_chrome.set_canvas_idle(canvas_idle || self.canvas_stopped);
+        self.shared.composed_chrome.set_canvas_idle(canvas_idle || self.session.rendering_suspended());
         if canvas_idle {
             self.session.sync_shader_idle(layer_render::FrameDemand::Wait);
         }
-        if self.waiting_for_worker || self.canvas_stopped || canvas_idle {
+        if self.waiting_for_worker || self.session.rendering_suspended() || canvas_idle {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
@@ -2813,7 +2812,7 @@ impl OwnerRuntime {
     }
 
     fn stop_canvas(&mut self, error: String) -> Result<(), String> {
-        if std::mem::replace(&mut self.canvas_stopped, true) {
+        if self.session.rendering_suspended() {
             return Ok(());
         }
         self.reset_navigator_host(true);
@@ -3358,7 +3357,6 @@ impl OwnerRuntime {
         renderer.present_frames = true;
         let (_, replaced) = self.session.replace_renderer(renderer)?;
         self.session.defer_publication(replaced);
-        self.canvas_stopped = false;
         self.session.set_host_error(None);
         let res = self.finish_active_session_swap(SwapPublish::Caller);
         if self.gallery.is_canvas_idle() {
@@ -3836,7 +3834,6 @@ impl OwnerRuntime {
             needs_present: true,
             pending_regions: 0,
             waiting_for_worker: false,
-            canvas_stopped: false,
             canvas_respawned: false,
             navigation_input_ns: 0,
             view_ui_ns: 0,
@@ -4154,7 +4151,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::StopScroll => self.rt.stop_pan_momentum(),
             OwnerMsg::CanvasGeometry { layout } => {
-                self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.canvas_stopped);
+                self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.session.rendering_suspended());
                 self.rt.session.set_mouse_double_click_ns(layout.double_click.interval_ns);
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
                 let scale = OutputScale::new(layout.scale);
