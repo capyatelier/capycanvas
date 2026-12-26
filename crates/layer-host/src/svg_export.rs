@@ -343,14 +343,53 @@ fn has_visible_modifiers(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
         || scene.clipped(h).iter().any(|&c| scene.occurrence(c).is_some_and(|o| o.visible))
 }
 
+fn reads_backdrop(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
+    let Some(occ) = scene.occurrence(h) else { return false };
+    if !occ.visible || matches!(occ.content, OccurrenceContent::Selection(_)) {
+        return false;
+    }
+    if scene.attachment_target(h).is_none()
+        && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment)
+    {
+        return true;
+    }
+    match occ.blend {
+        LayerBlend::Normal => false,
+        LayerBlend::PassThrough if matches!(occ.content, OccurrenceContent::Stack(_)) => {
+            scene.children(Some(h)).iter().any(|&child| {
+                scene.attachment_target(child).is_none() && reads_backdrop(scene, child)
+            })
+        }
+        _ => true,
+    }
+}
+
 fn needs_backdrop(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
+    let Some(occ) = scene.occurrence(h) else { return false };
+    if !occ.visible {
+        return false;
+    }
     let standalone_adjustment = scene.attachment_target(h).is_none()
         && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment);
-    standalone_adjustment
-        || scene.occurrence(h).is_some_and(|o| {
-            !matches!(o.blend, LayerBlend::Normal | LayerBlend::PassThrough)
-                && css_blend_mode(o.blend, scene.composition().blend).is_none()
-        })
+    if standalone_adjustment {
+        return true;
+    }
+    if !matches!(occ.blend, LayerBlend::Normal | LayerBlend::PassThrough)
+        && css_blend_mode(occ.blend, scene.composition().blend).is_none()
+    {
+        return true;
+    }
+    if matches!(occ.content, OccurrenceContent::Stack(_)) && occ.blend == LayerBlend::PassThrough {
+        if occ.opacity < 0.9999 || has_visible_modifiers(scene, h) {
+            return reads_backdrop(scene, h);
+        }
+        return scene.children(Some(h)).iter().any(|&child| {
+            scene.attachment_target(child).is_none()
+                && !matches!(scene.occurrence(child).map(|o| &o.content), Some(OccurrenceContent::Selection(_)))
+                && needs_backdrop(scene, child)
+        });
+    }
+    false
 }
 
 fn emit_stack(
@@ -396,7 +435,7 @@ fn emit_stack(
                     emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, css_blend);
                 }
             }
-            OccurrenceContent::Stack(_) if !modifiers && !(occ.blend == LayerBlend::PassThrough && occ.opacity < 0.9999) => {
+            OccurrenceContent::Stack(_) if !modifiers => {
                 let mut inner = String::new();
                 emit_stack(&mut inner, renderer, scene, Some(h), doc_extent, out_extent)?;
                 if !inner.is_empty() {
@@ -443,9 +482,7 @@ fn emit_stack(
             _ => {
                 let mut members = Vec::new();
                 collect_subtree_members(scene, h, &mut members);
-                let bake_opacity = matches!(occ.content, OccurrenceContent::Stack(_)) && occ.blend == LayerBlend::PassThrough;
-                let (neutralize, opacity, blend) = if bake_opacity { (None, 1.0, None) } else { (Some(h), occ.opacity, css_blend) };
-                emit_raster_image(out, renderer, members, neutralize, [doc_extent, out_extent], opacity, blend)?;
+                emit_raster_image(out, renderer, members, Some(h), [doc_extent, out_extent], occ.opacity, css_blend)?;
             }
         }
     }
@@ -1038,5 +1075,185 @@ mod tests {
         let flat_svg = export_svg(&mut host);
         assert!(flat_svg.contains("<rect "), "flat paper must remain a rect:\n{flat_svg}");
         assert!(!flat_svg.contains("<image "), "flat paper with vector shape must emit no PNG:\n{flat_svg}");
+    }
+
+    fn assert_svg_matches_png_at(host: &mut NativeHost, size: u32, [x, y]: [u32; 2], label: &str) -> String {
+        let [svg, png] = export(host, [svg_recipe(), ExportRecipe::web_share()]);
+        let svg_str = String::from_utf8(svg).unwrap();
+        let svg_pix = render_svg(&svg_str, size, size);
+        let ref_pix = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let s = svg_pix.pixel(x, y).unwrap();
+        let r = ref_pix.pixel(x, y).unwrap();
+        let a = [s.red(), s.green(), s.blue(), s.alpha()];
+        let b = [r.red(), r.green(), r.blue(), r.alpha()];
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3),
+            "{label} diverged: SVG {a:?} vs PNG {b:?}"
+        );
+        svg_str
+    }
+
+    #[test]
+    fn svg_export_passthrough_folder_composites_against_backdrop() {
+        let mut document = Document::new(
+            layer_core::authored::PortableId::random(),
+            32,
+            32,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut document).blend = BlendSpace::Perceptual;
+        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+        *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [32, 32], layer_ui::Platform::Mac).unwrap();
+        host.session.import_layer_source("Backdrop", banded_source([32, 32], &[[220, 140, 80, 255]])).unwrap();
+        let mut with_shape = host.session.document_snapshot().unwrap();
+        let (_, edit) = with_shape.create_vector_layer_edit(
+            "Shape",
+            solid_rect_object([32., 32.], [0.25, 0.7, 0.9, 1.0]),
+            None,
+            0,
+        ).unwrap();
+        with_shape.apply(edit).unwrap();
+        let gpu2 = WgpuRasterizer::new_native_headless(with_shape.composition().color).unwrap();
+        *host.session = UiSession::new(Renderer(Some(gpu2.into())), with_shape, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let shape = host.session.state().layers.iter().find(|l| l.label == "Shape").unwrap().id;
+        host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: shape, value: LayerBlend::Multiply as u32 } }).unwrap();
+        host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: shape, extend: false, toggle: false } }).unwrap();
+        host.session.dispatch(UiAction::Layer { action: LayerAction::GroupSelected }).unwrap();
+        let group = host.session.state().layers.iter().find(|l| l.group).unwrap().id;
+        host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: group, value: LayerBlend::PassThrough as u32 } }).unwrap();
+        host.session.dispatch(UiAction::SetLayerOpacity { id: Some(group), opacity: 0.5 }).unwrap();
+        assert_svg_matches_png_at(&mut host, 32, [16, 16], "50% PassThrough folder with Multiply shape");
+
+        let mut adj_doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            32,
+            32,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut adj_doc).blend = BlendSpace::Perceptual;
+        let invert = layer_core::bundled_effect_catalog().get("invert").unwrap().program.clone();
+        let invert_app = layer_core::EffectApplication::new(invert, Vec::new(), [32, 32]);
+        let invert_eh = adj_doc.artwork.effects.insert(layer_core::authored::PortableId::random(), invert_app).unwrap();
+        let invert_occ = adj_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Effect(invert_eh), "Invert"),
+        ).unwrap();
+        let group_stack = adj_doc.artwork.stacks.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::authored::Stack { entries: vec![invert_occ] },
+        ).unwrap();
+        let mut group_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(group_stack), "PassGroup");
+        group_occ_val.blend = LayerBlend::PassThrough;
+        let group_occ = adj_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), group_occ_val).unwrap();
+        let root_stack = adj_doc.artwork.compositions.get(adj_doc.artwork.root).unwrap().result;
+        adj_doc.artwork.stacks.get_mut(root_stack).unwrap().entries.insert(0, group_occ);
+        let adj_doc = Document::from_artwork(adj_doc.artwork).unwrap();
+
+        let adj_gpu = WgpuRasterizer::new_native_headless(adj_doc.composition().color).unwrap();
+        *host.session = UiSession::new(Renderer(Some(adj_gpu.into())), adj_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let bottom = host.session.state().layers.iter().find(|l| l.label == "Layer 1").unwrap().id;
+        host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: bottom, extend: false, toggle: false } }).unwrap();
+        host.session.import_layer_source("Backdrop", banded_source([32, 32], &[[200, 120, 60, 255]])).unwrap();
+        assert_svg_matches_png_at(&mut host, 32, [16, 16], "100% PassThrough folder with Invert adjustment");
+
+        let mut iso_doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            32,
+            32,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut iso_doc).blend = BlendSpace::Perceptual;
+        let below_vec = iso_doc.artwork.vectors.insert(
+            layer_core::authored::PortableId::random(),
+            solid_rect_object([32., 32.], [0.8, 0.2, 0.2, 1.0]),
+        ).unwrap();
+        let below_occ = iso_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Vector(below_vec), "BelowIso"),
+        ).unwrap();
+        let inner_vec = iso_doc.artwork.vectors.insert(
+            layer_core::authored::PortableId::random(),
+            solid_rect_object([32., 32.], [0.2, 0.8, 0.2, 1.0]),
+        ).unwrap();
+        let inner_occ = iso_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Vector(inner_vec), "Inner"),
+        ).unwrap();
+        let invert = layer_core::bundled_effect_catalog().get("invert").unwrap().program.clone();
+        let invert_eh = iso_doc.artwork.effects.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::EffectApplication::new(invert, Vec::new(), [32, 32]),
+        ).unwrap();
+        let invert_occ = iso_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Effect(invert_eh), "Invert"),
+        ).unwrap();
+        let pass_stack = iso_doc.artwork.stacks.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::authored::Stack { entries: vec![invert_occ] },
+        ).unwrap();
+        let mut pass_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(pass_stack), "PassInsideIso");
+        pass_occ_val.blend = LayerBlend::PassThrough;
+        let pass_occ = iso_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), pass_occ_val).unwrap();
+        let iso_stack = iso_doc.artwork.stacks.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::authored::Stack { entries: vec![pass_occ, inner_occ] },
+        ).unwrap();
+        let iso_occ = iso_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Stack(iso_stack), "Isolated"),
+        ).unwrap();
+        let root_stack = iso_doc.artwork.compositions.get(iso_doc.artwork.root).unwrap().result;
+        let root_entries = &mut iso_doc.artwork.stacks.get_mut(root_stack).unwrap().entries;
+        root_entries.insert(0, below_occ);
+        root_entries.insert(0, iso_occ);
+        let iso_doc = Document::from_artwork(iso_doc.artwork).unwrap();
+        let iso_gpu = WgpuRasterizer::new_native_headless(iso_doc.composition().color).unwrap();
+        *host.session = UiSession::new(Renderer(Some(iso_gpu.into())), iso_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let iso_svg = assert_svg_matches_png_at(&mut host, 32, [16, 16], "PassThrough inside isolated folder");
+        assert!(iso_svg.contains("<path "), "vector below isolated folder must stay editable:\n{iso_svg}");
+
+        let mut normal_doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            32,
+            32,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut normal_doc).blend = BlendSpace::Perceptual;
+        let under_vec = normal_doc.artwork.vectors.insert(
+            layer_core::authored::PortableId::random(),
+            solid_rect_object([32., 32.], [0.85, 0.3, 0.2, 1.0]),
+        ).unwrap();
+        let under_occ = normal_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Vector(under_vec), "Under"),
+        ).unwrap();
+        let over_vec = normal_doc.artwork.vectors.insert(
+            layer_core::authored::PortableId::random(),
+            solid_rect_object([32., 32.], [0.15, 0.45, 0.9, 1.0]),
+        ).unwrap();
+        let over_occ = normal_doc.artwork.occurrences.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::Occurrence::new(OccurrenceContent::Vector(over_vec), "Over"),
+        ).unwrap();
+        let pass_stack = normal_doc.artwork.stacks.insert(
+            layer_core::authored::PortableId::random(),
+            layer_core::authored::Stack { entries: vec![over_occ] },
+        ).unwrap();
+        let mut pass_occ_val = layer_core::Occurrence::new(OccurrenceContent::Stack(pass_stack), "PassNormal");
+        pass_occ_val.blend = LayerBlend::PassThrough;
+        pass_occ_val.opacity = 0.5;
+        let pass_occ = normal_doc.artwork.occurrences.insert(layer_core::authored::PortableId::random(), pass_occ_val).unwrap();
+        let root_stack = normal_doc.artwork.compositions.get(normal_doc.artwork.root).unwrap().result;
+        let root_entries = &mut normal_doc.artwork.stacks.get_mut(root_stack).unwrap().entries;
+        root_entries.insert(0, under_occ);
+        root_entries.insert(0, pass_occ);
+        let normal_doc = Document::from_artwork(normal_doc.artwork).unwrap();
+        let normal_gpu = WgpuRasterizer::new_native_headless(normal_doc.composition().color).unwrap();
+        *host.session = UiSession::new(Renderer(Some(normal_gpu.into())), normal_doc, [32, 32], layer_ui::Platform::Mac).unwrap();
+        let normal_svg = assert_svg_matches_png_at(&mut host, 32, [16, 16], "50% PassThrough folder with Normal shape");
+        assert_eq!(normal_svg.matches("<path ").count(), 2, "both shapes must stay editable paths:\n{normal_svg}");
+        assert!(!normal_svg.contains("<image "), "Normal-only 50% PassThrough folder must emit no PNG:\n{normal_svg}");
     }
 }
