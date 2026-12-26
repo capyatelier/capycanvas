@@ -2560,6 +2560,47 @@ fn clip_studio_hue_variation_imports_by_stroke_and_by_tip() {
 }
 
 #[test]
+fn clip_studio_saturation_and_brightness_variation_import_by_stroke_and_by_tip() {
+    let random = |least: i32| SqlValue::Blob(make_effector(0x80, [0, 0, 0, least as u32], &[]));
+    let rows = [
+        ("Even", 0, 0, 1, 1, 35.0, 12.0, 20.0, 8.0, -100),
+        ("Raised", 0, 0, 1, 1, 35.0, 12.0, 20.0, 8.0, 10),
+        ("Off", 0, 0, 0, 0, 35.0, 12.0, 20.0, 8.0, -100),
+        ("Two stroke", 0, 50, 1, 1, 35.0, 12.0, 20.0, 8.0, -100),
+        ("Two tip", 50, 0, 1, 1, 35.0, 12.0, 20.0, 8.0, -100),
+        ("Out of range", 0, 0, 1, 1, 101.0, 0.0, -5.0, 150.0, -100),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(r, id)| vec![SqlValue::Text(r.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSubColor INTEGER, BrushStrokeSubColor INTEGER, BrushChangeStrokeColor INTEGER, BrushChangePatternColor INTEGER, \
+             BrushStrokeSaturationChange REAL, BrushStrokeValueChange REAL, BrushSaturationChange REAL, BrushValueChange REAL, BrushSaturationChangeEffector BLOB, BrushValueChangeEffector BLOB)",
+            rows.iter().zip(1..).map(|(r, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Int(r.1), SqlValue::Int(r.2), SqlValue::Int(r.3), SqlValue::Int(r.4),
+                SqlValue::Real(r.5), SqlValue::Real(r.6), SqlValue::Real(r.7), SqlValue::Real(r.8), random(r.9), random(r.9),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "sat-val.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let got = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let dyn_ = brush.to_snapshot().unwrap().color_dynamics;
+        [
+            (brush.settings.get("stroke_saturation_jitter").copied(), dyn_.stroke_saturation_jitter),
+            (brush.settings.get("stroke_lightness_jitter").copied(), dyn_.stroke_lightness_jitter),
+            (brush.settings.get("stamp_saturation_jitter").copied(), dyn_.stamp_saturation_jitter),
+            (brush.settings.get("stamp_lightness_jitter").copied(), dyn_.stamp_lightness_jitter),
+        ]
+    };
+    assert_eq!(got("Even"), [(Some(0.35), 0.35), (Some(0.12), 0.12), (Some(0.2), 0.2), (Some(0.08), 0.08)]);
+    assert_eq!(got("Raised"), [(Some(0.35), 0.35), (Some(0.12), 0.12), (None, 0.0), (None, 0.0)]);
+    for empty in ["Off", "Two stroke", "Two tip", "Out of range"] {
+        assert_eq!(got(empty), [(None, 0.0); 4], "{empty}");
+    }
+}
+
+#[test]
 fn clip_studio_sub_colour_blends_with_the_secondary_colour() {
     let random = |on: u32, least: u32| SqlValue::Blob(make_effector(on, [0, 0, 0, least], &[]));
     let secondary = |db: Vec<u8>| {

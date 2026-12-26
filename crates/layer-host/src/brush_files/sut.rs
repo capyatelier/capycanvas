@@ -695,19 +695,32 @@ pub fn read_sut(
         if num("compositemode") == Some(2.0) && num("brushusewatercolor") == Some(0.0) && num("brushusewatercolor2").is_none_or(|v| v == 0.0) {
             settings.insert("blend_mode".into(), BrushBlendMode::Multiply as u8 as f32);
         }
+        let share = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 100.0).map(|v| (v / 100.0) as f32);
         if num("brushsubcolor") == Some(0.0) && num("brushstrokesubcolor") == Some(0.0) {
             let turn = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 180.0).map(|v| (v / 360.0) as f32);
-            if num("brushchangestrokecolor") == Some(1.0) && let Some(hue) = turn("brushstrokehuechange") {
-                settings.insert("stroke_hue_jitter".into(), hue);
+            if num("brushchangestrokecolor") == Some(1.0) {
+                for (key, value) in [
+                    ("stroke_hue_jitter", turn("brushstrokehuechange")),
+                    ("stroke_saturation_jitter", share("brushstrokesaturationchange")),
+                    ("stroke_lightness_jitter", share("brushstrokevaluechange")),
+                ] {
+                    if let Some(amount) = value { settings.insert(key.into(), amount); }
+                }
             }
-            if num("brushchangepatterncolor") == Some(1.0)
-                && effector("brushhuechangeeffector").and_then(|e| e.random_floor_alone()) == Some(-100)
-                && let Some(hue) = turn("brushhuechange")
-            {
-                settings.insert("stamp_hue_jitter".into(), hue);
+            if num("brushchangepatterncolor") == Some(1.0) {
+                for (eff, key, value) in [
+                    ("brushhuechangeeffector", "stamp_hue_jitter", turn("brushhuechange")),
+                    ("brushsaturationchangeeffector", "stamp_saturation_jitter", share("brushsaturationchange")),
+                    ("brushvaluechangeeffector", "stamp_lightness_jitter", share("brushvaluechange")),
+                ] {
+                    if effector(eff).and_then(|e| e.random_floor_alone()) == Some(-100)
+                        && let Some(amount) = value
+                    {
+                        settings.insert(key.into(), amount);
+                    }
+                }
             }
         }
-        let share = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 100.0).map(|v| (v / 100.0) as f32);
         if !["brushchangepatterncolor", "brushchangestrokecolor"].into_iter().any(|k| vc.0.contains_key(k))
             && effector("brushsubcoloreffector").and_then(|e| e.random_floor_alone()) == Some(0)
             && let Some(amount) = share("brushsubcolor")
@@ -934,7 +947,7 @@ pub fn read_sut(
             && matches!(tip, SavedBrushTip::Image { .. } | SavedBrushTip::Images { .. })
             && ["compositemode", "brushusevectoreraser", "brusherasealllayer", "brushusewatercolor", "brushusewateredge", "brushusespray", "brushribbon"].into_iter().all(|k| num(k) == Some(0.0))
             && ["brushusewatercolor2", "usedualbrush", "brushchangepatterncolor"].into_iter().all(|k| num(k).is_none_or(|v| v == 0.0))
-            && !["stamp_hue_jitter", "stamp_secondary_jitter"].into_iter().any(|k| settings.get(k).is_some_and(|v| *v != 0.0));
+            && !["stamp_hue_jitter", "stamp_saturation_jitter", "stamp_lightness_jitter", "stamp_secondary_jitter"].into_iter().any(|k| settings.get(k).is_some_and(|v| *v != 0.0));
         if darkens_once {
             settings.insert("overlap".into(), BrushAccumulation::Max as u8 as f32);
         }
