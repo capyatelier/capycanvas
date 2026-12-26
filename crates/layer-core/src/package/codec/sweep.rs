@@ -67,12 +67,48 @@ fn reductions() -> [crate::color::ColorReduction; 4] {
     [Grayscale, tones(BlackWhite), tones(Black), tones(White)]
 }
 
+fn builtin(program: &str) -> String { format!("built-in {program}") }
+
+pub(super) fn saved_words(directory: &Path) -> BTreeSet<String> {
+    fn words(value: &Value, found: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let (Some(Value::String(kind)), Some(Value::Object(data))) = (fields.get("type"), fields.get("data")) { found.extend(data.keys().map(|field| format!("{kind}.{field}"))); }
+                if let Some(Value::String(program)) = fields.get("builtin") { found.insert(builtin(program)); }
+                for value in fields.values() { words(value, found); }
+            },
+            Value::Array(values) => for value in values { words(value, found); },
+            _ => {},
+        }
+    }
+    let mut found = BTreeSet::new();
+    for path in std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path()) {
+        if path.is_dir() {
+            if path.file_name().unwrap() != "newer" { found.append(&mut saved_words(&path)); }
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("capy") => words(&serde_json::from_reader(zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name("manifest.json").unwrap()).unwrap(), &mut found),
+            Some("json") => words(&serde_json::from_slice(&bytes).unwrap(), &mut found),
+            _ => {},
+        }
+    }
+    found
+}
+
 pub(super) fn generate(directory: &Path) {
-    let mut filters = Artwork::new([64;2]).unwrap();
+    let released = saved_words(&super::released());
+    let [mut known, mut newer] = [(); 2].map(|_| Artwork::new([64;2]).unwrap());
+    let mut effect = |instance: EffectInstance, name: &str| {
+        let texture = instance.values.iter().find_map(|value| match value { EffectValue::Texture(Some(TextureSource::Program(texture))) => Some(&texture.program.id), _ => None });
+        let drawing = if [&instance.program.id].into_iter().chain(texture).all(|program| released.contains(&builtin(program))) { &mut known } else { &mut newer };
+        effect(drawing, instance, name);
+    };
     let mut definitions: Vec<_> = crate::bundled_effect_catalog().filters().iter().collect();
     definitions.sort_by_key(|definition| definition.id());
     let instances: Vec<_> = definitions.iter().map(|definition| nondefault(EffectInstance::new(definition.program()))).collect();
-    for instance in &instances { effect(&mut filters, instance.clone(), &instance.program.id); }
+    for instance in &instances { effect(instance.clone(), &instance.program.id); }
     for instance in instances {
         for (parameter, chosen) in instance.program.parameters.iter().zip(&instance.values) {
             let alternatives = match (&parameter.kind, chosen) {
@@ -86,22 +122,23 @@ pub(super) fn generate(directory: &Path) {
             for value in alternatives {
                 let mut variant = EffectInstance::new(instance.program.clone());
                 variant.set(&parameter.key, value).unwrap();
-                effect(&mut filters, variant, &instance.program.id);
+                effect(variant, &instance.program.id);
             }
         }
     }
     for texture in crate::bundled_texture_catalog().filters().iter().skip(1) {
         let mut paper = EffectInstance::new(crate::bundled_effect_catalog().get(crate::paper::PAPER_PROGRAM).unwrap().program());
         paper.set("texture", EffectValue::Texture(Some(TextureSource::Program(nondefault(EffectInstance::new(texture.program())))))).unwrap();
-        effect(&mut filters, paper, texture.id());
+        effect(paper, texture.id());
     }
     let mut paper = EffectInstance::new(crate::bundled_effect_catalog().get(crate::paper::PAPER_PROGRAM).unwrap().program());
     paper.set("texture", EffectValue::Texture(Some(TextureSource::Image(image(SourceChannels::Gray, SampleDepth::U8, ColorProfile::Builtin(RgbSpace::Srgb), false))))).unwrap();
-    effect(&mut filters, paper, "image texture");
+    effect(paper, "image texture");
     let mut paper = EffectInstance::new(crate::bundled_effect_catalog().get(crate::paper::PAPER_PROGRAM).unwrap().program());
     paper.set("texture", EffectValue::Texture(None)).unwrap();
-    effect(&mut filters, paper, "no texture");
-    save(directory, "filters.capy", &filters);
+    effect(paper, "no texture");
+    save(directory, "filters.capy", &known);
+    save(&directory.join("newer"), "filters.capy", &newer);
 
     let mut layers = Artwork::new([64;2]).unwrap();
     for (channels, depth, profile, blend) in [

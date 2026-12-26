@@ -8,6 +8,7 @@ mod sweep;
 
 const VIEW_ONLY:&str="unsupported-pass-through.capy";
 fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat") }
+fn released()->PathBuf {root().join("1.1.0")}
 fn digest(bytes:&[u8])->String {Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()}
 fn resource_digest(payload:&resources::Payload)->String {
     let mut hash=crate::package::trusted_programs::HashWriter::default();
@@ -163,6 +164,15 @@ fn generated_compat_fixtures_load_without_expectations() {
     crate::package::session::persistence_tests::compat::check_inputs(&directory,|_,_|{});
     std::fs::copy(directory.join("newer").join(VIEW_ONLY),directory.join("unmarked.capy")).unwrap();
     assert!(std::panic::catch_unwind(||check_inputs(&directory,|_,_|{})).is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn generated_inputs_every_release_opens_use_only_released_fields_and_filters() {
+    let directory=std::env::temp_dir().join(format!("capy-released-words-{}",PortableId::random()));
+    generate(&directory);crate::package::session::persistence_tests::compat::generate(&directory);
+    let unreleased:Vec<_>=sweep::saved_words(&directory).difference(&sweep::saved_words(&released())).cloned().collect();
+    assert!(unreleased.is_empty(),"write these under newer/: {unreleased:?}");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
