@@ -247,6 +247,7 @@ pub struct SnapshotRenderer {
     blend_space: layer_core::BlendSpace,
     time: f32,
     planned_pixel_bytes: u64,
+    shade_paper: bool,
     control: CaptureControl,
 }
 impl SnapshotRenderer {
@@ -320,7 +321,7 @@ impl SnapshotRenderer {
         let r = &mut self.renderer;
         let view = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
         let mut required = compile::Needs::capture_scene(r,view,self.backing.values().any(|data|data.watercolor.is_some()));
-        if matches!(self.scope,SceneScope::All) && layer_core::paper::lit_paper(view).is_some() {
+        if self.shade_paper && layer_core::paper::lit_paper(view).is_some() {
             required.render.push(r.paper_export.get_or_insert_with(||r.recipes.paper_export.get_or_init(||Arc::new(paper::ExportShade::new(&r.device))).clone()).pipeline.clone());
         }
         let mut scene = r.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(r))?;
@@ -411,11 +412,19 @@ impl SnapshotRenderer {
         let sdr_rendition = color.depth.is_float().then_some(view.output().sdr);
         let blend_space = composition.blend;
         let output_metadata = layer_color::photo::DeliveryMetadata {resolution: composition.resolution, photo: (*scene.artwork.metadata).clone(), policy: Default::default()};
+        let shade_paper = matches!(scope, SceneScope::All);
         Ok(Self {scene, scope, offset: Default::default(), raw_plan: None, analysis_ready: Default::default(), sdr_rendition, local_tone: None, gpu_local_tone: None,
             renderer, pipelines_ready: false, scene_pipelines_ready: false, backing, resident: HashMap::new(), extent,
             output_extent: extent,
             output_metadata,
-            blend_space, time, planned_pixel_bytes: PLANNED_PIXEL_BYTES, control})
+            blend_space, time, planned_pixel_bytes: PLANNED_PIXEL_BYTES, shade_paper, control})
+    }
+
+    pub fn set_shade_paper(&mut self, shade: bool) {
+        if self.shade_paper != shade {
+            self.shade_paper = shade;
+            self.scene_pipelines_ready = false;
+        }
     }
 
     pub fn identity_source(&self) -> Option<Arc<layer_core::color::source::SourceImage>> {
@@ -536,8 +545,14 @@ impl SnapshotRenderer {
     ) -> Result<T, GpuRasterError> {
         let output=if matches!(output,scene::Output::Artwork(None)) {scene::raw_output(&self.scope).unwrap_or(output)}else{output};
         self.prepare_scene_pipelines().await?;
-        let paper=layer_core::paper::separate_paper(self.scene.view().with_scope(&self.scope).with_offset(self.offset))
-            .filter(|_|matches!(output,scene::Output::Artwork(None))).map(|(paper,_)|paper);
+        let shade_paper = self.shade_paper;
+        let paper = if shade_paper {
+            layer_core::paper::separate_paper(self.scene.view().with_scope(&self.scope).with_offset(self.offset))
+                .filter(|_| matches!(output, scene::Output::Artwork(None)))
+                .map(|(paper, _)| paper)
+        } else {
+            None
+        };
         let reserved=reserved_bytes.saturating_add(scene::sources::NORMALIZED_PAGE_BYTES*(1+u64::from(paper.is_some())));
         let control=self.control.clone();
         let (r,packet,region,mut encoder)=self.prepare_region_gpu([x,y,width,height],reserved).await?;
@@ -554,9 +569,11 @@ impl SnapshotRenderer {
                 }).await?;
                 Some(coverage)
             } else {None};
-            let target=match output {
-                scene::Output::Artwork(None)=>r.shade_paper_export(packet.scene,&target,coverage.as_ref(),[x,y],&mut encoder)?.unwrap_or(target),
-                _=>target,
+            let target = match output {
+                scene::Output::Artwork(None) if shade_paper => {
+                    r.shade_paper_export(packet.scene, &target, coverage.as_ref(), [x, y], &mut encoder)?.unwrap_or(target)
+                }
+                _ => target,
             };
             let result=consume(&r.device,&target,&mut encoder);
             r.uploads.finish(&encoder);encoder.submit(&r.queue);control.observe_allocations(&r.device);Ok(result)

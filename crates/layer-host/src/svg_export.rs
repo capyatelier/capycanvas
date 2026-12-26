@@ -319,6 +319,7 @@ fn emit_raster_image(
         .map_err(|e| e.to_string())?;
     scoped.set_output_extent(out_extent)?;
     scoped.set_output_metadata(embedded_png_metadata())?;
+    scoped.set_shade_paper(true);
     let embed = embedded_png_recipe();
     let mut png = Vec::new();
     if !scoped.output().write_visible_png(&mut png, &embed.interpretation(), embed.encoding, embed.background.matte())? {
@@ -418,7 +419,11 @@ fn emit_stack(
                     out.push_str("</g>\n");
                 }
             }
-            OccurrenceContent::Effect(_) if !modifiers && scene.effect(h).and_then(|e| e.constant_color()).is_some() => {
+            OccurrenceContent::Effect(_)
+                if !modifiers
+                    && layer_core::paper::lit_paper(scene).is_none_or(|(paper, _)| paper != h)
+                    && scene.effect(h).and_then(|e| e.constant_color()).is_some() =>
+            {
                 let color = scene.effect(h).and_then(|e| e.constant_color()).unwrap();
                 if let Some((hex, alpha)) = srgb_hex_alpha(color) && alpha > 0. {
                     let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{hex}\"", doc_extent[0], doc_extent[1]);
@@ -946,5 +951,92 @@ mod tests {
             let decoded = layer_color::photo::read_photo(Cursor::new(&png), layer_ui::photo_decode_limits()).unwrap();
             assert_eq!(decoded.resolution, None);
         }
+    }
+
+    fn solid_rect_object(size: [f64; 2], color: [f32; 4]) -> VectorObject {
+        let shape = LiveShape {
+            kind: ShapeKind::Rectangle { radii: [0.; 4] },
+            center: [size[0] / 2., size[1] / 2.],
+            size,
+            rotation: 0.,
+        };
+        let item = PathItem::new(
+            ItemId(1),
+            Arc::new(shape.geometry().unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                paint: Paint::color(RgbColor::new(RgbSpace::Srgb, color).unwrap()),
+                unknown: None,
+            })])),
+        );
+        VectorObject::from_records(vec![Record::Path(item)])
+    }
+
+    #[test]
+    fn svg_export_embeds_lit_paper_texture_and_keeps_flat_paper_as_rect() {
+        let mut document = Document::new(
+            layer_core::authored::PortableId::random(),
+            64,
+            64,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut document).blend = BlendSpace::Perceptual;
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
+        let paper_occ = document.bottom_paper().unwrap();
+        let paper_eh = document.scene().effect_handle(paper_occ).unwrap();
+        {
+            let app = document.artwork.effects.get_mut(paper_eh).unwrap();
+            let mut inst = layer_core::EffectInstance { program: app.program.clone(), values: app.values.clone() };
+            inst.set("texture", layer_core::EffectValue::Texture(rough)).unwrap();
+            inst.set(layer_core::paper::RELIEF, layer_core::EffectValue::Number(150.0)).unwrap();
+            inst.set(layer_core::paper::THROUGH_PAINT, layer_core::EffectValue::Number(100.0)).unwrap();
+            app.values = inst.values;
+        }
+        let mut editor = Editor::new(document);
+        let (_, edit) = editor.document().create_vector_layer_edit(
+            "Shape",
+            solid_rect_object([24., 24.], [0.2, 0.4, 0.8, 1.0]),
+            None,
+            0,
+        ).unwrap();
+        editor.perform(edit).unwrap();
+        let document = editor.document().clone();
+
+        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+        *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [64, 64], layer_ui::Platform::Mac).unwrap();
+        let paint_id = host.session.state().layers.iter().find(|l| l.label == "Layer 1").unwrap().id;
+        host.session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: paint_id, extend: false, toggle: false } }).unwrap();
+        host.session.import_layer_source("Painted", banded_source([64, 64], &[[130, 130, 130, 255]])).unwrap();
+
+        let lit_svg = export_svg(&mut host);
+        assert!(lit_svg.contains("<path "), "vector shape above lit paper must stay editable:\n{lit_svg}");
+        let pngs = embedded_pngs(&lit_svg);
+        assert_eq!(pngs.len(), 2, "expected lit paper PNG and paint PNG:\n{lit_svg}");
+        let paper_pix = resvg::tiny_skia::Pixmap::decode_png(&pngs[0]).unwrap();
+        let (min_r, max_r) = paper_pix.pixels().iter().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.red()), hi.max(p.red())));
+        assert!(max_r - min_r >= 4, "embedded lit paper PNG must have visible texture shading, got range {min_r}..{max_r}");
+        let paint_pix = resvg::tiny_skia::Pixmap::decode_png(&pngs[1]).unwrap();
+        let (pmin, pmax) = paint_pix.pixels().iter().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.red()), hi.max(p.red())));
+        assert_eq!(pmax - pmin, 0, "paint above lit paper must stay unshaded, got range {pmin}..{pmax}");
+
+        let mut flat_doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            64,
+            64,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        flat_doc.set_paper_relief(0.0);
+        let (_, edit) = flat_doc.create_vector_layer_edit(
+            "Shape",
+            solid_rect_object([24., 24.], [0.2, 0.4, 0.8, 1.0]),
+            None,
+            0,
+        ).unwrap();
+        flat_doc.apply(edit).unwrap();
+        let flat_gpu = WgpuRasterizer::new_native_headless(flat_doc.composition().color).unwrap();
+        *host.session = UiSession::new(Renderer(Some(flat_gpu.into())), flat_doc, [64, 64], layer_ui::Platform::Mac).unwrap();
+        let flat_svg = export_svg(&mut host);
+        assert!(flat_svg.contains("<rect "), "flat paper must remain a rect:\n{flat_svg}");
+        assert!(!flat_svg.contains("<image "), "flat paper with vector shape must emit no PNG:\n{flat_svg}");
     }
 }

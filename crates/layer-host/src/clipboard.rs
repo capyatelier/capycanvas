@@ -276,4 +276,44 @@ mod tests {
         drop(host);
         layer_render_wgpu::finish_shader_compiler_shutdown();
     }
+
+    #[test]
+    fn copying_lit_paper_with_paint_does_not_bake_paper_relief() {
+        let mut document = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+        );
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
+        let paper = document.bottom_paper().unwrap();
+        let paper_eh = document.scene().effect_handle(paper).unwrap();
+        {
+            let app = document.artwork.effects.get_mut(paper_eh).unwrap();
+            let mut inst = layer_core::EffectInstance { program: app.program.clone(), values: app.values.clone() };
+            inst.set("texture", layer_core::EffectValue::Texture(rough)).unwrap();
+            inst.set(layer_core::paper::RELIEF, layer_core::EffectValue::Number(150.0)).unwrap();
+            inst.set(layer_core::paper::THROUGH_PAINT, layer_core::EffectValue::Number(100.0)).unwrap();
+            app.values = inst.values;
+        }
+        let paint = document.working.occurrence.unwrap();
+        crate::test_support::active_source_mut(&mut document).base = Some(layer_core::authored::PaintBase::new(
+            photo([64, 64], |x, _| if x < 32 { [130, 130, 130, 255] } else { [0, 0, 0, 0] }).into(),
+        ));
+        let mut working = document.working.clone();
+        working.layer_selection = [paint, paper].into();
+        working.layer_anchor = Some(paint);
+        document.apply(layer_core::Edit::Working(working)).unwrap();
+
+        let mut owner = host(document);
+        let clip = copy(&mut owner, CommandId::Copy);
+        let copied = rows(&clip.source);
+        let left_r: Vec<u8> = copied.iter().flat_map(|row| row[..32 * 4].as_chunks::<4>().0.iter().map(|px| px[0])).collect();
+        let right_r: Vec<u8> = copied.iter().flat_map(|row| row[32 * 4..].as_chunks::<4>().0.iter().map(|px| px[0])).collect();
+        let span = |vals: &[u8]| vals.iter().copied().max().unwrap() - vals.iter().copied().min().unwrap();
+        assert_eq!(span(&left_r), 0, "copied paint over lit paper must stay unshaded");
+        assert_eq!(span(&right_r), 0, "copied lit paper must stay unshaded");
+        drop(owner);
+        layer_render_wgpu::finish_shader_compiler_shutdown();
+    }
 }

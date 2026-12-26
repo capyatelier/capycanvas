@@ -2347,7 +2347,6 @@ impl WgpuRasterizer {
 
     fn shade_paper_export(&mut self, scene: layer_core::authored::SceneView<'_>, source: &wgpu::Texture, coverage: Option<&wgpu::Texture>,
         origin: [u32; 2], encoder: &mut wgpu::CommandEncoder) -> Result<Option<wgpu::Texture>, GpuRasterError> {
-        if scene.scope().is_some_and(|scope| !matches!(scope, layer_core::SceneScope::All)) { return Ok(None); }
         let Some((sheet, light)) = layer_core::paper::lit_paper(scene) else { return Ok(None) };
         let Some(surface) = layer_core::paper::surface(scene, sheet) else { return Ok(None) };
         let binding = layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] };
