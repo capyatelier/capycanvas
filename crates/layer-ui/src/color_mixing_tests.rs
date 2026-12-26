@@ -205,7 +205,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         assert_eq!(options[at].anchor(), options.get(at + 1).and_then(field).map(|f| f.id), "hosts place the choice by its anchor");
         let sliders: Vec<_> = options[at + 1..].iter().map_while(field)
             .take_while(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()).map(|f| f.id).collect();
-        assert_eq!(sliders, s.state.tool_settings.iter().filter(|f| f.id.starts_with("taper_")).map(|f| f.id).collect::<Vec<_>>());
+        assert_eq!(sliders, s.state.tool_settings.iter().filter(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()).map(|f| f.id).collect::<Vec<_>>());
         assert_eq!(options.get(at + 1 + sliders.len()).and_then(field).map(|f| f.group_id), Some(MessageId::TOOL_SETTING_GROUP_TIP.key()), "Tip follows the section");
         let titles = heading.iter().map(|h| h.to_string()).chain(options.get(at + 1).and_then(field)
             .filter(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()).map(|f| f.group.to_string())).collect::<Vec<_>>();
@@ -216,15 +216,15 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
     s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
     assert!(s.command(CommandId::TaperAuto).selected);
     assert!(s.state.tool_actions.iter().all(|a| tool_settings::taper(a.command).is_none()), "the choice is not a mode bar");
-    assert_eq!(section(&s).unwrap(), [""; 0]);
+    assert_eq!(section(&s).unwrap(), ["corner_sharpness"]);
     s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
-    assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness"]);
+    assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness", "corner_sharpness"]);
     s.dispatch(UiAction::SetToolSetting { id: "taper_start_widths".into(), value: 4.5 }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::TaperProportional }).unwrap();
-    assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness"]);
+    assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness", "corner_sharpness"]);
     s.dispatch(UiAction::SetToolSetting { id: "taper_end_share".into(), value: 0.45 }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::TaperOff }).unwrap();
-    assert_eq!(section(&s).unwrap(), [""; 0]);
+    assert_eq!(section(&s).unwrap(), ["corner_sharpness"]);
     assert!(s.dispatch(UiAction::SetToolSetting { id: "taper_start_widths".into(), value: 1. }).is_err());
     s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
     let taper = s.engine.configured_brush().taper;
@@ -241,10 +241,15 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         DefaultBrushPreset::TransparentGlaze,
     ] {
         s.select_brush(preset as u32).unwrap();
+        let sharp = layer_engine::can_sharpen(s.engine.configured_brush());
         assert!(s.command(CommandId::TaperAuto).selected, "{preset:?}");
-        assert_eq!(section(&s).unwrap(), [""; 0], "{preset:?}");
+        assert_eq!(section(&s).unwrap(), if sharp { &["corner_sharpness"][..] } else { &[][..] }, "{preset:?}");
         s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
-        assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness"], "{preset:?}");
+        assert_eq!(
+            section(&s).unwrap(),
+            if sharp { &["taper_start", "taper_end", "taper_pointiness", "corner_sharpness"][..] } else { &["taper_start", "taper_end", "taper_pointiness"][..] },
+            "{preset:?}",
+        );
     }
 
     s.select_brush(DefaultBrushPreset::MultiplyGlaze as u32).unwrap();
@@ -435,7 +440,7 @@ fn taper_rows_keep_their_identity_when_the_taper_type_changes() {
     assert_eq!(identities(&rows(&s)), identities(&fixed));
     assert_eq!(rows(&s)[0].3, 4.5);
     s.dispatch(UiAction::Invoke { command: CommandId::TaperOff }).unwrap();
-    assert!(rows(&s).is_empty(), "Off hides the rows");
+    assert_eq!(rows(&s).iter().map(|r| r.0).collect::<Vec<_>>(), ["corner_sharpness"], "Off hides taper rows and keeps Corner sharpness");
 }
 
 #[test]

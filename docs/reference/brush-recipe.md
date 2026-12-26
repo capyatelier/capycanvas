@@ -1,8 +1,8 @@
-# Brush recipe, version 1
+# Brush recipe, version 2
 
 [Technical documentation](../README.md)
 
-Version 1 is final: its settings, defaults and rules never change. A new setting raises the version.
+Each shipped version is final: its settings, defaults and rules never change. A new setting raises the version; a recipe writes the highest version among the settings it uses.
 
 Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. The [JSON Schema](brush-recipe.schema.json) comes from the same table.
 
@@ -66,6 +66,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | `taper_end_widths` | 0 to 200 × brush size | 5 |  | `stamp`, `ink`, `dry_media` | How long the point at the end of a stroke is, for the Fixed taper type. | `taper` `fixed` |
 | `taper_end_share` | 0 to 0.5 of the stroke | 0.3 |  | `stamp`, `ink`, `dry_media` | How much of the stroke the point at the end takes up, for the Proportional taper type. | `taper` `share` |
 | `taper_pointiness` | 0 to 1 = 0 to 100% | 0.5 |  | `stamp`, `ink`, `dry_media` | How sharp the points are. | `taper` `fixed` or `share` |
+| `corner_sharpness` | 0 to 1 = 0 to 100% | 0 |  | `ink` | Adds a point where the line turns sharply. 0 keeps corners round. | version 2; a tip of shape `round`; `aspect` at its default; `paper_grip` at its default; `streak_strength` at its default |
 
 ## Tip
 

@@ -156,11 +156,13 @@ pub struct Setting {
     pub word_needs: &'static [(&'static str, &'static [Need])],
     pub main_only: Option<MainOnly>,
     pub means: &'static str,
+    pub version: u8,
     pub(super) field: Field,
     varies: Option<Variation>,
 }
 
 impl Setting {
+    const fn since(self, version: u8) -> Self { Self { version, ..self } }
     const fn whole(self) -> Self { Self { whole: true, ..self } }
     const fn per_print(self, target: Target) -> Self { Self { rules: Rules::PerPrint, target: Some(target), ..self } }
     const fn per_stamp(self, target: Target) -> Self { Self { rules: Rules::PerStamp, target: Some(target), ..self } }
@@ -201,7 +203,7 @@ impl Setting {
 const fn setting(id: &'static str, engines: Engines, default: Value, field: Field, means: &'static str) -> Setting {
     Setting {
         id, engines, unit: "", min: 0.0, max: 0.0, whole: false, default, rules: Rules::No, target: None, needs: &[], rule_needs: &[],
-        word_needs: &[], main_only: None, means, field, varies: None,
+        word_needs: &[], main_only: None, means, version: 1, field, varies: None,
     }
 }
 
@@ -326,6 +328,7 @@ pub fn settings() -> impl Iterator<Item = &'static Setting> { SETTINGS.iter().fl
 pub fn procreate_settings() -> impl Iterator<Item = &'static Setting> { PROCREATE.iter().flat_map(|(_, rows)| *rows) }
 pub fn setting_on(engine: Engine, id: &str) -> Option<Setting> { settings().find(|s| s.id == id)?.on(engine) }
 pub fn default_of(id: &str) -> Option<Value> { settings().find(|s| s.id == id).map(|s| s.default) }
+pub fn version_of(id: &str) -> u8 { settings().find(|s| s.id == id).map_or(1, |s| s.version) }
 
 pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Size and shape", &[
@@ -403,6 +406,9 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .needs(&[One(Is("taper", &["share"]))]),
         share("taper_pointiness", S | I | D, 0.5, Number(|b| &mut b.taper.pointiness), "How sharp the points are.")
             .needs(&[One(Is("taper", &["fixed", "share"]))]),
+        share("corner_sharpness", I, 0.0, Number(|b| &mut b.corner_sharpness), "Adds a point where the line turns sharply. 0 keeps corners round.")
+            .needs(&[One(Tip(&[Shape::Round])), One(Off(&["aspect"])), One(Off(&["paper_grip"])), One(Off(&["streak_strength"]))])
+            .since(2),
     ]),
     ("Tip", &[
         share("hardness", S | I | M | F | L | R | P, 0.82, Number(|b| &mut b.hardness), "How crisp the edge of a round tip is. Lower values blur it.")

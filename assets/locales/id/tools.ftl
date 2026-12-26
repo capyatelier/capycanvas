@@ -316,6 +316,7 @@ tool-setting-taper-type = Jenis peruncingan
 tool-setting-taper-start = Peruncingan awal
 tool-setting-taper-end = Peruncingan akhir
 tool-setting-taper-pointiness = Ketajaman peruncingan
+tool-setting-corner-sharpness = Ketajaman sudut
 
 
 
@@ -677,6 +678,7 @@ tool-setting-about-angle = Seberapa jauh ujung kuas diputar.
 tool-setting-about-taper-start = Seberapa panjang awal tipis setiap goresan.
 tool-setting-about-taper-end = Seberapa panjang akhir tipis setiap goresan.
 tool-setting-about-taper-pointiness = Seberapa runcing ujung yang menipis.
+tool-setting-about-corner-sharpness = Menambahkan ujung runcing di belokan tajam. Pada 0%, sudut tetap membulat.
 tool-setting-about-size-jitter = Membuat setiap tapukan lebih besar atau lebih kecil secara acak.
 tool-setting-about-rotation-jitter = Memutar setiap tapukan dengan sudut acak.
 tool-setting-about-flip-x = Peluang tapukan dicerminkan dari kiri ke kanan.

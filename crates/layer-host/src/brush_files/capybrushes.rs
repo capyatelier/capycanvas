@@ -765,4 +765,27 @@ mod tests {
         assert_eq!(back.pictures.len(), count);
         assert!(back.skipped.is_empty());
     }
+
+    #[test]
+    fn backup_uses_pack_version_6_only_when_builtin_changes_hold_v2_setting() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let gpen = DefaultBrushPreset::GPen as u32;
+        let plain: ToolMemory = serde_json::from_value(json!({"overrides": {gpen.to_string(): {"size": 32.0}}})).unwrap();
+        let plain_pack = plain.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let plain_manifest: Json = serde_json::from_slice(&plain_pack.manifest().unwrap()).unwrap();
+        assert_eq!(plain_manifest["version"], json!(5));
+        let mut plain_bytes = Vec::new();
+        write_capybrushes(&mut plain_bytes, &plain_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let plain_back = read(&plain_bytes).unwrap();
+        assert_eq!(restored(plain_back.pack).brush(gpen).unwrap().corner_sharpness, 0.0);
+
+        let sharp: ToolMemory = serde_json::from_value(json!({"overrides": {gpen.to_string(): {"corner_sharpness": 0.7}}})).unwrap();
+        let sharp_pack = sharp.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let sharp_manifest: Json = serde_json::from_slice(&sharp_pack.manifest().unwrap()).unwrap();
+        assert_eq!(sharp_manifest["version"], json!(6));
+        let mut sharp_bytes = Vec::new();
+        write_capybrushes(&mut sharp_bytes, &sharp_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let sharp_back = read(&sharp_bytes).unwrap();
+        assert_eq!(restored(sharp_back.pack).brush(gpen).unwrap().corner_sharpness, 0.7);
+    }
 }

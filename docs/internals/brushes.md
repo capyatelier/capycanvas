@@ -194,6 +194,27 @@ When changing taper, keep:
   (`canvas::tests::live_taper_slices_match_the_replay_batch_for_batch`);
 - the `layer-render-wgpu` GPU check `taper_tests` passing.
 
+## Corner sharpness
+
+Solid round ink pens (`layer_engine::can_sharpen`: dry execution, swept contact,
+analytic round tip with aspect 1, no dry media, strands, paper grip or
+transport) carry `BrushSnapshot::corner_sharpness` (0–1, default 0). At 0 the
+generator keeps no corner state (`brush::corners::Corners`) and emits the exact
+dabs of an unsharpened stroke.
+
+Above 0, `Corners` tracks committed untapered contacts, detects concentrated
+turns on the outer side of a bend, and emits three swept dabs from the vertex
+contact forming a bullet that sharpens toward the visible outer edges'
+intersection (middle of the soft rim; reach capped at 4 visible radii, tangent
+to both edges even while width changes).
+Unsettled corners are closed into the live preview from a clone of the committed
+state, so points grow as the pen moves and lifting leaves them unchanged.
+Tapered strokes stage finished points with their slice and scale each point
+about its corner by the vertex's thinned-to-untapered width ratio at release,
+present and `shape_final`; landing previews preserve corner dabs by `contact[2]`
+without relinking them. Vector lines force `corner_sharpness` to 0 so path
+fitting keeps round corners.
+
 ## GPU execution
 
 Ordinary ink and erase contacts use coverage and GPU blending. Textured brushes

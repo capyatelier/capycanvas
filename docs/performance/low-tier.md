@@ -150,6 +150,18 @@ arm), G-Pen 30 px 130.34 → 131.51, G-Pen 1024 px at Fit 44.22 → 44.41, Lifts
 
 Idle native heap after five retained 256 px strokes stays 24–35 MiB below Off.
 
+### Corner sharpness
+
+Measured 2026-12-26 on the 12 MP photo at Fit, G-Pen, benchmark APKs in ABCCBA
+order, six six-second gestures per arm. `c64327822` → Corner sharpness 0% → 100%:
+
+| Row | Completed updates/s | Completed p99 gap ms |
+| --- | ---: | ---: |
+| Zigzag 30 px | 120.36 → 120.26 → 120.25 | 16.97 → 17.30 → 17.03 |
+| Long sweep 30 px | 120.16 → 120.26 → 120.26 | 17.75 → 17.86 → 17.74 |
+| Zigzag 100 px | 120.32 → 120.26 → 119.99 | 14.47 → 14.51 → 14.65 |
+| Long sweep 100 px | 120.06 → 120.14 → 120.23 | 17.61 → 17.71 → 17.93 |
+
 ### Pencils, pastels and Paint
 
 Measured 2026-11-29 on the 12 MP photo at Fit, benchmark APKs in ABBA order, three

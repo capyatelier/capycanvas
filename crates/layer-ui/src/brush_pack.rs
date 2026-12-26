@@ -21,6 +21,7 @@ use std::{fmt, str::FromStr};
 pub const BRUSH_ARCHIVE_FORMAT: &str = "capy.brushes";
 pub const BRUSH_ARCHIVE_VERSION: u32 = 1;
 pub const BRUSH_ARCHIVE_RECIPE_VERSION: u32 = 5;
+pub const BRUSH_ARCHIVE_RECIPE_V2_VERSION: u32 = 6;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2 + MAX_BRUSH_JOB_BRUSHES + BRUSH_ASSET_ENTRIES;
@@ -720,7 +721,9 @@ struct ListedSet {
 impl PackManifest {
     pub fn read(bytes: &[u8]) -> Result<Self, ManifestError> {
         let mut json = parse_manifest(bytes)?;
-        if json["version"] != BRUSH_ARCHIVE_RECIPE_VERSION { return Err(ManifestError::UnsupportedVersion); }
+        if !matches!(json["version"].as_u64(), Some(v) if (u64::from(BRUSH_ARCHIVE_RECIPE_VERSION)..=u64::from(BRUSH_ARCHIVE_RECIPE_V2_VERSION)).contains(&v)) {
+            return Err(ManifestError::UnsupportedVersion);
+        }
         let mut skipped = BTreeSet::new();
         if let Some(library) = json.get_mut("library") { drop_unknown_built_ins(library, &mut skipped); }
         let manifest: Self = serde_json::from_value(json).map_err(|e| ManifestError::Invalid(format!("Invalid brush manifest: {e}")))?;
@@ -776,8 +779,12 @@ impl BrushPack {
             id: set.id, name: set.name.clone(), tool: set.tool, origin: set.origin,
             brushes: self.brushes.iter().filter(|brush| brush.set == Some(index)).map(id).collect::<Result<_, _>>()?,
         }));
+        let needs_v2 = library.as_ref().is_some_and(|lib| {
+            lib.brushes.values().any(|known| known.changes.settings.keys().any(|id| layer_core::recipe::table::version_of(id) > 1))
+        });
+        let version = if needs_v2 { BRUSH_ARCHIVE_RECIPE_V2_VERSION } else { BRUSH_ARCHIVE_RECIPE_VERSION };
         let manifest = PackManifest {
-            format: BRUSH_ARCHIVE_FORMAT.into(), version: BRUSH_ARCHIVE_RECIPE_VERSION, name: self.name.clone(), sets: sets.collect::<Result<_, String>>()?,
+            format: BRUSH_ARCHIVE_FORMAT.into(), version, name: self.name.clone(), sets: sets.collect::<Result<_, String>>()?,
             kind: if library.is_some() { BrushArchiveKind::Backup } else { BrushArchiveKind::Pack }, library, skipped: BTreeSet::new(),
         };
         serde_json::to_vec(&manifest).map_err(|error| error.to_string())

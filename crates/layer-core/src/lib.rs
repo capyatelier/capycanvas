@@ -1753,6 +1753,8 @@ pub struct BrushSnapshot {
     pub path: BrushPath,
     pub stabilization: BrushStabilization,
     pub taper: BrushTaper,
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero_f32")]
+    pub corner_sharpness: f32,
     pub shape: BrushShape,
     pub grain: Option<BrushGrain>,
     pub color_dynamics: BrushColorDynamics,
@@ -1800,6 +1802,7 @@ impl Default for BrushSnapshot {
             path: BrushPath::default(),
             stabilization: BrushStabilization::default(),
             taper: BrushTaper::default(),
+            corner_sharpness: 0.0,
             shape: BrushShape::default(),
             grain: None,
             color_dynamics: BrushColorDynamics::default(),
@@ -2130,6 +2133,7 @@ impl BrushSnapshot {
             self.deform.pressure,
             self.deform.momentum,
             self.deform.distortion,
+            self.corner_sharpness,
         ];
         let finite_nonnegative = [
             self.path.jitter_along,

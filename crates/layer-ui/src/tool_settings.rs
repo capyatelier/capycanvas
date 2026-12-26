@@ -4,7 +4,7 @@ use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::{collections::BTreeMap, sync::Arc};
 use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecond, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, DefaultBrushPreset, LiquifyMode, MAX_BRUSH_DIAMETER, SecondBrushJoin, SecondColorSource, TaperMode, TipSecondColor, WatercolorTip, WetTransparency};
-use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
+use layer_engine::{can_sharpen, can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
 pub(crate) mod profiles;
@@ -1538,6 +1538,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "taper_start"
             | "taper_end"
             | "taper_pointiness"
+            | "corner_sharpness"
             | "stamp_hue_jitter"
             | "stamp_secondary_jitter"
             | "material_hardness"
@@ -1667,6 +1668,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "taper_start" => MessageId::TOOL_SETTING_ABOUT_TAPER_START,
         "taper_end" => MessageId::TOOL_SETTING_ABOUT_TAPER_END,
         "taper_pointiness" => MessageId::TOOL_SETTING_ABOUT_TAPER_POINTINESS,
+        "corner_sharpness" => MessageId::TOOL_SETTING_ABOUT_CORNER_SHARPNESS,
         "size_jitter" => MessageId::TOOL_SETTING_ABOUT_SIZE_JITTER,
         "rotation_jitter" => MessageId::TOOL_SETTING_ABOUT_ROTATION_JITTER,
         "flip_x" => MessageId::TOOL_SETTING_ABOUT_FLIP_X,
@@ -2263,6 +2265,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("taper_start_share", MessageId::TOOL_SETTING_TAPER_START, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_share, |b| Some(&mut b.taper.proportional_shares[0])).neutral(0.0),
     Definition::field("taper_end_share", MessageId::TOOL_SETTING_TAPER_END, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_share, |b| Some(&mut b.taper.proportional_shares[1])).neutral(0.0),
     Definition::field("taper_pointiness", MessageId::TOOL_SETTING_TAPER_POINTINESS, Some(MessageId::TOOL_SETTING_GROUP_TAPER), NumericControl::percent, |b| Some(&mut b.taper.pointiness)),
+    Definition::field("corner_sharpness", MessageId::TOOL_SETTING_CORNER_SHARPNESS, Some(MessageId::TOOL_SETTING_GROUP_TAPER), NumericControl::percent, |b| can_sharpen(b).then_some(&mut b.corner_sharpness)).neutral(0.0),
     Definition::field("size_jitter", MessageId::TOOL_SETTING_SIZE_JITTER, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.size_jitter)).neutral(0.0),
     Definition::field("rotation_jitter", MessageId::TOOL_SETTING_ROTATION_JITTER, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.rotation_jitter)).neutral(0.0),
     Definition::field("flip_x", MessageId::BRUSH_SETTINGS_FLIP_HORIZONTAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_x_probability)).editor().neutral(0.0),
@@ -2785,18 +2788,62 @@ mod tests {
     fn taper_controls_appear_only_for_brushes_that_can_taper() {
         let english = Localizer::shared(UiLanguage::English);
         let mut tapering = 0;
+        let mut sharpened = Vec::new();
         for choice in crate::brush_catalog() {
-            let mut brush = default_brush(crate::preset(choice.id).unwrap());
+            let preset = crate::preset(choice.id).unwrap();
+            let mut brush = default_brush(preset);
             let shown = can_taper(&brush);
             tapering += usize::from(shown);
+            if can_sharpen(&brush) {
+                sharpened.push(preset);
+            }
             for mode in TAPER_MODES {
                 brush.taper.mode = mode;
-                let ids = controls(choice.id, &brush, &english).into_iter().map(|c| c.id).filter(|id| id.starts_with("taper_")).count();
-                assert_eq!(ids, if shown && matches!(mode, TaperMode::Fixed | TaperMode::Proportional) { 3 } else { 0 }, "{} {mode:?}", choice.label);
+                let ids: Vec<_> = controls(choice.id, &brush, &english).into_iter().map(|c| c.id).collect();
+                let taper_ids = ids.iter().filter(|id| id.starts_with("taper_")).count();
+                assert_eq!(taper_ids, if shown && matches!(mode, TaperMode::Fixed | TaperMode::Proportional) { 3 } else { 0 }, "{} {mode:?}", choice.label);
+                assert_eq!(ids.contains(&"corner_sharpness"), can_sharpen(&brush), "{} {mode:?}", choice.label);
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
         assert_eq!(tapering, 62);
+        assert_eq!(
+            sharpened,
+            [
+                DefaultBrushPreset::GPen,
+                DefaultBrushPreset::MaruPen,
+                DefaultBrushPreset::KaburaPen,
+                DefaultBrushPreset::RoughGPen,
+                DefaultBrushPreset::BlottyInk,
+                DefaultBrushPreset::Monoline,
+                DefaultBrushPreset::BlottyInkFlooded,
+                DefaultBrushPreset::Fude,
+                DefaultBrushPreset::WetInk,
+                DefaultBrushPreset::PermanentFineMarker,
+                DefaultBrushPreset::Eraser,
+                DefaultBrushPreset::FineDaggerAirbrush,
+            ],
+        );
+    }
+
+    #[test]
+    fn corner_sharpness_saved_brush_defaults_and_omits_zero() {
+        let base = default_brush(DefaultBrushPreset::GPen);
+        assert_eq!(base.corner_sharpness, 0.0);
+        let saved = serde_json::to_value(&base).unwrap();
+        assert!(saved.get("corner_sharpness").is_none());
+        let opened: BrushSnapshot = serde_json::from_value(saved).unwrap();
+        assert_eq!(opened.corner_sharpness, 0.0);
+
+        let edited = edit_value(&base, "corner_sharpness", 0.65).unwrap();
+        assert_eq!(edited.corner_sharpness, 0.65);
+        let saved_edited = serde_json::to_value(&edited).unwrap();
+        assert_eq!(saved_edited.get("corner_sharpness").and_then(|v| v.as_f64()), Some(0.65_f32 as f64));
+        let opened_edited: BrushSnapshot = serde_json::from_value(saved_edited).unwrap();
+        assert_eq!(opened_edited.corner_sharpness, 0.65);
+
+        assert!(edit_value(&default_brush(DefaultBrushPreset::Paintbrush), "corner_sharpness", 0.5).is_err());
+        assert!(edit_value(&base, "corner_sharpness", 1.2).is_err());
     }
 
     #[test]

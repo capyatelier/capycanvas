@@ -636,6 +636,9 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     } else {
         out.taper.mode = layer_core::TaperMode::Off;
     }
+    if layer_engine::can_sharpen(&out) {
+        out.corner_sharpness = source.corner_sharpness;
+    }
     if tool_settings::validate_settled(&out).is_err() {
         out.rendering = template.rendering;
         out.taper = template.taper;

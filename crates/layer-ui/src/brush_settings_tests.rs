@@ -1216,6 +1216,29 @@ fn generate_dabs_for_brush(brush: &layer_core::BrushSnapshot, with_rest: bool) -
     dabs
 }
 
+fn generate_corner_dabs(brush: &layer_core::BrushSnapshot) -> Vec<layer_render::Dab> {
+    let mut pts = Vec::new();
+    for i in 0..=40 {
+        pts.push(layer_core::StrokePoint {
+            position: Point { x: 40.0 + i as f32 * 4.0, y: 260.0 - i as f32 * 2.0 },
+            pressure: 0.9, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 4_000,
+        });
+    }
+    for i in 1..=40 {
+        pts.push(layer_core::StrokePoint {
+            position: Point { x: 200.0 - i as f32 * 4.0, y: 180.0 - i as f32 * 2.0 },
+            pressure: 0.9, tilt: [0.0; 2], twist: 0.0, elapsed_micros: (40 + i) * 4_000,
+        });
+    }
+    let stroke = layer_core::Stroke::new(
+        layer_core::StrokeId(7), layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush, brush.clone(), pts,
+    ).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
 fn style_only_setting(id: &str) -> bool {
     matches!(
         id,
@@ -1337,7 +1360,12 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             setup.color_rgba_linear = [0.75, 0.25, 0.15, 1.0];
             setup.color_dynamics.secondary_color_rgba_linear = [0.1, 0.4, 0.85, 1.0];
             let mut with_rest = false;
+            let mut with_corner = false;
             match id {
+                "corner_sharpness" => {
+                    setup.stabilization.strength = 0.0;
+                    with_corner = true;
+                }
                 "count_jitter" => setup.shape.count = 8,
                 "scatter_bias" => {
                     setup.path.jitter_along = 2.0;
@@ -1399,8 +1427,8 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     failures.push(format!("{preset:?} row {id} ({current} -> {target}) did not change DabStyle"));
                 }
             } else {
-                let dabs_before = generate_dabs_for_brush(&setup, with_rest);
-                let dabs_after = generate_dabs_for_brush(&edited, with_rest);
+                let dabs_before = if with_corner { generate_corner_dabs(&setup) } else { generate_dabs_for_brush(&setup, with_rest) };
+                let dabs_after = if with_corner { generate_corner_dabs(&edited) } else { generate_dabs_for_brush(&edited, with_rest) };
                 if dabs_before == dabs_after {
                     failures.push(format!("{preset:?} row {id} ({current} -> {target}) did not change generated dabs"));
                 }

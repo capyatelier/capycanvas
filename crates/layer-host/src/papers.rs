@@ -1354,7 +1354,7 @@ mod tests {
         let own = layer_ui::OWN_BRUSH_FIRST;
         let tools: layer_ui::ToolMemory = serde_json::from_value(json!({"brushes": {
             own.to_string(): {"base": 1, "name": "Two brushes", "recipe": recipe(1, json!([part("main", &tip), mask]), source)},
-            (own + 1).to_string(): {"base": 1, "name": "Later", "recipe": recipe(2, json!([{"later": {"image": newer}}]), json!(null))},
+            (own + 1).to_string(): {"base": 1, "name": "Later", "recipe": recipe(layer_core::recipe::KNOWN_VERSION as u32 + 1, json!([{"later": {"image": newer}}]), json!(null))},
             (own + 2).to_string(): {"base": 1, "name": "Beta", "settings": {}, "tip": {"kind": "image", "asset": tip_asset_id(&old)}},
         }})).unwrap();
         assert_eq!(sweep_brush_assets(&directory, &tools.collect_referenced_brush_assets()), Ok(1));

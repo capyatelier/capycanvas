@@ -309,7 +309,7 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
             Some(ContactRecord { pose: pose(d, pressure), variant: 0, index: 0, copy_seed: 0, copies: 1, interval, peak: *peak, reach: 0. })
         })
         .collect();
-    let (profile, records) = HeldStroke::holding(&plan, records, &[]).profiled(&plan, 10., 0.);
+    let (profile, _, records) = HeldStroke::holding(&plan, records, &[]).profiled(&plan, 10., 0.);
     let pressures: Vec<_> = records
         .iter()
         .map(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).map(|transfer| transfer.pressure))

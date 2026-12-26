@@ -45,10 +45,11 @@ fn rules(setting: &Setting) -> &'static str {
 
 fn needed(setting: &Setting) -> String {
     let said = |need| needs::said(need, setting.engines);
+    let since = (setting.version > 1).then(|| format!("version {}", setting.version));
     let own = setting.needs.iter().map(said);
     let ruled = setting.rule_needs.iter().map(|need| format!("a rule on it: {}", said(need)));
     let words = setting.word_needs.iter().flat_map(|(word, needs)| needs.iter().map(move |need| format!("`{word}`: {}", said(need))));
-    own.chain(ruled).chain(words).collect::<Vec<_>>().join("; ")
+    since.into_iter().chain(own).chain(ruled).chain(words).collect::<Vec<_>>().join("; ")
 }
 
 fn settings(rows: &[Setting]) -> String {
@@ -69,7 +70,7 @@ fn plain(rows: &[Setting]) -> String {
 
 fn page() -> String {
     let mut out = format!(
-        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nVersion {KNOWN_VERSION} is final: its settings, defaults and rules never change. A new setting raises the version.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
+        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nEach shipped version is final: its settings, defaults and rules never change. A new setting raises the version; a recipe writes the highest version among the settings it uses.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
         The [JSON Schema](brush-recipe.schema.json) comes from the same table.\n\n\
         - A recipe lists the settings that differ from the default. A default never changes.\n\
         - *Per stamp*: a rule can change the setting for each stamp. *Per print*: a rule of one tip image can change it too.\n\
@@ -128,17 +129,21 @@ fn page() -> String {
         - A shipped picture keeps its asset name, its bytes and so its checksum, which saved brushes name. A changed picture gets a new asset name, and the old file stays.\n"
 }
 
-#[test]
-fn the_defaults_of_version_1_are_frozen() {
+fn defaults_table(version: u8) -> String {
     let mut frozen = BTreeMap::<String, BTreeSet<String>>::new();
     let others = [&SIZE_RATIO, &SIZE_OFFSET, &JOIN_STRENGTH, &TIP_COLOR_STRENGTH];
-    for setting in table::settings().chain(table::procreate_settings()).chain(others) {
+    for setting in table::settings().chain(table::procreate_settings()).chain(others).filter(|s| s.version == version) {
         frozen.entry(default(setting)).or_default().insert(setting.id.into());
         let varied = engines(setting.engines).filter_map(|engine| Some((engine, setting.on(engine)?))).filter(|(_, own)| own.default != setting.default);
         for (engine, own) in varied { frozen.entry(default(&own)).or_default().insert(format!("{}@{}", own.id, engine.id())); }
     }
-    let text: String = frozen.into_iter().map(|(value, ids)| format!("{value}: {}\n", ids.into_iter().collect::<Vec<_>>().join(" "))).collect();
-    assert_eq!(text, include_str!("fixtures/defaults-1.txt"), "saved brushes leave out these values, and a new word needs a new recipe version");
+    frozen.into_iter().map(|(value, ids)| format!("{value}: {}\n", ids.into_iter().collect::<Vec<_>>().join(" "))).collect()
+}
+
+#[test]
+fn the_defaults_of_version_1_are_frozen() {
+    assert_eq!(defaults_table(1), include_str!("fixtures/defaults-1.txt"), "saved brushes leave out these values, and a new word needs a new recipe version");
+    assert_eq!(defaults_table(2), include_str!("fixtures/defaults-2.txt"), "version 2 defaults are frozen");
 }
 
 #[test]

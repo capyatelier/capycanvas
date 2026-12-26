@@ -199,6 +199,13 @@ impl Place {
         };
         let here = |setting: &Setting| self.0 == 0 || setting.main_only.is_none();
         for setting in table::settings().filter(|s| here(s)) {
+            if setting.version > 1 {
+                out.push(json!({
+                    "title": format!("`{}` needs version {}", setting.id, setting.version),
+                    "if": {"allOf": [{"properties": {"parts": {"minItems": self.0 + 1}}}, self.on(engines(setting.engines)), {"anyOf": self.used(&[setting.id])}]},
+                    "then": {"properties": {"version": {"minimum": setting.version}}},
+                }));
+            }
             for own in variants(setting, self.0 == 0) {
                 let (mask, id) = (own.engines, setting.id);
                 look(&mut out, format!("`{id}`"), mask, json!({"anyOf": self.used(&[id])}), own.needs);
@@ -271,7 +278,7 @@ fn schema() -> Json {
     let source = [("app", text()), ("importer", text()), ("second", object(original(), &["values"]))].into_iter().chain(original());
     let color = object([("space", words(ColorSpace::ALL.iter().map(|space| space.id()))), ("rgba", each(COLOR_ENDS))], &["space", "rgba"]);
     let recipe = object([
-        ("format", json!({"const": "capy.brush"})), ("version", json!({"const": KNOWN_VERSION})),
+        ("format", json!({"const": "capy.brush"})), ("version", json!({"enum": (1..=KNOWN_VERSION).collect::<Vec<_>>()})),
         ("id", json!({"type": "string", "pattern": "^[0-9a-f]{32}$"})), ("name", json!({"type": "string", "minLength": 1, "maxLength": NAME_LENGTH})),
         ("tool", words(Tool::ALL.iter().map(|tool| tool.id()))),
         ("parts", json!({"type": "array", "minItems": 1, "maxItems": 2, "prefixItems": [brush(true), brush(false)]})),

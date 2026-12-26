@@ -196,13 +196,65 @@ fn the_second_brush_takes_its_size_from_the_main_one() {
 #[test]
 fn a_newer_brush_is_kept_with_its_name_and_images() {
     let mut newer: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
-    newer["version"] = json!(2);
+    newer["version"] = json!(KNOWN_VERSION + 1);
     newer["name"] = json!("Later");
     newer["parts"] = json!([{"later": [{"image": "a"}]}, {"image": "b"}]);
     newer["info"] = json!({"image": "c"});
     newer["source"] = json!({"values": {"image": "d"}, "images": [{"image": "e"}]});
     let images = ["a", "b", "e"].map(String::from).into();
     assert_eq!(read(newer.to_string().as_bytes()), Reading::NeedsNewer { name: Some("Later".into()), images });
+}
+
+#[test]
+fn corner_sharpness_raises_recipe_version_only_above_zero() {
+    let base = crate::default_brush(crate::DefaultBrushPreset::GPen);
+    let zero_recipe = from_snapshot(&base, &"0".repeat(32), "G-Pen", Tool::Pen, &|asset| asset.0.to_string()).recipe;
+    let zero_text = write(&zero_recipe);
+    let zero_json: Json = serde_json::from_str(&zero_text).unwrap();
+    assert_eq!(zero_json["version"], json!(1));
+    assert!(zero_json["parts"][0]["settings"].get("corner_sharpness").is_none());
+    let from_v1 = compile(&opened(&zero_text), &|_, name| Some(name.into())).unwrap().brush;
+    assert_eq!(from_v1.corner_sharpness, 0.0);
+
+    let mut sharp = base.clone();
+    sharp.corner_sharpness = 0.75;
+    let sharp_recipe = from_snapshot(&sharp, &"0".repeat(32), "G-Pen", Tool::Pen, &|asset| asset.0.to_string()).recipe;
+    let sharp_text = write(&sharp_recipe);
+    let sharp_json: Json = serde_json::from_str(&sharp_text).unwrap();
+    assert_eq!(sharp_json["version"], json!(2));
+    assert_eq!(sharp_json["parts"][0]["settings"]["corner_sharpness"], json!(0.75));
+    let from_v2 = compile(&opened(&sharp_text), &|_, name| Some(name.into())).unwrap().brush;
+    assert_eq!(from_v2.corner_sharpness, 0.75);
+
+    let mut v1_with_v2 = sharp_json.clone();
+    v1_with_v2["version"] = json!(1);
+    assert!(matches!(read(v1_with_v2.to_string().as_bytes()), Reading::Mistakes(_)));
+    v1_with_v2["parts"][0]["settings"]["corner_sharpness"] = json!(0);
+    assert!(matches!(read(v1_with_v2.to_string().as_bytes()), Reading::Mistakes(_)));
+
+    let mut oval = base.clone();
+    oval.corner_sharpness = 0.5;
+    oval.aspect = 0.6;
+    let mut rect = base.clone();
+    rect.corner_sharpness = 0.5;
+    rect.contact.as_mut().unwrap().rectangular = true;
+    let mut pictured = crate::default_brush(crate::DefaultBrushPreset::Sumi);
+    pictured.corner_sharpness = 0.5;
+    let hex_name = "0".repeat(64);
+    for (label, candidate) in [("oval", oval), ("rectangular", rect), ("image_tip", pictured)] {
+        let converted = from_snapshot(&candidate, &"0".repeat(32), label, Tool::Brush, &|_| hex_name.clone());
+        let text = write(&converted.recipe);
+        let written: Json = serde_json::from_str(&text).unwrap();
+        let kept = written["parts"][0]["settings"].get("corner_sharpness").is_some();
+        assert_eq!(written["version"], json!(if kept { 2 } else { 1 }), "{label}: {text}");
+        let reopened = opened(&text);
+        let compiled = compile(&reopened, &|_, name| Some(name.into())).unwrap().brush;
+        assert_eq!(compiled.corner_sharpness, if kept { 0.5 } else { 0.0 }, "{label}");
+    }
+
+    sharp.corner_sharpness = 0.0;
+    let back_to_zero = from_snapshot(&sharp, &"0".repeat(32), "G-Pen", Tool::Pen, &|asset| asset.0.to_string()).recipe;
+    assert_eq!(write(&back_to_zero), zero_text);
 }
 
 #[test]

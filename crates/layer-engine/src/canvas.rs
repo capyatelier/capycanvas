@@ -19191,4 +19191,279 @@ mod tests {
         send(&mut producer, &mut eng, 32, PenPhase::Up, Point { x: start.x + 80., y: start.y });
         assert!(!eng.backend.persistent.is_empty());
     }
+
+    #[test]
+    fn corners_live_matches_lift_generate_undo_redo_and_live_edit() {
+        use crate::brush::is_corner_dab;
+        use layer_core::color::RgbSpace;
+        use layer_core::{BrushTaper, DefaultBrushPreset, TaperMode};
+
+        let samples: Vec<[f32; 2]> = {
+            let half = 30.0f32.to_radians();
+            let (d_in, d_out) = ([half.cos(), -half.sin()], [-half.cos(), -half.sin()]);
+            let (v, leg, n) = ([220.0f32, 220.0f32], 120.0f32, 48usize);
+            let mut pts = Vec::with_capacity(2 * n + 1);
+            for i in 0..=n {
+                let s = leg * (1.0 - i as f32 / n as f32);
+                pts.push([v[0] - d_in[0] * s, v[1] - d_in[1] * s]);
+            }
+            for i in 1..=n {
+                let s = leg * (i as f32 / n as f32);
+                pts.push([v[0] + d_out[0] * s, v[1] + d_out[1] * s]);
+            }
+            pts
+        };
+        let make_ev = |i: usize, phase: PenPhase| {
+            let mut ev = event(i as u64 + 1, phase, samples[i][0]);
+            ev.surface_position = Point { x: samples[i][0], y: samples[i][1] };
+            ev.pressure = 0.9;
+            ev.timestamp_ns = 1_000_000_000 + (i as u64 + 1) * 4_000_000;
+            ev
+        };
+        let make_brush = |mode: TaperMode, sharpness: f32| {
+            let mut b = layer_core::default_brush(DefaultBrushPreset::GPen);
+            b.diameter = 20.0;
+            b.stabilization.strength = 0.0;
+            b.corner_sharpness = sharpness;
+            b.taper = BrushTaper { mode, ..BrushTaper::default() };
+            b
+        };
+        let split_dabs = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) { dabs.iter().copied().partition(is_corner_dab) };
+        let corners_of = |dabs: &[Dab]| -> Vec<Dab> { dabs.iter().copied().filter(is_corner_dab).collect() };
+        let lift_at = |brush: &BrushSnapshot, cfg: InstantFeedbackConfig, k: usize| -> Vec<Dab> {
+            let (mut p, mut eng) = engine("Corner lift", 512, 512);
+            eng.set_brush(brush.clone()).unwrap();
+            eng.set_instant_feedback(cfg).unwrap();
+            for i in 0..=k {
+                let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+                p.push(make_ev(i, phase)).unwrap();
+                eng.render_frame_at(1_000_000_000 + (i as u64 + 1) * 4_000_000).unwrap();
+            }
+            let mut up = make_ev(k, PenPhase::Up);
+            up.sequence = k as u64 + 2;
+            p.push(up).unwrap();
+            eng.render_frame_at(1_000_000_000 + (k as u64 + 1) * 4_000_000).unwrap();
+            eng.backend().persistent.clone()
+        };
+
+        for mode in [TaperMode::Off, TaperMode::Auto, TaperMode::Fixed, TaperMode::Proportional] {
+            let brush = make_brush(mode, 1.0);
+            for (feedback, prediction) in [(false, false), (true, false), (true, true)] {
+                let cfg = InstantFeedbackConfig {
+                    enabled: feedback,
+                    use_platform_prediction: false,
+                    prediction_horizon_micros: if prediction { 12_000 } else { 0 },
+                    ..Default::default()
+                };
+                let (mut producer, mut eng) = engine("Corner live", 512, 512);
+                eng.set_brush(brush.clone()).unwrap();
+                eng.set_instant_feedback(cfg).unwrap();
+                for i in 0..samples.len() {
+                    let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+                    producer.push(make_ev(i, phase)).unwrap();
+                    let ts = 1_000_000_000 + (i as u64 + 1) * 4_000_000;
+                    eng.render_frame_at(ts).unwrap();
+                    let mut shown = eng.backend().persistent.clone();
+                    shown.extend_from_slice(&eng.backend().preview);
+                    let shown_corners = corners_of(&shown);
+                    assert!(shown_corners.len() <= 3, "no duplicate point mode={mode:?} fb={feedback} pred={prediction} i={i} len={}", shown_corners.len());
+                    if !prediction && (i % 6 == 0 || (44..=68).contains(&i) || i + 1 == samples.len()) {
+                        let lifted = lift_at(&brush, cfg, i);
+                        let lifted_corners = corners_of(&lifted);
+                        assert_eq!(shown_corners, lifted_corners, "shown != lift corners mode={mode:?} fb={feedback} i={i}");
+                        if mode == TaperMode::Off {
+                            assert_eq!(split_dabs(&shown), split_dabs(&lifted), "shown != lift dabs fb={feedback} i={i}");
+                        }
+                    }
+                }
+                let mut up = make_ev(samples.len() - 1, PenPhase::Up);
+                up.sequence = samples.len() as u64 + 1;
+                producer.push(up).unwrap();
+                eng.render_frame_at(1_000_000_000 + samples.len() as u64 * 4_000_000).unwrap();
+                let finished = eng.backend().persistent.clone();
+                let completed: &Stroke = eng.completed_stroke.as_ref().unwrap();
+                let mut generated = Vec::new();
+                DabGenerator::generate(completed, RgbSpace::Srgb, &mut generated);
+                assert_eq!(split_dabs(&finished), split_dabs(&generated), "finished != generate mode={mode:?} fb={feedback} pred={prediction}");
+                assert_eq!(corners_of(&finished).len(), 3, "exact 1 corner mode={mode:?} fb={feedback} pred={prediction}");
+            }
+        }
+
+        for mode in [TaperMode::Off, TaperMode::Fixed] {
+            let brush = make_brush(mode, 1.0);
+            let (mut producer, mut eng) = engine("Corner undo live edit", 512, 512);
+            eng.set_brush(brush.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+            eng.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: 1,
+                contact_generation: 1,
+                primary_color_linear: brush.color_rgba_linear,
+            }));
+            for i in 0..samples.len() {
+                let phase = if i == 0 { PenPhase::Down } else if i + 1 == samples.len() { PenPhase::Up } else { PenPhase::Move };
+                let ev = make_ev(i, phase);
+                producer.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            let mut ts = 2_000_000_000u64;
+            for _ in 0..16 {
+                render_live_frame(&mut eng, ts);
+                let _ = eng.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+                if matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }) { break; }
+            }
+            let finished = eng.backend().persistent.clone();
+            let completed: Stroke = (**eng.completed_stroke.as_ref().unwrap()).clone();
+            assert_eq!(corners_of(&finished).len(), 3);
+
+            let half_brush = make_brush(mode, 0.5);
+            assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(half_brush.clone())), crate::LiveEditSubmitResult::Accepted);
+            for _ in 0..16 {
+                render_live_frame(&mut eng, ts);
+                ts += 16_000_000;
+            }
+            let mut half_stroke = completed.clone();
+            half_stroke.brush = half_brush.clone();
+            let mut expected_half = Vec::new();
+            DabGenerator::generate(&half_stroke, RgbSpace::Srgb, &mut expected_half);
+            assert_eq!(split_dabs(&eng.backend().preview), split_dabs(&expected_half));
+
+            eng.backend_mut().persistent.clear();
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(half_brush.clone())), crate::LiveEditSubmitResult::Accepted);
+            for _ in 0..16 {
+                render_live_frame(&mut eng, ts);
+                let _ = eng.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+            }
+            assert_eq!(split_dabs(&eng.backend().persistent), split_dabs(&expected_half));
+
+            eng.backend_mut().persistent.clear();
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(brush.clone())), crate::LiveEditSubmitResult::Accepted);
+            for _ in 0..16 {
+                render_live_frame(&mut eng, ts);
+                let _ = eng.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+            }
+            assert_eq!(split_dabs(&eng.backend().persistent), split_dabs(&finished));
+
+            let settled_rev = eng.document().target_raster(completed.target).unwrap().identity();
+            assert!(eng.undo().unwrap());
+            eng.render_frame_at(ts).unwrap();
+            assert_ne!(eng.document().target_raster(completed.target).unwrap().identity(), settled_rev);
+            assert!(eng.redo().unwrap());
+            eng.render_frame_at(ts + 16_000_000).unwrap();
+            assert_eq!(eng.document().target_raster(completed.target).unwrap().identity(), settled_rev);
+
+            eng.completed_stroke = Some(CompletedStroke::Owned(completed));
+            eng.rebuild_completed = true;
+            eng.build_full_scene();
+            assert_eq!(split_dabs(&eng.dabs), split_dabs(&finished));
+        }
+    }
+
+    #[test]
+    fn corners_landing_ordered_and_symmetry() {
+        use crate::brush::is_corner_dab;
+        use layer_core::color::RgbSpace;
+        use layer_core::{BrushTaper, DefaultBrushPreset, InputFilter, TaperMode};
+
+        let samples: Vec<[f32; 2]> = {
+            let half = 30.0f32.to_radians();
+            let (d_in, d_out) = ([half.cos(), -half.sin()], [-half.cos(), -half.sin()]);
+            let (v, leg, n) = ([220.0f32, 220.0f32], 120.0f32, 48usize);
+            let mut pts = Vec::with_capacity(2 * n + 1);
+            for i in 0..=n {
+                let s = leg * (1.0 - i as f32 / n as f32);
+                pts.push([v[0] - d_in[0] * s, v[1] - d_in[1] * s]);
+            }
+            for i in 1..=n {
+                let s = leg * (i as f32 / n as f32);
+                pts.push([v[0] + d_out[0] * s, v[1] + d_out[1] * s]);
+            }
+            pts
+        };
+        let make_ev = |i: usize, phase: PenPhase| {
+            let mut ev = event(i as u64 + 1, phase, samples[i][0]);
+            ev.surface_position = Point { x: samples[i][0], y: samples[i][1] };
+            ev.pressure = 0.9;
+            ev.timestamp_ns = 1_000_000_000 + (i as u64 + 1) * 4_000_000;
+            ev
+        };
+
+        let mut smooth_brush = layer_core::default_brush(DefaultBrushPreset::GPen);
+        smooth_brush.diameter = 20.0;
+        smooth_brush.stabilization.strength = 0.6;
+        smooth_brush.taper = BrushTaper { mode: TaperMode::Fixed, ..BrushTaper::default() };
+        smooth_brush.corner_sharpness = 1.0;
+        let landing_samples = &samples[..=62];
+        let (mut p, mut eng) = engine("Corner landing", 512, 512);
+        eng.set_brush(smooth_brush).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
+        for i in 0..landing_samples.len() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == landing_samples.len() { PenPhase::Up } else { PenPhase::Move };
+            p.push(make_ev(i, phase)).unwrap();
+            eng.render_frame_at(1_000_000_000 + (i as u64 + 1) * 4_000_000).unwrap();
+        }
+        assert!(eng.active_stroke.as_ref().and_then(|a| a.landing.as_ref()).is_some());
+        let mut saw_landing_corner = false;
+        let mut ts = 1_000_000_000 + (landing_samples.len() as u64 + 1) * 4_000_000;
+        for _ in 0..80 {
+            eng.render_frame_at(ts).unwrap();
+            if eng.active_stroke.is_some() {
+                if eng.backend().preview.iter().any(is_corner_dab) { saw_landing_corner = true; }
+            } else {
+                break;
+            }
+            ts += 8_000_000;
+        }
+        assert!(eng.active_stroke.is_none());
+        assert!(saw_landing_corner);
+        let landed_corners: Vec<Dab> = eng.backend().persistent.iter().copied().filter(is_corner_dab).collect();
+        assert_eq!(landed_corners.len(), 3);
+        let mut generated = Vec::new();
+        DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), RgbSpace::Srgb, &mut generated);
+        assert_eq!(
+            eng.backend().persistent.iter().copied().partition::<Vec<_>, _>(is_corner_dab),
+            generated.iter().copied().partition::<Vec<_>, _>(is_corner_dab),
+        );
+
+        let mut ordered_brush = layer_core::default_brush(DefaultBrushPreset::GPen);
+        ordered_brush.diameter = 20.0;
+        ordered_brush.stabilization.filter = InputFilter::Ordered;
+        ordered_brush.stabilization.strength = 0.0;
+        ordered_brush.taper.mode = TaperMode::Off;
+        ordered_brush.corner_sharpness = 1.0;
+        let (mut p, mut eng) = engine("Corner ordered", 512, 512);
+        eng.set_brush(ordered_brush).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+        for i in 0..samples.len() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == samples.len() { PenPhase::Up } else { PenPhase::Move };
+            p.push(make_ev(i, phase)).unwrap();
+            eng.render_frame_at(1_000_000_000 + (i as u64 + 1) * 4_000_000).unwrap();
+        }
+        let ordered_corners: Vec<Dab> = eng.backend().persistent.iter().copied().filter(is_corner_dab).collect();
+        assert_eq!(ordered_corners.len(), 3);
+        let mut ordered_gen = Vec::new();
+        DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), RgbSpace::Srgb, &mut ordered_gen);
+        assert_eq!(eng.backend().persistent, ordered_gen);
+
+        let mut sym_brush = layer_core::default_brush(DefaultBrushPreset::GPen);
+        sym_brush.diameter = 20.0;
+        sym_brush.stabilization.strength = 0.0;
+        sym_brush.taper.mode = TaperMode::Off;
+        sym_brush.corner_sharpness = 1.0;
+        let (mut p, mut eng) = engine("Corner symmetry", 512, 512);
+        eng.set_brush(sym_brush).unwrap();
+        eng.apply_edit(rulers_edit(eng.document(), vec![mirrored_at(256.0)])).unwrap();
+        eng.render_frame().unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+        for i in 0..samples.len() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == samples.len() { PenPhase::Up } else { PenPhase::Move };
+            p.push(make_ev(i, phase)).unwrap();
+            eng.render_frame_at(1_000_000_000 + (i as u64 + 1) * 4_000_000).unwrap();
+        }
+        let sym_corners: Vec<Dab> = eng.backend().persistent.iter().copied().filter(is_corner_dab).collect();
+        assert_eq!(sym_corners.len(), 6);
+        assert!(sym_corners.iter().any(|d| d.center.x < 256.0) && sym_corners.iter().any(|d| d.center.x > 256.0));
+    }
 }

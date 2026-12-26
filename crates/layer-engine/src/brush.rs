@@ -19,7 +19,10 @@ mod smoothing;
 pub mod ordered_filter;
 mod ordered_taper;
 mod completion;
+mod corners;
 mod taper;
+#[cfg(test)]
+mod corners_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
@@ -27,6 +30,10 @@ mod taper_tests;
 pub(crate) use smoothing::{CurveModel, FieldTime, PositionField, CurvePreview};
 #[cfg(test)]
 pub(crate) use smoothing::pen_up_settlement_micros;
+pub use corners::can_sharpen;
+#[cfg(test)]
+pub(crate) use corners::is_corner_dab;
+pub(crate) use corners::sharpens;
 pub use taper::can_taper;
 pub(crate) use taper::{landing_preview, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
@@ -247,6 +254,8 @@ pub struct DabGenerator {
     barrel_twist: bool,
     hover_heading: HoverHeading,
     dry_completion: Option<completion::Path>,
+    corners: Option<corners::Corners>,
+    corner_points: Vec<corners::CornerPoint>,
     rest: Option<Rest>,
     anchor: Option<Anchor>,
     rest_history: Arc<VecDeque<StrokePoint>>,
@@ -349,6 +358,8 @@ impl Default for DabGenerator {
             barrel_twist: false,
             hover_heading: HoverHeading::default(),
             dry_completion: Some(Default::default()),
+            corners: None,
+            corner_points: Vec::new(),
             rest: None,
             anchor: None,
             rest_history: Arc::default(),
@@ -415,6 +426,7 @@ impl DabGenerator {
     fn init_contact_caches(&mut self, brush: &BrushSnapshot) {
         self.contact_heading = has_strands(brush);
         self.caches_ready = true;
+        self.corners = sharpens(brush).then(corners::Corners::default);
     }
 
     #[cold]
@@ -978,7 +990,24 @@ impl DabGenerator {
         let mut preview = self.clone();
         preview.second_hits.clear();
         preview.dry_completion = None;
+        preview.corners = None;
+        preview.corner_points.clear();
         preview
+    }
+
+    pub(crate) fn preview_corners(&self, tip: &mut Self, dabs: &[Dab], brush: &BrushSnapshot) {
+        let Some(committed) = &self.corners else { return; };
+        let (mut corners, slider) = (committed.clone(), f64::from(brush.corner_sharpness));
+        for (i, &dab) in dabs.iter().enumerate() {
+            corners.append(dab, tip.records.get(i).copied(), slider, &mut tip.corner_points);
+        }
+        corners.finish(slider, &mut tip.corner_points);
+    }
+
+    pub(crate) fn drain_preview_corners(&mut self, output: &mut Vec<Dab>) {
+        for point in self.corner_points.drain(..) {
+            point.push_dabs(1.0, None, |dab| { output.push(dab); true });
+        }
     }
 
     pub(crate) fn frozen(&self) -> bool {
@@ -1751,6 +1780,10 @@ impl DabGenerator {
                 output.push(dab);
             }
         }
+        if let Some(corners) = &mut self.corners {
+            corners.finish(f64::from(brush.corner_sharpness), &mut self.corner_points);
+            self.flush_corner_points(output, &mut damage);
+        }
         damage
     }
 
@@ -2379,7 +2412,25 @@ impl DabGenerator {
             return;
         }
         let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, output, damage);
-        if count > 0 { self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count); }
+        if count > 0 {
+            self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
+            if let Some(corners) = &mut self.corners && let Some(&dab) = output.last() {
+                corners.append(dab, self.records.last().copied(), f64::from(brush.corner_sharpness), &mut self.corner_points);
+                self.flush_corner_points(output, damage);
+            }
+        }
+    }
+
+    fn flush_corner_points(&mut self, output: &mut Vec<Dab>, damage: &mut Rect) {
+        if self.taper.is_some() || self.corner_points.is_empty() { return; }
+        for point in std::mem::take(&mut self.corner_points) {
+            point.push_dabs(1.0, None, |dab| {
+                if !self.consume_dab_budget() { return false; }
+                include_dab(damage, dab);
+                output.push(dab);
+                true
+            });
+        }
     }
 
     fn consume_dab_budget(&mut self) -> bool {

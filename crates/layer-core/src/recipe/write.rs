@@ -1,6 +1,15 @@
-use super::table::{JOIN_STRENGTH, SIZE_OFFSET, SIZE_RATIO, Setting, TIP_COLOR_STRENGTH, Value};
+use super::table::{self, JOIN_STRENGTH, SIZE_OFFSET, SIZE_RATIO, Setting, TIP_COLOR_STRENGTH, Value};
 use super::{Curve, Effect, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, TipImage, When};
 use serde_json::{Map, Value as Json};
+
+fn version(recipe: &Recipe) -> u8 {
+    std::iter::once(&recipe.main)
+        .chain(recipe.second.as_ref().map(|second| &second.part))
+        .flat_map(|part| part.settings.keys().filter_map(|id| table::setting_on(part.engine, id)))
+        .map(|setting| setting.version)
+        .max()
+        .unwrap_or(1)
+}
 
 pub fn write(recipe: &Recipe) -> String {
     let r = recipe.clone().canonical();
@@ -8,7 +17,7 @@ pub fn write(recipe: &Recipe) -> String {
     parts.extend(r.second.as_ref().map(|second| part(&second.part, Some(second))));
     object([
         ("format", Some(text("capy.brush"))),
-        ("version", Some("1".into())),
+        ("version", Some(version(&r).to_string())),
         ("id", Some(text(&r.id))),
         ("name", Some(text(&r.name))),
         ("tool", Some(text(r.tool.id()))),

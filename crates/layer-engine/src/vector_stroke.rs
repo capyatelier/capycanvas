@@ -31,7 +31,8 @@ pub struct VectorStroke {
     id: u64,
 }
 impl VectorStroke {
-    fn new(id: u64, brush: BrushSnapshot, curve: PressureCurve, offset: [f64; 2], feedback: InstantFeedbackConfig, surface: [f32; 6], tolerance: f64) -> Self {
+    fn new(id: u64, mut brush: BrushSnapshot, curve: PressureCurve, offset: [f64; 2], feedback: InstantFeedbackConfig, surface: [f32; 6], tolerance: f64) -> Self {
+        brush.corner_sharpness = 0.0;
         let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(id), &brush);
         let fit = LineFit::new(tolerance, (tolerance * 8.).max(f64::from(brush.diameter) * 0.5));
@@ -1152,5 +1153,45 @@ mod tests {
         assert!(error <= 0.25, "two-anchor curve error {error}");
         let path = layer_core::authored::vector::PathItem::new(layer_core::authored::vector::ItemId(1), std::sync::Arc::new(PathGeometry::new(vec![subpath]).unwrap()), std::sync::Arc::new(layer_core::authored::vector::Style::new(Vec::new())));
         assert!(points.iter().all(|p| path.nearest_segment(*p, 0.001).unwrap().distance <= 0.25));
+    }
+
+    #[test]
+    fn vector_line_ignores_corner_sharpness() {
+        let run = |sharpness: f32| {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+            brush.diameter = 20.;
+            brush.stabilization.strength = 0.;
+            brush.taper.mode = layer_core::TaperMode::Off;
+            brush.corner_sharpness = sharpness;
+            let mut stroke = VectorStroke::new(
+                1,
+                brush,
+                PressureCurve::default(),
+                [0.; 2],
+                InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() },
+                [1., 0., 0., 1., 0., 0.],
+                0.5,
+            );
+            let total = 81usize;
+            for i in 0..total {
+                let seq = i as u64 + 1;
+                let (x, y) = if i <= 40 { (80. + i as f32 * 3., 200. + (40 - i) as f32 * 1.5) }
+                    else { (200. - (i - 40) as f32 * 3., 200. - (i - 40) as f32 * 1.5) };
+                let phase = if i == 0 { PenPhase::Down } else if i + 1 == total { PenPhase::Up } else { PenPhase::Move };
+                let mut ev = crate::test_support::event(seq, phase, x);
+                ev.surface_position = layer_core::Point { x, y };
+                ev.timestamp_ns = 1_000_000_000 + seq * 4_000_000;
+                stroke.push(ev, ViewTransform::IDENTITY, None);
+            }
+            let samples = stroke.samples();
+            let fitted = stroke.fitted().unwrap();
+            (samples, fitted)
+        };
+        let (s0, (g0, p0, w0)) = run(0.0);
+        let (s1, (g1, p1, w1)) = run(1.0);
+        assert_eq!(s0, s1);
+        assert_eq!(g0, g1);
+        assert_eq!(p0, p1);
+        assert_eq!(w0, w1);
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    completion, connect_contact, contact_diameter, dry_radii, extend_strands, has_completions, has_strands,
+    completion, connect_contact, contact_diameter, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_strands, has_completions, has_strands,
     incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
@@ -485,6 +485,7 @@ struct HeldSlice {
     end: u32,
     records: usize,
     dabs: usize,
+    corners: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -834,6 +835,7 @@ pub(crate) struct HeldStroke {
     slices: VecDeque<HeldSlice>,
     records: VecDeque<ContactRecord>,
     dabs: VecDeque<Dab>,
+    corners: VecDeque<CornerPoint>,
     open: HeldSlice,
     previous: Option<(ContactRecord, Dab)>,
     completion: Option<completion::Path>,
@@ -870,6 +872,8 @@ impl HeldStroke {
         let before = self.dabs.len();
         self.dabs.extend(dabs);
         self.open.dabs += self.dabs.len() - before;
+        self.open.corners += generator.corner_points.len();
+        self.corners.extend(generator.corner_points.drain(..));
         self.open.end = self.open.end.max(end);
         let unit = generator.taper.map_or(0.01, |plan| plan.unit);
         let stamp = generator.taper.and_then(|plan| plan.stamp);
@@ -914,7 +918,7 @@ impl HeldStroke {
 
     pub(crate) fn seal(&mut self) {
         let end = self.open.end.max(self.sealed_end);
-        if end == self.sealed_end && self.open.records == 0 && self.open.dabs == 0 {
+        if end == self.sealed_end && self.open.records == 0 && self.open.dabs == 0 && self.open.corners == 0 {
             return;
         }
         if let Some(&cut) = self.cuts.get(self.sealed) {
@@ -964,10 +968,30 @@ impl HeldStroke {
         ContactRecord { reach: reach.at(&self.outline.intervals, index), ..chain.get(index) }
     }
 
-    pub(super) fn profiled(&self, plan: &TaperPlan, length: f32, lift_speed: f32) -> (Profile, Vec<ContactRecord>) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_corners(
+        &self, generator: &DabGenerator, brush: &BrushSnapshot, profile: &Profile, reach: &Reach, chain: &Chain,
+        range: std::ops::Range<usize>, extra: &[CornerPoint], output: &mut Vec<Dab>,
+    ) {
+        for point in self.corners.range(range).chain(extra) {
+            let (scale, pressure) = point.record.as_ref().and_then(|record| {
+                let r = if chain.len() > 0 { reach.at(&self.outline.intervals, chain.nearest(record.pose.stroke_distance)) } else { 0.0 };
+                let transfer = profile.transfer(record.pose.stroke_distance, record.peak, r)?;
+                let thinned = layer_core::OrderedStrokeContext::apply_diameter_scale(
+                    generator.mapped_diameter(brush, &profile.plan, record.pose, record, Some(transfer)),
+                    generator.diameter_scale,
+                ) * size_jitter(brush, random_variant(record.copy_seed));
+                Some((f64::from(thinned * 0.5 / point.dab.radii[0].max(f32::EPSILON)), Some(transfer.apply(record.pose.point.pressure, |p| p))))
+            }).unwrap_or((1.0, None));
+            point.push_dabs(scale, pressure, |dab| { output.push(dab); true });
+        }
+    }
+
+    pub(super) fn profiled(&self, plan: &TaperPlan, length: f32, lift_speed: f32) -> (Profile, Reach, Vec<ContactRecord>) {
         let (profile, reach) = self.profile(plan, &[], length, length, lift_speed, self.window.cap);
         let chain = self.chain(&[]);
-        (profile, (0..chain.len()).map(|index| self.reached(&reach, &chain, index)).collect())
+        let records = (0..chain.len()).map(|index| self.reached(&reach, &chain, index)).collect();
+        (profile, reach, records)
     }
 
     pub(crate) fn release(
@@ -983,8 +1007,9 @@ impl HeldStroke {
         let complete = has_completions(brush);
         let length = generator.modeled_length();
         let (profile, reach) = self.profile(&plan, &[], length, length, generator.lift_speed(), self.window.cap);
-        let (mut records_done, mut dabs_done, mut count, mut group_end, mut recorded) = (0, 0, 0, None, 0);
-        let Scratch { records: owned, dabs: input, shaped, group } = &mut self.scratch;
+        let (mut records_done, mut dabs_done, mut corners_done, mut count, mut group_end, mut recorded) = (0, 0, 0, 0, None, 0);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let Scratch { records: owned, dabs: input, shaped, group } = &mut scratch;
         group.clear();
         for slice in &self.slices {
             let last = slice.records.checked_sub(1).map(|offset| &self.records[records_done + offset]);
@@ -1012,6 +1037,10 @@ impl HeldStroke {
                     && count + 1 == self.slices.len();
                 complete_dabs(self.completion.get_or_insert_default(), shaped, final_recorded);
             }
+            if slice.corners > 0 {
+                let chain = self.chain(&[]);
+                self.push_corners(generator, brush, &profile, &reach, &chain, corners_done..corners_done + slice.corners, &[], shaped);
+            }
             if self.released + recorded < self.cuts.len() {
                 debug_assert_eq!(self.cuts[self.released + recorded], slice.end, "a recorded group is released whole");
                 emit(shaped);
@@ -1022,6 +1051,7 @@ impl HeldStroke {
             }
             records_done += slice.records;
             dabs_done += slice.dabs;
+            corners_done += slice.corners;
             count += 1;
         }
         if release == Release::All && complete && let Some(path) = self.completion.as_mut() {
@@ -1038,10 +1068,12 @@ impl HeldStroke {
             }
             recorded += 1;
         }
+        self.scratch = scratch;
         self.slices.drain(..count);
         let remaining = self.records.len() - records_done;
         self.outline.drain(self.records.drain(..records_done), remaining);
         self.dabs.drain(..dabs_done);
+        self.corners.drain(..corners_done);
         self.released += recorded;
     }
 
@@ -1051,9 +1083,15 @@ impl HeldStroke {
         };
         let strands = has_strands(brush).then(|| contact_diameter(brush, tip.diameter_scale));
         let tail = std::mem::take(&mut tip.records);
+        let preview_corners = std::mem::take(&mut tip.corner_points);
         let chain = self.chain(&tail);
         if chain.len() == 0 {
             Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), strands);
+            if self.corners.len() > self.open.corners || !preview_corners.is_empty() {
+                let visible = tip.modeled_length();
+                let (profile, reach) = self.profile(&plan, &tail, real.unwrap_or(visible), visible, tip.lift_speed(), self.window.cap);
+                self.push_corners(tip, brush, &profile, &reach, &chain, 0..self.corners.len() - self.open.corners, &preview_corners, output);
+            }
             if has_completions(brush) && let Some(mut path) = self.completion.clone() {
                 let mut preview = output.split_off(start);
                 complete_dabs(&mut path, &mut preview, true);
@@ -1162,6 +1200,7 @@ impl HeldStroke {
         tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body);
         Self::finish_present(output, start, recorded, body, joint, shaped, strands);
         if !stamp_indices.is_empty() { compensate_stamp_flow(&chain, &stamp_indices, &mut output[start..]); }
+        self.push_corners(tip, brush, &profile, &reach, &chain, 0..self.corners.len() - self.open.corners, &preview_corners, output);
         if has_completions(brush) {
             let mut path = self.completion.clone().unwrap_or_default();
             let mut preview = output.split_off(start);
@@ -1297,7 +1336,8 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
     if TaperPlan::new(brush, 1.).is_none() || varies(brush) || brush.contact.is_none() {
         return dabs.to_vec();
     }
-    let heading = has_strands(brush);
+    let (heading, corners) = (has_strands(brush), sharpens(brush));
+    let (points, dabs): (Vec<Dab>, Vec<Dab>) = dabs.iter().copied().partition(|dab| corners && is_corner_dab(dab));
     let mut linked: Option<Dab> = None;
     selection_by(dabs.len(), |a, m, e| dabs[m].contact[2].floor() == dabs[m - 1].contact[2].floor() && redundant_at(&dabs[a], &dabs[e], &dabs[m], scale, PREVIEW_SHARE).is_some())
         .into_iter()
@@ -1309,6 +1349,7 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
             linked = Some(dab);
             dab
         })
+        .chain(points)
         .collect()
 }
 
@@ -1383,8 +1424,10 @@ impl DabGenerator {
             return false;
         };
         let complete = has_completions(brush);
-        let held = HeldStroke::holding(&plan, std::mem::take(&mut self.records), &dabs[start..]);
-        let (profile, records) = held.profiled(&plan, self.modeled_length(), self.lift_speed());
+        let mut held = HeldStroke::holding(&plan, std::mem::take(&mut self.records), &dabs[start..]);
+        held.corners = std::mem::take(&mut self.corner_points).into();
+        let (profile, reach, records) = held.profiled(&plan, self.modeled_length(), self.lift_speed());
+        let chain = held.chain(&[]);
         let mut shaped = Vec::new();
         if !records.iter().any(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).is_some())
             || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, &mut shaped)
@@ -1394,8 +1437,11 @@ impl DabGenerator {
                 complete_dabs(&mut completion::Path::default(), &mut completed, true);
                 dabs.extend(completed);
             }
-            return false;
+            if held.corners.is_empty() { return false; }
+            held.push_corners(self, brush, &profile, &reach, &chain, 0..held.corners.len(), &[], dabs);
+            return true;
         }
+        held.push_corners(self, brush, &profile, &reach, &chain, 0..held.corners.len(), &[], &mut shaped);
         if complete {
             complete_dabs(&mut completion::Path::default(), &mut shaped, true);
         }

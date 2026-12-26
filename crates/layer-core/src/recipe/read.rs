@@ -14,7 +14,7 @@ use crate::package::json::parse_json;
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const KNOWN_VERSION: u64 = 1;
+pub const KNOWN_VERSION: u64 = 2;
 const FORMAT: &str = "capy.brush";
 const WIDTH_TOLERANCE: f64 = 1e-9;
 const ANY: [f64; 2] = [f64::MIN, f64::MAX];
@@ -41,15 +41,16 @@ pub(super) fn read_json(json: &Json, length: usize) -> Reading {
     if json["format"] != FORMAT { return refused("$.format", "is not a Capy brush"); }
     let imported = json["parts"].as_array().into_iter().flatten().any(|part| part["engine"] == Engine::Procreate.id());
     if length > RECIPE_BYTES && !imported { return refused("$", format!("is larger than {} MiB", RECIPE_BYTES >> 20)); }
-    match json["version"].as_f64() {
+    let version = match json["version"].as_f64() {
         Some(version) if version >= 1.0 && version.fract() == 0.0 => {
             if version > KNOWN_VERSION as f64 {
                 return Reading::NeedsNewer { name: json["name"].as_str().map(str::to_owned), images: image_names(json) };
             }
+            version as u8
         }
         _ => return refused("$.version", "is not a version"),
-    }
-    let mut reader = Reader::default();
+    };
+    let mut reader = Reader { version, ..Reader::default() };
     match reader.recipe(json) {
         Some(recipe) if reader.mistakes.is_empty() => {
             reader.mistakes = needs::mistakes(&recipe);
@@ -93,6 +94,7 @@ type Members<'a> = &'a Map<String, Json>;
 
 #[derive(Default)]
 struct Reader {
+    version: u8,
     mistakes: Vec<Mistake>,
 }
 
@@ -247,7 +249,7 @@ impl Reader {
         let part = self.object(json, place, &known, &needed)?;
         let id = self.id(part, place);
         let settings = part.get("settings").and_then(|v| {
-            let rows: Vec<_> = table::settings().filter_map(|s| s.on(engine)).collect();
+            let rows: Vec<_> = table::settings().filter_map(|s| s.on(engine)).filter(|s| s.version <= self.version).collect();
             self.settings(v, &format!("{place}.settings"), &rows, if on_main { &[] } else { &[SIZE_RATIO.id, SIZE_OFFSET.id] }, on_main)
         });
         let (mut procreate, mut curves) = Default::default();

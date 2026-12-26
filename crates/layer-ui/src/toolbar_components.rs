@@ -789,7 +789,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
     match id {
         "size" | "selection_brush_size" => "brush-size",
         "unfilled_size" => "size",
-        "figure_corner_radius" => "corner-points",
+        "figure_corner_radius" | "corner_sharpness" => "corner-points",
         "figure_corners" => "polygon",
         "figure_points" | "figure_inner_radius" => "star",
         "size_jitter" => "size-variation",

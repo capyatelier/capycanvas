@@ -138,7 +138,7 @@ Secondary categories follow a shared order: Taper, Tip, Material, Texture,
 Mixing, Watercolor, Bleed, Liquify and Blending. Brush Color mixing joins the
 secondary Mixing category in Tool Options. For brushes that can taper, the Taper section opens with
 the Taper type choice (Auto, Off, Fixed, Proportional), a labeled row of icon radio
-buttons, and then, for Fixed and Proportional, Taper start, Taper end and Pointiness. Fixed and Proportional
+buttons, and then, for Fixed and Proportional, Taper start, Taper end and Pointiness. Solid round ink pens also show Corner sharpness at the end of the Taper section regardless of the taper type. Fixed and Proportional
 share the `taper_start` and `taper_end` rows, whose range, unit and value follow
 the type; each type keeps its saved values under `taper_*_widths` or
 `taper_*_share`, which commands and saved rings still accept. Opacity belongs to
