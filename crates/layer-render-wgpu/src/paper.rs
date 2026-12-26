@@ -571,6 +571,16 @@ impl Papers {
         self.bakes.iter().find(|b| b.id == *id)?.slope.as_ref()
     }
 
+    pub fn slope_pipelines(&self, id: &AssetId) -> Vec<Deferred<wgpu::RenderPipeline>> {
+        let Some(bake) = self.bakes.iter().find(|b| b.id == *id) else { return Vec::new(); };
+        let Some(program) = self.programs.iter().find(|p| p.id == bake.program) else { return Vec::new(); };
+        let mut pipelines = vec![program.probe.clone(), program.bake.clone()];
+        if let Some(slope) = &self.slope_programs {
+            pipelines.extend([slope.height_mip.clone(), slope.slope.clone(), slope.mip.clone()]);
+        }
+        pipelines
+    }
+
     fn eligible(bake: &Bake, held: Option<&TextureSource>) -> bool {
         !bake.complete() && (matches!(bake.stage, Stage::Ready { .. }) || held != Some(&bake.surface.texture))
     }

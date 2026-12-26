@@ -2350,15 +2350,57 @@ impl WgpuRasterizer {
         let Some((sheet, light)) = layer_core::paper::lit_paper(scene) else { return Ok(None) };
         let Some(surface) = layer_core::paper::surface(scene, sheet) else { return Ok(None) };
         let binding = layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] };
-        if !cfg!(target_arch = "wasm32") {
-            self.require_paper_slope(&binding, startup::OTHER)?;
-        }
         let tile = paper::PaperTile::new(&binding.surface)?;
         let export = self.paper_export.get_or_insert_with(|| self.recipes.paper_export.get_or_init(|| Arc::new(paper::ExportShade::new(&self.device))).clone());
-        let Some(slope) = self.papers.slope(&tile.id(&binding.surface)) else { return Ok(None) };
+        let slope = self.papers.slope(&tile.id(&binding.surface))
+            .ok_or_else(|| GpuRasterError::Effect("Paper texture was not prepared for export".into()))?;
         let offset = scene.evaluation_offset64();
         let origin = [f64::from(origin[0]) - offset[0], f64::from(origin[1]) - offset[1]];
         export.encode(&self.device, encoder, source, coverage, slope, tile.grain(&binding), tile.slope_axes(), light, origin).map(Some)
+    }
+
+    pub(crate) async fn prepare_paper_slope_async(&mut self, id: &layer_core::AssetId, control: &snapshot::CaptureControl) -> Result<(), GpuRasterError> {
+        if self.papers.slope(id).is_some() { return Ok(()); }
+        let slot = control.decode_wake.clone();
+        let wake: residency::Wake = Arc::new(move || { if let Some(waker) = slot.lock().unwrap().as_ref() { waker.wake_by_ref(); } });
+        struct Guard<'a>(&'a mut WgpuRasterizer, Option<residency::Wake>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.preparation_wake = self.1.take();
+                if let (Some((_, queue)), Some(wake)) = (&self.0.moving_decode, &self.0.preparation_wake) {
+                    queue.set_wake(wake.clone());
+                }
+                self.0.clear_image_decode_waker();
+            }
+        }
+        let previous = self.preparation_wake.replace(wake.clone());
+        if let Some((_, queue)) = &self.moving_decode { queue.set_wake(wake); }
+        let guard = Guard(self, previous);
+        std::future::poll_fn(|cx| {
+            let r = &mut *guard.0;
+            r.register_image_decode_waker(cx.waker());
+            if let Err(err) = control.check() { return std::task::Poll::Ready(Err(err)); }
+            if let Some(loss) = r.device.loss().error() { return std::task::Poll::Ready(Err(loss.clone())); }
+            if r.papers.slope(id).is_some() { return std::task::Poll::Ready(Ok(())); }
+            if let Err(err) = r.advance_papers(false, None) { return std::task::Poll::Ready(Err(err)); }
+            if r.papers.slope(id).is_some() { return std::task::Poll::Ready(Ok(())); }
+            r.register_image_decode_waker(cx.waker());
+            if let Err(err) = control.check() { return std::task::Poll::Ready(Err(err)); }
+            let decoding = r.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending());
+            let ready = r.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready());
+            match r.papers.outstanding_for(id, decoding) {
+                None => std::task::Poll::Ready(Err(GpuRasterError::Effect("Paper texture preparation stopped".into()))),
+                Some(frame_demand::Outstanding::Blocked(frame_demand::Input::Compile)) => {
+                    std::task::Poll::Ready(Err(GpuRasterError::Effect("Paper texture pipelines were not ready".into())))
+                }
+                Some(frame_demand::Outstanding::Runnable) if !decoding && !ready
+                    && r.papers.wanted_images(None).is_ok_and(|wanted| !wanted.is_empty()) => {
+                    std::task::Poll::Ready(Err(GpuRasterError::Effect("Paper preparation worker unavailable".into())))
+                }
+                Some(frame_demand::Outstanding::Runnable) => { cx.waker().wake_by_ref(); std::task::Poll::Pending }
+                Some(frame_demand::Outstanding::Blocked(_)) => std::task::Poll::Pending,
+            }
+        }).await
     }
 
     fn advance_papers(&mut self, wait: bool, held: Option<layer_core::TextureSource>) -> Result<(), GpuRasterError> {
@@ -3815,7 +3857,7 @@ impl WgpuRasterizer {
     }
     fn request_paper_decode(&mut self,blob:Arc<layer_core::raster::TileBlob>,coordinate:[u32;2])->Result<bool,GpuRasterError> {
         #[cfg(target_arch="wasm32")]
-        if self.browser_raster_decoder.is_none() { return Ok(false); }
+        if self.browser_raster_decoder.is_none() && !self.snapshot_worker { return Ok(false); }
         let requested=self.image_decode_queue(self.device.working_space())?.request_paper(blob,coordinate);
         #[cfg(target_arch="wasm32")]
         self.dispatch_browser_image_decode()?;
@@ -3861,10 +3903,14 @@ impl WgpuRasterizer {
                     })
                 },
                 object_image_mips::MipDecodeRequest::Paper {blob,coordinate} => {
-                    let callback = self.browser_raster_decoder.clone().ok_or_else(|| GpuRasterError::Effect("Paper preparation worker unavailable".into()))?;
+                    let callback = self.browser_raster_decoder.clone();
+                    if callback.is_none() && !self.snapshot_worker {return Err(GpuRasterError::Effect("Paper preparation worker unavailable".into()));}
+                    let cache=self.device.source_samples.clone();
                     Box::pin(async move {
                         let space=layer_core::color::RgbSpace::Srgb;
-                        let pixels=callback(blob.clone(),space,space,true).await.and_then(|pixels|match pixels {
+                        let pixels=if let Some(callback)=callback {callback(blob.clone(),space,space,true).await}
+                            else {object_image_mips::prepare_raster_tile(&blob,space,&cache)};
+                        let pixels=pixels.and_then(|pixels|match pixels {
                             PreparedImagePixels::NativeSamples(pixels)=>Ok(pixels),_=>Err("Invalid prepared paper samples".into()),
                         });
                         object_image_mips::PreparedImageWork::Paper {blob,coordinate,pixels}

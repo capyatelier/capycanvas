@@ -16,7 +16,7 @@ const PLANNED_PIXEL_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Clone, Default)]
 pub struct CaptureControl {
     cancelled: Arc<AtomicBool>,
-    decode_wake: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    pub(super) decode_wake: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
     output_rows: Arc<AtomicU32>,
     allocation_peaks: Option<Arc<std::sync::Mutex<CaptureAllocationPeaks>>>,
 }
@@ -68,7 +68,7 @@ impl CaptureControl {
     pub fn output_rows(&self) -> u32 {
         self.output_rows.load(Ordering::Relaxed)
     }
-    fn check(&self) -> Result<(), GpuRasterError> {
+    pub(super) fn check(&self) -> Result<(), GpuRasterError> {
         if self.is_cancelled() {
             Err(GpuRasterError::Color("Snapshot capture cancelled".into()))
         } else {
@@ -329,9 +329,17 @@ impl SnapshotRenderer {
         let r = &mut self.renderer;
         let view = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
         let mut required = compile::Needs::capture_scene(r,view,self.backing.values().any(|data|data.watercolor.is_some()));
-        if self.shade_paper && layer_core::paper::lit_paper(view).is_some() {
+        let paper_id = if self.shade_paper
+            && let Some((sheet, _)) = layer_core::paper::lit_paper(view)
+            && let Some(surface) = layer_core::paper::surface(view, sheet)
+        {
             required.render.push(r.paper_export.get_or_insert_with(||r.recipes.paper_export.get_or_init(||Arc::new(paper::ExportShade::new(&r.device))).clone()).pipeline.clone());
-        }
+            let binding = layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] };
+            let id = r.papers.require(&r.device, Some(&r.compilation), &binding, startup::OTHER)?;
+            r.papers.require_slope(&r.device, Some(&r.compilation), &id, startup::OTHER);
+            required.render.extend(r.papers.slope_pipelines(&id));
+            Some(id)
+        } else { None };
         let mut scene = r.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(r))?;
         let prepared = (|| {
             if !matches!(self.scope, SceneScope::Raw(_)) {
@@ -347,6 +355,9 @@ impl SnapshotRenderer {
         effects.prepare(&r.compilation).await.map_err(GpuRasterError::Effect)?;
         required.prepare(&r.compilation).await.map_err(GpuRasterError::Effect)?;
         self.control.check()?;
+        if let Some(id) = paper_id {
+            self.renderer.prepare_paper_slope_async(&id, &self.control).await?;
+        }
         self.scene_pipelines_ready = true;
         Ok(())
     }

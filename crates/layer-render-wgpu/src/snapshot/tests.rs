@@ -1899,3 +1899,126 @@ fn a_retired_snapshot_returns_an_error_with_already_prepared_selection_pipelines
     let result=pollster::block_on(snapshot.selection_coverage_async(&selection,[0,0,16,16]));
     assert!(result.is_err(),"a terminally retired snapshot must return an error");
 }
+
+fn lit_paper_document(texture: Option<layer_core::TextureSource>, relief: f32) -> Document {
+    let mut document = Document::new(PortableId::random(), 64, 64,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    let paper_occ = document.bottom_paper().unwrap();
+    let paper_eh = document.scene().effect_handle(paper_occ).unwrap();
+    let app = document.artwork.effects.get_mut(paper_eh).unwrap();
+    let mut inst = EffectInstance { program: app.program.clone(), values: app.values.clone() };
+    inst.set("texture", layer_core::EffectValue::Texture(texture)).unwrap();
+    inst.set(layer_core::paper::RELIEF, layer_core::EffectValue::Number(relief)).unwrap();
+    inst.set(layer_core::paper::THROUGH_PAINT, layer_core::EffectValue::Number(100.)).unwrap();
+    app.values = inst.values;
+    refresh(&mut document);
+    document
+}
+
+fn sample_image_paper() -> layer_core::TextureSource {
+    let interpretation = SourceInterpretation {
+        channels: SourceChannels::Gray,
+        depth: SampleDepth::U8,
+        profile: Default::default(),
+        profile_assumed: false,
+    };
+    let mut builder = SourceBuilder::new([32, 32], interpretation, 1 << 20).unwrap();
+    for y in 0..32 {
+        builder.push_row(&(0..32).map(|x| ((x * 29 + y * 67) % 251) as u8).collect::<Vec<_>>()).unwrap();
+    }
+    let mut source = builder.finish().unwrap();
+    source.resolution = Some(layer_core::ImageResolution::ppi(300));
+    layer_core::TextureSource::Image(layer_core::Image::new(Arc::new(source)))
+}
+
+fn paper_binding(doc: &Document) -> layer_core::paper::PaperBinding {
+    let view = doc.scene();
+    let (sheet, _) = layer_core::paper::lit_paper(view).unwrap();
+    let surface = layer_core::paper::surface(view, sheet).unwrap();
+    layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] }
+}
+
+#[test]
+fn async_export_shades_lit_program_and_image_paper_matching_native() {
+    let gpu = gpu();
+    let cases = [
+        ("program", layer_core::paper::built_in_paper("rough").unwrap().texture.clone()),
+        ("image", Some(sample_image_paper())),
+    ];
+    for (label, texture) in cases {
+        let lit_doc = lit_paper_document(texture.clone(), 150.);
+        let flat_doc = lit_paper_document(texture, 0.);
+        let binding = paper_binding(&lit_doc);
+        let tile_id = paper::PaperTile::new(&binding.surface).unwrap().id(&binding.surface);
+
+        let mut async_snap = pollster::block_on(SnapshotRenderer::construct_async(
+            lit_doc.snapshot(), SceneScope::All, CaptureControl::default(), &gpu,
+        )).unwrap();
+        let mut async_pixels = Vec::new();
+        pollster::block_on(async_snap.read_back_async(|(_, pixels)| async_pixels.extend(pixels))).unwrap();
+        assert!(async_snap.renderer.papers.slope(&tile_id).is_some(), "{label}: async export must prepare paper slope");
+
+        let mut native_snap = gpu.capture_scene(lit_doc.snapshot(), SceneScope::All, CaptureControl::default()).unwrap();
+        native_snap.renderer.require_paper_slope(&binding, startup::OTHER).unwrap();
+        let native_pixels = native_snap.read_band(0).unwrap().1;
+        assert_eq!(async_pixels, native_pixels, "{label}: async export must match native shaded export");
+
+        let mut flat_snap = pollster::block_on(SnapshotRenderer::construct_async(
+            flat_doc.snapshot(), SceneScope::All, CaptureControl::default(), &gpu,
+        )).unwrap();
+        let mut flat_pixels = Vec::new();
+        pollster::block_on(flat_snap.read_back_async(|(_, pixels)| flat_pixels.extend(pixels))).unwrap();
+        assert_ne!(async_pixels, flat_pixels, "{label}: lit paper export must not flatten to unlit paper");
+        assert!(!flat_snap.renderer.papers.requested(&tile_id), "{label}: unlit paper must not prepare slope");
+        let (lo, hi) = async_pixels.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        assert!(hi - lo > 0.01, "{label}: shaded paper must have visible tonal variation, got {lo}..{hi}");
+
+        let mut unshaded = pollster::block_on(SnapshotRenderer::construct_async(
+            lit_doc.snapshot(), SceneScope::All, CaptureControl::default(), &gpu,
+        )).unwrap();
+        unshaded.set_shade_paper(false);
+        pollster::block_on(unshaded.prepare_scene_pipelines()).unwrap();
+        assert!(!unshaded.renderer.papers.requested(&tile_id), "{label}: set_shade_paper(false) must skip paper bake");
+    }
+}
+
+#[test]
+fn shade_paper_export_errors_when_paper_slope_is_not_prepared() {
+    let doc = lit_paper_document(layer_core::paper::built_in_paper("rough").unwrap().texture.clone(), 150.);
+    let mut snapshot = capture(doc).unwrap();
+    let view = snapshot.scene.view();
+    let (source, _) = create_color_target(&snapshot.renderer.device, [16, 16], "unprepared paper source");
+    let mut encoder = snapshot.renderer.device.create_command_encoder(&Default::default());
+    let err = snapshot.renderer.shade_paper_export(view, &source, None, [0, 0], &mut encoder).unwrap_err();
+    assert!(matches!(err, GpuRasterError::Effect(_)), "expected error when paper slope is missing, got {err:?}");
+}
+
+#[test]
+fn async_paper_preparation_yields_in_small_steps_and_respects_cancel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Count(AtomicUsize);
+    impl Wake for Count { fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::AcqRel); } }
+
+    let doc = lit_paper_document(layer_core::paper::built_in_paper("rough").unwrap().texture.clone(), 150.);
+    let binding = paper_binding(&doc);
+    let control = CaptureControl::default();
+    let mut snapshot = gpu().capture_scene(doc.snapshot(), SceneScope::All, control.clone()).unwrap();
+    let id = snapshot.renderer.papers.require(&snapshot.renderer.device, Some(&snapshot.renderer.compilation), &binding, startup::OTHER).unwrap();
+    snapshot.renderer.papers.require_slope(&snapshot.renderer.device, Some(&snapshot.renderer.compilation), &id, startup::OTHER);
+    let pipelines = snapshot.renderer.papers.slope_pipelines(&id);
+    pollster::block_on(snapshot.renderer.compilation.prepare_all(pipelines.iter())).unwrap();
+
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(snapshot.renderer.prepare_paper_slope_async(&id, &control));
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending), "paper preparation must yield instead of blocking synchronously");
+    let before = count.0.load(Ordering::Acquire);
+    control.cancel();
+    assert!(count.0.load(Ordering::Acquire) > before, "cancel must wake pending paper preparation");
+    assert!(matches!(
+        fut.as_mut().poll(&mut cx),
+        Poll::Ready(Err(GpuRasterError::Color(message))) if message == "Snapshot capture cancelled"
+    ));
+}
