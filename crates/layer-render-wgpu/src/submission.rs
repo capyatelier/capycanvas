@@ -105,6 +105,11 @@ impl WashMark {
 #[derive(Clone, Copy)]
 enum Drain { Cap, Counted([u32; 3]) }
 
+struct Released(wgpu::Texture);
+impl Drop for Released {
+    fn drop(&mut self) { self.0.destroy(); }
+}
+
 struct Chunk { commands: wgpu::CommandEncoder, wash: Option<std::sync::Arc<WashMark>>, drains: Option<Drain> }
 
 pub(crate) struct CommandEncoder {
@@ -130,6 +135,7 @@ pub(crate) struct CommandEncoder {
     wash_mark: Option<std::sync::Arc<WashMark>>,
     resource_work: bool,
     completions: std::cell::RefCell<Vec<Box<dyn FnOnce()+Send>>>,
+    released: std::cell::RefCell<Vec<Released>>,
     latest: std::sync::Arc<std::sync::Mutex<LatestSubmission>>,
     #[cfg(not(target_arch="wasm32"))]
     poll: crate::device_poll::Binding,
@@ -170,6 +176,7 @@ impl CommandEncoder {
             wash_mark: None,
             resource_work: false,
             completions: Default::default(),
+            released: Default::default(),
             latest: device.latest_submission.clone(),
             #[cfg(target_arch="wasm32")]
             loss: device.loss().clone(),
@@ -414,6 +421,7 @@ impl CommandEncoder {
         {let _=device;completed.await.map_err(|error|error.to_string())?}
     }
     pub fn on_submitted_work_done(&self,callback:impl FnOnce()+Send+'static) {self.completions.borrow_mut().push(Box::new(callback));}
+    pub fn release(&self,textures:impl IntoIterator<Item=wgpu::Texture>) {self.released.borrow_mut().extend(textures.into_iter().map(Released));}
     pub fn hold(&self,value:impl Send+'static) {self.on_submitted_work_done(move||drop(value));}
     #[cfg(test)]
     pub(crate) fn completion_count(&self)->usize {self.completions.borrow().len()}

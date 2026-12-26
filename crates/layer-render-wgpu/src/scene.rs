@@ -534,6 +534,7 @@ pub(super) struct Scene {
     pub(super) effects: effects::Effects,
     pub effect_passes: u64,
     images: images::ImageStages,
+    retired_images: Vec<wgpu::Texture>,
     image_window: Option<DocRect>,
     image_output: Option<PixelRect>,
     image_evaluation_origin: [i64; 2],
@@ -671,6 +672,8 @@ impl Scene {
         }
         Ok(crate::submission::CacheWrite::shared(self.valid.clone()))
     }
+    #[cfg(test)]
+    pub fn image_textures(&self) -> Vec<wgpu::Texture> { self.images.textures() }
     #[cfg(test)]
     pub fn image_pass_pixels(&self) -> u64 {
         self.images.pass_pixels
@@ -931,6 +934,7 @@ impl Scene {
             effects,
             effect_passes: 0,
             images: images::ImageStages::charged(&tiers.gpu, &tiers.ram),
+            retired_images: Vec::new(),
             image_window: None,
             image_output: None,
             image_evaluation_origin: [0; 2],
@@ -2389,6 +2393,7 @@ impl Scene {
     pub(crate) fn release_exact_objects(&mut self,encoder:&crate::submission::CommandEncoder) {
         self.exact_object_results.clear();
         self.exact_object_results.flush_retired(encoder);
+        self.release_images(encoder);
     }
 
     async fn retire_capture_memory(&mut self,r:&mut WgpuRasterizer)->Result<bool,GpuRasterError> {
@@ -2658,6 +2663,7 @@ impl Scene {
         if result.is_ok() {
             self.object_results.flush_retired(encoder);
             self.exact_object_results.flush_retired(encoder);
+            self.release_images(encoder);
         } else {
             self.object_results.reset_used();
             self.exact_object_results.reset_used();

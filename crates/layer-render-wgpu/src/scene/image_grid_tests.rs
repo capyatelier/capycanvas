@@ -105,7 +105,7 @@ fn an_ordered_correction_resumes_each_pending_page_with_its_own_inputs() {
     });
     let stage=scene.images.stages.iter().find(|stage|stage.id==effect).unwrap();
     assert!(stage.output_valid && stage.input_gather.is_none());
-    let pixels=crate::test_support::float_pixels(&r,&stage.output.texture);
+    let pixels=crate::test_support::float_pixels(&r,&stage.output.as_ref().unwrap().texture);
     assert_eq!(pixels.len(),(extent[0]*extent[1]) as usize);
     for (index,pixel) in pixels.iter().enumerate() {
         let rgba=color(index as u32%extent[0],index as u32/extent[0]);
@@ -200,7 +200,7 @@ fn correction_progress(change: CorrectionChange) {
             refresh(&mut doc);
         }
         CorrectionChange::RepeatedDamage => {
-            let committed = &scene.images.stages.iter().find(|stage| stage.id == effect).unwrap().input.texture;
+            let committed = &scene.images.stages.iter().find(|stage| stage.id == effect).unwrap().input.as_ref().unwrap().texture;
             let texels: Vec<_> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| KEPT_PAGE.into_iter().flat_map(f32::to_le_bytes)).collect();
             r.queue.write_texture(committed.as_image_copy(), &texels,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(PAGE_SIZE * 16), rows_per_image: Some(PAGE_SIZE) },
@@ -231,7 +231,7 @@ fn correction_progress(change: CorrectionChange) {
     });
     let stage = scene.images.stages.iter().find(|stage| stage.id == effect).unwrap();
     assert!(stage.output_valid && stage.input_gather.is_none());
-    let pixels = crate::test_support::float_pixels(&r, &stage.output.texture);
+    let pixels = crate::test_support::float_pixels(&r, &stage.output.as_ref().unwrap().texture);
     assert_eq!(pixels.len(), EXTENT[0] as usize * EXTENT[1] as usize);
     let seed = if matches!(change, CorrectionChange::Discard | CorrectionChange::Scope) { 17 } else { 0 };
     let alpha = if matches!(change, CorrectionChange::Opacity) { 0.5 } else { 1. };

@@ -3448,3 +3448,37 @@ fn a_stroke_on_a_filter_mask_lifted_while_its_cells_still_load_settles_like_a_fr
     let error=max_error(&loading,&loaded);
     assert!(error<1e-4,"a stroke lifted while its cells load differs from one drawn on a loaded view by {error}");
 }
+
+#[test]
+fn a_filter_makes_no_pictures_before_its_input_loads_and_frees_the_ones_it_replaces() {
+    let extent=[2048,1024];
+    let mut doc=document_at(extent);let flats=doc.working.occurrence.unwrap();
+    let source=rgba8_source(extent,|x,y|[90,60,(x/16) as u8,if (x/97+y/61)%3==0 {160}else {0}]);
+    let shade=paint_occurrence(&mut doc,"Shade",Some(source.clone()));
+    let halftone=effect_occurrence(&mut doc,layer_core::EffectInstance::new(layer_core::bundled_effect_catalog().get("halftone").unwrap().program()),"Halftone");
+    set_root_entries(&mut doc,vec![halftone,shade,flats]);
+    let [last,others]=[true,false].map(|last| {
+        let mut inventory=(*source).clone();inventory.tiles.retain(|coordinate,_|(*coordinate==[1,1])==last);
+        crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&inventory]),false)
+    });
+    let frame=FramePacket {composite_all:false,view:view_at(extent,2),..packet(doc.scene(),extent)};
+    let mut r=renderer(&doc);let mut time=0.;
+    let mut submit=|r:&mut WgpuRasterizer| {
+        time+=0.016;crate::test_support::submit_ready(r,FramePacket {time_seconds:time,..frame}).unwrap();
+        r.scene.as_ref().unwrap().image_textures()
+    };
+    for _ in 0..8 {assert!(submit(&mut r).is_empty(),"a filter whose input is still loading holds no pictures");}
+    others.gate.release();
+    let replaced=crate::test_support::wait_until("the loaded part of the input is drawn",|| {
+        let pictures=submit(&mut r);if pictures.is_empty() {Err(())}else {Ok(pictures)}
+    });
+    let kept=submit(&mut r);
+    for texture in replaced.iter().filter(|texture|!kept.contains(texture)) {
+        let scope=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        r.queue.write_texture(texture.as_image_copy(),&[0;16],wgpu::TexelCopyBufferLayout::default(),wgpu::Extent3d {width:1,height:1,depth_or_array_layers:1});
+        assert!(pollster::block_on(scope.pop()).is_some(),"a replaced filter picture of {:?} is still allocated",texture.size());
+    }
+    assert_ne!(kept,replaced,"a waiting filter starts over in the next frame");
+    last.gate.release();
+    crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:1.,..frame});
+}

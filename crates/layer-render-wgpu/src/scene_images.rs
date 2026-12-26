@@ -11,9 +11,9 @@ mod grid_tests;
 
 struct CachedStage {
     id: OccurrenceHandle,
-    input: Image,
+    input: Option<Image>,
     input_owned: bool,
-    output: Image,
+    output: Option<Image>,
     mask: Option<Image>,
     mask_offset: Option<[i64; 2]>,
     time: f32,
@@ -22,6 +22,15 @@ struct CachedStage {
     dependencies: Vec<OccurrenceHandle>,
     input_gather: Option<InputGather>,
     charges: [crate::residency::Charge; 2],
+}
+impl CachedStage {
+    fn new(id: OccurrenceHandle, tiers: &[Arc<crate::residency::Tier>; 2]) -> Self {
+        Self { id, input: None, input_owned: true, output: None, mask: None, mask_offset: None, time: f32::NAN, input_valid: false, output_valid: false,
+            dependencies: Vec::new(), input_gather: None, charges: tiers.clone().map(|tier| tier.charge(0)) }
+    }
+    fn bytes(&self) -> u64 {
+        [self.input.as_ref().filter(|_| self.input_owned), self.output.as_ref(), self.mask.as_ref()].into_iter().flatten().map(Image::bytes).sum()
+    }
 }
 struct InputGather {
     revision: u64,
@@ -63,13 +72,10 @@ impl ImageStages {
         self.stages
             .iter()
             .find(|s| s.id == id && s.output_valid)
-            .map(|s| s.output.clone())
+            .and_then(|s| s.output.clone())
     }
-    fn views(&self) -> Vec<wgpu::TextureView> {
-        self.stages.iter().flat_map(|stage| [
-            stage.input_owned.then_some(&stage.input), Some(&stage.output), stage.mask.as_ref(),
-        ]).flatten().chain(&self.scratch)
-            .map(|image| image.view.clone()).collect()
+    fn pictures(&self) -> Vec<Image> {
+        self.stages.iter().flat_map(|stage| [&stage.input, &stage.output, &stage.mask]).flatten().chain(&self.scratch).cloned().collect()
     }
     pub(super) fn charged(gpu: &Arc<crate::residency::Tier>, ram: &Arc<crate::residency::Tier>) -> Self {
         Self { tiers: [gpu.clone(), ram.clone()], ..Default::default() }
@@ -79,7 +85,7 @@ impl ImageStages {
         Self { content, input_updates: self.input_updates, pass_updates: self.pass_updates, pass_pixels: self.pass_pixels, ..Self::charged(&tiers.gpu, &tiers.ram) }
     }
     fn push(&mut self, mut stage: CachedStage) {
-        stage.charges[0].resize(u64::from(stage.input_owned) * stage.input.bytes() + stage.output.bytes() + stage.mask.as_ref().map_or(0, Image::bytes));
+        stage.charges[0].resize(stage.bytes());
         stage.charges[1].resize(stage.input_gather.as_ref().and_then(|gather| gather.sources.as_ref()).map_or(0, |sources| sources.cpu_bytes()));
         self.stages.push(stage);
     }
@@ -87,18 +93,11 @@ impl ImageStages {
         self.scratch_charge = Some(self.tiers[0].charge(self.scratch.iter().map(Image::bytes).sum()));
     }
     #[cfg(test)]
+    pub(super) fn textures(&self) -> Vec<wgpu::Texture> { self.pictures().into_iter().map(|image| image.texture).collect() }
+    #[cfg(test)]
     pub(super) fn metadata_bytes(&self)->u64 {self.stages.iter().filter_map(|stage|stage.input_gather.as_ref()).map(|gather|gather.sources.as_ref().map_or(0,|sources|sources.cpu_bytes())).sum()}
     pub fn storage_bytes(&self) -> u64 {
-        self.stages
-            .iter()
-            .map(|s| {
-                u64::from(s.input_owned) * s.input.bytes()
-                    + s.output.bytes()
-                    + s.mask.as_ref().map_or(0, Image::bytes)
-            })
-            .sum::<u64>()
-            + self.scratch.iter().map(Image::bytes).sum::<u64>()
-
+        self.stages.iter().map(CachedStage::bytes).sum::<u64>() + self.scratch.iter().map(Image::bytes).sum::<u64>()
     }
 }
 
@@ -360,14 +359,18 @@ impl Scene {
         self.free(output);
     }
     pub(super) fn retire_images<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
-        let held = self.images.views();
+        let held = self.images.pictures();
         let result = change(self);
         if !held.is_empty() {
-            let kept = self.images.views();
-            let retired: Vec<_> = held.into_iter().filter(|view| !kept.contains(view)).collect();
-            self.forget_bindings(&retired);
+            let kept: Vec<_> = self.images.pictures().into_iter().map(|image| image.view).collect();
+            let (textures, views): (Vec<_>, Vec<_>) = held.into_iter().filter(|image| !kept.contains(&image.view)).map(|image| (image.texture, image.view)).unzip();
+            self.forget_bindings(&views);
+            self.retired_images.extend(textures);
         }
         result
+    }
+    pub(crate) fn release_images(&mut self, encoder: &crate::submission::CommandEncoder) {
+        if self.jobs.is_empty() { encoder.release(self.retired_images.drain(..)); }
     }
     pub(crate) fn reset_images(&mut self, content: Option<Drawn>) {
         self.retire_images(|scene| scene.images = scene.images.renewed(content, &scene.tiers));
@@ -378,6 +381,20 @@ impl Scene {
     }
     pub(crate) fn retire_incomplete_images(&mut self) {
         if self.images.incomplete { self.reset_images(None); }
+    }
+    fn record_inputs(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, metadata: std::collections::HashMap<OccurrenceHandle, Metadata>, object_moving: Option<OccurrenceHandle>) {
+        self.images.metadata = metadata;
+        self.images.blend_space = packet.blend_space;
+        self.images.preview_layers = r.preview_layers.keys().copied().collect();
+        self.images.object_moving = object_moving;
+    }
+    fn suspend_stage(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, suspended: CachedStage, metadata: std::collections::HashMap<OccurrenceHandle, Metadata>, object_moving: Option<OccurrenceHandle>) {
+        let position = packet.scene.position(suspended.id);
+        for stage in &mut self.images.stages {
+            if packet.scene.position(stage.id) < position { (stage.input_valid, stage.output_valid) = (false, false); }
+        }
+        self.images.push(suspended);
+        self.record_inputs(r, packet, metadata, object_moving);
     }
     pub(super) fn update_images(
         &mut self,
@@ -494,35 +511,21 @@ impl Scene {
             };
             let alias = previous.filter(|h| input==Convert::None&&scene.visible(*h)
                 &&effect.program.kind==layer_core::EffectKind::Adjustment&&scene.effect(*h).is_some_and(|e|e.program.kind==layer_core::EffectKind::Adjustment))
-                .and_then(|h|self.images.stages.iter().find(|s|s.id==h&&s.output_valid&&s.output.plan.bounds.intersect(input_bounds)==input_bounds).map(|s|s.output.clone()));
+                .and_then(|h|self.images.output(h)).filter(|image|image.plan.bounds.intersect(input_bounds)==input_bounds);
             let mut cached =
                 if let Some(i) = self.images.stages.iter().position(|s| s.id == handle) {
                     self.images.stages.swap_remove(i)
                 } else {
-                    CachedStage {
-                        id: handle,
-                        input: alias
-                            .clone()
-                            .unwrap_or_else(|| Image::new(r, input_grid, "effect source cache")),
-                        input_owned: alias.is_none(),
-                        output: Image::new(r, output_grid, "effect result cache"),
-                        mask: None,
-                        mask_offset: None,
-                        time: f32::NAN,
-                        input_valid: false,
-                        output_valid: false,
-                        dependencies: Vec::new(),
-                        input_gather: None,
-                        charges: self.images.tiers.clone().map(|tier| tier.charge(0)),
-                    }
+                    CachedStage::new(handle, &self.images.tiers)
                 };
-            if cached.output.plan != output_grid { cached.output = Image::new(r, output_grid, "effect result cache"); cached.mask=None; cached.mask_offset=None; cached.output_valid=false; }
-            if cached.input_owned && cached.input.plan != input_grid { cached.input=Image::new(r,input_grid,"effect source cache"); cached.input_valid=false; cached.input_gather=None; }
+            let outgrown = |image: &Option<Image>, grid| image.as_ref().is_some_and(|image| image.plan != grid);
+            if outgrown(&cached.output, output_grid) || outgrown(&cached.mask, output_grid) { cached.output=None; cached.mask=None; cached.mask_offset=None; cached.output_valid=false; }
+            if cached.input_owned && outgrown(&cached.input, input_grid) { cached.input=None; cached.input_valid=false; cached.input_gather=None; }
             if let Some(input) = alias {
-                cached.input = input;
+                cached.input = Some(input);
                 cached.input_owned = false;
             } else if !cached.input_owned {
-                cached.input = Image::new(r, input_grid, "effect source cache");
+                cached.input = None;
                 cached.input_owned = true;
                 cached.input_valid = false;
                 cached.input_gather = None;
@@ -542,10 +545,8 @@ impl Scene {
                 self.discard_unencoded_jobs();
                 self.stop_before = Some(handle);
                 if effect.program.kind == layer_core::EffectKind::Generator {
-                    self.jobs.push(Job::Clear(
-                        cached.input.view.clone(),
-                        wgpu::Color::TRANSPARENT,
-                    ));
+                    let input = cached.input.get_or_insert_with(|| Image::new(r, input_grid, "effect source cache"));
+                    self.jobs.push(Job::Clear(input.view.clone(), wgpu::Color::TRANSPARENT));
                 } else {
                     let time = order.iter().any(|h| scene.visible(*h) && scene.effect(*h).is_some_and(|effect| effect.animated())).then_some(packet.time_seconds.to_bits());
                     let targets=|handle|[scene.source_target(handle),scene.mask(handle).map(|(mask,_)|SourceTarget::Coverage(mask.source))];
@@ -582,7 +583,9 @@ impl Scene {
                             let _record=sources::record_reads(accepted);
                             accepted.clone().track(encoder);
                             let pixels = self.group(r, packet, input_scope, tile, accepted)?;
-                            self.capture_tile(r, pixels, &cached.input, tile, input)?;
+                            if cached.input.is_none() && !self.ordered && !self.prepare_jobs(r, encoder, 0, Class::Visible)? { self.discard_unencoded_jobs(); return Err(GpuRasterError::NotReady); }
+                            let source = cached.input.get_or_insert_with(|| Image::new(r, input_grid, "effect source cache"));
+                            self.capture_tile(r, pixels, source, tile, input)?;
                             self.encode_jobs(r, encoder)
                         })();
                         if result.is_ok() {accepted.unwrap().track(encoder);}else {cached.input_gather.as_mut().unwrap().sources=accepted;}
@@ -602,17 +605,7 @@ impl Scene {
                         if let Some(error) = failure {
                             self.stop_before = None;
                             self.object_results.reset_used(); self.exact_object_results.reset_used();
-                            if error.is_preparation_pending() {
-                                for stage in &mut self.images.stages {
-                                    if scene.position(stage.id).unwrap() < scene.position(handle).unwrap() { (stage.input_valid, stage.output_valid) = (false, false); }
-                                }
-                                cached.dependencies = dependencies;
-                                self.images.push(cached);
-                                self.images.metadata = metadata;
-                                self.images.blend_space = packet.blend_space;
-                                self.images.preview_layers = r.preview_layers.keys().copied().collect();
-                                self.images.object_moving = object_moving;
-                            }
+                            if error.is_preparation_pending() { cached.dependencies = dependencies; self.suspend_stage(r, packet, cached, metadata, object_moving); }
                             return Err(error);
                         }
                         self.object_results.flush_retired(encoder); self.exact_object_results.flush_retired(encoder);
@@ -625,7 +618,7 @@ impl Scene {
                 self.images.input_updates += 1;
             }
             cached.input_valid = true;
-            if !output_dirty.is_empty() {
+            let drawn = if output_dirty.is_empty() { Ok(()) } else { (|| -> Result<(), GpuRasterError> {
                 self.jobs.clear();
                 self.used.iter_mut().for_each(scratch::Usage::reset);
                 if let Some((mask,coverage)) = scene.mask(handle).filter(|(m,_)| m.enabled) {
@@ -652,9 +645,6 @@ impl Scene {
                     } else {
                         scale::Damage::default()
                     }.intersect(output_bounds);
-                    let image = cached
-                        .mask
-                        .get_or_insert_with(|| Image::new(r, output_grid, "effect mask cache"));
                     if !mask_dirty.is_empty() {
                         let declaration=self.capture_declaration(r,packet)?;
                         for tile in mask_dirty.pages() {
@@ -663,6 +653,7 @@ impl Scene {
                             let _record=sources::record_reads(&accepted);
                             accepted.clone().track(encoder);
                             let m = self.mask_tile(r, mask,coverage, mask_offset, tile, &mut accepted)?;
+                            let image = cached.mask.get_or_insert_with(|| Image::new(r, output_grid, "effect mask cache"));
                             self.copy_window_tile(m, image, tile);
                             self.encode_jobs(r,encoder)?;accepted.track(encoder);
                         }
@@ -684,11 +675,12 @@ impl Scene {
                 }
                 self.images.account_scratch();
                 for regions in regions {
-                let mut previous = cached.input.clone();
+                let source = cached.input.get_or_insert_with(|| Image::new(r, input_grid, "effect source cache")).clone();
+                let mut previous = source.clone();
                 for pass in 0..count {
                     let last = pass + 1 == count;
                     let region = regions[pass + 1];
-                    let target = if last { cached.output.clone() } else {
+                    let target = if last { cached.output.get_or_insert_with(|| Image::new(r, output_grid, "effect result cache")).clone() } else {
                         let mut image = self.images.scratch[pass % 2].clone();
                         let size=image.plan.size;
                         image.plan=display_mips::Plan::window(extent,0,PixelRect::new(region.min_x(),region.min_y(),region.min_x()+size[0],region.min_y()+size[1]));
@@ -699,7 +691,7 @@ impl Scene {
                     let mut front = previous.plan;
                     front.support = dependencies.iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
                     front.support = effects::pass_input_support(effect, pass, front.support, 0).unwrap_or(front.support);
-                    let mut original = cached.input.plan;
+                    let mut original = source.plan;
                     original.support = dependencies.iter().fold(DocRect::default(), |support, dependency| support.union(supports.get(dependency).copied().unwrap_or_default()));
                     let mut data = effects::image_grid(target.plan, front, original);
                     data[..4].copy_from_slice(&[
@@ -716,7 +708,7 @@ impl Scene {
                     }
                     self.jobs.push(Job::Effect {
                         target: target.view.clone(),
-                        sources: [previous.view.clone(), cached.input.view.clone(), r.empty_view.clone(), r.empty_paper_view.clone()],
+                        sources: [previous.view.clone(), source.view.clone(), r.empty_view.clone(), r.empty_paper_view.clone()],
                         data,
                         prepared: prepared[pass].clone(),
                         masks,source_target:None,changed_cells:None,
@@ -730,19 +722,21 @@ impl Scene {
                 cached.time = time;
                 cached.output_valid = true;
                 damage.extend(&output_dirty);
+                Ok(())
+            })() };
+            cached.dependencies = dependencies;
+            if let Err(error) = drawn {
+                if error.is_preparation_pending() { cached.output_valid = false; self.suspend_stage(r, packet, cached, metadata, object_moving); }
+                return Err(error);
             }
             changes.insert(handle,output_dirty);
-            cached.dependencies = dependencies;
             self.images.push(cached);
         }
         if self.images.stages.is_empty() {
             self.images.scratch.clear();
             self.images.scratch_charge = None;
         }
-        self.images.metadata = metadata;
-        self.images.blend_space = packet.blend_space;
-        self.images.preview_layers = r.preview_layers.keys().copied().collect();
-        self.images.object_moving = object_moving;
+        self.record_inputs(r, packet, metadata, object_moving);
         Ok(damage.bounds())
     }
 }
