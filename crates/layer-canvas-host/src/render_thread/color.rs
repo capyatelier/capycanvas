@@ -256,10 +256,10 @@ impl Worker {
                     let mut presenter = workspace_presenter(
                         &preparation.renderer,
                         self.config.format,
-                        self.hdr_encoding.unwrap_or_else(|| self.view_color.surface()),
+                        self.hdr.output.map_or_else(|| self.view_color.surface(), HdrOutput::encoding),
                     )?;
                     let sdr = preparation.request.project.composition().color.depth.is_float().then_some(preparation.request.project.output().sdr);
-                    presenter.set_hdr_view(&preparation.renderer, sdr, 1.).map_err(error)?;
+                    self.hdr.apply(&mut presenter, &preparation.renderer, sdr)?;
                     preparation.presenter = Some(presenter);
                     preparation.stage = Stage::Chrome;
                 }

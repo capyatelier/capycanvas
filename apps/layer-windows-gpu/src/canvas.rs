@@ -197,9 +197,9 @@ impl CanvasSurface for Win32CanvasSurface {
         wgpu::SurfaceTargetUnsafe::CompositionVisual(self.content_visual as *mut c_void)
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
         self.poll_display();
-        Ok(self.display.hdr_encoding())
+        Ok(self.display.hdr_encoding().map(layer_canvas_host::surface::HdrOutput::ScreenHeadroom))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {

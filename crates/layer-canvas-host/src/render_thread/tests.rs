@@ -436,7 +436,7 @@ fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_repli
     let worker_acknowledged = acknowledged.clone();
     renderer.thread = Some(WorkerThread { exited: Arc::default(), join: Box::new(std::thread::spawn(move || {
         assert!(matches!(commands.recv().unwrap(), Command::Stop));
-        reply.send(Reply::DisplayHeadroom(9., None)).unwrap();
+        reply.send(Reply::HdrDisplay(true)).unwrap();
         observed.send(()).unwrap();
         local_tx.send(Box::new(move || { exit.send(()).unwrap(); })).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).expect("host must keep servicing input during retirement");
@@ -447,18 +447,18 @@ fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_repli
     assert!(!status.accepting.load(Ordering::Acquire));
     stopped.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(renderer.ready().is_err());
-    assert_eq!(renderer.display_headroom, 1.);
+    assert!(!renderer.hdr_display);
     assert!(renderer.send(Command::Wake).is_err());
     assert!(!renderer.worker_is_retired());
     let (replacement, _commands, _chrome, replacement_reply) = channels(Default::default());
     assert_ne!(renderer.proof_owner, replacement.proof_owner);
-    assert!(replacement_reply.send(Reply::DisplayHeadroom(2., None)).is_ok());
+    assert!(replacement_reply.send(Reply::HdrDisplay(true)).is_ok());
     while !retirement.is_complete() {
         local_rx.recv_timeout(Duration::from_secs(5)).unwrap()();
     }
     assert!(renderer.worker_is_retired());
     assert!(acknowledged.load(Ordering::Acquire));
-    assert_eq!(renderer.display_headroom, 1.);
+    assert!(!renderer.hdr_display);
 }
 
 fn overlay_packet(renderer: &mut RenderWorker, document: &layer_core::Document) -> Result<(), BackendError> {
@@ -1981,9 +1981,9 @@ fn async_region_reply_demands_frame_work_until_consumed() {
 
 type PresentedTexels = Arc<std::sync::Mutex<Option<Vec<[[u8; 4]; 2]>>>>;
 
-fn read_texel(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y]: [u32; 2]) -> [u8; 4] {
+fn read_texel<const BYTES: usize>(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y]: [u32; 2]) -> [u8; BYTES] {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("presented texel"), size: 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        label: Some("presented texel"), size: BYTES as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
@@ -1994,7 +1994,22 @@ fn read_texel(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
     queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    buffer.slice(..).get_mapped_range().unwrap()[..4].try_into().unwrap()
+    buffer.slice(..).get_mapped_range().unwrap()[..BYTES].try_into().unwrap()
+}
+
+struct HdrScreen {
+    output: HdrOutput,
+    color: std::sync::Mutex<(u64, layer_color::screen::ScreenColor)>,
+    shown: std::sync::Mutex<f32>,
+}
+struct HdrParent(mpsc::Sender<()>, Arc<HdrScreen>);
+impl CanvasParent for HdrParent {
+    fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+        Ok(Box::new(QuietSurface {
+            presented: self.0.clone(), pause_before_sleep: Arc::default(), present_ms: Arc::default(), initial_applied: false,
+            initial_pending: AtomicBool::new(false), native_initial_callback: true, texels: Arc::default(), hdr: Some(self.1.clone()),
+        }))
+    }
 }
 
 struct QuietSurface {
@@ -2005,6 +2020,7 @@ struct QuietSurface {
     initial_pending: AtomicBool,
     native_initial_callback: bool,
     texels: PresentedTexels,
+    hdr: Option<Arc<HdrScreen>>,
 }
 impl CanvasSurface for QuietSurface {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
@@ -2013,6 +2029,10 @@ impl CanvasSurface for QuietSurface {
     fn on_offscreen_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [width, height]: [u32; 2]) {
         if let Some(texels) = self.texels.lock().unwrap().as_mut() {
             texels.push([[0, 0], [width / 4, height / 2]].map(|texel| read_texel(device, queue, texture, texel)));
+        }
+        if let Some(hdr) = &self.hdr {
+            let [low, high, ..]: [u8; 8] = read_texel(device, queue, texture, [width / 2, height / 2]);
+            *hdr.shown.lock().unwrap() = layer_core::color::f16::from_le_bytes([low, high]).to_f32();
         }
     }
     fn on_offscreen_present(&mut self, _: [u32; 2]) {
@@ -2024,12 +2044,12 @@ impl CanvasSurface for QuietSurface {
     }
     fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
     fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+    fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { Ok(self.hdr.as_ref().map(|hdr| hdr.output)) }
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
     fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
     fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
     fn take_initial_commit(&mut self) -> bool { std::mem::take(&mut self.initial_applied) }
-    fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+    fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { self.hdr.as_ref().map(|hdr| *hdr.color.lock().unwrap()).unwrap_or_default() }
     fn feedback_pending(&self) -> bool {
         let remaining = self.pause_before_sleep.load(Ordering::Acquire);
         if remaining > 0 && self.pause_before_sleep.compare_exchange(remaining, remaining - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -2058,6 +2078,7 @@ impl CanvasParent for QuietParent {
             initial_pending: AtomicBool::new(false),
             native_initial_callback: self.3,
             texels: self.5.clone(),
+            hdr: None,
         }))
     }
 }
@@ -3599,7 +3620,7 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
         }
         fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
         fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
-        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { Ok(None) }
         fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
         fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
         fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
@@ -4822,12 +4843,14 @@ impl BrowserScene {
     fn presents(&self) -> usize { std::iter::from_fn(|| self.presented_rx.try_recv().ok()).count() }
     fn render_next(&mut self, w: &mut BrowserWorker, visible: bool) -> (Option<u64>, usize) { self.serial(visible); (w.body.render(), self.presents()) }
     fn spawn(&self, transition: Option<CanvasTransition>, chrome: Option<Arc<dyn ComposedLayer>>) -> BrowserWorker {
+        self.spawn_on(QuietParent(self.presented_tx.clone(), Arc::default(), Arc::default(), true, Arc::default(), self.texels.clone()), transition, chrome)
+    }
+    fn spawn_on(&self, parent: impl CanvasParent + 'static, transition: Option<CanvasTransition>, chrome: Option<Arc<dyn ComposedLayer>>) -> BrowserWorker {
         let mut platform = CanvasPlatform::test();
         platform.frames_in_flight = 2;
         let mut worker = RenderWorker::new_with_host(
-            &self.host, LoopStage(0), platform,
-            QuietParent(self.presented_tx.clone(), Arc::default(), Arc::default(), true, Arc::default(), self.texels.clone()),
-            None, Arc::new(NoopWake), Default::default(), self.loc.clone(), transition, chrome,
+            &self.host, LoopStage(0), platform, parent,
+            None, Arc::new(NoopWake), self.document.composition().color, self.loc.clone(), transition, chrome,
         ).unwrap();
         worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
         BrowserWorker { worker, body: self.host.starts.lock().unwrap().remove(0)().expect("worker body") }
@@ -4878,9 +4901,12 @@ impl BrowserScene {
         w.worker.start_chrome(0).unwrap();
     }
     fn settle(&mut self, w: &mut BrowserWorker) {
+        self.present_until(w, "settle", |worker| worker.frames_idle() && worker.next_frame() != FrameDemand::Work);
+    }
+    fn present_until(&mut self, w: &mut BrowserWorker, phase: &str, mut done: impl FnMut(&mut RenderWorker) -> bool) {
         let (doc, view, clock, now) = (&self.document, self.view, &self.host.clock, &mut self.now);
-        w.drive_until("settle", |worker| {
-            if worker.frames_idle() && worker.next_frame() != FrameDemand::Work { return true; }
+        w.drive_until(phase, |worker| {
+            if done(worker) { return true; }
             *now += BROWSER_PERIOD_NS;
             clock.begin(*now, true);
             Self::resubmit_if_due(doc, worker, view);
@@ -4893,6 +4919,41 @@ impl BrowserScene {
         let _retirement = w.worker.stop_for_switch(transition);
         while w.body.handle() != Handled::Stop { let _ = w.body.render(); }
         self.presents()
+    }
+}
+
+#[test]
+fn an_hdr_window_shows_highlights_above_white_as_far_as_the_screen_or_its_system_allows() {
+    use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
+    let color = layer_core::color::DocumentColor { space: layer_core::color::RgbSpace::Srgb, depth: layer_core::color::SampleDepth::F32 };
+    let screen = |headroom: f32| ScreenColor::Described(CompositorDescription {
+        primaries: Chromaticities::BT2020, target: Chromaticities::BT2020, transfer: Transfer::Pq, reference_white: 203., target_peak: Some(203. * headroom),
+    });
+    for (output, before, after) in [
+        (HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb), screen(4.), Some(screen(1.))),
+        (HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::ExtendedSrgb), ScreenColor::Unreported, None),
+    ] {
+        let mut s = BrowserScene::new();
+        let root = s.document.artwork.root;
+        s.document.artwork.compositions.get_mut(root).unwrap().color = color;
+        let hdr = Arc::new(HdrScreen { output, color: std::sync::Mutex::new((1, before)), shown: Default::default() });
+        let shown = || *hdr.shown.lock().unwrap();
+        let mut w = s.spawn_on(HdrParent(s.presented_tx.clone(), hdr.clone()), None, None);
+        w.worker.set_hdr_view(Some(Default::default()), false).unwrap();
+        s.prepare_doc(&mut w, true);
+        s.dab(&mut w, 1, [64.; 2], [4., 4., 4., 1.]);
+        s.settle(&mut w);
+        assert!(shown() > 1.5, "{output:?}: a highlight at four times white shows at {} times", shown());
+        assert!(w.worker.hdr_display, "{output:?}: the app hears that the window shows HDR");
+        w.worker.set_hdr_view(Some(Default::default()), true).unwrap();
+        s.present_until(&mut w, "the SDR preview", |_| shown() <= 1.01);
+        w.worker.set_hdr_view(Some(Default::default()), false).unwrap();
+        s.present_until(&mut w, "HDR after the preview", |_| shown() > 1.5);
+        if let Some(after) = after {
+            *hdr.color.lock().unwrap() = (2, after);
+            s.present_until(&mut w, "a screen without headroom", |worker| shown() <= 1.01 && !worker.hdr_display);
+        }
+        w.stop();
     }
 }
 
@@ -6353,7 +6414,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     ))
     .unwrap();
     pollster::block_on(worker.presenter.prepare(&worker.renderer)).unwrap();
-    assert!(worker.hdr_encoding.is_none() && !worker.child.watching_display());
+    assert!(worker.hdr.output.is_none() && !worker.child.watching_display());
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(presented_rx.try_recv().is_ok());
 
@@ -6476,7 +6537,7 @@ fn rapid_a_to_b_to_a_within_50ms_never_presents_black_or_flat_glass_during_initi
     impl CanvasSurface for DelayedInitialSurface {
         fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.inner.compositor_gpu() }
         fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.inner.target() }
-        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { self.inner.describe_hdr() }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { self.inner.describe_hdr() }
         fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.inner.compositor_describes_wide_color() }
         fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.inner.describe_sdr() }
         fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.inner.offscreen_format() }
@@ -7041,7 +7102,7 @@ fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_
     impl CanvasSurface for DetachableSurface {
         fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.0.compositor_gpu() }
         fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.0.target() }
-        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { self.0.describe_hdr() }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { self.0.describe_hdr() }
         fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.0.compositor_describes_wide_color() }
         fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.0.describe_sdr() }
         fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.0.offscreen_format() }
@@ -7525,7 +7586,7 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
     impl CanvasSurface for FeedbackSurface {
         fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.inner.compositor_gpu() }
         fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.inner.target() }
-        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { self.inner.describe_hdr() }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { self.inner.describe_hdr() }
         fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.inner.compositor_describes_wide_color() }
         fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.inner.describe_sdr() }
         fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.inner.offscreen_format() }

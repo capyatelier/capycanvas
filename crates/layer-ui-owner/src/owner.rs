@@ -109,7 +109,7 @@ enum SwapPublish { Canvas, ShowOpened, Caller }
 fn classify_snapshot_delivery(
     regions: u32,
     source: SnapshotSource,
-    headroom_changed: bool,
+    hdr_display_changed: bool,
     active_stroke: bool,
     same_slot_continuous: bool,
 ) -> SnapshotDelivery {
@@ -119,7 +119,7 @@ fn classify_snapshot_delivery(
         SnapshotSource::CanvasFrame { external_regions } if active_stroke => external_regions,
         _ => regions,
     };
-    let structural = (urgent & !STROKE_DEFERRED_REGIONS) != 0 || headroom_changed;
+    let structural = (urgent & !STROKE_DEFERRED_REGIONS) != 0 || hdr_display_changed;
     let throttle = !structural && same_slot_continuous;
     if !throttle && (force_notify_ui || structural || (!active_stroke && chrome_visible)) {
         SnapshotDelivery::SendNow
@@ -1977,12 +1977,12 @@ impl OwnerRuntime {
             self.batch_force_notify |= batched;
             return;
         }
-        let headroom = self.session.renderer_mut().display_headroom;
-        let view = self.session.sync_hdr_view(headroom);
+        let hdr_display = self.session.renderer_mut().hdr_display;
+        let hdr_display_changed = hdr_display != self.session.state().hdr_display_available;
+        let view = self.session.sync_hdr_view(hdr_display);
         change = change.merged(view.change);
-        if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition) { eprintln!("HDR viewing: {error}"); }
-        let headroom_changed = (self.snapshot.display_headroom - headroom).abs() > 1e-4;
-        if change.regions == 0 && !force_notify_ui && !headroom_changed {
+        if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {error}"); }
+        if change.regions == 0 && !force_notify_ui {
             return;
         }
         self.pending_regions &= !change.regions;
@@ -1994,7 +1994,6 @@ impl OwnerRuntime {
             self.brush_pad.pending = self.brush_pad.enabled();
         }
         let mut next = self.publish_acked_session(change, true);
-        next.display_headroom = headroom;
         next.launch.progress = if next.launch.finished { 1.0 } else { self.launch_progress };
         self.sync_tabs_snapshot(&mut next);
         self.snapshot = next;
@@ -2009,11 +2008,11 @@ impl OwnerRuntime {
                 == self.last_ui_notify_slot;
         let view_only = change.regions & layer_ui::regions::CAMERA != 0
             && change.regions & !(layer_ui::regions::CAMERA | CHROME_IGNORED_REGIONS) == 0;
-        let delivery = if view_only && !headroom_changed && self.navigating_now(now_ns) {
+        let delivery = if view_only && !hdr_display_changed && self.navigating_now(now_ns) {
             self.view_ui_deferred = true;
             SnapshotDelivery::Defer
         } else {
-            classify_snapshot_delivery(change.regions, effective_source, headroom_changed, active_stroke, same_slot_continuous)
+            classify_snapshot_delivery(change.regions, effective_source, hdr_display_changed, active_stroke, same_slot_continuous)
         };
         match delivery {
             SnapshotDelivery::SendNow => {
@@ -3161,7 +3160,6 @@ impl OwnerRuntime {
             full_change,
             ack,
         );
-        snap.display_headroom = self.session.renderer_mut().display_headroom;
         snap.recording_button = self.snapshot.recording_button;
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
@@ -4878,7 +4876,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.pump_live_edit_dabs();
         self.rt.publish_language();
         self.rt.receive_canvas_replies();
-        if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4
+        if self.rt.session.renderer_mut().hdr_display != self.rt.session.state().hdr_display_available
             || self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
         {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
@@ -7799,11 +7797,11 @@ mod tests {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         assert!(!owner.state().hdr_display_available);
-        owner.worker.report_display_headroom(4.);
+        owner.worker.report_hdr_display(true);
         owner.turn();
         owner.turn();
         assert!(owner.state().hdr_display_available, "an HDR display enables the HDR viewing commands");
-        assert_eq!(owner.worker.take_hdr_views().last(), Some(&None), "the canvas view follows the shared SDR rendition");
+        assert_eq!(owner.worker.take_hdr_views().last(), Some(&(None, false)), "the canvas view follows the shared SDR rendition");
     }
 
     #[test]
@@ -15797,7 +15795,7 @@ mod tests {
             }
             fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
             fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
-            fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+            fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> { Ok(None) }
             fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
             fn describe_sdr(&mut self) -> Result<layer_canvas_host::display_color::ViewColor, String> {
                 Ok(layer_canvas_host::display_color::ViewColor::Srgb)

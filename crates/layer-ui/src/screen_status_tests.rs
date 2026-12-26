@@ -236,9 +236,9 @@ fn screen_changes_return_the_host_region_to_republish() {
 fn hdr_display_availability_returns_the_commands_and_brush_to_republish() {
     use layer_core::color::{RgbSpace, SampleDepth};
     let mut s = screen_session(RgbSpace::DisplayP3, SampleDepth::U8);
-    let appeared = s.sync_hdr_view(4.).change;
+    let appeared = s.sync_hdr_view(true).change;
     assert_eq!(appeared.regions & (regions::COMMANDS | regions::BRUSH), regions::COMMANDS | regions::BRUSH);
     assert!(appeared.canvas_wake);
-    assert_eq!(s.sync_hdr_view(4.).change.regions, 0);
-    assert_ne!(s.sync_hdr_view(1.).change.regions & regions::COMMANDS, 0);
+    assert_eq!(s.sync_hdr_view(true).change.regions, 0);
+    assert_ne!(s.sync_hdr_view(false).change.regions & regions::COMMANDS, 0);
 }

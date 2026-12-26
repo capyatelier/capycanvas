@@ -124,9 +124,9 @@ impl CanvasSurface for WebCanvasSurface {
         }
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
         let high = web_sys::window().and_then(|window| window.match_media("(dynamic-range: high)").ok().flatten()).is_some_and(|query| query.matches());
-        Ok(high.then_some(layer_render_wgpu::SdrSurfaceColor::ExtendedSrgb))
+        Ok(high.then_some(layer_canvas_host::surface::HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::ExtendedSrgb)))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {

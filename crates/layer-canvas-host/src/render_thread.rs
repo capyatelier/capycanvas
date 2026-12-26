@@ -5,7 +5,7 @@ use crate::{
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
-    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale},
+    surface::{CanvasParent, CanvasSurface, Geometry, HdrOutput, LaunchCompletion, OutputScale},
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
 use layer_render::{
@@ -276,6 +276,31 @@ fn workspace_presenter(renderer: &WgpuRasterizer,format: wgpu::TextureFormat,col
     let mut presenter=ViewportPresenter::for_surface(renderer,format,color).map_err(error)?;
     presenter.prepare_chrome(renderer);
     Ok(presenter)
+}
+
+#[derive(Clone, Copy)]
+struct HdrPresentation {
+    output: Option<HdrOutput>,
+    headroom: f32,
+    preview_sdr: bool,
+}
+
+impl HdrPresentation {
+    fn apply(self, presenter: &mut ViewportPresenter, renderer: &WgpuRasterizer, rendition: Option<layer_core::color::hdr::SdrRendition>) -> Result<(), String> {
+        match (self.output.filter(|_| !self.preview_sdr), rendition) {
+            (Some(HdrOutput::SystemMapped(_)), Some(rendition)) => presenter.set_compositor_hdr_view(renderer, rendition),
+            (Some(HdrOutput::ScreenHeadroom(_)), _) => presenter.set_hdr_view(renderer, rendition, self.headroom),
+            _ => presenter.set_hdr_view(renderer, rendition, 1.),
+        }.map_err(error)
+    }
+
+    fn brighter_than_sdr(self) -> bool {
+        match self.output {
+            Some(HdrOutput::SystemMapped(_)) => true,
+            Some(HdrOutput::ScreenHeadroom(_)) => self.headroom > 1.,
+            None => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1157,7 +1182,7 @@ enum Command {
     ReducedMotion(bool),
     Hidden(bool),
     Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
-    HdrView(Option<layer_core::color::hdr::SdrRendition>),
+    HdrView(Option<layer_core::color::hdr::SdrRendition>, bool),
     PrepareColor(Box<color::Request>),
     AdoptColor(u64),
     DiscardColor(u64, mpsc::Sender<()>),
@@ -1386,7 +1411,7 @@ enum Reply {
     BrushStamp(Result<ReadbackImage, String>),
     ThumbnailCancelled(u64),
     ColorSample(Result<layer_render::ColorSample, String>),
-    DisplayHeadroom(f32, Option<layer_render_wgpu::SdrSurfaceColor>),
+    HdrDisplay(bool),
     Screen(layer_color::screen::ScreenColor),
     Error(String),
 }
@@ -1449,7 +1474,7 @@ pub struct RenderWorker {
     #[cfg(any(test, feature = "test-support"))]
     startup_pause: Option<Arc<AtomicBool>>,
     pub proof_owner: u64,
-    hdr_view: Option<Option<layer_core::color::hdr::SdrRendition>>,
+    hdr_view: Option<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
     transform_preview: Option<layer_render::TransformPreview>,
     fill_preview: Option<layer_render::FillPreview>,
     fill_reveal: Option<layer_render::FillReveal>,
@@ -1459,8 +1484,7 @@ pub struct RenderWorker {
     moving_layer: Option<OccurrenceHandle>,
     moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     initialized: bool,
-    pub display_headroom: f32,
-    pub display_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
+    pub hdr_display: bool,
     pub screen_color: layer_color::screen::ScreenColor,
     snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     pub view_color: crate::display_color::ViewColor,
@@ -1650,10 +1674,10 @@ impl RenderWorker {
     pub fn release_presentations(&self) {
         self.clock.release_presentations();
     }
-    pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>) -> Result<(), String> {
-        if self.hdr_view != Some(rendition) {
-            self.send(Command::HdrView(rendition)).map_err(error)?;
-            self.hdr_view = Some(rendition);
+    pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>, preview_sdr: bool) -> Result<(), String> {
+        if self.hdr_view != Some((rendition, preview_sdr)) {
+            self.send(Command::HdrView(rendition, preview_sdr)).map_err(error)?;
+            self.hdr_view = Some((rendition, preview_sdr));
         }
         Ok(())
     }
@@ -1856,8 +1880,7 @@ impl RenderWorker {
             moving_layer: None,
             moving_pixels: Vec::new(),
             initialized: false,
-            display_headroom: 1.,
-            display_encoding: None,
+            hdr_display: false,
             screen_color: Default::default(),
             snapshot_gpu: None,
             view_color: Default::default(),
@@ -2029,7 +2052,7 @@ impl RenderWorker {
                         self.brush_sources = brush_sources;
                         self.snapshot_gpu = Some(gpu);
                     }
-                    Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
+                    Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
                     Reply::Screen(color) => self.screen_color = color,
                     Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
                 Reply::Error(error) => { self.stop(); return Err(error); },
@@ -2089,7 +2112,7 @@ impl RenderWorker {
                     self.color_sample = Some(color);
                     self.color_sample_pending = false;
                 }
-                Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
+                Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
                 Reply::Screen(color) => self.screen_color = color,
                 Reply::Error(error) => { self.stop(); return Err(error); },
             }
@@ -2814,7 +2837,7 @@ pub struct DetachedWorker {
     launch_requests: Vec<Option<u64>>,
     pending_launch: Option<LaunchRequest>,
     presents_launches: bool,
-    hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
+    hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
     hidden: bool,
     frames: usize,
     artwork_captures: usize,
@@ -2864,7 +2887,7 @@ impl DetachedWorker {
                     Some(held) => held.push(*frame),
                     None => self.finish_frame(*frame),
                 },
-                Command::HdrView(rendition) => self.hdr_views.push(rendition),
+                Command::HdrView(rendition, preview_sdr) => self.hdr_views.push((rendition, preview_sdr)),
                 Command::Proof(lut, _, _, reply) => {
                     self.proof_lut = lut;
                     reply.send(Ok(()));
@@ -2943,13 +2966,13 @@ impl DetachedWorker {
     pub fn frames_in_flight(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.in_flight)
     }
-    pub fn report_display_headroom(&self, headroom: f32) {
-        let _ = self.replies.send(Reply::DisplayHeadroom(headroom, None));
+    pub fn report_hdr_display(&self, brighter_than_sdr: bool) {
+        let _ = self.replies.send(Reply::HdrDisplay(brighter_than_sdr));
     }
     pub fn hidden(&self) -> bool {
         self.hidden
     }
-    pub fn take_hdr_views(&mut self) -> Vec<Option<layer_core::color::hdr::SdrRendition>> {
+    pub fn take_hdr_views(&mut self) -> Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)> {
         std::mem::take(&mut self.hdr_views)
     }
 }
@@ -3059,7 +3082,7 @@ struct Worker {
     pending_canvas_present: bool,
     pending_aim: FrameAim,
     presented_serial: Option<u64>,
-    hdr_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
+    hdr: HdrPresentation,
     hdr_float_supported: bool,
     sdr_described: bool,
     hdr_attempted: bool,
@@ -3182,6 +3205,9 @@ impl Worker {
             let (revision, screen) = self.child.screen_color();
             if self.screen_reported != Some(revision) {
                 self.screen_reported = Some(revision);
+                if std::mem::replace(&mut self.hdr.headroom, screen.headroom()) != self.hdr.headroom {
+                    self.show_hdr_view(reply)?;
+                }
                 reply.send(Reply::Screen(screen)).map_err(error)?;
             }
             let mut report_startup = None;
@@ -3477,15 +3503,12 @@ impl Worker {
                     self.report_frame(report);
                 }
                 Command::CaptureContext(request) => context_capture = Some(request),
-                Command::HdrView(rendition) => {
-                    if rendition.is_some() && !self.hdr_attempted {
-                        self.enable_hdr()?;
-                        self.report_display(reply)?;
-                    }
+                Command::HdrView(rendition, preview_sdr) => {
+                    if rendition.is_some() && !self.hdr_attempted { self.enable_hdr()?; }
                     self.hdr_rendition = rendition;
+                    self.hdr.preview_sdr = preview_sdr;
                     self.renderer.set_ui_rendition(rendition).map_err(error)?;
-                    self.presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
-                    self.pending_present = self.last_view.is_some();
+                    self.show_hdr_view(reply)?;
                 }
                 Command::LaunchFrame(request) => {
                     self.pending_present |= request.is_some() && self.last_view.is_some();
@@ -3807,18 +3830,20 @@ impl Worker {
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
         let instance = platform.create_instance();
-        let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described, ink_shared) =
+        let (gpu, surface, config, view_color, hdr_float_supported, hdr_output, sdr_described, ink_shared) =
             if let Some(offscreen_format) = child.offscreen_format() {
                 let gpu = layer_host::gpu::process_gpu_headless(
                     &instance,
                     localization,
                     layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
                 ).await?;
+                let hdr_output = if color.depth.is_float() { child.describe_hdr()? } else { None };
+                let format = if hdr_output.is_some() { wgpu::TextureFormat::Rgba16Float } else { offscreen_format };
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::COPY_DST,
-                    format: offscreen_format,
+                    format,
                     color_space: wgpu::SurfaceColorSpace::Srgb,
                     width: 1,
                     height: 1,
@@ -3829,14 +3854,11 @@ impl Worker {
                 };
                 (
                     gpu,
-                    WorkerSurface::Offscreen {
-                        format: offscreen_format,
-                        texture: None,
-                    },
+                    WorkerSurface::Offscreen { format, texture: None },
                     config,
                     crate::display_color::ViewColor::Srgb,
-                    false,
-                    None,
+                    true,
+                    hdr_output,
                     false,
                     false,
                 )
@@ -3858,10 +3880,10 @@ impl Worker {
                 let hdr_float_supported = caps
                     .color_spaces(wgpu::TextureFormat::Rgba16Float)
                     .contains(hdr_color_spaces);
-                let hdr_encoding = if color.depth.is_float() && hdr_float_supported {
+                let hdr_output = if color.depth.is_float() && hdr_float_supported {
                     child.describe_hdr()?
                 } else { None };
-                let (format, color_space, sdr_described, view_color) = if hdr_encoding.is_some() {
+                let (format, color_space, sdr_described, view_color) = if hdr_output.is_some() {
                     (wgpu::TextureFormat::Rgba16Float, hdr_color_space, false, crate::display_color::ViewColor::Srgb)
                 } else {
                     let sdr = crate::display_color::ViewColor::sdr_surface(&caps, child.compositor_describes_wide_color()?)
@@ -3888,7 +3910,7 @@ impl Worker {
                     config,
                     view_color,
                     hdr_float_supported,
-                    hdr_encoding,
+                    hdr_output,
                     sdr_described,
                     ink_shared,
                 )
@@ -3906,7 +3928,7 @@ impl Worker {
         }
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
-        let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        let mut presenter = workspace_presenter(&renderer, config.format, hdr_output.map_or_else(|| view_color.surface(), HdrOutput::encoding))?;
         presenter.set_reduced_motion(requested_reduced_motion);
         presenter.adopt_held(held);
         renderer.set_tab_switch_fading(presenter.tab_switch_fading());
@@ -3963,7 +3985,7 @@ impl Worker {
             pending_canvas_present: false,
             pending_aim: FrameAim::default(),
             presented_serial,
-            hdr_encoding,
+            hdr: HdrPresentation { output: hdr_output, headroom: 1., preview_sdr: false },
             hdr_float_supported,
             sdr_described,
             hdr_attempted: color.depth.is_float(),
@@ -4268,7 +4290,7 @@ impl Worker {
     /// source is kept for the session to replay.
     fn stamp(&self) -> Stamp { Stamp::at(self.runtime.now_ns()) }
     fn revisit(&self, stamp: Stamp, frames_pending: bool) -> Option<u64> {
-        let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
+        let screen = if self.hdr.output.is_some() { Some(stamp.after(Duration::from_millis(100))) }
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
         let floor = self.host_present_spent().then(|| self.host_frame().map(|frame| frame.next_wake_ns(stamp.ns))).flatten();
@@ -4385,19 +4407,24 @@ impl Worker {
         }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
-        reply.send(Reply::DisplayHeadroom(1., self.hdr_encoding)).map_err(error)?;
-        Ok(())
+        reply.send(Reply::HdrDisplay(self.hdr.brighter_than_sdr())).map_err(error)
+    }
+    fn show_hdr_view(&mut self, reply: &Replies) -> Result<(), String> {
+        self.hdr.apply(&mut self.presenter, &self.renderer, self.hdr_rendition)?;
+        self.pending_present = self.last_view.is_some();
+        self.report_display(reply)
     }
     fn enable_hdr(&mut self) -> Result<(), String> {
         self.hdr_attempted = true;
         if !self.hdr_float_supported { return Ok(()); }
-        let Some(encoding) = self.child.describe_hdr()? else { return Ok(()); };
-        let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, encoding)?;
+        let Some(output) = self.child.describe_hdr()? else { return Ok(()); };
+        let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, output.encoding())?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         self.presenter = presenter;
-        self.hdr_encoding = Some(encoding);
+        self.hdr.output = Some(output);
         self.config.format = wgpu::TextureFormat::Rgba16Float;
         self.config.color_space = self.platform.hdr_color_space.1;
+        if let WorkerSurface::Offscreen { format, texture } = &mut self.surface { (*format, *texture) = (self.config.format, None); }
         self.surface_configured = false;
         self.last_view = None;
         self.pending_presentation = None;
@@ -4995,7 +5022,7 @@ impl Worker {
             if let Some(mut native) = native {
                 self.clock.release_presentations();
                 native.child.set_clock(self.clock.clone());
-                if self.hdr_encoding.is_some() { let _ = native.child.describe_hdr()?; }
+                if self.hdr.output.is_some() { let _ = native.child.describe_hdr()?; }
                 else if self.sdr_described { let _ = native.child.describe_sdr()?; }
                 self.surface = native.surface;
                 self.instance = native.instance;

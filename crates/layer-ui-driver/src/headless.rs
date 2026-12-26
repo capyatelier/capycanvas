@@ -283,7 +283,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
         unreachable!("headless canvas surface renders offscreen")
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
         Ok(None)
     }
 

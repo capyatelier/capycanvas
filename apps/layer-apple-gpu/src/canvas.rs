@@ -113,8 +113,8 @@ impl CanvasSurface for MetalCanvasSurface {
         wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(self.layer as *mut c_void)
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
-        Ok(self.display.current().1.extended_range().then_some(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb))
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
+        Ok(self.display.current().1.extended_range().then_some(layer_canvas_host::surface::HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb)))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {

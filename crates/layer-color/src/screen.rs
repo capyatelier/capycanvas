@@ -128,6 +128,15 @@ pub enum ScreenColor {
     Described(CompositorDescription),
 }
 
+impl ScreenColor {
+    pub fn headroom(&self) -> f32 {
+        match self {
+            Self::Described(CompositorDescription { target_peak: Some(peak), reference_white, .. }) => headroom(*peak, *reference_white),
+            _ => 1.,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ScreenReport {
     pub name: Option<String>,
@@ -190,12 +199,14 @@ pub struct ScreenAssessment {
 const PQ_SIGNAL_PEAK: f32 = 10_000.;
 const ARTWORK_WHITE: f32 = 203.;
 
+fn headroom(peak: f32, white: f32) -> f32 {
+    (peak / white).clamp(1., PQ_SIGNAL_PEAK / ARTWORK_WHITE)
+}
+
 impl ScreenAssessment {
     pub fn headroom(&self) -> f32 {
         let Some(white) = self.reference_white.filter(|w| *w > 0.) else { return 1. };
-        self.peak
-            .or(self.signal_peak)
-            .map_or(1., |peak| (peak / white).clamp(1., PQ_SIGNAL_PEAK / ARTWORK_WHITE))
+        self.peak.or(self.signal_peak).map_or(1., |peak| headroom(peak, white))
     }
 
     pub fn white_at_peak(&self) -> bool {

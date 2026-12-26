@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 pub use layer_render_wgpu::OutputScale;
+use layer_render_wgpu::SdrSurfaceColor;
 
 use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::FrameFeedback};
 
@@ -115,6 +116,19 @@ impl CanvasParent for Arc<dyn CanvasParent> {
 #[cfg(any(test, feature = "test-support"))]
 pub type CameraFeedbackSample = (u64, [f32; 6], u64, u64, Option<usize>);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HdrOutput {
+    SystemMapped(SdrSurfaceColor),
+    ScreenHeadroom(SdrSurfaceColor),
+}
+
+impl HdrOutput {
+    pub fn encoding(self) -> SdrSurfaceColor {
+        let (Self::SystemMapped(encoding) | Self::ScreenHeadroom(encoding)) = self;
+        encoding
+    }
+}
+
 pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
@@ -137,7 +151,7 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     }
     fn compositor_gpu(&mut self) -> Result<Option<String>, String>;
     fn target(&self) -> wgpu::SurfaceTargetUnsafe;
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String>;
+    fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String>;
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String>;
     fn describe_sdr(&mut self) -> Result<ViewColor, String>;
     fn dispatch(&mut self) -> Result<(), String>;

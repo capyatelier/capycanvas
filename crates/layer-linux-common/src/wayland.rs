@@ -267,7 +267,7 @@ impl Child {
 impl CanvasSurface for Child {
     fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Child::compositor_gpu(self) }
     fn target(&self) -> wgpu::SurfaceTargetUnsafe { Child::target(self) }
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Child::describe_hdr(self) }
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> { Ok(Child::describe_hdr(self)?.map(layer_canvas_host::surface::HdrOutput::ScreenHeadroom)) }
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Child::compositor_describes_wide_color(self) }
     fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Child::describe_sdr(self) }
     fn dispatch(&mut self) -> Result<(), String> { Child::dispatch(self) }

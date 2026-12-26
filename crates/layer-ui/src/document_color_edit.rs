@@ -131,10 +131,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn effective_sdr_rendition(&self) -> layer_core::color::hdr::SdrRendition {
         self.engine.document().output().sdr
     }
-    pub fn sync_hdr_view(&mut self, display_headroom: f32) -> HdrView {
-        let change = self.set_hdr_display_available(display_headroom > 1.);
+    pub fn sync_hdr_view(&mut self, hdr_display: bool) -> HdrView {
+        let change = self.set_hdr_display_available(hdr_display);
         let rendition = self.engine.document().composition().color.depth.is_float().then(|| self.effective_sdr_rendition());
-        HdrView { rendition, preview_sdr: self.state.preview_sdr, change }
+        HdrView { rendition, preview_sdr: !self.hdr_presentation_allowed(), change }
     }
     pub fn set_hdr_display_available(&mut self, available: bool) -> crate::UiChange {
         if self.state.hdr_display_available == available { return crate::UiChange::default(); }

@@ -95,8 +95,8 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.window.present_attached(present)
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
-        Ok(ctk_android::current_display_color().1.hdr10.then_some(layer_render_wgpu::SdrSurfaceColor::Bt2100Pq))
+    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
+        Ok(ctk_android::current_display_color().1.hdr10.then_some(layer_canvas_host::surface::HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::Bt2100Pq)))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
