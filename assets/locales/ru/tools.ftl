@@ -807,7 +807,6 @@ brush-library-import-note-sut-mm-ppi = Размеры кистей в милли
 brush-library-import-note-sut-preview-tips = В качестве отпечатков кистей использованы изображения предпросмотра из файла Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Акварельные края не поддерживаются и отключены.
 brush-library-import-note-sut-dual-brush = Двойные кисти Clip Studio импортируются только с основной кистью.
-brush-library-import-note-sut-brush-limit = Импортированы только первые { $limit } кистей из этого файла Clip Studio.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] { $count } кисть повреждена и пропущена.
     [few] { $count } кисти повреждены и пропущены.
@@ -823,7 +822,6 @@ brush-library-import-note-procreate-damaged-images = Некоторые изоб
 brush-library-import-note-procreate-materials = Параметры металличности и шероховатости для 3D-рисования не импортированы.
 brush-library-import-note-procreate-wet-mix = Некоторые параметры влажного смешивания, такие как Grade, перенесены приблизительно.
 brush-library-import-note-procreate-edges = У кистей, смешивающих краску, влажные и обожжённые края переданы приблизительно.
-brush-library-import-note-procreate-brush-limit = Импортированы только первые { $limit } кистей из этого набора Procreate.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] В доступную память поместилась и импортирована только { $count } первая кисть.
     [few] В доступную память поместились и импортированы только первые { $count } кисти.

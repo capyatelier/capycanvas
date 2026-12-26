@@ -795,7 +795,6 @@ brush-library-import-note-sut-mm-ppi = Millimeter brush sizes were converted at 
 brush-library-import-note-sut-preview-tips = Brush tips use preview images from the Clip Studio file.
 brush-library-import-note-sut-watercolor-edges = Watercolor edges aren't supported and were left off.
 brush-library-import-note-sut-dual-brush = Clip Studio dual brushes import with their main brush only.
-brush-library-import-note-sut-brush-limit = Only the first { $limit } brushes in this Clip Studio file were imported.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] One brush was damaged and skipped.
    *[other] { $count } brushes were damaged and skipped.
@@ -809,7 +808,6 @@ brush-library-import-note-procreate-damaged-images = Some tip or texture images 
 brush-library-import-note-procreate-materials = Metallic and roughness settings for 3D painting were left out.
 brush-library-import-note-procreate-wet-mix = Some Wet Mix settings, such as Grade, are approximate.
 brush-library-import-note-procreate-edges = Wet and burnt edges are approximate on brushes that mix paint.
-brush-library-import-note-procreate-brush-limit = Only the first { $limit } brushes in this Procreate set were imported.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Only the first brush fit in available memory and was imported.
    *[other] Only the first { $count } brushes fit in available memory and were imported.

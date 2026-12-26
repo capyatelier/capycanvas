@@ -24,7 +24,6 @@ pub const BRUSH_ARCHIVE_RECIPE_VERSION: u32 = 5;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2 + MAX_BRUSH_JOB_BRUSHES + BRUSH_ASSET_ENTRIES;
-pub const MAX_PACK_PICTURES: usize = 1_024;
 
 pub fn canonical_asset_path(kind: BrushAssetKind, id: &str) -> String {
     match kind {
@@ -913,7 +912,6 @@ pub enum BrushImportNote {
     SutPreviewTips,
     SutWatercolorEdgesLeftOff,
     SutDualBrushLeftOut,
-    SutBrushLimit { limit: usize },
     ProcreateDamagedBrushes { count: usize },
     ProcreateUnsupportedVersions { count: usize },
     ProcreateStockAssetsReplaced,
@@ -921,7 +919,6 @@ pub enum BrushImportNote {
     ProcreateMaterialsLeftOut,
     ProcreateWetMixApproximate,
     ProcreateEdgesApproximate,
-    ProcreateBrushLimit { limit: usize },
     ProcreateMemoryBudgetPartial { count: usize },
 }
 
@@ -981,11 +978,6 @@ impl BrushImportNote {
             Self::SutPreviewTips => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_PREVIEW_TIPS).to_string(),
             Self::SutWatercolorEdgesLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_WATERCOLOR_EDGES).to_string(),
             Self::SutDualBrushLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_DUAL_BRUSH).to_string(),
-            Self::SutBrushLimit { limit } => {
-                let mut a = fluent_bundle::FluentArgs::new();
-                a.set("limit", *limit as i64);
-                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_BRUSH_LIMIT, &a)
-            }
             Self::ProcreateDamagedBrushes { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DAMAGED_BRUSHES, &count_arg(*count)),
             Self::ProcreateUnsupportedVersions { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_UNSUPPORTED_VERSIONS, &count_arg(*count)),
             Self::ProcreateStockAssetsReplaced => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_STOCK_ASSETS).to_string(),
@@ -993,11 +985,6 @@ impl BrushImportNote {
             Self::ProcreateMaterialsLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MATERIALS).to_string(),
             Self::ProcreateWetMixApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_WET_MIX).to_string(),
             Self::ProcreateEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),
-            Self::ProcreateBrushLimit { limit } => {
-                let mut a = fluent_bundle::FluentArgs::new();
-                a.set("limit", *limit as i64);
-                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_BRUSH_LIMIT, &a)
-            }
             Self::ProcreateMemoryBudgetPartial { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MEMORY_PARTIAL, &count_arg(*count)),
         }
     }

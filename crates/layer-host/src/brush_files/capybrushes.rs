@@ -5,9 +5,9 @@ use layer_core::recipe::{self, built_in_picture, table::PROCREATE_RECIPE_BYTES, 
 use layer_core::tip_masks::builtin_picture_png;
 use layer_ui::brush_pack::{
     manifest_version, parse_manifest_strict, BrushArchiveManifest, BrushImportRefusal, BrushPack, PackManifest,
-    BRUSH_ARCHIVE_RECIPE_VERSION, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA, MAX_PACK_PICTURES,
+    BRUSH_ARCHIVE_RECIPE_VERSION, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA,
 };
-use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES};
+use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
@@ -85,7 +85,7 @@ fn read_recipes<R: Read + Seek>(
     }
     if manifest.listed().any(|id| !files.contains_key(&id)) { return Err(BrushImportRefusal::DamagedFile); }
     let whole: u64 = dir.members.iter().map(|member| member.length).sum();
-    if !manifest.is_backup() && (images.len() > MAX_PACK_PICTURES || whole > BRUSH_ASSET_BYTES) { return Err(BrushImportRefusal::TooManyAssets); }
+    if !manifest.is_backup() && (images.len() > BRUSH_ASSET_ENTRIES || whole > BRUSH_ASSET_BYTES) { return Err(BrushImportRefusal::TooManyAssets); }
     budget.charge_brushes(files.len())?;
     budget.charge_bytes(files.values().map(|member| member.length).sum())?;
     budget.charge_assets(images.len(), images.iter().map(|(_, member)| member.length).sum())?;
@@ -730,5 +730,39 @@ mod tests {
         assert_eq!(read_back.skipped.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["From later", "Future Ink Brush", "Future Wash"]);
         let again = restored(read_back.pack);
         assert_eq!((&serde_json::to_value(&again).unwrap()["pins"], again.brush(pencil).unwrap().diameter, again.own_brush_uids().count()), (&json!([pencil]), 24.0, 1));
+    }
+
+    #[test]
+    fn a_pack_with_more_than_1024_pictures_writes_and_reads_back() {
+        let count = 1_050usize;
+        let mut pngs = BTreeMap::new();
+        let mut brushes = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut pixels = [0u8; 64];
+            pixels[0] = (i & 0xff) as u8;
+            pixels[1] = (i >> 8) as u8;
+            pixels[2] = 255;
+            let png = layer_core::tip_masks::encode_tip_png(8, 8, &pixels).unwrap();
+            let id = sha256_hex(&png);
+            let uid = PortableId::random();
+            let recipe: SavedRecipe = json!({
+                "format": "capy.brush", "version": 1, "id": uid.to_string(), "name": format!("Tip {i}"), "tool": "brush",
+                "parts": [{"id": "main", "engine": "stamp", "settings": {"size": 24.0}, "tip": {"shape": "images", "images": [{"id": "t", "image": id}]}}],
+            }).to_string().into();
+            pngs.insert(id, png);
+            brushes.push(PackedBrush { recipe, name: format!("Tip {i}"), base: DefaultBrushPreset::Paintbrush as u32, set: Some(0), meta: Default::default() });
+        }
+        let pack = BrushPack {
+            name: Some("Many Pictures".into()),
+            sets: vec![layer_ui::brush_pack::PackedSet { id: PortableId::random(), name: "Many Pictures".into(), tool: Tool::Brush, origin: None }],
+            brushes,
+            library: None,
+        };
+        let mut bytes = Vec::new();
+        write_capybrushes(&mut bytes, &pack, |_, name| pngs.get(name).cloned().ok_or(BrushImportRefusal::MissingAsset)).unwrap();
+        let back = read(&bytes).unwrap();
+        assert_eq!(back.pack.brushes.len(), count);
+        assert_eq!(back.pictures.len(), count);
+        assert!(back.skipped.is_empty());
     }
 }

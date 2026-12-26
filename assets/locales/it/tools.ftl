@@ -794,7 +794,6 @@ brush-library-import-note-sut-mm-ppi = Le dimensioni in millimetri dei pennelli 
 brush-library-import-note-sut-preview-tips = Le punte usano le immagini di anteprima del file Clip Studio.
 brush-library-import-note-sut-watercolor-edges = I bordi acquerello non sono supportati e sono stati disattivati.
 brush-library-import-note-sut-dual-brush = I pennelli doppi di Clip Studio vengono importati solo con il pennello principale.
-brush-library-import-note-sut-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo file Clip Studio.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Un pennello era danneggiato ed è stato saltato.
    *[other] { $count } pennelli erano danneggiati e sono stati saltati.
@@ -808,7 +807,6 @@ brush-library-import-note-procreate-damaged-images = Alcune immagini di punta o 
 brush-library-import-note-procreate-materials = Le impostazioni metalliche e di rugosità per la pittura 3D sono state omesse.
 brush-library-import-note-procreate-wet-mix = Alcune impostazioni di miscelazione umida, come Grade, sono approssimate.
 brush-library-import-note-procreate-edges = I bordi bagnati e bruciati sono approssimati nei pennelli che mescolano il colore.
-brush-library-import-note-procreate-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo set Procreate.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Solo il primo pennello rientrava nella memoria disponibile ed è stato importato.
    *[other] Solo i primi { $count } pennelli rientravano nella memoria disponibile e sono stati importati.

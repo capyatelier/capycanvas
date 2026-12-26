@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
+    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, PictureNames, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
     finish_import, imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     FLATTEST_TIP, flatten_aspect_rules, sampled_effect,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
@@ -28,7 +28,6 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
-const BRUSHES_PER_FILE: usize = 256;
 const PNG_CANDIDATES: usize = 32;
 const TAR_ENTRIES_PER_ARCHIVE: usize = 64;
 const CURVE_POINT_LIMIT: u32 = 64;
@@ -269,6 +268,7 @@ impl<'a> Iterator for EmbeddedPngs<'a> {
 type InkImage = (u32, u32, Vec<u8>);
 type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
 type LayerPixels<P> = (u32, u32, Vec<P>);
+type ReadLayer<P> = (Option<(u32, u32)>, Option<LayerPixels<P>>);
 type TexCacheEntry = (String, f32, bool);
 
 fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
@@ -301,21 +301,23 @@ impl<'t> Material<'t> {
         Some((candidates.min_by_key(|&(area, _)| std::cmp::Reverse(area))?.1, false))
     }
 
-    fn ink(&self, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
+    fn ink(&self, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialInk>, BrushImportRefusal> {
         let mut layer_size = None;
         for layer in self.layers() {
-            let (extent, ink) = layer_pixels(layer, headroom, cancelled, |[alpha, red, green, blue]| [luma(red.into(), green.into(), blue.into()) as u8, alpha]);
-            if let Some((w, h, pixels)) = ink.and_then(|(w, h, pixels)| Ink(pixels).finish(w, h)) { return Some((w, h, pixels, Some((w, h)), false)); }
+            let (extent, ink) = layer_pixels(layer, headroom, full_headroom, cancelled, |[alpha, red, green, blue]| [luma(red.into(), green.into(), blue.into()) as u8, alpha])?;
+            if let Some((w, h, pixels)) = ink.and_then(|(w, h, pixels)| Ink(pixels).finish(w, h)) {
+                return Ok(Some((w, h, pixels, Some((w, h)), false)));
+            }
             layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer));
         }
-        let (png, is_thumb) = self.png(layer_size)?;
-        let (w, h, pixels) = decode_csp_ink(png, headroom, cancelled)?;
-        Some((w, h, pixels, layer_size, is_thumb))
+        let Some((png, is_thumb)) = self.png(layer_size) else { return Ok(None); };
+        let Some((w, h, pixels)) = decode_csp_ink(png, headroom, full_headroom, cancelled)? else { return Ok(None); };
+        Ok(Some((w, h, pixels, layer_size, is_thumb)))
     }
 
     fn original(&self, headroom: u64, cancelled: &AtomicBool) -> Option<(Vec<u8>, bool)> {
         let layer = self.layers().find_map(|layer| {
-            let (w, h, pixels) = layer_pixels(layer, headroom, cancelled, |[alpha, red, green, blue]| [red, green, blue, alpha]).1?;
+            let (w, h, pixels) = layer_pixels(layer, headroom, headroom, cancelled, |[alpha, red, green, blue]| [red, green, blue, alpha]).ok()?.1?;
             if pixels.iter().all(|[.., alpha]| *alpha == 0) { return None; }
             if pixels.iter().any(|[red, green, blue, _]| red != green || green != blue) {
                 return lossless_png([w, h], SourceChannels::Rgba, SampleDepth::U8, pixels.as_flattened());
@@ -327,31 +329,44 @@ impl<'t> Material<'t> {
     }
 }
 
-fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> { Material::find(table, key).ink(headroom, cancelled) }
+fn material_ink(table: &Table, key: &str, headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<MaterialInk>, BrushImportRefusal> {
+    Material::find(table, key).ink(headroom, full_headroom, cancelled)
+}
 
-fn decode_csp_ink(png: &[u8], headroom: u64, cancelled: &AtomicBool) -> Option<InkImage> {
-    let (header_w, header_h) = first_png_extent(png)?;
+fn decode_csp_ink(png: &[u8], headroom: u64, full_headroom: u64, cancelled: &AtomicBool) -> Result<Option<InkImage>, BrushImportRefusal> {
+    let Some((header_w, header_h)) = first_png_extent(png) else { return Ok(None); };
     let pixels = u64::from(header_w) * u64::from(header_h);
     let working = (png.len() as u64).saturating_add(MATERIAL_SCRATCH);
-    let need = pixels.checked_mul(size_of::<[u8; 2]>() as u64 + 1)?.checked_add(working)?;
+    let Some(need) = pixels.checked_mul(size_of::<[u8; 2]>() as u64 + 1).and_then(|n| n.checked_add(working)) else {
+        return Ok(None);
+    };
     let fits_main = header_w.max(header_h) <= layer_core::MAX_PAPER_IMAGE_EXTENT;
-    if !fits_main && (usize::try_from(pixels).is_err() || need > headroom) { return None; }
+    if !fits_main {
+        if usize::try_from(pixels).is_err() || need > full_headroom { return Ok(None); }
+        if need > headroom { return Err(BrushImportRefusal::MemoryBudget); }
+    }
     let codec_bytes = if fits_main {
         64 << 20
     } else {
         usize::try_from(headroom - need).unwrap_or(usize::MAX).min(256 << 20)
     };
     let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes, dimension: layer_core::MAX_EXTENT };
-    let source = read_photo_detailed_with_cancel(Cursor::new(png), limits, cancelled).ok()?.source;
+    let source = match read_photo_detailed_with_cancel(Cursor::new(png), limits, cancelled) {
+        Ok(decoded) => decoded.source,
+        Err(msg) if !fits_main && full_headroom > headroom && (msg.contains("limit") || msg.contains("budget")) => {
+            return Err(BrushImportRefusal::MemoryBudget);
+        }
+        Err(_) => return Ok(None),
+    };
     let [w, h] = source.extent;
-    if (w, h) != (header_w, header_h) || source.interpretation.channels == SourceChannels::Cmyk { return None; }
+    if (w, h) != (header_w, header_h) || source.interpretation.channels == SourceChannels::Cmyk { return Ok(None); }
     let channels = source.interpretation.channels.count();
     let depth = source.interpretation.depth;
     let mut rows = source.rows();
     let mut buf = vec![0u8; source.row_bytes()];
     let mut ink = Ink(vec![[255, 0]; (w as usize).saturating_mul(h as usize)]);
     for y in 0..h {
-        rows.read(y, &mut buf).ok()?;
+        let Ok(()) = rows.read(y, &mut buf) else { return Ok(None); };
         let samples: Vec<u32> = match depth {
             SampleDepth::U8 => buf.iter().map(|&sample| u32::from(sample)).collect(),
             SampleDepth::U16 => buf.as_chunks::<2>().0.iter().map(|&sample| u32::from(u16::from_le_bytes(sample) >> 8)).collect(),
@@ -369,7 +384,7 @@ fn decode_csp_ink(png: &[u8], headroom: u64, cancelled: &AtomicBool) -> Option<I
             ink.set(row_start + x, grey, alpha);
         }
     }
-    ink.finish(w, h)
+    Ok(ink.finish(w, h))
 }
 
 fn luma(red: u32, green: u32, blue: u32) -> u32 { (299 * red + 587 * green + 114 * blue) / 1000 }
@@ -417,20 +432,37 @@ fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenA
     Some((attr, blocks))
 }
 
-fn layer_pixels<P: Copy>(layer: &[u8], headroom: u64, cancelled: &AtomicBool, pixel: impl Fn([u8; 4]) -> P) -> (Option<(u32, u32)>, Option<LayerPixels<P>>) {
+fn layer_pixels<P: Copy>(
+    layer: &[u8],
+    headroom: u64,
+    full_headroom: u64,
+    cancelled: &AtomicBool,
+    pixel: impl Fn([u8; 4]) -> P,
+) -> Result<ReadLayer<P>, BrushImportRefusal> {
     let working = (layer.len() as u64).saturating_mul(3).saturating_add(MATERIAL_SCRATCH);
-    let Some(bytes) = (working <= headroom).then(|| c2f_database(layer)).flatten() else { return (None, None) };
-    let Some(db) = sqlite::open_without_header(&bytes) else { return (None, None) };
+    if working > headroom {
+        if layer.starts_with(C2F_MAGIC.as_slice()) && working <= full_headroom {
+            return Err(BrushImportRefusal::MemoryBudget);
+        }
+        return Ok((None, None));
+    }
+    let Some(bytes) = c2f_database(layer) else { return Ok((None, None)); };
+    let Some(db) = sqlite::open_without_header(&bytes) else { return Ok((None, None)); };
     let mut best: Option<((usize, u64), Vec<Value>)> = None;
     db.scan_leaf_rows(cancelled, |row| {
         let Some(rank) = offscreen(&row, cancelled).map(|(attr, blocks)| (blocks.iter().flatten().count(), u64::from(attr.width) * u64::from(attr.height))) else { return };
         if best.as_ref().is_none_or(|(most, _)| rank > *most) { best = Some((rank, row)); }
     });
-    let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return (None, None) };
+    let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return Ok((None, None)); };
+    let Some(packing) = packing(&attr, false, true) else { return Ok((Some((attr.width, attr.height)), None)); };
     let pixels = u64::from(attr.width) * u64::from(attr.height);
-    let fits = usize::try_from(pixels).is_ok()
-        && pixels.checked_mul(size_of::<P>() as u64 + 1).and_then(|n| working.checked_add(n)).is_some_and(|n| n <= headroom);
-    let Some(packing) = packing(&attr, false, true).filter(|_| fits) else { return (Some((attr.width, attr.height)), None) };
+    let need = usize::try_from(pixels).ok().and_then(|_| pixels.checked_mul(size_of::<P>() as u64 + 1)?.checked_add(working));
+    if need.is_none_or(|n| n > headroom) {
+        if need.is_some_and(|n| n <= full_headroom) {
+            return Err(BrushImportRefusal::MemoryBudget);
+        }
+        return Ok((Some((attr.width, attr.height)), None));
+    }
     let blank = if packing == Packing::Ink { 0 } else { attr.default_fill };
     let mut image = vec![pixel([attr.default_fill, blank, blank, blank]); pixels as usize];
     let stride = attr.width as usize;
@@ -441,7 +473,7 @@ fn layer_pixels<P: Copy>(layer: &[u8], headroom: u64, cancelled: &AtomicBool, pi
             image[(y + row) * stride + x + col] = pixel([alpha[at], red[at], green[at], blue[at]]);
         }
     });
-    (Some((attr.width, attr.height)), decoded.ok().map(|()| (attr.width, attr.height, image)))
+    Ok((Some((attr.width, attr.height)), decoded.ok().map(|()| (attr.width, attr.height, image))))
 }
 
 fn turned_ink((w, h, ink): &InkImage, turn: f32) -> InkImage {
@@ -774,6 +806,7 @@ pub fn read_sut(
     check_cancelled(cancelled)?;
     budget.charge_file()?;
     budget.charge_bytes(bytes.len() as u64)?;
+    let full_headroom = budget.max_bytes.saturating_sub(bytes.len() as u64);
     let db = sqlite::open(bytes).ok_or(BrushImportRefusal::Unreadable)?;
     let [nodes, variants, materials] = ["Node", "Variant", "MaterialFile"].map(|name| db.table(name));
     let nodes = nodes.ok_or(BrushImportRefusal::DamagedFile)?;
@@ -782,12 +815,13 @@ pub fn read_sut(
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
+    let mut picture_names = PictureNames::new();
     let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<String, Option<(String, bool, bool, f32)>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
-    let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, false, false);
+    let (mut skipped_non_brush, mut missing_materials, mut budget_truncated) = (0usize, false, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
 
     let col_node_name = nodes.col("NodeName");
@@ -806,7 +840,7 @@ pub fn read_sut(
     }).unwrap_or_default();
 
     let ordered = collect_ordered_nodes(&db, &nodes);
-    for (row_idx, folder_path) in ordered {
+    'brushes: for (row_idx, folder_path) in ordered {
         check_cancelled(cancelled)?;
         let row = &nodes.rows[row_idx];
         let Some(name) = col_node_name.and_then(|c| row.get(c)).and_then(Value::as_text).map(str::trim).filter(|n| !n.is_empty()) else { continue };
@@ -822,9 +856,26 @@ pub fn read_sut(
             skipped_non_brush += 1;
             continue;
         }
-        if manifest.brushes.len() >= BRUSHES_PER_FILE {
-            truncated = true;
+        if budget.used_bytes >= budget.max_bytes {
+            if manifest.brushes.is_empty() { return Err(BrushImportRefusal::MemoryBudget); }
+            budget_truncated = true;
             break;
+        }
+        let saved_flags = (notes.len(), missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled);
+        macro_rules! fit_or_stop {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(BrushImportRefusal::MemoryBudget) if !manifest.brushes.is_empty() => {
+                        notes.truncate(saved_flags.0);
+                        (missing_materials, used_default_mm_ppi, any_thumb_tip, any_downsampled) =
+                            (saved_flags.1, saved_flags.2, saved_flags.3, saved_flags.4);
+                        budget_truncated = true;
+                        break 'brushes;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
         }
         let mut settings = stamp_brush_base();
         let mut responses = Responses::new();
@@ -911,7 +962,7 @@ pub fn read_sut(
             let mut tips: Vec<InkImage> = Vec::new();
             for key in &keys {
                 let held = budget.used_bytes + tips.iter().map(|tip| tip.2.len() as u64).sum::<u64>();
-                let found = material_ink(mats, key, budget.max_bytes.saturating_sub(held), cancelled);
+                let found = fit_or_stop!(material_ink(mats, key, budget.max_bytes.saturating_sub(held), full_headroom, cancelled));
                 check_cancelled(cancelled)?;
                 if let Some((w, h, ink, _, is_thumb)) = found {
                     any_thumb_tip |= is_thumb;
@@ -921,8 +972,8 @@ pub fn read_sut(
                 }
             }
             if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
-                let strip = store_texture_asset(along, across, &ink, &mut assets, budget)?;
-                let (bar, _) = store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], MAX_STORED_TIP_SIDE, &mut assets, budget)?;
+                let strip = fit_or_stop!(store_texture_asset(along, across, &ink, &mut assets, budget));
+                let (bar, _) = fit_or_stop!(store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], MAX_STORED_TIP_SIDE, &mut assets, budget));
                 ribbon = Some((bar, strip, along as f32 / across as f32));
             }
         }
@@ -933,15 +984,15 @@ pub fn read_sut(
             let tip_cap = if keys.len() > LARGE_TIP_COUNT_LIMIT { MAX_TIP_SIDE } else { MAX_STORED_TIP_SIDE };
             let (mut tip_assets, mut ink_sum) = (Vec::new(), 0.0);
             for key in &keys {
-                let hit = lookup_cached(&mut tip_cache, &format!("{turned} {tip_cap} {key}"), || -> Result<_, BrushImportRefusal> {
+                let hit = fit_or_stop!(lookup_cached(&mut tip_cache, &format!("{turned} {tip_cap} {key}"), || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
-                    let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                    let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), full_headroom, cancelled)?;
                     check_cancelled(cancelled)?;
                     let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
                     let (w, h, pixels) = turned_ink(&(w, h, pixels), turned);
                     let (asset, ds) = store_tip_asset(w, h, &pixels, tip_cap, &mut assets, budget)?;
                     Ok(Some((asset, is_thumb, ds, mean_ink(&pixels))))
-                })?;
+                }));
                 if let Some((asset, is_thumb, ds, ink)) = hit {
                     any_thumb_tip |= *is_thumb;
                     any_downsampled |= *ds;
@@ -1165,14 +1216,14 @@ pub fn read_sut(
             let plain = contact.is_none().then(|| csp_texture(code, density, levels, emphasize, mixing && placement == GrainPlacement::PerStroke)).flatten();
             let placement = if contact.is_some() { GrainPlacement::CanvasFixed } else { placement };
             if contact.is_some() || plain.is_some() {
-                let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
+                let loaded = fit_or_stop!(lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                     let Some(mats) = materials.as_ref() else { return Ok(None); };
-                    let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                    let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), full_headroom, cancelled)?;
                     check_cancelled(cancelled)?;
                     let Some((w, h, pixels, own_size, is_thumb)) = found else { return Ok(None); };
                     let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
                     Ok(Some((asset, texture_scale_factor(own_size.unwrap_or((w, h)), paper_extent(w, h)), is_thumb)))
-                })?.cloned();
+                })).cloned();
                 if let Some((asset, own_scale, is_thumb)) = loaded {
                     any_thumb_tip |= is_thumb;
                     texture = Some(SavedBrushTexture::Image { asset });
@@ -1219,10 +1270,10 @@ pub fn read_sut(
             })
             .collect();
         let base_roundness = settings.get("roundness").copied().unwrap_or(1.0);
-        let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
+        let mut brush = PackBrush { curves, texture, ..imported_brush(name.to_string(), settings, tip) };
+        let mut recipe = fit_or_stop!(imported.convert(&mut brush, &assets, &mut picture_names, budget));
         budget.charge_brushes(1)?;
-        let mut brush = PackBrush { set, curves, texture, ..imported_brush(name.to_string(), settings, tip) };
-        let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+        brush.set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         flatten_aspect_rules(&mut recipe);
         for rule in &tilt_rules {
             recipe.main.rules.extend(tilt_rule(rule, base_roundness));
@@ -1249,8 +1300,8 @@ pub fn read_sut(
     if any_downsampled {
         push_note(&mut notes, BrushImportNote::TipsScaledDown);
     }
-    if truncated {
-        push_note(&mut notes, BrushImportNote::SutBrushLimit { limit: BRUSHES_PER_FILE });
+    if budget_truncated {
+        push_note(&mut notes, BrushImportNote::ProcreateMemoryBudgetPartial { count: manifest.brushes.len() });
     }
     let headroom = budget.max_bytes.saturating_sub(budget.used_bytes);
     imported.add_with_originals(recipes, &mut manifest, budget, |id| Material::find(materials.as_ref()?, id).original(headroom, cancelled));

@@ -1,7 +1,7 @@
 use super::plist::{ArchiveError, KeyedArchive, Value, read_plist};
 use super::values::{self, Values};
 use super::{
-    Assets, BrushJobBudget, ReadBrushArchive, ReadBrushes, check_cancelled, finish_import, imported_brush,
+    Assets, BrushJobBudget, PictureNames, ReadBrushArchive, ReadBrushes, check_cancelled, finish_import, imported_brush,
     normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, store_square_tip_asset,
     store_texture_asset, texture_scale_factor,
 };
@@ -27,7 +27,7 @@ use layer_core::{
 };
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, MAX_BRUSH_JOB_BRUSHES, PackBrush,
     PackSet, PackedBrush, PortableSetRef,
 };
 use layer_ui::paper_library::sha256_hex;
@@ -38,12 +38,11 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
-const MAX_ZIP_ENTRIES: usize = 4_096;
+const MAX_ZIP_ENTRIES: usize = MAX_BRUSH_JOB_BRUSHES * 4;
 const MAX_ZIP_DIR_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SET_PLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_BRUSHES_PER_FILE: usize = 256;
 const MAX_BRUSH_NAME_LEN: usize = 120;
 const PROCREATE_JITTER_BIAS: f32 = 0.5;
 
@@ -160,24 +159,22 @@ fn xml_next_tag_body<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a 
     Some((body, rest))
 }
 
-fn parse_brushset_plist(bytes: &[u8]) -> Option<(Option<String>, Vec<String>, bool)> {
-    let cap = MAX_BRUSHES_PER_FILE.saturating_mul(4);
+fn parse_brushset_plist(bytes: &[u8]) -> Option<(Option<String>, Vec<String>)> {
+    let cap = MAX_BRUSH_JOB_BRUSHES.saturating_mul(4);
     if bytes.starts_with(b"bplist") {
         let root = read_plist(bytes, MAX_SET_PLIST_BYTES).ok()?;
         let name = root.get("name").and_then(Value::as_str).map(str::to_owned);
         let arr = root.get("brushes")?.as_array()?;
         let mut folders = Vec::with_capacity(arr.len().min(cap));
-        let mut capped = false;
         for v in arr {
             if let Some(s) = v.as_str() {
                 if folders.len() >= cap {
-                    capped = true;
                     break;
                 }
                 folders.push(s.to_owned());
             }
         }
-        return Some((name, folders, capped));
+        return Some((name, folders));
     }
     let text = std::str::from_utf8(bytes).ok()?;
     let name = text
@@ -187,20 +184,18 @@ fn parse_brushset_plist(bytes: &[u8]) -> Option<(Option<String>, Vec<String>, bo
     let (_, after_brushes) = text.split_once("<key>brushes</key>")?;
     let (array_body, _) = xml_next_tag_body(after_brushes, "<array>", "</array>")?;
     let mut folders = Vec::new();
-    let mut capped = false;
     let mut rest = array_body;
     while let Some((_, after)) = rest.split_once("<string>") {
         let Some((val, tail)) = after.split_once("</string>") else {
             break;
         };
         if folders.len() >= cap {
-            capped = true;
             break;
         }
         folders.push(unescape_xml(val));
         rest = tail;
     }
-    Some((name, folders, capped))
+    Some((name, folders))
 }
 
 fn valid_folder_name(name: &str) -> bool {
@@ -597,6 +592,34 @@ fn read_zip_member<R: Read + Seek>(
     zip.read_entry(input, idx, entry_limit).map(Some).map_err(|_| ZipReadError::Damaged)
 }
 
+fn read_zip_image<R: Read + Seek>(
+    zip: &LooseZip,
+    input: &mut R,
+    name: &str,
+    budget: &mut BrushJobBudget,
+) -> Result<Option<Vec<u8>>, ZipReadError> {
+    let Some(idx) = zip.entry_index(name) else {
+        return Ok(None);
+    };
+    let Some(entry) = zip.entry(idx) else {
+        return Ok(None);
+    };
+    if entry.length > MAX_IMAGE_BYTES as u64 || entry.compressed_length > MAX_IMAGE_BYTES as u64 {
+        return Err(ZipReadError::Damaged);
+    }
+    let need = entry.length.max(entry.compressed_length);
+    if budget.used_bytes.saturating_add(need) > budget.max_bytes {
+        return Err(ZipReadError::MemoryBudget);
+    }
+    match zip.read_entry(input, idx, MAX_IMAGE_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) => {
+            budget.charge_bytes(need).map_err(|_| ZipReadError::MemoryBudget)?;
+            Err(ZipReadError::Damaged)
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProcreateNotes {
     stand_in_tip: bool,
@@ -610,7 +633,6 @@ struct ProcreateNotes {
     damaged_image: bool,
     damaged_brushes: usize,
     unsupported_versions: usize,
-    truncated: bool,
     budget_truncated: bool,
 }
 
@@ -664,7 +686,7 @@ fn read_brush<R: Read + Seek>(
             missing.extend(bundled.map(str::to_owned));
             return Ok(None);
         };
-        let bytes = match read_zip_member(zip, input, &format!("{prefix}{name}"), MAX_IMAGE_BYTES, budget) {
+        let bytes = match read_zip_image(zip, input, &format!("{prefix}{name}"), budget) {
             Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
             read => read.ok().flatten(),
         };
@@ -1117,6 +1139,7 @@ fn import_brush_in<R: Read + Seek>(
     pack_name: Option<&str>,
     source_name: &str,
     assets: &mut Assets,
+    picture_names: &mut PictureNames,
     imported: &mut ReadBrushes,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
@@ -1142,21 +1165,27 @@ fn import_brush_in<R: Read + Seek>(
         }
         Some(Err(err)) => return Err(err),
     };
-    let (brush, recipe) = joined(main, second, assets, imported, budget, flags)?;
+    let (brush, recipe) = joined(main, second, assets, picture_names, imported, budget, flags)?;
     imported.pack.brushes.push(PackedBrush::try_from(&recipe).map_err(|_| BrushEntryError::Damaged)?);
     Ok(brush)
 }
 
 fn joined(
-    mut main: ReadBrush, second: Option<ReadBrush>, assets: &Assets, imported: &mut ReadBrushes, budget: &mut BrushJobBudget, flags: &mut ProcreateNotes,
+    mut main: ReadBrush,
+    second: Option<ReadBrush>,
+    assets: &Assets,
+    picture_names: &mut PictureNames,
+    imported: &mut ReadBrushes,
+    budget: &mut BrushJobBudget,
+    flags: &mut ProcreateNotes,
 ) -> Result<(PackBrush, Recipe), BrushEntryError> {
-    let mut recipe = imported.convert(&mut main.brush, assets, budget)?;
+    let mut recipe = imported.convert(&mut main.brush, assets, picture_names, budget)?;
     recipe.info.extend(text_in(&main.original.values, "authorName").map(|author| ("author".to_owned(), author.into())));
     let mut originals = main.pictures;
     let second = second.map(|mut second| -> Result<_, BrushEntryError> {
         match join_in(&main.original.values) {
             Ok(join) => {
-                let whole = imported.convert(&mut second.brush, assets, budget)?.main;
+                let whole = imported.convert(&mut second.brush, assets, picture_names, budget)?.main;
                 let (part, left_off) = beside(&recipe.main, whole, join);
                 recipe.second = Some(part);
                 flags.second_left_off = left_off;
@@ -1198,14 +1227,14 @@ pub fn read_procreate<R: Read + Seek>(
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
+    let mut picture_names = PictureNames::new();
     let mut imported = ReadBrushes::default();
     let mut flags = ProcreateNotes::default();
 
     let set_plist = read_zip_member(&zip, input, "brushset.plist", MAX_SET_PLIST_BYTES, budget).map_err(BrushEntryError::from)?;
     if let Some(plist_bytes) = set_plist {
-        let (set_name_opt, raw_folders, plist_capped) =
+        let (set_name_opt, raw_folders) =
             parse_brushset_plist(&plist_bytes).ok_or(BrushImportRefusal::DamagedFile)?;
-        flags.truncated |= plist_capped;
         let set_name: String = set_name_opt
             .as_deref()
             .map(str::trim)
@@ -1224,10 +1253,6 @@ pub fn read_procreate<R: Read + Seek>(
         for folder in raw_folders {
             if !valid_folder_name(&folder) || !seen_folders.insert(folder.clone()) {
                 continue;
-            }
-            if folders.len() >= MAX_BRUSHES_PER_FILE {
-                flags.truncated = true;
-                break;
             }
             folders.push(folder);
         }
@@ -1250,6 +1275,7 @@ pub fn read_procreate<R: Read + Seek>(
                 Some(&set_name),
                 source_name,
                 &mut assets,
+                &mut picture_names,
                 &mut imported,
                 budget,
                 cancelled,
@@ -1280,7 +1306,7 @@ pub fn read_procreate<R: Read + Seek>(
         }
     } else if zip.entry_index("Brush.archive").is_some() {
         manifest.name = Some(stem.chars().take(SET_NAME_LIMIT).collect());
-        let brush = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut imported, budget, cancelled, &mut flags)?;
+        let brush = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut picture_names, &mut imported, budget, cancelled, &mut flags)?;
         budget.charge_brushes(1)?;
         manifest.brushes.push(brush);
     } else {
@@ -1325,8 +1351,6 @@ pub fn read_procreate<R: Read + Seek>(
     }
     if flags.budget_truncated {
         push_note(&mut notes, BrushImportNote::ProcreateMemoryBudgetPartial { count: manifest.brushes.len() });
-    } else if flags.truncated {
-        push_note(&mut notes, BrushImportNote::ProcreateBrushLimit { limit: MAX_BRUSHES_PER_FILE });
     }
 
     finish_import(manifest, assets, notes, imported)

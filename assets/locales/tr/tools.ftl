@@ -794,7 +794,6 @@ brush-library-import-note-sut-mm-ppi = Milimetre cinsinden fırça boyutları 35
 brush-library-import-note-sut-preview-tips = Fırça uçları Clip Studio dosyasındaki önizleme görsellerini kullanır.
 brush-library-import-note-sut-watercolor-edges = Sulu boya kenarları desteklenmiyor ve kapatıldı.
 brush-library-import-note-sut-dual-brush = Clip Studio çift fırçaları yalnızca ana fırçalarıyla içe aktarılır.
-brush-library-import-note-sut-brush-limit = Bu Clip Studio dosyasındaki yalnızca ilk { $limit } fırça içe aktarıldı.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Bir fırça hasarlı olduğu için atlandı.
    *[other] { $count } fırça hasarlı olduğu için atlandı.
@@ -808,7 +807,6 @@ brush-library-import-note-procreate-damaged-images = Bazı uç veya doku görsel
 brush-library-import-note-procreate-materials = 3B boyama için metalik ve pürüzlülük ayarları dışarıda bırakıldı.
 brush-library-import-note-procreate-wet-mix = Grade gibi bazı ıslak karışım ayarları yaklaşık olarak aktarıldı.
 brush-library-import-note-procreate-edges = Boya karıştıran fırçalarda ıslak ve yanık kenarlar yaklaşıktır.
-brush-library-import-note-procreate-brush-limit = Bu Procreate setindeki yalnızca ilk { $limit } fırça içe aktarıldı.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Yalnızca ilk fırça kullanılabilir belleğe sığdı ve içe aktarıldı.
    *[other] Yalnızca ilk { $count } fırça kullanılabilir belleğe sığdı ve içe aktarıldı.

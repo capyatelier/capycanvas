@@ -440,9 +440,21 @@ pub fn test_database(tables: &[(&str, &str, Vec<Vec<Value>>)]) -> Vec<u8> {
         out
     }
     let mut pages: Vec<Vec<u8>> = vec![Vec::new(); 1 + tables.len()];
+    let pack_leaf = |h: usize, cells: &[Vec<u8>]| {
+        let mut page = vec![0u8; PAGE];
+        page[h] = 0x0D;
+        page[h + 3..h + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+        let mut end = PAGE;
+        for (i, cell) in cells.iter().enumerate() {
+            end -= cell.len();
+            page[end..end + cell.len()].copy_from_slice(cell);
+            page[h + 8 + 2 * i..h + 10 + 2 * i].copy_from_slice(&(end as u16).to_be_bytes());
+        }
+        page[h + 5..h + 7].copy_from_slice(&(end as u16).to_be_bytes());
+        page
+    };
     let leaf = |pages: &mut Vec<Vec<u8>>, n: usize, rows: Vec<Vec<Value>>| {
         let h = if n == 0 { 100 } else { 0 };
-        let mut page = vec![0u8; PAGE];
         let mut cells = Vec::new();
         for (id, row) in rows.iter().enumerate() {
             let payload = record(row);
@@ -468,18 +480,44 @@ pub fn test_database(tables: &[(&str, &str, Vec<Vec<Value>>)]) -> Vec<u8> {
                     rest = &rest[take..];
                 }
             }
-            cells.push(cell);
+            cells.push((id as u64 + 1, cell));
         }
-        page[h] = 0x0D;
-        page[h + 3..h + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+        let total: usize = cells.iter().map(|(_, c)| c.len() + 2).sum();
+        if h + 8 + total <= PAGE {
+            let raw: Vec<Vec<u8>> = cells.into_iter().map(|(_, c)| c).collect();
+            pages[n] = pack_leaf(h, &raw);
+            return;
+        }
+        let mut children: Vec<(u32, u64)> = Vec::new();
+        let (mut chunk, mut used, mut last_id) = (Vec::new(), 8usize, 0u64);
+        for (id, cell) in cells {
+            if !chunk.is_empty() && used + cell.len() + 2 > PAGE {
+                let child_page = (pages.len() + 1) as u32;
+                pages.push(pack_leaf(0, &chunk));
+                children.push((child_page, last_id));
+                chunk.clear();
+                used = 8;
+            }
+            used += cell.len() + 2;
+            last_id = id;
+            chunk.push(cell);
+        }
+        let rightmost = (pages.len() + 1) as u32;
+        pages.push(pack_leaf(0, &chunk));
+        let mut root = vec![0u8; PAGE];
+        root[h] = 0x05;
+        root[h + 3..h + 5].copy_from_slice(&(children.len() as u16).to_be_bytes());
+        root[h + 8..h + 12].copy_from_slice(&rightmost.to_be_bytes());
         let mut end = PAGE;
-        for (i, cell) in cells.iter().enumerate() {
-            end -= cell.len();
-            page[end..end + cell.len()].copy_from_slice(cell);
-            page[h + 8 + 2 * i..h + 10 + 2 * i].copy_from_slice(&(end as u16).to_be_bytes());
+        for (i, (child_page, key)) in children.into_iter().enumerate() {
+            let mut icell = child_page.to_be_bytes().to_vec();
+            put_varint(&mut icell, key);
+            end -= icell.len();
+            root[end..end + icell.len()].copy_from_slice(&icell);
+            root[h + 12 + 2 * i..h + 14 + 2 * i].copy_from_slice(&(end as u16).to_be_bytes());
         }
-        page[h + 5..h + 7].copy_from_slice(&(end as u16).to_be_bytes());
-        pages[n] = page;
+        root[h + 5..h + 7].copy_from_slice(&(end as u16).to_be_bytes());
+        pages[n] = root;
     };
     let schema: Vec<Vec<Value>> = tables.iter().enumerate().map(|(i, (name, sql, _))| vec![
         Value::Text("table".into()), Value::Text((*name).into()), Value::Text((*name).into()),

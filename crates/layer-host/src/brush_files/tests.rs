@@ -1061,8 +1061,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
         ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", many_vars),
     ]);
     let big = read_sut(&big_db, "big.sutg", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
-    assert_eq!(big.manifest.brushes.len(), 256);
-    assert!(big.notes.contains(&BrushImportNote::SutBrushLimit { limit: 256 }));
+    assert_eq!(big.manifest.brushes.len(), 260);
     let _ = BrushTipOrder::Repeat;
 }
 
@@ -3170,7 +3169,6 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::SutPreviewTips,
         BrushImportNote::SutWatercolorEdgesLeftOff,
         BrushImportNote::SutDualBrushLeftOut,
-        BrushImportNote::SutBrushLimit { limit: 256 },
         BrushImportNote::ProcreateDamagedBrushes { count: 1 },
         BrushImportNote::ProcreateDamagedBrushes { count: 3 },
         BrushImportNote::ProcreateUnsupportedVersions { count: 1 },
@@ -3180,7 +3178,6 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::ProcreateMaterialsLeftOut,
         BrushImportNote::ProcreateWetMixApproximate,
         BrushImportNote::ProcreateEdgesApproximate,
-        BrushImportNote::ProcreateBrushLimit { limit: 256 },
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 },
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 4 },
     ];
@@ -3570,9 +3567,8 @@ fn procreate_partial_import_hostile_plist_zip_bomb_nested_zip_and_unsupported_ve
     }
     let refs: Vec<(&str, &[u8], u16, u64)> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice(), 0, d.len() as u64)).collect();
     let huge = build_zip(&refs);
-    let capped = read_procreate(&mut Cursor::new(&huge), "huge.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
-    assert_eq!(capped.manifest.brushes.len(), 256);
-    assert!(capped.notes.contains(&BrushImportNote::ProcreateBrushLimit { limit: 256 }));
+    let full = read_procreate(&mut Cursor::new(&huge), "huge.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(full.manifest.brushes.len(), 270);
 }
 
 #[test]
@@ -5507,4 +5503,226 @@ fn clip_studio_textures_outside_contact_rule_stay_on_direct_modes() {
         assert_eq!(snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::Flow), has_feff, "{label} flow rule");
         assert!(!snap.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainFillGaps), "{label} fill rule");
     }
+}
+
+#[test]
+fn big_brush_sets_import_complete_and_in_order_for_all_three_formats() {
+    use super::plist::Value as PVal;
+    let cancel = AtomicBool::new(false);
+    for count in [257usize, 512, 1025] {
+        let expected: Vec<String> = (0..count).map(|i| format!("Brush {i:04}")).collect();
+
+        let folders: Vec<PVal> = (0..count).map(|i| PVal::String(format!("f{i}"))).collect();
+        let plist = super::plist::writer::write_plist(&PVal::Dict(std::collections::HashMap::from([
+            ("name".into(), PVal::String(format!("Set {count}"))),
+            ("brushes".into(), PVal::Array(folders)),
+        ])));
+        let mut entries: Vec<(String, Vec<u8>)> = vec![("brushset.plist".into(), plist)];
+        for (i, name) in expected.iter().enumerate() {
+            let archive = build_procreate_archive(|b| vec![("name", b.string(name))], 100_000);
+            entries.push((format!("f{i}/Brush.archive"), archive));
+            if count == 1025 {
+                for extra in ["QuickLook/Thumbnail.png", "Reset/Brush.archive", "Extra1", "Extra2"] {
+                    entries.push((format!("f{i}/{extra}"), Vec::new()));
+                }
+            }
+        }
+        let refs: Vec<(&str, &[u8], u16, u64)> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice(), 0, d.len() as u64)).collect();
+        let pro_zip = build_zip(&refs);
+        let pro = read_procreate(&mut Cursor::new(&pro_zip), "big.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        let pro_names: Vec<&str> = pro.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(pro_names, expected);
+        assert_eq!(pro.imported.pack.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), expected);
+
+        let nodes: Vec<Vec<SqlValue>> = expected.iter().enumerate().map(|(i, n)| vec![SqlValue::Text(n.clone()), SqlValue::Int((i + 1) as i64)]).collect();
+        let vars: Vec<Vec<SqlValue>> = (0..count).map(|i| vec![SqlValue::Int((i + 1) as i64), SqlValue::Real(16.0)]).collect();
+        let sut_db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", nodes),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", vars),
+        ]);
+        let sut = read_sut(&sut_db, "big.sutg", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        assert_eq!(sut.manifest.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(sut.imported.pack.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), expected);
+
+        let presets: Vec<Descriptor> = expected.iter().map(|name| {
+            Descriptor::new("brushPreset")
+                .with("Nm  ", txt(name))
+                .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 20.0)).with("Hrdn", unit_f(b"#Prc", 80.0))))
+        }).collect();
+        let abr_bytes = write_v6_folders(2, &[], &[], &presets, &[], true).unwrap();
+        let abr = read_abr(&abr_bytes, "big.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        assert_eq!(abr.manifest.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(abr.imported.pack.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn shared_one_mib_grain_across_512_brushes_fits() {
+    let cancel = AtomicBool::new(false);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..1024 * 1024).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    }).collect();
+    let grain_png = lossless_png([1024, 1024], SourceChannels::Gray, SampleDepth::U8, &noise).unwrap();
+    assert!(grain_png.len() >= (1 << 20), "grain PNG must be at least 1 MiB, got {}", grain_png.len());
+
+    let pattern = PsdPattern {
+        mode: 1, width: 1024, height: 1024, name: "Shared".into(), id: "shared-1m".into(),
+        palette: None, depth: 8, channels: vec![noise], alpha: None,
+    };
+    let presets: Vec<Descriptor> = (0..512).map(|i| {
+        Descriptor::new("brushPreset")
+            .with("Nm  ", txt(&format!("Abr {i}")))
+            .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 24.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+            .with("useTexture", Value::Boolean(true))
+            .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("shared-1m"))))
+    }).collect();
+    let abr_bytes = write_v6_folders(2, &[], &[pattern], &presets, &[], true).unwrap();
+    let mut abr_budget = BrushJobBudget::for_process().with_max_bytes(64 << 20);
+    let abr = read_abr(&abr_bytes, "shared.abr", &mut abr_budget, &cancel).unwrap();
+    assert_eq!(abr.manifest.brushes.len(), 512);
+    assert_eq!(abr.assets.len(), 1);
+    assert!(abr_budget.used_bytes < 16 << 20, "shared grain charged too much: {}", abr_budget.used_bytes);
+
+    let mut tex_blob = vec![0u8; 6];
+    tex_blob.extend(utf16le("0:data:shared-1m"));
+    tex_blob.extend([0, 0]);
+    let nodes: Vec<Vec<SqlValue>> = (1..=512).map(|i| vec![SqlValue::Text(format!("Sut {i}")), SqlValue::Int(i)]).collect();
+    let vars: Vec<Vec<SqlValue>> = (1..=512).map(|i| vec![SqlValue::Int(i), SqlValue::Real(24.0), SqlValue::Blob(tex_blob.clone())]).collect();
+    let sut_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", nodes),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, TextureImage BLOB)", vars),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:shared-1m".into()), SqlValue::Blob(grain_png)]]),
+    ]);
+    let mut sut_budget = BrushJobBudget::for_process().with_max_bytes(64 << 20);
+    let sut = read_sut(&sut_db, "shared.sutg", Some(300.0), &mut sut_budget, &cancel).unwrap();
+    assert_eq!(sut.manifest.brushes.len(), 512);
+    assert_eq!(sut.assets.len(), 1);
+    assert!(sut_budget.used_bytes < 16 << 20, "shared grain charged too much: {}", sut_budget.used_bytes);
+}
+
+#[test]
+fn sut_budget_exhausted_mid_file_keeps_accepted_brushes_with_note() {
+    let cancel = AtomicBool::new(false);
+    let mk_tip = |seed: u8| {
+        let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let px: Vec<u8> = (0..128 * 128).map(|_| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17; s as u8
+        }).collect();
+        layer_core::tip_masks::encode_tip_png(128, 128, &px).unwrap()
+    };
+    let key_blob = |k: &str| {
+        let mut b = vec![0u8; 6];
+        b.extend(utf16le(k));
+        b.extend([0, 0]);
+        b
+    };
+    let tips = [mk_tip(11), mk_tip(73), mk_tip(199)];
+    let build = |n: usize| {
+        let names = ["One", "Two", "Three"];
+        let nodes = (0..n).map(|i| vec![SqlValue::Text(names[i].into()), SqlValue::Int((i + 1) as i64)]).collect();
+        let vars = (0..n).map(|i| vec![SqlValue::Int((i + 1) as i64), SqlValue::Real(24.0), SqlValue::Int(1), SqlValue::Blob(key_blob(&format!("0:data:t{i}")))]).collect();
+        let mats = (0..n).map(|i| vec![SqlValue::Text(format!("0:data:t{i}")), SqlValue::Blob(tips[i].clone())]).collect();
+        test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", nodes),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)", vars),
+            ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", mats),
+        ])
+    };
+    let full_db = build(3);
+    let mut full = BrushJobBudget::for_process();
+    let full_read = read_sut(&full_db, "tight.sutg", Some(300.0), &mut full, &cancel).unwrap();
+    let working_bytes: u64 = full_read.assets.values().map(|png| png.len() as u64).sum::<u64>() * 2;
+    let two_working = full_db.len() as u64 + working_bytes * 2 / 3;
+    let three_working = full_db.len() as u64 + working_bytes;
+    let mid_cap = two_working + (three_working - two_working) / 2;
+    let mut tight = BrushJobBudget::for_process().with_max_bytes(mid_cap);
+    let partial = read_sut(&full_db, "tight.sutg", Some(300.0), &mut tight, &cancel).unwrap();
+    let names: Vec<&str> = partial.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["One", "Two"]);
+    assert!(partial.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 2 }));
+    assert_eq!(partial.assets.len(), partial.manifest.required_assets().len());
+    assert_eq!(partial.imported.pack.brushes.len(), 2);
+}
+
+#[test]
+fn sut_headroom_exhausted_stops_set_without_losing_tips_or_textures() {
+    let cancel = AtomicBool::new(false);
+    let key_blob = |k: &str| {
+        let mut b = vec![0u8; 6];
+        b.extend(utf16le(k));
+        b.extend([0, 0]);
+        b
+    };
+
+    let preview = layer_core::tip_masks::encode_tip_png(16, 16, &[200u8; 256]).unwrap();
+    let mk_noise = |seed: u8, side: usize| {
+        let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let px: Vec<u8> = (0..side * side).map(|_| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17; s as u8
+        }).collect();
+        layer_core::tip_masks::encode_tip_png(side as u32, side as u32, &px).unwrap()
+    };
+    let big_layer = clip_material_layer(800, 600, 300, 0);
+    let big_tar = make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", &big_layer)]);
+    let filler_tip = mk_noise(19, 512);
+    let layer_need = 3 * big_layer.len() as u64 + (1 << 20) + 3 * 800 * 600;
+    let layer_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![
+            vec![SqlValue::Text("Filler".into()), SqlValue::Int(1)],
+            vec![SqlValue::Text("Second".into()), SqlValue::Int(2)],
+        ]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)", vec![
+            vec![SqlValue::Int(1), SqlValue::Real(24.0), SqlValue::Int(1), SqlValue::Blob(key_blob("0:data:filler"))],
+            vec![SqlValue::Int(2), SqlValue::Real(24.0), SqlValue::Int(1), SqlValue::Blob(key_blob("0:data:layer-tip"))],
+        ]),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![
+            vec![SqlValue::Text("0:data:filler".into()), SqlValue::Blob(filler_tip.clone())],
+            vec![SqlValue::Text("0:data:layer-tip".into()), SqlValue::Blob(big_tar)],
+        ]),
+    ]);
+    let mut filler_only = BrushJobBudget::for_process();
+    let full_layer = read_sut(&layer_db, "headroom-layer.sutg", Some(300.0), &mut filler_only, &cancel).unwrap();
+    assert_eq!(full_layer.manifest.brushes.len(), 2);
+    let filler_asset_bytes = full_layer.assets.values().map(|p| p.len() as u64).max().unwrap() * 2;
+    let layer_cap = layer_db.len() as u64 + layer_need + filler_asset_bytes / 2;
+    assert!(layer_db.len() as u64 + layer_need <= layer_cap);
+    assert!(layer_db.len() as u64 + filler_asset_bytes + layer_need > layer_cap);
+    let mut tight_layer = BrushJobBudget::for_process().with_max_bytes(layer_cap);
+    let partial_layer = read_sut(&layer_db, "headroom-layer.sutg", Some(300.0), &mut tight_layer, &cancel).unwrap();
+    assert_eq!(partial_layer.manifest.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Filler"]);
+    assert!(matches!(partial_layer.manifest.brushes[0].tip, Some(SavedBrushTip::Image { .. })));
+    assert!(partial_layer.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 }));
+    assert!(!partial_layer.notes.contains(&BrushImportNote::SutPreviewTips));
+    assert!(!partial_layer.notes.contains(&BrushImportNote::SutMissingMaterials));
+
+    let wide_png = lossless_png([4200, 512], SourceChannels::Gray, SampleDepth::U8, &vec![96u8; 4200 * 512]).unwrap();
+    let png_need = 3 * 4200 * 512 + wide_png.len() as u64 + (1 << 20);
+    let png_db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![
+            vec![SqlValue::Text("Filler".into()), SqlValue::Int(1)],
+            vec![SqlValue::Text("WideTex".into()), SqlValue::Int(2)],
+        ]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, TextureImage BLOB)", vec![
+            vec![SqlValue::Int(1), SqlValue::Real(24.0), SqlValue::Int(1), SqlValue::Blob(key_blob("0:data:filler")), SqlValue::Null],
+            vec![SqlValue::Int(2), SqlValue::Real(24.0), SqlValue::Int(0), SqlValue::Null, SqlValue::Blob(key_blob("0:data:wide-tex"))],
+        ]),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![
+            vec![SqlValue::Text("0:data:filler".into()), SqlValue::Blob(filler_tip)],
+            vec![SqlValue::Text("0:data:wide-tex".into()), SqlValue::Blob(wide_png)],
+        ]),
+    ]);
+    let filler_used = png_db.len() as u64 + filler_asset_bytes;
+    let png_db_cap = png_db.len() as u64 + png_need + filler_asset_bytes / 2;
+    assert!(png_db.len() as u64 + png_need <= png_db_cap);
+    assert!(filler_used + png_need > png_db_cap);
+    let mut tight_png = BrushJobBudget::for_process().with_max_bytes(png_db_cap);
+    let partial_png = read_sut(&png_db, "headroom-png.sutg", Some(300.0), &mut tight_png, &cancel).unwrap();
+    assert_eq!(partial_png.manifest.brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Filler"]);
+    assert!(matches!(partial_png.manifest.brushes[0].tip, Some(SavedBrushTip::Image { .. })));
+    assert!(partial_png.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 }));
+    assert!(!partial_png.notes.contains(&BrushImportNote::SutMissingMaterials));
 }

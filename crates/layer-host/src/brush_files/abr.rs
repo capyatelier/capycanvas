@@ -1,6 +1,6 @@
 use super::values::{self, Values};
 use super::{
-    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set, finish_import,
+    Assets, BrushJobBudget, FALLING_CURVE, GrainLevels, LINEAR_CURVE, PictureNames, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set, finish_import,
     imported_brush, input_curves, largest_brush_size, lossless_png, named, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, flatten_aspect_rules,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -470,6 +470,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     }
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = Assets::new();
+    let mut picture_names = PictureNames::new();
     let (mut imported, mut recipes) = (ReadBrushes::default(), Vec::new());
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
@@ -505,7 +506,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
             };
             let mut brush = imported_brush(name, settings, tip);
-            let recipe = imported.convert(&mut brush, &assets, budget)?;
+            let recipe = imported.convert(&mut brush, &assets, &mut picture_names, budget)?;
             recipes.push(from_photoshop(recipe, told));
             manifest.brushes.push(brush);
         }
@@ -741,7 +742,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 curves.insert(BrushCurveKey::Setting(key), CurveChoice::Points(toward_second));
             }
             let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
-            let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+            let mut recipe = imported.convert(&mut brush, &assets, &mut picture_names, budget)?;
             flatten_aspect_rules(&mut recipe);
             if let Some(mix) = held_second_color_mix.filter(|&m| m > 0.0) {
                 recipe.main.settings.insert("second_color_mix", layer_core::recipe::table::Value::Number(f64::from(mix)));
@@ -772,7 +773,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                             SavedBrushTip::Round
                         };
                         let mut whole = PackBrush { texture: Some(SavedBrushTexture::Off), ..imported_brush(brush.name.clone(), second_settings(dual, second, sample), tip) };
-                        let mut whole = imported.convert(&mut whole, &assets, budget)?.main;
+                        let mut whole = imported.convert(&mut whole, &assets, &mut picture_names, budget)?.main;
                         whole.settings.remove("taper");
                         let mut second = beside(&recipe.main, whole, join).0;
                         if mode == "linearHeight" {
@@ -800,7 +801,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
             budget.charge_brushes(1)?;
             let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::Image { asset });
-            let recipe = imported.convert(&mut brush, &assets, budget)?;
+            let recipe = imported.convert(&mut brush, &assets, &mut picture_names, budget)?;
             recipes.push(from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } })));
             manifest.brushes.push(brush);
         }

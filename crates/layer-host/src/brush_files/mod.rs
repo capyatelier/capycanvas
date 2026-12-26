@@ -511,11 +511,18 @@ pub(super) fn store_texture_asset(
 }
 
 type Assets = BTreeMap<(BrushAssetKind, String), Vec<u8>>;
+type PictureNames = HashMap<(BrushAssetKind, String), String>;
 
 const IMPORTER_VERSION: &str = "1";
 
 impl ReadBrushes {
-    fn convert(&mut self, brush: &mut PackBrush, assets: &Assets, budget: &mut BrushJobBudget) -> Result<Recipe, BrushImportRefusal> {
+    fn convert(
+        &mut self,
+        brush: &mut PackBrush,
+        assets: &Assets,
+        picture_names: &mut PictureNames,
+        budget: &mut BrushJobBudget,
+    ) -> Result<Recipe, BrushImportRefusal> {
         if brush.texture.as_ref().is_some_and(|texture| *texture != SavedBrushTexture::Off) {
             for key in ["grain_brightness", "grain_contrast"] { brush.settings.entry(key.into()).or_insert(0.0); }
         }
@@ -526,9 +533,19 @@ impl ReadBrushes {
             let name = if let Some(name) = built_in_picture_name(&asset.0) { name.to_owned() } else {
                 let tip = tip_id_from_asset(&asset.0).map(|id| (BrushAssetKind::Tip, id));
                 let (kind, id) = tip.or_else(|| Some((BrushAssetKind::Texture, paper_id_from_asset(&asset.0)?))).ok_or(BrushImportRefusal::MissingAsset)?;
-                let png = assets.get(&(kind, id.into())).ok_or(BrushImportRefusal::MissingAsset)?;
-                budget.charge_bytes(png.len() as u64)?;
-                self.add_picture(png.clone())
+                let key = (kind, id.into());
+                if let Some(name) = picture_names.get(&key) {
+                    name.clone()
+                } else {
+                    let png = assets.get(&key).ok_or(BrushImportRefusal::MissingAsset)?;
+                    let name = sha256_hex(png);
+                    if !self.pictures.contains_key(&name) {
+                        budget.charge_bytes(png.len() as u64)?;
+                        self.pictures.insert(name.clone(), png.clone());
+                    }
+                    picture_names.insert(key, name.clone());
+                    name
+                }
             };
             names.insert(asset, name);
         }
@@ -580,5 +597,7 @@ fn finish_import(
         told.set = manifest.sets.iter().position(|set| brush.set == Some(PortableSetRef::Own(set.uid)));
         told.meta = BrushMeta { source_file: None, ..brush.meta.clone().unwrap_or_default() };
     }
+    let used = imported.pack.pictures();
+    imported.pictures.retain(|name, _| used.contains_key(name) && recipe::built_in_picture(name).is_none());
     Ok(ReadBrushArchive { manifest, assets, notes, imported })
 }

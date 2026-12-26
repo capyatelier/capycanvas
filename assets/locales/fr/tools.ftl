@@ -794,7 +794,6 @@ brush-library-import-note-sut-mm-ppi = Les tailles de pinceau en millimètres on
 brush-library-import-note-sut-preview-tips = Les pointes utilisent les images d'aperçu du fichier Clip Studio.
 brush-library-import-note-sut-watercolor-edges = Les bords aquarelle ne sont pas pris en charge et ont été désactivés.
 brush-library-import-note-sut-dual-brush = Les pinceaux doubles de Clip Studio sont importés avec leur pinceau principal uniquement.
-brush-library-import-note-sut-brush-limit = Seuls les { $limit } premiers pinceaux de ce fichier Clip Studio ont été importés.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Un pinceau était endommagé et a été ignoré.
    *[other] { $count } pinceaux étaient endommagés et ont été ignorés.
@@ -808,7 +807,6 @@ brush-library-import-note-procreate-damaged-images = Certaines images de pointe 
 brush-library-import-note-procreate-materials = Les réglages métalliques et de rugosité pour la peinture 3D ont été omis.
 brush-library-import-note-procreate-wet-mix = Certains réglages de mélange humide, comme Grade, sont approximatifs.
 brush-library-import-note-procreate-edges = Les bords humides et brûlés sont approximatifs pour les pinceaux qui mélangent la peinture.
-brush-library-import-note-procreate-brush-limit = Seuls les { $limit } premiers pinceaux de cet ensemble Procreate ont été importés.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Seul le premier pinceau tenait dans la mémoire disponible et a été importé.
    *[other] Seuls les { $count } premiers pinceaux tenaient dans la mémoire disponible et ont été importés.
