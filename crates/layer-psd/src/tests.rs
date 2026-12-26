@@ -675,14 +675,101 @@ fn builtin_icc_profiles_match_cleanly_while_cmyk_lab_and_custom_convert_or_refus
         PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)),
     ));
     cmyk_untagged.composite(PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)));
-    let err = import_psd_bytes(
-        &cmyk_untagged.to_bytes().unwrap(),
-        "cmyk.psd",
-        &PsdImportLimits::default(),
-        &AtomicBool::new(false),
-    )
-    .unwrap_err();
-    assert!(matches!(err, PsdImportError::UntaggedCmyk));
+    let out_untagged = default_import(&cmyk_untagged.to_bytes().unwrap());
+    assert_eq!(out_untagged.document.composition().color.space, RgbSpace::ProPhoto);
+    assert_eq!(out_untagged.document.composition().color.depth, SampleDepth::U16);
+    assert!(out_untagged.report.items.iter().any(|i| {
+        i.kind == ReportKind::AssumedColorConverted {
+            from: layer_color::DEFAULT_CMYK_PROFILE_NAME.into(),
+            to: RgbSpace::ProPhoto.name().into(),
+        }
+    }));
+    assert!(!out_untagged.report.items.iter().any(|i| matches!(i.kind, ReportKind::ColorConverted { .. })));
+
+    let mut cmyk_empty_icc = PsdBuilder::new(2, 2)
+        .color_mode(ColorMode::Cmyk)
+        .icc_profile(Vec::new());
+    cmyk_empty_icc.push_layer(LayerSpec::new(
+        "C",
+        0,
+        0,
+        2,
+        2,
+        PixelData::Cmyka8([0, 200, 200, 0, 255].repeat(4)),
+    ));
+    cmyk_empty_icc.composite(PixelData::Cmyka8([0, 200, 200, 0, 255].repeat(4)));
+    let out_empty = default_import(&cmyk_empty_icc.to_bytes().unwrap());
+    assert!(out_empty.report.items.iter().any(|i| {
+        i.kind == ReportKind::AssumedColorConverted {
+            from: layer_color::DEFAULT_CMYK_PROFILE_NAME.into(),
+            to: RgbSpace::ProPhoto.name().into(),
+        }
+    }));
+
+    let mut cmyk_psb = PsdBuilder::new(2, 2)
+        .version(Version::Psb)
+        .color_mode(ColorMode::Cmyk)
+        .depth(16);
+    cmyk_psb.push_layer(LayerSpec::new(
+        "C16",
+        0,
+        0,
+        2,
+        2,
+        PixelData::Cmyka16([0, 65535, 65535, 0, 65535].repeat(4)),
+    ));
+    cmyk_psb.composite(PixelData::Cmyka16([0, 65535, 65535, 0, 65535].repeat(4)));
+    let out_psb = default_import(&cmyk_psb.to_bytes().unwrap());
+    assert_eq!(out_psb.document.composition().color.space, RgbSpace::ProPhoto);
+    assert_eq!(out_psb.document.composition().color.depth, SampleDepth::U16);
+    assert!(out_psb.report.items.iter().any(|i| matches!(i.kind, ReportKind::AssumedColorConverted { .. })));
+
+    let mut cmyk_corrupt = PsdBuilder::new(2, 2)
+        .color_mode(ColorMode::Cmyk)
+        .icc_profile(b"not a valid icc".to_vec());
+    cmyk_corrupt.push_layer(LayerSpec::new("C", 0, 0, 2, 2, PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4))));
+    assert!(matches!(
+        import_psd_bytes(&cmyk_corrupt.to_bytes().unwrap(), "bad.psd", &PsdImportLimits::default(), &AtomicBool::new(false)),
+        Err(PsdImportError::UnsupportedColorProfile(_))
+    ));
+
+    let srgb_icc = layer_color::profile_bytes(&layer_core::color::ColorProfile::Builtin(RgbSpace::Srgb)).unwrap();
+    let mut cmyk_rgb_icc = PsdBuilder::new(2, 2)
+        .color_mode(ColorMode::Cmyk)
+        .icc_profile(srgb_icc);
+    cmyk_rgb_icc.push_layer(LayerSpec::new("C", 0, 0, 2, 2, PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4))));
+    assert!(matches!(
+        import_psd_bytes(&cmyk_rgb_icc.to_bytes().unwrap(), "wrong.psd", &PsdImportLimits::default(), &AtomicBool::new(false)),
+        Err(PsdImportError::UnsupportedColorProfile(_))
+    ));
+
+    for bad_depth in [1u16, 32] {
+        let header = Header::new(Version::Psd, 2, 2, 4, bad_depth, ColorMode::Cmyk);
+        assert!(matches!(
+            crate::color::PsdColorPlan::from_header_and_icc(&header, None),
+            Err(PsdImportError::UnsupportedDepth(d)) if d == bad_depth
+        ));
+    }
+
+    for (mode, channels, expect_close_match) in [
+        (ColorMode::Rgb, 3u16, false),
+        (ColorMode::Grayscale, 1, false),
+        (ColorMode::Cmyk, 4, true),
+        (ColorMode::Lab, 3, true),
+    ] {
+        let mut file = single_layer_file_with_blocks(2, 2, "Invert", vec![TaggedBlock::new(*b"nvrt", Vec::new())], false);
+        file.header.color_mode = mode;
+        file.header.channels = channels;
+        file.image_data = ImageData::encode(
+            Compression::Raw,
+            &vec![128u8; 4 * usize::from(channels)],
+            &file.header,
+        )
+        .unwrap();
+        let out = default_import(&file.to_bytes().unwrap());
+        let has_close_match = out.report.items.iter().any(|i| i.kind == ReportKind::CloseMatchInvert);
+        assert_eq!(has_close_match, expect_close_match, "mode={mode:?}");
+    }
 
     let mut cmyk_tagged = PsdBuilder::new(2, 2)
         .color_mode(ColorMode::Cmyk)

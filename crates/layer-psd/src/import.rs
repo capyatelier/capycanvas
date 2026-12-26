@@ -345,7 +345,7 @@ pub fn import_psd_bytes(
     let icc_owned = head_view
         .resources_limited(MAX_RESOURCE_RECORDS)
         .find_map(|res| match res {
-            Ok(r) if r.id == res_ids::ICC_PROFILE => Some(r.data),
+            Ok(r) if r.id == res_ids::ICC_PROFILE && !r.data.is_empty() => Some(r.data),
             _ => None,
         });
     let color_plan = PsdColorPlan::from_header_and_icc(&header, icc_owned)?;
@@ -894,7 +894,7 @@ pub fn import_psd_flattened_image(
                     budget_bytes: head_budget,
                 });
             }
-            if resource.id == res_ids::ICC_PROFILE && icc.is_none() {
+            if resource.id == res_ids::ICC_PROFILE && !resource.data.is_empty() && icc.is_none() {
                 icc = Some(resource.data);
             }
         }
@@ -1488,11 +1488,19 @@ fn import_parsed_file_with_clip_extras(
         has_saved_composite: false,
     };
 
-    if let Some((from, to)) = &color_plan.conversion_report {
-        report.push_document(ReportKind::ColorConverted {
-            from: from.clone(),
-            to: to.clone(),
-        });
+    if let Some(conversion) = &color_plan.conversion_report {
+        let kind = if conversion.assumed {
+            ReportKind::AssumedColorConverted {
+                from: conversion.from.clone(),
+                to: conversion.to.clone(),
+            }
+        } else {
+            ReportKind::ColorConverted {
+                from: conversion.from.clone(),
+                to: conversion.to.clone(),
+            }
+        };
+        report.push_document(kind);
     }
     if let Some(profile) = &color_plan.hdr_lut_profile_approximated {
         report.push_document(ReportKind::HdrLutProfileApproximated {

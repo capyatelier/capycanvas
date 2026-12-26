@@ -13183,8 +13183,10 @@ mod tests {
         std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
     }
 
-    fn write_test_untagged_cmyk_psd(path: &std::path::Path) {
-        let mut builder = psd_format::PsdBuilder::new(8, 8).color_mode(psd_format::ColorMode::Cmyk);
+    fn write_test_corrupt_profile_cmyk_psd(path: &std::path::Path) {
+        let mut builder = psd_format::PsdBuilder::new(8, 8)
+            .color_mode(psd_format::ColorMode::Cmyk)
+            .icc_profile(b"not a valid icc profile".to_vec());
         builder.push_layer(psd_format::LayerSpec::new(
             "CMYK Layer",
             0,
@@ -14657,7 +14659,7 @@ mod tests {
         let changed_psd = src.join("Changed.psd");
         let clean_psb = src.join("Clean.psb");
         let damaged_psd = src.join("Damaged.psd");
-        let cmyk_psd = src.join("UntaggedCmyk.psd");
+        let cmyk_psd = src.join("BadProfileCmyk.psd");
         let notes_txt = src.join("notes.txt");
         let ds_store = src.join(".DS_Store");
         let thumbs_db = src.join("Thumbs.db");
@@ -14666,7 +14668,7 @@ mod tests {
         write_test_psd_with_changes(&changed_psd);
         write_test_clean_psb(&clean_psb);
         std::fs::write(&damaged_psd, b"8BPS\x00\x01corrupted-psd-payload").unwrap();
-        write_test_untagged_cmyk_psd(&cmyk_psd);
+        write_test_corrupt_profile_cmyk_psd(&cmyk_psd);
         std::fs::write(&notes_txt, b"plain text").unwrap();
         std::fs::write(&ds_store, b"finder").unwrap();
         std::fs::write(&thumbs_db, b"windows").unwrap();
@@ -14747,7 +14749,7 @@ mod tests {
             .expect("Could not import group");
         assert_eq!(failed.count, 2);
         assert!(failed.items.iter().any(|i| i.label == "Damaged.psd" && i.detail == "The file is damaged"));
-        assert!(failed.items.iter().any(|i| i.label == "UntaggedCmyk.psd" && i.detail == "CMYK file without a color profile"));
+        assert!(failed.items.iter().any(|i| i.label == "BadProfileCmyk.psd" && i.detail == "Unsupported color profile"));
         let unsupported = summary_view
             .groups
             .iter()

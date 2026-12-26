@@ -1381,7 +1381,7 @@ fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
             },
             GalleryImportFileOutcome::Failed {
                 file_name: "cmyk.psd".into(),
-                reason: "CMYK file without a color profile".into(),
+                reason: "Unsupported color profile".into(),
             },
             GalleryImportFileOutcome::Failed {
                 file_name: "old.psd".into(),
@@ -1424,7 +1424,7 @@ fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
     assert!(failed.expanded);
     assert_eq!(failed.count, 3);
     assert!(failed.items.iter().all(|i| i.target.is_none() && !i.open_report));
-    assert_eq!(failed.items[0].detail, "CMYK file without a color profile");
+    assert_eq!(failed.items[0].detail, "Unsupported color profile");
     assert_eq!(failed.items[1].detail, "The file is damaged");
     assert!(!failed.items[2].detail.is_empty());
 

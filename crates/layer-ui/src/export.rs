@@ -144,6 +144,13 @@ impl ExportProfile {
             name: space.name().into(),
         }
     }
+    pub fn default_cmyk() -> Self {
+        Self {
+            profile: layer_color::default_cmyk_profile(),
+            channels: ProfileChannels::Cmyk,
+            name: layer_color::DEFAULT_CMYK_PROFILE_NAME.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,7 +803,9 @@ impl ExportForm {
             let occurrence = scene.occurrence(handle).expect("admitted occurrence");
             if let Some(source) = scene.paint_source(handle).and_then(|paint| paint.base.as_ref().map(|base| base.image.storage())) {
                 let profile = &source.interpretation.profile;
-                if profiles.iter().any(|p| p.profile == *profile) {
+                if layer_color::is_default_cmyk_profile(profile)
+                    || profiles.iter().any(|p| p.profile == *profile)
+                {
                     continue;
                 }
                 let channels = match source.interpretation.channels {
@@ -1332,6 +1341,23 @@ mod tests {
         let recipe=ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Exr)).recipe;
         assert_eq!(recipe.profile,ExportProfile::builtin(RgbSpace::Srgb));
         recipe.validate_for_document(&document).unwrap();
+    }
+    #[test]
+    fn untagged_cmyk_photo_does_not_expose_bundled_default_profile_for_export() {
+        let interpretation = SourceInterpretation {
+            channels: SourceChannels::Cmyk,
+            depth: SampleDepth::U8,
+            profile: layer_color::default_cmyk_profile(),
+            profile_assumed: true,
+        };
+        let mut builder = layer_core::color::source::SourceBuilder::new([2, 2], interpretation, 1024 * 1024).unwrap();
+        builder.push_row(&[0, 128, 255, 0, 50, 0, 0, 100]).unwrap();
+        builder.push_row(&[0, 128, 255, 0, 50, 0, 0, 100]).unwrap();
+        let source = builder.finish().unwrap();
+        let document = layer_color::photo_project(source, Default::default(), "CMYK Photo".into(), SampleDepth::U8).unwrap();
+        let form = ExportForm::new_canonical(&document);
+        assert!(form.profiles.iter().all(|p| !layer_color::is_default_cmyk_profile(&p.profile)));
+        assert_eq!(form.profiles.len(), RgbSpace::ALL.len());
     }
     #[test]
     fn validate_for_color_rejects_mismatched_profile_channels_and_sdr_documents_for_hdr() {

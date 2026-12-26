@@ -157,6 +157,19 @@ grants, and their use does not imply endorsement.
   Flatpak project. The logo file states CC BY-SA 4.0 (the press page says CC BY
   3.0), so this badge is shared under CC BY-SA 4.0.
 
+## Compact ICC Profiles — CC0 1.0 Universal
+
+`assets/profiles/CGATS001Compat-v2-micro.icc` is an unmodified default input-only
+CMYK ICC profile from `saucecontrol/Compact-ICC-Profiles`
+(<https://github.com/saucecontrol/Compact-ICC-Profiles>). Its full CC0 1.0
+Universal public-domain dedication sits beside it at
+`assets/profiles/CC0-1.0.txt`.
+
+| File | SHA-256 |
+| --- | --- |
+| `assets/profiles/CGATS001Compat-v2-micro.icc` | `73e1ba37d2bad5bab2a964f40a9eed96209666efc067c3322626214bbef234a0` |
+| `assets/profiles/CC0-1.0.txt` | `469d87b5fa48f8aaf69e25f4fcac3a309c97dbb7d561b917638abdb640e004d9` |
+
 ## Starter paintings
 
 `assets/starter-drawings/` holds three public domain paintings the app adds to an

@@ -18,8 +18,6 @@ pub enum PsdImportError {
     UnsupportedDepth(u16),
     #[error("Unsupported color mode: {0}")]
     UnsupportedColorMode(String),
-    #[error("CMYK documents without an embedded color profile cannot be imported")]
-    UntaggedCmyk,
     #[error("Unsupported or invalid color profile: {0}")]
     UnsupportedColorProfile(String),
     #[error("Document exceeds the available memory budget ({estimated_bytes} bytes estimated, {budget_bytes} bytes available)")]

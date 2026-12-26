@@ -63,8 +63,14 @@ impl ImportPrompt {
         let current = &source.interpretation.profile;
         let assumed = match current {
             ColorProfile::Builtin(space) => ExportProfile::builtin(*space),
-            profile => ExportProfile { profile: profile.clone(), channels: profile_channels(source.interpretation.channels),
-                name: crate::profile_library::profile_description_name(None, localizer) },
+            profile => ExportProfile {
+                profile: profile.clone(),
+                channels: profile_channels(source.interpretation.channels),
+                name: crate::profile_library::profile_description_name(
+                    layer_color::profile_description_optional(profile).ok().flatten(),
+                    localizer,
+                ),
+            },
         };
         let mut choices = vec![assumed];
         for profile in ProfilePickerPurpose::Source(source.interpretation.channels).standard() {
@@ -160,5 +166,27 @@ mod tests {
         assert_eq!(prompt.take_decision(), Some(ImportDecision::Interpret(ColorProfile::Builtin(layer_core::color::RgbSpace::DisplayP3))));
         assert_eq!(prompt.take_decision(), None);
         assert!(prompt.act(ImportPromptAction::Package { action: PackageAction::Close }).is_err());
+    }
+
+    #[test]
+    fn cmyk_interpretation_offers_bundled_default_profile_first() {
+        let localizer = Localizer::shared(crate::UiLanguage::English);
+        let interpretation = SourceInterpretation {
+            channels: SourceChannels::Cmyk,
+            depth: SampleDepth::U8,
+            profile: layer_color::default_cmyk_profile(),
+            profile_assumed: true,
+        };
+        let mut source = layer_core::color::source::SourceBuilder::new([1, 1], interpretation, 1024 * 1024).unwrap();
+        source.push_row(&[0, 128, 255, 0]).unwrap();
+        let mut prompt = ImportPrompt::interpret(8, &source.finish().unwrap(), &localizer);
+        let ImportPromptView::Interpret { choices, selected, purpose, .. } = prompt.view(&localizer) else {
+            panic!("interpret prompt")
+        };
+        assert_eq!(selected, 0);
+        assert_eq!(choices, vec![layer_color::DEFAULT_CMYK_PROFILE_NAME.to_string()]);
+        assert!(matches!(purpose, ProfilePickerPurpose::Source(SourceChannels::Cmyk)));
+        prompt.act(ImportPromptAction::Use).unwrap();
+        assert_eq!(prompt.take_decision(), Some(ImportDecision::Interpret(layer_color::default_cmyk_profile())));
     }
 }

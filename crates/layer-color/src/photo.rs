@@ -440,13 +440,13 @@ fn interpretation(
     depth: SampleDepth,
     embedded: Option<Vec<u8>>,
 ) -> Result<SourceInterpretation, String> {
+    let embedded = embedded.filter(|p| !p.is_empty());
     let profile_assumed = embedded.is_none();
-    if channels == SourceChannels::Cmyk && profile_assumed {
-        return Err("This CMYK image needs an explicit source ICC profile".into());
-    }
-    let profile = embedded
-        .map(|p| ColorProfile::Icc(p.into()))
-        .unwrap_or_default();
+    let profile = match embedded {
+        Some(bytes) => ColorProfile::Icc(bytes.into()),
+        None if channels == SourceChannels::Cmyk => crate::default_cmyk_profile(),
+        None => ColorProfile::default(),
+    };
     check_channels(channels, &profile)?;
     Ok(SourceInterpretation {
         channels,

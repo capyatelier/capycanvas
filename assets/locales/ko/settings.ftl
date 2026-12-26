@@ -88,9 +88,9 @@ settings-editing-precision = 편집 정밀도
 settings-retain-original-samples-and-embedded-profiles = 원본 픽셀 값과 내장된 프로파일을 유지합니다.
 settings-source-depth = 원본 심도
 settings-16-bit = 16비트
-settings-untagged-rgb-and-grayscale = 프로파일 없는 RGB 및 회색조
+settings-untagged-photos = 프로파일 없는 사진
 settings-tagged-photos-keep-their-profiles-without-a-prompt = 프로파일이 있는 사진은 묻지 않고 해당 프로파일을 유지합니다.
-settings-assume-srgb = sRGB로 간주
+settings-assume-default-profile = 기본 프로파일로 간주
 settings-ask = 묻기
 
 settings-enable-stroke-prediction-to-change-this-setting = 이 설정을 바꾸려면 획 예측을 켜세요.

@@ -96,10 +96,15 @@ or merges it. Direct raster paste follows the destination format; disclose a
 material range/depth reduction and offer to retain an object layer or raise depth.
 
 Valid tagged images need no mismatch dialog by default. For an ordinary untagged
-SDR RGB image, assume sRGB and record **Profile assumed: sRGB** in image details;
-a quiet Review notice can explain it once. Ambiguous CMYK, corrupt profiles and
-unidentified HDR need a specific interpretation choice or error. File import,
-image paste and supported drag/drop follow the same policy.
+SDR RGB or grayscale image, assume sRGB and record **Profile assumed: sRGB** in
+image details; for an untagged 8- or 16-bit CMYK image, assume the bundled
+**US Web Coated CMYK** profile, open it straight away, and record the assumption
+in image details and the import report. When the untagged-photo setting is set
+to **Ask**, opening an untagged photo prompts for its profile with the assumed
+default offered first. The bundled CMYK profile converts only from CMYK and
+never appears as an export or proof profile. Corrupt profiles, mismatched
+channel profiles, unsupported bit depths and unidentified HDR stay refused.
+File import, image paste and supported drag/drop follow the same policy.
 
 **3. Correct a photograph and revisit the edits — essential**
 

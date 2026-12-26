@@ -62,7 +62,7 @@ pub fn parse_adjustment_or_fill(
         b"phfl" => parse_photo_filter(rec, canvas_size, color_plan),
         b"mixr" => parse_channel_mixer(rec, canvas_size, color_plan.source_mode),
         b"clrL" => parse_color_lookup(rec, canvas_size, color_plan.document_color.space),
-        b"nvrt" => parse_invert(canvas_size),
+        b"nvrt" => parse_invert(canvas_size, color_plan.source_mode),
         b"post" => parse_posterize(rec, canvas_size),
         b"thrs" => parse_threshold(rec, canvas_size),
         b"grdm" => parse_gradient_map(rec, canvas_size, color_plan),
@@ -1388,13 +1388,18 @@ fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(&body[..end])
 }
 
-fn parse_invert(canvas_size: [u32; 2]) -> AdjustmentParseResult {
+fn parse_invert(canvas_size: [u32; 2], source_mode: ColorMode) -> AdjustmentParseResult {
     let Some(fx) = new_effect("invert") else {
         return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
             key: "nvrt".into(),
         });
     };
-    finish_effect(fx, canvas_size, Vec::new(), b"nvrt")
+    let notes = if matches!(source_mode, ColorMode::Cmyk | ColorMode::Lab) {
+        vec![ReportKind::CloseMatchInvert]
+    } else {
+        Vec::new()
+    };
+    finish_effect(fx, canvas_size, notes, b"nvrt")
 }
 
 fn parse_posterize(rec: &LayerRecord, canvas_size: [u32; 2]) -> AdjustmentParseResult {

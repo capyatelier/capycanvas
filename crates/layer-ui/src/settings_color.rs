@@ -55,9 +55,9 @@ impl Settings {
                     ),
                     choice(
                         MissingProfile,
-                        &localizer.text(MessageId::SETTINGS_UNTAGGED_RGB_AND_GRAYSCALE),
+                        &localizer.text(MessageId::SETTINGS_UNTAGGED_PHOTOS),
                         &localizer.text(MessageId::SETTINGS_TAGGED_PHOTOS_KEEP_THEIR_PROFILES_WITHOUT_A_PROMPT),
-                        &[&localizer.text(MessageId::SETTINGS_ASSUME_SRGB), &localizer.text(MessageId::SETTINGS_ASK)],
+                        &[&localizer.text(MessageId::SETTINGS_ASSUME_DEFAULT_PROFILE), &localizer.text(MessageId::SETTINGS_ASK)],
                         u32::from(self.photo_open.missing_profile == MissingProfilePolicy::Ask),
                     ),
                 ],

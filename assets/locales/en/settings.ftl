@@ -88,9 +88,9 @@ settings-editing-precision = Editing precision
 settings-retain-original-samples-and-embedded-profiles = Retain original samples and embedded profiles.
 settings-source-depth = Source depth
 settings-16-bit = 16-bit
-settings-untagged-rgb-and-grayscale = Untagged RGB and grayscale
+settings-untagged-photos = Untagged photos
 settings-tagged-photos-keep-their-profiles-without-a-prompt = Tagged photos keep their profiles without a prompt.
-settings-assume-srgb = Assume sRGB
+settings-assume-default-profile = Assume default profile
 settings-ask = Ask
 
 settings-enable-stroke-prediction-to-change-this-setting = Enable stroke prediction to change this setting.

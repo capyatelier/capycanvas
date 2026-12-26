@@ -13,6 +13,7 @@ pub fn profile_description(profile: &ColorProfile) -> Result<String, String> {
 }
 pub fn profile_description_optional(profile: &ColorProfile) -> Result<Option<String>, String> {
     if let ColorProfile::Builtin(space) = profile { return Ok(Some(space.name().into())); }
+    if is_default_cmyk_profile(profile) { return Ok(Some(DEFAULT_CMYK_PROFILE_NAME.into())); }
     let opened = open(profile)?;
     let Some(label) = label(&opened) else { return Ok(None); };
     let label = label.chars().filter(|c| !c.is_control()).take(256).collect::<String>().trim().to_owned();
@@ -157,5 +158,34 @@ mod tests {
         }
         let srgb_primaries_gamma_22 = matrix_profile(RgbSpace::AdobeRgb.white(), RgbSpace::Srgb.primaries(), Some(1. / 2.2), false).unwrap();
         assert_eq!(suggested_working_space(&srgb_primaries_gamma_22, ConversionOptions::default()).unwrap(), Some(RgbSpace::Srgb));
+    }
+    #[test]
+    fn default_cmyk_profile_decodes_with_painter_name_and_refuses_output_or_proof() {
+        let profile = default_cmyk_profile();
+        assert_eq!(profile_description(&profile).unwrap(), DEFAULT_CMYK_PROFILE_NAME);
+        assert_eq!(profile_description_optional(&profile).unwrap().as_deref(), Some(DEFAULT_CMYK_PROFILE_NAME));
+        assert_ne!(profile_description(&profile).unwrap(), "uCMY");
+        assert_eq!(profile_channels(&profile).unwrap(), ProfileChannels::Cmyk);
+
+        let copied = ColorProfile::Icc(profiles::DEFAULT_CMYK_ICC.to_vec().into());
+        assert!(is_default_cmyk_profile(&copied));
+        assert_eq!(profile_description(&copied).unwrap(), DEFAULT_CMYK_PROFILE_NAME);
+
+        let source = SourceInterpretation {
+            channels: SourceChannels::Cmyk,
+            depth: SampleDepth::U8,
+            profile: copied.clone(),
+            profile_assumed: true,
+        };
+        let decoder = WorkingDecoder::new(&source, RgbSpace::ProPhoto, ConversionOptions::default()).unwrap();
+        let mut out = [[0f32; 4]; 3];
+        decoder.decode_pixels(&[0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255], &mut out).unwrap();
+        assert!(out[0][0] > 0.9 && out[0][1] > 0.9 && out[0][2] > 0.9);
+        assert!(out[1][2] > out[1][0] && out[1][1] > out[1][0]);
+        assert!(out[2][0] < 0.05 && out[2][1] < 0.05 && out[2][2] < 0.05);
+
+        assert!(WorkingEncoder::new(RgbSpace::ProPhoto, &source, layer_core::color::OutputEncoding::default()).is_err());
+        let recipe = layer_core::color::ProofRecipe::new(DEFAULT_CMYK_PROFILE_NAME.into(), copied);
+        assert!(ProofTransform::new(RgbSpace::ProPhoto, &recipe).is_err());
     }
 }

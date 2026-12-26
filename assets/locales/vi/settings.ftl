@@ -88,9 +88,9 @@ settings-editing-precision = Độ chính xác khi chỉnh sửa
 settings-retain-original-samples-and-embedded-profiles = Giữ lại các mẫu gốc và hồ sơ màu nhúng.
 settings-source-depth = Độ sâu nguồn
 settings-16-bit = 16 bit
-settings-untagged-rgb-and-grayscale = RGB và thang xám không có hồ sơ màu
+settings-untagged-photos = Ảnh không có hồ sơ màu
 settings-tagged-photos-keep-their-profiles-without-a-prompt = Ảnh có hồ sơ màu giữ nguyên hồ sơ mà không cần hỏi.
-settings-assume-srgb = Coi là sRGB
+settings-assume-default-profile = Coi là hồ sơ mặc định
 settings-ask = Hỏi
 
 settings-enable-stroke-prediction-to-change-this-setting = Bật dự đoán nét vẽ để thay đổi thiết lập này.

@@ -22,7 +22,10 @@ mod output;
 mod working;
 pub use description::{profile_description, profile_description_optional, suggested_working_space};
 pub use output::{OutputStatistics, WorkingEncoder};
-pub use profiles::{gray_profile, profile_bytes, profile_channels, profile_declared_channels};
+pub use profiles::{
+    DEFAULT_CMYK_PROFILE_NAME, default_cmyk_profile, gray_profile, is_default_cmyk_profile,
+    profile_bytes, profile_channels, profile_declared_channels,
+};
 pub use working::WorkingDecoder;
 mod proof;
 pub use proof::{ProofLut, ProofLutError, ProofTransform};

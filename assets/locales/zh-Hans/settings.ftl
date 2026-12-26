@@ -88,9 +88,9 @@ settings-editing-precision = 编辑精度
 settings-retain-original-samples-and-embedded-profiles = 保留原始像素值和嵌入的颜色配置文件。
 settings-source-depth = 源位深度
 settings-16-bit = 16 位
-settings-untagged-rgb-and-grayscale = 无色彩标记的 RGB 和灰度图像
+settings-untagged-photos = 无色彩标记的照片
 settings-tagged-photos-keep-their-profiles-without-a-prompt = 有色彩标记的照片保留其配置文件，不再询问。
-settings-assume-srgb = 视为 sRGB
+settings-assume-default-profile = 视为默认配置文件
 settings-ask = 询问
 
 settings-enable-stroke-prediction-to-change-this-setting = 启用笔迹预测后才能更改此设置。

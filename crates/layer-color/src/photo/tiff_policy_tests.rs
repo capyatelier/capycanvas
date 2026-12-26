@@ -1196,3 +1196,54 @@ fn tiff_extra_samples_and_premultiplied_alpha_follow_spec() {
     let enough = DecodeLimits { codec_bytes: 60_000, ..limits };
     assert_eq!(read_photo(Cursor::new(&wide), enough).unwrap().interpretation.channels, SourceChannels::Rgb);
 }
+
+#[test]
+fn untagged_and_empty_icc_cmyk_tiff_open_with_default_profile_while_invalid_stay_refused() {
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30));
+    let u8_samples = [0u8, 200, 200, 0, 100, 0, 0, 50];
+    let u16_samples: Vec<u8> = [0u16, 50000, 50000, 0, 25000, 0, 0, 12000]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    for (bits, raw, expected_depth) in [
+        (8u16, u8_samples.as_slice(), SampleDepth::U8),
+        (16u16, u16_samples.as_slice(), SampleDepth::U16),
+    ] {
+        for icc in [None, Some([].as_slice())] {
+            let bytes = build_extra_samples_tiff(false, false, 2, 1, bits, 5, 4, None, false, false, icc, raw);
+            let source = read_photo(Cursor::new(&bytes), limits).unwrap();
+            assert_eq!(source.interpretation.channels, SourceChannels::Cmyk);
+            assert_eq!(source.interpretation.depth, expected_depth);
+            assert_eq!(source.interpretation.profile, crate::default_cmyk_profile());
+            assert!(source.interpretation.profile_assumed);
+            assert_eq!(
+                crate::profile_description(&source.interpretation.profile).unwrap(),
+                crate::DEFAULT_CMYK_PROFILE_NAME
+            );
+            let doc = crate::photo_project(source, Default::default(), "Print".into(), expected_depth).unwrap();
+            assert_eq!(doc.composition().color.space, RgbSpace::ProPhoto);
+            let inspected = crate::DocumentInfo::capture(&doc).inspect().unwrap();
+            assert_eq!(inspected.sources.len(), 1);
+            assert_eq!(
+                inspected.sources[0].profile_description.as_deref(),
+                Some(crate::DEFAULT_CMYK_PROFILE_NAME)
+            );
+            assert!(inspected.sources[0].profile_assumed);
+            assert!(!inspected.sources[0].embedded);
+        }
+    }
+
+    let corrupt = build_extra_samples_tiff(false, false, 2, 1, 8, 5, 4, None, false, false, Some(b"not an icc"), &u8_samples);
+    assert!(read_photo(Cursor::new(&corrupt), limits).is_err());
+
+    let srgb_icc = crate::profile_bytes(&ColorProfile::Builtin(RgbSpace::Srgb)).unwrap();
+    let wrong_space = build_extra_samples_tiff(false, false, 2, 1, 8, 5, 4, None, false, false, Some(&srgb_icc), &u8_samples);
+    assert!(read_photo(Cursor::new(&wrong_space), limits).is_err());
+
+    let cmyk_1bit = build_extra_samples_tiff(false, false, 2, 1, 1, 5, 4, None, false, false, None, &[0xff]);
+    assert!(read_photo(Cursor::new(&cmyk_1bit), limits).is_err());
+
+    let cmyk_32bit = build_extra_samples_tiff(false, false, 2, 1, 32, 5, 4, None, false, false, None, &[0u8; 32]);
+    assert!(read_photo(Cursor::new(&cmyk_32bit), limits).is_err());
+}

@@ -88,9 +88,9 @@ settings-editing-precision = 編輯精度
 settings-retain-original-samples-and-embedded-profiles = 保留原始像素值與嵌入的色彩描述檔。
 settings-source-depth = 來源位元深度
 settings-16-bit = 16 位元
-settings-untagged-rgb-and-grayscale = 未標記色彩的 RGB 與灰階影像
+settings-untagged-photos = 未標記色彩的照片
 settings-tagged-photos-keep-their-profiles-without-a-prompt = 已標記色彩的照片保留其描述檔，不再詢問。
-settings-assume-srgb = 視為 sRGB
+settings-assume-default-profile = 視為預設描述檔
 settings-ask = 詢問
 
 settings-enable-stroke-prediction-to-change-this-setting = 啟用筆跡預測後才能變更此設定。

@@ -467,3 +467,40 @@ fn jpeg_whose_true_working_set_exceeds_the_headroom_is_refused_before_decoding()
     .unwrap_err();
     assert!(error.contains("codec memory budget"), "{error}");
 }
+
+#[test]
+fn untagged_and_empty_icc_cmyk_jpeg_open_with_default_profile_while_invalid_stay_refused() {
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30));
+    let inverted_ink = [255u8 - 20, 255 - 180, 255 - 160, 255 - 10].repeat(16);
+    let untagged = libjpeg_turbo_rs::Encoder::new(&inverted_ink, 4, 4, libjpeg_turbo_rs::PixelFormat::Cmyk)
+        .quality(100)
+        .encode()
+        .unwrap();
+
+    let with_icc = |payload: &[u8]| {
+        let mut marker = Vec::new();
+        marker.extend_from_slice(&[0xff, 0xe2]);
+        let seg_len = (2 + 12 + 2 + payload.len()) as u16;
+        marker.extend_from_slice(&seg_len.to_be_bytes());
+        marker.extend_from_slice(b"ICC_PROFILE\0");
+        marker.extend_from_slice(&[1, 1]);
+        marker.extend_from_slice(payload);
+        [&untagged[..2], &marker, &untagged[2..]].concat()
+    };
+
+    for bytes in [untagged.clone(), with_icc(&[])] {
+        let source = read_photo(Cursor::new(&bytes), limits).unwrap();
+        assert_eq!(source.interpretation.channels, SourceChannels::Cmyk);
+        assert_eq!(source.interpretation.depth, SampleDepth::U8);
+        assert_eq!(source.interpretation.profile, crate::default_cmyk_profile());
+        assert!(source.interpretation.profile_assumed);
+        let first = &rows(&source)[0][..4];
+        for (actual, expected) in first.iter().zip([20u8, 180, 160, 10]) {
+            assert!(actual.abs_diff(expected) <= 4, "{first:?}");
+        }
+    }
+
+    assert!(read_photo(Cursor::new(with_icc(b"not an icc")), limits).is_err());
+    let srgb_icc = crate::profile_bytes(&ColorProfile::Builtin(RgbSpace::Srgb)).unwrap();
+    assert!(read_photo(Cursor::new(with_icc(&srgb_icc)), limits).is_err());
+}

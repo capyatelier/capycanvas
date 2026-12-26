@@ -264,11 +264,14 @@ fn import_layered_tiff_read_at(
     } else {
         Vec::new()
     };
-    if !resources.iter().any(|r| r.id == res_ids::ICC_PROFILE)
+    if !resources.iter().any(|r| r.id == res_ids::ICC_PROFILE && !r.data.is_empty())
         && let Some((icc_off, icc_len)) = icc_span
     {
         let icc_bytes = read_span_cancellable(source, icc_off, icc_len, cancelled)?;
-        resources.push(ImageResource::new(res_ids::ICC_PROFILE, icc_bytes));
+        if !icc_bytes.is_empty() {
+            resources.retain(|r| r.id != res_ids::ICC_PROFILE);
+            resources.push(ImageResource::new(res_ids::ICC_PROFILE, icc_bytes));
+        }
     }
     if !resources.iter().any(|r| r.id == res_ids::RESOLUTION_INFO)
         && let Some(res) = tags.resolution
@@ -280,7 +283,7 @@ fn import_layered_tiff_read_at(
     let header = Header::new(isd.version, tags.width, tags.height, cc, depth, color_mode);
     let icc = resources
         .iter()
-        .find(|r| r.id == res_ids::ICC_PROFILE)
+        .find(|r| r.id == res_ids::ICC_PROFILE && !r.data.is_empty())
         .map(|r| r.data.as_slice());
     let color_plan = PsdColorPlan::from_header_and_icc(&header, icc)?;
     if color_plan.flattened_mode_label.is_some() {
@@ -747,13 +750,30 @@ mod tests {
         cmyk.push_layer(LayerSpec::new("Print", 0, 0, 4, 4, PixelData::Cmyka8([0, 255, 255, 0, 255].repeat(16))));
         let cmyk_psd = cmyk.to_bytes().unwrap();
         let tiff_cmyk_untagged = tiff_from_psd(&cmyk_psd, true, None, None);
+        let out_cmyk_untagged = import_psd_bytes(&tiff_cmyk_untagged, "cmyk.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert_eq!(out_cmyk_untagged.document.scene().order().len(), 1);
+        assert_eq!(out_cmyk_untagged.document.composition().color.space, layer_core::color::RgbSpace::ProPhoto);
+        assert!(out_cmyk_untagged.report.items.iter().any(|i| {
+            i.kind == crate::report::ReportKind::AssumedColorConverted {
+                from: layer_color::DEFAULT_CMYK_PROFILE_NAME.into(),
+                to: layer_core::color::RgbSpace::ProPhoto.name().into(),
+            }
+        }));
+
+        let tiff_cmyk_empty_icc = tiff_from_psd(&cmyk_psd, true, None, Some(Vec::new()));
+        let out_cmyk_empty = import_psd_bytes(&tiff_cmyk_empty_icc, "cmyk-empty.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(out_cmyk_empty.report.items.iter().any(|i| matches!(i.kind, crate::report::ReportKind::AssumedColorConverted { .. })));
+
+        let tiff_cmyk_corrupt_icc = tiff_from_psd(&cmyk_psd, true, None, Some(b"bad icc".to_vec()));
         assert!(matches!(
-            import_psd_bytes(&tiff_cmyk_untagged, "cmyk.tif", &PsdImportLimits::default(), &cancel),
-            Err(PsdImportError::UntaggedCmyk)
+            import_psd_bytes(&tiff_cmyk_corrupt_icc, "cmyk-bad.tif", &PsdImportLimits::default(), &cancel),
+            Err(PsdImportError::UnsupportedColorProfile(_))
         ));
+
         let tiff_cmyk_tagged = tiff_from_psd(&cmyk_psd, true, None, Some(crate::tests::synthetic_cmyk_icc()));
         let out_cmyk = import_psd_bytes(&tiff_cmyk_tagged, "cmyk-icc.tif", &PsdImportLimits::default(), &cancel).unwrap();
         assert_eq!(out_cmyk.document.scene().order().len(), 1);
+        assert!(out_cmyk.report.items.iter().any(|i| matches!(i.kind, crate::report::ReportKind::ColorConverted { .. })));
     }
 
     #[test]

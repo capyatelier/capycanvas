@@ -99,4 +99,22 @@ mod tests {
         assert_eq!(described[position("Blending")].1, "Perceptual Blending");
         assert_eq!(position("Blending"), position("Bit depth") + 1);
     }
+    #[test]
+    fn properties_show_assumed_default_cmyk_profile_without_claiming_embedded_icc() {
+        let context = Localizer::shared(crate::UiLanguage::English);
+        let interpretation = layer_core::color::source::SourceInterpretation {
+            channels: SourceChannels::Cmyk,
+            depth: SampleDepth::U8,
+            profile: layer_color::default_cmyk_profile(),
+            profile_assumed: true,
+        };
+        let mut builder = layer_core::color::source::SourceBuilder::new([2, 2], interpretation, 1024 * 1024).unwrap();
+        builder.push_row(&[0, 128, 255, 0, 0, 128, 255, 0]).unwrap();
+        builder.push_row(&[0, 128, 255, 0, 0, 128, 255, 0]).unwrap();
+        let document = layer_color::photo_project(builder.finish().unwrap(), Default::default(), "CMYK".into(), SampleDepth::U8).unwrap();
+        let view = document_properties(&layer_color::DocumentInfo::capture(&document).inspect().unwrap(), &context);
+        assert!(view.sources[0].1.contains("Profile assumed: US Web Coated CMYK"), "{}", view.sources[0].1);
+        assert!(view.sources[0].1.contains("Original samples and color interpretation retained."), "{}", view.sources[0].1);
+        assert!(!view.sources[0].1.contains("uCMY"));
+    }
 }

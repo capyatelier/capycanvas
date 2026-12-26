@@ -18,7 +18,6 @@ pub const IMPORT_REPORT_DIALOG_SIZE: [f32; 2] = [464.0, 520.0];
 pub const PSD_ERROR_PLACE_NO_IMAGE: &str = "capy:psd:place-no-image";
 pub const PSD_ERROR_TOO_LARGE: &str = "capy:psd:too-large";
 pub const PSD_ERROR_DAMAGED: &str = "capy:psd:damaged";
-pub const PSD_ERROR_CMYK_UNTAGGED: &str = "capy:psd:cmyk-untagged";
 pub const PSD_ERROR_UNSUPPORTED_COLOR_PROFILE: &str = "capy:psd:unsupported-color-profile";
 pub const PSD_ERROR_WORKER_UNAVAILABLE: &str = "capy:psd:worker-unavailable";
 
@@ -33,7 +32,6 @@ pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> 
         layer_psd::PsdImportError::StorageUnavailable => {
             layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into()
         }
-        layer_psd::PsdImportError::UntaggedCmyk => PSD_ERROR_CMYK_UNTAGGED.into(),
         layer_psd::PsdImportError::UnsupportedColorProfile(_) => {
             PSD_ERROR_UNSUPPORTED_COLOR_PROFILE.into()
         }
@@ -52,7 +50,6 @@ pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
         PSD_ERROR_PLACE_NO_IMAGE => Some(MessageId::DOCUMENTS_IMPORT_REPORT_PLACE_NO_IMAGE),
         PSD_ERROR_TOO_LARGE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
         PSD_ERROR_DAMAGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED),
-        PSD_ERROR_CMYK_UNTAGGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_CMYK_UNTAGGED),
         PSD_ERROR_UNSUPPORTED_COLOR_PROFILE => {
             Some(MessageId::DOCUMENTS_IMPORT_ERROR_UNSUPPORTED_COLOR_PROFILE)
         }
@@ -510,6 +507,16 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
                 String::new(),
             )
         }
+        ImportReportKind::AssumedColorConverted { from, to } => {
+            let mut args = FluentArgs::new();
+            args.set("from", from.as_str());
+            args.set("to", to.as_str());
+            (
+                format!("assumed_color_converted:{from}:{to}"),
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_ASSUMED_COLOR_CONVERTED, &args),
+                String::new(),
+            )
+        }
         ImportReportKind::HdrLutProfileApproximated { profile } => {
             let mut args = FluentArgs::new();
             args.set("profile", profile.as_str());
@@ -556,6 +563,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
         ImportReportKind::CloseMatchThreshold => (
             "close_match_threshold".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_THRESHOLD),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchInvert => (
+            "close_match_invert".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_INVERT),
             String::new(),
         ),
         ImportReportKind::CloseMatchColorLookup => (
@@ -1623,5 +1635,51 @@ mod tests {
         assert_eq!(view.sections[0].rows[0].count_label, "Alpha 1");
         assert!(view.sections[0].extras_line.as_deref().is_some_and(|s| s.contains("2 spot channels")));
         assert_ne!(format_import_report_short_summary(&skipped, &ja), "Channels skipped");
+    }
+
+    #[test]
+    fn assumed_cmyk_profile_and_close_match_invert_render_localized_report_rows() {
+        let en = Localizer::shared(UiLanguage::English);
+        let doc = crate::new_drawing(16, 16, &en).unwrap();
+        let record = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "print.psd".into(),
+            items: vec![
+                ImportReportItem {
+                    kind: ImportReportKind::AssumedColorConverted {
+                        from: layer_color::DEFAULT_CMYK_PROFILE_NAME.into(),
+                        to: "ProPhoto RGB".into(),
+                    },
+                    occurrence_id: None,
+                    layer_name: None,
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::CloseMatchInvert,
+                    occurrence_id: None,
+                    layer_name: Some("Invert 1".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+            ],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        let view = build_import_report_view(&doc, &record, &ImportReportState::default(), false, &en);
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].group, ImportReportGroup::Converted);
+        let titles: Vec<&str> = view.sections[0].rows.iter().map(|r| r.title.as_str()).collect();
+        assert!(titles.contains(&"Profile assumed (US Web Coated CMYK) and converted to ProPhoto RGB; colors may shift"), "{titles:?}");
+        assert!(titles.contains(&"Invert adjustment (close match)"), "{titles:?}");
+        for language in UiLanguage::ALL {
+            let loc = Localizer::shared(language);
+            let localized = build_import_report_view(&doc, &record, &ImportReportState::default(), false, &loc);
+            assert_eq!(localized.sections[0].rows.len(), 2);
+            for row in &localized.sections[0].rows {
+                assert!(!row.title.is_empty());
+                assert!(!row.title.contains("uCMY"));
+            }
+        }
     }
 }

@@ -70,8 +70,16 @@ impl ProfilePurpose {
 pub enum ProfilePickerPurpose { Output, Proof, Source(layer_core::color::source::SourceChannels) }
 impl ProfilePickerPurpose {
     pub fn standard(&self) -> Vec<crate::ExportProfile> {
-        layer_core::color::RgbSpace::ALL.into_iter().filter(|_|self.accepts(ProfileChannels::Rgb))
-            .map(crate::ExportProfile::builtin).collect()
+        match self {
+            Self::Source(layer_core::color::source::SourceChannels::Cmyk) => {
+                vec![crate::ExportProfile::default_cmyk()]
+            }
+            _ if self.accepts(ProfileChannels::Rgb) => layer_core::color::RgbSpace::ALL
+                .into_iter()
+                .map(crate::ExportProfile::builtin)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
     pub fn accepts(&self, channels: ProfileChannels) -> bool {
         use layer_core::color::source::SourceChannels;
@@ -109,7 +117,7 @@ pub fn picker_inventory(purpose: &ProfilePickerPurpose, document: Option<&ColorP
         current: current.as_ref().is_some_and(|id| Some(id)!=document.as_ref() && !saved.iter().any(|entry|entry.valid && &entry.id==id)),
         saved: saved.iter().enumerate().filter(|(_,entry)|Some(&entry.id)!=document.as_ref() && entry.visible && entry.valid && entry.channels.is_some_and(|channels|purpose.accepts(channels))).map(|(index,_)|index).collect(),
         document: document.is_some(),
-        standard: purpose.accepts(ProfileChannels::Rgb),
+        standard: !purpose.standard().is_empty(),
     }
 }
 
@@ -544,9 +552,12 @@ mod picker_tests {
         assert!(!picker_inventory(&purpose,None,Some(&embedded),&saved).current);
         saved[0].valid=false;
         assert!(picker_inventory(&purpose,None,Some(&embedded),&saved).current);
-        for channels in [SourceChannels::Gray,SourceChannels::Cmyk] {
-            let view=picker_inventory(&ProfilePickerPurpose::Source(channels),None,Some(&builtin),&saved);
-            assert!(!view.document && !view.current && view.saved.is_empty() && !view.standard);
+        let view = picker_inventory(&ProfilePickerPurpose::Source(SourceChannels::Gray), None, Some(&builtin), &saved);
+        assert!(!view.document && !view.current && view.saved.is_empty() && !view.standard);
+        let view = picker_inventory(&ProfilePickerPurpose::Source(SourceChannels::Cmyk), None, Some(&builtin), &saved);
+        assert!(!view.document && !view.current && view.saved.is_empty() && view.standard);
+        for purpose in [ProfilePickerPurpose::Output, ProfilePickerPurpose::Proof] {
+            assert!(purpose.standard().iter().all(|p| !layer_color::is_default_cmyk_profile(&p.profile)));
         }
     }
 
@@ -555,13 +566,18 @@ mod picker_tests {
         use layer_core::color::{RgbSpace,SampleDepth,source::SourceInterpretation};
         let rgb = ColorProfile::Builtin(RgbSpace::DisplayP3);
         let gray = layer_color::gray_profile(RgbSpace::Srgb).unwrap();
+        let default_cmyk = layer_color::default_cmyk_profile();
         for (channels, profile, valid) in [(SourceChannels::Rgba,&rgb,true),(SourceChannels::Rgba,&gray,false),
-            (SourceChannels::GrayAlpha,&gray,true),(SourceChannels::GrayAlpha,&rgb,false),(SourceChannels::Cmyk,&rgb,false)] {
+            (SourceChannels::GrayAlpha,&gray,true),(SourceChannels::GrayAlpha,&rgb,false),(SourceChannels::Cmyk,&rgb,false),
+            (SourceChannels::Cmyk,&default_cmyk,true)] {
             let purpose = ProfilePurpose::Source(SourceInterpretation {channels,depth:SampleDepth::U16,profile:rgb.clone(),profile_assumed:false});
             let profile = crate::ExportProfile {profile:profile.clone(),name:"Imported".into(),channels:layer_color::profile_channels(profile).unwrap()};
             assert_eq!(purpose.validate(&profile,RgbSpace::ProPhoto).is_ok(),valid);
             assert_eq!(purpose.picker_purpose().accepts(profile.channels),valid);
         }
+        let default_export = crate::ExportProfile::default_cmyk();
+        assert!(ProfilePurpose::Output.validate(&default_export, RgbSpace::ProPhoto).is_err());
+        assert!(ProfilePurpose::Proof.validate(&default_export, RgbSpace::ProPhoto).is_err());
     }
 
     #[test]
@@ -569,9 +585,11 @@ mod picker_tests {
         for channels in [SourceChannels::Rgba, SourceChannels::Gray, SourceChannels::Cmyk] {
             let value = ProfileLibraryAction::Standard { purpose: ProfilePickerPurpose::Source(channels) }.execute(&[]).unwrap();
             let profiles: Vec<crate::ExportProfile> = serde_json::from_value(value).unwrap();
-            let expected: Vec<_> = if channels == SourceChannels::Rgba {
-                layer_core::color::RgbSpace::ALL.into_iter().map(ColorProfile::Builtin).collect()
-            } else { Vec::new() };
+            let expected: Vec<_> = match channels {
+                SourceChannels::Rgba => layer_core::color::RgbSpace::ALL.into_iter().map(ColorProfile::Builtin).collect(),
+                SourceChannels::Cmyk => vec![layer_color::default_cmyk_profile()],
+                _ => Vec::new(),
+            };
             assert_eq!(profiles.into_iter().map(|profile|profile.profile).collect::<Vec<_>>(), expected);
         }
     }

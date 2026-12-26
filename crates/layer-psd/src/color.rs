@@ -50,12 +50,18 @@ pub enum PixelConverter {
     },
 }
 
+pub struct ColorConversionReport {
+    pub from: String,
+    pub to: String,
+    pub assumed: bool,
+}
+
 pub struct PsdColorPlan {
     pub document_color: DocumentColor,
     pub blend_space: BlendSpace,
     pub source_mode: ColorMode,
     pub source_depth: u16,
-    pub conversion_report: Option<(String, String)>,
+    pub conversion_report: Option<ColorConversionReport>,
     pub hdr_lut_profile_approximated: Option<String>,
     pub flattened_mode_label: Option<&'static str>,
     pub converter: PixelConverter,
@@ -174,7 +180,11 @@ impl PsdColorPlan {
                 blend_space,
                 source_mode: ColorMode::Rgb,
                 source_depth: depth,
-                conversion_report: converted.then(|| (description.clone(), target.name().into())),
+                conversion_report: converted.then(|| ColorConversionReport {
+                    from: description.clone(),
+                    to: target.name().into(),
+                    assumed: false,
+                }),
                 hdr_lut_profile_approximated: has_lut.then_some(description),
                 flattened_mode_label: None,
                 converter: if converted { PixelConverter::FloatMatrix { matrix } } else { PixelConverter::DirectRgb },
@@ -233,7 +243,11 @@ impl PsdColorPlan {
             blend_space,
             source_mode: ColorMode::Rgb,
             source_depth: depth,
-            conversion_report: Some((description, target.name().into())),
+            conversion_report: Some(ColorConversionReport {
+                from: description,
+                to: target.name().into(),
+                assumed: false,
+            }),
             hdr_lut_profile_approximated: None,
             flattened_mode_label: None,
             converter: PixelConverter::IccRgbToWorking { decoder, target },
@@ -346,7 +360,11 @@ impl PsdColorPlan {
             blend_space,
             source_mode: ColorMode::Grayscale,
             source_depth: depth,
-            conversion_report: Some((description, target.name().into())),
+            conversion_report: Some(ColorConversionReport {
+                from: description,
+                to: target.name().into(),
+                assumed: false,
+            }),
             hdr_lut_profile_approximated: None,
             flattened_mode_label: None,
             converter: PixelConverter::IccGrayToWorking { decoder, target },
@@ -362,10 +380,11 @@ impl PsdColorPlan {
             16 => SampleDepth::U16,
             other => return Err(PsdImportError::UnsupportedDepth(other)),
         };
-        let Some(icc_bytes) = icc else {
-            return Err(PsdImportError::UntaggedCmyk);
+        let profile_assumed = icc.is_none();
+        let profile = match icc {
+            Some(icc_bytes) => ColorProfile::Icc(icc_bytes.into()),
+            None => layer_color::default_cmyk_profile(),
         };
-        let profile = ColorProfile::Icc(icc_bytes.into());
         let actual_channels =
             profile_channels(&profile).map_err(PsdImportError::UnsupportedColorProfile)?;
         if actual_channels != ProfileChannels::Cmyk {
@@ -382,7 +401,7 @@ impl PsdColorPlan {
             channels: SourceChannels::Cmyk,
             depth: sample_depth,
             profile: profile.clone(),
-            profile_assumed: false,
+            profile_assumed,
         };
         let decoder = WorkingDecoder::new(&pixel_interp, target, IMPORT_CONVERSION)
             .map_err(PsdImportError::UnsupportedColorProfile)?;
@@ -390,7 +409,7 @@ impl PsdColorPlan {
             channels: SourceChannels::Cmyk,
             depth: SampleDepth::U16,
             profile,
-            profile_assumed: false,
+            profile_assumed,
         };
         let swatch_decoder =
             WorkingDecoder::new(&swatch_interp, target, IMPORT_CONVERSION)
@@ -404,7 +423,11 @@ impl PsdColorPlan {
             blend_space: BlendSpace::Perceptual,
             source_mode: ColorMode::Cmyk,
             source_depth: depth,
-            conversion_report: Some((description, target.name().into())),
+            conversion_report: Some(ColorConversionReport {
+                from: description,
+                to: target.name().into(),
+                assumed: profile_assumed,
+            }),
             hdr_lut_profile_approximated: None,
             flattened_mode_label: None,
             converter: PixelConverter::IccCmykToWorking { decoder, target },
@@ -430,7 +453,11 @@ impl PsdColorPlan {
             blend_space: BlendSpace::Perceptual,
             source_mode: ColorMode::Lab,
             source_depth: depth,
-            conversion_report: Some(("Lab".into(), target.name().into())),
+            conversion_report: Some(ColorConversionReport {
+                from: "Lab".into(),
+                to: target.name().into(),
+                assumed: false,
+            }),
             hdr_lut_profile_approximated: None,
             flattened_mode_label: None,
             converter: PixelConverter::LabToProPhoto { xyz_to_prophoto },

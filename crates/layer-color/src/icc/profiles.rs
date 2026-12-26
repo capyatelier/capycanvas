@@ -1,4 +1,17 @@
 use super::*;
+use std::sync::OnceLock;
+
+pub(super) const DEFAULT_CMYK_ICC: &[u8] = include_bytes!("../../../../assets/profiles/CGATS001Compat-v2-micro.icc");
+pub const DEFAULT_CMYK_PROFILE_NAME: &str = "US Web Coated CMYK";
+
+pub fn default_cmyk_profile() -> ColorProfile {
+    static PROFILE: OnceLock<ColorProfile> = OnceLock::new();
+    PROFILE.get_or_init(|| ColorProfile::Icc(DEFAULT_CMYK_ICC.to_vec().into())).clone()
+}
+
+pub fn is_default_cmyk_profile(profile: &ColorProfile) -> bool {
+    matches!(profile, ColorProfile::Icc(bytes) if bytes.as_ref() == DEFAULT_CMYK_ICC)
+}
 
 fn declared_size(bytes: &[u8]) -> Result<usize, String> {
     if bytes.len() < 132 || bytes.len() > MAX_ICC_BYTES {

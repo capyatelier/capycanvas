@@ -88,9 +88,9 @@ settings-editing-precision = 編集の精度
 settings-retain-original-samples-and-embedded-profiles = 元の画素値と埋め込みプロファイルを保持します。
 settings-source-depth = 元の深度
 settings-16-bit = 16ビット
-settings-untagged-rgb-and-grayscale = プロファイルのないRGBとグレースケール
+settings-untagged-photos = プロファイルのない写真
 settings-tagged-photos-keep-their-profiles-without-a-prompt = プロファイルのある写真は、確認せずにそのプロファイルを保持します。
-settings-assume-srgb = sRGBとして扱う
+settings-assume-default-profile = 既定のプロファイルとして扱う
 settings-ask = 確認する
 
 settings-enable-stroke-prediction-to-change-this-setting = この設定を変更するには、ストローク予測を有効にしてください。

@@ -88,9 +88,9 @@ settings-editing-precision = Düzenleme hassasiyeti
 settings-retain-original-samples-and-embedded-profiles = Özgün örnekleri ve gömülü profilleri koru.
 settings-source-depth = Kaynak derinliği
 settings-16-bit = 16 bit
-settings-untagged-rgb-and-grayscale = Profilsiz RGB ve gri tonlama
+settings-untagged-photos = Profilsiz fotoğraflar
 settings-tagged-photos-keep-their-profiles-without-a-prompt = Profili olan fotoğraflar, soru sorulmadan profillerini korur.
-settings-assume-srgb = sRGB varsay
+settings-assume-default-profile = Varsayılan profili kullan
 settings-ask = Sor
 
 settings-enable-stroke-prediction-to-change-this-setting = Bu ayarı değiştirmek için fırça darbesi tahminini etkinleştirin.

@@ -193,6 +193,10 @@ pub enum ImportReportKind {
         from: String,
         to: String,
     },
+    AssumedColorConverted {
+        from: String,
+        to: String,
+    },
     HdrLutProfileApproximated {
         profile: String,
     },
@@ -205,6 +209,7 @@ pub enum ImportReportKind {
     CloseMatchLegacyBrightnessContrast,
     CloseMatchPosterize,
     CloseMatchThreshold,
+    CloseMatchInvert,
     CloseMatchColorLookup,
     CloseMatchExposure,
     CloseMatchVibrance,
@@ -284,6 +289,7 @@ impl ImportReportKind {
             | Self::ArtboardAsGroup
             | Self::DraftLayerShown
             | Self::ColorConverted { .. }
+            | Self::AssumedColorConverted { .. }
             | Self::HdrLutProfileApproximated { .. }
             | Self::FlattenedColorMode { .. }
             | Self::CloseMatchCurves
@@ -292,6 +298,7 @@ impl ImportReportKind {
             | Self::CloseMatchLegacyBrightnessContrast
             | Self::CloseMatchPosterize
             | Self::CloseMatchThreshold
+            | Self::CloseMatchInvert
             | Self::CloseMatchColorLookup
             | Self::CloseMatchExposure
             | Self::CloseMatchVibrance
@@ -352,6 +359,10 @@ impl ImportReportKind {
                 from: bound_report_string(&from),
                 to: bound_report_string(&to),
             },
+            Self::AssumedColorConverted { from, to } => Self::AssumedColorConverted {
+                from: bound_report_string(&from),
+                to: bound_report_string(&to),
+            },
             Self::HdrLutProfileApproximated { profile } => Self::HdrLutProfileApproximated {
                 profile: bound_report_string(&profile),
             },
@@ -390,7 +401,7 @@ impl ImportReportKind {
                 }
                 Ok(())
             }
-            Self::ColorConverted { from, to } => {
+            Self::ColorConverted { from, to } | Self::AssumedColorConverted { from, to } => {
                 check(from, "Import report source color")?;
                 check(to, "Import report target color")
             }
@@ -565,6 +576,11 @@ impl ImportReportKind {
                 map.insert("from".into(), from.clone().into());
                 map.insert("to".into(), to.clone().into());
             }
+            Self::AssumedColorConverted { from, to } => {
+                map.insert("kind".into(), "assumed_color_converted".into());
+                map.insert("from".into(), from.clone().into());
+                map.insert("to".into(), to.clone().into());
+            }
             Self::HdrLutProfileApproximated { profile } => {
                 map.insert("kind".into(), "hdr_lut_profile_approximated".into());
                 map.insert("profile".into(), profile.clone().into());
@@ -590,6 +606,9 @@ impl ImportReportKind {
             }
             Self::CloseMatchThreshold => {
                 map.insert("kind".into(), "close_match_threshold".into());
+            }
+            Self::CloseMatchInvert => {
+                map.insert("kind".into(), "close_match_invert".into());
             }
             Self::CloseMatchColorLookup => {
                 map.insert("kind".into(), "close_match_color_lookup".into());
@@ -737,6 +756,10 @@ impl ImportReportKind {
                 from: req_str("from")?,
                 to: req_str("to")?,
             },
+            "assumed_color_converted" => Self::AssumedColorConverted {
+                from: req_str("from")?,
+                to: req_str("to")?,
+            },
             "hdr_lut_profile_approximated" => Self::HdrLutProfileApproximated {
                 profile: req_str("profile")?,
             },
@@ -749,6 +772,7 @@ impl ImportReportKind {
             "close_match_legacy_brightness_contrast" => Self::CloseMatchLegacyBrightnessContrast,
             "close_match_posterize" => Self::CloseMatchPosterize,
             "close_match_threshold" => Self::CloseMatchThreshold,
+            "close_match_invert" => Self::CloseMatchInvert,
             "close_match_color_lookup" => Self::CloseMatchColorLookup,
             "close_match_exposure" => Self::CloseMatchExposure,
             "close_match_vibrance" => Self::CloseMatchVibrance,
@@ -1906,7 +1930,15 @@ mod tests {
             (ImportReportKind::CloseMatchPhotoFilter, "close_match_photo_filter"),
             (ImportReportKind::CloseMatchGradientMap, "close_match_gradient_map"),
             (ImportReportKind::CloseMatchSelectiveColor, "close_match_selective_color"),
+            (ImportReportKind::CloseMatchInvert, "close_match_invert"),
             (ImportReportKind::CloseMatchBlend { blend: "Hue".into() }, "close_match_blend"),
+            (
+                ImportReportKind::AssumedColorConverted {
+                    from: "US Web Coated CMYK".into(),
+                    to: "ProPhoto".into(),
+                },
+                "assumed_color_converted",
+            ),
         ] {
             let mut map = Map::new();
             kind.encode_into(&mut map);

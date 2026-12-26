@@ -88,9 +88,9 @@ settings-editing-precision = Precisão de edição
 settings-retain-original-samples-and-embedded-profiles = Preservar amostras originais e perfis incorporados.
 settings-source-depth = Profundidade da origem
 settings-16-bit = 16 bits
-settings-untagged-rgb-and-grayscale = RGB e escala de cinza sem perfil
+settings-untagged-photos = Fotos sem perfil
 settings-tagged-photos-keep-their-profiles-without-a-prompt = Fotos com perfil mantêm seus perfis sem perguntar.
-settings-assume-srgb = Assumir sRGB
+settings-assume-default-profile = Assumir perfil padrão
 settings-ask = Perguntar
 
 settings-enable-stroke-prediction-to-change-this-setting = Ative a previsão de traços para alterar esta configuração.

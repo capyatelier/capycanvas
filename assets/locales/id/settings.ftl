@@ -175,11 +175,11 @@ settings-source-depth = Kedalaman sumber
 
 settings-16-bit = 16-bit
 
-settings-untagged-rgb-and-grayscale = RGB dan skala abu-abu tanpa profil
+settings-untagged-photos = Foto tanpa profil
 
 settings-tagged-photos-keep-their-profiles-without-a-prompt = Foto berprofil mempertahankan profilnya tanpa pertanyaan.
 
-settings-assume-srgb = Anggap sRGB
+settings-assume-default-profile = Anggap profil bawaan
 
 settings-ask = Tanyakan
 

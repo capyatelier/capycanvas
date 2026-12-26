@@ -60,7 +60,8 @@ impl DocumentInfo {
                 bits: source.interpretation.depth.bits(),
                 profile_description: crate::profile_description_optional(&source.interpretation.profile)?,
                 profile_assumed: source.interpretation.profile_assumed,
-                embedded: matches!(source.interpretation.profile, ColorProfile::Icc(_)),
+                embedded: matches!(source.interpretation.profile, ColorProfile::Icc(_))
+                    && !source.interpretation.profile_assumed,
             })).collect::<Result<Vec<_>, String>>()?,
         })
     }
