@@ -157,17 +157,18 @@ layout. Content and toolbar panels use the same phone sheet path.
   with the finger along the rail at any distance from the edge, and Size keeps
   its logarithmic numeric curve.
 - **Coordination.** When a sheet opens, sliders slide off their edge in step
-  with the sheet and return as it closes. Filter tries, Transform and Crop also
-  slide them away while active; Selection and other live paint bars keep them.
-  Zen hides them. Keyboard focus reveals them and arrow keys step the value.
+  with the sheet and return as it closes. Filter tries, Simplify, Transform and
+  Crop also slide them away while active; Selection and other live paint bars
+  keep them. Zen hides them. Keyboard focus reveals them and arrow keys step the
+  value.
 
 ## Floating sheets
 
 Every phone drawer, Window panel, ☰ menu, Brush Settings editor, Search
-Commands view, canvas panel (Refine Selection, Frequency Separation, Simplify
-Paths, pen calibration) and alert (without a grip) opens through one floating
-sheet component (`EdgeSheetFrame`). Only one sheet is open at a time, and there
-is no bridge joining a tile to its sheet.
+Commands view, canvas panel (Refine Selection, Frequency Separation, pen
+calibration) and alert (without a grip) opens through one floating sheet
+component (`EdgeSheetFrame`). Only one sheet is open at a time, and there is no
+bridge joining a tile to its sheet.
 
 - **Placement, gap and corners.** In portrait, sheets rise from the bottom
   edge; in landscape they slide from the side across from the grid (right, or
@@ -204,8 +205,7 @@ is no bridge joining a tile to its sheet.
     the keyboard's final height. The one exception: when the keyboard would
     leave less than 160 px of the expanded sheet above it, the sheet becomes
     the full-screen page until a report shows enough room again.
-  - Canvas panels (Refine Selection, Frequency Separation, Simplify Paths, pen
-    calibration) use two stops, open and closed: swiping down cancels and
+  - Canvas panels (Refine Selection, Frequency Separation, pen calibration) use two stops, open and closed: swiping down cancels and
     Done/Apply commits while the canvas stays live.
   - Search Commands and any sheet with a focused text field open at the
     expanded stop while the keyboard shows. A sheet sized to its content grows
@@ -249,13 +249,13 @@ is no bridge joining a tile to its sheet.
   bar centered at the bottom; ⋯ on the bar opens the full Tool Settings panel
   in a sheet. Sketch hides the tool settings bar by default (controlled by
   `PhoneGridLayout.tool_settings_bar`); Tool Settings and Layers stay in
-  ☰ › Window. Filter tries show their bar (filter, scope, Cancel, Apply)
-  centered at the bottom, stepping aside the tool settings bar and sliding away
-  the sliders; whenever a sheet covers an active filter try bar, Cancel and
-  Apply move into that sheet's footer. Transform, Crop and Placement bars
-  center at the bottom and hide the sliders; Selection, Quick Mask, Layer Mask,
-  Guide, Polygon and vector bars stack above the tool settings bar and keep the
-  sliders. Notices appear bottom-center above the bottom bar in `clear_area`.
+  ☰ › Window. Filter tries (filter, scope, Cancel, Apply) and Simplify
+  (slider, point counts, Cancel, Apply) show their bar centered at the bottom,
+  stepping aside the tool settings bar and sliding away the sliders; whenever a
+  sheet covers an active try bar, Cancel and Apply move into that sheet's footer.
+  Transform, Crop and Placement bars center at the bottom and hide the sliders;
+  Selection, Quick Mask, Layer Mask, Guide, Polygon and vector bars stack above
+  the tool settings bar and keep the sliders. Notices appear bottom-center above the bottom bar in `clear_area`.
 - **Color.** Keeps the wheel (or chosen shape), swatches, readout, Palettes
   (recent colors, saved swatches, palette chooser, color name) and HDR
   intensity ramp. Wheel and Palettes sit side by side in landscape when wide
@@ -508,8 +508,8 @@ Layout History defer layout adoption until confirmation.
   list/page navigation. Manage Workspaces and Layout History skip live canvas
   preview in the phone layout. Settings' pane-fit rule uses the phone layout
   threshold so landscape phones also get the full-screen page.
-- **Canvas panels and Search.** Refine Selection, Frequency Separation,
-  Simplify Paths and pen response/tilt calibration open as two-stop floating
+- **Canvas panels and Search.** Refine Selection, Frequency Separation
+  and pen response/tilt calibration open as two-stop floating
   sheets over the live canvas (swiping down cancels; Done applies). Command
   Search opens as a sheet at the expanded stop, its results ending above the
   keyboard.

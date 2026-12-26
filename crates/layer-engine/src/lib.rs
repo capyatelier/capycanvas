@@ -19,7 +19,7 @@ mod vector_stroke;
 mod test_support;
 pub use selection_stroke::SelectionStroke;
 pub use shape_snap::{SnappedCandidate, SnappedShapeKind, SnappedShapeSet, snap_stroke};
-pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, fit_polyline, simplify_path, PolylineFit};
+pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, PathSimplify, PolylineFit};
 #[cfg(feature = "prediction-bench")]
 pub mod prediction_bench;
 pub mod recording;

@@ -553,7 +553,7 @@ impl Component for CapyComponent {
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let has_popover = ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some());
                 let has_bar = ctx.state().settings_bar_morph.is_visible();
-                let shown = (has_bar || has_popover) && !ctx.frame().zen_hidden && !editing_title_bar;
+                let shown = (has_bar || has_popover) && !ctx.frame().settings_bar_zen_hidden && !editing_title_bar;
                 if !shown {
                     ctk::Presence::Hidden
                 } else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || ctx.state().settings_bar_morph.shown().is_none()) && !has_popover {
@@ -1695,9 +1695,11 @@ pub(crate) fn build_scene_inner(
     };
     let workspace_drag = state.workspace.is_item_dragging() || snapshot.as_deref().is_some_and(|s| s.workspace_update.drag.is_some());
     let reduced = state.motion.reduced_motion();
+    let settings_bar_stays_in_zen = snapshot.as_deref().and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Settings)).is_some_and(layer_ui::CanvasBarView::stays_in_zen);
+    let settings_bar_zen_hidden = zen_hidden && !settings_bar_stays_in_zen;
     if let (Some((rect, _)), Some(resolved)) = (settings_bar, resolved_owned.as_deref())
         && resolved.phone.is_none()
-        && !zen_hidden
+        && !settings_bar_zen_hidden
     {
         let acked_seq = snapshot.as_deref().map_or(0, |s| s.acked_action_seq);
         let bar = snapshot.as_deref().and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Settings));
@@ -1771,7 +1773,7 @@ pub(crate) fn build_scene_inner(
             damage: phone_sliders_damage, transition: CAPY_METRICS.motion.menu().enter, started_ns,
         });
     }
-    let phone_settings_bar_effect = assembly.effects.push(Some(zen_effect), phone_settings_bar_opacity);
+    let phone_settings_bar_effect = assembly.effects.push(Some(if settings_bar_stays_in_zen { canvas_chrome_effect } else { zen_effect }), phone_settings_bar_opacity);
     let mut splice = assembly.splice_target();
     let usable_viewport = crate::host::usable_popup_rect(viewport, chrome.insets);
     let frame = BuildFrameCtx {
@@ -1784,6 +1786,7 @@ pub(crate) fn build_scene_inner(
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
         settings_bar,
+        settings_bar_zen_hidden,
         phone_sheet_progress,
         phone_sliders_effect,
         phone_settings_bar_effect,

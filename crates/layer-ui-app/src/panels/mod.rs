@@ -1249,7 +1249,7 @@ pub fn handle_slider_group_pointer(
         Some(PanelPart::Slider { id, track_offset, vertical, numeric, value, .. }) => Some(SliderHit {
             id, track: track_offset.translate(hit_rect.x, hit_rect.y),
             vertical: *vertical, value: match id {
-                SliderId::ToolSetting(name) => ctx.snapshot.and_then(|s| s.brush.setting(name)).map_or(*value, |field| field.value),
+                SliderId::ToolSetting(name) => ctx.snapshot.and_then(|s| s.tool_setting(name)).map_or(*value, |field| field.value),
                 _ => *value,
             }, meta: numeric,
         }),

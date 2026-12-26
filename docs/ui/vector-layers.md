@@ -133,8 +133,9 @@ cannot transfer it to a different anchor. A drag that returns to the original
 geometry adds no undo step. Each other drag, click or deletion is one undo step.
 The [canvas action bar](canvas-action-bar.md) offers **Smooth** (which pulls handles out smoothly), **Corner**
 (which retracts both handles so the point becomes sharp immediately; bending an adjacent segment pulls an independent handle), **Delete**, **More** (Split at
-point, Join paths, Close path, Reverse direction) and **Done** (returning to the
-selected paths). The Edit Points tool options offer the same path commands.
+point, Join paths, Close path, Reverse direction, Simplify…) and **Done** (returning to the
+selected paths). The Edit Points tool options offer the same path
+commands except Simplify….
 
 ## Path commands
 
@@ -152,9 +153,17 @@ keeps outline widths and width profiles along the result:
 - **Make compound path** (Ctrl+8 where free) combines the selected paths into one that cuts holes
   where they overlap, with the back-most path's style and place. **Release
   compound path** makes each part its own path again.
-- **Simplify…** opens a live-preview tolerance slider that refits selected paths
-  with fewer anchors while remapping their width profiles by arc length,
-  committing one undo step on Apply.
+- **Simplify…** shows the [settings bar](canvas-action-bar.md#settings-bar) with
+  a **Simplify** slider, the number of points before and after, Cancel and Apply,
+  as a filter try does. The selected paths preview with fewer anchors as the
+  slider moves. At 0% the paths are unchanged; at 100% a line moves by up to 5%
+  of its size, whatever the zoom. More never adds a point back, corners stay
+  corners, smooth joins stay smooth, and width points thin out while keeping the
+  pressure. With points selected in Edit Points it changes only runs of three or
+  more neighbours. Locked paths stay as they are, and so do live shapes unless
+  points on them are selected. Opening it works out the order in which anchors
+  go (`PathSimplify` in `layer-engine`), a share per frame for a large
+  selection; Apply waits for that and commits one undo step.
 
 When a command can't act on the selected paths, it says what to select, such
 as one or two open paths to join or a compound path to release. Joining or
@@ -257,7 +266,8 @@ With **Move** on a vector layer, whether or not pixels are selected:
   beside the selection (on the bottom edge on phones) with **Edit points**,
   **Flip Horizontal**, **Duplicate paths**, **Delete** and **More** (Flip Vertical,
   quarter turns, Arrange ▸, Join, Close, Reverse, Make/Release compound path and
-  Simplify…); each action is one undo step with no Cancel or Apply.
+  Simplify…); each action is one undo step, and only Simplify… previews first, with
+  Cancel and Apply.
 - A dashed box marks the selection's bounds, with the eight scale handles and
   the rotate handle image layers use. Dragging a side or corner scales the
   selected paths and their outline widths from the opposite edge (Shift keeps
@@ -421,6 +431,9 @@ same path as fitting at pen-up.
 `brush_list_follows_vector_layer_and_expands_folded_brushes`,
 `holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits`,
 `simplify_paths_previews_cancels_and_applies_in_one_undo_step`,
+`simplify_shows_the_bar_a_filter_try_shows`,
+`simplify_in_edit_points_changes_only_a_run_of_selected_points`,
+`simplify_spreads_a_large_selection_over_frames_before_it_can_apply`,
 `vector_command_search_aliases_find_tools_and_path_actions`, and
 `vector_hover_cues_highlight_paths_preview_curves_and_show_close_ring` in
 [`vector_line_tests.rs`](../../crates/layer-ui/src/vector_line_tests.rs) cover

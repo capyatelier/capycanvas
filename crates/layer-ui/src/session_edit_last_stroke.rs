@@ -795,7 +795,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match phase {
             ContactPhase::Down => {
                 if !legacy_zero && !self.controls.serial_acceptable(cid) { return Ok(UiChange::default()); }
-                if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+                if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 if !legacy_zero { self.controls.record_contact(cid); }
@@ -827,7 +827,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
         let _ = self.cancel_active_setting_edit();
         let before = self.state.tool_settings.iter().find(|s| s.id == setting_id).map(|s| s.value)
-            .or_else(|| self.bound_brush_setting(&setting_id).map(|s| s.value));
+            .or_else(|| self.bound_setting(&setting_id).map(|s| s.value));
         let (kind, mut change) = if setting_id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
             let gid = self.edit_last_stroke.alloc_gesture_id();
             let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));
@@ -836,7 +836,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.liquify_contact(ContactPhase::Down)?;
             (SettingEditKind::Liquify, self.changed(regions::BRUSH | regions::COMMANDS, true))
         } else {
-            let non_brush = setting_id == "drying_time"
+            let non_brush = brush_settings::special_setting_default(&setting_id).is_some()
                 || setting_id.starts_with("tonal_") || setting_id.starts_with("selection_")
                 || setting_id.starts_with("transform_") || setting_id.starts_with("figure_") || setting_id.starts_with("crop_")
                 || (self.layer_interaction.tool.region().is_some() && setting_id != "opacity")

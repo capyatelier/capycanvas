@@ -754,7 +754,7 @@ impl<'a> PanelContentContext<'a> {
 fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, bool) {
     let text = |key| snap.settings.localization.text(key).to_string();
     match id {
-        SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.brush.setting(name)
+        SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.tool_setting(name)
             .map_or_else(|| (*name).to_owned(), |setting| setting.label.to_string()), true),
         SliderId::LayerOpacity(_) => ("layer-opacity".into(), text(MessageId::RESOURCES_OPACITY), true),
         SliderId::Configuration(control) => (format!("configure-slider-{control:?}"), control.localized_label(&snap.settings.localization).to_string(), true),

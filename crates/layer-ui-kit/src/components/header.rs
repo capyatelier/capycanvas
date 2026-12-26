@@ -1063,9 +1063,9 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             let icon_w = if spec.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
             dropdown_w(text_w(label) + icon_w)
         }
-        ToolOption::Choice { segmented, items, .. } => {
+        ToolOption::Choice { label, segmented, items, .. } => {
             if face == Some(layer_ui::CanvasBarFace::Caption) {
-                return ((text_w(spec.label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil();
+                return ((text_w(label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil();
             }
             if face == Some(layer_ui::CanvasBarFace::ColorDots) {
                 return tiles_w(items.len());
@@ -1135,7 +1135,7 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
 
 pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localizer) -> layer_ui::CanvasBarMeasure {
     let settings = bar.context.kind.is_settings();
-    let visible: Vec<_> = bar.items.iter().filter(|i| i.setting_id() != Some("filter-scope")).collect();
+    let visible: Vec<_> = bar.items.iter().filter(|i| i.setting_id() != Some("filter-scope") && !i.is_caption()).collect();
     let lone_slider = settings
         && visible.len() == 1
         && matches!(visible[0].setting.as_ref().map(|s| s.face), Some(layer_ui::CanvasBarFace::ScalarGlyph | layer_ui::CanvasBarFace::ScalarName));
@@ -1149,7 +1149,7 @@ pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localize
     layer_ui::CanvasBarMeasure {
         context: bar.context, label: canvas_bar_caption_width(theme, bar.label.as_deref()), items: group(&bar.items, lone_slider),
         completion: group(&bar.completion, false),
-        more: if bar.context.kind == layer_ui::CanvasBarKind::Picker { 0.0 } else { CANVAS_BAR_HEIGHT },
+        more: if bar.context.kind == layer_ui::CanvasBarKind::Picker || settings && bar.key.is_none() { 0.0 } else { CANVAS_BAR_HEIGHT },
         height: CANVAS_BAR_HEIGHT, gap: CANVAS_BAR_GAP, padding: 0.0,
     }
 }

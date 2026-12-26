@@ -371,7 +371,7 @@ fn m52_center_filters_gradient_shapes_coincident_ends_pinned_bar_and_lifecycle()
     }
 
     let doc_before = s.engine.document().clone();
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     assert_eq!(s.engine.document().revision, doc_before.revision, "discard leaves document untouched");
     assert_eq!(s.engine.document().artwork, doc_before.artwork);
 

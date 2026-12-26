@@ -767,6 +767,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
     pub(crate) phone_sheet_progress: f32,
     pub(crate) phone_sliders_effect: EffectId,
+    pub(crate) settings_bar_zen_hidden: bool,
     pub(crate) phone_settings_bar_effect: EffectId,
     pub(crate) phone_settings_bar_opacity: f32,
 }

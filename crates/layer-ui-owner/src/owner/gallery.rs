@@ -1892,7 +1892,7 @@ impl OwnerRuntime {
                 self.publish_gallery_open(None, dispatch_seq, Some(target), phase);
             }
             GalleryAction::SaveActive => {
-                let discarded = self.session.discard_filter_trial();
+                let discarded = self.session.discard_trial();
                 if discarded.regions != 0 || discarded.needs_present() {
                     self.publish_snapshot(discarded, SnapshotSource::Action);
                 }
@@ -2455,7 +2455,7 @@ impl OwnerRuntime {
             self.gallery.refresh_list();
             return;
         }
-        let discarded = self.session.discard_filter_trial();
+        let discarded = self.session.discard_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }

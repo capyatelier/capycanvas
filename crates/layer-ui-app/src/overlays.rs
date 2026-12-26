@@ -85,7 +85,7 @@ fn presented_bar_bounds(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
     {
         bounds.push(layout.bounds);
     }
-    if !ctx.frame().zen_hidden && let Some((rect, _)) = ctx.frame().settings_bar {
+    if !ctx.frame().settings_bar_zen_hidden && let Some((rect, _)) = ctx.frame().settings_bar {
         bounds.push(layer_ui_kit::rect_to_bounds(rect));
     }
     bounds
@@ -392,7 +392,7 @@ pub(crate) fn popups_retained_phone_sheet_kind(ctx: &CapyCtx<'_>) -> Option<laye
         }
         k if crate::phone::is_canvas_panel_kind(k) => {
             let valid_dialog = ctx.frame().snapshot.and_then(OpenDialog::of)
-                .is_none_or(|d| matches!(d, OpenDialog::Refine(_) | OpenDialog::Separation(_) | OpenDialog::Simplify(_)));
+                .is_none_or(|d| matches!(d, OpenDialog::Refine(_) | OpenDialog::Separation(_)));
             if !valid_dialog { return None; }
             let has_panel = ctx.frame().snapshot.and_then(OpenDialog::of).is_some()
                 || state.phone.sheet.retiring_snapshot(|rk| rk == k).and_then(OpenDialog::of).is_some();
@@ -607,7 +607,7 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
     let state = ctx.state();
     let open_dialog = ctx.snapshot().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?;
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some())
-        && matches!(open_dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_) | OpenDialog::Simplify(_))
+        && matches!(open_dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_))
     {
         return None;
     }
@@ -789,7 +789,7 @@ pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui
 }
 
 pub(crate) fn shows_page(state: &HostState) -> bool {
-    single_pane(state) && state.snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| !matches!(dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_) | OpenDialog::Simplify(_)))
+    single_pane(state) && state.snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| !matches!(dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_)))
 }
 
 fn single_pane(state: &HostState) -> bool {

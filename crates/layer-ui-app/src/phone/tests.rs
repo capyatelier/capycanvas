@@ -14544,7 +14544,7 @@ fn phone_filters_reopen_remembers_scroll_and_category_position_while_menus_and_d
         port.host.scroll_offset(sets_key),
     );
 
-    let _ = port.session.discard_filter_trial();
+    let _ = port.session.discard_trial();
     port.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
     let _ = port.frame();
     port.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);

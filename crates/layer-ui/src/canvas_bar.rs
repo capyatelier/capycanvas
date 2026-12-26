@@ -288,6 +288,10 @@ impl CanvasBarItem {
         Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, setting: None, reset_plan: None }
     }
 
+    pub fn is_caption(&self) -> bool {
+        self.setting.as_ref().is_some_and(|setting| setting.face == CanvasBarFace::Caption)
+    }
+
     pub(crate) fn with_setting(mut self, id: &str, face: CanvasBarFace, row: CanvasBarRow) -> Self {
         self.setting = Some(CanvasBarSetting { id: id.into(), face, row, dot_roles: Vec::new() });
         self
@@ -417,6 +421,14 @@ impl CanvasBarItem {
 }
 
 impl CanvasBarView {
+    pub fn is_trial(&self) -> bool {
+        self.context.kind.is_settings() && !self.completion.is_empty()
+    }
+
+    pub fn stays_in_zen(&self) -> bool {
+        self.is_trial() && self.key.is_none()
+    }
+
     pub(crate) fn action(&self, shown: usize, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
         self.items.iter().take(shown).chain(&self.completion).find_map(|item| item.action_state(action))
     }
@@ -591,7 +603,7 @@ impl FilterBarKey {
 
 #[derive(Clone, PartialEq)]
 struct SettingsBarKey {
-    key: String,
+    key: Option<String>,
     language: UiLanguage,
     toolbar: ToolbarContext,
     trial: Option<FilterBarKey>,
@@ -603,7 +615,8 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     for item in items {
-        (&item.setting, &item.label, item.icon.is_some(), item.icon_only, item.separated, item.accent).hash(&mut hash);
+        let label = (!item.is_caption()).then_some(&item.label);
+        (&item.setting, label, item.icon.is_some(), item.icon_only, item.separated, item.accent).hash(&mut hash);
         match &item.option {
             ToolOption::Numeric(f) => {
                 (f.id, &f.label, f.numeric.min.to_bits(), f.numeric.max.to_bits(), f.numeric.digits, f.numeric.scale.to_bits(), &f.numeric.unit, &f.numeric.endpoint_labels).hash(&mut hash);
@@ -952,6 +965,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 placement: Some(CanvasBarPlacement::BottomEdge),
             });
         }
+        if self.vector_simplify.is_some() { return None; }
         if self.targeted_curve.is_some() {
             return Some(Plan {kind:CanvasBarKind::Picker,label:Some(CanvasBarCaption::Message(MessageId::RESOURCES_CURVE_TARGETED_PROMPT)),
                 items:Vec::new(),completion:vec![PlanItem::Button(CommandId::Eyedropper,MessageId::COMMON_DONE)],placement:Some(CanvasBarPlacement::BottomEdge)});
@@ -1146,6 +1160,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CanvasBarKind::VectorPoints => vec![
                 [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
+                vec![item(&CommandId::SimplifyPaths)],
             ],
             _ => Vec::new(),
         }
@@ -1256,6 +1271,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn escape_canvas_bar(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
         if self.state.settings_open || self.state.customization.is_open() || self.state.customization.header_editing {
             return Ok(None);
+        }
+        let simplify = self.discard_simplify_paths();
+        if simplify != 0 {
+            return Ok(Some(self.changed(simplify, true)));
         }
         if self.clear_object_selection()? {
             return Ok(Some(self.changed(regions::DOCUMENT | regions::COMMANDS, true)));
@@ -1424,8 +1443,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn settings_bar_source(&self) -> Option<settings::SettingsBarSource> {
-        if let Some(filter) = self.filter_settings_bar() {
-            return Some(filter);
+        if let Some(trial) = self.filter_settings_bar().or_else(|| self.simplify_settings_bar()) {
+            return Some(trial);
         }
         if !self.tool_settings_bar_shown() {
             return None;
@@ -1442,7 +1461,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let label = self.state.settings_bar_title(key);
             let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
             return Some(settings::SettingsBarSource {
-                key: key.into(),
+                key: Some(key.into()),
                 label,
                 items,
                 entries,
@@ -1453,9 +1472,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_settings_bar()
     }
 
+    pub(super) fn settings_bar_misses_trial(&self) -> bool {
+        let filter = self.canvas_bar.settings_key.as_ref().and_then(|shown| shown.trial.as_ref()).map(|trial| trial.serial);
+        let simplify = filter.is_none() && self.state.settings_bar.as_ref().is_some_and(CanvasBarView::is_trial);
+        filter != self.active_filter_trial_serial() || simplify != self.vector_simplify.is_some()
+    }
+
+    pub(super) fn retire_settings_bar(&mut self) -> u32 {
+        self.canvas_bar.settings_key = None;
+        if self.state.settings_bar.take().is_none() { return 0; }
+        let mut retired = regions::SETTINGS_BAR;
+        if self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar) {
+            self.state.phone.sheet = None;
+            retired |= regions::LAYOUT | regions::CUSTOMIZATION;
+        }
+        retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
+        self.sync_phone_bound_sliders();
+        retired
+    }
+
     pub(super) fn update_settings_bar(&mut self) -> u32 {
         let handle_drag = self.filter_handle_dragging();
-        if (!handle_drag && self.canvas_bar_contact()) || self.operation.dragging() {
+        if !self.settings_bar_misses_trial() && ((!handle_drag && self.canvas_bar_contact()) || self.operation.dragging()) {
             return 0;
         }
         let zen = if self.phone_layout().is_some() {
@@ -1463,7 +1501,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.state.workspace.zen_mode
         };
-        let suppressed = zen
+        let suppressed = (zen && self.vector_simplify.is_none())
             || self.operation.active()
             || self.cropping()
             || self.content_bounds.baking()
@@ -1498,21 +1536,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         }
         let Some(mut source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
-            let mut retired = if self.canvas_bar.settings_key.take().is_some() {
-                self.cancel_held_tool_contacts()
-            } else {
-                0
-            };
-            let removed = self.state.settings_bar.take().is_some();
-            if removed {
-                if self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar) {
-                    self.state.phone.sheet = None;
-                    retired |= regions::LAYOUT | regions::CUSTOMIZATION;
-                }
-                retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
-                self.sync_phone_bound_sliders();
-            }
-            return retired | if removed { regions::SETTINGS_BAR } else { 0 };
+            let cancelled = if self.canvas_bar.settings_key.is_some() { self.cancel_held_tool_contacts() } else { 0 };
+            return cancelled | self.retire_settings_bar();
         };
         let mut trial = FilterBarKey::from_trial(self);
         let mut measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
@@ -1563,7 +1588,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if self.state.settings_bar.as_ref().is_some_and(|bar| {
             bar.context == context
-                && bar.key.as_deref() == Some(source.key.as_str())
+                && bar.key.as_deref() == source.key.as_deref()
                 && bar.label.as_deref() == Some(source.label.as_str())
                 && bar.items == source.items
                 && bar.entries == source.entries
@@ -1574,7 +1599,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.settings_bar = Some(CanvasBarView {
             context,
-            key: Some(source.key.into()),
+            key: source.key.map(Into::into),
             label: Some(source.label),
             items: source.items,
             entries: source.entries,

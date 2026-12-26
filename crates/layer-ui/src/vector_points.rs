@@ -343,7 +343,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         true
     }
-    fn selected_points(&self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
+    pub(super) fn selected_points(&self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
         let mut grouped: BTreeMap<ItemId, BTreeSet<AnchorRef>> = BTreeMap::new();
         if self.points_layer().is_none() { return grouped; }
         let edited = self.selected_vector_items().map(|selection| selection.items.clone()).unwrap_or_default();
@@ -424,10 +424,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut handles = Vec::new();
         for path in self.edited_paths(object) {
             let id = path.id;
+            let simplified = self.vector_simplify.as_ref().and_then(|draft| draft.simplified(id));
+            let path = simplified.unwrap_or(path);
             for (s, subpath) in path.geometry.subpaths().iter().enumerate() {
                 for (i, anchor) in subpath.anchors().enumerate() {
                     let r = PointRef { path: id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } };
-                    let selected = self.point_selected(object, r);
+                    let selected = simplified.is_none() && self.point_selected(object, r);
                     super::filter_handles::append_square_handle(segments, point(anchor.point()), half, selected);
                     if selected { handles.push(*anchor); }
                 }

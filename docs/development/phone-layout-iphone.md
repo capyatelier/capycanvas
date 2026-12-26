@@ -181,9 +181,9 @@ visitors:
   - the unsaved changes, cannot-open, recovery, preserved-package and progress
     alerts;
   - Command Search as an expanded sheet resting on the keyboard;
-  - Refine Selection, Frequency Separation, Simplify Paths and pressure/tilt
-    calibration as two-stop floating sheets over the live canvas (swipe down
-    cancels, Done applies), including with the keyboard open;
+  - Refine Selection, Frequency Separation and pressure/tilt calibration as
+    two-stop floating sheets over the live canvas (swipe down cancels, Done
+    applies), including with the keyboard open;
   - the workspace save status beside a timed notice.
 - **Canvas:** the bottom-center tool settings bar, filter try bar,
   Transform/Crop/Placement bars (hiding sliders), Selection/mask/guide/vector

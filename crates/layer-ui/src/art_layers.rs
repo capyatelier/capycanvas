@@ -170,7 +170,6 @@ pub struct LayersView {
     pub canvas_size: Option<super::canvas_size::CanvasSizeView>,
     pub image_size: Option<super::image_size::ImageSizeView>,
     pub frequency_separation: Option<super::retouch_layers::FrequencySeparationView>,
-    pub simplify_paths: Option<super::vector_simplify::SimplifyPathsView>,
     pub can_reference: bool,
     pub can_delete: bool,
     pub references_selected: bool,
@@ -234,7 +233,7 @@ pub fn layer_footer_overflow_for(footer: &[LayerFooterSlot], width: f32, scale: 
 }
 impl LayersView {
     pub(crate) fn dialogs(&self) -> impl PartialEq + use<'_> {
-        (&self.canvas_size, &self.image_size, &self.selection_resize, &self.frequency_separation, &self.simplify_paths)
+        (&self.canvas_size, &self.image_size, &self.selection_resize, &self.frequency_separation)
     }
     pub fn presented_rows(&self, rows: &[LayerState]) -> usize { rows.len() + usize::from(self.add_paper.is_some()) }
     pub fn drawer_reveal_row(&self, rows: &[LayerState], epoch: u64, previous: Option<(u64, Option<u64>)>) -> Option<u32> {

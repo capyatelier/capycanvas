@@ -127,7 +127,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
     let attached = trial.candidate.scene().attached_effects(paint);
     assert_eq!(attached.len(), 2);
     assert_eq!(attached[1], trial.plan.occurrence);
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     s.dispatch(UiAction::Color {
         action: ColorAction::Definition {
@@ -152,7 +152,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
         .values
         .iter()
         .any(|v| *v == EffectValue::Color(expected_color)));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     layer(&mut s, LayerAction::New { group: false, clipped: true });
     let clipped_layer = s.engine.document().working.occurrence.unwrap();
@@ -166,7 +166,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
     assert!(!trial.plan.availability.layer_enabled());
     assert!(trial.plan.availability.layer_reason.is_some());
     assert!(set_trial_scope(&mut s, FilterScope::Layer).is_err());
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     layer(&mut s, LayerAction::New { group: true, clipped: false });
     let group = s.engine.document().working.occurrence.unwrap();
@@ -176,7 +176,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
     assert_eq!(trial.plan.scope, Some(FilterScope::WholeImage));
     assert!(!trial.plan.availability.layer_enabled());
     assert!(trial.plan.availability.layer_reason.is_some());
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     layer(&mut s, LayerAction::TogglePassThrough { id: occurrence_token(group) });
     assert!(!s.engine.document().scene().eligible_target(group));
@@ -185,7 +185,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
     assert_eq!(trial.plan.scope, Some(FilterScope::WholeImage));
     assert!(!trial.plan.availability.layer_enabled());
     assert!(trial.plan.availability.layer_reason.is_some());
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
     layer(&mut s, LayerAction::Lock { id: occurrence_token(paint), value: true });
@@ -193,7 +193,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
     let trial = s.filter_trial.as_ref().unwrap();
     assert_eq!(trial.plan.scope, Some(FilterScope::WholeImage));
     assert!(!trial.plan.availability.layer_enabled());
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     layer(&mut s, LayerAction::Lock { id: occurrence_token(paint), value: false });
 
     install_selection(&mut s, rect_selection([10., 10., 80., 80.], false));
@@ -275,7 +275,7 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
         })
         .unwrap();
     assert!(paint_workspace.has_filter_trial());
-    let _ = paint_workspace.discard_filter_trial();
+    let _ = paint_workspace.discard_trial();
     insert_effect(&mut paint_workspace, "gaussian_blur");
     assert!(!paint_workspace.has_filter_trial());
     assert!(paint_workspace
@@ -392,7 +392,7 @@ fn m41_reopened_row_identity_moves_and_intentional_taps() {
     layer(&mut s, LayerAction::SelectRow { id: blur_id, extend: false, toggle: false });
     assert!(s.has_filter_trial());
     assert_eq!(s.filter_trial.as_ref().unwrap().edited, Some(blur));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     layer(&mut s, LayerAction::New { group: false, clipped: false });
     let top_paint = s.engine.document().working.occurrence.unwrap();
@@ -889,7 +889,7 @@ fn m42_preview_masks_reselect_stale_apply_animation_and_scrub_cost() {
     set_trial_value(&mut anim, "animate", EffectValue::Toggle(true)).unwrap();
     anim.frame(102, 102).unwrap();
     assert_eq!(anim.engine.frame_demand(), layer_render::FrameDemand::Animate);
-    let _ = anim.discard_filter_trial();
+    let _ = anim.discard_trial();
     anim.frame(103, 103).unwrap();
     assert_eq!(anim.engine.frame_demand(), layer_render::FrameDemand::Wait);
 
@@ -903,7 +903,7 @@ fn m42_preview_masks_reselect_stale_apply_animation_and_scrub_cost() {
     set_trial_value(&mut anim, "animate", EffectValue::Toggle(false)).unwrap();
     anim.frame(105, 105).unwrap();
     assert_eq!(anim.engine.frame_demand(), layer_render::FrameDemand::Wait);
-    let _ = anim.discard_filter_trial();
+    let _ = anim.discard_trial();
     anim.frame(106, 106).unwrap();
     assert_eq!(anim.engine.frame_demand(), layer_render::FrameDemand::Animate);
 }
@@ -1062,7 +1062,7 @@ fn all_57_bundled_filters_project_every_applicable_parameter_and_branch() {
             if pid == "color_lookup" && param.key.as_ref() == "color_space" { continue; }
             assert!(bound.contains(param.key.as_ref()), "{pid}: parameter {} never bound across pages/branches (bound={bound:?})", param.key);
         }
-        let _ = s.discard_filter_trial();
+        let _ = s.discard_trial();
     }
 
     let mut float_doc = Document::new(
@@ -1260,7 +1260,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let red = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.0]).unwrap();
     s.dispatch(UiAction::PropertyColorValue { target: stale_color, color: red }).unwrap();
     assert_eq!(s.filter_trial.as_ref().unwrap().draft().values[0], EffectValue::Color(green), "stale serial ignored");
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     try_filter(&mut s, "levels");
     s.frame(20, 20).unwrap();
@@ -1270,7 +1270,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     s.dispatch(UiAction::Effect { action: EffectAction::SelectPage { layer: levels_layer, page: "red".into() } }).unwrap();
     s.frame(21, 21).unwrap();
     assert_eq!(s.state.tonal_histogram.channel, 1);
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     s.frame(22, 22).unwrap();
     assert!(!s.tonal_histogram.demand);
 
@@ -1300,7 +1300,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     assert!(tight.items.iter().any(|r| r.id == "filter-scope" && r.compact), "tight width collapses scope to 1 menu");
     let last_tight = tight.completion.last().unwrap();
     assert!(last_tight.bounds.x + last_tight.bounds.width <= 220.5);
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     let paper_before = s.state.settings.new_document.paper.clone();
     try_filter(&mut s, "paper");
@@ -1308,7 +1308,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let paper_val = EffectValue::Choice(0);
     s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: paper_layer, key: "texture".into(), value: paper_val.clone() } }).unwrap();
     assert_eq!(s.state.settings.new_document.paper, paper_before, "paper edit during trial does not save new_document.paper");
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     assert_eq!(s.state.settings.new_document.paper, paper_before, "discarding paper trial keeps new_document.paper unchanged");
     try_filter(&mut s, "paper");
     let paper_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
@@ -1324,7 +1324,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let lut_req = s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ImportLookup { .. } }).then_some(r.id))
         .expect("import lookup request");
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     let lut = Arc::new(layer_core::Lut3d::parse_cube_named(b"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", "Test").unwrap());
     assert!(!s.apply_lookup(lut_req, lut).unwrap(), "stale lookup import after trial discard is ignored");
     s.complete_document_request(lut_req, Ok(false)).unwrap();
@@ -1334,7 +1334,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let lv_epoch = s.filter_trial.as_ref().unwrap().properties.epoch;
     s.dispatch(UiAction::Effect { action: EffectAction::Calibrate { layer: lv_layer, epoch: lv_epoch, role: layer_core::levels::CalibrationRole::White } }).unwrap();
     assert_eq!(s.eyedropper.calibration.as_ref().and_then(|c| c.trial_serial), Some(trial_serial(&s)));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     assert!(s.eyedropper.calibration.is_none(), "discard cancels trial calibration");
 
     try_filter(&mut s, "curves");
@@ -1342,7 +1342,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let cv_epoch = s.filter_trial.as_ref().unwrap().properties.epoch;
     s.dispatch(UiAction::Effect { action: EffectAction::TargetCurve { layer: cv_layer, epoch: cv_epoch } }).unwrap();
     assert_eq!(s.targeted_curve.as_ref().and_then(|t| t.trial_serial), Some(trial_serial(&s)));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     assert!(s.targeted_curve.is_none(), "discard cancels trial targeted curve");
 
     try_filter(&mut s, "hue_saturation");
@@ -1354,7 +1354,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     s.dispatch(UiAction::Effect { action: EffectAction::SelectPage { layer: hs_layer, page: "reds".into() } }).unwrap();
     assert!(s.state.workspace.layout.bar_settings.get("filter/hue_saturation").is_some_and(|e| e.iter().any(|x| x.id == "hue" && !x.visible)),
         "bar_settings eye override survives page switch");
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "brightness_contrast".into() } }).unwrap();
     let custom_handle = s.engine.document().working.occurrence.unwrap();
@@ -1378,7 +1378,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let cbar = s.state.settings_bar.as_ref().expect("unknown custom program projects settings bar");
     assert!(!cbar.items.iter().any(|i| i.setting.as_ref().is_some_and(|st| st.row == CanvasBarRow::Upper)), "unknown program stays 1-row");
     assert!(cbar.entries.iter().any(|e| e.id == "brightness" && e.item.is_some()));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let mut other = session(Platform::Gtk);
@@ -1459,7 +1459,7 @@ fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_edi
     let page_change = s.dispatch(page_action).unwrap();
     assert_eq!(page_change.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     assert_eq!(s.filter_trial.as_ref().unwrap().properties.page.as_deref(), Some("red"));
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     try_filter(&mut s, "levels");
     let (llayer, locc) = {
@@ -1530,12 +1530,12 @@ fn idle_trial_frames_canvas_motion_and_slider_samples_avoid_bar_rebuilds_and_unn
     });
     assert_eq!(sigma_val, Some(EffectValue::Number(11.0)), "patched bar carries live slider value");
     s.dispatch(ControlInput::up(scid, num(11.0))).unwrap();
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     try_filter(&mut s, "curves");
     s.frame(70, 70).unwrap();
     assert!(!s.tonal_histogram.demand, "Curves trial bar does not demand tonal histogram");
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     try_filter(&mut s, "levels");
     s.frame(71, 71).unwrap();
@@ -1590,7 +1590,7 @@ fn levels_bar_model_round_trips_midpoint_at_limits_and_respects_marker_enable() 
         .unwrap();
     assert_eq!(hs_dots.color_dot_role(0), ColorDotRole::Spectrum);
     assert_eq!(hs_dots.color_dot_role(1), ColorDotRole::Red);
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
 
     try_filter(&mut s, "levels");
     let lv_dots = s.state.settings_bar.as_ref().unwrap().items.iter()

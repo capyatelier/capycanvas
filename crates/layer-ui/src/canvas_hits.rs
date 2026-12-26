@@ -133,6 +133,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn canvas_object_hit_snapshot(&self) -> Option<Arc<CanvasObjectHitSnapshot>> {
+        if self.vector_simplify.is_some() { return None; }
         let key = self.canvas_object_hit_key();
         if let Some((cached_key, cached)) = &*self.canvas_object_hits.borrow() && *cached_key == key {
             return cached.clone();

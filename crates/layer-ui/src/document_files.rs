@@ -729,7 +729,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn request_document_with_id(&mut self, id: u32, request: DocumentRequest) -> Result<(), String> {
         if !matches!(request, DocumentRequest::ImportLookup { .. }) {
-            let _ = self.discard_filter_trial_internal();
+            let _ = self.discard_trial_internal();
         }
         if matches!(request, DocumentRequest::Save { .. }) {
             self.require_raster_snapshot()?;
@@ -1709,7 +1709,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn request_close(&mut self, saved: bool) -> Result<UiChange, String> {
-        let _ = self.discard_filter_trial_internal();
+        let _ = self.discard_trial_internal();
         self.require_document_snapshot_idle()?;
         if self.opening_drawing() {
             return Err(FileFailure::Busy.message(self.localization()));

@@ -280,11 +280,11 @@ pub fn fit_settings_bar_in(
                 CanvasBarFace::ColorTrack(_) => ((natural * 0.65).clamp(72., 120.).min(natural), None),
                 CanvasBarFace::GradientStrip => (76.0_f32.min(natural), None),
                 CanvasBarFace::ChoiceWord | CanvasBarFace::Checklist => ((natural * 0.72).max(56.).min(natural), None),
-                CanvasBarFace::Caption => (56.0_f32.min(natural), None),
+                CanvasBarFace::Caption if slots.is_empty() => (56.0_f32.min(natural), None),
                 CanvasBarFace::Count => ((bottom_height * 2. + 2. * gap + 32.).min(natural), None),
                 CanvasBarFace::ChoiceMode | CanvasBarFace::ColorDots => (natural, Some(bottom_height)),
                 CanvasBarFace::ToneStrip => ((natural * 0.72).max(112.).min(natural), Some(bottom_height)),
-                CanvasBarFace::Action | CanvasBarFace::Toggle | CanvasBarFace::ChoiceIcon | CanvasBarFace::ColorSwatch => (natural, None),
+                CanvasBarFace::Caption | CanvasBarFace::Action | CanvasBarFace::Toggle | CanvasBarFace::ChoiceIcon | CanvasBarFace::ColorSwatch => (natural, None),
                 CanvasBarFace::LevelsPlot | CanvasBarFace::CurvePlot => (140.0_f32.min(natural), None),
             };
             let tight = if is_ordinary_slider(setting.face) {
@@ -934,6 +934,12 @@ fn bar_action_item(
     item
 }
 
+fn trial_completion(loc: &Localizer, [cancel_id, apply_id]: [&'static str; 2], [cancel, apply]: [UiAction; 2], can_apply: bool) -> Vec<CanvasBarItem> {
+    let cancel = bar_action_item(cancel_id, loc.text(MessageId::COMMON_CANCEL), "close", cancel, true, false);
+    let apply = bar_action_item(apply_id, loc.text(MessageId::COMMON_APPLY), "check", apply, can_apply, true);
+    vec![CanvasBarItem { separated: true, ..cancel }, apply]
+}
+
 fn gradient_sub_item(control: Option<&PropertyControl>, id: &str, localizer: &Localizer) -> Option<CanvasBarItem> {
     let control = control?;
     let (layer_core::EffectValue::Gradient(gradient), Some(g)) = (&control.value, control.gradient.as_ref()) else {
@@ -1074,7 +1080,7 @@ impl UiState {
 }
 
 pub(super) struct SettingsBarSource {
-    pub key: String,
+    pub key: Option<String>,
     pub label: String,
     pub items: Vec<CanvasBarItem>,
     pub entries: Vec<SettingsBarEntry>,
@@ -1372,7 +1378,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         };
         let resettable = own.is_some() || self.command_flags(CommandId::ResetBrush).0;
-        Some(SettingsBarSource { key, label, items, entries, completion: Vec::new(), resettable })
+        Some(SettingsBarSource { key: Some(key), label, items, entries, completion: Vec::new(), resettable })
     }
 
     fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>, Vec<&'static str>) {
@@ -1727,18 +1733,40 @@ impl<R: CanvasRenderer> UiSession<R> {
             }.with_setting("filter-scope", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom).with_reset_plan(reset_plan));
         }
 
-        let mut cancel = bar_action_item(
-            "filter-cancel", loc.text(MessageId::COMMON_CANCEL), "close",
-            UiAction::Effect { action: EffectAction::DiscardTrial { serial } }, true, false,
-        );
-        cancel.separated = true;
-        let apply = bar_action_item(
-            "filter-apply", loc.text(MessageId::COMMON_APPLY), "check",
-            UiAction::Effect { action: EffectAction::ApplyTrial { serial } }, true, true,
-        );
-        let completion = vec![cancel, apply];
+        let completion = trial_completion(loc, ["filter-cancel", "filter-apply"],
+            [EffectAction::DiscardTrial { serial }, EffectAction::ApplyTrial { serial }].map(|action| UiAction::Effect { action }), true);
 
         let resettable = self.state.workspace.layout.bar_settings.contains_key(&key);
-        Some(SettingsBarSource { key, label: title, items, entries, completion, resettable })
+        Some(SettingsBarSource { key: Some(key), label: title, items, entries, completion, resettable })
+    }
+
+    pub(super) fn simplify_settings_bar(&self) -> Option<SettingsBarSource> {
+        let draft = self.vector_simplify.as_ref()?;
+        let loc = self.localization();
+        let amount = self.simplify_setting()?;
+        let (id, title) = (amount.id, amount.label.clone());
+        let amount = ToolOption::Numeric(amount);
+        let reset = self.option_reset_plan(&amount);
+        let points = |left: String| {
+            let mut args = crate::localization::FluentArgs::new();
+            args.set("before", draft.points);
+            args.set("after", left);
+            loc.format(MessageId::COMMANDS_SIMPLIFY_POINTS, &args)
+        };
+        let widest = points(draft.points.to_string()).replace(|c: char| c.is_ascii_digit(), "0");
+        let shown = points(draft.points_left.map_or_else(|| "…".into(), |left| left.to_string()));
+        let finish = |action| UiAction::SimplifyPaths { id: draft.id, action };
+        Some(SettingsBarSource {
+            key: None,
+            label: title.to_string(),
+            items: vec![
+                CanvasBarItem::plain(amount, title).with_setting(id, CanvasBarFace::ScalarName, CanvasBarRow::Bottom).with_reset_plan(reset),
+                CanvasBarItem::plain(bar_choice_option("simplify-points", widest.into(), false, false, Vec::new()), shown.into())
+                    .with_setting("simplify-points", CanvasBarFace::Caption, CanvasBarRow::Bottom),
+            ],
+            entries: Vec::new(),
+            completion: trial_completion(loc, ["simplify-cancel", "simplify-apply"], [SimplifyPathsAction::Cancel, SimplifyPathsAction::Apply].map(finish), draft.points_left.is_some()),
+            resettable: false,
+        })
     }
 }

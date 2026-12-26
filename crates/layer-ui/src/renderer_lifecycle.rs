@@ -231,7 +231,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         else { Err(DocumentTransportRefusal::SwitchOperation.message(self.localization()).to_string()) }
     }
     pub fn hold_document_switch(&mut self) -> Result<DocumentSwitch, String> {
-        let _ = self.discard_filter_trial_internal();
+        let _ = self.discard_trial_internal();
         self.release_switch_contacts();
         self.prepare_document_action()?;
         self.prepare_parking()?;
@@ -277,7 +277,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Retire an idle drawing after input submission and backing publication.
     /// Its renderer can later be replaced on this same session.
     fn retire_renderer_work(&mut self) {
-        let _ = self.discard_filter_trial_internal();
+        let _ = self.discard_trial_internal();
         self.cancel_auto_levels();
         self.cancel_histogram();
         self.cancel_effect_analyses();

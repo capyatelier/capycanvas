@@ -3662,7 +3662,7 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
 
     let pt_more = s.canvas_bar_menu(points_bar.context, points_bar.items.len()).unwrap();
     let pt_items: Vec<_> = pt_more.sections.iter().flatten().collect();
-    for expected in [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath] {
+    for expected in [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath, CommandId::SimplifyPaths] {
         let cmd = s.command(expected);
         let found = if cmd.enabled {
             pt_items.iter().any(|item| matches!(
@@ -3992,8 +3992,25 @@ fn brush_list_follows_vector_layer_and_expands_folded_brushes() {
     assert_eq!(restored_paint, paint_subtools, "paint layer brush list is completely unchanged");
 }
 
-#[test]
-fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
+type Step<'a> = &'a dyn Fn(&mut UiSession<Recorder>);
+type Drag<'a> = &'a dyn Fn(&mut UiSession<Recorder>, ContactPhase, f32);
+
+fn simplify_bar(s: &UiSession<Recorder>) -> (f32, &str, bool) {
+    let bar = s.state.settings_bar.as_ref().filter(|bar| bar.is_trial()).expect("Simplify shows its bar");
+    let (ToolOption::Numeric(amount), ToolOption::Choice { items: apply, .. }) = (&bar.items[0].option, &bar.completion[1].option) else { panic!("{bar:?}") };
+    (amount.value, &bar.items[1].label, apply[0].enabled)
+}
+
+fn set_simplify(s: &mut UiSession<Recorder>, value: f32) -> UiChange {
+    s.dispatch(UiAction::SetToolSetting { id: "simplify_amount".into(), value }).unwrap()
+}
+
+fn finish_simplify(s: &mut UiSession<Recorder>, action: SimplifyPathsAction) {
+    let id = s.vector_simplify.as_ref().unwrap().id;
+    s.dispatch(UiAction::SimplifyPaths { id, action }).unwrap();
+}
+
+fn shaky_line_session() -> (UiSession<Recorder>, OccurrenceHandle) {
     use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
     let (mut s, handle) = vector_session();
     let anchors: Vec<Anchor> = (0..36)
@@ -4010,31 +4027,39 @@ fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
     );
     put_paths(&mut s, handle, vec![shaky]);
     invoke(&mut s, CommandId::ScaleRotate);
+    (s, handle)
+}
+
+#[test]
+fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
+    let (mut s, handle) = shaky_line_session();
     assert!(s.command(CommandId::SimplifyPaths).enabled);
 
     let before_undo = s.engine.undo_len();
     invoke(&mut s, CommandId::SimplifyPaths);
-    let view = s.state.layer_tools.simplify_paths.clone().expect("Simplify dialog opens");
-    assert_eq!(view.tolerance, 2.0);
+    let (amount, _, can_apply) = simplify_bar(&s);
+    assert!(amount == 0.5 && can_apply);
     assert!(s.renderer_mut().vector_motion_paths.is_some(), "Simplify previews live on canvas");
 
-    let change = s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
-    assert_eq!(change.regions, regions::DOCUMENT, "the dialog's value is published with the change");
-    assert_eq!(s.state.layer_tools.simplify_paths.as_ref().unwrap().tolerance, 6.0);
+    let change = set_simplify(&mut s, 0.6);
+    assert_eq!(change.regions, regions::SETTINGS_BAR, "the bar's value is published with the change");
     let preview_anchors = s.renderer_mut().vector_motion_paths.as_ref().unwrap()[0].geometry.anchor_count();
-    assert!(preview_anchors < 36, "preview reduced points: {preview_anchors}");
+    assert!(preview_anchors < 15, "preview reduced points: {preview_anchors}");
+    assert_eq!(simplify_bar(&s), (0.6, format!("Points: 36 → {preview_anchors}").as_str(), true));
+    set_simplify(&mut s, 0.);
+    assert!(s.renderer_mut().vector_motion_paths.is_none(), "zero shows the layer itself");
+    assert_eq!(simplify_bar(&s).1, "Points: 36 → 36");
 
-    s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Cancel }).unwrap();
-    assert!(s.state.layer_tools.simplify_paths.is_none());
+    finish_simplify(&mut s, SimplifyPathsAction::Cancel);
+    assert!(s.vector_simplify.is_none());
     assert!(s.renderer_mut().vector_motion_paths.is_none());
     assert_eq!(s.engine.undo_len(), before_undo, "Cancel leaves zero undo steps");
     assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count(), 36);
 
     invoke(&mut s, CommandId::SimplifyPaths);
-    let id2 = s.state.layer_tools.simplify_paths.as_ref().unwrap().id;
-    s.dispatch(UiAction::SimplifyPaths { id: id2, action: SimplifyPathsAction::Tolerance { tolerance: 5.0 } }).unwrap();
-    s.dispatch(UiAction::SimplifyPaths { id: id2, action: SimplifyPathsAction::Apply }).unwrap();
-    assert!(s.state.layer_tools.simplify_paths.is_none());
+    set_simplify(&mut s, 0.6);
+    finish_simplify(&mut s, SimplifyPathsAction::Apply);
+    assert!(s.vector_simplify.is_none());
     assert!(s.renderer_mut().vector_motion_paths.is_none());
     assert_eq!(s.engine.undo_len(), before_undo + 1, "Apply is one undo step");
     let final_anchors = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count();
@@ -4042,6 +4067,259 @@ fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
 
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count(), 36);
+}
+
+#[test]
+fn simplify_shows_the_bar_a_filter_try_shows() {
+    use crate::CanvasBarKind;
+    let (mut s, handle) = shaky_line_session();
+    let anchors = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count();
+    let kind = |s: &UiSession<Recorder>| s.state.canvas_bar.as_ref().map(|bar| bar.context.kind);
+    assert_eq!(kind(&s), Some(CanvasBarKind::VectorPaths));
+
+    invoke(&mut s, CommandId::SimplifyPaths);
+    let bar = s.state.settings_bar.clone().unwrap();
+    assert!(kind(&s).is_none() && bar.is_trial() && bar.key.is_none());
+    assert_eq!(&*crate::UiSnapshot::from_state(s.state(), UiChange::default(), 0).tool_setting("simplify_amount").unwrap().label, "Simplify");
+    assert_eq!(bar.completion.iter().map(|item| (item.setting_id().unwrap(), item.accent)).collect::<Vec<_>>(), [("simplify-cancel", false), ("simplify-apply", true)]);
+
+    let drag = |s: &mut UiSession<Recorder>, phase, value| {
+        s.dispatch(UiAction::ToolSettingContact { id: "simplify_amount".into(), phase, value, gesture_id: 0 }).unwrap();
+        simplify_bar(s).0
+    };
+    assert_eq!(drag(&mut s, ContactPhase::Down, Some(0.7)), 0.7);
+    assert_eq!(drag(&mut s, ContactPhase::Move, Some(1.)), 1.);
+    assert_eq!(s.state.settings_bar.as_ref().unwrap().context, bar.context, "a new count keeps the bar being dragged");
+    assert_eq!(drag(&mut s, ContactPhase::Cancel, None), 0.5);
+    drag(&mut s, ContactPhase::Down, Some(0.9));
+    assert_eq!(drag(&mut s, ContactPhase::Up, Some(0.8)), 0.8);
+    s.dispatch(UiAction::ResetToolSetting { id: "simplify_amount".into() }).unwrap();
+    assert_eq!(simplify_bar(&s).0, 0.5);
+
+    let undo = s.engine.undo_len();
+    let selected = s.selected_vector_items().unwrap().items.clone();
+    let [from, to] = [[340., 240.], [340., 400.]].map(|at| surface_at(&s, at));
+    press(&mut s, 100, &[from, to]);
+    for pressed in [true, false] { key(&mut s, "arrowleft", pressed, false, false); }
+    assert!(s.vector_simplify.is_some() && s.engine.undo_len() == undo, "presses and arrow keys leave the paths alone");
+    assert!(s.renderer_mut().vector_motion_paths.is_some());
+
+    let closes: [(&str, Step); 4] = [
+        ("Escape", &|s| for pressed in [true, false] { key(s, "escape", pressed, false, false); }),
+        ("Undo", &|s| { invoke(s, CommandId::Undo); }),
+        ("another tool", &|s| { invoke(s, CommandId::Pencil); }),
+        ("a filter", &|s| { s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap(); }),
+    ];
+    for (how, close) in closes {
+        if s.vector_simplify.is_none() { invoke(&mut s, CommandId::ScaleRotate); invoke(&mut s, CommandId::SimplifyPaths); }
+        close(&mut s);
+        assert!(s.vector_simplify.is_none() && s.renderer_mut().vector_motion_paths.is_none(), "{how} cancels");
+        assert_eq!((s.engine.undo_len(), anchors(&s)), (undo, 36), "{how}");
+        if how != "another tool" { assert_eq!(s.selected_vector_items().map(|chosen| &chosen.items), Some(&selected), "{how} keeps the selection"); }
+    }
+    invoke(&mut s, CommandId::SimplifyPaths);
+    assert!(s.filter_trial.is_none() && s.vector_simplify.is_some());
+    invoke(&mut s, CommandId::ZenMode);
+    assert_eq!(simplify_bar(&s).0, 0.5);
+    finish_simplify(&mut s, SimplifyPathsAction::Cancel);
+    assert!(s.state.settings_bar.is_none());
+}
+
+#[test]
+fn simplify_ends_when_something_else_takes_over_its_preview() {
+    use layer_core::color::RgbColor;
+    let size = |s: &mut UiSession<Recorder>, phase, value| { s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 }).unwrap(); };
+    let takeovers: [(&str, Step); 6] = [
+        ("a width drag that comes back", &|s| {
+            let width = s.selected_vector_outline_width();
+            for (phase, value) in [(ContactPhase::Down, Some(12.)), (ContactPhase::Move, width), (ContactPhase::Up, width)] { size(s, phase, value); }
+        }),
+        ("a press on the width slider", &|s| for phase in [ContactPhase::Down, ContactPhase::Cancel] { size(s, phase, None); }),
+        ("a cancelled color drag", &|s| {
+            s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+            s.dispatch(UiAction::Color { action: ColorAction::Definition { color: RgbColor::WHITE } }).unwrap();
+            s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+        }),
+        ("saving", &|s| { invoke(s, CommandId::SaveDocument); }),
+        ("a new graphics device", &|s| { s.replace_renderer(Recorder::default()).unwrap(); }),
+        ("Escape during a press on the canvas", &|s| {
+            pointer(s, 77, ContactPhase::Down, [340., 240.], PointerButton::Primary);
+            key(s, "escape", true, false, false);
+        }),
+    ];
+    for (what, take_over) in takeovers {
+        let (mut s, handle) = shaky_line_session();
+        let undo = s.engine.undo_len();
+        invoke(&mut s, CommandId::SimplifyPaths);
+        take_over(&mut s);
+        assert!(s.renderer_mut().vector_motion_paths.is_none(), "{what} shows the paths as they are");
+        assert!(s.vector_simplify.is_none() && !s.state.settings_bar.as_ref().is_some_and(crate::CanvasBarView::is_trial), "{what} closes the bar");
+        let anchors = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count();
+        assert_eq!((s.engine.undo_len(), anchors), (undo, 36), "{what} changes nothing");
+    }
+}
+
+#[test]
+fn an_edit_that_ends_simplify_keeps_its_own_drag() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::EffectValue;
+    let token = |s: &UiSession<Recorder>| s.state.layer_properties.layer.unwrap();
+    let width = |s: &mut UiSession<Recorder>, gesture_id, phase, value| { s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id }).unwrap(); };
+    let drags: [(&str, Drag); 4] = [
+        ("size slider", &|s, phase, value| width(s, 0, phase, matches!(phase, ContactPhase::Move | ContactPhase::Up).then_some(value))),
+        ("size slider with its own contact", &|s, phase, value| width(s, 7, phase, matches!(phase, ContactPhase::Move | ContactPhase::Up).then_some(value))),
+        ("color", &|s, phase, value| {
+            if phase == ContactPhase::Move { s.dispatch(UiAction::Color { action: ColorAction::Definition { color: RgbColor::new(RgbSpace::Srgb, [value / 20., 0., 0., 1.]).unwrap() } }).unwrap(); }
+            else { s.dispatch(UiAction::ColorContact { phase }).unwrap(); }
+        }),
+        ("path property", &|s, phase, value| {
+            let action = Box::new(EffectAction::Set { layer: token(s), key: "path_width".into(), value: EffectValue::Number(value) });
+            s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+        }),
+    ];
+    for (what, drag) in drags {
+        for release in [ContactPhase::Cancel, ContactPhase::Up] {
+            let (mut s, handle) = shaky_line_session();
+            let style = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.style.clone();
+            let (undo, before) = (s.engine.undo_len(), style(&s));
+            invoke(&mut s, CommandId::SimplifyPaths);
+            drag(&mut s, ContactPhase::Down, 12.);
+            for value in [12., 18.] {
+                drag(&mut s, ContactPhase::Move, value);
+                s.frame(1, 1).unwrap();
+                assert!(s.renderer_mut().vector_motion_paths.is_some(), "{what} previews");
+                assert_eq!((s.engine.undo_len(), style(&s)), (undo, before.clone()), "{what} commits nothing while held");
+            }
+            assert!(s.vector_simplify.is_none() && !s.state.settings_bar.as_ref().is_some_and(crate::CanvasBarView::is_trial), "{what} ends Simplify");
+            drag(&mut s, release, 18.);
+            assert!(s.renderer_mut().vector_motion_paths.is_none(), "{what} ends its preview");
+            let committed = release == ContactPhase::Up;
+            assert_eq!((s.engine.undo_len() - undo, style(&s) != before), (usize::from(committed), committed), "{what} {release:?}");
+        }
+    }
+}
+
+#[test]
+fn a_try_started_during_a_press_shows_its_own_bar() {
+    let (mut s, _) = shaky_line_session();
+    invoke(&mut s, CommandId::Pen);
+    pointer(&mut s, 77, ContactPhase::Down, [900., 700.], PointerButton::Primary);
+    for _ in 0..2 {
+        invoke(&mut s, CommandId::SimplifyPaths);
+        assert!(!s.has_filter_trial());
+        assert_eq!(simplify_bar(&s).0, 0.5);
+        s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+        assert!(s.has_filter_trial() && s.vector_simplify.is_none());
+        assert_eq!(s.state.settings_bar.as_ref().and_then(|bar| bar.key.as_deref()), Some("filter/gaussian_blur"));
+    }
+    key(&mut s, "escape", true, false, false);
+    assert!(!s.trying() && !s.state.settings_bar.as_ref().is_some_and(crate::CanvasBarView::is_trial));
+}
+
+#[test]
+fn simplify_leaves_the_active_brush_alone() {
+    for edit_last_stroke in [false, true] {
+        let (mut s, _) = shaky_line_session();
+        invoke(&mut s, CommandId::Pen);
+        if edit_last_stroke { invoke(&mut s, CommandId::EditLastStroke); }
+        invoke(&mut s, CommandId::SimplifyPaths);
+        let contact = |s: &mut UiSession<Recorder>, phase, value| {
+            s.dispatch(UiAction::ToolSettingContact { id: "simplify_amount".into(), phase, value, gesture_id: 0 }).unwrap();
+            simplify_bar(s).0
+        };
+        contact(&mut s, ContactPhase::Down, Some(0.7));
+        assert_eq!(contact(&mut s, ContactPhase::Move, Some(0.8)), 0.8);
+        assert_eq!(contact(&mut s, ContactPhase::Cancel, None), 0.5);
+        set_simplify(&mut s, 0.8);
+        let Some(crate::control_offers::ResetPlan::Action(reset)) = s.state.settings_bar.as_ref().unwrap().items[0].reset_plan.clone() else { panic!("the slider resets") };
+        s.dispatch(reset).unwrap();
+        assert_eq!(simplify_bar(&s).0, 0.5);
+        set_simplify(&mut s, 1.);
+        invoke(&mut s, CommandId::SimplifyPaths);
+        assert_eq!(simplify_bar(&s).0, 1., "choosing Simplify again keeps the open one");
+    }
+}
+
+#[test]
+fn simplify_refuses_paths_with_nothing_to_remove() {
+    use layer_core::authored::vector::{ItemId, LiveShape, PathItem, ShapeKind};
+    let (mut s, handle) = vector_session();
+    let line = straight(1, &[[100., 100.], [300., 100.]], false);
+    let octagon = PathItem { id: ItemId(2), ..line.with_shape(LiveShape { kind: ShapeKind::Polygon { corners: 8 }, center: [300., 300.], size: [200., 160.], rotation: 0. }).unwrap() };
+    put_paths(&mut s, handle, vec![line, octagon]);
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert_eq!(s.dispatch(UiAction::Invoke { command: CommandId::SimplifyPaths }).unwrap_err(), "No points can be removed here");
+    assert!(s.vector_simplify.is_none());
+}
+
+#[test]
+fn simplify_in_edit_points_changes_only_a_run_of_selected_points() {
+    use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
+    let (mut s, handle) = vector_session();
+    let anchors: Vec<Anchor> = (0..20).map(|i| Anchor::corner([100. + f64::from(i) * 20., 200. + f64::from(i % 2)])).collect();
+    let path = PathItem::new(ItemId(5), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()), straight(1, &[[0., 0.], [1., 0.]], false).style);
+    let other = PathItem { id: ItemId(6), ..path.with_geometry(Arc::new(path.geometry.transformed(|[x, y]| [x, y + 200.]).unwrap())) };
+    put_paths(&mut s, handle, vec![path, other]);
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::EditPoints);
+    let geometry = |s: &UiSession<Recorder>, id| s.engine.document().scene().vector_layer(handle).unwrap().paths().find(|(_, path)| path.id == ItemId(id)).unwrap().1.geometry.clone();
+    let choose = |s: &mut UiSession<Recorder>, at: u64, [first, last]: [f64; 2]| {
+        let corners = [surface_at(s, [90. + first * 20., 140.]), surface_at(s, [110. + last * 20., 260.])];
+        press(s, at, &corners);
+    };
+
+    choose(&mut s, 100, [4., 5.]);
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::SimplifyPaths }).is_err());
+    assert!(s.vector_simplify.is_none());
+
+    choose(&mut s, 400, [4., 9.]);
+    invoke(&mut s, CommandId::SimplifyPaths);
+    set_simplify(&mut s, 1.);
+    assert_eq!(simplify_bar(&s).1, "Points: 6 → 2");
+    let marked = |s: &UiSession<Recorder>, anchor: usize| {
+        let [x, y] = s.document_to_logical()(Point { x: anchors[anchor].point()[0] as f32, y: anchors[anchor].point()[1] as f32 });
+        let mut segments = Vec::new();
+        s.append_layer_overlay(&mut segments);
+        segments.iter().any(|segment| ((segment.from[0] + segment.to[0]) * 0.5 - x).hypot((segment.from[1] + segment.to[1]) * 0.5 - y) < 8.)
+    };
+    assert!(marked(&s, 4) && !marked(&s, 6) && marked(&s, 9), "the canvas shows the points that remain");
+    set_simplify(&mut s, 0.);
+    assert!(marked(&s, 6));
+    set_simplify(&mut s, 1.);
+    finish_simplify(&mut s, SimplifyPathsAction::Apply);
+    assert_eq!(geometry(&s, 6).anchor_count(), 20);
+    let left: Vec<Anchor> = geometry(&s, 5).subpaths()[0].anchors().copied().collect();
+    assert_eq!(left.len(), 16);
+    assert_eq!((&left[..4], &left[6..]), (&anchors[..4], &anchors[10..]));
+}
+
+#[test]
+fn simplify_spreads_a_large_selection_over_frames_before_it_can_apply() {
+    use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
+    let (mut s, handle) = vector_session();
+    let paths = (0..60u32).map(|p| {
+        let anchors: Vec<Anchor> = (0..60).map(|i| Anchor::corner([100. + f64::from(i) * 6., 100. + f64::from(p) * 5. + f64::from(i * 7 % 5) * 0.5])).collect();
+        PathItem::new(ItemId(u64::from(p) + 5), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()), straight(1, &[[0., 0.], [1., 0.]], false).style)
+    }).collect();
+    put_paths(&mut s, handle, paths);
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::SimplifyPaths);
+    let undo = s.engine.undo_len();
+    assert_eq!(simplify_bar(&s), (0.5, "Points: 3600 → …", false));
+    assert!(s.renderer_mut().vector_motion_paths.is_none());
+    finish_simplify(&mut s, SimplifyPathsAction::Apply);
+    assert_eq!(s.engine.undo_len(), undo);
+    let mut frames = 0;
+    while !simplify_bar(&s).2 {
+        assert_eq!(s.frame_demand(), FrameDemand::Work);
+        frames += 1;
+        assert!(s.frame(frames, frames).unwrap().canvas_wake);
+        assert!(frames < 200);
+    }
+    assert!(frames > 1);
+    assert!(s.renderer_mut().vector_motion_paths.as_ref().unwrap().iter().all(|path| path.geometry.anchor_count() < 60));
+    finish_simplify(&mut s, SimplifyPathsAction::Apply);
+    assert_eq!(s.engine.undo_len(), undo + 1);
 }
 
 #[test]

@@ -530,11 +530,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_edit(edit)
     }
     pub(super) fn preview_vector_paths(&mut self, owner: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Arc<[PathItem]>) {
+        self.discard_simplify_paths();
+        self.show_path_preview(owner, items, paths);
+    }
+    pub(super) fn end_path_preview(&mut self) {
+        self.discard_simplify_paths();
+        self.clear_path_preview();
+    }
+    pub(super) fn show_path_preview(&mut self, owner: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Arc<[PathItem]>) {
         let backend = self.engine.backend_mut();
         backend.set_vector_motion(Some(layer_render::VectorMotion { owner, items, transform: layer_core::authored::Affine64([1., 0., 0., 1., 0., 0.]) }));
         backend.set_vector_motion_paths(Some(paths));
     }
-    pub(super) fn end_path_preview(&mut self) {
+    pub(super) fn clear_path_preview(&mut self) {
         let backend = self.engine.backend_mut();
         backend.set_vector_motion_paths(None);
         backend.set_vector_motion(None);

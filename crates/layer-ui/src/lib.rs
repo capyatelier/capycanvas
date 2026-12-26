@@ -293,7 +293,7 @@ pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
 pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorFormView, ColorPickStrip, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, PaperRenameView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
-pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView};
+pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction};
 pub use session::{DocumentSwitch, HdrView, LayerControls, PreparedWorkspace, ProofMode, StrokeLifecycle, UiSession, WorkspaceAccess, SelectionBrushOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
     ChoicePresentation, DeviceClass, DrawingHand, FingerDrawing, HostRequest, HostRequestKind, Platform,

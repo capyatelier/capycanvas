@@ -1641,7 +1641,7 @@ pub(crate) fn sheet_retained_key(
 }
 
 pub(crate) fn filter_try_bar(snap: &UiSnapshot) -> Option<&CanvasBarView> {
-    snap.bar_view(CanvasBarSlot::Settings).filter(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")))
+    snap.bar_view(CanvasBarSlot::Settings).filter(|bar| bar.is_trial())
 }
 
 fn filter_try_bar_bounds(snap: &UiSnapshot, phone: &PhoneLayout) -> Option<Bounds> {

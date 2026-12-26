@@ -1275,7 +1275,7 @@ fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
     intent: CanvasSwitchIntent,
 ) -> (Option<CanvasTransition>, StartGate) {
-    let discarded = session.discard_filter_trial();
+    let discarded = session.discard_trial();
     session.defer_publication(discarded);
     let reduced_motion = session.state().reduced_motion;
     let transition = session
@@ -2472,7 +2472,7 @@ impl OwnerRuntime {
         if self.close_state != WindowCloseState::Open {
             return;
         }
-        let discarded = self.session.discard_filter_trial();
+        let discarded = self.session.discard_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
@@ -3278,7 +3278,7 @@ impl OwnerRuntime {
     }
 
     fn close_active_tab_inner(&mut self, flush_gallery: bool, intent: CanvasSwitchIntent, publish: SwapPublish) -> Result<(), String> {
-        let discarded = self.session.discard_filter_trial();
+        let discarded = self.session.discard_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
@@ -4633,12 +4633,10 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::DrawingTabOrderHistory { redo } => {
-                if self.rt.session.has_filter_trial() {
-                    let change = self.rt.session.discard_filter_trial();
-                    if change.regions != 0 || change.needs_present() {
-                        self.rt.publish_snapshot(change, SnapshotSource::Action);
-                        *immediate_expedite = true;
-                    }
+                let change = self.rt.session.discard_trial();
+                if change.regions != 0 || change.needs_present() {
+                    self.rt.publish_snapshot(change, SnapshotSource::Action);
+                    *immediate_expedite = true;
                 } else if self.rt.drawing_tab_order_history(redo) {
                     *immediate_expedite = true;
                 }

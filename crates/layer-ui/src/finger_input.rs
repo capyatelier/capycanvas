@@ -188,7 +188,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(true);
                         }
-                    } else if self.filter_trial.is_none()
+                    } else if !self.trying()
                         && (self.finger_drawing()
                             || (self.finger_mode() == FingerDrawing::Off && self.object_touch_hit(position)))
                         && self.interaction.pointer.is_none()

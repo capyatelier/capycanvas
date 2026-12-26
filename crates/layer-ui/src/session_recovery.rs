@@ -308,7 +308,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             && self.state.document_file.location.is_none() && !self.engine.can_undo() && !self.engine.can_redo()
     }
     pub fn request_session_close(&mut self)->Result<UiChange,String> {
-        let _ = self.discard_filter_trial_internal();
+        let _ = self.discard_trial_internal();
         self.require_document_snapshot_idle()?;
         if self.files.pending.is_some() {return Err("Wait for the current file operation".into());}
         self.finish_closing_capture();

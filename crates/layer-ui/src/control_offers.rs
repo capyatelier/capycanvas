@@ -636,7 +636,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         (!self.state.toolbar_context().operation && !self.cropping()).then(|| binding.field(&self.state)).flatten()
     }
     pub(crate) fn phone_sliders_suppressed(&self) -> bool {
-        let filter_trial = self.state.settings_bar.as_ref().is_some_and(|b| b.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+        let filter_trial = self.state.settings_bar.as_ref().is_some_and(CanvasBarView::is_trial);
         self.state.phone.hidden || PhoneLayout::sliders_suppressed(self.state.canvas_bar.as_ref().map(|b| b.context.kind), filter_trial)
     }
     fn resolve_slider_pair(&self) -> [Option<ToolSetting>; 2] {
@@ -970,7 +970,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn build_settings_bar_offers(&self) -> (Option<OfferBuilder>, Vec<BarResetSlot>) {
         let (Some(bar), Some(live)) = (self.state.settings_bar.as_ref(), self.settings_bar_live_target()) else { return (None, Vec::new()) };
-        let is_filter = matches!(live, ControlTarget::FilterBar { .. });
         let mut builder = OfferBuilder::new();
         let target = builder.target(live);
         let mut reset_slots: Vec<BarResetSlot> = Vec::new();
@@ -987,7 +986,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
         self.push_bar_items(&mut builder, target, &bar.completion);
         for reset in bar.entries.iter().filter_map(|e| e.reset.as_ref()) { builder.push_action(target, reset.action.clone()); }
-        if !is_filter {
+        if !bar.is_trial() {
             let _ = builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::ToolSettings, CommandId::ShowToolSettingsBar));
             if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {
                 builder.push_action(target, UiAction::Invoke { command: CommandId::EditBrush });

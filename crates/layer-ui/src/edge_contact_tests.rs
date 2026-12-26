@@ -659,7 +659,7 @@ fn r3_item5_exclusions_match_exact_hit_geometry_and_skip_without_phone_edge() {
     assert!(published.phone_sheet_edge_revision.is_none());
     assert!(published.canvas_object_hits.is_none(), "snapshot must skip hits when no phone sheet edge is open");
 
-    let _ = s.discard_filter_trial();
+    let _ = s.discard_trial();
     s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
     s.state.camera.zoom = 1.0;
     s.state.camera.rotation = 0.0;

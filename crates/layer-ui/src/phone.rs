@@ -636,8 +636,6 @@ impl crate::UiState {
             Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Refine))
         } else if self.layer_tools.frequency_separation.is_some() {
             Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation))
-        } else if self.layer_tools.simplify_paths.is_some() {
-            Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Simplify))
         } else if self.tilt_calibration.is_some() || self.pressure_calibration.is_some() {
             Some(PhoneSheetKind::Calibration)
         } else if self.phone.menu {
@@ -670,7 +668,6 @@ impl crate::UiState {
 pub enum PhoneCanvasPanel {
     Refine,
     Separation,
-    Simplify,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

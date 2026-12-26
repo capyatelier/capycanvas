@@ -483,26 +483,22 @@ fn stale_dialog_11_simplify_paths_across_doc_switch_cannot_simplify_other_doc() 
     let mut doc_a = session(Platform::Gtk);
     let _ha = add_shaky_vector_layer(&mut doc_a);
     invoke(&mut doc_a, CommandId::SimplifyPaths);
-    let id_a = doc_a.simplify_paths_view().unwrap().id;
+    let id_a = doc_a.vector_simplify.as_ref().unwrap().id;
 
     let mut doc_b = session(Platform::Gtk);
     doc_b.inherit_window_state(&doc_a).unwrap();
     let hb = add_shaky_vector_layer(&mut doc_b);
     invoke(&mut doc_b, CommandId::SimplifyPaths);
-    assert_ne!(doc_b.simplify_paths_view().unwrap().id, id_a);
+    assert_ne!(doc_b.vector_simplify.as_ref().unwrap().id, id_a);
     let anchors_before = doc_b.engine.document().scene().vector_layer(hb).unwrap().paths().next().unwrap().1.geometry.anchor_count();
 
-    let tol = doc_b
-        .dispatch(UiAction::SimplifyPaths { id: id_a, action: SimplifyPathsAction::Tolerance { tolerance: 8.0 } })
-        .unwrap();
-    assert_eq!(tol.regions, 0);
     let apply = doc_b
         .dispatch(UiAction::SimplifyPaths { id: id_a, action: SimplifyPathsAction::Apply })
         .unwrap();
     assert_eq!(apply.regions, 0);
     let anchors_after = doc_b.engine.document().scene().vector_layer(hb).unwrap().paths().next().unwrap().1.geometry.anchor_count();
     assert_eq!(anchors_after, anchors_before);
-    assert!(doc_b.simplify_paths_view().is_some());
+    assert!(doc_b.vector_simplify.is_some());
 }
 
 #[test]

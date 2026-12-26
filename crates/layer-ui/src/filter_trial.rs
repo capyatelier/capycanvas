@@ -128,13 +128,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.filter_trial.is_some()
     }
 
-    pub fn discard_filter_trial(&mut self) -> UiChange {
-        let regions = self.discard_filter_trial_internal();
+    pub(crate) fn trying(&self) -> bool {
+        self.filter_trial.is_some() || self.vector_simplify.is_some()
+    }
+
+    pub fn discard_trial(&mut self) -> UiChange {
+        let regions = self.discard_trial_internal();
         if regions == 0 {
             UiChange::default()
         } else {
             self.changed(regions, true)
         }
+    }
+
+    pub(crate) fn discard_trial_internal(&mut self) -> u32 {
+        self.discard_filter_trial_internal() | self.discard_simplify_paths()
     }
 
     pub(crate) fn active_filter_trial_serial(&self) -> Option<u64> {
@@ -505,7 +513,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(regions::COMMANDS | regions::SETTINGS_BAR)
     }
 
-    pub(crate) fn reconcile_filter_trial(&mut self) -> (u32, bool) {
+    pub(crate) fn reconcile_trial(&mut self) -> (u32, bool) {
+        let (filter, discarded) = self.reconcile_filter_trial();
+        let simplify = self.reconcile_simplify_paths();
+        (filter | simplify, discarded || simplify != 0)
+    }
+
+    fn reconcile_filter_trial(&mut self) -> (u32, bool) {
         let Some(trial) = &self.filter_trial else { return (0, false) };
         if trial.base.matches(self) {
             return (0, false);

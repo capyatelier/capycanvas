@@ -2574,6 +2574,25 @@ mod tests {
     }
 
     #[test]
+    fn a_try_with_nothing_to_save_keeps_its_bar_in_zen() {
+        let viewport = [1280.0, 800.0];
+        for keeps_settings in [false, true] {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+                UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+            ]);
+            let mut bar = s.state().settings_bar.clone().unwrap();
+            if !keeps_settings { bar.key = None; }
+            let zen = Arc::make_mut(&mut snap);
+            zen.settings_bar = Arc::new(Some(bar));
+            Arc::make_mut(&mut zen.layout).workspace.zen_mode = true;
+            host.update_snapshot(snap, rev + 1);
+            for elapsed in [2, 2_000_000_000] { let _ = host.build_scene(viewport, 1.0, Some(false), rev + elapsed); }
+            assert_eq!(a11y_bounds(&mut host, "settings-bar").is_none(), keeps_settings);
+        }
+    }
+
+    #[test]
     fn a_still_finger_or_pen_on_a_settings_bar_grip_opens_no_menu_and_then_reorders() {
         let viewport = [1280.0, 800.0];
         for source in [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 2 }] {
@@ -5375,7 +5394,7 @@ mod tests {
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, open_more.into_ui_actions());
         assert!(a11y_bounds(&mut host, "settings-bar-eye-lightness").is_some(), "left-out lightness slider stays reachable in More");
 
-        let _ = s.discard_filter_trial();
+        let _ = s.discard_trial();
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, [
             UiAction::Invoke { command: CommandId::Fill },
             UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 },
@@ -6364,7 +6383,7 @@ mod tests {
         }
 
         let t2 = t1 + 500_000_000;
-        let _ = rig.s.discard_filter_trial();
+        let _ = rig.s.discard_trial();
         let _ = rig.publish(t2);
         let back_r = a11y_bounds(&mut rig.host, "settings-bar").expect("brush bar after cancel").1;
         for i in 0..=30u64 {
@@ -6427,7 +6446,7 @@ mod tests {
         let labels_b = settled_labels(&mut rig, mid_t + 1_700_000_000, band);
         let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }, mid_t + 1_800_000_000);
         let labels_c = settled_labels(&mut rig, mid_t + 2_300_000_000, band);
-        let _ = rig.s.discard_filter_trial();
+        let _ = rig.s.discard_trial();
         let _ = rig.publish(mid_t + 2_400_000_000);
         let only_a: Vec<_> = labels_a.iter().filter(|l| !labels_b.contains(l) && !labels_c.contains(l)).cloned().collect();
         let only_b: Vec<_> = labels_b.iter().filter(|l| !labels_a.contains(l) && !labels_c.contains(l)).cloned().collect();
@@ -6455,7 +6474,7 @@ mod tests {
         assert!(only_c.iter().all(|l| at_early.shown_texts().any(|(t, _, o)| t == l && near(o, x_early))),
             "x<=0.5 brings c in at x: {at_early:?}");
 
-        let _ = rig.s.discard_filter_trial();
+        let _ = rig.s.discard_trial();
         let _ = rig.publish(early_t1 + 400_000_000);
         let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, early_t1 + 500_000_000);
         let _ = rig.select(a, false, early_t1 + 600_000_000);
@@ -6487,7 +6506,7 @@ mod tests {
         assert!(only_b.iter().all(|l| done_late.shown_texts().all(|(t, _, _)| t != l)), "b finishes fading out after open*x");
         assert!(only_c.iter().all(|l| done_late.shown_texts().any(|(t, _, o)| t == l && near(o, 1.0))), "c finishes opaque after open*x");
 
-        let _ = rig.s.discard_filter_trial();
+        let _ = rig.s.discard_trial();
         let _ = rig.publish(late_t1 + 500_000_000);
         let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, late_t1 + 600_000_000);
         let _ = rig.select(a, false, late_t1 + 700_000_000);
@@ -6669,10 +6688,10 @@ mod tests {
                 assert!(!fresh_levels.is_empty(), "{label} dark={dark}: levels filter bar non-empty");
                 assert_eq!(morphed_levels, fresh_levels, "{label} dark={dark}: settled levels filter bar matches fresh render");
 
-                let _ = morphed.s.discard_filter_trial();
+                let _ = morphed.s.discard_trial();
                 let _ = morphed.publish(2_000_000_000);
                 let _ = morphed.settled_bar(2_500_000_000);
-                let _ = fresh.s.discard_filter_trial();
+                let _ = fresh.s.discard_trial();
                 let _ = fresh.publish(2_000_000_000);
                 let _ = fresh.settled_bar(2_500_000_000);
                 let _ = morphed.dispatch(UiAction::Invoke { command: CommandId::Brush }, 2_600_000_000);

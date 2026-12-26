@@ -181,7 +181,8 @@ mod retouch_layers;
 pub use retouch_layers::{FrequencySeparationAction, FrequencySeparationView};
 #[path = "vector_simplify.rs"]
 mod vector_simplify;
-pub use vector_simplify::{SimplifyPathsAction, SimplifyPathsView};
+pub use vector_simplify::SimplifyPathsAction;
+pub(crate) use vector_simplify::{SIMPLIFY_AMOUNT, SIMPLIFY_OPENING_AMOUNT};
 #[path = "selection_refine.rs"]
 mod selection_refine;
 pub use selection_refine::{RefineKind, SelectionRefineView};
@@ -1862,9 +1863,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.handled |= changed;
                 }
                 if hold_allowed && self.navigation_key(&key, pressed, &mut reply)? { return Ok(reply); }
-                if self.object_nudge(&key, pressed, hold_allowed && self.state.preferences.capture.is_none(), modifiers)?
-                    || self.vector_nudge(&key, pressed, hold_allowed && self.state.preferences.capture.is_none(), modifiers)?
-                    || self.transform_nudge(&key, pressed, hold_allowed && self.state.preferences.capture.is_none(), modifiers)? {
+                let nudges = hold_allowed && self.state.preferences.capture.is_none() && self.vector_simplify.is_none();
+                if self.object_nudge(&key, pressed, nudges, modifiers)?
+                    || self.vector_nudge(&key, pressed, nudges, modifiers)?
+                    || self.transform_nudge(&key, pressed, nudges, modifiers)? {
                     self.refresh_commands();
                     reply.change = reply.change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
                     reply.handled = true;
@@ -2082,7 +2084,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.handled = true;
                     }
                 } else {
-                    let trial_swallows = self.filter_trial.is_some()
+                    let trial_swallows = self.trying()
                         && button == PointerButton::Primary
                         && self.navigation_mode().is_none();
                     let paint = self.pointer_contact_paints(kind, button, position);
@@ -3149,7 +3151,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let keep_calibration = matches!(keep, Some(PhoneSheetKind::Calibration));
         let keep_refine = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Refine)));
         let keep_separation = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation)));
-        let keep_simplify = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Simplify)));
         let mut extra = 0;
         if !keep_menu && std::mem::take(&mut self.state.phone.menu) {
             extra |= regions::LAYOUT | regions::CUSTOMIZATION;
@@ -3192,11 +3193,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !keep_separation && self.frequency_separation.is_some() {
             let _ = self.frequency_separation_action(FrequencySeparationAction::Cancel);
             self.state.layer_tools.frequency_separation = self.frequency_separation_view();
-            extra |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
-        }
-        if !keep_simplify && self.vector_simplify.is_some() {
-            let _ = self.simplify_paths_action(SimplifyPathsAction::Cancel);
-            self.state.layer_tools.simplify_paths = self.simplify_paths_view();
             extra |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
         }
         extra
@@ -3457,14 +3453,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Undo => {
                 if self.rulers.matching.is_some() {
                     self.canvas_contact_idle() && self.rulers.matching.as_ref().is_some_and(|m| !m.history.is_empty())
-                } else if self.filter_trial.is_none()
+                } else if !self.trying()
                     && let Some(local) = self.local_transform_history(false)
                 {
                     self.canvas_contact_idle() && !matches!(local, transform_steps::LocalStepHistory::Disabled)
                 } else {
                     let (can_undo, _, _) = self.provisional_history_state();
                     self.canvas_contact_idle()
-                        && (self.filter_trial.is_some()
+                        && (self.trying()
                             || self.operation.placing()
                             || self.mode_apply_pending()
                             || self.vector_paths.drafting()
@@ -3475,14 +3471,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Redo => {
                 if self.rulers.matching.is_some() {
                     false
-                } else if self.filter_trial.is_none()
+                } else if !self.trying()
                     && let Some(local) = self.local_transform_history(true)
                 {
                     self.canvas_contact_idle() && matches!(local, transform_steps::LocalStepHistory::Redo)
                 } else {
                     let (_, can_redo, _) = self.provisional_history_state();
                     self.canvas_contact_idle()
-                        && (self.filter_trial.is_some()
+                        && (self.trying()
                             || (!self.operation.active()
                                 && !self.objects.placing()
                                 && !self.vector_paths.drafting()
@@ -3900,7 +3896,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::CanvasSize { id, .. } => self.canvas_size.as_ref().is_none_or(|d| d.view.id != *id),
             UiAction::ImageSize { id, .. } => self.image_size.as_ref().is_none_or(|d| d.view.id != *id),
             UiAction::FrequencySeparation { id, .. } => self.frequency_separation.as_ref().is_none_or(|d| d.view.id != *id),
-            UiAction::SimplifyPaths { id, .. } => self.vector_simplify.as_ref().is_none_or(|d| d.view.id != *id),
+            UiAction::SimplifyPaths { id, .. } => self.vector_simplify.as_ref().is_none_or(|d| d.id != *id),
             UiAction::NewDrawing { id, .. } => self.new_drawing.as_ref().is_none_or(|d| d.id != *id),
             UiAction::PressureCalibration { id, .. }
             | UiAction::CurveEditor { target: CurveEditorTarget::Pressure { id }, .. } => {
@@ -4009,7 +4005,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.complete_liquify_momentum();
             self.engine.backend_mut().shader_input();
         }
-        if self.filter_trial.is_some()
+        if self.trying()
             && matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo })
         {
             if !self.rendering_suspended
@@ -4017,8 +4013,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && !self.workspace_transition
                 && self.canvas_contact_idle()
             {
-                let regions = self.finish_filter_trial(filter_trial::FilterTrialEnd::Discard)?;
-                return Ok(self.changed(regions, true));
+                return Ok(self.discard_trial());
             }
             return Ok(UiChange::default());
         }
@@ -4959,12 +4954,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (if radius { DOCUMENT } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
             UiAction::SimplifyPaths { action, .. } => {
-                let tolerance = matches!(action, SimplifyPathsAction::Tolerance { .. });
-                if tolerance {
-                    self.require_idle()?;
-                }
                 self.simplify_paths_action(action)?;
-                (if tolerance { DOCUMENT } else { DOCUMENT | BRUSH | COMMANDS }, true)
+                (DOCUMENT | BRUSH | COMMANDS, true)
             }
             UiAction::ChooseSnappedShape { index } => {
                 self.require_document_idle()?;
@@ -5406,7 +5397,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, self.edit_last_stroke.enabled)
             }
             UiAction::SetBrushOpacity { value } => {
-                if !self.tool_setting_offered("opacity") && self.bound_brush_setting("opacity").is_none() {
+                if !self.tool_setting_offered("opacity") && self.bound_setting("opacity").is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 NumericControl::percent().validate(value, MessageId::TOOL_SETTING_OPACITY).map_err(|reason| reason.message(&self.state.localization))?;
@@ -5528,7 +5519,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if crate::brush_settings::TipTarget::for_setting(&id).is_some_and(|(_, order)| order) {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
                 }
-                if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+                if !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 let value = self.tool_numeric_default(&id).ok_or("This setting has no default")?;
@@ -5542,7 +5533,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
             UiAction::StepToolSetting { id, steps } => {
-                let setting = self.step_tool_setting_target(&id).or_else(|| self.bound_brush_setting(&id))
+                let setting = self.step_tool_setting_target(&id).or_else(|| self.bound_setting(&id))
                     .ok_or("This setting is not used by the selected tool")?;
                 let value = if setting.numeric == NumericControl::brush_size() {
                     step_brush_size(setting.value, steps).ok_or(NumericError::InvalidStep)
@@ -6241,7 +6232,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
         }
-        if self.filter_trial.is_some()
+        if self.trying()
             && self.eyedropper.picking.previous.is_none()
         {
             self.retire_paint_contact_if_held(&event);
@@ -6721,6 +6712,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.eyedropper.busy()
             || self.region_tools.runnable()
             || self.selection_masks.refine.as_ref().is_some_and(|d| d.unsettled())
+            || self.vector_simplify.as_ref().is_some_and(|draft| draft.working())
             || self.painted_selections.busy()
             || self.deferred_edits_runnable()
             || self.content_bounds.busy()
@@ -6785,7 +6777,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.settle_wet().map_err(error)?;
         changed |= self.poll_wet_refusals() | self.poll_file_boundary() | self.poll_parking();
         self.refresh_flowing_wet()?;
-        let (trial_regions, _) = self.reconcile_filter_trial();
+        let (trial_regions, _) = self.reconcile_trial();
         changed |= trial_regions;
         let mut transition_changed = self.advance_canvas_transition(now_ns);
         if let Err(cause)=self.engine.render_frame_for(now_ns,presentation_ns) {
@@ -6843,7 +6835,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.tonal_tools.draft.as_ref().is_some_and(|d| d.revision!=self.engine.document().revision) {self.cancel_tonal();}
         self.advance_refine(now_ns)?;
         changed |= self.advance_frequency_separation();
-        changed |= self.advance_simplify_paths();
+        let simplified = self.advance_simplify_paths();
+        changed |= simplified;
         changed |= self.poll_region_tool()?;
         changed |= self.poll_deferred_edits();
         self.settle_straight_line_history();
@@ -6947,7 +6940,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.frame_commands_pending = false;
         let mut change = settled.merged(self.changed(
             changed | pinch,
-            analyses_changed != 0 || tonal_changed || self.engine.document().working.generation != working_generation
+            analyses_changed != 0 || tonal_changed || simplified != 0 || self.engine.document().working.generation != working_generation
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
         ));
         change.presentation_wake |= transition_changed || rechoose_advanced || self.active_ruler_constraint() != active_ruler;
@@ -8209,8 +8202,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::shown(&self.state.tool_settings, target).cloned()
     }
 
-    pub(crate) fn bound_brush_setting(&self, id: &str) -> Option<ToolSetting> {
-        tool_settings::shown(&self.bound_brush_settings(), id).cloned()
+    pub(crate) fn bound_setting(&self, id: &str) -> Option<ToolSetting> {
+        self.simplify_setting().filter(|setting| setting.id == id)
+            .or_else(|| tool_settings::shown(&self.bound_brush_settings(), id).cloned())
     }
 
     pub(crate) fn tool_numeric_default(&self, id: &str) -> Option<f32> {
@@ -8291,7 +8285,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
-        use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS};
+        use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS, SETTINGS_BAR};
+        if id == SIMPLIFY_AMOUNT {
+            self.set_simplify_amount(value)?;
+            return Ok((SETTINGS_BAR, true, false));
+        }
         if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
             return Ok((regions, wake, false));
         }
@@ -8315,7 +8313,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.queue_tonal(None)?;
             self.refresh_tools();
             return Ok((BRUSH | COMMANDS, true, false));
-        } else if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+        } else if !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
             return Err("This setting is not used by the selected tool".into());
         }
         if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
@@ -8878,7 +8876,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.canvas_size = self.canvas_size_view();
         self.state.layer_tools.image_size = self.image_size_view();
         self.state.layer_tools.frequency_separation = self.frequency_separation_view();
-        self.state.layer_tools.simplify_paths = self.simplify_paths_view();
         let _ = self.prepare_transform_snapping();
         if !self.operation.transforming() {self.state.tool_extra.extend(self.gradient_tool_options());}
         self.state.tool_extra.extend(self.region_controls());
@@ -8923,7 +8920,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Whether a contact of `kind` pressed with `button` at surface
     /// `position` paints, rather than navigating or moving a canvas object.
     pub fn pointer_contact_paints(&self, kind: PointerKind, button: PointerButton, position: [f32; 2]) -> bool {
-        self.filter_trial.is_none()
+        !self.trying()
             && button == PointerButton::Primary
             && self.interaction.navigation.as_ref().is_none_or(|(_, mode)| *mode == NavigationMode::StraightLine)
             && self.layer_interaction.tool.navigation().is_none()
@@ -9064,7 +9061,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)
     }
     fn changed_with_canvas_bar_layout(&mut self, regions: u32, canvas_wake: bool, resolved_bar: Option<ResolvedLayout>) -> UiChange {
-        let (trial_regions, trial_wake) = self.reconcile_filter_trial();
+        let (trial_regions, trial_wake) = self.reconcile_trial();
         let canvas_wake = canvas_wake || trial_wake;
         let geometry_requested = regions & regions::CANVAS_BAR_GEOMETRY != 0;
         self.state.phone.swapped = self.state.settings.phone_swap_sides;
@@ -9103,7 +9100,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| if regions == 0 { self.canvas_bar_retained_narrow() } else { None });
         let bar_changed = (regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0)
             && self.update_canvas_bar(narrow);
-        let settings_bar_regions = if regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0 {
+        let settings_bar_regions = if self.settings_bar_misses_trial() || regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0 {
             self.update_settings_bar()
         } else {
             0
