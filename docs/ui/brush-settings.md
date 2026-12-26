@@ -166,9 +166,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   with the brush's other settings.
 - **Second tip.** Every stamp brush has a Second tip page: the mode menu, the
   second tip's image well, then its rows. The menu lists every mode and turns
-  off, with a reason, the ones the brush can't use: dry stamps use Off, Mask and
-  Wash, and wet stamps Off and Two colors; wet stamps painting with
-  transparency use only Off. On a layer or selection mask the
+  off, with a reason, the ones the brush can't use: every stamp uses Off and the
+  twelve ways to join a second brush. Two colors is for wet stamps that paint
+  color and don't have a second brush as well. On a layer or selection mask the
   brush paints with its first tip alone and only Off is usable. Off dims the
   well and rows and keeps every value. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.

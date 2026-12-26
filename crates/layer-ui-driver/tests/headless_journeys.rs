@@ -4808,6 +4808,9 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
     use layer_core::DefaultBrushPreset;
     use layer_ui::{BrushSettingsAction, BrushSettingsSection, TipTarget, ToolOption};
 
+    const JOINS: [&str; 13] = [
+        "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn", "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide",
+    ];
     let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("second-tip"));
     if let Some(dir) = &shots {
         std::fs::create_dir_all(dir).unwrap();
@@ -4889,8 +4892,8 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         stroke(off_y);
 
         open_tip();
-        wait_for("Paintbrush offers the dry second tip modes", &|block| {
-            block.offered == ["Off", "Mask", "Wash"] && selected(block).as_deref() == Some("Off")
+        wait_for("Paintbrush offers every join but Two colors", &|block| {
+            block.offered == JOINS && selected(block).as_deref() == Some("Off")
         });
         let off = block().unwrap();
         assert!(off.choices == ["second_mode"] && dimmed(&off), "{theme:?}: only the menu can be used while Off: {off:?}");
@@ -4957,13 +4960,14 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
 
         open_tip();
         wait_for("Mask shows again after reopening", &|block| selected(block).as_deref() == Some("Mask") && block.well.is_some());
+        let block_of_mask = block().unwrap();
         capture("mask");
 
         dispatch_offered(app, UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 });
-        wait_for("a wet brush offers Off and Two colors", &|block| block.offered == ["Off", "Two colors"]);
+        wait_for("a wet brush offers Two colors too", &|block| block.offered == [&JOINS[..], &["Two colors"]].concat());
         let wet = block().unwrap();
-        assert_eq!(selected(&wet).as_deref(), Some("Off"), "{theme:?}: Mask is unavailable on a wet brush and shows as Off");
-        assert!(wet.choices == ["second_mode"] && dimmed(&wet), "{theme:?}: only the menu can be used while Off on a wet brush: {wet:?}");
+        assert_eq!(selected(&wet).as_deref(), Some("Mask"), "{theme:?}: Mask stays on a brush that becomes wet");
+        assert_eq!((&wet.rows, &wet.well), (&mask.rows, &block_of_mask.well), "{theme:?}: the Mask settings stay in use on a wet brush");
         capture("wet");
 
         pick_mode("Two colors");

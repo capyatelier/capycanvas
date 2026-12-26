@@ -1293,7 +1293,7 @@ fn resolve_curves(
 }
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
-    const FIRST: [&str; 4] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint"];
+    const FIRST: [&str; 5] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint", "second_mode"];
     const LAST: &str = "fade_steps";
     FIRST
         .into_iter()
@@ -1604,11 +1604,13 @@ impl ToolMemory {
             Some(tip) => tip.clone(),
             None => self.type_tip(id, target)?,
         };
-        if target == crate::TipTarget::Second
-            && tip.assets().is_empty()
-            && let Some(second) = self.brush(id)?.second_color
-        {
-            return Ok(crate::SavedBrushTip::from_tip(&second.tip));
+        if target == crate::TipTarget::Second && tip.assets().is_empty() {
+            let brush = self.brush(id)?;
+            if brush.second_brush.is_none()
+                && let Some(second) = brush.second_color
+            {
+                return Ok(crate::SavedBrushTip::from_tip(&second.tip));
+            }
         }
         Ok(tip)
     }
@@ -2506,16 +2508,30 @@ impl ToolMemory {
             options.validate().map_err(|_| "Invalid brush options".to_string())?;
             brush.options = (!options.is_default()).then(|| Arc::new(options.clone()));
         }
+        Self::apply_saved_texture(&mut brush, images.texture);
+        if let Some(&mode) = values.get("second_mode") {
+            if !crate::tool_settings::readable_second_tip_value("second_mode", f64::from(mode)) {
+                return Err("Invalid second tip setting second_mode".into());
+            }
+            if crate::tool_settings::supports(&brush, "second_mode") {
+                brush = crate::tool_settings::edit_value(&brush, "second_mode", mode)
+                    .map_err(crate::WorkspaceValidationError::diagnostic)?;
+            }
+        }
         if let Some(saved) = images.second_tip
             && brush.is_stamp()
             && saved.is_valid()
         {
             crate::tool_settings::set_second_tip_image(&mut brush, saved.to_brush_tip());
         }
-        Self::apply_saved_texture(&mut brush, images.texture);
-        let mut brush = ordered_settings(values).try_fold(brush, |brush, (setting, &value)| {
+        let mut brush = ordered_settings(values)
+            .filter(|(setting, _)| setting.as_str() != "second_mode")
+            .try_fold(brush, |brush, (setting, &value)| {
             if !crate::tool_settings::readable_second_tip_value(setting, f64::from(value)) {
                 return Err(format!("Invalid second tip setting {setting}"));
+            }
+            if crate::tool_settings::ignores_second_brush_setting(&brush, setting) {
+                return Ok(brush);
             }
             if crate::tool_settings::supports_stored(&brush, setting) {
                 return crate::tool_settings::apply_stored(&brush, setting, value)
@@ -2551,7 +2567,7 @@ impl ToolMemory {
             && brush.is_stamp()
             && saved_tip.is_valid()
         {
-            brush.tip = saved_tip.to_brush_tip();
+            crate::tool_settings::set_tip_image(&mut brush, saved_tip.to_brush_tip());
         }
         Ok(brush)
     }

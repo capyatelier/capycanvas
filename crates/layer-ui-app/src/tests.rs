@@ -14067,7 +14067,7 @@ fn second_tip_modes_a_brush_cannot_use_say_why_in_the_mode_menu() {
     use layer_ui::{BrushSettingsAction, BrushSettingsSection};
     use layer_ui_kit::components::form::FormTarget as T;
     let mut session = test_session();
-    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Spotter as u32 }).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip } }).unwrap();
     let mut host = WorkspaceHost::new();

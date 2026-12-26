@@ -49,7 +49,7 @@ fn unreadable_second_tip_values_fall_back_one_field_at_a_time() {
     let other = second_tip_preset(|other, brush| other != id && brush.is_stamp());
     let own = crate::tools::OWN_BRUSH_FIRST;
     let saved = serde_json::json!({"tools": {
-        "overrides": {id.to_string(): {"second_mode": 9, "second_size": 99, "second_count": 2.5, "second_spacing": 0.5}},
+        "overrides": {id.to_string(): {"second_mode": 99, "second_size": 99, "second_count": 2.5, "second_spacing": 0.5}},
         "second_tips": {id.to_string(): {"kind": "image", "asset": 5}, other.to_string(): {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET}},
         "brushes": {own.to_string(): {"base": id, "name": "Mine", "second_tip": {"kind": "images", "assets": []}, "settings": {"second_mode": 1, "second_strength": 0.5, "second_angle": 7}}},
     }});
@@ -228,9 +228,18 @@ fn second_mode_entries(s: &UiSession<Recorder>) -> Option<Vec<(String, bool, boo
     Some(items.iter().map(|item| (item.label.to_string(), item.selected, item.enabled, item.disabled_reason.is_none())).collect())
 }
 
+const SECOND_BRUSH_MODE_NAMES: [&str; 13] = [
+    "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide",
+];
+const ALL_SECOND_MODE_NAMES: [&str; 14] = [
+    "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Two colors",
+];
+
 fn second_mode_items(s: &UiSession<Recorder>) -> Option<Vec<(String, bool)>> {
     let entries = second_mode_entries(s)?;
-    assert_eq!(entries.len(), 4, "every mode stays listed");
+    assert_eq!(entries.len(), 14, "every mode stays listed");
     Some(entries.into_iter().filter(|(_, _, _, usable)| *usable).map(|(label, selected, _, _)| (label, selected)).collect())
 }
 
@@ -252,9 +261,9 @@ fn set_second(s: &mut UiSession<Recorder>, id: &str, value: f32) {
 
 #[test]
 fn the_second_tip_lists_every_mode_and_offers_only_those_a_brush_can_use() {
-    assert_eq!(offered_second_modes(dry_paint, |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
-    assert_eq!(offered_second_modes(dry_paint, wet).unwrap(), ["Off", "Two colors"]);
-    assert_eq!(offered_second_modes(|id, brush| brush.is_stamp() && !crate::tool_settings::paints_color_for(id, brush), |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
+    assert_eq!(offered_second_modes(dry_paint, |_, _| {}).unwrap(), SECOND_BRUSH_MODE_NAMES);
+    assert_eq!(offered_second_modes(dry_paint, wet).unwrap(), ALL_SECOND_MODE_NAMES);
+    assert_eq!(offered_second_modes(|id, brush| brush.is_stamp() && !crate::tool_settings::paints_color_for(id, brush), |_, _| {}).unwrap(), SECOND_BRUSH_MODE_NAMES);
     assert_eq!(offered_second_modes(|_, brush| !brush.is_stamp(), |_, _| {}), None);
 }
 
@@ -439,8 +448,8 @@ fn a_mode_the_tool_cannot_paint_loads_nothing_and_keeps_its_saved_value() {
     assert_eq!(crate::tool_settings::second_mode_code(&brush), crate::tool_settings::SECOND_MODE_OFF);
     assert!(brush.active_second_color().is_none() && brush.active_second_brush().is_none(), "nothing to load, pin or wait for");
     assert_eq!(tools.overrides[&id]["second_mode"], f32::from(crate::tool_settings::SECOND_MODE_TWO_COLORS));
-    assert_eq!(offered_second_modes(stamp_eraser, wet).unwrap(), ["Off"], "Two colors needs a painting tool");
-    assert_eq!(offered_second_modes(stamp_eraser, |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
+    assert_eq!(offered_second_modes(stamp_eraser, wet).unwrap(), SECOND_BRUSH_MODE_NAMES, "Two colors needs a painting tool");
+    assert_eq!(offered_second_modes(stamp_eraser, |_, _| {}).unwrap(), SECOND_BRUSH_MODE_NAMES);
 }
 
 #[test]
@@ -449,7 +458,8 @@ fn a_layer_mask_offers_only_off_and_shows_the_saved_mode_as_off() {
         tools.second_tips.insert(id, leaf_tip());
         tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK), &english()).unwrap();
     });
-    assert_eq!(second_mode_items(&s).unwrap(), [("Off".into(), false), ("Mask".into(), true), ("Wash".into(), false)]);
+    let expected: Vec<(String, bool)> = SECOND_BRUSH_MODE_NAMES.into_iter().map(|name| (name.to_string(), name == "Mask")).collect();
+    assert_eq!(second_mode_items(&s).unwrap(), expected);
     layer(&mut s, crate::LayerAction::AddMask { id: 1, replace: false });
     layer(&mut s, crate::LayerAction::Select { id: 1, mask: true });
     assert_eq!(second_mode_items(&s).unwrap(), [("Off".to_string(), true)]);
@@ -544,11 +554,7 @@ fn painted_second_tip(s: &UiSession<Recorder>) -> Option<u8> {
     if style.second_color_tip.is_some() {
         Some(crate::tool_settings::SECOND_MODE_TWO_COLORS)
     } else {
-        style.second_brush.as_ref().map(|second| match second.join {
-            layer_core::SecondBrushJoin::Multiply => crate::tool_settings::SECOND_MODE_MASK,
-            layer_core::SecondBrushJoin::Wash => crate::tool_settings::SECOND_MODE_WASH,
-            _ => crate::tool_settings::SECOND_MODE_OFF,
-        })
+        style.second_brush.as_ref().map(|second| second.join as u8)
     }
 }
 
@@ -910,16 +916,16 @@ fn a_second_tip_that_paints_nothing_loads_no_images() {
 }
 
 #[test]
-fn a_wet_brush_shows_a_dry_second_tip_choice_as_off_and_keeps_it() {
-    let multiply = f32::from(crate::tool_settings::SECOND_MODE_MASK);
+fn a_wet_brush_shows_a_second_brush_join_and_its_controls() {
+    let linear_burn = f32::from(layer_core::SecondBrushJoin::LinearBurn as u8);
     let s = open_second_tip_editor(dry_paint, |id, tools| {
-        tools.set_override(id, "second_mode", multiply, &english()).unwrap();
+        tools.set_override(id, "second_mode", linear_burn, &english()).unwrap();
         wet(id, tools);
     });
     let selected = second_mode_items(&s).unwrap().into_iter().filter(|(_, selected)| *selected).map(|(label, _)| label).collect::<Vec<_>>();
-    assert_eq!(selected, ["Off"]);
-    assert_eq!(s.tools.overrides[&s.state.brush.preset]["second_mode"], multiply);
-    assert!(s.state.brush_settings.as_ref().unwrap().row("second_size").is_none());
+    assert_eq!(selected, ["Linear Burn"]);
+    assert_eq!(s.tools.overrides[&s.state.brush.preset]["second_mode"], linear_burn);
+    assert!(s.state.brush_settings.as_ref().unwrap().row("second_size").is_some_and(|row| row.enabled));
 }
 
 #[test]
@@ -1066,4 +1072,113 @@ fn mask_and_wash_saved_as_own_brush_keep_controls_undo_and_edit_last_stroke() {
         assert_eq!(live_second.join, other_join, "{label}: Edit Last Stroke updates join");
         assert!((live_second.strength - 0.5).abs() < 1e-4, "{label}: Edit Last Stroke updates strength");
     }
+}
+
+#[test]
+fn imported_linear_burn_pair_shows_its_join_toggles_off_and_back_and_size_changes_only_size() {
+    let text = include_str!("../../layer-engine/tests/fixtures/dual-complete.json")
+        .replace("\"combine\": \"multiply\"", "\"combine\": \"linear_burn\"");
+    let layer_core::recipe::Reading::Recipe(orig) = layer_core::recipe::read(text.as_bytes()) else {
+        panic!("expected valid recipe");
+    };
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let own = crate::tools::OWN_BRUSH_FIRST;
+    let base = DefaultBrushPreset::Paintbrush as u32;
+    s.try_mutate_session(|m| {
+        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), &orig));
+        Ok(())
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+
+    let selected = second_mode_entries(&s).unwrap().into_iter().find(|(_, sel, _, _)| *sel).map(|(label, _, _, _)| label);
+    assert_eq!(selected.as_deref(), Some("Linear Burn"));
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.row("second_strength").is_some_and(|r| r.enabled));
+    assert!(view.row("second_size").is_some_and(|r| r.enabled));
+    assert!(view.row("second_spacing").is_some_and(|r| r.enabled));
+    assert!(view.second_tip_well.as_ref().is_some_and(|w| w.enabled));
+
+    let before = s.engine.configured_brush().clone();
+    assert_eq!(before.active_second_brush().map(|sb| sb.join), Some(layer_core::SecondBrushJoin::LinearBurn));
+
+    set_second(&mut s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_OFF));
+    let off_selected = second_mode_entries(&s).unwrap().into_iter().find(|(_, sel, _, _)| *sel).map(|(label, _, _, _)| label);
+    assert_eq!(off_selected.as_deref(), Some("Off"));
+    assert!(s.engine.configured_brush().active_second_brush().is_none());
+    assert!(s.state.brush_settings.as_ref().unwrap().row("second_size").is_some_and(|r| !r.enabled));
+
+    set_second(&mut s, "second_mode", f32::from(layer_core::SecondBrushJoin::LinearBurn as u8));
+    let back_selected = second_mode_entries(&s).unwrap().into_iter().find(|(_, sel, _, _)| *sel).map(|(label, _, _, _)| label);
+    assert_eq!(back_selected.as_deref(), Some("Linear Burn"));
+    assert_eq!(s.engine.configured_brush(), &before);
+    assert!(!s.tools.has_changes(own));
+
+    set_second(&mut s, "size", 96.0);
+    assert_eq!(s.engine.configured_brush().diameter, 96.0);
+    assert_eq!(s.engine.configured_brush().second_brush, before.second_brush);
+    let updated = s.tools.recipe_with(own, |_| true).unwrap();
+    assert_eq!(layer_core::recipe::differences(&orig, &updated), ["size"]);
+}
+
+#[test]
+fn brush_with_second_color_and_second_brush_edits_only_second_brush_and_keeps_second_color_bytes() {
+    let text = include_str!("../../layer-engine/tests/fixtures/two-colors-and-second.json");
+    let orig_json: serde_json::Value = serde_json::from_str(text).unwrap();
+    let orig_second_color_bytes = serde_json::to_vec(&orig_json["parts"][0]["tip"]["second_color"]).unwrap();
+    let layer_core::recipe::Reading::Recipe(orig) = layer_core::recipe::read(text.as_bytes()) else {
+        panic!("expected valid recipe");
+    };
+    let orig_second_color = orig.main.tip.second_color.clone().expect("fixture has second_color");
+
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let own = crate::tools::OWN_BRUSH_FIRST;
+    let base = DefaultBrushPreset::Paintbrush as u32;
+    s.try_mutate_session(|m| {
+        m.tools.brushes.insert(own, crate::tools::OwnBrush::from_recipe(base, orig.name.clone(), &orig));
+        Ok(())
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+
+    let selected = second_mode_entries(&s).unwrap().into_iter().find(|(_, sel, _, _)| *sel).map(|(label, _, _, _)| label);
+    assert_eq!(selected.as_deref(), Some("Wash"));
+    let start_color = s.engine.configured_brush().second_color.clone().expect("brush has second_color");
+
+    set_second(&mut s, "second_strength", 0.45);
+    assert_eq!(s.engine.configured_brush().second_brush.as_ref().map(|sb| sb.strength), Some(0.45));
+    assert_eq!(s.engine.configured_brush().second_color, Some(start_color.clone()));
+
+    s.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() },
+    }).unwrap();
+    assert_eq!(s.engine.configured_brush().second_brush.as_ref().map(|sb| &sb.brush.tip), Some(&leaf_tip().to_brush_tip()));
+    assert_eq!(s.engine.configured_brush().second_color, Some(start_color.clone()));
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::UpdateDefault }).unwrap();
+    let mid_text = s.tools.brushes[&own].recipe.as_ref().unwrap().text().to_owned();
+    let mid_json: serde_json::Value = serde_json::from_str(&mid_text).unwrap();
+    assert_eq!(mid_json["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(serde_json::to_vec(&mid_json["parts"][0]["tip"]["second_color"]).unwrap(), orig_second_color_bytes);
+    assert_eq!(mid_json["parts"][1]["strength"].as_f64(), Some(0.45));
+
+    set_second(&mut s, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_OFF));
+    let off_selected = second_mode_entries(&s).unwrap().into_iter().find(|(_, sel, _, _)| *sel).map(|(label, _, _, _)| label);
+    assert_eq!(off_selected.as_deref(), Some("Off"));
+    assert!(s.engine.configured_brush().active_second_brush().is_none());
+    assert_eq!(s.engine.configured_brush().second_color, Some(start_color));
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::UpdateDefault }).unwrap();
+    let saved_text = s.tools.brushes[&own].recipe.as_ref().unwrap().text().to_owned();
+    let saved_json: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+    assert_eq!(saved_json["parts"].as_array().unwrap().len(), 1);
+    let saved_second_color_bytes = serde_json::to_vec(&saved_json["parts"][0]["tip"]["second_color"]).unwrap();
+    assert_eq!(saved_second_color_bytes, orig_second_color_bytes);
+    let layer_core::recipe::Reading::Recipe(saved_recipe) = layer_core::recipe::read(saved_text.as_bytes()) else {
+        panic!("expected valid saved recipe");
+    };
+    assert_eq!(saved_recipe.main.tip.second_color, Some(orig_second_color));
+    assert!(saved_recipe.second.is_none());
 }

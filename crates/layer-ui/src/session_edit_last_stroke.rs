@@ -128,8 +128,13 @@ fn apply_setting_edits(
         .map(|m| (m.target, m.sensor))
         .collect();
     let mut next = accepted.clone();
-    for (id, value) in edits {
+    let ordered = edits.iter().filter(|(id, _)| id == "second_mode")
+        .chain(edits.iter().filter(|(id, _)| id != "second_mode"));
+    for (id, value) in ordered {
         let key = tool_settings::stored(id, &next).to_owned();
+        if tool_settings::ignores_second_brush_setting(&next, &key) {
+            continue;
+        }
         next = tool_settings::edit_value(&next, &key, *value).ok()?;
         if key == "second_mode"
             && let Some(tip) = second_tip_fallback
@@ -430,7 +435,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             match target {
-                TipTarget::Primary => next.tip = primary_tip,
+                TipTarget::Primary => tool_settings::set_tip_image(&mut next, primary_tip),
                 TipTarget::Second => {
                     if let Some(src) = second_tip {
                         tool_settings::set_second_tip_image(&mut next, src);
@@ -560,7 +565,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             if let Some(tip) = tip_change {
-                next.tip = tip;
+                tool_settings::set_tip_image(&mut next, tip);
             }
             if let Some(second_tip) = second_tip_change
                 && let Some(src) = second_tip

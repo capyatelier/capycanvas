@@ -611,25 +611,81 @@ const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBl
     BrushBlendMode::ColorDodge, BrushBlendMode::HardLight, BrushBlendMode::VividLight, BrushBlendMode::LinearLight,
     BrushBlendMode::PinLight, BrushBlendMode::HardMix, BrushBlendMode::Difference, BrushBlendMode::Exclusion,
     BrushBlendMode::Divide, BrushBlendMode::Hue, BrushBlendMode::Saturation, BrushBlendMode::Luminosity];
-pub(crate) const SECOND_MODE_OFF: u8 = 0;
-pub(crate) const SECOND_MODE_MASK: u8 = 1;
-pub(crate) const SECOND_MODE_WASH: u8 = 2;
+pub(crate) const SECOND_MODE_OFF: u8 = SecondBrushJoin::Off as u8;
+#[cfg(test)]
+pub(crate) const SECOND_MODE_MASK: u8 = SecondBrushJoin::Multiply as u8;
+#[cfg(test)]
+pub(crate) const SECOND_MODE_WASH: u8 = SecondBrushJoin::Wash as u8;
 pub(crate) const SECOND_MODE_TWO_COLORS: u8 = 5;
 
-const SECOND_MODES: [(u8, MessageId); 4] = [
-    (SECOND_MODE_OFF, MessageId::SETTINGS_OFF),
-    (SECOND_MODE_MASK, MessageId::BRUSH_SETTINGS_SECOND_TIP_MASK),
-    (SECOND_MODE_WASH, MessageId::BRUSH_SETTINGS_SECOND_TIP_WASH),
-    (SECOND_MODE_TWO_COLORS, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS),
-];
+const SECOND_MODE_CODES: [u8; SecondBrushJoin::ALL.len() + 1] = {
+    let mut codes = [SECOND_MODE_TWO_COLORS; SecondBrushJoin::ALL.len() + 1];
+    let mut i = 0;
+    while i < SecondBrushJoin::ALL.len() {
+        codes[i] = SecondBrushJoin::ALL[i] as u8;
+        i += 1;
+    }
+    codes
+};
 const RETIRED_SECOND_MODES: [u8; 3] = [3, 4, 6];
 
-pub(crate) const fn is_second_brush_mode(mode: u8) -> bool {
-    matches!(mode, SECOND_MODE_MASK | SECOND_MODE_WASH)
+fn second_mode_label(join: SecondBrushJoin) -> MessageId {
+    match join {
+        SecondBrushJoin::Off => MessageId::SETTINGS_OFF,
+        SecondBrushJoin::Multiply => MessageId::BRUSH_SETTINGS_SECOND_TIP_MASK,
+        SecondBrushJoin::Wash => MessageId::BRUSH_SETTINGS_SECOND_TIP_WASH,
+        SecondBrushJoin::Normal => MessageId::RESOURCES_BLEND_NORMAL,
+        SecondBrushJoin::Darken => MessageId::RESOURCES_BLEND_DARKEN,
+        SecondBrushJoin::Lighten => MessageId::RESOURCES_BLEND_LIGHTEN,
+        SecondBrushJoin::LinearBurn => MessageId::RESOURCES_BLEND_LINEAR_BURN,
+        SecondBrushJoin::ColorBurn => MessageId::RESOURCES_BLEND_COLOR_BURN,
+        SecondBrushJoin::ColorDodge => MessageId::RESOURCES_BLEND_COLOR_DODGE,
+        SecondBrushJoin::Overlay => MessageId::RESOURCES_BLEND_OVERLAY,
+        SecondBrushJoin::HardMix => MessageId::RESOURCES_BLEND_HARD_MIX,
+        SecondBrushJoin::Difference => MessageId::RESOURCES_BLEND_DIFFERENCE,
+        SecondBrushJoin::Divide => MessageId::RESOURCES_BLEND_DIVIDE,
+    }
+}
+
+fn second_mode_options() -> Vec<(u8, MessageId)> {
+    SecondBrushJoin::ALL
+        .into_iter()
+        .map(|join| (join as u8, second_mode_label(join)))
+        .chain(std::iter::once((SECOND_MODE_TWO_COLORS, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS)))
+        .collect()
+}
+
+pub(crate) fn is_second_brush_mode(mode: u8) -> bool {
+    SecondBrushJoin::from_code(mode).is_some_and(SecondBrushJoin::is_active)
 }
 
 pub(crate) const fn is_two_colors_mode(mode: u8) -> bool {
     mode == SECOND_MODE_TWO_COLORS
+}
+
+pub(crate) fn ignores_second_brush_setting(brush: &BrushSnapshot, id: &str) -> bool {
+    brush.second_brush.is_none()
+        && brush.second_color.is_some()
+        && is_second_tip_setting(id)
+        && !matches!(id, "second_mode" | "second_strength")
+}
+
+pub(crate) fn set_tip_image(brush: &mut BrushSnapshot, tip: BrushTip) {
+    if !brush.tip_images.is_empty() && brush.tip.assets() != tip.assets() {
+        let plain = || layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) };
+        let mut kept: Vec<_> = brush.tip.assets().iter().cloned().zip(brush.tip_images.iter().cloned()).collect();
+        let next: Vec<_> = tip.assets().iter().map(|asset| {
+            kept.iter().position(|(old, _)| old == asset)
+                .map_or_else(plain, |at| kept.remove(at).1)
+        }).collect();
+        let empty = plain();
+        brush.tip_images = if next.iter().any(|img| *img != empty) {
+            next.into()
+        } else {
+            Default::default()
+        };
+    }
+    brush.tip = tip;
 }
 
 fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
@@ -640,77 +696,75 @@ fn second_brush(brush: &mut BrushSnapshot) -> Option<&mut BrushSecond> {
 }
 
 pub(crate) fn second_mode_code(brush: &BrushSnapshot) -> u8 {
+    if let Some(second) = brush.second_brush.as_ref() {
+        return second.join as u8;
+    }
     if brush.second_color.is_some() {
         return SECOND_MODE_TWO_COLORS;
     }
-    match brush.second_brush.as_ref().map(|second| second.join) {
-        Some(SecondBrushJoin::Multiply) => SECOND_MODE_MASK,
-        Some(SecondBrushJoin::Wash) => SECOND_MODE_WASH,
-        _ => SECOND_MODE_OFF,
-    }
+    SECOND_MODE_OFF
 }
 
 pub(crate) fn second_tip_image(brush: &BrushSnapshot) -> Option<&BrushTip> {
-    brush.second_color.as_ref().map(|second| &second.tip)
-        .or_else(|| brush.second_brush.as_ref().map(|second| &second.brush.tip))
+    brush.second_brush.as_ref().map(|second| &second.brush.tip)
+        .or_else(|| brush.second_color.as_ref().map(|second| &second.tip))
 }
 
 pub(crate) fn set_second_tip_image(brush: &mut BrushSnapshot, tip: BrushTip) {
     if !brush.is_stamp() {
         return;
     }
-    if let Some(color) = brush.second_color.as_mut() {
-        color.tip = tip.clone();
+    if let Some(second) = brush.second_brush.as_mut() {
+        set_tip_image(&mut second.brush, tip);
+    } else if let Some(color) = brush.second_color.as_mut() {
+        color.tip = tip;
+    } else {
+        set_tip_image(&mut brush.second_brush.get_or_insert_with(Default::default).brush, tip);
     }
-    brush.second_brush.get_or_insert_with(Default::default).brush.tip = tip;
 }
 
 pub(crate) fn set_second_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
     if !brush.is_stamp() {
         return false;
     }
-    let mode = if SECOND_MODES.iter().any(|(code, _)| *code == value) {
+    let mode = if SECOND_MODE_CODES.contains(&value) {
         value
     } else if RETIRED_SECOND_MODES.contains(&value) {
         SECOND_MODE_OFF
     } else {
         return false;
     };
-    match mode {
-        SECOND_MODE_TWO_COLORS => {
-            let (tip, strength) = if let Some(color) = &brush.second_color {
-                (color.tip.clone(), color.strength)
-            } else if let Some(second) = &brush.second_brush {
-                (second.brush.tip.clone(), second.strength)
-            } else {
-                (BrushTip::AnalyticEllipse, 1.0)
-            };
-            if let Some(second) = &mut brush.second_brush {
-                second.join = SecondBrushJoin::Off;
-            }
-            brush.second_color = Some(TipSecondColor { tip, strength });
+    if mode == SECOND_MODE_TWO_COLORS {
+        if brush.second_brush.is_some() && brush.second_color.is_some() {
+            return false;
         }
-        SECOND_MODE_OFF | SECOND_MODE_MASK | SECOND_MODE_WASH => {
-            let prev_color = brush.second_color.take();
-            let had_second = brush.second_brush.is_some();
-            if mode == SECOND_MODE_OFF && !had_second && prev_color.is_none() {
-                return true;
-            }
-            let second = brush.second_brush.get_or_insert_with(Default::default);
-            if let Some(color) = prev_color {
-                second.strength = color.strength;
-                if !had_second {
-                    second.brush.tip = color.tip;
-                }
-            }
-            second.join = match mode {
-                SECOND_MODE_MASK => SecondBrushJoin::Multiply,
-                SECOND_MODE_WASH => SecondBrushJoin::Wash,
-                _ => SecondBrushJoin::Off,
-            };
-        }
-        _ => return false,
+        let (tip, strength) = if let Some(color) = &brush.second_color {
+            (color.tip.clone(), color.strength)
+        } else if let Some(second) = brush.second_brush.take() {
+            (second.brush.tip, second.strength)
+        } else {
+            (BrushTip::AnalyticEllipse, 1.0)
+        };
+        brush.second_color = Some(TipSecondColor { tip, strength });
+        return true;
     }
+    let Some(join) = SecondBrushJoin::from_code(mode) else {
+        return false;
+    };
+    if let Some(second) = brush.second_brush.as_mut() {
+        second.join = join;
+        return true;
+    }
+    let prev_color = brush.second_color.take();
+    if join == SecondBrushJoin::Off && prev_color.is_none() {
+        return true;
+    }
+    let second = brush.second_brush.get_or_insert_with(Default::default);
+    if let Some(color) = prev_color {
+        second.strength = color.strength;
+        second.brush.tip = color.tip;
+    }
+    second.join = join;
     true
 }
 
@@ -727,12 +781,16 @@ pub(crate) struct StrokeUse {
 pub(crate) fn usable_second_modes(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> &'static [u8] {
     if !brush.is_stamp() {
         &[]
-    } else if stroke.coverage || brush.wet_mix.is_active() && (stroke.erases || !paints_color_for(preset, brush)) {
-        &[SECOND_MODE_OFF]
-    } else if brush.wet_mix.is_active() {
-        &[SECOND_MODE_OFF, SECOND_MODE_TWO_COLORS]
+    } else if stroke.coverage {
+        &SECOND_MODE_CODES[..1]
+    } else if brush.wet_mix.is_active()
+        && !stroke.erases
+        && paints_color_for(preset, brush)
+        && !(brush.second_brush.is_some() && brush.second_color.is_some())
+    {
+        &SECOND_MODE_CODES
     } else {
-        &[SECOND_MODE_OFF, SECOND_MODE_MASK, SECOND_MODE_WASH]
+        &SECOND_MODE_CODES[..SecondBrushJoin::ALL.len()]
     }
 }
 
@@ -817,8 +875,8 @@ pub(crate) fn validate_settled(brush: &BrushSnapshot) -> Result<(), String> {
 
 fn get_second_strength(brush: &BrushSnapshot) -> Option<f32> {
     brush.is_stamp().then(|| {
-        brush.second_color.as_ref().map(|c| c.strength)
-            .or_else(|| brush.second_brush.as_ref().map(|s| s.strength))
+        brush.second_brush.as_ref().map(|s| s.strength)
+            .or_else(|| brush.second_color.as_ref().map(|c| c.strength))
             .unwrap_or(1.0)
     })
 }
@@ -827,11 +885,12 @@ fn set_second_strength(brush: &mut BrushSnapshot, value: f32) -> bool {
     if !(0.0..=1.0).contains(&value) || !brush.is_stamp() {
         return false;
     }
+    if let Some(second) = brush.second_brush.as_mut() {
+        second.strength = value;
+        return true;
+    }
     if let Some(color) = brush.second_color.as_mut() {
         color.strength = value;
-        if let Some(second) = brush.second_brush.as_mut() {
-            second.strength = value;
-        }
         return true;
     }
     second_brush(brush).map(|second| second.strength = value).is_some()
@@ -1254,7 +1313,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
         applicable: BrushSnapshot::is_stamp,
-        options: || SECOND_MODES.to_vec(),
+        options: second_mode_options,
         get: second_mode_code,
         set: set_second_mode,
     },

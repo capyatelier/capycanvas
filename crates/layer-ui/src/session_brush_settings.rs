@@ -807,7 +807,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .then(|| brush.clone());
         }
         let backend_ready = self.engine.backend().preparation_key(self.engine.document()).is_some();
-        self.prepare_tip_masks(&mut brush.tip, active_brush.then_some(false), backend_ready)?;
+        let mut tip = brush.tip.clone();
+        self.prepare_tip_masks(&mut tip, active_brush.then_some(false), backend_ready)?;
+        crate::tool_settings::set_tip_image(brush, tip);
         if brush.active_second_color().is_some()
             && let Some(color) = &mut brush.second_color
         {
@@ -822,7 +824,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if brush.active_second_brush().is_some()
             && let Some(second) = &mut brush.second_brush
         {
-            self.prepare_tip_masks(&mut second.brush.tip, active_brush.then_some(true), backend_ready)?;
+            let mut second_tip = second.brush.tip.clone();
+            self.prepare_tip_masks(&mut second_tip, active_brush.then_some(true), backend_ready)?;
+            crate::tool_settings::set_tip_image(&mut second.brush, second_tip);
             self.prepare_brush_texture(&mut second.brush, active_brush, backend_ready)?;
         }
         self.prepare_brush_texture(brush, active_brush, backend_ready)?;

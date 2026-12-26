@@ -14,8 +14,8 @@ apps, such as Krita's `.kpp` and `.bundle`, don't import.
 
 Each importer returns a [recipe](../reference/brush-recipe.md) for every brush
 (`ReadBrushes`), with the second brush of a dual brush as its second part and the
-file's own values in `source`. The library keeps both brushes, and the canvas
-paints the main one alone, so the marks of a second brush don't show yet.
+file's own values in `source`. The canvas paints both brushes, joined as the file
+says.
 
 | Source | Today | What import needs |
 | --- | --- | --- |
@@ -119,8 +119,6 @@ These are possible stand-ins for brushes planned for Capy's own set.
 
 | Look | Gap | Stand-in |
 | --- | --- | --- |
-| Wet oil brush whose second tip breaks up the load | Wet stamps take only Two colors | A gapped wet head, or a dry Mask |
-| Offset shadow line | The second tip can't paint outside the first tip's mark | Not in the set |
 | Line that thins with speed and tapers at both ends, dry or wet | Taper needs a single size control driven by pressure; a second one, such as speed, turns it off. Auto taper also turns off with a pressure pen | Speed thinning with pressure ends |
 | Blender that keeps the paper's grain on a transparent layer | Texture Keeping restores some colour detail but can raise opacity in transparent areas | A wet stamp with Keep and grain |
 | Several lines that wander apart and rejoin | Each copy's offset is chosen again for every dab | Lines that move together |
