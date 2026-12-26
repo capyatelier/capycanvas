@@ -49,12 +49,25 @@ impl OffscreenFrameSnapshot {
         }
     }
 
+    pub fn format(&self) -> wgpu::TextureFormat { self.texture.format() }
+
     pub fn readback_bgra8(&self) -> Vec<u8> {
+        let mut pixels = self.readback();
+        if matches!(self.format(), wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb) {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        pixels
+    }
+
+    pub fn readback(&self) -> Vec<u8> {
         let [width, height] = self.extent;
+        let row_bytes = width * self.format().block_copy_size(None).expect("a color texture");
         if width == 0 || height == 0 {
             return Vec::new();
         }
-        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes_per_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("headless offscreen readback"),
             size: u64::from(bytes_per_row) * u64::from(height),
@@ -97,7 +110,7 @@ impl OffscreenFrameSnapshot {
             return Vec::new();
         }
         let mapped = slice.get_mapped_range().unwrap();
-        let row_len = (width * 4) as usize;
+        let row_len = row_bytes as usize;
         let mut out = vec![0u8; row_len * height as usize];
         for y in 0..height as usize {
             let src = y * bytes_per_row as usize;
@@ -106,11 +119,6 @@ impl OffscreenFrameSnapshot {
         }
         drop(mapped);
         buffer.unmap();
-        if matches!(self.texture.format(), wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb) {
-            for px in out.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-        }
         out
     }
 }

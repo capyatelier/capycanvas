@@ -176,7 +176,10 @@ cargo run --locked --release -p layer-ui-driver --bin capy-film -- 972 594 2 < r
 ```
 
 The arguments are the logical window size, the scale and an optional refresh
-rate. Each input line is one JSON request, and each gets one JSON line back, with
+rate. Add `--hdr` to film as on an HDR screen: a 16-bit or 32-bit float drawing
+is then saved as half-float NumPy `.npy` pictures of the same name, in extended
+sRGB with 1.0 as plain white, so light brighter than white is kept. Each input
+line is one JSON request, and each gets one JSON line back, with
 an `error` when the app refuses it:
 
 | `do` | What it does |

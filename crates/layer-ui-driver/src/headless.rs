@@ -12,8 +12,9 @@ pub use ctk_runtime::services::FileChoice;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
-use layer_canvas_host::surface::{CameraFeedbackSample, CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use layer_canvas_host::surface::{CameraFeedbackSample, CanvasParent, CanvasSurface, Geometry, HdrOutput, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
+use layer_render_wgpu::SdrSurfaceColor;
 use layer_ui::{ContactPhase, ScreenInfo};
 use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
@@ -35,6 +36,7 @@ pub struct HeadlessAppConfig {
     pub downloads_dir: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
     pub screen: Option<ScreenInfo>,
+    pub hdr: bool,
 }
 
 impl Default for HeadlessAppConfig {
@@ -51,6 +53,7 @@ impl Default for HeadlessAppConfig {
                 extent: [1600, 1000],
                 ppi: Some(96),
             }),
+            hdr: false,
         }
     }
 }
@@ -116,6 +119,7 @@ pub type RecordedCanvasFrame = (u64, [u32; 2], Vec<u8>);
 
 struct HeadlessCanvasShared {
     driver: HeadlessPresentationDriver,
+    hdr: bool,
     presents: AtomicU64,
     last_extent: Mutex<[u32; 2]>,
     last_frame: Mutex<Option<ctk_headless::OffscreenFrameSnapshot>>,
@@ -137,8 +141,12 @@ impl HeadlessCanvasHandle {
         *self.shared.last_extent.lock().unwrap()
     }
 
+    pub fn last_frame(&self) -> Option<ctk_headless::OffscreenFrameSnapshot> {
+        self.shared.last_frame.lock().unwrap().clone()
+    }
+
     pub fn readback_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
-        let frame = self.shared.last_frame.lock().unwrap().clone()?;
+        let frame = self.last_frame()?;
         Some((frame.extent, frame.readback_bgra8()))
     }
 
@@ -156,9 +164,10 @@ struct HeadlessCanvasParent {
 }
 
 impl HeadlessCanvasParent {
-    fn new(driver: HeadlessPresentationDriver) -> (Arc<Self>, HeadlessCanvasHandle) {
+    fn new(driver: HeadlessPresentationDriver, hdr: bool) -> (Arc<Self>, HeadlessCanvasHandle) {
         let shared = Arc::new(HeadlessCanvasShared {
             driver,
+            hdr,
             presents: AtomicU64::new(0),
             last_extent: Mutex::new([0, 0]),
             last_frame: Mutex::new(None),
@@ -283,8 +292,8 @@ impl CanvasSurface for HeadlessCanvasSurface {
         unreachable!("headless canvas surface renders offscreen")
     }
 
-    fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
-        Ok(None)
+    fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> {
+        Ok(self.shared.hdr.then_some(HdrOutput::SystemMapped(SdrSurfaceColor::ExtendedSrgb)))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
@@ -625,6 +634,7 @@ impl HeadlessApp {
             extent: initial_size,
             ppi: Some(96),
         }));
+        let hdr = config.hdr;
         let remove_settings_on_drop = config.settings_path.is_none();
         let settings_path = config.settings_path.unwrap_or_else(|| {
             std::env::temp_dir().join(format!("capy-headless-settings-{}.json", layer_core::PortableId::random()))
@@ -646,7 +656,7 @@ impl HeadlessApp {
             services,
             platform(platform_box),
             move |embedded: HeadlessEmbeddedHost| {
-                let (parent, handle) = HeadlessCanvasParent::new(embedded.driver);
+                let (parent, handle) = HeadlessCanvasParent::new(embedded.driver, hdr);
                 *canvas_slot_init.lock().unwrap() = Some(handle);
                 Ok(CanvasHostInit {
                     parent,

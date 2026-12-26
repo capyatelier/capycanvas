@@ -1,13 +1,19 @@
 use std::cell::Cell;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 const WRITERS: usize = 24;
 
 #[derive(Clone, Copy)]
-pub enum Channels { Rgba, Bgra }
+pub enum Channels { Rgba, Bgra, RgbaHalf }
+
+impl Channels {
+    fn bytes(self) -> usize {
+        match self { Self::Rgba | Self::Bgra => 4, Self::RgbaHalf => 8 }
+    }
+}
 
 pub struct Picture {
     pub pixels: Vec<u8>,
@@ -46,7 +52,7 @@ impl Default for PngFrames {
 impl PngFrames {
     pub fn push(&self, file: PathBuf, picture: Picture) -> Result<(), String> {
         let ([left, _, width, _], end) = (picture.crop, picture.pixels.len() / picture.stride.max(1));
-        if (left + width) as usize * 4 > picture.stride || (picture.crop[1] + picture.crop[3]) as usize > end {
+        if (left + width) as usize * picture.channels.bytes() > picture.stride || (picture.crop[1] + picture.crop[3]) as usize > end {
             return Err(format!("{}: the crop leaves the picture", file.display()));
         }
         self.frames.send((file, picture)).map_err(|error| error.to_string())?;
@@ -62,18 +68,35 @@ impl PngFrames {
 
 fn write(file: &Path, picture: &Picture) -> Result<(), Box<dyn std::error::Error>> {
     let [left, top, width, height] = picture.crop;
-    let rgb: Vec<u8> = picture.pixels.chunks_exact(picture.stride).skip(top as usize).take(height as usize)
-        .flat_map(|row| &row.as_chunks::<4>().0[left as usize..(left + width) as usize])
-        .flat_map(|&[first, green, third, _]| match picture.channels {
-            Channels::Rgba => [first, green, third],
-            Channels::Bgra => [third, green, first],
-        }).collect();
-    let mut encoder = png::Encoder::new(BufWriter::new(File::create(file)?), width, height);
+    let size = picture.channels.bytes();
+    let pixels = picture.pixels.chunks_exact(picture.stride).skip(top as usize).take(height as usize)
+        .flat_map(|row| row[left as usize * size..(left + width) as usize * size].chunks_exact(size));
+    let rgb: Vec<u8> = match picture.channels {
+        Channels::Rgba => pixels.flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect(),
+        Channels::Bgra => pixels.flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect(),
+        Channels::RgbaHalf => pixels.flat_map(|pixel| &pixel[..6]).copied().collect(),
+    };
+    let mut output = BufWriter::new(File::create(file)?);
+    if matches!(picture.channels, Channels::RgbaHalf) {
+        output.write_all(&numpy_header(width, height))?;
+        output.write_all(&rgb)?;
+        return Ok(output.flush()?);
+    }
+    let mut encoder = png::Encoder::new(output, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     encoder.write_header()?.write_image_data(&rgb)?;
     Ok(())
+}
+
+fn numpy_header(width: u32, height: u32) -> Vec<u8> {
+    let array = format!("{{'descr': '<f2', 'fortran_order': False, 'shape': ({height}, {width}, 3), }}");
+    let length = (10 + array.len() + 1).next_multiple_of(64) - 10;
+    let mut header = b"\x93NUMPY\x01\x00".to_vec();
+    header.extend((length as u16).to_le_bytes());
+    header.extend(format!("{array:<0$}\n", length - 1).into_bytes());
+    header
 }
 
 #[cfg(test)]
@@ -90,6 +113,18 @@ mod tests {
     fn picture(shade: u8, crop: [u32; 4]) -> Picture {
         let pixels = (0..24).map(|index| shade.wrapping_add(index)).collect();
         Picture { pixels, stride: 12, channels: Channels::Bgra, crop }
+    }
+
+    #[test]
+    fn half_floats_are_written_unchanged_as_a_cropped_numpy_array() {
+        let file = std::env::temp_dir().join(format!("capy-half-{}.npy", std::process::id()));
+        write(&file, &Picture { pixels: (0..48).collect(), stride: 24, channels: Channels::RgbaHalf, crop: [1, 1, 2, 1] }).unwrap();
+        let written = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let (header, values) = written.split_at(128);
+        assert!(header.starts_with(b"\x93NUMPY\x01\x00\x76\x00{'descr': '<f2', 'fortran_order': False, 'shape': (1, 2, 3), }"));
+        assert_eq!(header.last(), Some(&b'\n'));
+        assert_eq!(values, [32, 33, 34, 35, 36, 37, 40, 41, 42, 43, 44, 45]);
     }
 
     #[test]

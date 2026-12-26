@@ -6,8 +6,10 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 struct Film { child: Child, replies: BufReader<ChildStdout> }
 
 impl Film {
-    fn launch() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_capy-film")).args(["480", "360", "1"])
+    fn launch() -> Self { Self::launch_with(&[]) }
+
+    fn launch_with(options: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_capy-film")).args(["480", "360", "1"]).args(options)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let replies = BufReader::new(child.stdout.take().unwrap());
         let mut film = Self { child, replies };
@@ -97,4 +99,24 @@ fn a_moving_filter_is_filmed_while_it_animates() {
     let frames = [2, 12].map(|frame| picture(&directory.join(format!("{frame:05}.png"))));
     std::fs::remove_dir_all(&directory).unwrap();
     assert!(frames[0] != frames[1], "the tape noise stood still");
+}
+
+#[test]
+fn an_hdr_film_keeps_light_brighter_than_white() {
+    let stem = std::env::temp_dir().join(format!("capy-film-hdr-{}", std::process::id()));
+    let (drawing, shot) = (stem.with_extension("source.png"), stem.with_extension("npy"));
+    let file = std::fs::File::create(&drawing).unwrap();
+    layer_color::photo::write_hdr_png_rows(file, [400, 300], layer_core::color::RgbSpace::Srgb, &Default::default(), false,
+        |_, row| { row.fill([4., 1., 0.25, 1.]); Ok(()) }).unwrap();
+    let mut film = Film::launch_with(&["--hdr"]);
+    assert_eq!(film.ask(json!({"do": "open", "files": [drawing]})), json!({"ok": true}));
+    assert_eq!(film.ask(json!({"do": "shot", "file": shot, "crop": [240, 180, 1, 1]})), json!({"ok": true}));
+    film.close();
+    let written = std::fs::read(&shot).unwrap();
+    for file in [&drawing, &shot] { std::fs::remove_file(file).unwrap(); }
+    let half = |channel: usize| u16::from_le_bytes([written[128 + channel * 2], written[129 + channel * 2]]);
+    let shown = layer_core::color::hdr::decode_pixel([half(0), half(1), half(2), 0x3c00]).unwrap();
+    for (code, light) in shown.into_iter().zip([4_f32, 1., 0.25]) {
+        assert!((code - (1.055 * light.powf(1. / 2.4) - 0.055)).abs() < 0.02, "{shown:?}");
+    }
 }

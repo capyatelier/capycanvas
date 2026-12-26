@@ -1,6 +1,6 @@
 [package]
 name = "png-frames"
-description = "Writes a sequence of pictures as PNG files on several threads"
+description = "Writes a sequence of pictures on several threads: PNG files, or NumPy arrays for half floats"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true

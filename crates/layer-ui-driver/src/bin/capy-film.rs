@@ -11,7 +11,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] < requests.jsonl";
+const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] [--hdr] < requests.jsonl";
 const PATIENCE: Duration = Duration::from_secs(120);
 const OPENING: Duration = Duration::from_secs(30);
 
@@ -78,7 +78,8 @@ fn main() {
         [width, height, scale, hz] => ([width as u32, height as u32], scale, hz),
         _ => { eprintln!("{USAGE}"); std::process::exit(2); }
     };
-    let config = HeadlessAppConfig::default().with_initial_size(size).with_scale(scale).with_refresh_hz(hz).with_stepped_loops();
+    let mut config = HeadlessAppConfig::default().with_initial_size(size).with_scale(scale).with_refresh_hz(hz).with_stepped_loops();
+    config.hdr = std::env::args().any(|word| word == "--hdr");
     let film = match HeadlessApp::launch(config).and_then(|app| app.wait_ready(PATIENCE).map(|_| app)) {
         Ok(app) => Film { app, pictures: PngFrames::default() },
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
@@ -233,7 +234,10 @@ impl Film {
     }
 
     fn save(&self, file: PathBuf, crop: Option<[u32; 4]>) -> Result<(), String> {
-        let ([width, height], pixels) = self.app.readback_composed_bgra8().ok_or("the canvas has no frame yet")?;
-        self.pictures.push(file, Picture { pixels, stride: width as usize * 4, channels: Channels::Bgra, crop: crop.unwrap_or([0, 0, width, height]) })
+        let frame = self.app.canvas().last_frame().ok_or("the canvas has no frame yet")?;
+        let ([width, height], hdr) = (frame.extent, frame.format() == wgpu::TextureFormat::Rgba16Float);
+        let (pixels, channels) = if hdr { (frame.readback(), Channels::RgbaHalf) } else { (frame.readback_bgra8(), Channels::Bgra) };
+        let file = if hdr { file.with_extension("npy") } else { file };
+        self.pictures.push(file, Picture { stride: pixels.len() / height.max(1) as usize, pixels, channels, crop: crop.unwrap_or([0, 0, width, height]) })
     }
 }

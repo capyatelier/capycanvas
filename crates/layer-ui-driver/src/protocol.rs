@@ -156,7 +156,7 @@ pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl F
         if Instant::now() >= deadline {
             return Err(timed_out.into());
         }
-        if !query.only_moving_effects || query.compiling_shaders { step(); }
+        if !query.only_moving_effects || query.compiling_shaders || !app.ui_settled() { step(); }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
