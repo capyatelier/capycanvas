@@ -1059,3 +1059,52 @@ fn finger_count_motion_landing_and_lift_order_table() {
         }
     }
 }
+
+#[test]
+fn canvas_single_hold_settles_and_uses_three_quarters_while_default_and_multi_finger_keep_400ms() {
+    let ms = 1_000_000u64;
+    let base = 1_000 * ms;
+    let policy = Policy::logical(1.0);
+
+    let mut still = Contacts::with_single_hold(SingleHold::Settling);
+    still.contact(1, Phase::Down, Some([100.0, 100.0]), base, policy, true);
+    assert_eq!(still.repeat_deadline(), Some(base + 300 * ms));
+    assert_eq!(still.advance(base + 299 * ms), None);
+    assert_eq!(still.advance(base + 300 * ms), Some(Intent::Hold));
+
+    let a11y = Policy { hold_ms: 1000, ..policy };
+    let mut slow_hold = Contacts::with_single_hold(SingleHold::Settling);
+    slow_hold.contact(1, Phase::Down, Some([100.0, 100.0]), base, a11y, true);
+    assert_eq!(slow_hold.repeat_deadline(), Some(base + 750 * ms));
+    assert_eq!(slow_hold.advance(base + 749 * ms), None);
+    assert_eq!(slow_hold.advance(base + 750 * ms), Some(Intent::Hold));
+
+    let mut settle = Contacts::with_single_hold(SingleHold::Settling);
+    settle.contact(1, Phase::Down, Some([100.0, 100.0]), base, policy, true);
+    assert_eq!(settle.contact(1, Phase::Move, Some([106.0, 100.0]), base + 50 * ms, policy, true), None);
+    assert_eq!(settle.repeat_deadline(), Some(base + 300 * ms));
+    assert_eq!(settle.contact(1, Phase::Move, Some([112.0, 100.0]), base + 120 * ms, policy, true), Some(Intent::Drag(Axis::Horizontal)));
+    assert_eq!(settle.repeat_deadline(), Some(base + 420 * ms));
+    assert_eq!(settle.advance(base + 419 * ms), None);
+    assert_eq!(settle.advance(base + 420 * ms), Some(Intent::Hold));
+
+    let mut past = Contacts::with_single_hold(SingleHold::Settling);
+    past.contact(1, Phase::Down, Some([100.0, 100.0]), base, policy, true);
+    past.contact(1, Phase::Move, Some([116.1, 100.0]), base + 80 * ms, policy, true);
+    assert_eq!(past.repeat_deadline(), None);
+    past.contact(1, Phase::Move, Some([100.0, 100.0]), base + 120 * ms, policy, true);
+    assert_eq!(past.repeat_deadline(), None, "crossing 2*slop cancels hold stickily");
+
+    let mut pair = Contacts::with_single_hold(SingleHold::Settling);
+    pair.contact(1, Phase::Down, Some([100.0, 100.0]), base, policy, true);
+    pair.contact(2, Phase::Down, Some([200.0, 100.0]), base + 10 * ms, policy, true);
+    assert_eq!(pair.repeat_deadline(), Some(base + 410 * ms), "two-finger hold stays 400 ms");
+    pair.contact(1, Phase::Move, Some([108.0, 100.0]), base + 50 * ms, policy, true);
+    assert_eq!(pair.repeat_deadline(), None, "two-finger hold cancels at 8 pt");
+
+    let mut default = Contacts::default();
+    default.contact(1, Phase::Down, Some([100.0, 100.0]), base, policy, true);
+    assert_eq!(default.repeat_deadline(), Some(base + 400 * ms));
+    default.contact(1, Phase::Move, Some([108.0, 100.0]), base + 50 * ms, policy, true);
+    assert_eq!(default.repeat_deadline(), None);
+}

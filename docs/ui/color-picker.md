@@ -223,7 +223,10 @@ opening a dropdown must not trigger canvas blur. Leaving the application still
 cancels temporary picking.
 
 Touch and hold on the canvas starts the same picker with the loupe lifted above
-the finger, so the finger does not hide it. The sampled point and the magnified
+the finger, so the finger does not hide it. The finger has to rest for three
+quarters of the long-press time (300 ms by default) within twice touch slop of
+where it landed; a shift past one slop starts the wait again. Opening the picker
+undoes what the finger painted or moved. The sampled point and the magnified
 view stay centered on the finger's contact, including when the loupe is clamped
 at a viewport edge; the crosshair at the loupe's center marks that contact. Pen
 and mouse sample at the pointer. Lifting accepts. A resting finger starts no

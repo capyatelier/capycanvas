@@ -232,6 +232,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_fill_finger(id, position, time_ns);
         if self.interaction.pointer.is_none() && self.require_idle().is_ok() {
             if self.eyedropper.calibration.is_none() {
+                if let Some(snapshot) = self.interaction.gesture_camera.take()
+                    && let Some(change) = self.restore_gesture_camera(snapshot)
+                {
+                    reply.change = reply.change.merged(change);
+                }
                 self.start_picker()?;
                 self.eyedropper.picking.consumed.push((PointerKind::Touch, id));
             }

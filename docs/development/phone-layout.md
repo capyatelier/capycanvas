@@ -378,7 +378,7 @@ painting.
 - **A finger stroke starts at once but stays provisional** during the chord
   window: a second finger withdraws it without an undo step so the fingers
   navigate, tap or scrub (three or more never navigate). If
-  the finger stays within touch slop for the long-press time, the stroke is
+  the finger comes to rest within twice touch slop, the stroke is
   withdrawn and the touch-and-hold color picker starts (`deferred_edits.rs`,
   `InputReply.cancel_paint`). The gesture recognizer admits the provisional
   contact with its original time and position, so taps, scrubs and navigation

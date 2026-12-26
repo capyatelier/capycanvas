@@ -29,6 +29,7 @@ pub const THIRD_FINGER_WITHDRAW_NS: u64 = THIRD_FINGER_WITHDRAW_MS as u64 * 1_00
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
 const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
+const SETTLING_TRAVEL_SLOPS: f32 = 2.0;
 const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 3.0;
 const SCRUB_TRANSVERSE_PER_TRAVEL: f32 = 0.5;
 
@@ -235,6 +236,14 @@ impl Policy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleHold { Still, Settling }
+impl SingleHold {
+    pub const fn duration_ns(self, policy: Policy) -> u64 {
+        match self { Self::Still => policy.hold_ns(), Self::Settling => policy.hold_ns() / 4 * 3 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent { Tap(u8), Drag(Axis), Transform, Hold, QuickPinch { outward: bool }, Scrub }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +285,7 @@ struct Chord {
     tap_travel: f32,
     disposition: Disposition,
     hold_ns: Option<u64>,
+    hold_anchor: [f32; 2],
     pair_origin: Option<[[f32; 2]; 2]>,
     pair_at_lift: Option<PairMotion>,
     pair_broken: bool,
@@ -300,9 +310,13 @@ impl Chord {
         (self.first_up_ns.is_some() && (2..=4).contains(&self.peak) && self.open() && self.within_tap_travel(slop) && self.joins_in_time(time_ns))
             .then_some(LeavingTap { first_ns: self.first_ns, fingers: self.peak, travel: self.tap_travel })
     }
-    fn arm_hold(&mut self, fingers: usize, policy: Policy) {
+    fn arm_hold(&mut self, fingers: usize, policy: Policy, single: SingleHold, anchor: [f32; 2]) {
         let pending = self.disposition == Disposition::Pending && !self.moved && self.timely();
-        self.hold_ns = (pending && (1..=3).contains(&fingers)).then(|| self.last_down_ns.saturating_add(policy.hold_ns()));
+        self.hold_anchor = anchor;
+        self.hold_ns = (pending && (1..=3).contains(&fingers)).then(|| {
+            let duration = if fingers == 1 { single.duration_ns(policy) } else { policy.hold_ns() };
+            self.last_down_ns.saturating_add(duration)
+        });
     }
     fn joins_in_time(&self, down_ns: u64) -> bool {
         self.first_ns != 0 && down_ns != 0 && down_ns.saturating_sub(self.first_ns) <= CHORD_NS
@@ -318,6 +332,7 @@ struct LeavingTap { first_ns: u64, fingers: usize, travel: f32 }
 #[derive(Clone, Debug)]
 pub struct Contacts {
     scope: u64,
+    single_hold: SingleHold,
     points: Vec<Track>,
     chord: Chord,
     leaving: Option<LeavingTap>,
@@ -327,10 +342,13 @@ pub struct Contacts {
 }
 impl Default for Contacts {
     fn default() -> Self {
-        Self { scope: 0, points: Vec::with_capacity(10), chord: Chord::default(), leaving: None, transform: None, completed_pair: None, withdrawn: false }
+        Self::with_single_hold(SingleHold::Still)
     }
 }
 impl Contacts {
+    pub fn with_single_hold(single_hold: SingleHold) -> Self {
+        Self { scope: 0, single_hold, points: Vec::with_capacity(10), chord: Chord::default(), leaving: None, transform: None, completed_pair: None, withdrawn: false }
+    }
     pub fn transform(&self) -> Option<Transform> { self.transform }
     pub fn motion_withdrawn(&self) -> bool { self.withdrawn }
     fn driving_indices(&self) -> Option<[usize; 2]> {
@@ -372,6 +390,7 @@ impl Contacts {
             track.position = pos;
         }
         self.chord.moved = false;
+        self.chord.hold_anchor = pos;
     }
     pub fn cancel(&mut self) {
         self.chord.disposition = Disposition::Rejected;
@@ -465,6 +484,7 @@ impl Contacts {
         if !eligible || backwards { self.cancel(); }
         self.chord.last_ns = self.chord.last_ns.max(time_ns);
         let control = control.filter(|_| self.points.len() == 1 && self.chord.peak == 1);
+        let mut single_travel = None;
         let axis = match control {
             Some(_) if self.chord.disposition == Disposition::Accepted(Intent::Hold) => {
                 self.chord.moved |= Axis::motion(origin, pos, policy.slop).is_some();
@@ -482,11 +502,21 @@ impl Contacts {
                     let axis = Axis::motion(origin, pos, policy.slop);
                     self.chord.moved |= axis.is_some();
                     self.chord.tap_travel = self.chord.tap_travel.max(travel);
+                    if self.points.len() == 1 && self.chord.peak == 1 { single_travel = Some(travel); }
                     axis
                 }
             }
         };
-        if self.chord.moved { self.chord.hold_ns = None; }
+        if let Some(travel) = single_travel.filter(|_| self.single_hold == SingleHold::Settling) {
+            if travel > policy.slop * SETTLING_TRAVEL_SLOPS {
+                self.chord.hold_ns = None;
+            } else if self.chord.hold_ns.is_some() && policy.moved_past(self.chord.hold_anchor, pos) {
+                self.chord.hold_anchor = pos;
+                self.chord.hold_ns = Some(time_ns.saturating_add(self.single_hold.duration_ns(policy)));
+            }
+        } else if self.chord.moved {
+            self.chord.hold_ns = None;
+        }
         if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
         if let Some(tap) = self.leaving
             && (tap.travel >= tap.fingers as f32 * policy.slop
@@ -602,7 +632,7 @@ impl Contacts {
         if !eligible || existing.is_some() || (chord.first_up_ns.is_some() && chord.disposition == Disposition::Pending) {
             chord.disposition = Disposition::Rejected;
         }
-        if self.leaving.is_none() { chord.arm_hold(count, policy); }
+        if self.leaving.is_none() { chord.arm_hold(count, policy, self.single_hold, pos); }
         let pair = (!chord.pair_broken && chord.peak <= 2 && self.leaving.is_none())
             .then(|| self.driving_indices().map(|[a, b]| [self.points[a].position, self.points[b].position]))
             .flatten();
@@ -619,7 +649,8 @@ impl Contacts {
         self.chord.accum = TransformAccum::default();
         if self.points.iter().any(|point| point.leaving) { return None; }
         let tap = self.leaving.take()?;
-        self.chord.arm_hold(self.points.len(), policy);
+        let anchor = self.points.first().map_or([0.0; 2], |p| p.position);
+        self.chord.arm_hold(self.points.len(), policy, self.single_hold, anchor);
         (self.chord.within_tap_travel(policy.slop) && tap.travel < tap.fingers as f32 * policy.slop && time_ns.saturating_sub(tap.first_ns) <= CHORD_NS)
             .then_some(Intent::Tap(tap.fingers as u8))
     }

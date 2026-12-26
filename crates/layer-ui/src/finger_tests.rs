@@ -14,6 +14,9 @@ fn finger_sample(s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, posi
     }
     reply
 }
+fn canvas_hold_ns(s: &UiSession<Recorder>) -> u64 {
+    contact_gestures::SingleHold::Settling.duration_ns(s.touch_policy().into())
+}
 fn finger_frames(s: &mut UiSession<Recorder>, ms: u64) {
     for tick in 0..4 {
         let time = 1_000_000_000 + (ms + tick) * 1_000_000;
@@ -182,7 +185,7 @@ fn finger_hold_withdraws_the_stroke_before_starting_the_picker() {
                 let checkpoint = s.engine.checkpoint();
                 finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
                 if rendered { finger_frames(&mut s, 12); }
-                let due = 1_010_000_000 + s.touch_policy().hold_ns();
+                let due = 1_010_000_000 + canvas_hold_ns(&s);
                 s.frame(due - 1, due - 1).unwrap();
                 assert!(s.color_picker_overlay().is_none());
                 let change = s.frame(due, due).unwrap();
@@ -209,7 +212,7 @@ fn withdrawn_finger_raw_samples_cannot_operate_the_held_picker() {
             surface_position: Point { x: position[0], y: position[1] }, ..event(&s, 1, PenPhase::Down, 1.) };
         assert!(s.input(pointer_input(1, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, position, raw.timestamp_ns)).unwrap().paint);
         if delivered { s.pen(raw); finger_frames(&mut s, 12); }
-        let due = raw.timestamp_ns + s.touch_policy().hold_ns();
+        let due = raw.timestamp_ns + canvas_hold_ns(&s);
         assert_eq!(s.frame(due, due).unwrap().cancel_finger, Some(1));
         assert!(s.color_picker_overlay().is_some());
         for phase in [PenPhase::Move, PenPhase::Up, PenPhase::Cancel] {
@@ -764,7 +767,7 @@ fn a_held_finger_wakes_at_its_clock_deadline_however_far_the_clock_ran_without_f
     s.state.settings.finger_drawing = FingerDrawing::Off;
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_frames(&mut s, 12);
-    let due = 1_010_000_000 + s.touch_policy().hold_ns();
+    let due = 1_010_000_000 + canvas_hold_ns(&s);
     let layer_render::FrameDemand::WaitUntil(deadline) = s.ui_demand() else { panic!("a held finger waits for its hold deadline") };
     for now_ns in [1_015_000_000, due, due + 1_000_000_000] {
         assert_eq!(s.clock_deadline_ns(deadline, now_ns), due);
@@ -777,7 +780,7 @@ fn a_finger_sample_past_its_hold_deadline_holds_before_the_timer_frame_runs() {
     s.state.settings.finger_drawing = FingerDrawing::Off;
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_frames(&mut s, 12);
-    let due_ms = 10 + u64::from(s.touch_policy().hold_ms);
+    let due_ms = 10 + canvas_hold_ns(&s) / 1_000_000;
     finger_sample(&mut s, 1, ContactPhase::Move, [251., 300.], due_ms - 1);
     assert!(s.color_picker_overlay().is_none());
     finger_sample(&mut s, 1, ContactPhase::Move, [251., 301.], due_ms + 50);
@@ -866,7 +869,7 @@ fn painting_finger_across_queued_up_stays_in_three_finger_tap_pinch_and_hold() {
     finger_sample(&mut pinch, 3, ContactPhase::Up, [580., 450.], 115);
 
     let mut hold = start_a_then_b(false);
-    let due_ns = 1_042_000_000 + hold.touch_policy().hold_ns();
+    let due_ns = 1_042_000_000 + canvas_hold_ns(&hold);
     finger_frames(&mut hold, 45);
     let layer_render::FrameDemand::WaitUntil(deadline) = hold.ui_demand() else {
         panic!("holding B alone across queued A Up must wait for its eyedropper hold deadline");
@@ -912,4 +915,100 @@ fn painting_finger_withdrawn_by_pair_then_third_finger_restores_view_and_scrubs(
     assert_eq!(s.state.camera.view(), cam0);
     assert_ne!(s.engine.checkpoint(), cp, "scrub after painting withdrawal clears the layer");
     assert!(s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty());
+}
+
+#[test]
+fn canvas_finger_hold_settles_up_to_two_slops_opens_at_three_quarters_and_ignores_steady_drags() {
+    let ns = |ms: u64| 1_000_000_000 + ms * 1_000_000;
+
+    for mode in [FingerDrawing::Off, FingerDrawing::On, FingerDrawing::MoveCanvas] {
+        let mut still = finger_session();
+        still.state.settings.finger_drawing = mode;
+        finger_sample(&mut still, 1, ContactPhase::Down, [300., 400.], 10);
+        finger_frames(&mut still, 12);
+        still.frame(ns(300), ns(300)).unwrap();
+        assert!(still.color_picker_overlay().is_none(), "{mode:?}: still finger must not open at 290 ms");
+        still.frame(ns(310), ns(310)).unwrap();
+        assert!(still.color_picker_overlay().is_some(), "{mode:?}: still finger must open at 300 ms");
+        finger_sample(&mut still, 1, ContactPhase::Up, [300., 400.], 350);
+
+        let mut a11y = finger_session();
+        a11y.state.settings.finger_drawing = mode;
+        a11y.set_touch_policy(TouchPolicy { hold_ms: 1000, ..Default::default() }).unwrap();
+        finger_sample(&mut a11y, 1, ContactPhase::Down, [300., 400.], 10);
+        finger_frames(&mut a11y, 12);
+        a11y.frame(ns(759), ns(759)).unwrap();
+        assert!(a11y.color_picker_overlay().is_none(), "{mode:?}: 1000 ms a11y must not open at 749 ms");
+        a11y.frame(ns(760), ns(760)).unwrap();
+        assert!(a11y.color_picker_overlay().is_some(), "{mode:?}: 1000 ms a11y must open at 750 ms");
+        finger_sample(&mut a11y, 1, ContactPhase::Up, [300., 400.], 800);
+
+        let mut drift = finger_session();
+        drift.state.settings.finger_drawing = mode;
+        let cam0 = drift.state.camera.view();
+        let cp0 = drift.engine.checkpoint();
+        finger_sample(&mut drift, 1, ContactPhase::Down, [300., 400.], 10);
+        for step in 1..=12u64 {
+            finger_sample(&mut drift, 1, ContactPhase::Move, [300. + step as f32, 400.], 10 + step * 10);
+            if step == 4 || step == 12 {
+                finger_frames(&mut drift, 10 + step * 10 + 1);
+            }
+        }
+        if mode == FingerDrawing::MoveCanvas {
+            assert_ne!(drift.state.camera.view(), cam0, "MoveCanvas pans during the 12 pt drift");
+        }
+        let layer_render::FrameDemand::WaitUntil(deadline) = drift.ui_demand() else {
+            panic!("{mode:?}: settling finger must schedule a wake at the restarted hold deadline");
+        };
+        let due_ns = drift.clock_deadline_ns(deadline, ns(132));
+        assert_eq!(due_ns, ns(90 + 300), "{mode:?}: wake deadline must follow restarted clock (8 pt crossed at 90 ms)");
+        drift.frame(ns(310), ns(310)).unwrap();
+        assert!(drift.color_picker_overlay().is_none(), "{mode:?}: restarted hold must not open at original 300 ms");
+        drift.frame(due_ns - 1, due_ns - 1).unwrap();
+        assert!(drift.color_picker_overlay().is_none(), "{mode:?}: must not open 1 ns before restarted deadline");
+        let change = drift.frame(due_ns, due_ns).unwrap();
+        assert!(drift.color_picker_overlay().is_some(), "{mode:?}: 12 pt drift then rest opens eyedropper");
+        assert_eq!(change.cancel_finger, (mode == FingerDrawing::On).then_some(1), "{mode:?}: Draw withdraws provisional stroke");
+        assert_eq!(drift.state.camera.view(), cam0, "{mode:?}: MoveCanvas undoes <= 16 pt pan when eyedropper opens");
+        finger_sample(&mut drift, 1, ContactPhase::Up, [312., 400.], 450);
+        finger_frames(&mut drift, 460);
+        assert_eq!(drift.engine.checkpoint(), cp0, "{mode:?}: no stroke commits after hold");
+        assert_eq!(drift.engine.metrics().committed_strokes, 0, "{mode:?}");
+
+        for speed in [40.0_f32, 60.0_f32] {
+            let mut steady = finger_session();
+            steady.state.settings.finger_drawing = mode;
+            let cam0 = steady.state.camera.view();
+            finger_sample(&mut steady, 1, ContactPhase::Down, [300., 400.], 10);
+            for step in 1..=80u64 {
+                let dt_ms = step * 10;
+                let x = 300. + speed * (dt_ms as f32 / 1000.0);
+                finger_sample(&mut steady, 1, ContactPhase::Move, [x, 400.], 10 + dt_ms);
+                steady.frame(ns(10 + dt_ms), ns(10 + dt_ms)).unwrap();
+                assert!(steady.color_picker_overlay().is_none(), "{mode:?} {speed} pt/s at {dt_ms} ms must never open eyedropper");
+            }
+            let end_x = 300. + speed * 0.8;
+            finger_sample(&mut steady, 1, ContactPhase::Up, [end_x, 400.], 820);
+            for dt in [20, 60, 120, 200] {
+                steady.frame(ns(820 + dt), ns(820 + dt)).unwrap();
+            }
+            assert_eq!(steady.engine.metrics().committed_strokes, u64::from(mode == FingerDrawing::On), "{mode:?} {speed} pt/s");
+            assert_eq!(steady.state.camera.view() != cam0, mode == FingerDrawing::MoveCanvas, "{mode:?} {speed} pt/s");
+        }
+
+        let mut past = finger_session();
+        past.state.settings.finger_drawing = mode;
+        let cam0 = past.state.camera.view();
+        finger_sample(&mut past, 1, ContactPhase::Down, [300., 400.], 10);
+        finger_sample(&mut past, 1, ContactPhase::Move, [320., 400.], 80);
+        finger_frames(&mut past, 82);
+        past.frame(ns(600), ns(600)).unwrap();
+        assert!(past.color_picker_overlay().is_none(), "{mode:?}: 20 pt then rest must not open eyedropper");
+        finger_sample(&mut past, 1, ContactPhase::Up, [320., 400.], 620);
+        for dt in [20, 60, 120, 200] {
+            past.frame(ns(620 + dt), ns(620 + dt)).unwrap();
+        }
+        assert_eq!(past.engine.metrics().committed_strokes, u64::from(mode == FingerDrawing::On), "{mode:?}: 20 pt drag draws in Draw");
+        assert_eq!(past.state.camera.view() != cam0, mode == FingerDrawing::MoveCanvas, "{mode:?}: 20 pt drag pans in MoveCanvas");
+    }
 }

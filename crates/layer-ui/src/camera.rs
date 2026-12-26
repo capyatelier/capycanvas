@@ -424,13 +424,23 @@ fn nearest([low, high]: [[f64; 2]; 2], point: [f64; 2]) -> [f64; 2] {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Navigation { #[default] Available, Active, Blocked }
 
-#[derive(Default)]
 pub struct TouchGesture {
     pub(crate) contacts: contact_gestures::Contacts,
     rotation: layer_core::RotationSnap,
     navigation: Navigation,
     latched_policy: Option<contact_gestures::Policy>,
     pub(crate) navigation_only: bool,
+}
+impl Default for TouchGesture {
+    fn default() -> Self {
+        Self {
+            contacts: contact_gestures::Contacts::with_single_hold(contact_gestures::SingleHold::Settling),
+            rotation: layer_core::RotationSnap::default(),
+            navigation: Navigation::default(),
+            latched_policy: None,
+            navigation_only: false,
+        }
+    }
 }
 impl TouchGesture {
     pub fn is_active(&self) -> bool { self.navigation == Navigation::Active && self.contacts.active() }

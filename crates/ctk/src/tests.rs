@@ -8119,3 +8119,78 @@ fn gesture_group_rule_three_withdraws_transform_for_third_finger_and_keeps_oppos
         vec![(Intent::Transform, PointerPhase::Move, false)],
     );
 }
+
+#[test]
+fn list_row_and_tile_holds_keep_400ms_and_cancel_at_8pt() {
+    use crate::*;
+    use contact_gestures::{Axis, Intent};
+    const SCROLL: u8 = 1;
+    const ROW: u8 = 2;
+    const TILE: u8 = 3;
+    struct HoldRig;
+    impl Component for HoldRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, Intent, PointerPhase);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), target: &u8, ev: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                SCROLL => LeafOffers::gestures(GestureOffers::scroll(Axis::Vertical)),
+                ROW => LeafOffers::from(GestureOffers::list_row(ev.source, true)),
+                TILE => LeafOffers::gestures(Pickup::Hold.offers()),
+                _ => LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            let container = paint.begin_hit_container(SCROLL);
+            paint.hit(Rect::new(0.0, 0.0, 200.0, 200.0), SCROLL);
+            paint.hit(Rect::new(0.0, 0.0, 200.0, 60.0), ROW);
+            paint.hit(Rect::new(0.0, 80.0, 60.0, 60.0), TILE);
+            paint.end_hit_container(container);
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            match input {
+                ComponentInput::LongPress(_) => Update::intent((hit.map_or(0, |h| h.target), Intent::Hold, PointerPhase::Down)),
+                ComponentInput::Pointer(ev, _) if ev.gesture.is_some() => {
+                    Update::intent((hit.map_or(0, |h| h.target), ev.gesture.unwrap(), ev.phase))
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let setup = || {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_gesture_policy(contact_gestures::Policy::logical(1.0));
+        comps.push(HoldRig);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        (comps, assembly.hits, shell)
+    };
+    for (target, start, shift, label) in [
+        (ROW, [40.0, 30.0], [8.0, 0.0], "list row"),
+        (TILE, [30.0, 110.0], [0.0, 8.0], "tile"),
+    ] {
+        let (mut comps, hits, mut shell) = setup();
+        let down = PointerEvent::touch(1, PointerPhase::Down, start, vp, 1_000 * ms).with_device_ns(1_000 * ms);
+        assert!(dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ()).intents_vec().is_empty());
+        assert!(comps.tick_gesture(&mut (), 1_399 * ms).0.intents_vec().is_empty(), "{label}: no hold at 399 ms");
+        assert_eq!(
+            comps.tick_gesture(&mut (), 1_400 * ms).0.intents_vec(),
+            vec![(target, Intent::Hold, PointerPhase::Down)],
+            "{label}: hold fires at 400 ms",
+        );
+
+        let (mut comps, hits, mut shell) = setup();
+        let down = PointerEvent::touch(2, PointerPhase::Down, start, vp, 1_000 * ms).with_device_ns(1_000 * ms);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
+        let moved = PointerEvent::touch(2, PointerPhase::Move, [start[0] + shift[0], start[1] + shift[1]], vp, 1_050 * ms).with_device_ns(1_050 * ms);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], moved, |_, _, _, _, _| false, |_, _| ());
+        assert!(comps.tick_gesture(&mut (), 1_400 * ms).0.intents_vec().is_empty(), "{label}: 8 pt move cancels hold at 400 ms");
+        assert!(comps.tick_gesture(&mut (), 1_900 * ms).0.intents_vec().is_empty(), "{label}: 8 pt move never restarts hold");
+    }
+}
