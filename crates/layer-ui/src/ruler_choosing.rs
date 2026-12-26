@@ -207,7 +207,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                         resolved.resolve_at(self.state.camera.input_transform().map(event.surface_position), 1. / self.ruler_unit().max(1e-6));
                         resolved
                     });
-                    if override_ruler.is_some_and(|c| c.direction.is_none()) {
+                    if override_ruler.is_some_and(|c| c.direction.is_none() && c.curve().is_none()) {
                         if let Some(r) = self.rulers.choosing.active.as_mut() { r.last_ts = r.last_ts.max(event.timestamp_ns); }
                         return Ok(());
                     }
@@ -564,7 +564,7 @@ mod tests {
                 s.cursor_input(Some(hover));
                 let snap = s.hover_ruler_constraint().expect("single enabled direction still shows hover line");
                 assert!(snap.is_perspective() && !snap.has_choices());
-                assert_eq!(snap.clipped_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }).len(), 1);
+                assert_eq!(snap.clipped_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, 1.).len(), 1);
             }
             let unit = s.ruler_unit();
             let start = [400., 700.];

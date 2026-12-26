@@ -176,7 +176,9 @@ impl VectorStroke {
 impl<B: CanvasRenderer> CanvasEngine<B> {
     fn push_vector_event(stroke: &mut VectorStroke, event: PenEvent, mut transform: ViewTransform, ruler: Option<RulerConstraint>, step: Option<crate::input::CurveStep>) -> bool {
         stroke.ruler = ruler;
-        if let Some(s) = step { stroke.curve_tol_doc = s.tolerance_doc; }
+        if let Some(s) = step {
+            stroke.curve_tol_doc = s.fill.map_or_else(|| layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(transform.surface_to_document[0].hypot(transform.surface_to_document[1]).max(1e-6)), |(_, _, _, tol)| tol);
+        }
         transform.surface_to_document[4] -= stroke.offset[0];
         transform.surface_to_document[5] -= stroke.offset[1];
         stroke.push(event, transform, step.map(|s| s.translated(layer_core::Point { x: -stroke.offset[0], y: -stroke.offset[1] })))

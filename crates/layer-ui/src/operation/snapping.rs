@@ -113,7 +113,7 @@ impl Snapping {
         let mut delta = [0.; 2];
         self.guides.clear();
         let guide_bounds = self.targets.iter().fold(bounds, |all, (_, bounds)| all.union(*bounds)).outset(24. * units);
-        if let Some(neighbours) = neighbours && let Some(p) = self.rulers.iter().find_map(|r| r.geometry.perspective()) {
+        if let Some(neighbours) = neighbours && let Some(p) = self.rulers.iter().find_map(|r| r.geometry.perspective()).filter(|p| !p.fisheye_active()) {
             if let Some(offset) = self.perspective_corner(position, neighbours, p, guide_bounds, units) { return offset; }
         } else {
             self.corner = None;

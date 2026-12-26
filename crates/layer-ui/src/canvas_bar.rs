@@ -228,7 +228,7 @@ impl CanvasBarEditorGroup {
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
             Self::GuideGrid => &["ruler_grid_size"],
-            Self::GuideAngle => &["ruler_angle", "ruler_lens", "ruler_turn"],
+            Self::GuideAngle => &["ruler_angle", "ruler_lens", "ruler_turn", "ruler_bend"],
             Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS, super::rulers::GUIDE_LINES],
         }
     }
@@ -556,6 +556,7 @@ struct PerspectivePick {
     locked: layer_core::PerspectiveOff,
     lines: usize,
     room: bool,
+    fisheye: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1391,6 +1392,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     locked: p.locked,
                     lines: p.line_count(),
                     room: p.next_extra_slot().is_some(),
+                    fisheye: p.fisheye_active(),
                 }
             }),
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),

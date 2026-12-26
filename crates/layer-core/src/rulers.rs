@@ -8,6 +8,7 @@ pub const MAX_PERSPECTIVE_SLOTS: usize = 6;
 pub const MAX_PERSPECTIVE_LINES: usize = 12;
 pub const PERSPECTIVE_CHOOSE_PX: f32 = 6.;
 pub const CURVE_FILL_TOLERANCE_PX: f64 = 0.1;
+const GUIDE_LINE_TOLERANCE_PX: f64 = 0.25;
 const PERSPECTIVE_ON_POINT_SCORE: f32 = 0.26;
 const PERSPECTIVE_SIDE_GAP: f32 = 0.1;
 const PERSPECTIVE_SIDE_LIMIT: f32 = 40.;
@@ -63,6 +64,14 @@ pub struct PerspectiveGrid {
 pub struct PerspectiveLine {
     pub slot: u8,
     pub through: Point,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerspectiveFisheye {
+    pub active: bool,
+    pub center: Point,
+    pub radius: f32,
+    pub bend: f32,
 }
 
 fn default_squares() -> [f32; 3] { Perspective::DEFAULT_SQUARES }
@@ -137,6 +146,8 @@ pub struct Perspective {
     pub locked: PerspectiveOff,
     #[serde(default, skip_serializing_if = "is_default_lines")]
     pub lines: [Option<PerspectiveLine>; MAX_PERSPECTIVE_LINES],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fisheye: Option<PerspectiveFisheye>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,6 +193,7 @@ pub struct RulerConstraint {
     on_point: bool,
     curve: Option<GuideCurve>,
     progress: Option<f64>,
+    fisheye: Option<(Affine, PerspectiveFisheye)>,
 }
 
 fn add(a: Point, b: Point, k: f32) -> Point { Point { x: a.x + b.x * k, y: a.y + b.y * k } }
@@ -276,12 +288,13 @@ struct GridFrame {
     inv: [f64; 9],
     size: f64,
     min_doc: f64,
+    fisheye: Option<(Affine, Affine, PerspectiveFisheye)>,
 }
 impl GridFrame {
-    fn new(map: crate::Projective, size: f64, doc_per_px: f64) -> Option<Self> {
+    fn new(map: crate::Projective, size: f64, doc_per_px: f64, fisheye: Option<(Affine, Affine, PerspectiveFisheye)>) -> Option<Self> {
         let inv = crate::Projective::invert(map.wide())?;
         if !(size > 0. && size.is_finite() && doc_per_px > 0. && doc_per_px.is_finite()) { return None; }
-        Some(Self { map, inv, size, min_doc: GRID_MIN_SCREEN_PX * doc_per_px })
+        Some(Self { map, inv, size, min_doc: GRID_MIN_SCREEN_PX * doc_per_px, fisheye })
     }
     fn t_at(&self, [x, y]: [f64; 2]) -> f64 { self.inv[6] * x + self.inv[7] * y + self.inv[8] }
     fn to_flat(&self, [x, y]: [f64; 2], sign: f64) -> Option<[f64; 2]> {
@@ -291,14 +304,51 @@ impl GridFrame {
             (self.inv[3] * x + self.inv[4] * y + self.inv[5]) / t,
         ])
     }
-    fn line_t_min(&self, axis: usize, coord: f64) -> f64 {
-        let row = axis * 3;
-        let gx = self.inv[row] - coord * self.inv[6];
-        let gy = self.inv[row + 1] - coord * self.inv[7];
-        crate::projective::MIN_WEIGHT_RATIO.max(self.min_doc * gx.hypot(gy) / self.size)
+    fn bent_grad_norm(&self, pt: [f64; 2], gx: f64, gy: f64) -> Option<f64> {
+        let Some((place, inv_place, fe)) = self.fisheye else { return Some(gx.hypot(gy)) };
+        let g = affine_f64(inv_place, pt, true);
+        let (dx, dy) = (g[0] - f64::from(fe.center.x), g[1] - f64::from(fe.center.y));
+        let r = dx.hypot(dy);
+        let Some(f) = fe.focal() else { return (r <= f64::from(fe.radius) + 1e-3).then(|| gx.hypot(gy)) };
+        if f * (r / f).atan() > f64::from(fe.radius) + 1e-3 { return None; }
+        if r < 1e-7 { return Some(gx.hypot(gy)); }
+        let wg = [f64::from(place.0[0]) * gx + f64::from(place.0[1]) * gy, f64::from(place.0[2]) * gx + f64::from(place.0[3]) * gy];
+        let (inv_r, inv_t) = (1. + (r / f).powi(2), r / (f * (r / f).atan()));
+        let proj = (wg[0] * dx + wg[1] * dy) / (r * r);
+        let wb_g = [inv_t * wg[0] + (inv_r - inv_t) * proj * dx, inv_t * wg[1] + (inv_r - inv_t) * proj * dy];
+        let wb = [
+            f64::from(inv_place.0[0]) * wb_g[0] + f64::from(inv_place.0[1]) * wb_g[1],
+            f64::from(inv_place.0[2]) * wb_g[0] + f64::from(inv_place.0[3]) * wb_g[1],
+        ];
+        Some(wb[0].hypot(wb[1]))
+    }
+    fn line_margin_at(&self, axis: usize, k: f64, pt: [f64; 2], sign: f64) -> f64 {
+        let (gx, gy) = self.line_gradient(axis, k);
+        let Some(gnorm) = self.bent_grad_norm(pt, gx, gy) else { return -1. };
+        self.t_at(pt) * sign - crate::projective::MIN_WEIGHT_RATIO.max(self.min_doc * gnorm / self.size)
+    }
+    fn bent_line_can_be_drawn(&self, axis: usize, k: f64, p0: [f64; 2], p1: [f64; 2]) -> bool {
+        let Some((place, inv_place, fe)) = self.fisheye else { return true };
+        let Some(f) = fe.focal() else { return true };
+        let [a, b] = [p0, p1].map(|p| { let g = affine_f64(inv_place, p, true); [g[0] - f64::from(fe.center.x), g[1] - f64::from(fe.center.y)] });
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        let (start, near) = (a[0] * d[0] + a[1] * d[1], (a[0] * d[1] - a[1] * d[0]).abs());
+        let far = a[0].hypot(a[1]).max(b[0].hypot(b[1])).max(near);
+        let slope = (self.t_at(p1) - self.t_at(p0)) / len;
+        let t_near = self.t_at(p0) - slope * start;
+        let (gx, gy) = self.line_gradient(axis, k);
+        let [m0, m1, m2, m3, ..] = place.0.map(f64::from);
+        let least = self.min_doc * (m0 * gx + m1 * gy).hypot(m2 * gx + m3 * gy) / (self.size * affine_norm(place));
+        let crowding = std::f64::consts::FRAC_2_PI.max(near / f) / f;
+        [near, (1. / crowding).clamp(near, far), far].into_iter().any(|r| t_near + slope.abs() * r >= least * (r * crowding).max(1.))
+    }
+    fn line_gradient(&self, axis: usize, k: f64) -> (f64, f64) {
+        let (row, coord) = (axis * 3, k * self.size);
+        (self.inv[row] - coord * self.inv[6], self.inv[row + 1] - coord * self.inv[7])
     }
     fn line_drawn_at(&self, axis: usize, k: f64, pt: [f64; 2], sign: f64) -> bool {
-        self.t_at(pt) * sign >= self.line_t_min(axis, k * self.size) - 1e-9
+        self.line_margin_at(axis, k, pt, sign) >= -1e-9
     }
     fn count_t_min(&self, axis: usize, bounds: Rect) -> f64 {
         let row = axis * 3;
@@ -335,7 +385,7 @@ fn grid_corner_scale(map: crate::Projective) -> f64 {
 impl Perspective {
     pub const DEFAULT_SQUARES: [f32; 3] = [1.; 3];
     pub fn new(place: Affine, points: PerspectivePoints) -> Self {
-        Self { place, points, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: Self::DEFAULT_SQUARES, extra: [None; 3], locked: PerspectiveOff::EMPTY, lines: [None; MAX_PERSPECTIVE_LINES] }
+        Self { place, points, eye: None, off: PerspectiveOff::EMPTY, grid: None, squares: Self::DEFAULT_SQUARES, extra: [None; 3], locked: PerspectiveOff::EMPTY, lines: [None; MAX_PERSPECTIVE_LINES], fisheye: None }
     }
     pub fn origin(self) -> Point { self.place.map(Point::default()) }
     pub fn horizon_axis(self) -> Option<Point> { unit(linear(self.place, Point { x: 1., y: 0. })) }
@@ -392,8 +442,143 @@ impl Perspective {
         matches!(self.points, PerspectivePoints::Two { .. } | PerspectivePoints::Three { .. })
             && self.can_move_slot(0) && self.can_move_slot(1) && (!self.has_point(2) || self.can_move_slot(2))
     }
+    pub fn active_fisheye(self) -> Option<PerspectiveFisheye> { self.fisheye.filter(|f| f.active) }
+    pub fn fisheye_active(self) -> bool { self.active_fisheye().is_some() }
+    pub fn toggle_fisheye(mut self, page: Point) -> Self {
+        if let Some(fe) = &mut self.fisheye { fe.active = !fe.active; return self; }
+        let Some(inv) = self.place.inverse() else { return self };
+        let radius = (0.45 * f64::from(page.x.min(page.y).max(1.)) / affine_norm(self.place).max(1e-6)) as f32;
+        if radius.is_finite() && radius > 0. { self.fisheye = Some(PerspectiveFisheye { active: true, center: inv.map(Point { x: page.x * 0.5, y: page.y * 0.5 }), radius, bend: 1. }); }
+        self
+    }
+    pub fn with_fisheye_bend(mut self, bend: f32) -> Self {
+        if let Some(fe) = &mut self.fisheye && bend.is_finite() { fe.bend = bend.clamp(0., 1.); }
+        self
+    }
+    pub fn move_fisheye_center(mut self, press: Point, current: Point, page: Point, catch_doc: f32) -> Self {
+        let (Some(mut fe), Some(inv)) = (self.active_fisheye(), self.place.inverse()) else { return self };
+        let mid = Point { x: page.x * 0.5, y: page.y * 0.5 };
+        let mut next = add(fe.center, sub(inv.map(current), inv.map(press)), 1.);
+        if self.place.map(next).distance(mid) < catch_doc { next = inv.map(mid); }
+        if (next.x * next.x + next.y * next.y).is_finite() { fe.center = next; self.fisheye = Some(fe); }
+        self
+    }
+    pub fn size_fisheye_rim(mut self, press: Point, current: Point, unit: f32) -> Self {
+        let (Some(mut fe), Some(inv)) = (self.active_fisheye(), self.place.inverse()) else { return self };
+        let min_r = (16. * unit / affine_norm(self.place).max(1e-6) as f32).max(0.01);
+        let next = (fe.radius + inv.map(current).distance(fe.center) - inv.map(press).distance(fe.center)).max(min_r);
+        if next.is_finite() && next > 0. { fe.radius = next; self.fisheye = Some(fe); }
+        self
+    }
+    pub fn fisheye_rim_distance(self, doc: Point) -> Option<(Point, f32)> {
+        let (fe, inv) = (self.active_fisheye()?, self.place.inverse()?);
+        let d = sub(inv.map(doc), fe.center);
+        let r = d.x.hypot(d.y);
+        let on = self.place.map(if r > 1e-6 { add(fe.center, d, fe.radius / r) } else { Point { x: fe.center.x + fe.radius, y: fe.center.y } });
+        Some((on, on.distance(doc)))
+    }
+    pub fn carry_fisheye(mut self, from: Self) -> Self {
+        let (Some(fe), Some(inv)) = (from.fisheye, self.place.inverse()) else { return self };
+        let (center, radius) = (inv.map(from.place.map(fe.center)), fe.radius * (affine_norm(from.place) / affine_norm(self.place).max(1e-6)) as f32);
+        if (center.x * center.x + center.y * center.y).is_finite() && radius.is_finite() && radius > 0. { self.fisheye = Some(PerspectiveFisheye { center, radius, ..fe }); }
+        self
+    }
+    fn warp_doc_f64(self, doc: [f64; 2], inverse: bool, clamp: bool) -> Option<[f64; 2]> {
+        let Some(fe) = self.active_fisheye() else { return Some(doc) };
+        if !inverse && fe.bend <= 1e-5 { return Some(doc); }
+        Some(affine_f64(self.place, fe.warp_g(affine_f64(self.place.inverse()?, doc, true), inverse, clamp)?, true))
+    }
+    pub fn bend_point(self, doc: Point) -> Point {
+        self.warp_doc_f64([f64::from(doc.x), f64::from(doc.y)], false, false).map_or(doc, |[x, y]| Point { x: x as f32, y: y as f32 })
+    }
+    pub fn unbend_point(self, doc: Point) -> Option<Point> {
+        self.warp_doc_f64([f64::from(doc.x), f64::from(doc.y)], true, false).map(|[x, y]| Point { x: x as f32, y: y as f32 })
+    }
+    pub fn unbend_clamped(self, doc: Point) -> Point {
+        self.warp_doc_f64([f64::from(doc.x), f64::from(doc.y)], true, true).map_or(doc, |[x, y]| Point { x: x as f32, y: y as f32 })
+    }
+    pub fn curve_for_ray(self, flat_doc: Point, flat_dir: Point) -> Option<GuideCurve> {
+        let (fe, inv) = (self.active_fisheye().filter(|f| f.bend > 1e-5)?, self.place.inverse()?);
+        let (g, dg) = (affine_f64(inv, [f64::from(flat_doc.x), f64::from(flat_doc.y)], true), affine_f64(inv, [f64::from(flat_dir.x), f64::from(flat_dir.y)], false));
+        GuideCurve::fisheye(self.place, fe.center, fe.radius, fe.bend, Point { x: (g[0] - f64::from(fe.center.x)) as f32, y: (g[1] - f64::from(fe.center.y)) as f32 }, Point { x: dg[0] as f32, y: dg[1] as f32 })
+    }
+    pub fn bend_piece(self, a: Point, b: Point, bounds: Option<Rect>, doc_per_px: f32) -> Vec<[Point; 2]> {
+        let Some(fe) = self.active_fisheye() else {
+            return match bounds { Some(r) => clip_ray(a, b, r).into_iter().collect(), None => vec![[a, b]] };
+        };
+        let Some(inv) = self.place.inverse() else { return Vec::new() };
+        let ga = affine_f64(inv, [f64::from(a.x), f64::from(a.y)], true);
+        let (dg, span) = if bounds.is_some() { (affine_f64(inv, [f64::from(b.x), f64::from(b.y)], false), None) } else {
+            let gb = affine_f64(inv, [f64::from(b.x), f64::from(b.y)], true);
+            let len = (gb[0] - ga[0]).hypot(gb[1] - ga[1]);
+            if len <= 1e-7 { return Vec::new(); }
+            ([(gb[0] - ga[0]) / len, (gb[1] - ga[1]) / len], Some((0., len)))
+        };
+        let (rel0, d_len) = ([ga[0] - f64::from(fe.center.x), ga[1] - f64::from(fe.center.y)], dg[0].hypot(dg[1]));
+        if !(d_len.is_finite() && d_len > 1e-9) { return Vec::new(); }
+        let d = [dg[0] / d_len, dg[1] / d_len];
+        let proj = rel0[0] * d[0] + rel0[1] * d[1];
+        let Some(f) = fe.focal() else {
+            let disc = proj * proj - (rel0[0] * rel0[0] + rel0[1] * rel0[1] - f64::from(fe.radius).powi(2));
+            if disc <= 0. { return Vec::new(); }
+            let (lo, hi) = match span { Some((s0, s1)) => ((-proj - disc.sqrt()).max(s0), (-proj + disc.sqrt()).min(s1)), None => (-proj - disc.sqrt(), -proj + disc.sqrt()) };
+            let at = |s: f64| { let [x, y] = affine_f64(self.place, [ga[0] + d[0] * s, ga[1] + d[1] * s], true); Point { x: x as f32, y: y as f32 } };
+            return if hi > lo + 1e-7 { vec![[at(lo), at(hi)]] } else { Vec::new() };
+        };
+        let closest = [rel0[0] - d[0] * proj, rel0[1] - d[1] * proj];
+        let Some(curve) = GuideCurve::fisheye(self.place, fe.center, fe.radius, fe.bend, Point { x: closest[0] as f32, y: closest[1] as f32 }, Point { x: d[0] as f32, y: d[1] as f32 }) else { return Vec::new() };
+        let limit = curve.limit().unwrap();
+        let (t0, t1) = span.map_or((-limit, limit), |(s0, s1)| {
+            let h = closest[0].hypot(closest[1]).hypot(f);
+            (((proj + s0) / h).atan().clamp(-limit, limit), ((proj + s1) / h).atan().clamp(-limit, limit))
+        });
+        curve.sample_segments(t0, t1, doc_per_px)
+    }
+    pub fn fisheye_circle_segments(self, doc_per_px: f32) -> Vec<[Point; 2]> {
+        let Some(fe) = self.active_fisheye() else { return Vec::new() };
+        let curve = GuideCurve::Ellipse { center: self.place.map(fe.center), axis_a: linear(self.place, Point { x: fe.radius, y: 0. }), axis_b: linear(self.place, Point { x: 0., y: fe.radius }) };
+        curve.sample_segments(0., std::f64::consts::TAU, doc_per_px)
+    }
+    pub fn bend_path(self, geom: &crate::authored::vector::PathGeometry, offset: Point, tolerance: f64) -> Option<crate::authored::vector::PathGeometry> {
+        use crate::authored::vector::{Anchor, AnchorKind, PathGeometry, Segment, Subpath};
+        if !self.active_fisheye().is_some_and(|fe| fe.bend > 1e-5) { return Some(geom.clone()); }
+        let (tol, ox, oy) = (tolerance.max(1e-3), f64::from(offset.x), f64::from(offset.y));
+        let map_pt = |p: [f64; 2]| { let [bx, by] = self.warp_doc_f64([p[0] + ox, p[1] + oy], false, false).unwrap(); [bx - ox, by - oy] };
+        fn fit(f: &impl Fn(f64) -> [f64; 2], t0: f64, t1: f64, tol: f64, depth: u8, out: &mut Vec<([[f64; 2]; 3], bool)>) {
+            let (p0, p1, p2, p3) = (f(t0), f(t0 + (t1 - t0) / 3.), f(t0 + 2. * (t1 - t0) / 3.), f(t1));
+            let c1 = std::array::from_fn(|i| (-5. * p0[i] + 18. * p1[i] - 9. * p2[i] + 2. * p3[i]) / 6.);
+            let c2 = std::array::from_fn(|i| (2. * p0[i] - 9. * p1[i] + 18. * p2[i] - 5. * p3[i]) / 6.);
+            let seg = Segment { from: p0, control: [c1, c2], to: p3 };
+            if depth >= 6 || [0.25, 0.5, 0.75].into_iter().all(|u| { let (a, b) = (seg.point(u), f(t0 + (t1 - t0) * u)); (a[0] - b[0]).hypot(a[1] - b[1]) <= tol }) {
+                out.push(([c1, c2, p3], false));
+            } else {
+                let mid = 0.5 * (t0 + t1);
+                fit(f, t0, mid, tol, depth + 1, out);
+                if let Some(last) = out.last_mut() { last.1 = true; }
+                fit(f, mid, t1, tol, depth + 1, out);
+            }
+        }
+        let subpaths = geom.subpaths().iter().map(|subpath| {
+            let mut raw = Vec::new();
+            for i in 0..subpath.segment_count() {
+                let (seg, start_kind, end_kind) = (subpath.segment(i), subpath.anchor(i).kind, subpath.anchor((i + 1) % subpath.len()).kind);
+                if raw.is_empty() { raw.push((map_pt(seg.from), [0.; 2], [0.; 2], start_kind)); }
+                let mut cubics = Vec::new();
+                fit(&|t| map_pt(seg.point(t)), 0., 1., tol, 0, &mut cubics);
+                for ([c1, c2, p3], smooth) in cubics {
+                    let prev = raw.last_mut().unwrap();
+                    prev.2 = [c1[0] - prev.0[0], c1[1] - prev.0[1]];
+                    raw.push((p3, [c2[0] - p3[0], c2[1] - p3[1]], [0.; 2], if smooth { AnchorKind::SMOOTH } else { end_kind }));
+                }
+            }
+            if subpath.closed && raw.len() > 1 { raw[0].1 = raw.pop().unwrap().1; }
+            Subpath::new(&raw.into_iter().map(|(p, i, o, k)| Anchor::new(p, i, o, k)).collect::<Vec<_>>(), subpath.closed)
+        }).collect();
+        PathGeometry::new(subpaths).ok()
+    }
     pub fn can_match_picture(self, target: Option<usize>) -> bool {
-        target.map_or_else(|| (0..3).all(|s| !self.is_settable(s) || self.can_move_slot(s)), |slot| self.can_move_slot(slot))
+        !self.fisheye_active()
+            && target.map_or_else(|| (0..3).all(|s| !self.is_settable(s) || self.can_move_slot(s)), |slot| self.can_move_slot(slot))
     }
     pub fn next_extra_slot(self) -> Option<usize> { self.extra.iter().position(Option::is_none).map(|i| i + 3) }
     pub fn snap_extra_point(self, p: Point, catch_doc: f32) -> Point {
@@ -571,6 +756,7 @@ impl Perspective {
                 let dy = (v * (1. - k)) as f32;
                 let shift = linear(self.place, Point { x: 0., y: dy });
                 self = self.transformed(Affine::translation(shift));
+                if let Some(fe) = &mut self.fisheye { fe.center.y -= dy; }
                 for pt in self.extra.iter_mut().flatten() { pt.y -= dy; }
                 for line in self.lines.iter_mut().flatten().filter(|l| l.slot >= 3) { line.through.y -= dy; }
             }
@@ -720,7 +906,7 @@ impl Perspective {
                     }
                     squares.swap(1, 2);
                 }
-                let mut next = Self { eye, off, locked, squares, ..Self::new(place, points) }.carry_extras(base, landed != slot);
+                let mut next = Self { eye, off, locked, squares, ..Self::new(place, points) }.carry_extras(base, landed != slot).carry_fisheye(base);
                 for s in 0..3 { if !next.has_point(s) { next.locked.set(s, false); } }
                 if let Some(g) = base.grid {
                     let face = if landed != slot { match g.face { PerspectiveFace::Left => PerspectiveFace::Right, PerspectiveFace::Right => PerspectiveFace::Left, f => f } } else { g.face };
@@ -760,16 +946,25 @@ impl Perspective {
         PerspectiveFace::ALL.into_iter().any(|face| self.face_enabled(face))
     }
     pub fn constraint(self, point: Point, grid: Option<(f32, f32)>, reach: f32) -> Option<RulerConstraint> {
+        let fe = self.active_fisheye();
+        let flat_point = self.unbend_point(point)?;
+        let curved_fe = fe.filter(|f| f.bend > 1e-5);
         if reach > 0.
-            && let Some((_, pt, dir)) = self.lines.iter().enumerate().filter_map(|(i, line)| {
-                let line = (*line)?;
-                if self.off.contains(usize::from(line.slot)) { return None; }
-                let (pt, dir) = self.line_ray(i)?;
-                let dist = cross(sub(point, pt), dir).abs();
-                (dist <= reach).then_some((dist, pt, dir))
+            && let Some((_, chosen)) = self.lines.iter().enumerate().filter_map(|(i, line)| {
+                let (pt, dir) = (!self.off.contains(usize::from((*line)?.slot))).then(|| self.line_ray(i)).flatten()?;
+                if let Some(fe) = curved_fe {
+                    let curve = self.curve_for_ray(pt, dir)?;
+                    let t = curve.follow(None, point);
+                    let on = curve.at(t);
+                    let d = on.distance(point);
+                    (d <= reach).then_some((d, RulerConstraint { fisheye: Some((self.place, fe)), ..RulerConstraint::curved(on, curve, Some(t)) }))
+                } else {
+                    let d = cross(sub(flat_point, pt), dir).abs();
+                    (d <= reach).then_some((d, RulerConstraint::single(pt, Some(dir))))
+                }
             }).min_by(|a, b| a.0.total_cmp(&b.0))
         {
-            return Some(RulerConstraint::single(pt, Some(dir)));
+            return Some(chosen);
         }
         let grid = grid.and_then(|(w, u)| Some((self.grid.filter(|g| g.snap)?.face, self.grid_frame(w, u)?)));
         let (mut choices, mut choice_origins, mut choice_count, mut on_point) = ([Point::default(); MAX_PERSPECTIVE_SLOTS], [point; MAX_PERSPECTIVE_SLOTS], 0usize, false);
@@ -778,7 +973,7 @@ impl Perspective {
             let Some(target) = self.target(slot) else { continue };
             let snapped = grid.as_ref().and_then(|(face, frame)| {
                 let const_axis = 1 - face.slots().iter().position(|&s| s == slot)?;
-                let fl = frame.to_flat([f64::from(point.x), f64::from(point.y)], 1.)?;
+                let fl = frame.to_flat([f64::from(flat_point.x), f64::from(flat_point.y)], 1.)?;
                 let base = (fl[const_axis] / frame.size).floor();
                 [base, base + 1.].into_iter().filter_map(|k| {
                     let mut pt = fl;
@@ -787,20 +982,34 @@ impl Perspective {
                     if !frame.line_drawn_at(const_axis, k, xy, 1.) { return None; }
                     let at = Point { x: xy[0] as f32, y: xy[1] as f32 };
                     let d = Self::target_direction(target, at)?;
-                    Some((cross(sub(point, at), d).abs(), at, d))
+                    let dist = if curved_fe.is_some() { self.bend_point(at).distance(point) } else { cross(sub(flat_point, at), d).abs() };
+                    Some((dist, at, d))
                 }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at, d)| (at, d))
             });
-            match snapped.or_else(|| Self::target_direction(target, point).map(|d| (point, d))) {
-                Some((at, d)) => if !choices[..choice_count].iter().any(|&c| cross(c, d).abs() < 1e-3) {
-                    (choices[choice_count], choice_origins[choice_count]) = (d, at);
-                    choice_count += 1;
-                },
+            match snapped.or_else(|| Self::target_direction(target, flat_point).map(|d| (flat_point, d))) {
+                Some((at_flat, d_flat)) => {
+                    let (at, d) = if curved_fe.is_some() {
+                        let Some(curve) = self.curve_for_ray(at_flat, d_flat) else { continue };
+                        let at = self.bend_point(at_flat);
+                        let Some(d) = curve_tangent(curve, curve.follow(None, at)) else { continue };
+                        (at, d)
+                    } else { (at_flat, d_flat) };
+                    if !choices[..choice_count].iter().any(|&c| cross(c, d).abs() < 1e-3) {
+                        (choices[choice_count], choice_origins[choice_count]) = (d, at);
+                        choice_count += 1;
+                    }
+                }
                 None => on_point = true,
             }
         }
         if choice_count == 0 && !on_point { return None; }
-        let direction = (choice_count == 1 && !on_point && choice_origins[0].distance(point) <= 1e-3).then_some(choices[0]);
-        Some(RulerConstraint { origin: point, direction, choices, choice_origins, choice_count: choice_count as u8, on_point, curve: None, progress: None })
+        let single_now = choice_count == 1 && !on_point && choice_origins[0].distance(point) <= 1e-3;
+        let curve = curved_fe.filter(|_| single_now).and_then(|fe| fisheye_curve_from_bent(self.place, fe, point, choices[0]));
+        Some(RulerConstraint {
+            origin: point, direction: (single_now && curved_fe.is_none()).then_some(choices[0]),
+            choices, choice_origins, choice_count: choice_count as u8, on_point,
+            curve, progress: curve.map(|c| c.follow(None, point)), fisheye: curved_fe.map(|fe| (self.place, fe)),
+        })
     }
     pub fn snap_grid_crossing(self, point: Point, page_width: f32, doc_per_px: f32) -> Option<Point> {
         let frame = self.grid.filter(|g| g.snap).and_then(|_| self.grid_frame(page_width, doc_per_px))?;
@@ -888,7 +1097,8 @@ impl Perspective {
     }
     fn grid_frame(self, page_width: f32, doc_per_px: f32) -> Option<GridFrame> {
         let g = self.grid?;
-        GridFrame::new(self.grid_map(page_width)?, f64::from(g.size), f64::from(doc_per_px.max(1e-4)))
+        let fisheye = self.active_fisheye().and_then(|fe| Some((self.place, self.place.inverse()?, fe)));
+        GridFrame::new(self.grid_map(page_width)?, f64::from(g.size), f64::from(doc_per_px.max(1e-4)), fisheye)
     }
     pub fn grid_size_px(self, page_width: f32) -> Option<f32> {
         let g = self.grid?;
@@ -1024,6 +1234,10 @@ impl Perspective {
     }
     pub fn grid_lines(self, bounds: Rect, page_width: f32, doc_per_px: f32) -> Vec<(usize, [Point; 2])> {
         let Some(frame) = self.grid_frame(page_width, doc_per_px) else { return Vec::new() };
+        let bounds = self.active_fisheye().map_or(bounds, |fe| {
+            let r = fe.focal().map_or(f64::from(fe.radius), |f| (f * (std::f64::consts::FRAC_PI_2 * f64::from(fe.bend)).min(std::f64::consts::FRAC_PI_2 - 0.05).tan()).min(f64::from(fe.radius) * 10.)) as f32;
+            Rect::around([(-r, -r), (r, -r), (r, r), (-r, r)].map(|(dx, dy)| self.place.map(Point { x: fe.center.x + dx, y: fe.center.y + dy })))
+        });
         let corners = bounds.corners().map(|p| [f64::from(p.x), f64::from(p.y)]);
         let mut out = Vec::new();
         for const_axis in 0..2 {
@@ -1052,17 +1266,25 @@ impl Perspective {
                 }
                 if b - a <= 1e-6 { continue; }
                 let mk = |o| if const_axis == 0 { [c, o] } else { [o, c] };
-                let (Some(mut pa), Some(mut pb)) = (frame.map.map_f64(mk(a)), frame.map.map_f64(mk(b))) else { continue };
-                let min_t = frame.line_t_min(const_axis, c);
-                let (ta, tb) = (frame.t_at(pa) - min_t, frame.t_at(pb) - min_t);
-                if ta < -1e-9 && tb < -1e-9 { continue; }
-                if ta < -1e-9 || tb < -1e-9 {
-                    let frac = (-ta / (tb - ta)).clamp(0., 1.);
-                    let cut = [pa[0] + (pb[0] - pa[0]) * frac, pa[1] + (pb[1] - pa[1]) * frac];
-                    if ta < -1e-9 { pa = cut; } else { pb = cut; }
-                }
+                let (Some(pa), Some(pb)) = (frame.map.map_f64(mk(a)), frame.map.map_f64(mk(b))) else { continue };
                 let (p0, p1) = (Point { x: pa[0] as f32, y: pa[1] as f32 }, Point { x: pb[0] as f32, y: pb[1] as f32 });
-                if p0.distance(p1) > 1e-3 { out.push((other, [p0, p1])); }
+                if p0.distance(p1) <= 1e-3 || !frame.bent_line_can_be_drawn(const_axis, k as f64, pa, pb) { continue; }
+                let margin = |q: Point| {
+                    let fl = self.unbend_clamped(q);
+                    frame.line_margin_at(const_axis, k as f64, [f64::from(fl.x), f64::from(fl.y)], 1.)
+                };
+                let mut shared = None;
+                for [mut s0, mut s1] in self.bend_piece(p0, p1, None, doc_per_px) {
+                    let (m0, m1) = (shared.unwrap_or_else(|| margin(s0)), margin(s1));
+                    shared = Some(m1);
+                    if m0 < -1e-9 && m1 < -1e-9 { continue; }
+                    if m0 < -1e-9 || m1 < -1e-9 {
+                        let frac = (-m0 / (m1 - m0)).clamp(0., 1.) as f32;
+                        let cut = Point { x: s0.x + (s1.x - s0.x) * frac, y: s0.y + (s1.y - s0.y) * frac };
+                        if m0 < -1e-9 { s0 = cut; } else { s1 = cut; }
+                    }
+                    if s0.distance(s1) > 1e-3 { out.push((other, [s0, s1])); }
+                }
             }
         }
         out
@@ -1205,11 +1427,45 @@ impl Perspective {
     pub fn horizon_line(self, bounds: Rect) -> Option<[Point; 2]> {
         (!self.is_isometric()).then(|| clip_ray(self.origin(), self.horizon_axis()?, bounds)).flatten()
     }
-    pub fn fan_lines(self, slot: usize, bounds: Rect, count: u8) -> Vec<[Point; 2]> {
+    pub fn fan_lines(self, slot: usize, bounds: Rect, count: u8, doc_per_px: f32) -> Vec<[Point; 2]> {
         if count == 0 { return Vec::new(); }
         let Some(target) = self.target(slot) else { return Vec::new() };
         let (corners, mid) = (bounds.corners(), Point { x: (bounds.min.x + bounds.max.x) * 0.5, y: (bounds.min.y + bounds.max.y) * 0.5 });
         let mut out = Vec::new();
+        if let Some(fe) = self.active_fisheye() {
+            let Some(inv) = self.place.inverse() else { return out };
+            let (r, f) = (f64::from(fe.radius), fe.focal().unwrap_or(1e4 * f64::from(fe.radius)));
+            let [cx, cy] = [f64::from(fe.center.x), f64::from(fe.center.y)];
+            let d = match target {
+                PerspectiveTarget::Parallel(dir) => { let Some(dg) = unit(linear(inv, dir)) else { return out }; [f64::from(dg.x), f64::from(dg.y), 0.] }
+                PerspectiveTarget::Point(pt) => {
+                    let [px, py] = affine_f64(inv, [f64::from(pt.x), f64::from(pt.y)], true);
+                    let l = (px - cx).hypot(py - cy).hypot(f);
+                    [(px - cx) / l, (py - cy) / l, f / l]
+                }
+            };
+            let h = d[0].hypot(d[1]);
+            let t = if h > 1e-9 { [-d[1] / h, d[0] / h, 0.] } else { [0., 1., 0.] };
+            let s = [-d[2] * t[1], d[2] * t[0], d[0] * t[1] - d[1] * t[0]];
+            let phi_max = ((r / f).sin() / s[2].abs()).min(1.).asin();
+            let step = 2. * phi_max / f64::from(count);
+            if step <= 1e-9 { return out; }
+            let phi_0 = if !self.is_isometric() && slot < 2 {
+                let (ht, hs) = (f * t[1], f * s[1] + cy * s[2]);
+                if ht < 0. { (-hs).atan2(-ht) } else { hs.atan2(ht) }
+            } else { 0. };
+            for k in (((-phi_max - phi_0) / step - 1e-9).ceil() as i32)..=(((phi_max - phi_0) / step + 1e-9).floor() as i32) {
+                let phi = phi_0 + f64::from(k) * step;
+                if phi <= -phi_max + 1e-7 || phi > phi_max + 1e-7 || (phi_max < std::f64::consts::FRAC_PI_2 - 1e-7 && phi >= phi_max - 1e-7) { continue; }
+                let (sp, cp) = phi.sin_cos();
+                let [nx, ny, nz] = [cp * t[0] + sp * s[0], cp * t[1] + sp * s[1], sp * s[2]];
+                let n2 = nx * nx + ny * ny;
+                if n2 <= 1e-12 { continue; }
+                let (a, b) = (affine_f64(self.place, [cx - f * nz * nx / n2, cy - f * nz * ny / n2], true), affine_f64(self.place, [-ny, nx], false));
+                out.extend(self.bend_piece(Point { x: a[0] as f32, y: a[1] as f32 }, Point { x: b[0] as f32, y: b[1] as f32 }, Some(bounds), doc_per_px));
+            }
+            return out;
+        }
         match target {
             PerspectiveTarget::Parallel(dir) => {
                 let side = Point { x: -dir.y, y: dir.x };
@@ -1304,7 +1560,7 @@ impl Perspective {
                 Self::new(Affine([u.x, u.y, v.x, v.y, origin.x, origin.y]), PerspectivePoints::Isometric)
             }
         };
-        if let Some(prev) = was { next = next.carry_grid(prev, page_size).carry_extras(prev, false); }
+        if let Some(prev) = was { next = next.carry_grid(prev, page_size).carry_extras(prev, false).carry_fisheye(prev); }
         next
     }
     fn limit_side(x: f32, other: Option<f32>, is_right: bool, gw: f32) -> Option<f32> {
@@ -1338,6 +1594,7 @@ impl Perspective {
                 let mid_x = inv.map(Point { x: page.x * 0.5, y: page.y * 0.5 }).x;
                 if let Some(next) = Self::limit_side(settle(*depth + du, mid_x), None, false, gw) { *depth = next; }
                 self = self.transformed(Affine::translation(Point { x: self.place.0[2] * dv, y: self.place.0[3] * dv }));
+                if let Some(fe) = &mut self.fisheye { fe.center.y -= dv; }
             }
             (PerspectivePoints::Two { left: Some(l), right } | PerspectivePoints::Three { left: Some(l), right, .. }, 0) => {
                 if let Some(next) = Self::limit_side(*l + du, *right, false, gw) { *l = next; }
@@ -1360,7 +1617,9 @@ impl Perspective {
         let du = if du.abs() < catch_doc / sx { 0. } else { du };
         let mid_y = inv.map(Point { x: page.x * 0.5, y: page.y * 0.5 }).y;
         let dv = if (dv - mid_y).abs() < catch_doc / sy { mid_y } else { dv };
-        self.transformed(Affine::translation(Point { x: self.place.0[0] * du + self.place.0[2] * dv, y: self.place.0[1] * du + self.place.0[3] * dv }))
+        let mut next = self.transformed(Affine::translation(Point { x: self.place.0[0] * du + self.place.0[2] * dv, y: self.place.0[1] * du + self.place.0[3] * dv }));
+        if let Some(fe) = &mut next.fisheye { fe.center.x -= du; fe.center.y -= dv; }
+        next
     }
     pub fn set_edge(mut self, dir: usize, start: Point, end: Point, chosen: Option<usize>, page_width: f32, doc_per_px: f32) -> Self {
         if !self.can_move_slot(dir) { return self; }
@@ -1423,6 +1682,9 @@ impl Perspective {
         if let Some(grid) = self.grid && (!finite_pt(grid.corner) || !(grid.size.is_finite() && grid.size > 0.)) {
             return Err(DocumentError::InvalidRuler("Invalid perspective grid"));
         }
+        if let Some(fe) = self.fisheye && (!finite_pt(fe.center) || !(fe.radius.is_finite() && fe.radius > 0.) || !(fe.bend.is_finite() && (0. ..=1.).contains(&fe.bend))) {
+            return Err(DocumentError::InvalidRuler("Invalid perspective fisheye"));
+        }
         match self.points {
             PerspectivePoints::One { depth } if !depth.is_finite() => return Err(DocumentError::InvalidRuler("Invalid ruler coordinates")),
             PerspectivePoints::Two { left, right } | PerspectivePoints::Three { left, right, .. } => {
@@ -1465,6 +1727,47 @@ fn affine_norm(affine: Affine) -> f64 {
     let [a, b, c, d, _, _] = affine.0.map(f64::from);
     let (p, q, r) = (a * a + b * b, c * c + d * d, a * c + b * d);
     (0.5 * (p + q + (p - q).hypot(2. * r))).sqrt()
+}
+
+fn affine_f64(a: Affine, p: [f64; 2], translate: bool) -> [f64; 2] {
+    let t = if translate { [f64::from(a.0[4]), f64::from(a.0[5])] } else { [0., 0.] };
+    [f64::from(a.0[0]) * p[0] + f64::from(a.0[2]) * p[1] + t[0], f64::from(a.0[1]) * p[0] + f64::from(a.0[3]) * p[1] + t[1]]
+}
+
+impl PerspectiveFisheye {
+    fn focal(self) -> Option<f64> {
+        (self.bend > 1e-5).then(|| 2. * f64::from(self.radius) / (std::f64::consts::PI * f64::from(self.bend)))
+    }
+    fn warp_g(self, g: [f64; 2], inverse: bool, clamp: bool) -> Option<[f64; 2]> {
+        let (dx, dy, rad) = (g[0] - f64::from(self.center.x), g[1] - f64::from(self.center.y), f64::from(self.radius));
+        let r = dx.hypot(dy);
+        if inverse && !clamp && r >= rad { return None; }
+        let s = match self.focal() {
+            Some(f) if r >= 1e-7 => if inverse { f * (r / f).min(std::f64::consts::FRAC_PI_2 - 1e-4).tan() / r } else { f * (r / f).atan() / r },
+            _ => 1.,
+        };
+        Some([f64::from(self.center.x) + dx * s, f64::from(self.center.y) + dy * s])
+    }
+}
+
+fn curve_tangent(curve: GuideCurve, t: f64) -> Option<Point> {
+    let lim = curve.limit().unwrap_or(f64::INFINITY);
+    let (a, b) = (curve.at_f64((t - 1e-4).max(-lim)), curve.at_f64((t + 1e-4).min(lim)));
+    unit(Point { x: (b[0] - a[0]) as f32, y: (b[1] - a[1]) as f32 })
+}
+
+fn fisheye_curve_from_bent(place: Affine, fe: PerspectiveFisheye, bent_doc: Point, bent_dir_doc: Point) -> Option<GuideCurve> {
+    let (inv, f) = (place.inverse()?, fe.focal()?);
+    let (gb, vb) = (affine_f64(inv, [f64::from(bent_doc.x), f64::from(bent_doc.y)], true), affine_f64(inv, [f64::from(bent_dir_doc.x), f64::from(bent_dir_doc.y)], false));
+    let (ux, uy) = (gb[0] - f64::from(fe.center.x), gb[1] - f64::from(fe.center.y));
+    let r = ux.hypot(uy).min(f64::from(fe.radius) * (1. - 1e-4));
+    let (gf, df) = if r < 1e-7 { ([ux, uy], vb) } else {
+        let (st, ct) = (r / f).min(std::f64::consts::FRAC_PI_2 - 1e-4).sin_cos();
+        let (h, rad) = (f * st / (ct * r), (ux * vb[0] + uy * vb[1]) / (r * r));
+        let k = 1. / (ct * ct) - h;
+        ([ux * h, uy * h], [h * vb[0] + k * rad * ux, h * vb[1] + k * rad * uy])
+    };
+    GuideCurve::fisheye(place, fe.center, fe.radius, fe.bend, Point { x: gf[0] as f32, y: gf[1] as f32 }, Point { x: df[0] as f32, y: df[1] as f32 })
 }
 
 fn orthogonal_axes(u: Point, v: Point) -> (Point, Point) {
@@ -1541,6 +1844,13 @@ impl GuideCurve {
     pub fn between(self, from: f64, to: f64, tolerance_doc: f64) -> impl Iterator<Item = (f32, Point)> {
         let n = self.steps(from, to, tolerance_doc);
         (1..n).map(move |i| { let u = i as f64 / n as f64; (u as f32, self.at(from + (to - from) * u)) })
+    }
+    pub fn sample_segments(self, from: f64, to: f64, doc_per_px: f32) -> Vec<[Point; 2]> {
+        if (to - from).abs() <= 1e-7 { return Vec::new(); }
+        let n = self.steps(from, to, GUIDE_LINE_TOLERANCE_PX * f64::from(doc_per_px.max(1e-4)));
+        let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { pts.push(self.at(from + (to - from) * (i as f64 / n as f64))); }
+        pts.windows(2).map(|w| [w[0], w[1]]).collect()
     }
     pub fn follow(self, last: Option<f64>, point: Point) -> f64 {
         const PHI: f64 = 0.618_033_988_749_894_9;
@@ -1750,13 +2060,14 @@ impl RulerGeometry {
 
 impl RulerConstraint {
     pub fn single(origin: Point, direction: Option<Point>) -> Self {
-        Self { origin, direction, choices: [Point::default(); MAX_PERSPECTIVE_SLOTS], choice_origins: [origin; MAX_PERSPECTIVE_SLOTS], choice_count: 0, on_point: false, curve: None, progress: None }
+        Self { origin, direction, choices: [Point::default(); MAX_PERSPECTIVE_SLOTS], choice_origins: [origin; MAX_PERSPECTIVE_SLOTS], choice_count: 0, on_point: false, curve: None, progress: None, fisheye: None }
     }
     pub fn curved(origin: Point, curve: GuideCurve, progress: Option<f64>) -> Self {
         Self { curve: Some(curve), progress, ..Self::single(origin, None) }
     }
     pub fn curve(self) -> Option<GuideCurve> { self.curve }
-    pub fn is_curved(self) -> bool { self.curve.is_some() }
+    pub fn is_curved(self) -> bool { self.curve.is_some() || self.fisheye.is_some() }
+    pub fn reset_choice(&mut self, origin: Point) { (self.origin, self.direction, self.curve, self.progress) = (origin, None, None, None); }
     pub fn progress(self) -> Option<f64> { self.progress }
     pub fn follow(&mut self, point: Point) -> Option<(Option<f64>, f64, Point)> {
         let curve = self.curve?;
@@ -1784,7 +2095,14 @@ impl RulerConstraint {
             (0..self.choice_count as usize).map(|i| (Some(i), Some(self.choices[i]))).chain(self.on_point.then_some((None, None))),
         ) {
             if let Some(i) = idx { self.origin = self.choice_origins[i]; }
-            self.direction = Some(d);
+            if let Some((place, fe)) = self.fisheye {
+                if let Some(curve) = fisheye_curve_from_bent(place, fe, self.origin, d) {
+                    self.progress = Some(curve.follow(None, self.origin));
+                    self.curve = Some(curve);
+                }
+            } else {
+                self.direction = Some(d);
+            }
         }
     }
     pub fn project(self, point: Point) -> Point {
@@ -1793,15 +2111,19 @@ impl RulerConstraint {
         add(self.origin, d, dot(sub(point, self.origin), d))
     }
     pub fn transform(self, m: [f32; 6]) -> [f32; 6] {
-        if self.curve.is_some() { return m; }
+        if self.is_curved() { return m; }
         let Some(d) = self.direction else { return if self.is_perspective() { [0., 0., 0., 0., self.origin.x, self.origin.y] } else { m }; };
         let (x, y) = (dot(d, Point { x: m[0], y: m[1] }), dot(d, Point { x: m[2], y: m[3] }));
         let t = self.project(Point { x: m[4], y: m[5] });
         [d.x * x, d.y * x, d.x * y, d.y * y, t.x, t.y]
     }
     pub fn clipped(self, bounds: Rect) -> Option<[Point; 2]> { clip_ray(self.origin, self.direction?, bounds) }
-    pub fn clipped_lines(self, bounds: Rect) -> Vec<[Point; 2]> {
-        if self.curve.is_some() { return Vec::new(); }
+    pub fn clipped_lines(self, bounds: Rect, doc_per_px: f32) -> Vec<[Point; 2]> {
+        if let Some(c) = self.curve { return c.limit().map_or_else(Vec::new, |l| c.sample_segments(-l, l, doc_per_px)); }
+        if let Some((place, fe)) = self.fisheye {
+            return (0..self.choice_count as usize).filter_map(|i| fisheye_curve_from_bent(place, fe, self.choice_origins[i], self.choices[i]))
+                .flat_map(|c| c.limit().map_or_else(Vec::new, |l| c.sample_segments(-l, l, doc_per_px))).collect();
+        }
         if let Some(d) = self.direction { return clip_ray(self.origin, d, bounds).into_iter().collect(); }
         (0..self.choice_count as usize).filter_map(|i| clip_ray(self.choice_origins[i], self.choices[i], bounds)).collect()
     }
@@ -1832,10 +2154,9 @@ where
             RulerGeometry::Symmetry { .. } => return None,
             RulerGeometry::Perspective(guide) => {
                 let c = guide.constraint(point, grid, reach)?;
-                let d = match c.direction.filter(|_| !c.is_perspective()) {
-                    Some(dir) => cross(sub(point, c.origin), dir).abs(),
-                    None => reach + point.distance(guide.origin()),
-                };
+                let d = if c.is_perspective() { reach + point.distance(guide.origin()) }
+                    else if let Some(dir) = c.direction { cross(sub(point, c.origin), dir).abs() }
+                    else { point.distance(c.origin) };
                 (d, c)
             }
             RulerGeometry::Ellipse { center, axis_a, axis_b } => {
@@ -2220,7 +2541,7 @@ mod tests {
         single_dir.off.set(2, true);
         let single_snap = choose_ruler([Ruler::new(identity(5), RulerGeometry::Perspective(single_dir))], start, 12., None).unwrap();
         assert!(single_snap.is_perspective() && !single_snap.has_choices() && single_snap.direction.is_some());
-        assert_eq!(single_snap.clipped_lines(Rect { min: p(0., 0.), max: page }).len(), 1);
+        assert_eq!(single_snap.clipped_lines(Rect { min: p(0., 0.), max: page }, 1.).len(), 1);
 
         let mut all_off = g1;
         for slot in 0..3 { all_off.off.set(slot, true); }
@@ -2231,12 +2552,12 @@ mod tests {
         assert!(!beat.is_perspective() && !beat.has_choices() && beat.direction == Some(p(1., 0.)));
 
         let bounds = Rect { min: p(0., 0.), max: page };
-        assert!(g1.fan_lines(0, bounds, 0).is_empty());
-        assert!(!g1.fan_lines(0, bounds, 10).is_empty());
+        assert!(g1.fan_lines(0, bounds, 0, 1.).is_empty());
+        assert!(!g1.fan_lines(0, bounds, 10, 1.).is_empty());
         let g2 = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
-        assert!(!g2.fan_lines(0, bounds, 10).is_empty());
+        assert!(!g2.fan_lines(0, bounds, 10, 1.).is_empty());
         let iso = Perspective::preset(PerspectivePreset::Isometric, page, None);
-        assert!(!iso.fan_lines(0, bounds, 10).is_empty());
+        assert!(!iso.fan_lines(0, bounds, 10, 1.).is_empty());
     }
     #[test]
     fn only_one_perspective_guide_works_per_layer() {
@@ -2780,7 +3101,7 @@ mod tests {
                 let xy = [f64::from(pt.x), f64::from(pt.y)];
                 let fl = frame.to_flat(xy, 1.).unwrap();
                 let k = (fl[const_axis] / frame.size).round();
-                assert!(frame.t_at(xy) >= frame.line_t_min(const_axis, k * frame.size) - 1e-4);
+                assert!(frame.line_margin_at(const_axis, k, xy, 1.) >= -1e-4);
             }
         }
 
@@ -3226,5 +3547,268 @@ mod tests {
         assert!(near_oval.is_curved());
         let near_straight = choose_ruler([r_ellipse, r_straight], p(200., 245.), 12., None).unwrap();
         assert!(!near_straight.is_curved());
+    }
+
+    #[test]
+    fn perspective_fisheye_formula_circle_bend_piece_bend_path_and_constraint() {
+        let page = p(800., 600.);
+        let base = Perspective::preset(PerspectivePreset::TwoPoint, page, None);
+        assert!(base.can_match_picture(None));
+
+        let fish = base.toggle_fisheye(page);
+        let fe = fish.active_fisheye().unwrap();
+        assert!((fe.bend - 1.).abs() < 1e-6);
+        assert!((fe.radius - 0.45 * 600.).abs() < 1e-2);
+        assert!(fish.place.map(fe.center).distance(p(400., 300.)) < 1e-2);
+        assert!(!fish.can_match_picture(None));
+
+        let rot = fish.transformed(Affine::around(p(400., 300.), [1.2, 0.9], 0.35, p(15., -10.)));
+        let rot_inv = rot.place.inverse().unwrap();
+        for bend in [0.25f32, 0.6, 1.0] {
+            let g = rot.with_fisheye_bend(bend);
+            let rfe = g.active_fisheye().unwrap();
+            let f = 2. * f64::from(rfe.radius) / (std::f64::consts::PI * f64::from(bend));
+            for &(dx, dy) in &[(0., 0.), (80., 30.), (-180., 220.), (600., -400.)] {
+                let flat_g = p(rfe.center.x + dx, rfe.center.y + dy);
+                let flat_doc = g.place.map(flat_g);
+                let bent_doc = g.bend_point(flat_doc);
+                let bent_g = rot_inv.map(bent_doc);
+                let r = f64::from(dx).hypot(f64::from(dy));
+                let exp_r = if r < 1e-6 { 0. } else { f * (r / f).atan() };
+                assert!((f64::from(bent_g.distance(rfe.center)) - exp_r).abs() < 1e-2, "bend={bend} r={r}");
+                if exp_r < f64::from(rfe.radius) - 1e-2 {
+                    assert!(g.unbend_point(bent_doc).unwrap().distance(flat_doc) < 0.05, "roundtrip bend={bend}");
+                } else {
+                    assert!(g.unbend_point(bent_doc).is_none());
+                    assert!(g.unbend_clamped(bent_doc).distance(flat_doc) < 0.05, "clamped unbend bend={bend}");
+                }
+            }
+            let outside = g.place.map(p(rfe.center.x + rfe.radius + 5., rfe.center.y));
+            assert!(g.unbend_point(outside).is_none());
+            assert!(g.constraint(outside, None, 12.).is_none());
+        }
+
+        let flat_fe = fish.with_fisheye_bend(0.);
+        assert!(flat_fe.curve_for_ray(p(400., 300.), p(1., 0.)).is_none());
+        assert_eq!(flat_fe.bend_point(p(460., 330.)), p(460., 330.));
+        assert_eq!(flat_fe.unbend_point(p(460., 330.)), Some(p(460., 330.)));
+        assert!(flat_fe.unbend_point(p(780., 300.)).is_none());
+        let c_flat = flat_fe.constraint(p(460., 330.), None, 12.).unwrap();
+        assert!(!c_flat.is_curved());
+
+        let rim_r = f64::from(fe.radius);
+        for offset_y in [-200., -40., 0., 90., 300.] {
+            let segs = fish.bend_piece(p(400., 300. + offset_y), p(1., 0.), Some(Rect { min: p(0., 0.), max: page }), 1.);
+            assert!(!segs.is_empty());
+            let (first, last) = (segs[0][0], segs.last().unwrap()[1]);
+            assert!(first.distance(p(400. - fe.radius, 300.)) < 0.5 || first.distance(p(400. + fe.radius, 300.)) < 0.5);
+            assert!(last.distance(p(400. - fe.radius, 300.)) < 0.5 || last.distance(p(400. + fe.radius, 300.)) < 0.5);
+            for [a, b] in segs {
+                assert!(f64::from(a.distance(p(400., 300.))) <= rim_r + 0.2);
+                assert!(f64::from(b.distance(p(400., 300.))) <= rim_r + 0.2);
+            }
+        }
+
+        let moved = fish.move_fisheye_center(p(400., 300.), p(450., 320.), page, 9.);
+        assert!(moved.place.map(moved.active_fisheye().unwrap().center).distance(p(450., 320.)) < 1e-2);
+        assert_eq!(moved.targets()[0], fish.targets()[0]);
+        let sized = moved.size_fisheye_rim(p(450. + fe.radius, 320.), p(450. + fe.radius - 40., 320.), 1.);
+        assert!((sized.active_fisheye().unwrap().radius - (fe.radius - 40.)).abs() < 1e-2);
+        let kept = sized.with_fisheye_bend(0.6).toggle_fisheye(page);
+        assert!(!kept.fisheye_active() && kept.can_match_picture(None));
+        let restored = kept.toggle_fisheye(page);
+        assert_eq!(restored.active_fisheye(), sized.with_fisheye_bend(0.6).active_fisheye());
+
+        let shifted_h = fish.move_horizon(p(400., 300.), p(400., 220.), page, 9.);
+        assert!(shifted_h.place.map(shifted_h.active_fisheye().unwrap().center).distance(p(400., 300.)) < 1e-2);
+        let carried = Perspective::preset(PerspectivePreset::ThreePoint, page, Some(moved));
+        assert!(carried.place.map(carried.active_fisheye().unwrap().center).distance(p(450., 320.)) < 0.5);
+
+        let mut bad = fish;
+        bad.fisheye.as_mut().unwrap().bend = 1.5;
+        assert!(bad.validate().is_err());
+        bad.fisheye.as_mut().unwrap().bend = 0.5;
+        bad.fisheye.as_mut().unwrap().radius = 0.;
+        assert!(bad.validate().is_err());
+
+        let with_grid = fish.with_grid_face(Some(PerspectiveFace::Floor), page);
+        let bounds = Rect { min: p(0., 0.), max: page };
+        assert!(!with_grid.grid_lines(bounds, page.x, 1.).is_empty());
+        assert!(!fish.fan_lines(0, bounds, 8, 1.).is_empty());
+        assert!(!fish.fisheye_circle_segments(1.).is_empty());
+
+        let rect_shape = crate::authored::vector::LiveShape {
+            kind: crate::authored::vector::ShapeKind::Rectangle { radii: [0.; 4] },
+            center: [400., 350.],
+            size: [220., 140.],
+            rotation: 0.,
+        };
+        let flat_geom = rect_shape.geometry().unwrap();
+        let bent_geom = fish.bend_path(&flat_geom, p(20., -15.), 0.25).unwrap();
+        for seg in bent_geom.segments() {
+            let mid = seg.point(0.5);
+            let doc_mid = p(mid[0] as f32 + 20., mid[1] as f32 - 15.);
+            assert!(doc_mid.distance(p(400., 300.)) < fe.radius);
+        }
+
+        let start = p(400., 420.);
+        let mut c = fish.constraint(start, None, 12.).unwrap();
+        assert!(c.is_curved() && c.curve().is_none() && c.has_choices());
+        let upright_t = c.choices[2];
+        c.resolve_at(add(start, upright_t, 20.), 1.);
+        let curve = c.curve().unwrap();
+        assert!(c.progress().is_some());
+        let (_, t_out, at_rim) = c.follow(p(400., 950.)).unwrap();
+        assert!((t_out.abs() - curve.limit().unwrap()).abs() < 1e-3);
+        assert!((at_rim.distance(p(400., 300.)) - fe.radius).abs() < 0.5);
+        let (_, t_back, at_back) = c.follow(p(400., 480.)).unwrap();
+        assert!(t_back.abs() < curve.limit().unwrap() - 0.05);
+        assert!(at_back.distance(p(400., 480.)) < 1.0);
+
+        let with_line = fish.add_line(0, p(400., 420.)).unwrap();
+        let straight = Ruler::new(identity(9), RulerGeometry::Straight { start: p(100., 428.), end: p(700., 428.) });
+        let persp = Ruler::new(identity(10), RulerGeometry::Perspective(with_line));
+        let bent_hit = choose_ruler([persp, straight], with_line.bend_point(p(400., 420.)), 12., None).unwrap();
+        assert!(bent_hit.is_curved() && !bent_hit.is_perspective());
+    }
+
+    #[test]
+    fn perspective_fisheye_fan_meridians_tolerance_bent_grid_and_smooth_anchors() {
+        use crate::authored::vector::{AnchorKind, LiveShape, ShapeKind};
+        let page = p(800., 600.);
+        let bounds = Rect { min: Point::default(), max: page };
+        let two = Perspective::preset(PerspectivePreset::TwoPoint, page, None).toggle_fisheye(page);
+
+        for slot in [0, 1] {
+            let segs = two.fan_lines(slot, bounds, 10, 1.);
+            let mut ys = Vec::new();
+            for [a, b] in &segs {
+                let (da, db) = (a.x - 400., b.x - 400.);
+                if (da <= 0. && db >= 0.) || (da >= 0. && db <= 0.) {
+                    let t = if (db - da).abs() > 1e-6 { -da / (db - da) } else { 0.5 };
+                    let y = a.y + (b.y - a.y) * t;
+                    if (y - 300.).abs() < two.active_fisheye().unwrap().radius - 1.
+                        && ys.iter().all(|prev: &f32| (prev - y).abs() > 0.5)
+                    {
+                        ys.push(y);
+                    }
+                }
+            }
+            ys.sort_by(|a, b| a.total_cmp(b));
+            assert!(ys.len() >= 9, "slot {slot}: expected at least 9 crossings on center upright, got {ys:?}");
+            assert!(ys.iter().any(|&y| (y - 300.).abs() < 0.25), "slot {slot}: one fan line lies on horizon");
+            let gaps: Vec<f32> = ys.windows(2).map(|w| w[1] - w[0]).collect();
+            let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+            for g in &gaps {
+                assert!((g - mean).abs() / mean <= 0.10, "slot {slot}: uneven fan gaps {gaps:?}");
+            }
+        }
+
+        let seg_dist = |q: Point, [a, b]: [Point; 2]| -> f32 {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let t = if dx * dx + dy * dy > 1e-9 { ((q.x - a.x) * dx + (q.y - a.y) * dy) / (dx * dx + dy * dy) } else { 0. }.clamp(0., 1.);
+            q.distance(p(a.x + dx * t, a.y + dy * t))
+        };
+        let shifted_one = Perspective::preset(PerspectivePreset::OnePoint, page, None)
+            .toggle_fisheye(page)
+            .move_fisheye_center(p(400., 300.), p(440., 350.), page, 0.);
+        let iso = Perspective::preset(PerspectivePreset::Isometric, page, None).toggle_fisheye(page);
+        for (tag, guide, slots) in [
+            ("2pt", two, &[0usize, 1, 2][..]),
+            ("1pt shifted", shifted_one, &[0, 1, 2]),
+            ("iso", iso, &[0, 1, 2]),
+        ] {
+            for &slot in slots {
+                let s0 = guide.with_fisheye_bend(0.).fan_lines(slot, bounds, 10, 1.);
+                let s1 = guide.with_fisheye_bend(0.01).fan_lines(slot, bounds, 10, 1.);
+                assert!(!s0.is_empty() && !s1.is_empty(), "{tag} slot {slot}");
+                for &[a, b] in &s1 {
+                    let mid = p(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                    for q in [a, mid, b] {
+                        let d = s0.iter().map(|&seg| seg_dist(q, seg)).fold(f32::INFINITY, f32::min);
+                        assert!(d < 1.0, "{tag} slot {slot}: bend 1% point {q:?} is {d:.3} px from bend 0%");
+                    }
+                }
+                for &[a, b] in &s0 {
+                    let mid = p(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                    for q in [a, mid, b] {
+                        let d = s1.iter().map(|&seg| seg_dist(q, seg)).fold(f32::INFINITY, f32::min);
+                        assert!(d < 1.0, "{tag} slot {slot}: bend 0% point {q:?} is {d:.3} px from bend 1%");
+                    }
+                }
+            }
+        }
+
+        for doc_per_px in [0.25f32, 1.0, 4.0] {
+            let segs = two.fisheye_circle_segments(doc_per_px);
+            let r = f64::from(two.active_fisheye().unwrap().radius);
+            let tol = GUIDE_LINE_TOLERANCE_PX * f64::from(doc_per_px);
+            for [a, b] in &segs {
+                let mid = [0.5 * f64::from(a.x + b.x) - 400., 0.5 * f64::from(a.y + b.y) - 300.];
+                let sagitta = (r - mid[0].hypot(mid[1])).abs();
+                assert!(sagitta <= tol * 1.05 + 1e-4, "doc_per_px={doc_per_px}: circle sagitta {sagitta} > {tol}");
+            }
+        }
+        let tiny_oval = GuideCurve::Ellipse { center: p(50., 50.), axis_a: p(4., 0.), axis_b: p(0., 3.) };
+        assert!(tiny_oval.sample_segments(0., std::f64::consts::TAU, 1.).len() < 24);
+
+        let mut grid_fish = two.with_grid_face(Some(PerspectiveFace::Floor), page).with_grid_size_px(48., page.x);
+        grid_fish.grid.as_mut().unwrap().snap = true;
+        let frame = grid_fish.grid_frame(page.x, 1.).unwrap();
+        let grid_segs = grid_fish.grid_lines(bounds, page.x, 1.);
+        assert!(!grid_segs.is_empty());
+        assert!(!grid_fish.with_fisheye_bend(0.).grid_lines(bounds, page.x, 1.).is_empty());
+        assert!(!grid_fish.with_fisheye_bend(0.5).grid_lines(bounds, page.x, 1.).is_empty());
+        for &(axis, [a, b]) in &grid_segs {
+            let const_axis = 1 - axis;
+            let mid_bent = p(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let mid_flat = grid_fish.unbend_clamped(mid_bent);
+            let mxy = [f64::from(mid_flat.x), f64::from(mid_flat.y)];
+            let fl = frame.to_flat(mxy, 1.).unwrap();
+            let k = (fl[const_axis] / frame.size).round();
+            assert!(frame.line_margin_at(const_axis, k, mxy, 1.) >= -0.05, "drawn grid segment violated bent spacing at {mid_bent:?}");
+        }
+        let fe = grid_fish.active_fisheye().unwrap();
+        let near_rim_bent = p(400. - fe.radius + 15., 340.);
+        let near_rim_flat = grid_fish.unbend_point(near_rim_bent).unwrap();
+        let nr_xy = [f64::from(near_rim_flat.x), f64::from(near_rim_flat.y)];
+        let nr_fl = frame.to_flat(nr_xy, 1.).unwrap();
+        let nr_k = (nr_fl[0] / frame.size).round();
+        assert!(GridFrame { fisheye: None, ..frame }.line_drawn_at(0, nr_k, nr_xy, 1.), "flat spacing would have drawn near rim");
+        assert!(!frame.line_drawn_at(0, nr_k, nr_xy, 1.), "bent spacing stops before rim");
+        assert!(!grid_fish.constraint(near_rim_bent, Some((page.x, 1.)), 0.).unwrap().has_grid_snap());
+        assert!(grid_fish.constraint(p(400., 430.), Some((page.x, 1.)), 0.).unwrap().has_grid_snap());
+
+        let mut skewed = grid_fish;
+        skewed.place = Affine([1.3, 0.4, -0.2, 0.7, 60., -40.]);
+        for (guide, unit) in [(grid_fish, 1.), (grid_fish, 0.25), (grid_fish.with_fisheye_bend(0.4), 1.), (skewed, 1.)] {
+            let frame = guide.grid_frame(page.x, unit).unwrap();
+            let (mut drawn, mut kept, mut all) = (0, 0, 0);
+            for axis in 0..2 {
+                for k in -400..=400 {
+                    let at = |o: f64| { let c = f64::from(k) * frame.size; frame.map.map_f64(if axis == 0 { [c, o] } else { [o, c] }) };
+                    let line: Vec<_> = (-600..=600).filter_map(|i| at(f64::from(i) * 0.5 * frame.size)).filter(|&q| frame.t_at(q) > crate::projective::MIN_WEIGHT_RATIO).collect();
+                    let (Some(&a), Some(&b)) = (line.first(), line.last()) else { continue };
+                    if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3 { continue; }
+                    let drawable = line.iter().any(|&q| frame.line_drawn_at(axis, f64::from(k), q, 1.));
+                    let can = frame.bent_line_can_be_drawn(axis, f64::from(k), a, b);
+                    assert!(can || !drawable, "axis {axis} line {k} would be missing");
+                    (drawn, kept, all) = (drawn + usize::from(drawable), kept + usize::from(can), all + 1);
+                }
+            }
+            assert!(drawn > 10 && kept * 5 < all, "{drawn} drawable, {kept} bent, {all} in all");
+        }
+
+        let floor_map = two.face(PerspectiveFace::Floor, p(400., 430.), page.x).unwrap();
+        let (ellipse_geom, _) = LiveShape { kind: ShapeKind::Ellipse, center: [60., 60.], size: [120., 120.], rotation: 0. }
+            .projected(floor_map, 0.25).unwrap();
+        let bent_ellipse = two.bend_path(&ellipse_geom, Point::default(), 0.25).unwrap();
+        assert!(bent_ellipse.subpaths()[0].anchors().all(|a| a.kind != AnchorKind::CORNER));
+        assert_eq!(bent_ellipse.subpaths()[0].anchors().filter(|a| a.kind == AnchorKind::SYMMETRIC).count(), 4);
+
+        let (rect_geom, _) = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [60., 60.], size: [120., 120.], rotation: 0. }
+            .projected(floor_map, 0.25).unwrap();
+        let bent_rect = two.bend_path(&rect_geom, Point::default(), 0.25).unwrap();
+        assert_eq!(bent_rect.subpaths()[0].anchors().filter(|a| a.kind == AnchorKind::CORNER).count(), 4);
     }
 }

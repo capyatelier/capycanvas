@@ -216,14 +216,19 @@ impl<B: CanvasRenderer> UiSession<B> {
         let [start, end] = self.layer_interaction.path.as_slice() else { return None };
         let (face, map, guide) = self.shape_face(*start, *end, self.shape_drag_square())?;
         let end = self.grid_crossing(guide, Some(face), *end);
-        let (c0, c1) = layer_core::Perspective::fit_face_rect(map, *start, end, constrain)?;
+        let (flat_start, flat_end) = (guide.unbend_point(*start)?, guide.unbend_clamped(end));
+        let (c0, c1) = layer_core::Perspective::fit_face_rect(map, flat_start, flat_end, constrain)?;
         let scale = guide.place.0[0].hypot(guide.place.0[1]).max(1e-6);
         if (c1.x - c0.x).abs().min((c1.y - c0.y).abs()) < min_size / scale { return None; }
         let shape = build(c0, c1, scale)?;
         let map_local = if offset == Point::default() { map } else {
             map.then(layer_core::Projective::from_affine(layer_core::Affine::translation(Point { x: -offset.x, y: -offset.y })))?
         };
-        shape.projected(map_local, OVERLAP_TOLERANCE)
+        let (geom, live) = shape.projected(map_local, OVERLAP_TOLERANCE)?;
+        if guide.active_fisheye().is_some_and(|fe| fe.bend > 1e-5) {
+            return guide.bend_path(&geom, offset, OVERLAP_TOLERANCE).map(|bent| (bent, None));
+        }
+        Some((geom, live))
     }
     fn projected_figure(&self, figure: &Figure) -> Option<(layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::LiveShape>)> {
         if matches!(figure.shape, FigureShape::Line | FigureShape::Path) { return None; }

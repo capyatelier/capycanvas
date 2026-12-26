@@ -77,7 +77,7 @@ mod rulers;
 pub use rulers::{
     CURVE_FILL_TOLERANCE_PX, GuideCurve, MAX_PERSPECTIVE_LINES, MAX_PERSPECTIVE_SLOTS,
     PERSPECTIVE_CHOOSE_PX, PERSPECTIVE_LENS_MAX_MM, PERSPECTIVE_LENS_MIN_MM, Perspective,
-    PerspectiveCamera, PerspectiveDirection, PerspectiveFace, PerspectiveGrid, PerspectiveLine,
+    PerspectiveCamera, PerspectiveDirection, PerspectiveFace, PerspectiveFisheye, PerspectiveGrid, PerspectiveLine,
     PerspectiveOff, PerspectivePoints, PerspectivePreset, PerspectiveTarget, Ruler,
     RulerConstraint, RulerGeometry, RulerKind, choose_ruler, match_edges_coincide, match_pair,
 };

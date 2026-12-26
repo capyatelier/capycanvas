@@ -2,7 +2,7 @@ use super::{effect_records, legacy_color_mode, selection_records, manifest::Mani
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
-    BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveFace, PerspectiveGrid, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
+    BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveFace, PerspectiveFisheye, PerspectiveGrid, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
 use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -234,15 +234,18 @@ fn encode_perspective(p:Perspective)->Result<Value,String> {
         let lines = p.lines.into_iter().flatten().map(|l| Ok::<_, String>(json!({"point": perspective_slot_name(p.points, usize::from(l.slot)), "through": v::encode_point(l.through)?}))).collect::<Result<Vec<_>, _>>()?;
         map.insert("lines".into(), Value::Array(lines));
     }
+    if let Some(fe) = p.fisheye {
+        map.insert("fisheye".into(), json!({"active": fe.active, "center": v::encode_point(fe.center)?, "radius": f64::from(fe.radius), "bend": f64::from(fe.bend)}));
+    }
     Ok(Value::Object(map))
 }
 fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
     let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"points")?)?;
     let (data,points)=match kind {
-        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
-        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
-        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
-        "isometric"=>{let data=fields(geometry,&["kind","place","points","off","grid","squares","extra","locked","lines"])?;(data,PerspectivePoints::Isometric)}
+        "one"=>{let data=fields(geometry,&["kind","place","points","depth","eye","off","grid","squares","extra","locked","lines","fisheye"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
+        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","eye","off","grid","squares","extra","locked","lines","fisheye"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
+        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","eye","off","grid","squares","extra","locked","lines","fisheye"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
+        "isometric"=>{let data=fields(geometry,&["kind","place","points","off","grid","squares","extra","locked","lines","fisheye"])?;(data,PerspectivePoints::Isometric)}
         name=>return Err(DecodeError::Unsupported(format!("Unknown perspective points {name}"))),
     };
     let values=v::array(v::required(data,"place")?,6)?;let mut place=[0.;6];for (slot,value) in place.iter_mut().zip(values) {*slot=v::finite_f32(value)?;}
@@ -287,8 +290,14 @@ fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
             *dst=Some(crate::PerspectiveLine {slot:parse_perspective_slot(points,v::string(v::required(l,"point")?)?)? as u8,through:v::parse_point(v::required(l,"through")?)?});
         }
     }
+    let fisheye=data.get("fisheye").map(|value|{
+        let f=fields(value,&["active","center","radius","bend"])?;
+        let (active,center,radius,bend)=(v::boolean(v::required(f,"active")?)?,v::parse_point(v::required(f,"center")?)?,v::finite_f32(v::required(f,"radius")?)?,v::finite_f32(v::required(f,"bend")?)?);
+        if !(radius>0. && (0. ..=1.).contains(&bend)) {return Err("Invalid perspective fisheye".into());}
+        Ok::<_,DecodeError>(PerspectiveFisheye {active,center,radius,bend})
+    }).transpose()?;
     if let PerspectivePoints::Two {left:Some(l),right:Some(r)}|PerspectivePoints::Three {left:Some(l),right:Some(r),..}=points && l==r {return Err("Ruler endpoints must be distinct".into());}
-    Ok(Perspective {place,points,eye,off,grid,squares,extra,locked,lines})
+    Ok(Perspective {place,points,eye,off,grid,squares,extra,locked,lines,fisheye})
 }
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}

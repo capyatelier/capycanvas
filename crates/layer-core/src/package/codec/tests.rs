@@ -222,6 +222,20 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
             },
             json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-240.0,"right":260.0,"off":["point_6"],"extra":[{"number":4,"point":[-240.0,-180.0]},{"number":6,"point":[260.0,-120.0]}],"locked":["left","point_4"],"lines":[{"point":"left","through":[10.0,20.0]},{"point":"point_4","through":[30.0,-40.0]}]}}]),
         ),
+        (
+            Perspective {
+                fisheye: Some(crate::PerspectiveFisheye { active: true, center: Point { x: 12., y: -8. }, radius: 240., bend: 0.75 }),
+                ..Perspective::new(place, PerspectivePoints::Two { left: Some(-240.), right: Some(260.) })
+            },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-240.0,"right":260.0,"fisheye":{"active":true,"center":[12.0,-8.0],"radius":240.0,"bend":0.75}}}]),
+        ),
+        (
+            Perspective {
+                fisheye: Some(crate::PerspectiveFisheye { active: false, center: Point { x: 0., y: 0. }, radius: 180., bend: 1. }),
+                ..Perspective::new(place, PerspectivePoints::Isometric)
+            },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"isometric","fisheye":{"active":false,"center":[0.0,0.0],"radius":180.0,"bend":1.0}}}]),
+        ),
     ];
     for (perspective, expected) in cases {
         let artwork = editable(guides(expected.clone()));
@@ -231,7 +245,7 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
     let unknown_members = [
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"four"}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"distance":500.0}}]),
-        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"radius":200.0}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":200.0,"bend":1.0,"extra":1}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"grid":{"face":"ceiling","corner":[0.0,10.0],"size":32.0}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"grid":{"face":"floor","corner":[0.0,10.0],"size":32.0,"extra":1}}}]),
         json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"squares":{"ceiling":1.5}}}]),
@@ -271,6 +285,10 @@ fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members(
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[0.0,0.0],"axis_b":[0.0,10.0]}}]),
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0],"axis_b":[10.0,10.0]}}]),
         json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0],"axis_a":[20.0,0.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"radius":200.0}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":0.0,"bend":1.0}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":200.0,"bend":1.5}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"fisheye":{"active":true,"center":[0.0,0.0],"radius":200.0,"bend":-0.1}}}]),
     ];
     let ellipse_expected = json!([{"id":id,"geometry":{"kind":"ellipse","center":[120.0,80.0],"axis_a":[40.0,30.0],"axis_b":[-15.0,20.0]}}]);
     let ellipse_artwork = editable(guides(ellipse_expected.clone()));

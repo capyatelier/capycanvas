@@ -668,7 +668,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("perspective-face", false),
         ("symmetry-mode", false), ("ruler_sections", false), ("perspective-directions", false), ("perspective-edge-sets", false),
         ("perspective-grid", false), ("ruler_grid_size", false), ("perspective-grid-snap", false), ("perspective-grid-square", false),
-        ("ruler_angle", false), ("ruler_lens", false), ("ruler_turn", false),
+        ("ruler_angle", false), ("ruler_lens", false), ("ruler_turn", false), ("ruler_bend", false),
         ("ruler-layer", false), ("pause_ruler", false), ("center_ruler", false), ("new_symmetry_ruler", false), ("new_perspective_ruler", false),
         ("guide-color", false), ("guide_opacity", false), ("guide_thickness", false), ("guide_lines", false),
     ]),

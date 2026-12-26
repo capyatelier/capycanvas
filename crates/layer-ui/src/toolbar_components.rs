@@ -815,6 +815,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "ruler_grid_size" => "size",
         "ruler_lens" => "zoom-in",
         "ruler_turn" => "rotate-right",
+        "ruler_bend" => "warp",
         "rotation_jitter" => "rotation-variation",
         "grain_depth" | "grain_depth@random" | "grain_fill_gaps" => "grain",
         "grain_paper_tooth" => "paper",

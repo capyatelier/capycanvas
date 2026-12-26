@@ -47,6 +47,7 @@ pub enum RulerAction {
     StartMarkSquare,
     ResetPerspectiveSquare,
     ToggleStationPoint,
+    ToggleFisheye,
     StartMatchPicture,
     StartAddPoint,
     ToggleLockPoint { slot: u8 },
@@ -103,9 +104,11 @@ pub(super) enum Grab {
     PerspectiveStation,
     PerspectiveGridCorner,
     PerspectiveLine(usize),
+    PerspectiveFisheyeCenter,
+    PerspectiveFisheyeRim,
 }
 impl Grab {
-    fn is_body(self) -> bool { matches!(self, Self::Body | Self::PerspectiveHorizon | Self::PerspectiveLine(_)) }
+    fn is_body(self) -> bool { matches!(self, Self::Body | Self::PerspectiveHorizon | Self::PerspectiveLine(_) | Self::PerspectiveFisheyeRim) }
 }
 pub(super) struct Drag {
     pub(super) original: Ruler,
@@ -129,17 +132,29 @@ impl Drag {
     fn geometry(&self, exact: bool, unit: f32, page: Point) -> RulerGeometry {
         let geometry = self.original.geometry;
         if let RulerGeometry::Perspective(perspective) = geometry {
+            let unbend = |pt: Point| perspective.unbend_clamped(pt);
             return RulerGeometry::Perspective(match self.part {
-                Grab::PerspectivePoint(slot) => perspective.move_point(slot, self.press, self.current, page, PERSPECTIVE_CATCH_PX * unit),
-                Grab::PerspectiveHorizon => perspective.move_horizon(self.press, self.current, page, PERSPECTIVE_CATCH_PX * unit),
-                Grab::PerspectiveEdge { dir: Some(dir), target } => perspective.set_edge(dir, self.press, self.current, target, page.x, unit),
-                Grab::PerspectiveStation => perspective.move_station(self.press, self.current, page),
-                Grab::PerspectiveGridCorner => {
-                    let corner = perspective.grid_corner().unwrap_or(self.press);
-                    let target = Point { x: corner.x + (self.current.x - self.press.x), y: corner.y + (self.current.y - self.press.y) };
-                    perspective.move_grid_corner(target, page.x, unit)
+                Grab::PerspectiveFisheyeCenter => perspective.move_fisheye_center(self.press, self.current, page, PERSPECTIVE_CATCH_PX * unit),
+                Grab::PerspectiveFisheyeRim => perspective.size_fisheye_rim(self.press, self.current, unit),
+                Grab::PerspectivePoint(slot) => {
+                    let (a, b) = match perspective.target(slot) {
+                        Some(layer_core::PerspectiveTarget::Point(pt)) => {
+                            let at = perspective.bend_point(pt);
+                            (pt, unbend(Point { x: at.x + self.current.x - self.press.x, y: at.y + self.current.y - self.press.y }))
+                        }
+                        _ => (unbend(self.press), unbend(self.current)),
+                    };
+                    perspective.move_point(slot, a, b, page, PERSPECTIVE_CATCH_PX * unit)
                 }
-                Grab::PerspectiveLine(index) => perspective.swing_line(index, self.current),
+                Grab::PerspectiveHorizon => perspective.move_horizon(unbend(self.press), unbend(self.current), page, PERSPECTIVE_CATCH_PX * unit),
+                Grab::PerspectiveEdge { dir: Some(dir), target } => perspective.set_edge(dir, unbend(self.press), unbend(self.current), target, page.x, unit),
+                Grab::PerspectiveStation => perspective.move_station(unbend(self.press), unbend(self.current), page),
+                Grab::PerspectiveGridCorner => {
+                    let corner = perspective.grid_corner().map_or(self.press, |c| perspective.bend_point(c));
+                    let target = Point { x: corner.x + (self.current.x - self.press.x), y: corner.y + (self.current.y - self.press.y) };
+                    perspective.move_grid_corner(unbend(target), page.x, unit)
+                }
+                Grab::PerspectiveLine(index) => perspective.swing_line(index, unbend(self.current)),
                 _ => perspective,
             });
         }
@@ -226,7 +241,7 @@ impl GuideGrip {
         let (a, b) = geometry.handles();
         nearest(&mut [b.map(|b| (b, Grab::End)), Some((a, Grab::Start))].into_iter().flatten()).or_else(|| {
             if self.handles_only { return None; }
-            let lines = guide_lines(geometry, self.bounds, center_gap(self.reach / HIT_DISTANCE));
+            let lines = guide_lines(geometry, self.bounds, self.reach / HIT_DISTANCE, true);
             nearest(&mut lines.into_iter().map(|line| (nearest_on(line, p), Grab::Body)))
         })
     }
@@ -241,8 +256,6 @@ impl GuideHits {
             || self.guides.iter().any(|&geometry| self.grip.grab(geometry, p).is_some())
     }
 }
-
-fn center_gap(unit: f32) -> f32 { 1.5 * unit }
 
 fn nearest_on([a, b]: [Point; 2], p: Point) -> Point {
     let (x, y) = (b.x - a.x, b.y - a.y);
@@ -276,16 +289,13 @@ fn caught_center(geometry: RulerGeometry, held: Option<Point>, free: Point, unit
     }
 }
 
-pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, gap: f32) -> Vec<[Point; 2]> {
+pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, unit: f32, gapped: bool) -> Vec<[Point; 2]> {
     if let RulerGeometry::Perspective(perspective) = geometry {
-        return perspective.horizon_line(bounds).into_iter().collect();
+        if perspective.is_isometric() { return Vec::new(); }
+        return perspective.horizon_axis().map_or_else(Vec::new, |u| perspective.bend_piece(perspective.origin(), u, Some(bounds), unit));
     }
     if let RulerGeometry::Ellipse { center, axis_a, axis_b } = geometry {
-        let curve = layer_core::GuideCurve::Ellipse { center, axis_a, axis_b };
-        let n = if gap > 0. { curve.steps(0., std::f64::consts::TAU, f64::from(gap / 6.)).max(16) } else { 32 };
-        let mut pts = Vec::with_capacity(n + 1);
-        for i in 0..=n { pts.push(curve.at(std::f64::consts::TAU * i as f64 / n as f64)); }
-        return pts.windows(2).map(|w| [w[0], w[1]]).collect();
+        return layer_core::GuideCurve::Ellipse { center, axis_a, axis_b }.sample_segments(0., std::f64::consts::TAU, unit);
     }
     let line = |origin, direction| RulerConstraint::single(origin, Some(direction)).clipped(bounds);
     let Some(guide) = geometry.symmetry() else {
@@ -295,7 +305,7 @@ pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, gap: f32) -> Ve
         return axis.clipped(bounds).into_iter().collect();
     };
     if guide.sections == 2 { return line(guide.center, guide.axis).into_iter().collect(); }
-    let gap = gap / (PI / f32::from(guide.sections)).sin();
+    let gap = if gapped { 1.5 * unit / (PI / f32::from(guide.sections)).sin() } else { 0. };
     guide.rays().filter_map(|ray| {
         let along = |p: Point| (p.x - guide.center.x) * ray.x + (p.y - guide.center.y) * ray.y;
         let ends = line(guide.center, ray)?.map(|p| along(p).max(gap));
@@ -459,6 +469,10 @@ impl<B: CanvasRenderer> UiSession<B> {
             RulerAction::StartMarkSquare => self.start_perspective_prompt(super::perspective_guides::PromptKind::MarkSquare, "Turn the grid on first")?,
             RulerAction::ResetPerspectiveSquare => self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry && let Some(g) = p.grid { *p = p.reset_square(g.face); })?,
             RulerAction::ToggleStationPoint => self.rulers.station_point = !self.rulers.station_point,
+            RulerAction::ToggleFisheye => {
+                let page = self.page_size();
+                self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry { *p = p.toggle_fisheye(page); })?;
+            }
             RulerAction::StartMatchPicture => self.start_match_picture()?,
             RulerAction::StartAddPoint => self.start_perspective_prompt(super::perspective_guides::PromptKind::AddPoint, "At most three extra points")?,
             RulerAction::ToggleLockPoint { slot } => self.change_ruler(|r| if let RulerGeometry::Perspective(p) = &mut r.geometry { *p = p.toggle_lock(usize::from(slot)); })?,
@@ -535,7 +549,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     fn add_symmetry(&mut self) -> Result<(), String> {
         let (center, bounds) = (self.page_middle(), self.page_bounds());
         let mut taken: Vec<_> = self.engine.document().rulers().filter(|r| r.geometry.kind() == RulerKind::Symmetry)
-            .flat_map(|r| guide_lines(r.geometry, bounds, 0.)).filter_map(|[from, to]| {
+            .flat_map(|r| guide_lines(r.geometry, bounds, 1., false)).filter_map(|[from, to]| {
                 let angle = (to.y - from.y).atan2(to.x - from.x);
                 let apart = (center.x - from.x) * angle.sin() - (center.y - from.y) * angle.cos();
                 (apart.abs() < 1.).then(|| wrapped(angle, PI))
@@ -610,8 +624,11 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         self.engine.document().working_rulers().find_map(|r| r.geometry.perspective())
     }
+    fn tool_uses_geometry(&self, g: RulerGeometry) -> bool {
+        self.tool_uses_ruler(g.kind()) && !(matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { shape: FigureShape::Line | FigureShape::Path, .. }) && g.perspective().is_some_and(Perspective::fisheye_active))
+    }
     fn guide_works(&self, ruler: &Ruler) -> bool {
-        !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && self.tool_uses_ruler(ruler.geometry.kind())
+        !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && self.tool_uses_geometry(ruler.geometry)
     }
     fn guide_rest(&self, ruler: &Ruler, sole: bool) -> Option<std::sync::Arc<str>> {
         if self.guide_works(ruler) { return None; }
@@ -686,6 +703,9 @@ impl<B: CanvasRenderer> UiSession<B> {
             s.details.disabled = !p.can_change_turn();
             s
         });
+        let bend = geometry.and_then(|g| g.perspective()).and_then(|p| p.active_fisheye()).map(|fe| {
+            setting("ruler_bend", MessageId::TOOL_PERSPECTIVE_BEND, NumericControl { default_value: Some(1.), ..NumericControl::percent() }, fe.bend)
+        });
         let look = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }).then_some(self.state.settings.guide_look);
         let look_items = look.into_iter().flat_map(|look| {
             [
@@ -695,7 +715,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             ].into_iter().flatten()
         });
         if self.rulers.matching.is_some() || self.rulers.prompt.is_some() { return look_items.collect(); }
-        sections.into_iter().chain(grid_size).chain(angle).chain(lens).chain(turn).chain(look_items).collect()
+        sections.into_iter().chain(grid_size).chain(angle).chain(lens).chain(turn).chain(bend).chain(look_items).collect()
     }
     pub(super) fn set_guide_look(&mut self, id: &str, value: f32) -> Result<bool, String> {
         let control = self.ruler_controls().into_iter().find(|c| c.id == id).ok_or("Choose the Ruler tool first")?;
@@ -731,6 +751,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             (_, Some(perspective), ..) if id == "ruler_grid_size" => RulerGeometry::Perspective(perspective.with_grid_size_px(value, self.page_size().x)),
             (_, Some(perspective), ..) if id == "ruler_lens" => RulerGeometry::Perspective(perspective.with_lens(value, self.page_size())),
             (_, Some(perspective), ..) if id == "ruler_turn" => RulerGeometry::Perspective(perspective.with_turn(value, self.page_size().x)),
+            (_, Some(perspective), ..) if id == "ruler_bend" => RulerGeometry::Perspective(perspective.with_fisheye_bend(value)),
             (_, _, Some(shown), Some(angle)) if id == "ruler_angle" && wrapped(value - shown, TAU) > ANGLE_ERROR => ruler.geometry.turned_to(angle + value - shown, self.page_middle()),
             _ => ruler.geometry,
         };
@@ -985,7 +1006,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                         }
                         return Ok(false);
                     }
-                    if let Some(selected) = self.selected_ruler() && let Some(g) = selected.geometry.perspective().filter(|g| !g.settable().is_empty()) {
+                    if let Some(selected) = self.selected_ruler() && let Some(g) = selected.geometry.perspective().filter(|g| !g.settable().is_empty() && g.unbend_point(p).is_some()) {
                         let target = self.active_edge_target(g);
                         self.start_ruler_drag(selected, true, Grab::PerspectiveEdge { dir: None, target }, p, false, selected);
                     } else if self.rulers.kind.exclusive() && self.engine.document().rulers().any(|r| r.geometry.kind() == self.rulers.kind) {
@@ -1032,12 +1053,12 @@ impl<B: CanvasRenderer> UiSession<B> {
                                     Some(s) => (s < 3 && g.can_move_slot(s)).then_some(s).into_iter().collect(),
                                     None => g.settable().iter().copied().filter(|&s| g.can_move_slot(s)).collect(),
                                 };
-                                (*dir, drag.back) = (g.choose_slot(drag.press, p, &among), ReturnToStart::default());
+                                (*dir, drag.back) = (g.choose_slot(g.unbend_clamped(drag.press), g.unbend_clamped(p), &among), ReturnToStart::default());
                             }
                             if dir.is_some() { drag.back.sample(p, dist_px, 1. / unit); }
                             drag.moved = dir.is_some();
                         }
-                        Grab::PerspectivePoint(_) | Grab::PerspectiveAway(_) | Grab::PerspectiveStation | Grab::PerspectiveGridCorner | Grab::PerspectiveLine(_) => drag.moved |= dist >= PERSPECTIVE_POINT_SLOP * unit,
+                        Grab::PerspectivePoint(_) | Grab::PerspectiveAway(_) | Grab::PerspectiveStation | Grab::PerspectiveGridCorner | Grab::PerspectiveLine(_) | Grab::PerspectiveFisheyeCenter | Grab::PerspectiveFisheyeRim => drag.moved |= dist >= PERSPECTIVE_POINT_SLOP * unit,
                         Grab::EllipseCreate if self.rulers.shape_drag.is_some() => drag.moved = !waiting,
                         _ => drag.moved |= dist > slop,
                     }
@@ -1126,7 +1147,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !drag.existing { self.rulers.selected = None; }
     }
     pub(super) fn choose_tool_ruler(&self, point: Point, grid: bool) -> Option<RulerConstraint> {
-        let rulers: Vec<_> = self.engine.document().working_rulers().filter(|r| self.tool_uses_ruler(r.geometry.kind())).collect();
+        let rulers: Vec<_> = self.engine.document().working_rulers().filter(|r| self.tool_uses_geometry(r.geometry)).collect();
         layer_core::choose_ruler(rulers, point, self.ruler_reach(), grid.then(|| (self.page_size().x, self.ruler_unit())))
     }
     pub(super) fn hover_ruler_constraint(&self) -> Option<RulerConstraint> {
@@ -1176,12 +1197,13 @@ impl<B: CanvasRenderer> UiSession<B> {
         let mut rulers: Vec<_> = self.engine.document().rulers().filter(|r| preview.is_none_or(|p| p.id != r.id) && hide_matching != Some(r.id)).chain(preview).collect();
         rulers.sort_by_key(|ruler| self.guide_works(ruler));
         let shade = |ruler: &Ruler| if self.guide_works(ruler) { look.color } else { GUIDE_GRAY };
+        let unit = self.ruler_unit();
         for ruler in &rulers {
             let color = shade(ruler);
             if let RulerGeometry::Perspective(perspective) = ruler.geometry {
                 self.append_perspective_overlay(segments, ruler, perspective, color, bounds, view);
             }
-            for [from, to] in guide_lines(ruler.geometry, bounds, center_gap(self.ruler_unit())) { segments.push(line(map(from), map(to), color)); }
+            for [from, to] in guide_lines(ruler.geometry, bounds, unit, true) { segments.push(line(map(from), map(to), color)); }
             if let RulerGeometry::Radial { center } = ruler.geometry && !editing {
                 let [x, y] = map(center);
                 segments.push(line([x - RADIAL_MARK, y], [x + RADIAL_MARK, y], color));
@@ -1190,7 +1212,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         let repeating = self.working_symmetry().is_some();
         if let Some(guide) = rulers.iter().find(|r| if editing { self.rulers.selected == Some(r.id) } else { repeating && r.geometry.kind() == RulerKind::Symmetry && self.guide_works(r) }) {
-            let shown = if let RulerGeometry::Radial { center } = guide.geometry { vec![[center; 2]] } else { guide_lines(guide.geometry, bounds, 0.) };
+            let shown = if let RulerGeometry::Radial { center } = guide.geometry { vec![[center; 2]] } else { guide_lines(guide.geometry, bounds, unit, false) };
             let lines: Vec<_> = shown.into_iter().map(|line| line.map(|p| { let [x, y] = map(p); Point { x, y } })).collect();
             if let Some(away) = away_mark(&lines, view, || self.canvas_covers()) {
                 for [from, to] in away { segments.push(mark([from.x, from.y], [to.x, to.y], shade(guide), look.opacity.max(AWAY_OPACITY))); }
@@ -1200,9 +1222,8 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !self.append_shape_drag_overlay(segments, bounds)
             && let Some(snap) = self.active_ruler_constraint().or_else(|| self.hover_ruler_constraint())
         {
-            for [from, to] in snap.clipped_lines(bounds) { segments.push(line(map(from), map(to), look.color)); }
+            for [from, to] in snap.clipped_lines(bounds, unit) { segments.push(line(map(from), map(to), look.color)); }
         }
-        let unit = self.ruler_unit();
         for ruler in rulers.iter().filter(|_| editing) {
             let selected = self.rulers.selected == Some(ruler.id);
             if let RulerGeometry::Perspective(perspective) = ruler.geometry {

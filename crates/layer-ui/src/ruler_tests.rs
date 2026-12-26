@@ -534,7 +534,7 @@ fn many_sections_draw_each_boundary_once_and_leave_the_center_open() {
             if !mode.admits(sections) { continue; }
             let center = Point { x: 100., y: 80. };
             let geometry = layer_core::RulerGeometry::Symmetry { center, end: Point { x: 100., y: 20. }, mode, sections };
-            let lines = crate::session::rulers::guide_lines(geometry, layer_core::Rect { min: Point::default(), max: Point { x: 200., y: 160. } }, 1.5);
+            let lines = crate::session::rulers::guide_lines(geometry, layer_core::Rect { min: Point::default(), max: Point { x: 200., y: 160. } }, 1., true);
             assert_eq!(lines.len(), if sections == 2 { 1 } else { usize::from(sections) }, "{mode:?} {sections}");
             if sections == 2 { continue; }
             let starts: Vec<_> = lines.iter().map(|l| l[0]).collect();
@@ -1491,6 +1491,7 @@ fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_se
         ("2 points".into(), Some(false)),
         ("3 points".into(), Some(false)),
         ("Isometric".into(), Some(false)),
+        ("Fisheye".into(), Some(false)),
         ("Match picture".into(), None),
         ("Add point".into(), None),
     ]);
@@ -2504,7 +2505,7 @@ fn perspective_face_respects_directions_keeps_choice_and_bar_shows_face_or_choic
     assert!(items[0].selected && items[0].label.as_ref() == "Auto");
     assert!(items[1].enabled && !items[2].enabled && !items[3].enabled, "walls dimmed when Upright is off");
     shape_pen_at(&mut s, 1, PenPhase::Hover, [400., 680.], 1_000_000);
-    assert_eq!(s.hover_ruler_constraint().unwrap().clipped_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }).len(), 2);
+    assert_eq!(s.hover_ruler_constraint().unwrap().clipped_lines(layer_core::Rect { min: Point::default(), max: s.page_size() }, 1.).len(), 2);
     shape_pen_at(&mut s, 2, PenPhase::Down, [400., 680.], 2_000_000);
     shape_pen_at(&mut s, 3, PenPhase::Move, [320., 600.], 3_000_000);
     assert_eq!(s.shape_face(Point { x: 400., y: 680. }, Point { x: 320., y: 600. }, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Floor));
@@ -4301,6 +4302,16 @@ fn ellipse_ruler_creation_square_perspective_face_handles_compact_grips_and_line
     assert!(!s.tool_uses_ruler(RulerKind::Ellipse), "Line ignores Ellipse ruler");
     pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
     assert!(!s.tool_uses_ruler(RulerKind::Ellipse), "Path ignores Ellipse ruler");
+
+    let large_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 240., y: 0. }, axis_b: Point { x: 0., y: 160. } };
+    let segs = crate::session::rulers::guide_lines(large_ellipse, layer_core::Rect { min: Point::default(), max: s.page_size() }, 1., true);
+    let curve = layer_core::GuideCurve::Ellipse { center: mid, axis_a: Point { x: 240., y: 0. }, axis_b: Point { x: 0., y: 160. } };
+    for [a, b] in &segs {
+        let m = Point { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) };
+        assert!(curve.at(curve.follow(None, m)).distance(m) <= 0.26);
+    }
+    let tiny_ellipse = layer_core::RulerGeometry::Ellipse { center: mid, axis_a: Point { x: 4., y: 0. }, axis_b: Point { x: 0., y: 3. } };
+    assert!(crate::session::rulers::guide_lines(tiny_ellipse, layer_core::Rect { min: Point::default(), max: s.page_size() }, 1., true).len() < 24);
 }
 
 #[test]
@@ -4384,4 +4395,228 @@ fn ellipse_ruler_guides_painting_vector_lines_and_vector_eraser_and_disables_sha
     stroke(&mut s, &mut seq, &erase_pts);
     let remaining: Vec<_> = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().map(|(_, p)| p.clone()).collect();
     assert!(remaining.is_empty() || remaining[0].geometry != paths[0].geometry, "vector eraser follows oval and cuts the arc");
+}
+
+#[test]
+fn perspective_fisheye_menu_bend_slider_circle_handles_remember_undo_and_disabled_modes() {
+    let mut s = page_session();
+    let page = s.page_size();
+    let mid = page_middle(&s);
+    pick_ruler(&mut s, RulerKind::Perspective);
+    assert!(s.state.tool_settings.iter().all(|c| c.id != "ruler_bend"));
+
+    let points_menu = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_choice_menu(bar.context, CanvasBarMenu::Perspective.id()).unwrap()
+    };
+    let choose_points = |s: &mut UiSession<Recorder>, label: &str| {
+        let item = points_menu(s).sections.concat().into_iter().find(|i| i.label == label).unwrap();
+        s.dispatch(item.action.unwrap()).unwrap();
+        s.frame(9, 9).unwrap();
+    };
+
+    for preset_name in ["1 point", "2 points", "3 points", "Isometric"] {
+        choose_points(&mut s, preset_name);
+        let menu = points_menu(&s);
+        let item = menu.sections[1].iter().find(|i| i.label == "Fisheye").expect("Fisheye in points menu");
+        assert_eq!(item.selected, Some(false), "{preset_name}");
+        assert!(item.enabled);
+    }
+
+    choose_points(&mut s, "2 points");
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleFisheye }).unwrap();
+    let g = selected_perspective(&s);
+    let fe = g.active_fisheye().unwrap();
+    assert!((fe.bend - 1.).abs() < 1e-5);
+    assert!(g.place.map(fe.center).distance(mid) < 1e-2);
+    assert!((fe.radius - 0.45 * page.x.min(page.y)).abs() < 1e-2);
+
+    let menu = points_menu(&s);
+    assert_eq!(menu.sections[1].iter().find(|i| i.label == "Fisheye").unwrap().selected, Some(true));
+    assert!(!menu.sections[1].iter().find(|i| i.label == "Match picture").unwrap().enabled);
+    assert!(s.dispatch(UiAction::Ruler { action: RulerAction::StartMatchPicture }).is_err());
+
+    let ids: Vec<_> = s.state.tool_settings.iter().map(|c| c.id).collect();
+    let bend_pos = ids.iter().position(|&id| id == "ruler_bend").unwrap();
+    let turn_pos = ids.iter().position(|&id| id == "ruler_turn").unwrap();
+    assert_eq!(bend_pos, turn_pos + 1);
+    let bend_ctrl = &s.state.tool_settings[bend_pos];
+    assert_eq!((bend_ctrl.numeric.min, bend_ctrl.numeric.max, bend_ctrl.value), (0., 1., 1.));
+    let angle_group = CanvasBarEditorGroup::GuideAngle;
+    let group_ids: Vec<_> = s.state.tool_settings.iter().filter(|c| angle_group.setting_ids().contains(&c.id)).map(|c| c.id).collect();
+    assert_eq!(group_ids, vec!["ruler_angle", "ruler_lens", "ruler_turn", "ruler_bend"]);
+    assert!(angle_group.title(s.state.tool_settings.iter().filter(|c| angle_group.setting_ids().contains(&c.id)).map(|c| c.label.as_ref()), s.localization()).contains("Bend"));
+
+    s.dispatch(UiAction::SetToolSetting { id: "ruler_bend".into(), value: 0.6 }).unwrap();
+    assert!((selected_perspective(&s).active_fisheye().unwrap().bend - 0.6).abs() < 1e-5);
+
+    let vp_before = selected_perspective(&s).targets()[0];
+    guide_drag(&mut s, &[[mid.x, mid.y], [mid.x + 55., mid.y - 30.]]);
+    let moved = selected_perspective(&s);
+    assert!(moved.place.map(moved.active_fisheye().unwrap().center).distance(Point { x: mid.x + 55., y: mid.y - 30. }) < 2.0);
+    assert_eq!(moved.targets()[0], vp_before);
+
+    let c_now = moved.place.map(moved.active_fisheye().unwrap().center);
+    let r_now = moved.active_fisheye().unwrap().radius;
+    guide_drag(&mut s, &[[c_now.x + r_now, c_now.y], [c_now.x + r_now - 45., c_now.y]]);
+    let sized = selected_perspective(&s);
+    assert!((sized.active_fisheye().unwrap().radius - (r_now - 45.)).abs() < 2.0);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleFisheye }).unwrap();
+    assert!(!selected_perspective(&s).fisheye_active());
+    assert!(s.state.tool_settings.iter().all(|c| c.id != "ruler_bend"));
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleFisheye }).unwrap();
+    assert_eq!(selected_perspective(&s).active_fisheye(), sized.active_fisheye());
+    invoke(&mut s, CommandId::Undo);
+    assert!(!selected_perspective(&s).fisheye_active());
+    invoke(&mut s, CommandId::Redo);
+    assert!(selected_perspective(&s).fisheye_active());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    let mark_btn = s.state.tool_extra.iter().find_map(|o| match o {
+        ToolOption::Button { id: "perspective-grid-square", item, .. } => Some(item.enabled),
+        _ => None,
+    }).unwrap();
+    assert!(!mark_btn, "Fit grid to a square dimmed while Fisheye is on");
+    assert!(s.dispatch(UiAction::Ruler { action: RulerAction::StartMarkSquare }).is_err());
+
+    let mut overlay = Vec::new();
+    s.append_ruler_overlay(&mut overlay);
+    assert!(overlay.len() > 30, "fisheye circle, bent horizon and bent grid drawn as segments");
+
+    let fisheye_guide = selected_perspective(&s);
+    let unit = s.ruler_unit();
+    let poster = [
+        Point { x: mid.x - 160., y: mid.y + 80. },
+        Point { x: mid.x + 60., y: mid.y + 80. },
+        Point { x: mid.x + 60., y: mid.y + 220. },
+        Point { x: mid.x - 160., y: mid.y + 220. },
+    ];
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::TransformDistort);
+    s.operation.snapping = false;
+    for (i, to) in poster.into_iter().enumerate() {
+        let from = s.operation.quad()[i];
+        s.transform_pen(event(&s, 1, PenPhase::Down, 1.), from).unwrap();
+        s.transform_pen(event(&s, 2, PenPhase::Move, 1.), to).unwrap();
+        s.transform_pen(event(&s, 3, PenPhase::Up, 1.), to).unwrap();
+    }
+    invoke(&mut s, CommandId::TransformSnapping);
+    let dir_r = layer_core::Perspective::target_direction(fisheye_guide.targets()[1], poster[0]).unwrap();
+    let perp_r = Point { x: -dir_r.y, y: dir_r.x };
+    let on_line = Point { x: poster[0].x + dir_r.x * 140., y: poster[0].y + dir_r.y * 140. };
+    let near_line = Point { x: on_line.x + perp_r.x * 4. * unit, y: on_line.y + perp_r.y * 4. * unit };
+    s.transform_pen(event(&s, 10, PenPhase::Down, 1.), poster[1]).unwrap();
+    s.transform_pen(event(&s, 11, PenPhase::Move, 1.), near_line).unwrap();
+    assert!(s.operation.quad()[1].distance(near_line) < 1e-2, "Distort ignores perspective guide while Fisheye is on");
+    s.transform_pen(event(&s, 12, PenPhase::Up, 1.), near_line).unwrap();
+    invoke(&mut s, CommandId::CancelTransform);
+
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    assert!(s.shape_perspective().is_none(), "Ellipse ruler lies flat under Fisheye");
+    guide_drag(&mut s, &[[mid.x - 40., mid.y - 20.], [mid.x + 60., mid.y + 40.]]);
+    let ellipse = s.selected_ruler().unwrap().geometry.ellipse().unwrap();
+    assert!((ellipse.1.y).abs() < 1e-3 && (ellipse.2.x).abs() < 1e-3, "Ellipse ruler stays axis-aligned flat");
+
+    pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+    assert!(s.choose_tool_ruler(mid, true).is_none());
+    pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+    assert!(s.choose_tool_ruler(mid, true).is_none());
+}
+
+#[test]
+fn perspective_fisheye_strokes_rim_stop_rechoose_and_bent_shapes_and_selections() {
+    let mut s = page_session();
+    setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleFisheye }).unwrap();
+    let g = selected_perspective(&s);
+    let fe = g.active_fisheye().unwrap();
+    let center = g.place.map(fe.center);
+
+    let mut seq = 1u64;
+    let send = |s: &mut UiSession<Recorder>, seq: &mut u64, phase: PenPhase, p: Point, t: u64| {
+        let mut ev = event(s, *seq, phase, 0.8);
+        ev.device_id = 1;
+        ev.surface_position = on_surface(s, p);
+        ev.timestamp_ns = t;
+        ev.flags = layer_engine::SampleFlags::PRIMARY;
+        s.pen(ev);
+        s.frame(t, t).unwrap();
+        *seq += 1;
+    };
+
+    invoke(&mut s, CommandId::Pen);
+    s.engine.backend_mut().recorded_dabs.clear();
+    let outside = Point { x: 20., y: 20. };
+    send(&mut s, &mut seq, PenPhase::Down, outside, 10_000_000);
+    send(&mut s, &mut seq, PenPhase::Move, Point { x: 60., y: 35. }, 20_000_000);
+    send(&mut s, &mut seq, PenPhase::Up, Point { x: 90., y: 45. }, 30_000_000);
+    s.frame(100_000_000, 100_000_000).unwrap();
+    assert!(!s.engine.backend().recorded_dabs.is_empty());
+    assert!(s.engine.backend().recorded_dabs[0].center.distance(outside) < 2.0, "stroke outside circle is free");
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    let start = Point { x: center.x, y: center.y + fe.radius * 0.45 };
+    send(&mut s, &mut seq, PenPhase::Down, start, 200_000_000);
+    send(&mut s, &mut seq, PenPhase::Move, Point { x: start.x + 80., y: start.y - 10. }, 210_000_000);
+    let curve = s.engine.active_ruler_constraint().unwrap().curve().expect("inside stroke chose bent curve");
+    let rim_end = curve.at(curve.limit().unwrap());
+    let beyond = Point { x: center.x + (rim_end.x - center.x) * 1.6, y: center.y + (rim_end.y - center.y) * 1.6 };
+    send(&mut s, &mut seq, PenPhase::Move, beyond, 220_000_000);
+    send(&mut s, &mut seq, PenPhase::Move, curve.at(0.2), 230_000_000);
+    send(&mut s, &mut seq, PenPhase::Up, curve.at(0.2), 240_000_000);
+    s.frame(320_000_000, 320_000_000).unwrap();
+    assert!(s.engine.backend().recorded_dabs.len() > 10);
+    for dab in &s.engine.backend().recorded_dabs {
+        assert!(curve.at(curve.follow(None, dab.center)).distance(dab.center) <= 0.3, "dab off fisheye curve: {:?}", dab.center);
+        assert!(dab.center.distance(center) <= fe.radius + 0.5, "dab stayed within rim");
+    }
+
+    layer(&mut s, LayerAction::NewVector);
+    let vlayer = s.engine.document().working.occurrence.unwrap();
+    for shape in [FigureShape::Rectangle, FigureShape::Ellipse, FigureShape::Polygon, FigureShape::Star] {
+        pick_figure(&mut s, shape, FigurePaint::Outline);
+        let before = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().count();
+        guide_drag(&mut s, &[[center.x - 90., center.y + 40.], [center.x + 90., center.y + 130.]]);
+        let paths: Vec<_> = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().map(|(_, p)| p.clone()).collect();
+        assert_eq!(paths.len(), before + 1, "{shape:?} committed");
+        let item = &paths[0];
+        assert!(item.shape.is_none(), "{shape:?} under Fisheye becomes a bent path");
+        if shape == FigureShape::Ellipse {
+            assert!(item.geometry.subpaths()[0].anchors().all(|a| a.kind != layer_core::authored::vector::AnchorKind::CORNER), "bent face ellipse keeps smooth anchors");
+        }
+        assert!(item.geometry.segments().any(|seg| {
+            let chord_mid = [0.5 * (seg.from[0] + seg.to[0]), 0.5 * (seg.from[1] + seg.to[1])];
+            let curve_mid = seg.point(0.5);
+            (curve_mid[0] - chord_mid[0]).hypot(curve_mid[1] - chord_mid[1]) > 0.2
+        }), "{shape:?} has bent edges");
+    }
+
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    let before_out = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().count();
+    guide_drag(&mut s, &[[10., 10.], [70., 60.]]);
+    let out_item = s.engine.document().scene().vector_layer(vlayer).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(s.engine.document().scene().vector_layer(vlayer).unwrap().paths().count(), before_out + 1);
+    assert!(out_item.shape.is_some(), "shape starting outside circle stays flat");
+
+    for sel_kind in [SelectionTool::Rectangle, SelectionTool::Ellipse] {
+        layer(&mut s, LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: sel_kind } });
+        let p0 = Point { x: center.x - 80., y: center.y + 40. };
+        let p1 = Point { x: center.x + 80., y: center.y + 120. };
+        let mut ev0 = event(&s, seq, PenPhase::Down, 1.0);
+        ev0.surface_position = on_surface(&s, p0);
+        s.pen(ev0);
+        seq += 1;
+        let mut ev1 = event(&s, seq, PenPhase::Move, 1.0);
+        ev1.surface_position = on_surface(&s, p1);
+        s.pen(ev1);
+        seq += 1;
+        let outline = s.selection_outline();
+        assert!(outline.len() > 8, "{sel_kind:?} bent selection outline has curved segments");
+        let mut ev2 = event(&s, seq, PenPhase::Up, 1.0);
+        ev2.surface_position = on_surface(&s, p1);
+        s.pen(ev2);
+        seq += 1;
+        assert!(s.engine.document().working.selection.is_some(), "{sel_kind:?} selection committed");
+    }
 }

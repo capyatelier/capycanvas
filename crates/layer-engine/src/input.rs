@@ -342,10 +342,13 @@ pub(crate) fn extend_prediction(predicted: &mut Vec<StrokePoint>, point: StrokeP
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CurveStep { pub curve: layer_core::GuideCurve, pub from: Option<f64>, pub to: f64, pub position: Point, pub tolerance_doc: f64 }
+pub(crate) struct CurveStep { pub position: Point, pub fill: Option<(layer_core::GuideCurve, f64, f64, f64)> }
 impl CurveStep {
     pub(crate) fn translated(self, delta: Point) -> Self {
-        Self { curve: self.curve.translated(delta), position: Point { x: self.position.x + delta.x, y: self.position.y + delta.y }, ..self }
+        Self {
+            position: Point { x: self.position.x + delta.x, y: self.position.y + delta.y },
+            fill: self.fill.map(|(curve, from, to, tol)| (curve.translated(delta), from, to, tol)),
+        }
     }
 }
 
@@ -420,11 +423,11 @@ impl StrokeBuilder {
                 let latest = ns.last().copied().unwrap_or(0);
                 if matches!(event.phase, PenPhase::Down | PenPhase::Move) { latest.max(event.timestamp_ns) } else { latest }
             });
-            if let Some(step) = step && let (Some(prev), Some(from)) = (self.real.last().copied(), step.from)
-                && step.curve.steps(from, step.to, step.tolerance_doc) > 1
+            if let Some(step) = step && let (Some(prev), Some((curve, from, to, tol))) = (self.real.last().copied(), step.fill)
+                && curve.steps(from, to, tol) > 1
             {
                 let filled = self.filled.get_or_insert_with(|| vec![0.; self.real.len()]);
-                for (u, pos) in step.curve.between(from, step.to, step.tolerance_doc) {
+                for (u, pos) in curve.between(from, to, tol) {
                     let mut mid = crate::brush::interpolate_point(prev, point, u);
                     mid.position = pos;
                     self.real.push(mid);

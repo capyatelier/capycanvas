@@ -51,7 +51,7 @@ pub(super) struct PerspectivePrompt {
 impl PerspectivePrompt {
     pub(super) fn valid(self, p: Perspective) -> bool {
         match self.kind {
-            PromptKind::MarkSquare => p.grid.is_some(),
+            PromptKind::MarkSquare => p.grid.is_some() && !p.fisheye_active(),
             PromptKind::AddPoint => p.next_extra_slot().is_some(),
             PromptKind::AddLine(slot) => p.has_point(slot) && p.line_count() < layer_core::MAX_PERSPECTIVE_LINES,
         }
@@ -146,27 +146,38 @@ fn away_mark_on_ray(from: Point, to: Point, view: Rect, covers: &[Bounds]) -> Op
 pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
     let point_reach = if handles_only { reach } else { perspective_point_reach(reach) };
     let grid_corner = (!handles_only).then(|| perspective.grid_corner()).flatten()
-        .filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveGridCorner));
+        .map(|pt| perspective.bend_point(pt)).filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveGridCorner));
+    let fe_center = perspective.active_fisheye().map(|fe| perspective.place.map(fe.center))
+        .filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveFisheyeCenter));
     let point = perspective.settable_slots().filter_map(|slot| match perspective.target(slot)? {
-        PerspectiveTarget::Point(pt) => (pt.distance(p) <= point_reach).then_some((pt, Grab::PerspectivePoint(slot))),
+        PerspectiveTarget::Point(pt) => {
+            let at = perspective.bend_point(pt);
+            (at.distance(p) <= point_reach).then_some((at, Grab::PerspectivePoint(slot)))
+        }
         _ => None,
-    }).chain(grid_corner).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
+    }).chain(grid_corner).chain(fe_center).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
     if point.is_some() || handles_only { return point; }
     let line_reach = reach * (PERSPECTIVE_HORIZON_REACH / HIT_DISTANCE);
-    if let Some((at, idx)) = perspective.lines.iter().enumerate().filter_map(|(i, _)| {
-        let (pt, dir) = perspective.line_ray(i)?;
+    let ray_hit = |pt: Point, dir: Point| -> Option<Point> {
+        if let Some(curve) = perspective.curve_for_ray(pt, dir) {
+            let on = curve.at(curve.follow(None, p));
+            return (on.distance(p) <= line_reach).then_some(on);
+        }
+        perspective.unbend_point(p)?;
         let perp = ((p.x - pt.x) * dir.y - (p.y - pt.y) * dir.x).abs();
         let along = (p.x - pt.x) * dir.x + (p.y - pt.y) * dir.y;
-        (perp <= line_reach).then_some((Point { x: pt.x + dir.x * along, y: pt.y + dir.y * along }, i))
+        (perp <= line_reach).then_some(Point { x: pt.x + dir.x * along, y: pt.y + dir.y * along })
+    };
+    if let Some((at, idx)) = perspective.lines.iter().enumerate().filter_map(|(i, _)| {
+        let (pt, dir) = perspective.line_ray(i)?;
+        Some((ray_hit(pt, dir)?, i))
     }).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p))) {
         return Some((at, Grab::PerspectiveLine(idx)));
     }
-    let (Some(u), false) = (perspective.horizon_axis(), perspective.is_isometric()) else { return None };
-    let o = perspective.origin();
-    let perp = ((p.x - o.x) * u.y - (p.y - o.y) * u.x).abs();
-    if perp > line_reach { return None; }
-    let along = (p.x - o.x) * u.x + (p.y - o.y) * u.y;
-    Some((Point { x: o.x + u.x * along, y: o.y + u.y * along }, Grab::PerspectiveHorizon))
+    if !perspective.is_isometric() && let Some(u) = perspective.horizon_axis() && let Some(at) = ray_hit(perspective.origin(), u) {
+        return Some((at, Grab::PerspectiveHorizon));
+    }
+    perspective.fisheye_rim_distance(p).filter(|(_, d)| *d <= line_reach).map(|(on, _)| (on, Grab::PerspectiveFisheyeRim))
 }
 
 pub(super) fn center_perspective(mut p: Perspective, middle: Point, turn: f32) -> Perspective {
@@ -226,6 +237,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             ..ContextMenuItem::command(self.localization().text(id).as_ref(), UiAction::Ruler { action })
         };
         vec![presets, vec![
+            ContextMenuItem { selected: Some(guide.fisheye_active()), ..cmd(MessageId::TOOL_PERSPECTIVE_FISHEYE, RulerAction::ToggleFisheye, true) },
             cmd(MessageId::TOOL_PERSPECTIVE_MATCH_PICTURE, RulerAction::StartMatchPicture, guide.can_match_picture(self.active_edge_target(guide))),
             cmd(MessageId::TOOL_PERSPECTIVE_ADD_POINT, RulerAction::StartAddPoint, guide.next_extra_slot().is_some()),
         ]]
@@ -279,7 +291,9 @@ impl<B: CanvasRenderer> UiSession<B> {
         )
     }
     pub(super) fn shape_perspective(&self) -> Option<Perspective> {
-        self.working_perspective().filter(|g| g.has_face())
+        let g = self.working_perspective().filter(|g| g.has_face())?;
+        if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Ellipse }) && g.fisheye_active() { return None; }
+        Some(g)
     }
     pub(super) fn active_face(&self, guide: Perspective) -> Option<PerspectiveFace> {
         self.rulers.face.filter(|&face| guide.face_enabled(face))
@@ -317,8 +331,12 @@ impl<B: CanvasRenderer> UiSession<B> {
             enabled: true, disabled_reason: None, tooltip: None, label, icon: "", selected,
             action: UiAction::Ruler { action }, tap_action: None, preview: None, changed: false,
         };
-        let (label_id, action) = if guide.has_square_mark(grid.face) { (MessageId::TOOL_PERSPECTIVE_RESET_SQUARE, RulerAction::ResetPerspectiveSquare) } else { (MessageId::TOOL_PERSPECTIVE_MARK_SQUARE, RulerAction::StartMarkSquare) };
-        out.push(ToolOption::Button { id: "perspective-grid-square", before: Some("ruler_angle"), item: item(l.text(label_id), false, action) });
+        let (label_id, action, enabled) = if guide.has_square_mark(grid.face) {
+            (MessageId::TOOL_PERSPECTIVE_RESET_SQUARE, RulerAction::ResetPerspectiveSquare, true)
+        } else {
+            (MessageId::TOOL_PERSPECTIVE_MARK_SQUARE, RulerAction::StartMarkSquare, !guide.fisheye_active())
+        };
+        out.push(ToolOption::Button { id: "perspective-grid-square", before: Some("ruler_angle"), item: ToolSetItem { enabled, ..item(l.text(label_id), false, action) } });
         out.push(ToolOption::Checklist { id: "perspective-grid-snap", label: std::sync::Arc::from(""), before: Some("ruler_angle"), items: vec![item(l.text(MessageId::TOOL_PERSPECTIVE_SNAP_TO_GRID), grid.snap, RulerAction::PerspectiveGridSnap)] });
         out
     }
@@ -343,8 +361,8 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn grid_crossing(&self, guide: Perspective, face: Option<PerspectiveFace>, p: Point) -> Point {
         guide.grid.filter(|g| g.snap && face.is_none_or(|f| g.face == f))
-            .and_then(|_| guide.snap_grid_crossing(p, self.page_size().x, self.ruler_unit()))
-            .unwrap_or(p)
+            .and_then(|_| guide.snap_grid_crossing(guide.unbend_point(p)?, self.page_size().x, self.ruler_unit()))
+            .map_or(p, |snapped| guide.bend_point(snapped))
     }
     pub(super) fn grid_crossing_along(&self, snap: RulerConstraint, origin: Point, raw: Point) -> Point {
         let Some(dir) = snap.direction.filter(|_| snap.is_perspective()) else { return raw };
@@ -359,7 +377,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 .flatten();
             (None, snap, p)
         } else {
-            let guide = self.shape_perspective();
+            let guide = self.shape_perspective().filter(|g| g.unbend_point(p).is_some());
             let start = guide.map_or(p, |g| self.effective_face(g).map_or(p, |f| self.grid_crossing(g, Some(f), p)));
             (guide, None, start)
         };
@@ -392,13 +410,14 @@ impl<B: CanvasRenderer> UiSession<B> {
         if locked.is_some() { drag.moved = true; return; }
         drag.back.sample(p, dist_px, px_per_doc);
         drag.moved |= dist_px > PERSPECTIVE_CHOOSE_PX;
-        let (targets, delta) = (guide.targets(), Point { x: p.x - drag.start.x, y: p.y - drag.start.y });
+        let (start_f, p_f) = (guide.unbend_clamped(drag.start), guide.unbend_clamped(p));
+        let (targets, delta) = (guide.targets(), Point { x: p_f.x - start_f.x, y: p_f.y - start_f.y });
         match drag.bend {
             FaceBend::Start => {
                 let mut best: Option<(f32, usize)> = None;
                 for (slot, target) in targets.into_iter().enumerate() {
                     if (drag.corridor & (1 << slot)) == 0 { continue; }
-                    let Some(d) = Perspective::target_direction(target, drag.start) else { drag.corridor &= !(1 << slot); continue; };
+                    let Some(d) = Perspective::target_direction(target, start_f) else { drag.corridor &= !(1 << slot); continue; };
                     let (along, perp) = ((delta.x * d.x + delta.y * d.y).abs() * px_per_doc, (delta.x * d.y - delta.y * d.x).abs() * px_per_doc);
                     if perp > BEND_BAND_PX { drag.corridor &= !(1 << slot); }
                     else if along >= BEND_LEG_PX && best.is_none_or(|(b, _)| perp < b) { best = Some((perp, slot)); }
@@ -407,12 +426,12 @@ impl<B: CanvasRenderer> UiSession<B> {
                 else if drag.corridor == 0 { drag.bend = FaceBend::Straight; }
             }
             FaceBend::Leg { first, ref mut elbow } => {
-                let Some(d) = Perspective::target_direction(targets[first], drag.start) else { drag.bend = FaceBend::Straight; return; };
+                let Some(d) = Perspective::target_direction(targets[first], start_f) else { drag.bend = FaceBend::Straight; return; };
                 if (delta.x * d.y - delta.y * d.x).abs() * px_per_doc <= BEND_BAND_PX {
                     *elbow = p;
                 } else if elbow.distance(p) * px_per_doc > PERSPECTIVE_CHOOSE_PX {
                     let enabled: Vec<usize> = (0..3).filter(|&s| !guide.off.contains(s)).collect();
-                    drag.bend = match guide.choose_slot(*elbow, p, &enabled) {
+                    drag.bend = match guide.choose_slot(guide.unbend_clamped(*elbow), p_f, &enabled) {
                         Some(second) if second != first => PerspectiveFace::from_slots(first, second).map_or(FaceBend::Straight, |face| {
                             drag.last_face = Some(face);
                             FaceBend::Bent(face)
@@ -424,7 +443,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             FaceBend::Bent(_) | FaceBend::Straight => {}
         }
         if !matches!(drag.bend, FaceBend::Bent(_)) && drag.moved
-            && let Some(face) = guide.face_for_drag(drag.start, p, page_w, square, drag.last_face)
+            && let Some(face) = guide.face_for_drag(start_f, p_f, page_w, square, drag.last_face)
         {
             drag.last_face = Some(face);
         }
@@ -436,7 +455,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let Some(drag) = self.rulers.shape_drag.as_mut() else { return false };
         if !drag.back.advance(now_ns) { return false; }
         (drag.held, drag.moved, drag.back, drag.last_face) = (true, false, ReturnToStart::default(), None);
-        if let Some(line) = &mut drag.line && line.has_choices() { line.direction = None; line.origin = drag.start; }
+        if let Some(line) = &mut drag.line && line.has_choices() { line.reset_choice(drag.start); }
         else if let Some(guide) = drag.guide { (drag.corridor, drag.bend) = (7 & !guide.off.mask(), FaceBend::Start); }
         self.layer_interaction.changed = true;
         true
@@ -452,27 +471,27 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn shape_face(&self, start: Point, end: Point, square: bool) -> Option<(PerspectiveFace, Projective, Perspective)> {
         let (drag, page_w) = (self.rulers.shape_drag?, self.page_size().x);
         let guide = drag.guide?;
+        let (flat_start, flat_end) = (guide.unbend_point(start)?, guide.unbend_clamped(end));
         let face = self.effective_face(guide).or_else(|| match drag.bend {
             FaceBend::Bent(face) => Some(face),
-            _ => guide.face_for_drag(start, end, page_w, square, drag.last_face),
+            _ => guide.face_for_drag(flat_start, flat_end, page_w, square, drag.last_face),
         })?;
-        Some((face, guide.face(face, start, page_w)?, guide))
+        Some((face, guide.face(face, flat_start, page_w)?, guide))
     }
     pub(super) fn append_shape_drag_overlay(&self, segments: &mut Vec<CursorSegment>, bounds: Rect) -> bool {
         let Some(drag) = self.rulers.shape_drag else { return false };
-        let (map, look) = (self.document_to_logical(), self.state.settings.guide_look);
+        let (map, look, unit) = (self.document_to_logical(), self.state.settings.guide_look, self.ruler_unit());
         let mut emit = |from, to| segments.push(CursorSegment::guide(map(from), map(to), look.color.0, look.opacity, look.thickness));
         if let Some(line) = drag.line {
-            if !self.interaction.modifiers.shift { for [a, b] in line.clipped_lines(bounds) { emit(a, b); } }
+            if !self.interaction.modifiers.shift { for [a, b] in line.clipped_lines(bounds, unit) { emit(a, b); } }
             return true;
         }
         let Some(guide) = drag.guide else { return false };
         let targets = guide.targets();
         let mut emit_slot = |origin, slot| {
-            if let Some(d) = Perspective::target_direction(targets[slot], origin)
-                && let Some([a, b]) = RulerConstraint::single(origin, Some(d)).clipped(bounds)
-            {
-                emit(a, b);
+            let o_flat = guide.unbend_clamped(origin);
+            if let Some(d) = Perspective::target_direction(targets[slot], o_flat) {
+                for [a, b] in guide.bend_piece(o_flat, d, Some(bounds), unit) { emit(a, b); }
             }
         };
         let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
@@ -489,10 +508,10 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn perspective_away_marks(&self, p: Perspective) -> Vec<(usize, Point, [[Point; 2]; 2])> {
         let (map, view) = (self.document_to_logical(), self.logical_work_area());
         let to_pt = |pt: Point| { let [x, y] = map(pt); Point { x, y } };
-        let (o, covers) = (to_pt(p.origin()), self.canvas_covers());
+        let (o, covers) = (to_pt(p.bend_point(p.origin())), self.canvas_covers());
         p.settable_slots().filter_map(|slot| {
             let PerspectiveTarget::Point(pt) = p.target(slot)? else { return None };
-            let at = to_pt(pt);
+            let at = to_pt(p.bend_point(pt));
             if (view.min.x..=view.max.x).contains(&at.x) && (view.min.y..=view.max.y).contains(&at.y) { return None; }
             if slot < 2 && let Some((tip, away)) = away_mark_on_ray(o, at, view, &covers) {
                 return Some((slot, tip, away));
@@ -512,14 +531,14 @@ impl<B: CanvasRenderer> UiSession<B> {
         let ruler = self.selected_ruler()?;
         let guide = ruler.geometry.perspective().filter(|p| p.can_change_lens())?;
         let page_w = self.page_size().x;
-        let (cam, sp) = (guide.camera(page_w)?, guide.station_point(page_w)?);
+        let (cam, sp) = (guide.camera(page_w)?, guide.bend_point(guide.station_point(page_w)?));
         let (view, map) = (self.logical_work_area(), self.document_to_logical());
         let to_pt = |pt: Point| { let [x, y] = map(pt); Point { x, y } };
         let at = to_pt(sp);
         if (view.min.x..=view.max.x).contains(&at.x) && (view.min.y..=view.max.y).contains(&at.y) {
             return Some(StationMark { ruler, at: sp, away: None });
         }
-        let (from, mut covers) = (to_pt(guide.place.map(Point { x: cam.center.x, y: 0. })), self.canvas_covers());
+        let (from, mut covers) = (to_pt(guide.bend_point(guide.place.map(Point { x: cam.center.x, y: 0. }))), self.canvas_covers());
         if let Some((_, up_tip, _)) = self.perspective_away_marks(guide).into_iter().find(|(slot, _, _)| *slot == 2) {
             let half = (STATION_UPRIGHT_CLEAR - AWAY_INSET).max(0.);
             covers.push(Bounds { x: up_tip.x - half, y: up_tip.y - half, width: 2. * half, height: 2. * half });
@@ -665,8 +684,8 @@ impl<B: CanvasRenderer> UiSession<B> {
                     let g = saved.geometry.perspective()?;
                     match prompt.kind {
                         PromptKind::MarkSquare if start.distance(p) >= MATCH_MIN_EDGE_PX * unit => g.mark_square(start, p, page_w, unit).map(|u| (saved, u, None)),
-                        PromptKind::AddPoint => g.add_extra_point(g.snap_extra_point(p, PERSPECTIVE_CATCH_PX * unit)).map(|(u, s)| (saved, u, Some(s))),
-                        PromptKind::AddLine(slot) => g.add_line(slot, p).map(|u| (saved, u, None)),
+                        PromptKind::AddPoint => g.unbend_point(p).and_then(|fp| g.add_extra_point(g.snap_extra_point(fp, PERSPECTIVE_CATCH_PX * unit))).map(|(u, s)| (saved, u, Some(s))),
+                        PromptKind::AddLine(slot) => g.unbend_point(p).and_then(|fp| g.add_line(slot, fp)).map(|u| (saved, u, None)),
                         _ => None,
                     }
                 });
@@ -696,17 +715,19 @@ impl<B: CanvasRenderer> UiSession<B> {
             PromptKind::MarkSquare => if let Some([start, end]) = prompt.drag && let Some(quad) = p.mark_square_quad(start, end, self.page_size().x, unit) {
                 for i in 0..4 { segments.push(CursorSegment::guide(map(quad[i]), map(quad[(i + 1) % 4]), look.color.0, look.opacity, look.thickness * 1.5)); }
             },
-            PromptKind::AddPoint => if let Some(pos) = at {
+            PromptKind::AddPoint => if let Some(pos) = at.and_then(|pt| p.unbend_point(pt)) {
                 let snapped = p.snap_extra_point(pos, PERSPECTIVE_CATCH_PX * unit);
-                if snapped.distance(pos) > 1e-3 && let Some(d) = Perspective::target_direction(p.targets()[2], snapped) && let Some([a, b]) = RulerConstraint::single(snapped, Some(d)).clipped(bounds) {
-                    segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity * 0.6, look.thickness));
+                if snapped.distance(pos) > 1e-3 && let Some(d) = Perspective::target_direction(p.targets()[2], snapped) {
+                    for [a, b] in p.bend_piece(snapped, d, Some(bounds), unit) {
+                        segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity * 0.6, look.thickness));
+                    }
                 }
-                super::filter_handles::append_square_handle(segments, map(snapped), super::operation::HANDLE_HALF_SIZE, true);
+                super::filter_handles::append_square_handle(segments, map(p.bend_point(snapped)), super::operation::HANDLE_HALF_SIZE, true);
             },
-            PromptKind::AddLine(slot) => if let Some(pos) = at && let Some(PerspectiveTarget::Point(vp)) = p.target(slot) && vp.distance(pos) >= 1. {
-                let mut ray = RulerConstraint::single(vp, None);
-                ray.resolve(pos);
-                if let Some([a, b]) = ray.clipped(bounds) { segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity, look.thickness * 1.5)); }
+            PromptKind::AddLine(slot) => if let Some(pos) = at.and_then(|pt| p.unbend_point(pt)) && let Some(PerspectiveTarget::Point(vp)) = p.target(slot) && let Some(d) = Perspective::target_direction(PerspectiveTarget::Point(pos), vp) {
+                for [a, b] in p.bend_piece(vp, d, Some(bounds), unit) {
+                    segments.push(CursorSegment::guide(map(a), map(b), look.color.0, look.opacity, look.thickness * 1.5));
+                }
             },
         }
     }
@@ -871,14 +892,20 @@ impl<B: CanvasRenderer> UiSession<B> {
         if min.x >= max.x || min.y >= max.y { Rect::default() } else { Rect { min, max } }
     }
     pub(super) fn append_perspective_overlay(&self, segments: &mut Vec<CursorSegment>, ruler: &Ruler, p: Perspective, color: HexColor, bounds: Rect, view: Rect) {
-        let (map, look, editing) = (self.document_to_logical(), self.state.settings.guide_look, self.guide_bar_tool());
+        let (map, look, editing, unit) = (self.document_to_logical(), self.state.settings.guide_look, self.guide_bar_tool(), self.ruler_unit());
         let picked = self.picked_perspective_slot(ruler, p);
+        if p.fisheye_active() {
+            let rim_drag = editing && self.rulers.selected == Some(ruler.id) && self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveFisheyeRim);
+            for [from, to] in p.fisheye_circle_segments(unit) {
+                segments.push(CursorSegment::guide(map(from), map(to), color.0, look.opacity, look.thickness * if rim_drag { 1.35 } else { 1. }));
+            }
+        }
         if let Some(grid) = p.grid {
             let visible = self.visible_page_bounds(bounds);
             if !visible.is_empty() {
                 let slots = grid.face.slots();
                 let width = (look.thickness * 0.85).max(0.75);
-                for (axis, [from, to]) in p.grid_lines(visible, self.page_size().x, self.ruler_unit()) {
+                for (axis, [from, to]) in p.grid_lines(visible, self.page_size().x, unit) {
                     let alpha = look.opacity * if picked == Some(slots[axis]) { 0.55 } else { 0.3 };
                     segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, width));
                 }
@@ -887,20 +914,22 @@ impl<B: CanvasRenderer> UiSession<B> {
             let fan_slots = p.fan_slots().iter().copied().chain((3..layer_core::MAX_PERSPECTIVE_SLOTS).filter(|&s| p.extra[s - 3].is_some()));
             for slot in fan_slots {
                 let alpha = look.opacity * if picked == Some(slot) { 0.55 } else { 0.25 };
-                for [from, to] in p.fan_lines(slot, bounds, look.lines) {
+                for [from, to] in p.fan_lines(slot, bounds, look.lines, unit) {
                     segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, (look.thickness * 0.85).max(0.75)));
                 }
             }
         }
         for (i, line) in p.lines.iter().enumerate() {
             let Some(line) = line else { continue };
-            let Some([from, to]) = p.line_segment(i, bounds) else { continue };
+            let Some((pt, dir)) = p.line_ray(i) else { continue };
             let active = editing && self.rulers.selected == Some(ruler.id)
                 && (self.rulers.selected_line == Some(i) || self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveLine(i)));
             let alpha = if p.off.contains(usize::from(line.slot)) { look.opacity * 0.3 } else if active { look.opacity } else { look.opacity * 0.85 };
-            segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, look.thickness * if active { 1.5 } else { 1. }));
+            for [from, to] in p.bend_piece(pt, dir, Some(bounds), unit) {
+                segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, look.thickness * if active { 1.5 } else { 1. }));
+            }
         }
-        if editing && self.rulers.selected == Some(ruler.id) && let Some(horizon) = p.horizon_line(bounds) && let Some(u) = p.horizon_axis() {
+        if !p.fisheye_active() && editing && self.rulers.selected == Some(ruler.id) && let Some(horizon) = p.horizon_line(bounds) && let Some(u) = p.horizon_axis() {
             let (o, targets) = (p.origin(), p.targets());
             for &slot in p.settable().iter().filter(|&&s| s < 2) {
                 if let PerspectiveTarget::Point(pt) = targets[slot]
@@ -919,17 +948,18 @@ impl<B: CanvasRenderer> UiSession<B> {
         let Some(drag) = self.rulers.drag.as_ref() else { return };
         let Grab::PerspectiveEdge { dir, target } = drag.part else { return };
         let Some(p) = drag.original.geometry.perspective() else { return };
-        let (map, look) = (self.document_to_logical(), self.state.settings.guide_look);
+        let (map, look, unit) = (self.document_to_logical(), self.state.settings.guide_look, self.ruler_unit());
+        let (press, curr) = (p.unbend_clamped(drag.press), p.unbend_clamped(drag.current));
         let mut dirs = Vec::new();
         if dir.is_some() {
-            let mut ray = RulerConstraint::single(drag.press, None);
-            ray.resolve(drag.current);
-            dirs.extend(ray.clipped(bounds));
+            if let Some(d) = Perspective::target_direction(PerspectiveTarget::Point(curr), press) {
+                dirs.extend(p.bend_piece(press, d, Some(bounds), unit));
+            }
         } else {
             let targets = p.targets();
             for &slot in target.as_ref().map_or(p.settable(), std::slice::from_ref) {
-                if slot < 3 && p.can_move_slot(slot) {
-                    dirs.extend(Perspective::target_direction(targets[slot], drag.press).and_then(|d| RulerConstraint::single(drag.press, Some(d)).clipped(bounds)));
+                if slot < 3 && p.can_move_slot(slot) && let Some(d) = Perspective::target_direction(targets[slot], press) {
+                    dirs.extend(p.bend_piece(press, d, Some(bounds), unit));
                 }
             }
         }
@@ -941,7 +971,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let busy = self.rulers.matching.is_some() || self.rulers.prompt.is_some();
         for slot in p.settable_slots() {
             let Some(PerspectiveTarget::Point(pt)) = p.target(slot) else { continue };
-            let at = map(pt);
+            let at = map(p.bend_point(pt));
             if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
                 if !selected || busy {
                     super::rulers::append_guide_handle(segments, at, false, false);
@@ -961,13 +991,19 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
         }
         if selected && !busy && matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) && let Some(corner) = p.grid_corner() {
-            let at = map(corner);
+            let at = map(p.bend_point(corner));
             if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
                 let half = super::operation::HANDLE_HALF_SIZE;
                 super::filter_handles::append_square_handle(segments, at, half, true);
                 if self.rulers.drag.as_ref().is_some_and(|d| d.part == Grab::PerspectiveGridCorner) {
                     super::filter_handles::append_square_handle(segments, at, half + 3., false);
                 }
+            }
+        }
+        if !busy && let Some(fe) = p.active_fisheye() {
+            let at = map(p.place.map(fe.center));
+            if (view.min.x..=view.max.x).contains(&at[0]) && (view.min.y..=view.max.y).contains(&at[1]) {
+                super::rulers::append_guide_handle(segments, at, selected, true);
             }
         }
         if selected {

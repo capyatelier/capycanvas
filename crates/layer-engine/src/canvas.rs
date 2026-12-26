@@ -4502,17 +4502,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(snap) = &mut ruler else { return (None, None); };
         let doc_per_px = transform.surface_to_document[0].hypot(transform.surface_to_document[1]).max(1e-6);
         let predicted = event.flags.contains(SampleFlags::PREDICTED);
+        if !predicted { snap.resolve_at(point, 1. / (doc_per_px * self.settings.display_scale.max(1e-6))); }
         if !snap.is_curved() {
-            if !predicted { snap.resolve_at(point, 1. / (doc_per_px * self.settings.display_scale.max(1e-6))); }
             transform.surface_to_document = snap.transform(transform.surface_to_document);
             return (ruler, None);
         }
         let mut probe = *snap;
         let target = if predicted { &mut probe } else { snap };
-        let step = target.curve().zip(target.follow(point)).map(|(curve, (from, to, position))| crate::input::CurveStep {
-            curve, from: (predicted || event.phase != PenPhase::Down).then_some(from).flatten(), to, position,
-            tolerance_doc: layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(doc_per_px),
-        });
+        let step = match target.curve().zip(target.follow(point)) {
+            Some((curve, (from, to, position))) => Some(crate::input::CurveStep {
+                position,
+                fill: (predicted || event.phase != PenPhase::Down).then_some(from).flatten()
+                    .map(|from| (curve, from, to, layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(doc_per_px))),
+            }),
+            None => Some(crate::input::CurveStep { position: target.origin, fill: None }),
+        };
         (ruler, step)
     }
 
@@ -19095,5 +19099,84 @@ mod tests {
             let p = Point { x: pt[0] as f32, y: pt[1] as f32 };
             assert!(oval.at(oval.follow(None, p)).distance(p) <= 0.5, "vector stroke sample off oval: {pt:?}");
         }
+    }
+
+    #[test]
+    fn curved_stroke_fisheye_chooses_by_page_tangent_stops_at_rim_and_is_free_outside() {
+        use layer_core::{Perspective, PerspectivePreset, Ruler, RulerGeometry};
+        let (mut producer, mut eng) = engine("fisheye-stroke", 512, 512);
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.stabilization.strength = 1.0;
+        eng.set_brush(brush).unwrap();
+        let page = Point { x: 512., y: 512. };
+        let fish = Perspective::preset(PerspectivePreset::TwoPoint, page, None).toggle_fisheye(page);
+        let fe = fish.active_fisheye().unwrap();
+        let center = fish.place.map(fe.center);
+        let ruler = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(fish));
+        eng.apply_edit(eng.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
+        eng.set_ruler_snapping(Some(12.));
+
+        let send = |producer: &mut InputProducer<PenEvent>, eng: &mut CanvasEngine<RecordingRenderer>, seq: u64, phase: PenPhase, pos: Point| {
+            let mut ev = event(seq, phase, pos.x);
+            ev.surface_position = pos;
+            ev.timestamp_ns = seq * 10_000_000;
+            producer.push(ev).unwrap();
+            eng.render_frame().unwrap();
+        };
+
+        let start = Point { x: 256., y: 360. };
+        send(&mut producer, &mut eng, 1, PenPhase::Down, start);
+        let active = eng.active_ruler_constraint().unwrap();
+        assert!(active.is_curved() && active.curve().is_none());
+        assert!(eng.active_stroke.as_ref().unwrap().ordered_context.guided);
+        send(&mut producer, &mut eng, 2, PenPhase::Move, Point { x: start.x + 3., y: start.y });
+        assert!(eng.active_ruler_constraint().unwrap().curve().is_none());
+        assert!(eng.builder.real_points().iter().all(|pt| pt.position.distance(start) < 1e-3), "no hook before choosing");
+
+        send(&mut producer, &mut eng, 3, PenPhase::Move, Point { x: start.x + 60., y: start.y - 8. });
+        let curve = eng.active_ruler_constraint().unwrap().curve().expect("resolved onto fisheye arc");
+        assert!(eng.builder.real_points().len() > 2, "first stretch filled along curve");
+
+        let rim_end = curve.at(curve.limit().unwrap());
+        let beyond = Point { x: center.x + (rim_end.x - center.x) * 1.6, y: center.y + (rim_end.y - center.y) * 1.6 };
+        send(&mut producer, &mut eng, 4, PenPhase::Move, beyond);
+        let at_rim = eng.builder.real_points().last().unwrap().position;
+        assert!((at_rim.distance(center) - fe.radius).abs() < 0.5, "stroke stops at rim: {at_rim:?}");
+        assert!(at_rim.distance(rim_end) < 0.5);
+
+        send(&mut producer, &mut eng, 5, PenPhase::Move, Point { x: 340., y: 340. });
+        let resumed = eng.builder.real_points().last().unwrap().position;
+        assert!(resumed.distance(center) < fe.radius - 10., "stroke resumes when pen comes back in");
+        send(&mut producer, &mut eng, 6, PenPhase::Up, Point { x: 340., y: 340. });
+        assert!(eng.backend.persistent.len() > 10);
+        for dab in &eng.backend.persistent {
+            let on = curve.at(curve.follow(None, dab.center));
+            assert!(on.distance(dab.center) <= 0.25, "fisheye dab off curve: {:?}", dab.center);
+            assert!(dab.center.distance(center) <= fe.radius + 0.5, "dab stayed inside rim");
+        }
+
+        eng.backend.persistent.clear();
+        send(&mut producer, &mut eng, 10, PenPhase::Down, Point { x: 256., y: 360. });
+        send(&mut producer, &mut eng, 11, PenPhase::Up, Point { x: 340., y: 350. });
+        let flick = eng.completed_stroke.as_ref().unwrap();
+        assert!(flick.points.len() > 2, "first stretch filled on Up too");
+
+        eng.backend.persistent.clear();
+        let outside = Point { x: 20., y: 20. };
+        send(&mut producer, &mut eng, 20, PenPhase::Down, outside);
+        assert!(eng.active_ruler_constraint().is_none(), "outside circle is free");
+        assert!(!eng.active_stroke.as_ref().unwrap().ordered_context.guided);
+        send(&mut producer, &mut eng, 21, PenPhase::Move, Point { x: 60., y: 25. });
+        send(&mut producer, &mut eng, 22, PenPhase::Up, Point { x: 90., y: 30. });
+        assert!(eng.backend.persistent.first().unwrap().center.distance(outside) < 1.0);
+
+        let flat = Ruler { geometry: RulerGeometry::Perspective(fish.with_fisheye_bend(0.)), ..ruler };
+        eng.apply_edit(eng.document().ruler_edit(vec![flat]).unwrap()).unwrap();
+        eng.backend.persistent.clear();
+        send(&mut producer, &mut eng, 30, PenPhase::Down, start);
+        assert!(!eng.active_stroke.as_ref().unwrap().ordered_context.guided, "Bend 0 uses straight path");
+        send(&mut producer, &mut eng, 31, PenPhase::Move, Point { x: start.x + 80., y: start.y });
+        send(&mut producer, &mut eng, 32, PenPhase::Up, Point { x: start.x + 80., y: start.y });
+        assert!(!eng.backend.persistent.is_empty());
     }
 }
