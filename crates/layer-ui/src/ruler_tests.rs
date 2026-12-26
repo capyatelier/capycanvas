@@ -746,12 +746,56 @@ fn a_phone_reaches_rulers_from_its_menu_when_the_grid_has_no_button_for_them() {
         let drawer = s.state.customization.drawer.clone().unwrap();
         assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape), "{preset:?}");
         s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Ruler } } }).unwrap();
+        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective", "Ellipse"], "{preset:?} lists all six rulers");
         let picker = s.state.brush_settings.as_ref().unwrap().drawer_picker.clone().unwrap();
         let symmetry = picker.rows.iter().find(|row| row.item.label.as_ref() == "Symmetry").unwrap();
         s.dispatch(symmetry.item.action.clone()).unwrap();
         assert_eq!(s.selected_ruler().map(|r| r.geometry.kind()), Some(RulerKind::Symmetry), "{preset:?}");
-        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective", "Ellipse"], "{preset:?} keeps the picker open");
+        assert!(s.state.customization.drawer.is_none(), "{preset:?} closes the phone sheet when picking a ruler");
+        assert!(s.state.active_phone_sheet().is_none(), "{preset:?} clears active phone sheet");
+        assert!(s.state.brush_settings.is_none(), "{preset:?} clears anchored picker view");
     }
+}
+
+#[test]
+fn picking_a_ruler_closes_drawer_in_sketch_and_on_phone_tiles() {
+    let mut sketch = sketch_session();
+    sketch.set_viewport([1440., 900.], [1440, 900]).unwrap();
+    let fill_id = sketch.state.workspace.layout.header.entries()
+        .find(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Fill } }))
+        .unwrap().id;
+    sketch.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
+        id: fill_id, bounds: Bounds { x: 800., y: 0., width: 48., height: 48. },
+    }], menu: None }).unwrap();
+    let anchor = DrawerAnchor::Header { id: fill_id };
+    sketch.dispatch(UiAction::ActivateHeaderItem { id: fill_id }).unwrap();
+    sketch.dispatch(UiAction::ActivateHeaderItem { id: fill_id }).unwrap();
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::FillAndShape));
+
+    sketch.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Figure { shape: FigureShape::Rectangle } }).unwrap();
+    assert!(sketch.state.customization.drawer.is_some(), "picking a shape keeps Sketch drawer open");
+
+    sketch.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Ruler { kind: RulerKind::Straight } }).unwrap();
+    assert_eq!(sketch.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Straight });
+    assert!(sketch.state.customization.drawer.is_none(), "picking a ruler closes Sketch drawer");
+    assert!(sketch.state.brush_settings.is_none(), "Sketch anchored picker clears on ruler pick");
+
+    sketch.dispatch(UiAction::ActivateHeaderItem { id: fill_id }).unwrap();
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::FillAndShape));
+    sketch.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Ruler { kind: RulerKind::Straight } }).unwrap();
+    assert!(sketch.state.customization.drawer.is_none(), "re-picking the same ruler also closes Sketch drawer");
+
+    let ruler_tile = ToolbarControl::ToolSlot { slot: ToolSlotId::Ruler };
+    let (mut phone, anchors) = phone_tile_session(WorkspacePreset::Illustrator, &[ruler_tile]);
+    let tile_anchor = anchors[0];
+    let DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile_id) } = tile_anchor else { panic!() };
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: tile_id } }).unwrap();
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: tile_id } }).unwrap();
+    assert!(phone.state.customization.drawer.is_some(), "phone ruler tile opens its drawer");
+    phone.dispatch(UiAction::ChooseToolVariant { anchor: tile_anchor, variant: ToolVariant::Ruler { kind: RulerKind::Radial } }).unwrap();
+    assert_eq!(phone.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Radial });
+    assert!(phone.state.customization.drawer.is_none(), "picking a ruler closes the phone tile drawer");
+    assert!(phone.state.active_phone_sheet().is_none());
 }
 
 #[test]

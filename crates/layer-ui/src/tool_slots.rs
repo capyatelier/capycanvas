@@ -1638,7 +1638,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .is_some_and(|d| d.anchor == old)
                 && self.state.anchor_control(anchor).and_then(|c| c.tool_group_in(self.state.workspace.layout.fixed_settings_at(anchor))).is_some_and(|g| g.contains_in(variant, &self.state.library_faces))
             {
-                self.show_tool_slot_drawer(old, anchor);
+                if self.closes_drawer_on_variant(old, variant) {
+                    self.state.customization.drawer = None;
+                } else {
+                    self.show_tool_slot_drawer(old, anchor);
+                }
                 return true;
             }
         }
@@ -1655,6 +1659,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .then(|| self.state.customization.drawer.as_ref()?.picker?.tool_group())
                     .flatten()
             })
+    }
+    fn closes_drawer_on_variant(&self, anchor: DrawerAnchor, variant: ToolVariant) -> bool {
+        matches!(variant, ToolVariant::Ruler { .. })
+            && (matches!(anchor, DrawerAnchor::Phone { .. })
+                || self.state.workspace.layout.fixed_settings_at(anchor))
     }
     pub(crate) fn choose_tool_variant(
         &mut self,
@@ -1702,10 +1711,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let activated = variant.is_active(&self.state)
             || matches!(group, ToolControlGroup::Slot(slot) if slot.active(&self.state).is_some());
+        let mut closed_drawer = false;
         if activated {
             self.remember_tool_slots()?;
             if let Some(old) = open {
-                self.show_tool_slot_drawer(old, anchor);
+                if self.closes_drawer_on_variant(old, variant) {
+                    self.state.customization.drawer = None;
+                    closed_drawer = true;
+                } else {
+                    self.show_tool_slot_drawer(old, anchor);
+                }
             }
         } else if self.content_bounds.busy() {
             self.pending_tool_drawer = open.map(|old| (old, anchor, variant));
@@ -1713,7 +1728,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change.merged(self.changed(
             regions::COMMANDS
                 | regions::BRUSH
-                | if open.is_some() {
+                | if closed_drawer {
+                    regions::CUSTOMIZATION | regions::LAYOUT
+                } else if open.is_some() {
                     regions::CUSTOMIZATION
                 } else {
                     0
