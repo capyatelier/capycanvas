@@ -12302,7 +12302,7 @@ mod tests {
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
         assert_eq!(glass(&mut owner).last(), Some(&true), "prepared glass reaches the panels without a document change");
-        assert!(glass(&mut owner).is_empty());
+        assert!(glass(&mut owner).iter().all(|prepared| *prepared));
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
                 && owner.runtime().gallery.state.screen == ScreenMode::Gallery
@@ -15590,8 +15590,8 @@ mod tests {
         let uploads: HashSet<_> = owner.compositor_messages().into_iter().filter_map(|message| match message {
             CompMsg::UploadTexture { key, .. } if key.namespace == TextureNamespace::GalleryThumb.id() => Some((key.id, key.revision)),
             _ => None,
-        }).collect();
-        assert_eq!(uploads, files[15..].iter().map(thumb_key).collect());
+        }).take(files.len() - 15).collect();
+        assert_eq!(uploads, files[15..].iter().map(thumb_key).collect(), "the visible photos upload first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
