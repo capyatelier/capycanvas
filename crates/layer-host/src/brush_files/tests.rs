@@ -366,6 +366,23 @@ fn photoshop_tilt_paints_in_full_upright_and_least_when_the_pen_lies_down() {
 }
 
 #[test]
+fn photoshop_color_controls_start_from_the_first_color_at_their_full_value() {
+    let shifting = |control| photoshop_round("Shifting").with("useColorDynamics", Value::Boolean(true)).with("clVr", Value::Descriptor(
+        Descriptor::new("brVr").with("bVTy", Value::Integer(control)).with("fStp", Value::Integer(20)),
+    ));
+    let read = read_photoshop(&[shifting(1), shifting(2), shifting(3)]);
+    let sensors = [layer_core::BrushSensor::FadeSteps, layer_core::BrushSensor::Pressure, layer_core::BrushSensor::TiltMagnitude];
+    for ((brush, sensor), ends) in read.manifest.brushes.iter().zip(sensors).zip([[0.0, 1.0], [1.0, 0.0], [0.0, std::f32::consts::FRAC_2_PI]]) {
+        let brush = brush.to_snapshot().unwrap();
+        let shift = brush.mappings.iter().find(|m| m.target == layer_core::BrushTarget::SecondaryColor && m.sensor == sensor).unwrap();
+        for (at, expected) in [0.0, 1.0].into_iter().zip(ends) {
+            let mix = shift.output_bias + shift.output_scale * shift.curve.sample(at);
+            assert!((mix - expected).abs() < 1e-4, "{sensor:?} at {at}: {mix} for {expected}");
+        }
+    }
+}
+
+#[test]
 fn photoshop_pressure_and_fade_turn_the_tip_counterclockwise() {
     let turning = |control| photoshop_round("Turning").with("useTipDynamics", Value::Boolean(true)).with("angleDynamics", Value::Descriptor(
         Descriptor::new("brVr").with("bVTy", Value::Integer(control)).with("fStp", Value::Integer(20)),
@@ -525,7 +542,7 @@ fn photoshop_brush_pose_holds_overridden_inputs_as_fixed_values_without_rules() 
     let Some(&layer_core::recipe::table::Value::Number(mix)) = reopened.main.settings.get("second_color_mix") else {
         panic!("missing second_color_mix: {:?}", reopened.main.settings);
     };
-    assert!((mix - 0.09).abs() < 1e-4, "second_color_mix {mix}");
+    assert!((mix - 0.91).abs() < 1e-4, "second_color_mix {mix}");
 
     let barrel = Descriptor::new("brushPreset")
         .with("Nm  ", txt("Held Angle"))

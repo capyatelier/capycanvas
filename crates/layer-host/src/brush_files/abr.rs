@@ -402,7 +402,8 @@ fn fold_held_input(settings: &mut BTreeMap<String, f32>, suffix: &str, value: f3
                 *a = normalize_angle_radians(*a - amt * std::f32::consts::TAU * value);
             }
             "stamp_secondary_jitter" => {
-                secondary_mix = Some((secondary_mix.unwrap_or(0.0) + amt * value).clamp(0.0, 1.0));
+                let toward_second = if suffix == "twist" { value } else { 1.0 - value };
+                secondary_mix = Some((secondary_mix.unwrap_or(0.0) + amt * toward_second).clamp(0.0, 1.0));
             }
             _ => {}
         }
@@ -743,6 +744,15 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             }
             if settings.contains_key("angle@pressure") {
                 curves.insert(BrushCurveKey::Setting("angle@pressure"), CurveChoice::Points(FALLING_CURVE.to_vec()));
+            }
+            for (key, input) in [("stamp_secondary_jitter@fade", PenInput::Fade), ("stamp_secondary_jitter@pressure", PenInput::Pressure), ("stamp_secondary_jitter@tilt", PenInput::Tilt)] {
+                if !settings.contains_key(key) { continue; }
+                let toward_first = [BrushCurveKey::Setting(key), BrushCurveKey::Input(input)].iter().find_map(|curve| match curves.get(curve) {
+                    Some(CurveChoice::Points(points)) => Some(points.as_slice()),
+                    _ => None,
+                }).unwrap_or(&LINEAR_CURVE);
+                let toward_second = toward_first.iter().map(|&[x, y]| [x, 1.0 - y]).collect();
+                curves.insert(BrushCurveKey::Setting(key), CurveChoice::Points(toward_second));
             }
             start_from_flattest_tip(&mut settings, &mut curves);
             let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
