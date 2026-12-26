@@ -332,3 +332,42 @@ fn a_beta_store_opens_and_finishes_its_waiting_brush_changes() {
         ("Woken mask", 0.2), ("Unsaved mask", 0.2), ("Mask on a brush that mixes", 0.34),
     ]));
 }
+
+#[test]
+fn the_first_store_with_recipes_opens_and_finishes_its_waiting_brush_changes() {
+    let folder = fixture_root().join("../../../layer-host/tests/compat/1.2.0-beta-recipes");
+    let file = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    let painted = |tools: &layer_ui::ToolMemory| -> Vec<(String, Value)> {
+        serde_json::to_value(tools).unwrap()["brushes"].as_object().unwrap().iter()
+            .map(|(id, own)| (own["name"].as_str().unwrap().to_owned(), json!(tools.brush(id.parse().unwrap()).unwrap()))).collect()
+    };
+    let check = |browser: &mut BrowserDatabase, mut expected: Vec<(String, Value)>| {
+        let StoreResponse::Editing { state: Some(editing), .. } = browser.execute(StoreRequest::Editing { language: UiLanguage::English }, 2000).unwrap() else { panic!() };
+        let mut now = painted(&editing.tools);
+        for brushes in [&mut now, &mut expected] { brushes.sort_by(|a, b| a.0.cmp(&b.0)); }
+        assert_eq!(now.len(), expected.len());
+        for (now, expected) in now.iter().zip(&expected) { assert_eq!(now, expected); }
+    };
+    let mut browser = BrowserDatabase::decode(&file("browser.json")).unwrap();
+    let mut expected = painted(&EditingState::restore(&file("library.json"), &Localizer::shared(UiLanguage::English)).tools);
+    let [pair, dual, deleted] = ["My pair", "My dual", "Two colors"].map(|name| expected.iter().position(|brush| brush.0 == name).unwrap());
+    let mut copy = expected[dual].1.clone();
+    expected[pair].1["spacing"] = json!(0.33_f32);
+    copy["spacing"] = json!(0.44_f32);
+    let mut before = expected.clone();
+    before[dual].1 = copy.clone();
+    before.remove(deleted);
+    check(&mut browser, before);
+
+    let StoreResponse::PendingOps(waiting) = browser.execute(StoreRequest::PendingOps, 2000).unwrap() else { panic!() };
+    assert_eq!(waiting.len(), 4);
+    for PendingStructuralOp { operation_id, owner, op, now } in waiting {
+        browser.execute(StoreRequest::ApplyOp { operation_id, owner, op, now }, 2000).unwrap();
+    }
+    copy["second_brush"]["brush"]["diameter"] = json!(1.5 * copy["diameter"].as_f64().unwrap());
+    let mut pack = std::fs::File::open(folder.join("pack.capybrushes")).unwrap();
+    let pack = layer_host::brush_files::read_brush_file(&mut pack, "", None, &mut layer_host::brush_files::BrushJobBudget::for_process(), &Default::default()).unwrap().pack;
+    let imported = pack.brushes.iter().find(|brush| brush.name == "Two pictures").unwrap();
+    expected.extend([("My dual Copy".to_owned(), copy), (imported.name.clone(), json!(imported.painted().unwrap()))]);
+    check(&mut browser, expected);
+}

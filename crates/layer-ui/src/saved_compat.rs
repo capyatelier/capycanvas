@@ -116,6 +116,27 @@ fn the_beta_library_opens_whole() {
 }
 
 #[test]
+fn the_first_library_with_recipes_opens_and_paints_as_it_did() {
+    #[derive(serde::Deserialize)]
+    struct Painted {id:u32,look:String,brush:layer_core::BrushSnapshot}
+    let file=|name:&str|std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta-recipes").join(name)).unwrap();
+    let library=EditingState::restore(&file("library.json"),&Localizer::shared(UiLanguage::English));
+    let [now,then]=[serde_json::to_string(&library).unwrap(),file("library.json")].map(|text|serde_json::from_str::<Value>(&text).unwrap());
+    assert_eq!(now,then);
+    for own in library.tools.brushes.values() {
+        let recipe=own.recipe.as_ref().unwrap().read(&own.name).unwrap();
+        assert_eq!(layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap().read(&own.name).unwrap(),recipe,"{}",own.name);
+    }
+    let painted:Vec<Painted>=file("painted.jsonl").lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+    assert!(library.tools.brushes.keys().all(|id|painted.iter().any(|brush|brush.id==*id)));
+    for Painted {id,look,brush} in painted {
+        let mut tools=library.tools.clone();
+        if look=="saved" {tools.clear_brush_overrides(id);}
+        assert_eq!(json!(tools.brush(id).unwrap()),json!(brush),"{id} {look}");
+    }
+}
+
+#[test]
 fn external_compat_inputs_load() {
     let Some(directory)=std::env::var_os("CAPY_COMPAT_IN") else {return;};
     check_inputs(&PathBuf::from(directory),|_,_|{});

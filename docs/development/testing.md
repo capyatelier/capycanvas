@@ -167,11 +167,15 @@ their strict package acceptance tests.
 each released list element and field in turn with a value no build wrote and
 requires the same result as removing it.
 
-`the_beta_library_opens_whole_and_paints_as_it_did` (UI),
+`the_beta_library_opens_whole`, `the_beta_library_paints_as_it_did` (UI),
 `a_beta_store_opens_and_finishes_its_waiting_brush_changes` (workspace) and
 `every_beta_brush_file_brings_its_brushes_back_as_they_were` (host) read the
 brush library, web store and brush files of the 1.2 beta in
-`crates/layer-host/tests/compat/1.2.0-beta/`.
+`crates/layer-host/tests/compat/1.2.0-beta/`. The host test,
+`the_first_library_with_recipes_opens_and_paints_as_it_did` (UI) and
+`the_first_store_with_recipes_opens_and_finishes_its_waiting_brush_changes`
+(workspace) read `1.2.0-beta-recipes/`, saved by the first beta with brush
+recipes: never regenerate it.
 
 Inputs live in each crate's `tests/compat/<release>/`, written by that release's
 code and never edited or resaved. Expectations live separately under

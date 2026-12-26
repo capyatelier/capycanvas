@@ -386,6 +386,8 @@ fn a_brush_that_draws_a_line_keeps_its_fade_as_a_distance() {
             let before = beta(&tools).unwrap();
             assert_eq!(converted(&tools).unwrap().left_out, [""; 0], "{title}");
             tools.wake(OWN);
+            tools.overrides.insert(base as u32, settings.as_object().unwrap().iter().map(|(id, value)| (id.clone(), value.as_f64().unwrap() as f32)).collect());
+            let copies = [OWN, base as u32].map(|id| tools.duplicate(id, &l).unwrap());
             if way == "unsaved" {
                 assert!(line(&tools.brush(OWN).unwrap()) == line(&before), "{title}");
                 tools.update_default(OWN, &l).unwrap();
@@ -395,6 +397,7 @@ fn a_brush_that_draws_a_line_keeps_its_fade_as_a_distance() {
             let ([from, end], [start, close]) = (faded(&before), faded(&after));
             assert!((start - from).abs() < 0.02 && (close / end - 1.0).abs() < 0.1, "{title}: {from} until {end}, then {start} until {close}");
             assert_eq!((value(&after, "size@distance"), value(&after, "size@fade")), (Some(0.5), Some(0.0)), "{title}");
+            assert!(copies.iter().all(|&id| line(&tools.brush(id).unwrap()) == line(&after)), "{title}");
         }
     }
 }

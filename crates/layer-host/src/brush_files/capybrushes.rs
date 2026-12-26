@@ -307,10 +307,9 @@ mod tests {
         assert_eq!(classify_prefix(&backup_bytes, "renamed.bin"), PrefixClass::BrushArchive);
     }
 
-    #[test]
-    fn every_beta_brush_file_brings_its_brushes_back_as_they_were() {
+    fn brushes_that_come_back(release: &str, files: &[&str]) -> usize {
         let loc = Localizer::shared(UiLanguage::English);
-        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.2.0-beta");
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat").join(release);
         let library = layer_ui::EditingState::restore(&std::fs::read_to_string(folder.join("library.json")).unwrap(), &loc).tools;
         let painted = |tools: &ToolMemory| -> BTreeMap<String, layer_core::recipe::Recipe> {
             let saved = serde_json::to_value(tools).unwrap();
@@ -319,13 +318,20 @@ mod tests {
         };
         let before = painted(&library);
         let mut seen = BTreeSet::new();
-        for name in ["version-1", "version-2", "version-3", "version-4", "backup"] {
+        for &name in files {
             let file = std::fs::read(folder.join(name).with_extension("capybrushes")).unwrap();
             let ReadBrushes { pack, pictures, skipped, .. } = read(&file).unwrap_or_else(|why| panic!("{name}: {why:?}"));
             assert_eq!(skipped, [], "{name}");
             let manifest: Json = serde_json::from_slice(&unzip(&file)[1].1).unwrap();
             let checksums: BTreeMap<_, _> = manifest["assets"].as_array().into_iter().flatten().map(|asset| ["id", "sha256"].map(|key| asset[key].as_str().unwrap().to_owned())).map(|[id, checksum]| (id, checksum)).collect();
-            assert!(pictures.keys().collect::<BTreeSet<_>>() == checksums.values().collect(), "{name}");
+            if checksums.is_empty() {
+                let mut again = Vec::new();
+                write_capybrushes(&mut again, &pack, |_, id| Ok(pictures[id].clone())).unwrap();
+                let again = read(&again).unwrap();
+                assert_eq!((again.pack, again.pictures), (pack.clone(), pictures), "{name}");
+            } else {
+                assert!(pictures.keys().collect::<BTreeSet<_>>() == checksums.values().collect(), "{name}");
+            }
             let mut tools = ToolMemory::default();
             let op = if name == "backup" {
                 BrushLibraryOp::RestoreBackup { pack: Box::new(pack), mode: RestoreBackupMode::Replace, skipped: Vec::new() }
@@ -342,7 +348,13 @@ mod tests {
                 if name != "backup" { seen.insert(brush); }
             }
         }
-        assert!(seen.iter().eq(before.keys()));
+        seen.len()
+    }
+
+    #[test]
+    fn every_beta_brush_file_brings_its_brushes_back_as_they_were() {
+        assert_eq!(brushes_that_come_back("1.2.0-beta", &["version-1", "version-2", "version-3", "version-4", "backup"]), 35);
+        assert_eq!(brushes_that_come_back("1.2.0-beta-recipes", &["pack", "backup"]), 21);
     }
 
     #[test]
