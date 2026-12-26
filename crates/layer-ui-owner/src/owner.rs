@@ -1015,7 +1015,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             self.startup_replaceable = startup_drawing;
         } else {
             let mut outgoing = std::mem::replace(active, incoming);
-            let _ = outgoing.park_document();
+            outgoing.leave_window();
             let old_selected = self.tabs.selected();
             if let Some(tab) = self.entries.get_mut(&old_selected) {
                 tab.parked = Some(outgoing);
@@ -1075,7 +1075,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             return Ok(false);
         };
         let mut outgoing = std::mem::replace(active, incoming);
-        let _ = outgoing.park_document();
+        outgoing.leave_window();
         let old_selected = self.tabs.selected();
         if let Some(tab) = self.entries.get_mut(&old_selected) {
             tab.parked = Some(outgoing);

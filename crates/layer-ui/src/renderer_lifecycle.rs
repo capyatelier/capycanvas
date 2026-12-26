@@ -1,5 +1,6 @@
 //! Renderer replacement keeps CPU document/session ownership in place.
 use super::*;
+use layer_core::package::session_store::CompactionActivity;
 
 pub const LAUNCH_CAPTION_DELAY_MS: u64 = 5000;
 pub const LAUNCH_REVEAL_MS: u64 = 500;
@@ -316,6 +317,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(tiles)
     }
 
+    pub fn leave_window(&mut self) {
+        if self.park_document().is_err() { self.storage_activity = CompactionActivity::new(); }
+    }
+
     pub fn retained_document_tiles(&self) -> layer_core::raster_storage::RetainedTiles {
         let mut tiles = self.engine.retained_tiles();
         // Include the fixed native input queue/session structures. This is
@@ -617,6 +622,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_host_error(None);
         }
         self.rendering_suspended = false;
+        self.storage_activity = Default::default();
         self.refresh_commands();
         let transition = self.begin_canvas_transition();
         self.preparation_context = None;
@@ -1032,6 +1038,24 @@ mod tests {
             drawing.state.requests.clear();
             assert!(drawing.can_park_document());
         }
+    }
+    #[test]
+    fn a_drawing_that_leaves_with_unfinished_work_holds_back_storage_only_after_it_returns() {
+        let window = session(Platform::Gtk);
+        let mut drawing = session(Platform::Gtk);
+        drawing.storage_activity = CompactionActivity::new();
+        let storage = drawing.storage_activity.clone();
+        drawing.inherit_restored_window_state(&window).unwrap();
+        drawing.update_shader_idle();
+        assert!(drawing.park_document().is_err());
+        let idle = || { std::thread::sleep(std::time::Duration::from_millis(300)); storage.ready(true) };
+        assert!(!idle());
+        drawing.leave_window();
+        drawing.update_shader_idle();
+        assert!(idle());
+        drawing.replace_renderer(Recorder::default()).unwrap();
+        drawing.update_shader_idle();
+        assert!(!CompactionActivity::default().ready(true));
     }
     #[test]
     fn parking_waits_for_an_open_crop_to_finish() {
