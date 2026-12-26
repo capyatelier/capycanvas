@@ -177,7 +177,7 @@ fn a_photoshop_dual_brush_keeps_its_second_brush() {
         let number = |id| if let Some(Set::Number(number)) = second.settings.get(id).copied().or_else(|| default_of(id)) { number } else { panic!("{id}") };
         assert_eq!((second.tip.images.len(), number("flip_x"), number("scatter_across"), number("scatter_along")), (images, flip, 0.75, along));
         assert_eq!((number("spacing"), number("aspect"), number("angle"), number("count")), (0.4, 2.0, -90.0, 3.0));
-        assert_eq!((second.settings["overlap"], second.settings.get("taper"), &second.texture), (Set::Word("maximum"), None, &None));
+        assert_eq!((second.settings.get("overlap").copied().or_else(|| default_of("overlap")), second.settings.get("taper"), &second.texture), (Some(Set::Word("build_up")), None, &None));
     }
     let presets: Vec<_> = pairs.iter().map(|pair| descriptor(&Json::Object(of_source(pair).values.clone()))).collect();
     for (again, pair) in recipes(&read(&presets)).iter().zip(&pairs) {

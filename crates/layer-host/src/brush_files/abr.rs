@@ -331,7 +331,7 @@ fn tip_settings(settings: &mut BTreeMap<String, f32>, brsh: &Json, sample: Optio
 fn second_settings(dual: &Json, brsh: &Json, sample: Option<&AbrSample>) -> BTreeMap<String, f32> {
     let mut settings = stamp_brush_base();
     tip_settings(&mut settings, brsh, sample);
-    settings.extend([("overlap".into(), f32::from(BrushAccumulation::Max as u8)), ("flow".into(), 1.0)]);
+    settings.extend([("overlap".into(), f32::from(BrushAccumulation::Flow as u8)), ("flow".into(), 1.0)]);
     settings.insert("count".into(), desc_num(dual, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, 16.0) as f32));
     if desc_bool(dual, "Flip") == Some(true) { settings.insert("flip_x".into(), 0.5); }
     if desc_bool(dual, "useScatter") == Some(true) {
