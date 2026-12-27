@@ -1030,6 +1030,7 @@ impl HeadlessApp {
 
     pub fn present_latest_frame(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
+        let first_vblank = self.presentation().vblank_epoch();
         loop {
             self.controller.sync_shell();
             crate::protocol::wait_owner_idle_stepping(&self.app, deadline.saturating_duration_since(Instant::now()), |_| true,
@@ -1039,17 +1040,20 @@ impl HeadlessApp {
                 frame.feedback != 0
                     && self.presentation().committed_main_feedback() >= frame.feedback
             });
-            let awaiting_vblank = self.presentation().main_frame_callback_pending()
-                && latest.as_ref().is_some_and(|frame| frame.revision == self.app.ui_presents());
-            if self.app.ui_settled() && committed && awaiting_vblank {
+            let current = latest.as_ref().is_some_and(|frame| frame.revision == self.app.ui_presents());
+            let awaiting_vblank = current && self.presentation().main_frame_callback_pending();
+            let shown = current && self.presentation().vblank_epoch() > first_vblank
+                && latest.as_ref().is_some_and(|frame| !self.presentation().pending_main_feedback().contains(&frame.feedback));
+            if self.app.ui_settled() && committed && (awaiting_vblank || shown) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "Timed out presenting composed frame (ui_settled={} committed={} awaiting_vblank={})",
+                    "Timed out presenting composed frame (ui_settled={} committed={} awaiting_vblank={} shown={})",
                     self.app.ui_settled(),
                     committed,
                     awaiting_vblank,
+                    shown,
                 ));
             }
             if awaiting_vblank {
