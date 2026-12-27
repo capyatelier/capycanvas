@@ -185,6 +185,8 @@ pub struct ChromeFacts {
     pub content_drawer: Option<crate::Bounds>,
     #[serde(default)]
     pub drawer_connection: Option<crate::Bounds>,
+    #[serde(default)]
+    pub quick_menu: Option<crate::Bounds>,
     /// Native/DOM tab hit for the current contact; labels have host-measured widths.
     #[serde(default)]
     pub contact_tab: Option<crate::Panel>,

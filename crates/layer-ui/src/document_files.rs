@@ -1690,6 +1690,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finish_closing_capture();
         self.drawing_switch_pending = false;
         *self.asset_writer.lock().unwrap() = Default::default();
+        let _ = self.close_quick_menu_internal(true);
         self.engine.replace_document_idle(document);
         self.rulers.choice = Default::default();
         self.rulers.selected = None;

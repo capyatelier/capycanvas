@@ -127,6 +127,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             hide_tab: definition.hide_tab,
             zen: false,
             tile_style: definition.tile_style,
+            icon_override: None,
             content: layer_ui::PanelContent::Toolbar {
                 name: Some(definition.name),
                 tiles: definition.tiles,

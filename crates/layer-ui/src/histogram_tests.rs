@@ -119,7 +119,7 @@ fn histogram_retained_panel_configurations_publish_only_supported_host_controls(
     for platform in Platform::ALL {
         let s=session(platform);let workspace=s.state.workspace.clone();
         let serialized=serde_json::to_vec(&workspace).unwrap();
-        let restored:WorkspaceState=serde_json::from_slice(&serialized).unwrap();assert_eq!(restored,workspace);
+        let restored:WorkspaceState=serde_json::from_slice(&serialized).unwrap();assert_eq!(durable_workspace(&restored),durable_workspace(&workspace));
         assert!(workspace.layout.panels.iter().any(|config|config.id==Panel::Histogram));
         for config in &workspace.layout.panels {
             let copy=crate::customization::PanelCopy::new(&s.state,config);
@@ -717,7 +717,7 @@ fn photo_monitors_share_default_tabs_and_remain_accessible_through_window_items(
     let items=s.workspace_panel_items(PanelKind::Content);for panel in [Panel::Histogram,Panel::Waveform,Panel::Color,Panel::Palettes] {assert!(items.iter().any(|item|matches!(item.action,Some(UiAction::Customize{action:CustomizationAction::SetPanelVisible{panel:p,..}}) if p==panel)));}
     assert!(!VIEW_MENU.sections.iter().flat_map(|section|section.iter()).any(|id|matches!(id,CommandId::Histogram|CommandId::Waveform)));
     s.dispatch(UiAction::MovePanel{panel:Panel::Waveform,target:DockTarget::Float{position:[280.,180.]},viewport:[1000.,800.]}).unwrap();let customized=s.state.workspace.layout.clone();assert_ne!(customized,initial);
-    let mut parked=session(Platform::Gtk);parked.inherit_window_state(&s).unwrap();assert_eq!(parked.state.workspace.layout,customized);parked.reveal_panel(Panel::Waveform).unwrap();assert_eq!(parked.state.workspace.layout,customized);
+    let mut parked=session(Platform::Gtk);parked.inherit_window_state(&s).unwrap();assert_eq!(durable_layout(&parked.state.workspace.layout),durable_layout(&customized));parked.reveal_panel(Panel::Waveform).unwrap();assert_eq!(durable_layout(&parked.state.workspace.layout),durable_layout(&customized));
 }
 
 #[test]

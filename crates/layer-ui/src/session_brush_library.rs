@@ -441,7 +441,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Tile { panel: *panel, tile: tile.id }, fixed).ok())
                     .flatten()
             })),
-            crate::DrawerAnchor::Column { .. } => None,
+            crate::DrawerAnchor::Column { .. } | crate::DrawerAnchor::QuickMenu { .. } => None,
         }
     }
 

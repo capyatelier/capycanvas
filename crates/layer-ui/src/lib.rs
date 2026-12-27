@@ -225,6 +225,8 @@ pub(crate) use session::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_s
 pub mod keymaps;
 pub mod credits;
 pub use credits::{CREDITS_FILE_NAME, CREDITS_SCHEMA, CreditDetailView, CreditEntry, CreditRowView, CreditSection, CreditsDocument, CreditsPageView, CreditsStatus, parse_credits};
+pub mod quick_menus;
+pub use quick_menus::*;
 mod settings;
 mod saved_state;
 pub use saved_state::lenient;
@@ -2319,6 +2321,9 @@ pub enum UiAction {
         id: u32,
         reason: HostRequestFailure,
     },
+    QuickMenu {
+        action: QuickMenuAction,
+    },
     CloseSettings,
 }
 
@@ -2422,7 +2427,7 @@ impl UiAction {
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. }
             | Self::ImportReport { .. } | Self::ImportPrompt { .. } | Self::SourceDialog { .. }
             | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::CompleteRequest { .. }
-            | Self::CompleteRequestFailure { .. } | Self::CloseSettings => self == offered,
+            | Self::CompleteRequestFailure { .. } | Self::QuickMenu { .. } | Self::CloseSettings => self == offered,
         }
     }
 
@@ -2463,7 +2468,7 @@ impl UiAction {
             | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
             | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
-            | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,
+            | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::QuickMenu { .. } => true,
             Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),
             Self::Phone { action } => match action {
                 P::Capy | P::Menu | P::SettingsBar { .. } | P::SelectionToolBar | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }

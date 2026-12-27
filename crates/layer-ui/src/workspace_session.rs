@@ -306,6 +306,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .to_string(),
             GateError::Failed(message) => message,
         })?;
+        let _ = self.close_quick_menu_internal(true);
         self.state.customization = CustomizationState::default();
         let followed = self.follow_work_area();
         self.refresh_commands();
@@ -718,6 +719,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_restore_workspace_layout(preview_original, next, description);
         let invalid = self.invalidate_workspace_controls(false);
+        let _ = self.close_quick_menu_internal(true);
         self.state.customization = CustomizationState::default();
         let brush_changed = self.reconcile_eraser_for_layout(prior_library)?;
         let followed = self.follow_work_area();
@@ -751,6 +753,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_preview_workspace_layout(next);
         let invalid = self.invalidate_workspace_controls(false);
+        let _ = self.close_quick_menu_internal(true);
         self.state.customization = CustomizationState::default();
         let followed = self.follow_work_area();
         self.refresh_commands();
@@ -763,7 +766,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(original) = self.workspace_preview.take() {
             self.sync_cancel_workspace_preview(original);
             let invalid = self.invalidate_workspace_controls(false);
-            self.state.customization = CustomizationState::default();
+            let _ = self.close_quick_menu_internal(true);
+        self.state.customization = CustomizationState::default();
             let followed = self.follow_work_area();
             self.refresh_commands();
             return self.changed(
@@ -799,6 +803,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.phone.menu = false;
             0
         };
+        let _ = self.close_quick_menu_internal(true);
         self.state.customization = CustomizationState::default();
         self.eyedropper.cancel();
         self.eyedropper.picking = Default::default();

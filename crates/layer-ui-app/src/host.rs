@@ -203,7 +203,7 @@ pub(crate) struct SessionReports {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContentDismissalTarget {
     PhoneSheet(u64),
-    Desktop { close_expanded: bool, columns: Vec<u32> },
+    Desktop { close_expanded: bool, columns: Vec<u32>, close_quick_menu: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +213,7 @@ pub(crate) enum ContentDismissalKey {
         drawer: Option<(layer_ui::DrawerAnchor, Option<layer_ui::DrawerPicker>)>,
         expanded: Option<Panel>,
         columns: Vec<u32>,
+        quick_menu: Option<u32>,
     },
 }
 
@@ -247,6 +248,18 @@ pub(crate) struct LayoutTree {
     pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
     pub(crate) gallery_texture_gen: u64,
 }
+impl LayoutTree {
+    pub(crate) fn quick_menu_top_left(&self) -> Option<[f32; 2]> {
+        self.drawers
+            .iter()
+            .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+            .map(|d| {
+                let b = d.outline().0;
+                [b.x, b.y]
+            })
+    }
+}
+
 impl Default for LayoutTree {
     fn default() -> Self {
         Self {
@@ -551,6 +564,7 @@ pub(crate) struct HostState {
     pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
     pub(crate) content_dismissal_gen: u64,
     pub(crate) content_dismissal_key: Option<ContentDismissalKey>,
+    pub(crate) pending_quick_menu_focus: bool,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -667,6 +681,7 @@ impl HostState {
             navigator_handoff: None,
             content_dismissal_gen: 0,
             content_dismissal_key: None,
+            pending_quick_menu_focus: false,
         }
     }
     pub(crate) fn content_dismissal_generation(&mut self, key: Option<ContentDismissalKey>) -> Option<u64> {
@@ -941,6 +956,15 @@ impl<'a> CapyEventCtx<'a> {
                 crate::workspace::WorkspacePart::PanelTab { group, panel, .. } => {
                     return Some(ctk::Update::intent(AppIntent::from(UiAction::SelectPanelTab { group, panel })));
                 }
+                crate::workspace::WorkspacePart::QuickMenuTab { menu, panel, .. } => {
+                    return Some(ctk::Update::intent(AppIntent::from(UiAction::QuickMenu {
+                        action: layer_ui::QuickMenuAction::SelectTab {
+                            menu,
+                            panel,
+                            top_left: self.layout.quick_menu_top_left(),
+                        },
+                    })));
+                }
                 crate::workspace::WorkspacePart::ZoomItem(_) | crate::workspace::WorkspacePart::ZoomButton(_) => {
                     let snap = self.state.snapshot.clone()?;
                     return self.state.workspace.zoom.activate(part, &snap);
@@ -1167,7 +1191,23 @@ impl WorkspaceHost {
         if let Some((generation, _)) = self.state.snapshot.as_deref().and_then(|s| self.state.panels.bar_editor_target(s)) {
             return Some(ctk::FocusScopeId::popover(generation));
         }
-        self.state.workspace.zoom.is_open().then(|| ctk::FocusScopeId::popover(self.state.workspace.zoom.generation()))
+        if self.state.workspace.zoom.is_open() {
+            return Some(ctk::FocusScopeId::popover(self.state.workspace.zoom.generation()));
+        }
+        self.state
+            .snapshot
+            .as_deref()
+            .is_some_and(|s| s.customization.quick_menu.is_some())
+            .then(crate::drawers::quick_menu_focus_scope)
+    }
+    pub fn pointer_hits_chrome(&self, position: [f32; 2]) -> bool {
+        let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
+        let mut offsets = Vec::new();
+        layout.scroll_hit_offsets(Some(&self.state), None, &mut offsets);
+        layout
+            .hits
+            .routed_hit_scrolled(position, &offsets)
+            .is_some_and(|(hit, _)| self.components.target_is_live(&hit.target))
     }
     fn has_mounted_transient(&self) -> bool {
         self.mounted_popover_scope().is_some()
@@ -1405,12 +1445,15 @@ impl WorkspaceHost {
             ContentDismissalTarget::PhoneSheet(serial) => {
                 win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { sheet: Some(serial) } })));
             }
-            ContentDismissalTarget::Desktop { close_expanded, columns } => {
+            ContentDismissalTarget::Desktop { close_expanded, columns, close_quick_menu } => {
                 for column in columns {
                     win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseColumn { column } })));
                 }
                 if close_expanded {
                     win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseExpanded })));
+                }
+                if close_quick_menu {
+                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close })));
                 }
             }
         }
@@ -1541,6 +1584,28 @@ impl WorkspaceHost {
         out.merge_changes(&transient);
         out.ops.extend(transient.ops);
     }
+    pub fn quick_menu_pick_at(&self, pos: [f32; 2]) -> Option<UiAction> {
+        let snap = self.state.snapshot.as_deref()?;
+        snap.customization.quick_menu.as_ref()?;
+        let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
+        let (routed, _) = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets)?;
+        let ComponentKey::Panel(crate::hit::PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu), panel) = routed.owner else {
+            return None;
+        };
+        let (_, part) = layout.parts.panel(routed.target)?;
+        match part {
+            PanelPart::ToolbarTile { tile_id, control } => {
+                let view = snap.toolbar_tile(panel, tile_id, control)?;
+                (view.enabled && layer_ui::control_closes_quick_menu(control))
+                    .then_some(UiAction::ActivateTile { panel, tile: tile_id })
+            }
+            PanelPart::ToolChoice { action, .. } | PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. } => {
+                layer_ui::quick_menu_panel_pick_closes(panel, &action).then_some(action)
+            }
+            _ => None,
+        }
+    }
+
     pub fn close_menu_popup(&mut self) -> bool {
         close_menu_in(&mut self.components, &mut self.state, 0, &mut WindowOutcome::default())
     }
@@ -2557,8 +2622,55 @@ impl WorkspaceHost {
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 });
             }
+            if snap.customization.quick_menu.is_some() {
+                return Some(UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close }))],
+                    consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                });
+            }
         }
         None
+    }
+
+    fn step_quick_menu_arrow(&mut self, direction: ctk::focus::FocusDirection, now_ns: u64) -> Option<UiEventOutcome> {
+        let scope = crate::drawers::quick_menu_focus_scope();
+        let entries: Vec<ctk::FocusEntry> = self
+            .components
+            .focus()
+            .entries()
+            .iter()
+            .copied()
+            .filter(|e| e.scope == scope)
+            .collect();
+        if entries.is_empty() {
+            return Some(UiEventOutcome { consumed: true, ..Default::default() });
+        }
+        let layout = self.presented_input_layout();
+        let focused = self.components.focused_node().filter(|node| entries.iter().any(|e| e.node == *node));
+        let next_node = match focused {
+            None => {
+                let drawer = self.state.snapshot.as_deref().and_then(|s| s.customization.quick_menu.as_ref());
+                crate::drawers::quick_menu_initial_focus(&entries, drawer).unwrap_or(entries[0].node)
+            }
+            Some(current) => {
+                let items: Vec<(NodeId, Option<Rect>)> = entries
+                    .iter()
+                    .map(|e| {
+                        let hit = LocalHit::probe(e.mount, e.part_key);
+                        (e.node, layout.hits.visible_rect(&self.scroll_offsets, |h| *h == hit))
+                    })
+                    .collect();
+                ctk::focus::step_directional(&items, Some(current), direction)?
+            }
+        };
+        let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);
+        let (_, mut lost) = self.components.transition_focus(&mut ctx, Some(next_node), ctk::FocusModality::Keyboard);
+        if let Some(reveal) = self.reveal_focused_entry() {
+            lost.merge(reveal);
+        }
+        let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
+        self.state.apply_update(&mut self.components, lost, &mut win);
+        Some(self.finish_outcome(win, now_ns))
     }
 
     fn key_press_inner(&mut self, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> UiEventOutcome {
@@ -2603,6 +2715,15 @@ impl WorkspaceHost {
                 self.state.apply_update(&mut self.components, update, &mut win);
                 return self.finish_outcome(win, now_ns);
             }
+        }
+        if matches!(phase, ctk::KeyPhase::Down(_))
+            && let Some(direction) = ctk::focus::step_direction(key)
+            && self.state.snapshot.as_deref().is_some_and(|s| s.customization.quick_menu.is_some())
+            && !self.popup_takes_keys()
+            && !self.text_input_active()
+            && let Some(out) = self.step_quick_menu_arrow(direction, now_ns)
+        {
+            return out;
         }
         let traversal = ctk::focus::traversal_direction(key);
         let search = matches!(phase, ctk::KeyPhase::Down(_))
@@ -3151,17 +3272,27 @@ impl WorkspaceHost {
     fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<ChromeChange> {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
-        let drawer = if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
-            crate::phone::sheet_outline(layout)
-        } else {
-            snapshot.customization.drawer.as_ref()
-                .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
-                .or_else(|| crate::phone::sheet_outline(layout))
-        };
+        let drawer = snapshot
+            .customization
+            .drawer
+            .as_ref()
+            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor))
+            .map(crate::drawers::PresentedDrawer::outline)
+            .or_else(|| crate::phone::sheet_outline(layout));
+        let quick_menu = snapshot
+            .customization
+            .quick_menu
+            .as_ref()
+            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor))
+            .map(|shown| shown.outline().0);
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
-            content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
-            expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion), contact_tab, ..Default::default()
+            content_drawer: drawer.map(|(bounds, _)| bounds),
+            drawer_connection: drawer.and_then(|(_, connection)| connection),
+            quick_menu,
+            expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion),
+            contact_tab,
+            ..Default::default()
         };
         Some((event, facts, viewport))
     }
@@ -3416,6 +3547,7 @@ impl WorkspaceHost {
     #[cfg(test)] pub(crate) fn submitted_inputs_len(&self) -> usize { self.inputs.submitted_count() }
     #[cfg(test)] pub(crate) fn surface_transform(&self, target: crate::property_nodes::PropertyTarget) -> ctk_scene::TransformId { self.state.allocator.id_for(target) }
     #[cfg(test)] pub(crate) fn focus_entries(&self) -> &[ctk::FocusEntry] { self.components.focus().entries() }
+    #[cfg(test)] pub(crate) fn focus_visible(&self) -> bool { self.components.focus().focus_visible() }
     #[cfg(test)] pub(crate) fn focused_render_owner(&self) -> Option<ComponentKey> { self.components.focused_render_owner() }
     #[cfg(test)] pub(crate) fn header_revision(&self) -> u64 { self.components.revision(&ComponentKey::Header).unwrap_or(0) }
     #[cfg(test)] pub(crate) fn group_revision(&self, id: u32) -> Option<u64> { self.components.revision(&ComponentKey::Group(id)) }

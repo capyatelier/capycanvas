@@ -8,6 +8,7 @@ pub(crate) enum DrawerId {
     Tile { panel: Panel, tile: u32 },
     Column { column: u32, group: u32 },
     Phone,
+    QuickMenu,
 }
 
 impl DrawerId {
@@ -17,6 +18,7 @@ impl DrawerId {
             DrawerAnchor::Tile { panel, tile } => Self::Tile { panel, tile },
             DrawerAnchor::Column { column, group, .. } => Self::Column { column, group },
             DrawerAnchor::Phone { .. } => Self::Phone,
+            DrawerAnchor::QuickMenu { .. } => Self::QuickMenu,
         }
     }
 }

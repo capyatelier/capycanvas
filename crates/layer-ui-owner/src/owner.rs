@@ -3025,18 +3025,13 @@ impl OwnerRuntime {
         FrameOutcome::Drawn(renderer.aim())
     }
 
-    fn sync_pen_side_button(&mut self, button: content_input::PressButton) {
-        let held = match button {
-            content_input::PressButton::Primary => None,
-            content_input::PressButton::Middle => Some(layer_ui::PenButton::Primary),
-            content_input::PressButton::Secondary => Some(layer_ui::PenButton::Secondary),
-            content_input::PressButton::Other => Some(layer_ui::PenButton::Tertiary),
-        };
+    fn sync_pen_side_button(&mut self, held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]>) {
         if held == self.pen_side_button { return; }
         if let Some(button) = std::mem::replace(&mut self.pen_side_button, held) {
             self.apply_input(layer_ui::UiInput::PenButton { button, pressed: false });
         }
         if let Some(button) = held {
+            self.session.set_quick_menu_canvas_pointer(origin);
             self.apply_input(layer_ui::UiInput::PenButton { button, pressed: true });
         }
     }
@@ -4013,7 +4008,11 @@ impl OwnerLoopState {
             self.rt.stop_pan_momentum();
         }
         self.rt.session.register_pen_device(info);
-        if batch.kind() == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button()); }
+        if batch.kind() == content_input::BatchKind::Real {
+            let scale = self.rt.scale.factor().max(f32::EPSILON);
+            let origin = batch.samples().first().map(|s| [s.position[0] / scale, s.position[1] / scale]);
+            self.rt.sync_pen_side_button(crate::capy_app::press_button_to_pen(batch.button()), origin);
+        }
         if batch.device().features.contains(content_input::DeviceFeatures::PREDICTION) {
             let predicted = self.rt.session.set_platform_prediction_available(true);
             self.rt.session.defer_publication(predicted);
@@ -4716,6 +4715,7 @@ impl OwnerLoopState {
                 if self.rt.handle_key(&key, pressed, divider) { *immediate_expedite = true; }
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
+            OwnerMsg::PenButton { held, origin } => self.rt.sync_pen_side_button(held, origin),
             OwnerMsg::ShowDrawings => {
                 self.rt.stop_pan_momentum();
                 let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender));

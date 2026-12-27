@@ -65,6 +65,7 @@ pub enum WorkspacePart {
     GroupGrip { group: u32, panel: Panel, transform_id: TransformId },
     TabStripDrag { group: u32 },
     PanelTab { group: u32, panel: Panel, index: usize, transform_id: TransformId },
+    QuickMenuTab { menu: u32, panel: Panel, index: usize, transform_id: TransformId },
     CollapsedColumnBody { column: u32, transform_id: TransformId },
     CollapsedColumnGrip { column: u32, transform_id: TransformId },
     CollapsedColumnIcon { column: u32, group: u32, panel: Panel },
@@ -88,6 +89,7 @@ impl WorkspacePart {
             Self::GroupGrip { group, .. } => hash_key((2u8, *group)),
             Self::TabStripDrag { group } => hash_key((12u8, *group)),
             Self::PanelTab { group, panel, .. } => hash_key((3u8, *group, *panel)),
+            Self::QuickMenuTab { menu, panel, .. } => hash_key((20u8, *menu, *panel)),
             Self::CollapsedColumnBody { column, .. } => hash_key((4u8, *column)),
             Self::CollapsedColumnGrip { column, .. } => hash_key((5u8, *column)),
             Self::CollapsedColumnIcon { column, group, panel } => hash_key((6u8, *column, *group, *panel)),
@@ -499,6 +501,15 @@ impl WorkspaceController {
                     };
                     Update::intent(intent).with_capture()
                 }
+                Some(P::QuickMenuTab { menu, panel, .. }) => {
+                    ui(UiAction::QuickMenu {
+                        action: layer_ui::QuickMenuAction::SelectTab {
+                            menu,
+                            panel,
+                            top_left: layout.quick_menu_top_left(),
+                        },
+                    })
+                }
                 Some(P::PanelTab { group, panel, index, .. }) => {
                     let Some(drag) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Panel { panel }, Some(index), container))
                         else { return Update::ignored() };
@@ -633,7 +644,7 @@ impl WorkspaceController {
             state.workspace.tile_pull = true;
             return Some(Update::consumed().with_capture());
         }
-        if let Some((panel, tile, _, grab)) = pressed.filter(|_| ctk::Pickup::Hold.lifts(ev)) {
+        if let Some((panel, tile, _, grab)) = pressed.filter(|(panel, ..)| !matches!(panel, Panel::QuickMenuToolbar(_)) && ctk::Pickup::Hold.lifts(ev)) {
             let (snapshot, original) = (layout.snapshot.as_ref()?, presented_resolver(layout)?);
             let item = DockItem::Tile { panel, tile };
             let kind = WorkspaceDrag::new(WorkspaceDragKind::WorkspaceItem {
@@ -920,20 +931,24 @@ pub(crate) fn compose_surface(out: &mut CapyPaintCtx<'_>, state: &HostState,
 }
 
 pub(crate) struct DockTabMount {
-    pub group: u32, pub parent: NodeId, pub drag: LocalHit, pub grip: LocalHit, pub grip_node: bool,
-    pub accessible: bool,
+    pub group: u32, pub parent: NodeId, pub grip: Option<(LocalHit, LocalHit)>, pub grip_node: bool,
+    pub accessible: bool, pub quick_menu: bool,
 }
 
 pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostState, out: &mut CapyPaintCtx<'_>, theme: &CapyTheme,
     surface: &mut SurfaceMount, binding: DockTabMount, frame: DockTabFrame<'_>,
 ) {
-    let DockTabMount { group, parent, drag, grip, grip_node, accessible } = binding;
+    let DockTabMount { group, parent, grip, grip_node, accessible, quick_menu } = binding;
     let nodes = accessible.then_some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
         list: NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), node_for: |panel| a11y::panel_tab_node_id(group, panel),
     });
     tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
-        (surface.key, |index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), drag, grip));
+        (surface.key, |index| surface.register(if quick_menu {
+            WorkspacePart::QuickMenuTab { menu: group, panel: frame.panels[index], index, transform_id: surface.tx }
+        } else {
+            WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }
+        }), grip));
 }
 
 #[derive(Default)]
@@ -1003,7 +1018,7 @@ impl MountedDockSurface {
                     let grip = surface.grip(gid, active);
                     let drag = surface.tab_strip_drag(gid);
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                        group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
+                        group: gid, parent: group_node_id, grip: Some((drag, grip)), grip_node: true, accessible: true, quick_menu: false,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                         rect, radii, glass, layout, localizer: loc,

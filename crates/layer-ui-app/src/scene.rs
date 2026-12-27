@@ -1154,6 +1154,34 @@ pub(crate) fn update_snapshot(
         components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
         components.focus_mut().set_focused_takes_text(false);
     }
+    let prev_qm_id = state.snapshot.as_deref()
+        .and_then(|s| s.customization.quick_menu.as_ref())
+        .and_then(|d| d.quick_menu.as_ref())
+        .map(|qm| qm.menu);
+    let next_qm = next.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref());
+    if next_qm.is_some_and(|qm| qm.opened_by_keyboard && prev_qm_id != Some(qm.menu)) {
+        state.pending_quick_menu_focus = true;
+    } else if next_qm.is_none() {
+        state.pending_quick_menu_focus = false;
+    }
+    if prev_qm_id.is_some()
+        && next.customization.quick_menu.is_none()
+        && let Some(focused) = components.focused_node()
+    {
+        let qm_scope = crate::drawers::quick_menu_focus_scope();
+        let qm_mount = components.mount_id(&ComponentKey::Drawer(DrawerId::QuickMenu));
+        let in_quick_menu = focused == a11y::quick_menu_drawer_node_id()
+            || components.focus().entries().iter().any(|entry| {
+                entry.node == focused
+                    && (entry.scope == qm_scope
+                        || Some(entry.mount) == qm_mount
+                        || state.panels.slot_for(entry.mount) == Some(PanelSlot::Drawer(DrawerId::QuickMenu)))
+            });
+        if in_quick_menu {
+            components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
+            components.focus_mut().set_focused_takes_text(false);
+        }
+    }
 
     sync_drawer_transitions(state, &next, now_ns);
     let next_phone = (state.last_viewport[0] > 0.0 && state.last_viewport[1] > 0.0)
@@ -1845,6 +1873,18 @@ pub(crate) fn build_scene_inner(
         }
         damage.record_subtree(comp.key(), subtree, tr, &CAPY_METRICS.elevation, CAPY_METRICS.dirty_expand_pad);
     });
+    if state.pending_quick_menu_focus
+        && let Some(drawer) = snapshot.as_deref().and_then(|s| s.customization.quick_menu.as_ref())
+        && let Some(target) = crate::drawers::quick_menu_initial_focus(components.focus().entries(), Some(drawer))
+    {
+        state.pending_quick_menu_focus = false;
+        let modality = if components.focus().modality() == ctk::FocusModality::Keyboard {
+            ctk::FocusModality::Keyboard
+        } else {
+            ctk::FocusModality::Programmatic
+        };
+        components.focus_mut().set_focus(Some(target), modality);
+    }
 
     state.retained_demand.get_mut().retain(|key, _| components.mounts().get(key).is_some());
     output.merge_from(&std::mem::take(state.demand.get_mut()), [0.0; 2], None);
@@ -2046,6 +2086,7 @@ pub(crate) fn build_scene_inner(
             d.picker == Some(layer_ui::DrawerPicker::Filters) && snap.filter_trial_active
         };
         if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
+            let quick_menu = snap.customization.quick_menu.as_ref();
             crate::phone::active_sheet_in(snap).and_then(|active| {
                 let (cm, ct, cp, chord) = match active {
                     layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::SettingsBar => (true, true, true, true),
@@ -2058,11 +2099,37 @@ pub(crate) fn build_scene_inner(
                 };
                 let mut outlines = Vec::new();
                 if let Some(pair) = sheet_outline { push_pair(&mut outlines, pair); }
+                if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
+                    push_pair(&mut outlines, shown.outline());
+                }
                 push_outline(&mut outlines, phone.grid);
                 Some((
                     crate::host::ContentDismissalKey::Phone(snap.layout.phone.sheet_serial, active),
                     crate::host::ContentDismissalTarget::PhoneSheet(snap.layout.phone.sheet_serial),
                     (outlines, cm, ct, cp, chord),
+                ))
+            }).or_else(|| {
+                let qm = quick_menu?;
+                let mut outlines = Vec::new();
+                if let Some(shown) = drawers.iter().find(|shown| shown.anchor == qm.anchor) {
+                    push_pair(&mut outlines, shown.outline());
+                }
+                if let Some(shown) = snap.customization.drawer.as_ref().and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
+                    push_pair(&mut outlines, shown.outline());
+                }
+                Some((
+                    crate::host::ContentDismissalKey::Desktop {
+                        drawer: snap.customization.drawer.as_ref().map(|d| (d.anchor, d.picker)),
+                        expanded: None,
+                        columns: Vec::new(),
+                        quick_menu: qm.quick_menu.as_ref().map(|q| q.menu),
+                    },
+                    crate::host::ContentDismissalTarget::Desktop {
+                        close_expanded: snap.customization.drawer.is_some(),
+                        columns: Vec::new(),
+                        close_quick_menu: true,
+                    },
+                    (outlines, true, true, false, true),
                 ))
             })
         } else {
@@ -2089,15 +2156,25 @@ pub(crate) fn build_scene_inner(
             if let Some(shown) = drawer.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
                 push_pair(&mut outlines, shown.outline());
             }
+            let quick_menu = snap.customization.quick_menu.as_ref();
+            if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
+                push_pair(&mut outlines, shown.outline());
+            }
             if let Some((exp, _)) = expansion.as_ref() { push_outline(&mut outlines, exp.bounds); }
             let close_expanded = snap.customization.expanded.is_some() || drawer.is_some();
-            (close_expanded || !columns.is_empty()).then(|| {
+            let close_quick_menu = quick_menu.is_some();
+            (close_expanded || close_quick_menu || !columns.is_empty()).then(|| {
                 let filters_trial = drawer.is_some_and(is_filters_trial);
                 let has_expanded = snap.customization.expanded.is_some();
-                let consume = has_expanded || !columns.is_empty() || !filters_trial;
+                let consume = has_expanded || close_quick_menu || !columns.is_empty() || !filters_trial;
                 (
-                    crate::host::ContentDismissalKey::Desktop { drawer: drawer.map(|d| (d.anchor, d.picker)), expanded: snap.customization.expanded, columns: columns.clone() },
-                    crate::host::ContentDismissalTarget::Desktop { close_expanded, columns },
+                    crate::host::ContentDismissalKey::Desktop {
+                        drawer: drawer.map(|d| (d.anchor, d.picker)),
+                        expanded: snap.customization.expanded,
+                        columns: columns.clone(),
+                        quick_menu: quick_menu.and_then(|d| d.quick_menu.as_ref().map(|q| q.menu)),
+                    },
+                    crate::host::ContentDismissalTarget::Desktop { close_expanded, columns, close_quick_menu },
                     (outlines, consume, consume, has_expanded, consume),
                 )
             })

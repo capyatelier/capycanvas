@@ -50,6 +50,8 @@ mod straight_line;
 pub(crate) mod brush_size_drag;
 #[path = "held_actions.rs"]
 mod held_actions;
+#[path = "quick_menu_session.rs"]
+mod quick_menu_session;
 #[path = "color_history_session.rs"]
 mod color_history_session;
 use held_actions::ERASER_END;
@@ -477,6 +479,7 @@ pub struct UiSession<R: CanvasRenderer> {
     pub(crate) tools: crate::Gated<tools::ToolMemory>,
     tool_origin: Option<(DrawerAnchor, tool_slots::ToolControlGroup)>,
     pending_tool_drawer: Option<(DrawerAnchor, DrawerAnchor, ToolVariant)>,
+    quick_menu: QuickMenuRuntime,
     files: document_files::DocumentFiles,
 }
 
@@ -632,6 +635,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.commands.clear();
         self.refresh_commands();
         self.refresh_shortcuts(true);
+        self.sync_open_quick_menu();
         self.refresh_command_search_localization();
         self.refresh_notice_localization();
         self.histogram_copy();
@@ -815,6 +819,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             tools,
             pending_tool_drawer: None,
             tool_origin: None,
+            quick_menu: QuickMenuRuntime::default(),
             files: document_files::DocumentFiles::default(),
             state: Box::new(UiState {
                 tile_actions: ActionTileState::default(),
@@ -913,6 +918,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.histogram_copy();
         session.refresh_commands();
         session.refresh_shortcuts(true);
+        session.project_quick_menu_panels();
         session.update_toolbar_context();
         let _ = session.update_settings_bar();
         session.sync_phone_bound_sliders();
@@ -1188,12 +1194,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.is_some_and(|event|!event.is_finite()) {return;}
         let mut event = event.filter(|event| event.phase != PenPhase::Cancel);
         match &mut event {
-            Some(event) => self.eraser_end(event),
-            None if self.interaction.eraser_end => {
-                self.interaction.eraser_end = false;
-                self.release_hold(ERASER_END);
+            Some(event) => {
+                self.quick_menu_observe_pointer([event.surface_position.x, event.surface_position.y]);
+                self.eraser_end(event);
             }
-            None => {}
+            None => {
+                self.quick_menu_clear_pointer();
+                if self.interaction.eraser_end {
+                    self.interaction.eraser_end = false;
+                    self.release_hold(ERASER_END);
+                }
+            }
         }
         self.engine.backend_mut().shader_input();
         if let Some(event)=event { self.prepare_tilt_input(event); }
@@ -1473,7 +1484,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
         let silent_touch = self.touch.navigation_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
-        if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, position, .. } = &input {
+        if let UiInput::Pointer { position, .. } = &input {
+            self.quick_menu_observe_pointer(*position);
+        }
+        if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, button, position, .. } = &input {
             if self.state.customization.header_editing {
                 reply.handled = true;
                 return Ok(reply);
@@ -1492,6 +1506,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.interaction.hidden && !was_hidden && *kind != PointerKind::Pen {
                     reply.handled = true;
                     return Ok(reply);
+                }
+            }
+            if self.quick_menu_is_open() {
+                let keep_for_right_click = *kind == PointerKind::Mouse
+                    && *button == PointerButton::Secondary
+                    && !self.interaction.modifiers.command
+                    && !self.interaction.modifiers.shift
+                    && !self.interaction.modifiers.alt
+                    && self
+                        .state
+                        .settings
+                        .quick_menu_for_right_click(self.state.platform, &self.state.localization)
+                        .is_some();
+                if !keep_for_right_click {
+                    let closed_id = self.open_quick_menu_id();
+                    let closed = self.close_quick_menu_internal(true)?;
+                    reply.change = reply.change.merged(self.changed(closed, false));
+                    if *kind == PointerKind::Mouse {
+                        reply.handled = true;
+                        return Ok(reply);
+                    }
+                    if *kind == PointerKind::Touch {
+                        self.quick_menu.closed_by_touch_down = closed_id;
+                    }
                 }
             }
         }
@@ -1527,6 +1565,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.complete_recognized_touch(touch_end, &mut settled, &mut reply);
         if !self.touch.contacts.active() {
             self.touch.navigation_only = false;
+            self.quick_menu.tap_count = 0;
+            self.quick_menu.closed_by_touch_down = None;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         Ok(reply)
@@ -1585,9 +1625,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !silent_touch && matches!(input,UiInput::Key {pressed:true,..}|UiInput::Pointer {phase:ContactPhase::Down,..}) {self.finish_fill_reveal();}
         if !silent_touch { self.fill_touch_input(&input); }
         let mut secondary_release = false;
-        if let UiInput::Pointer { id, phase, button, .. } = &mut input
+        let mut right_click_toggle: Option<(u32, [f32; 2])> = None;
+        if let UiInput::Pointer { id, phase, button, position, .. } = &mut input
             && *button == PointerButton::Secondary
         {
+            let scale = self.quick_menu_scale();
+            let logical = [position[0] / scale, position[1] / scale];
             match *phase {
                 ContactPhase::Down => {
                     let allowed = !self.state.settings_open
@@ -1607,6 +1650,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.settle_holds_into(&mut reply)?;
                         let effective = self.secondary_hold_button();
                         self.interaction.secondary_pointer = Some((*id, effective));
+                        let bare = !self.interaction.modifiers.command
+                            && !self.interaction.modifiers.shift
+                            && !self.interaction.modifiers.alt;
+                        let is_pan = effective == PointerButton::Pan
+                            || (effective == PointerButton::Primary
+                                && self.navigation_mode() == Some(NavigationMode::Pan));
+                        if bare && is_pan
+                            && let Some(menu) = self
+                                .state
+                                .settings
+                                .quick_menu_for_right_click(self.state.platform, &self.state.localization)
+                        {
+                            self.quick_menu.right_click = Some(RightClickTrack {
+                                id: *id,
+                                start: logical,
+                                moved: false,
+                                menu,
+                            });
+                        }
                         effective
                     } else {
                         PointerButton::Other
@@ -1614,6 +1676,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     *button = effective;
                 }
                 ContactPhase::Move => {
+                    if let Some(track) = self.quick_menu.right_click.as_mut().filter(|t| t.id == *id)
+                        && !track.moved
+                        && (logical[0] - track.start[0]).hypot(logical[1] - track.start[1]) >= self.interaction.touch_policy.slop
+                    {
+                        track.moved = true;
+                        if self.quick_menu_is_open() {
+                            let closed = self.close_quick_menu_internal(true)?;
+                            reply.change = reply.change.merged(self.changed(closed, false));
+                        }
+                    }
                     *button = self
                         .interaction
                         .secondary_pointer
@@ -1621,6 +1693,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .map_or(PointerButton::Other, |(_, effective)| effective);
                 }
                 ContactPhase::Up | ContactPhase::Cancel => {
+                    if let Some(track) = self.quick_menu.right_click.take_if(|t| t.id == *id)
+                        && *phase == ContactPhase::Up
+                        && !track.moved
+                        && !self.interaction.pointer.is_some_and(|p| p.navigation.is_some_and(|n| n.dragged))
+                    {
+                        right_click_toggle = Some((track.menu, logical));
+                    }
                     if let Some((_, effective)) = self
                         .interaction
                         .secondary_pointer
@@ -1673,8 +1752,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     reply.change = self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false);
                 }
-                if matches!(event, ChromeEvent::Contact { .. }) {
+                if let ChromeEvent::Contact { .. } = event {
+                    self.quick_menu_clear_pointer();
                     self.interaction.keep_chrome_until_contact = false;
+                }
+                if let ChromeEvent::Contact { position } = event
+                    && self.quick_menu_is_open()
+                    && !facts.popup_open
+                    && !facts.quick_menu.is_some_and(|b| b.contains(position[0], position[1]))
+                    && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
+                    && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
+                {
+                    let closed = self.close_quick_menu_internal(true)?;
+                    reply.change = reply.change.merged(self.changed(closed, false));
                 }
                 if let ChromeEvent::Contact { position } = event
                     && !facts.popup_open
@@ -1884,14 +1974,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.interaction.pressed.push(name.clone());
                 } else if !pressed {
                     self.interaction.pressed.retain(|k| *k != name);
+                    self.quick_menu_release_key(&name);
                     reply.change = reply.change.merged(self.release_navigation(&name)?);
                     reply.change = reply.change.merged(self.release_spring(&name));
                     let (change, changed) = self.sync_modifier_keys(hold_allowed)?;
                     reply.change = reply.change.merged(change);
                     reply.handled |= changed;
                 }
-                if hold_allowed && self.navigation_key(&key, pressed, &mut reply)? { return Ok(reply); }
-                let nudges = hold_allowed && self.state.preferences.capture.is_none() && self.vector_simplify.is_none();
+                if hold_allowed && !self.quick_menu_is_open() && self.navigation_key(&key, pressed, &mut reply)? { return Ok(reply); }
+                let nudges = hold_allowed
+                    && !self.quick_menu_is_open()
+                    && self.state.preferences.capture.is_none()
+                    && self.vector_simplify.is_none();
                 if self.object_nudge(&key, pressed, nudges, modifiers)?
                     || self.vector_nudge(&key, pressed, nudges, modifiers)?
                     || self.transform_nudge(&key, pressed, nudges, modifiers)? {
@@ -2181,8 +2275,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             }
-            UiInput::ReleaseKeys => reply.change = self.release_keys()?,
+            UiInput::ReleaseKeys => {
+                self.quick_menu_cancel_key_hold();
+                reply.change = self.release_keys()?;
+            }
             UiInput::Blur => {
+                self.quick_menu_clear_pointer();
+                self.quick_menu_cancel_hold();
                 self.navigation.indirect_pinch = None;
                 let finger_contact = self.finger.has_contact()
                     || self.finger.raw.is_some()
@@ -2250,6 +2349,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         if secondary_release {
             self.release_secondary_pointer(&mut reply)?;
         }
+        if let Some((menu, origin)) = right_click_toggle {
+            let change = self.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Toggle { menu, origin: Some(origin) },
+            })?;
+            reply.change = reply.change.merged(change);
+            reply.handled = true;
+        }
         if let Some((gesture, time_ns)) = gesture {
             self.perform_touch_gesture(gesture, time_ns, &mut reply)?;
         }
@@ -2313,6 +2419,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 || drawer.tabs.iter().flat_map(|t| t.panels.iter().copied()).any(&mut changed)
         };
         if self.state.customization.drawer.as_ref().is_some_and(&mut drawer_changed)
+            || self.state.customization.quick_menu.as_ref().is_some_and(&mut drawer_changed)
             || self.state.customization.column_drawers.iter().any(&mut drawer_changed)
             || self.state.customization.expanded.is_some_and(changed)
         {
@@ -3130,7 +3237,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Ok(Some(change));
         }
-        if self.state.customization.has_drawer() {
+        if self.state.customization.drawer.is_some()
+            || self.state.customization.expanded.is_some()
+            || !self.state.customization.column_drawers.is_empty()
+        {
             let columns: Vec<_> = self.state.customization.column_drawers.iter()
                 .filter_map(|d| match d.anchor { DrawerAnchor::Column { column, .. } => Some(column), _ => None })
                 .filter(|column| self.escape_closes_column(*column))
@@ -3140,6 +3250,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.defer_publication(closed);
             }
             return self.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded }).map(Some);
+        }
+        if self.state.customization.quick_menu.is_some() {
+            return self.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).map(Some);
         }
         if let Some(change) = self.escape_canvas_bar(modifiers)? {
             return Ok(Some(change));
@@ -4267,6 +4380,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. }
         );
         let mut save_settings = matches!(&action, UiAction::SetTheme { .. } | UiAction::ZoomTool { .. } | UiAction::Ruler { action: RulerAction::Color { .. } });
+        let closes_quick_menu = self
+            .state
+            .customization
+            .quick_menu
+            .as_ref()
+            .and_then(|d| d.columns.first())
+            .and_then(|c| c.first())
+            .copied()
+            .is_some_and(|panel| crate::quick_menus::quick_menu_panel_pick_closes(panel, &action));
         let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
         let (mut changed, mut wake) = match action {
@@ -5209,6 +5331,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (LAYOUT, false)
             }
             UiAction::Customize { action } => {
+                if matches!(action, CustomizationAction::ConfirmTools { .. })
+                    && let Some(result) = self.confirm_quick_menu_tool_picker()
+                {
+                    return result.map_err(GateError::Failed);
+                }
                 if matches!(action, CustomizationAction::ToggleLayerDrawerProperties)
                     && !self.state.layer_properties.drawer_toggle_enabled(self.state.customization.drawer.as_ref()
                         .is_some_and(|drawer| drawer.layer_properties == Some(true))) {
@@ -5257,7 +5384,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .or(self.interaction.viewport)
                     .unwrap_or(self.state.camera.viewport.map(|v| v as f32));
                 if self.state.phone_presentation(viewport).is_some()
-                    && matches!(action, CustomizationAction::ToggleColumnDrawer { .. } | CustomizationAction::ToggleToolDrawer { .. } | CustomizationAction::ToggleHeaderDrawer { .. })
+                    && matches!(
+                        action,
+                        CustomizationAction::ToggleColumnDrawer { .. }
+                            | CustomizationAction::ToggleHeaderDrawer { .. }
+                    )
+                    || (self.state.phone_presentation(viewport).is_some()
+                        && matches!(
+                            action,
+                            CustomizationAction::ToggleToolDrawer { anchor }
+                                if !matches!(anchor.panel, Panel::QuickMenuToolbar(_))
+                        ))
                 {
                     return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string().into());
                 }
@@ -5322,6 +5459,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .find(|t| t.id == tile)
                     .ok_or("The tool no longer exists")?
                     .control;
+                if matches!(panel, Panel::QuickMenuToolbar(_)) && crate::quick_menus::control_closes_quick_menu(control) {
+                    let fixed_settings = self.state.workspace.layout.fixed_settings();
+                    let mut change = if let Some(group) = control.tool_group_in(fixed_settings) {
+                        let activation = self.group_activation(group);
+                        self.choose_tool_variant(DrawerAnchor::Tile { panel, tile }, activation)?
+                    } else {
+                        let (enabled, _) = crate::tool_state(self.state(), control);
+                        if !enabled {
+                            return Err("This tool is unavailable".into());
+                        }
+                        self.dispatch(control.action().ok_or("This tool is unavailable")?)?
+                    };
+                    if self.quick_menu_is_open() {
+                        let closed = self.close_quick_menu_internal(true)?;
+                        change = change.merged(self.changed(closed, false));
+                    }
+                    return Ok(change);
+                }
                 return self.activate_tool(control, DrawerAnchor::Tile { panel, tile });
             }
             UiAction::ActivateHeaderItem { id } => {
@@ -5340,6 +5495,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 workspace.validate()?;
                 workspace.layout.open_default_columns(self.state.platform);
                 workspace.layout.adopt_runtime(&self.state.workspace.layout);
+                let _ = self.close_quick_menu_internal(true);
                 let bubbles = self.reset_bubbles()?;
                 self.mutate_session(|m| {
                     m.workspace_history.cancel(m.workspace);
@@ -5939,6 +6095,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !handled { self.raise_message_notice(reason.message_id()); }
                 (HOST | switch_regions | if handled { COMMANDS } else { 0 }, false)
             }
+            UiAction::QuickMenu { action } => return self.quick_menu_action(action),
             UiAction::CloseSettings => {
                 self.state.settings_open = false;
                 self.state.preferences = PreferencesState::default();
@@ -6015,7 +6172,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 || anchor != PhoneDrawerAnchor::Sheet && self.state.anchor_control(d.anchor).is_none()
                         } else {
                             d.anchor.tile().is_none_or(|a| {
-                                layout.active_panel(a.panel) != Some(a.panel)
+                                let panel_active = if matches!(a.panel, Panel::QuickMenuToolbar(_)) {
+                                    self.state
+                                        .customization
+                                        .quick_menu
+                                        .as_ref()
+                                        .is_some_and(|qm| qm.columns.iter().flatten().any(|p| *p == a.panel))
+                                } else {
+                                    layout.active_panel(a.panel) == Some(a.panel)
+                                };
+                                !panel_active
                                     || layout
                                         .panel(a.panel)
                                         .map_or(true, |p| !p.tiles().iter().any(|t| t.id == a.tile))
@@ -6117,6 +6283,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if (choosing_tool || tool_before != (self.state.brush.tool,self.layer_interaction.tool)
             || changed & LAYOUT != 0 && changing_slot_layout)
             && self.update_slot_drawer() { changed |= CUSTOMIZATION; }
+        if closes_quick_menu && self.quick_menu_is_open() {
+            changed |= self.close_quick_menu_internal(true)?;
+        }
         if self.refresh_commands() {
             changed |= COMMANDS;
         }
@@ -8153,6 +8322,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.settings = settings;
         self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);
+        self.sync_open_quick_menu();
         self.sync_tilt_curves();
         self.refresh_tilt_calibration();
         if mask_mode_changed { self.refresh_document(); }
@@ -10738,6 +10908,7 @@ mod tests {
     include!("image_geometry_tests.rs");
     include!("align_tests.rs");
     include!("layer_lock_tests.rs");
+    include!("quick_menu_tests.rs");
     include!("curve_session_tests.rs");
     include!("paper_session_tests.rs");
     include!("clipboard_tests.rs");
@@ -11591,6 +11762,10 @@ mod tests {
         assert_eq!(s.capture_workspace().unwrap().history, before_settings);
     }
 
+    fn durable_workspace(ws: &WorkspaceState) -> WorkspaceState {
+        WorkspaceState { layout: durable_layout(&ws.layout), ..ws.clone() }
+    }
+
     #[test]
     fn managed_window_menu_saves_workspaces_without_separate_layout_controls() {
         let mut s = session(Platform::Gtk);
@@ -12133,7 +12308,7 @@ mod tests {
                 .history
                 .unsaved
                 .values()
-                .any(|r| r.layout == moved)
+                .any(|r| durable_layout(&r.layout) == durable_layout(&moved))
         );
         assert_eq!(reopened.engine.document(), &document);
         assert!(!reopened.engine.can_undo());
@@ -16960,8 +17135,8 @@ mod tests {
             }
             let saved = serde_json::to_string(&app.state.workspace).unwrap();
             assert_eq!(
-                serde_json::from_str::<WorkspaceState>(&saved).unwrap(),
-                app.state.workspace
+                durable_workspace(&serde_json::from_str::<WorkspaceState>(&saved).unwrap()),
+                durable_workspace(&app.state.workspace)
             );
             app.dispatch(UiAction::MoveGroup {
                 group,
@@ -17415,8 +17590,8 @@ mod tests {
             let collapsed = app.state.workspace.clone();
             let json = serde_json::to_string(&collapsed).unwrap();
             assert_eq!(
-                serde_json::from_str::<WorkspaceState>(&json).unwrap(),
-                collapsed
+                durable_workspace(&serde_json::from_str::<WorkspaceState>(&json).unwrap()),
+                durable_workspace(&collapsed)
             );
             invoke(&mut app, CommandId::UndoWorkspace);
             assert_eq!(app.state.workspace, before);
@@ -19083,8 +19258,8 @@ mod tests {
             assert_eq!(app.state.workspace, after);
             let json = serde_json::to_string(&after).unwrap();
             assert_eq!(
-                serde_json::from_str::<WorkspaceState>(&json).unwrap(),
-                after
+                durable_workspace(&serde_json::from_str::<WorkspaceState>(&json).unwrap()),
+                durable_workspace(&after)
             );
         }
         assert_eq!(app.state.workspace, initial);

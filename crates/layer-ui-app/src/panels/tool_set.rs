@@ -47,17 +47,19 @@ pub struct ToolSetPanel {
     press: Option<Box<ChoicePress>>,
     last_selected: Option<UiAction>,
     reveal: crate::drawers::ListReveal<UiAction>,
+    center_reveal: bool,
     chip_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
 }
 
 impl ToolSetPanel {
-    pub fn new(panel: Panel, scroll_key: ScrollAreaKey) -> Self {
+    pub fn new(panel: Panel, scroll_key: ScrollAreaKey, center_reveal: bool) -> Self {
         Self {
             panel,
             scroll: ScrollView::new(scroll_key),
             press: None,
             last_selected: None,
             reveal: Default::default(),
+            center_reveal,
             chip_rects: RefCell::new(Vec::new()),
         }
     }
@@ -269,7 +271,12 @@ impl PanelModule for ToolSetPanel {
                 let changed = next != self.last_selected;
                 self.last_selected = next.clone();
                 if changed && let Some(next) = next {
-                    self.reveal.request(next, ctk::widget::RevealAlign::Nearest);
+                    let align = if self.center_reveal {
+                        ctk::widget::RevealAlign::Center
+                    } else {
+                        ctk::widget::RevealAlign::Nearest
+                    };
+                    self.reveal.request(next, align);
                     return Update::consumed().with_rebuild();
                 }
                 Update::ignored()

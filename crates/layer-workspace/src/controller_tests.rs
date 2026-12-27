@@ -585,7 +585,7 @@ fn workspace_selection_and_confirmation_wait_for_an_accepted_rename() {
         release.try_send(()).unwrap();
         f.pump();
         assert_eq!(f.controller.manager.items().into_iter().find(|item| item.id == custom).unwrap().metadata.name, "Renamed Before Switch");
-        assert_eq!(f.host.session.state().workspace.layout, expected);
+        assert_eq!(layer_ui::durable_layout(&f.host.session.state().workspace.layout), layer_ui::durable_layout(&expected));
         if confirm {
             assert_eq!(f.controller.manager.active_id().as_deref(), Some(photo));
             assert!(f.controller.view.page.is_none());
@@ -615,7 +615,7 @@ fn workspace_metadata_prompts_preserve_settled_and_pending_selected_previews() {
         f.input(serde_json::json!({"type":"select","id":photo}));
         let presented = f.host.session.state().workspace.layout.clone();
         assert_eq!(f.controller.view.loading, pending);
-        if !pending { assert_eq!(presented, expected); }
+        if !pending { assert_eq!(layer_ui::durable_layout(&presented), layer_ui::durable_layout(&expected)); }
         for action in ["rename", "delete"] {
             f.input(serde_json::json!({"type":"form","action":{"type":action,"value":custom}}));
             assert_eq!(f.controller.view.selected.as_deref(), Some(photo));
@@ -631,12 +631,12 @@ fn workspace_metadata_prompts_preserve_settled_and_pending_selected_previews() {
         }
         if pending { release.try_send(()).unwrap(); f.pump(); }
         assert!(!f.controller.view.loading);
-        assert_eq!(f.host.session.state().workspace.layout, expected);
+        assert_eq!(layer_ui::durable_layout(&f.host.session.state().workspace.layout), layer_ui::durable_layout(&expected));
         f.input(serde_json::json!({"type":"form","action":{"type":"rename","value":custom}}));
         f.input(serde_json::json!({"type":"submit","name":"Renamed Workspace"}));
         assert!(f.controller.view.prompt.is_none());
         assert_eq!(f.controller.view.selected.as_deref(), Some(photo));
-        assert_eq!(f.host.session.state().workspace.layout, expected);
+        assert_eq!(layer_ui::durable_layout(&f.host.session.state().workspace.layout), layer_ui::durable_layout(&expected));
         assert_eq!(f.controller.manager.active_id(), active);
         assert_eq!(f.controller.manager.workspace_ids(), order);
         assert_eq!(f.controller.manager.switcher_ids(), pins);
@@ -1668,8 +1668,8 @@ fn switcher_edits_preserve_pending_preview_and_workspace_contents() {
     assert_eq!(f.controller.view.switcher[0].id, illustrator);
     assert_eq!(f.controller.manager.current_record().unwrap(), original);
     assert_eq!(
-        f.host.session.state().workspace.layout,
-        *original.entity.capture().unwrap().history.layout()
+        layer_ui::durable_layout(&f.host.session.state().workspace.layout),
+        layer_ui::durable_layout(original.entity.capture().unwrap().history.layout())
     );
 }
 

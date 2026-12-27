@@ -444,6 +444,7 @@ impl UiSnapshot {
             || !Arc::ptr_eq(&self.tool_menus, &previous.tool_menus) || !Arc::ptr_eq(&self.bubble_menus, &previous.bubble_menus)
             || self.color_menu_changed(previous) || self.workspace_manager != previous.workspace_manager
             || !Arc::ptr_eq(&self.preferences, &previous.preferences)
+            || self.settings.settings.quick_menus != previous.settings.settings.quick_menus
     }
 
     pub(crate) fn color_menu_changed(&self, previous: &Self) -> bool {
@@ -461,12 +462,37 @@ impl UiSnapshot {
     }
 
     fn resolve_toolbar_tiles(state: &UiState) -> Arc<ToolbarTiles> {
-        Arc::new(state.workspace.layout.panels.iter().flat_map(|panel| {
-            panel.tiles().iter().map(move |tile| {
-                let (choice, tooltip) = crate::customization::tile_copy(state, tile.control);
-                ((panel.id, tile.id), crate::customization::tile_view(state, crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, tile, choice, &tooltip))
-            })
-        }).collect())
+        let quick_menu_panel = state
+            .customization
+            .quick_menu
+            .as_ref()
+            .and_then(|d| d.columns.first().and_then(|c| c.first()).copied())
+            .filter(|p| matches!(p, crate::Panel::QuickMenuToolbar(_)))
+            .and_then(|p| state.workspace.layout.panel(p).ok());
+        Arc::new(
+            state
+                .workspace
+                .layout
+                .panels
+                .iter()
+                .chain(quick_menu_panel)
+                .flat_map(|panel| {
+                    panel.tiles().iter().map(move |tile| {
+                        let (choice, tooltip) = crate::customization::tile_copy(state, tile.control);
+                        (
+                            (panel.id, tile.id),
+                            crate::customization::tile_view(
+                                state,
+                                crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id },
+                                tile,
+                                choice,
+                                &tooltip,
+                            ),
+                        )
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn toolbar_tile(&self, panel: crate::Panel, id: u32, control: crate::ToolbarControl) -> Option<&crate::TileView> {

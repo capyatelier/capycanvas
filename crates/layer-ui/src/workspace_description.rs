@@ -11,7 +11,7 @@ pub struct LayoutPanelName {
 }
 impl LayoutPanelName {
     fn validate(&self) -> Result<(), String> {
-        if matches!(self.panel, Panel::CustomToolbar(0 | u32::MAX)) { return Err("Invalid history panel identity".into()); }
+        if matches!(self.panel, Panel::CustomToolbar(0 | u32::MAX) | Panel::QuickMenuToolbar(_)) { return Err("Invalid history panel identity".into()); }
         if let Some(name) = &self.custom_name { if self.panel.kind() != PanelKind::Tiles { return Err("History custom title requires a toolbar".into()); } crate::customization::validate_toolbar_name(name)?; }
         Ok(())
     }

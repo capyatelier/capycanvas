@@ -369,6 +369,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_history.inner_mut().acknowledge(revisions);
     }
 
+    pub(crate) fn sync_quick_menu_panels(&mut self, panels: std::sync::Arc<[crate::PanelConfig]>) {
+        self.state.workspace.inner_mut().layout.quick_menu_panels = panels;
+    }
+
     pub(crate) fn sync_inherit_from(&mut self, previous: &Self) {
         self.state.workspace = previous.state.workspace.duplicate();
         self.state.tool_slots = previous.state.tool_slots.duplicate();

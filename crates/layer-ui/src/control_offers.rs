@@ -786,7 +786,23 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     fn build_workspace_tiles_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
         let mut builder = OfferBuilder::new();
         let target = builder.target(ControlTarget::WorkspaceTiles { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch });
-        for panel in self.state.workspace.layout.panels.iter().filter(|p| matches!(p.id, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))) {
+        let quick_menu_panel = self
+            .state
+            .customization
+            .quick_menu
+            .as_ref()
+            .and_then(|d| d.columns.first().and_then(|c| c.first()).copied())
+            .filter(|p| matches!(p, Panel::QuickMenuToolbar(_)))
+            .and_then(|p| self.state.workspace.layout.panel(p).ok());
+        for panel in self
+            .state
+            .workspace
+            .layout
+            .panels
+            .iter()
+            .filter(|p| matches!(p.id, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)))
+            .chain(quick_menu_panel)
+        {
             for tile in panel.tiles().iter().filter(|t| t.control != ToolbarControl::Divider && t.control.slider().is_none()) {
                 if let Some(v) = next.toolbar_tiles.get(&(panel.id, tile.id)).filter(|v| v.enabled || v.has_variants) {
                     builder.push_tile(target, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, UiAction::ActivateTile { panel: panel.id, tile: tile.id }, self.tile_meaning_for_control(tile.control, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }), v.double_click.as_ref());

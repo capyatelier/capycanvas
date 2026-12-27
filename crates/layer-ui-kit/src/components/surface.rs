@@ -119,13 +119,13 @@ pub struct DockTabNodes<F> {
 pub fn paint_dock_tabs<O: Copy + Eq + std::hash::Hash>(
     slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
     nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
-    binding: (O, impl FnMut(usize) -> LocalHit, LocalHit, LocalHit),
+    binding: (O, impl FnMut(usize) -> LocalHit, Option<(LocalHit, LocalHit)>),
 ) -> DockTabAllocation {
-    let (owner, mut tab_hit, drag_hit, grip_hit) = binding;
+    let (owner, mut tab_hit, grip) = binding;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let mut tab_hits = Vec::with_capacity(items.len());
     let focus_nodes: Vec<NodeId> = nodes.as_ref().filter(|_| ctx.interactive).map_or_else(Vec::new, |nodes| frame.panels.iter().map(|panel| (nodes.node_for)(*panel)).collect());
-    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, drag_hit, grip_hit),
+    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, grip),
             |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
     if nodes.is_some() && ctx.interactive {
         for (index, hit) in tab_hits.iter().enumerate() {
@@ -568,6 +568,7 @@ pub fn drawer_surface_with_style<T, O>(
 }
 
 pub type DrawerPanelMeasure<'a> = &'a dyn Fn(Panel, f32, &CapyMetrics) -> (f32, Option<layer_ui::PanelScrollMeasurement>);
+pub type DrawerTabWidthMeasure<'a> = &'a dyn Fn(Panel) -> [f32; 2];
 
 #[derive(Clone, Copy, Default)]
 pub struct DrawerContentMeasure<'a> {
@@ -576,6 +577,8 @@ pub struct DrawerContentMeasure<'a> {
     pub palette_history_expanded: bool,
     pub drawer_picker: Option<&'a layer_ui::DrawerPickerView>,
     pub panel_measure: Option<DrawerPanelMeasure<'a>>,
+    pub tab_widths: Option<DrawerTabWidthMeasure<'a>>,
+    pub customization: Option<&'a layer_ui::CustomizationState>,
 }
 
 fn drawer_body_height(
@@ -651,6 +654,11 @@ fn drawer_body_heights(
     placed_width: Option<f32>,
 ) -> [f32; 2] {
     let page = drawer.page_panel(panel);
+    if page.kind() == layer_ui::PanelKind::Tiles {
+        let width = placed_width.unwrap_or(174.0);
+        let h = layout.quick_menu_toolbar_height(page, width);
+        return [h, h];
+    }
     let floor = drawer.body_minimum_height_for(panel, metrics.drawer.tile_scale);
     let extra_history = if page == Panel::Palettes {
         palettes_extra_history_height(
@@ -662,12 +670,14 @@ fn drawer_body_heights(
         0.0
     };
     if page != Panel::Color
-        && let (Some(scale), Some(measure)) = (metrics.drawer.tile_scale, content.panel_measure)
+        && let Some(measure) = content.panel_measure
+        && (metrics.drawer.tile_scale.is_some() || drawer.quick_menu.is_some())
     {
-        let width = placed_width.unwrap_or_else(|| match page {
-            Panel::Layers => scale.layers_drawer_width(),
-            Panel::Palettes => palettes_drawer_fallback_width(drawer, scale),
-            _ => (page.default_width(1280.0) * scale.factor()).round(),
+        let width = placed_width.unwrap_or_else(|| match (page, metrics.drawer.tile_scale) {
+            (Panel::Layers, Some(scale)) => scale.layers_drawer_width(),
+            (Panel::Palettes, Some(scale)) => palettes_drawer_fallback_width(drawer, scale),
+            (_, Some(scale)) => (page.default_width(1280.0) * scale.factor()).round(),
+            (_, None) => page.default_width(1280.0),
         });
         let inner = (width - metrics.spacing.panel_inset * 2.0).max(crate::metrics::panel::DEFAULT_MEASURE_INNER_MIN);
         let (natural, scroll) = measure(page, inner, metrics);
@@ -873,6 +883,10 @@ pub fn resolve_drawer_placement(
     metrics: &CapyMetrics,
     content: DrawerContentMeasure<'_>,
 ) -> Option<DrawerPlacement> {
+    let mut measure = match content.customization {
+        Some(customization) => customization.drawer_measure(drawer, input, viewport),
+        None => drawer.measure_in(input, viewport),
+    }?;
     if let Some(picker) = drawer.picker {
         if picker.is_single_column()
             && let Some(view) = content.drawer_picker.filter(|v| v.picker == picker)
@@ -881,9 +895,9 @@ pub fn resolve_drawer_placement(
             let scale = drawer.tile_scale(layout, viewport);
             let scaled = metrics.for_drawer_opt(scale);
             let height = super::brush_library::picker_drawer_height(&view.rows, &scaled);
-            return drawer.placement_in(input, viewport, &[height], None);
+            return measure.placement(&[height]);
         }
-        return drawer.placement_in(input, viewport, &[], None);
+        return measure.placement(&[]);
     }
     let base_metrics = metrics;
     let layout: &DockLayout = input;
@@ -891,14 +905,14 @@ pub fn resolve_drawer_placement(
     let scaled = metrics.for_drawer_opt(scale);
     let metrics = &scaled;
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
-    let placed_widths = drawer.placed_column_widths(input, viewport);
+    let placed_widths = Some(measure.column_widths());
     let footer_h = drawer_disclosure_footer_height(
         drawer,
         metrics,
         content,
         placed_widths.as_ref().and_then(|w| w.first().copied()),
     );
-    let heights: Vec<_> = drawer.columns.iter().enumerate().map(|(col_idx, col)| {
+    let mut heights: Vec<_> = drawer.columns.iter().enumerate().map(|(col_idx, col)| {
         let placed_width = placed_widths.as_ref().and_then(|w| w.get(col_idx).copied());
         col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics, content, placed_width)).sum::<f32>()
             + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h + footer_h
@@ -908,7 +922,7 @@ pub fn resolve_drawer_placement(
         let others: Vec<_> = drawer.columns[col_idx].iter().copied().filter(|&p| p != Panel::Color && p != Panel::Palettes).collect();
         let others_h = others.iter().map(|&p| drawer_body_height(drawer, layout, p, metrics, content, placed_width(col_idx))).sum::<f32>()
             + metrics.spacing.sm * others.len() as f32;
-        drawer.paired_color_placement_in(input, viewport, &heights, &layer_ui::DrawerColorBudget {
+        measure.fit_color_drawer(&mut heights, col_idx, &layer_ui::DrawerColorBudget {
             hdr,
             palette_cells: content.palette_cells.unwrap_or(1).max(1),
             palette_history_expanded: content.palette_history_expanded,
@@ -923,17 +937,28 @@ pub fn resolve_drawer_placement(
                 caption_height: (base_metrics.typography.caption.size * 1.4).ceil(),
                 palette_tile_inset: base_metrics.drawer.palette_tile_inset,
             },
-        })
-    } else {
-        let color = drawer.columns.iter().zip(&heights).enumerate().find(|(_, (col, _))| col.contains(&Panel::Color)).map(|(col_idx, (_, height))| {
-            layer_ui::DrawerColorMeasure {
-                fixed_height: height - drawer_body_height(drawer, layout, Panel::Color, metrics, content, placed_width(col_idx)) + 2. * metrics.spacing.panel_inset,
-                hdr,
-            }
         });
-        drawer.placement_in(input, viewport, &heights, color.as_ref())
+        measure.placement(&heights)
+    } else {
+        if let Some((col_idx, fixed_height)) = drawer.columns.iter().zip(&heights).enumerate().find(|(_, (col, _))| col.contains(&Panel::Color)).map(|(col_idx, (_, height))| {
+            (
+                col_idx,
+                height - drawer_body_height(drawer, layout, Panel::Color, metrics, content, placed_width(col_idx)) + 2. * metrics.spacing.panel_inset,
+            )
+        }) {
+            measure.fit_color(&mut heights, col_idx, fixed_height, hdr);
+        }
+        measure.placement(&heights)
     }?;
     fit_palettes_scale(drawer, &mut placement, base_metrics, content.palette_history_expanded);
+    if drawer.quick_menu.is_some()
+        && let (Some(tabs), Some(tab_widths)) = (&drawer.tabs, content.tab_widths)
+    {
+        let active_index = tabs.panels.iter().position(|p| *p == tabs.active).unwrap_or(0);
+        let widths: Vec<[f32; 2]> = tabs.panels.iter().map(|&p| tab_widths(p)).collect();
+        placement.tab_presentations =
+            layer_ui::quick_menu_tab_presentations(placement.bounds.width, &widths, active_index);
+    }
     Some(placement)
 }
 
@@ -1528,7 +1553,7 @@ mod tests {
         assert_eq!(least, 176.0);
         let drawer = ContentDrawer {
             layer_properties: None, tool_set: None, sets_column: false, picker: None, anchor: DrawerAnchor::Header { id: 1 },
-            columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false,
+            columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false, quick_menu: None,
         };
         for hdr in [false, true] {
             let wheel = layer_ui::ColorPanelLayout::fit_wheel(0.0, 0.0, 0.0, hdr, 128.0).unwrap();
@@ -1683,6 +1708,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout);
         let placement = resolve_drawer_placement(&drawer, &input, [1440.0, 900.0], false, m, DrawerContentMeasure::default())
@@ -1713,6 +1739,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let unscaled_grid = PalettePanelRects::grid(540.0, &crate::CAPY_METRICS);
         let (unscaled_h, unscaled_scroll) = PalettePanelRects::measured_height(unscaled_grid, 18, &crate::CAPY_METRICS);
@@ -1759,6 +1786,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
         let input = layer_ui::LayoutResolveInput::from(layout);
@@ -1818,6 +1846,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout);
         let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
@@ -1884,6 +1913,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout.clone());
 
@@ -2008,6 +2038,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let col_input = layer_ui::LayoutResolveInput::from(collapsed_layout);
         let tall_content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
@@ -2111,6 +2142,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let content = DrawerContentMeasure {
             drawer_picker: Some(&picker_view),
@@ -2166,6 +2198,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let measure = DrawerContentMeasure {
             palette_cells: Some(21),
@@ -2283,6 +2316,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let measure = DrawerContentMeasure {
             palette_cells: Some(21),
@@ -2466,6 +2500,7 @@ mod tests {
                         dismissal: layer_ui::DrawerDismissal::OutsideContact,
                         tabs: None,
                         compact: false,
+                        quick_menu: None,
                     };
                     for history_expanded in [false, true] {
                         let measure = DrawerContentMeasure {
@@ -2492,6 +2527,7 @@ mod tests {
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
             tabs: None,
             compact: false,
+            quick_menu: None,
         };
         let tight = Rect::new(0.0, 0.0, 320.0, 220.0);
         let expanded_measure = DrawerContentMeasure {

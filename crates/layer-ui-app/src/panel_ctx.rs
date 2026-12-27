@@ -46,7 +46,7 @@ pub mod scroll_keys {
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }
-    pub const fn for_panel(panel: Panel) -> ScrollAreaKey {
+    pub fn for_panel(panel: Panel) -> ScrollAreaKey {
         match panel {
             Panel::Layers => LAYERS, Panel::Brushes => BRUSHES,
             Panel::ToolSettings => TOOL_SETTINGS, Panel::Properties => PROPERTIES,
@@ -59,6 +59,7 @@ pub mod scroll_keys {
             Panel::Navigator => ScrollAreaKey(109), Panel::Histogram => ScrollAreaKey(110),
             Panel::Waveform => ScrollAreaKey(111),
             Panel::CustomToolbar(id) => ScrollAreaKey(1000 + id as u64),
+            Panel::QuickMenuToolbar(id) => ScrollAreaKey(ctk::hash_key(("quick-menu-toolbar", id)) | (1u64 << 63)),
         }
     }
 }
@@ -301,7 +302,7 @@ pub(crate) fn panel_control_surface(slot: PanelSlot, panel: Panel, is_command_gr
         PanelSlot::SettingsBarPopover => Some(if is_command_group { layer_ui::ControlSurface::CanvasBar } else { layer_ui::ControlSurface::SettingsBar }),
         _ => match panel {
             Panel::ToolSettings => Some(layer_ui::ControlSurface::ToolPanel),
-            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Some(layer_ui::ControlSurface::Toolbar),
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) => Some(layer_ui::ControlSurface::Toolbar),
             Panel::Properties => Some(layer_ui::ControlSurface::LayerProperties),
             _ => None,
         },
@@ -516,7 +517,7 @@ impl<'a> PanelContentContext<'a> {
         };
         let hit = self.register_part(part);
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: accessible_track, hit, index: 0 });
-        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties) {
+        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) | Panel::Layers | Panel::Properties) {
             self.register_focus(node, hit, MountedFocus::Numeric, Some(rect));
         }
         self.paint.hit_raw(rect.translate(0.0, -sy), scroll_id, hit);
@@ -559,7 +560,7 @@ impl<'a> PanelContentContext<'a> {
         let slider = slider_part.filter(|_| self.paint.interactive).map(|(part, accessible_track)| {
             let hit = self.register_part(part);
             let node = self.scoped_node(slider_node_id(self.panel, &id));
-            let focus = matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties);
+            let focus = matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) | Panel::Layers | Panel::Properties);
             (hit, node, accessible_track, focus)
         });
         let readout_node = self.scoped_node(slider_input_node_id(self.panel, &id));

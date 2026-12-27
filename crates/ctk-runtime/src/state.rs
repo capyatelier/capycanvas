@@ -1214,6 +1214,12 @@ pub enum ShellUiMsg {
         key: ctk::KeyEvent,
         input_ns: u64,
     },
+    PenButton {
+        button: content_input::PressButton,
+        position_logical: [f32; 2],
+        canceled: bool,
+        input_ns: u64,
+    },
     Back { input_ns: u64 },
     BackGesture { phase: BackGesturePhase, input_ns: u64 },
     Ime {
@@ -1360,6 +1366,9 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
             ShellUiMsg::EdgeClaimBegin { claim, presentation } =>
                 UiMsg::EdgeClaimBegin { claim, presentation },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
+            ShellUiMsg::PenButton { button, position_logical, canceled, input_ns } => {
+                UiMsg::PenButton { button, position_logical, canceled, input_ns }
+            }
             ShellUiMsg::Back { input_ns } => UiMsg::Back { input_ns },
             ShellUiMsg::BackGesture { phase, input_ns } => UiMsg::BackGesture { phase, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
@@ -1442,6 +1451,12 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
     EdgeClaimBegin { claim: ctk::EdgeClaim, presentation: Arc<PresentedHitSnapshot> },
     Key {
         key: ctk::KeyEvent,
+        input_ns: u64,
+    },
+    PenButton {
+        button: content_input::PressButton,
+        position_logical: [f32; 2],
+        canceled: bool,
         input_ns: u64,
     },
     Back { input_ns: u64 },

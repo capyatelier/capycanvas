@@ -72,10 +72,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 let policy = self.interaction.touch_policy;
-                self.touch.sample(id, phase, position, time_ns, policy, eligible)
+                let recognized = self.touch.sample(id, phase, position, time_ns, policy, eligible)
                     .filter(|gesture| (!indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
                         && !(nav_pointer && *gesture == TouchGesture::Tap(1)))
-                    .map(|gesture| (gesture, time_ns))
+                    .map(|gesture| (gesture, time_ns));
+                if !indirect && matches!(phase, ContactPhase::Down | ContactPhase::Move) {
+                    self.quick_menu_update_tap_midpoint();
+                }
+                recognized
             }
             UiInput::Pointer { phase: ContactPhase::Down, .. } => {
                 self.navigation.pinch = None;
@@ -110,9 +114,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             TouchGesture::Tap(fingers) => {
                 let trigger = match fingers { 2 => "touch.tap.2", 3 => "touch.tap.3", 4 => "touch.tap.4", _ => return Ok(()) };
-                let Some(definition) = self.state.settings.gesture_definition(trigger, self.state.platform) else { return Ok(()); };
-                let ShortcutAction::Action { action } = definition.action else { return Ok(()); };
-                *action
+                if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform, &self.state.localization) {
+                    if self.quick_menu.closed_by_touch_down == Some(menu) {
+                        reply.handled = true;
+                        return Ok(());
+                    }
+                    UiAction::QuickMenu {
+                        action: QuickMenuAction::Toggle { menu, origin: self.quick_menu.tap_midpoint },
+                    }
+                } else {
+                    let Some(definition) = self.state.settings.gesture_definition(trigger, self.state.platform) else { return Ok(()); };
+                    let ShortcutAction::Action { action } = definition.action else { return Ok(()); };
+                    *action
+                }
             }
         };
         reply.handled = true;
@@ -182,6 +196,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn pen_button(&mut self, button: PenButton, pressed: bool, reply: &mut InputReply) -> Result<(), String> {
         let trigger = button.trigger();
         if !pressed {
+            self.quick_menu_release_pen(button);
             if self.interaction.navigation.as_ref().map(|(token, _)| token.as_str()) == Some(trigger) {
                 self.interaction.navigation = None;
                 reply.handled = true;
@@ -190,6 +205,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some() {
+            return Ok(());
+        }
+        if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform, &self.state.localization) {
+            reply.handled = true;
+            let change = self.quick_menu_press_hold_pen(button, menu)?;
+            reply.change = reply.change.merged(change);
             return Ok(());
         }
         let category = self.binding_category();

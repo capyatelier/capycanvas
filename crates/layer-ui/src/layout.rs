@@ -243,7 +243,7 @@ fn collapse_toolbar_dividers(tiles: &mut Vec<ToolbarTile>) {
         a.control == ToolbarControl::Divider && b.control == ToolbarControl::Divider
     });
 }
-enum ToolbarSplice<'a> {
+pub(crate) enum ToolbarSplice<'a> {
     Insert(Option<u32>, &'a [ToolbarControl]),
     Remove(u32),
     Place(Option<u32>, ToolbarTile),
@@ -255,7 +255,7 @@ impl<'a> ToolbarSplice<'a> {
         Ok(Self::Insert(before, controls))
     }
 }
-fn splice_toolbar(tiles: &mut Vec<ToolbarTile>, next_id: &mut u32, edit: ToolbarSplice<'_>, normalize: bool, limit: Option<usize>) -> Result<(), String> {
+pub(crate) fn splice_toolbar(tiles: &mut Vec<ToolbarTile>, next_id: &mut u32, edit: ToolbarSplice<'_>, normalize: bool, limit: Option<usize>) -> Result<(), String> {
     match edit {
         ToolbarSplice::Remove(id) => { let index = tiles.iter().position(|t| t.id == id).ok_or("The tool no longer exists")?; tiles.remove(index); }
         ToolbarSplice::Place(before, tile) => {
@@ -306,10 +306,18 @@ struct ToolbarRow {
     full_width: bool,
     fill: bool,
 }
+const TOOLBAR_SNAP_TOLERANCE: f32 = 1.0 - 1e-3;
+
+fn toolbar_columns(content_width: f32, tile_width: f32, gap: f32) -> usize {
+    ((content_width + gap + TOOLBAR_SNAP_TOLERANCE) / (tile_width + gap))
+        .floor()
+        .max(1.) as usize
+}
+
 fn toolbar_rows(width: f32, tiles: &[ToolbarTile], style: TileStyle) -> Vec<ToolbarRow> {
     let [w, h] = style.size();
     let gap = style.gap();
-    let columns = ((width + gap) / (w + gap)).floor().max(1.) as usize;
+    let columns = toolbar_columns(width, w, gap);
     let mut rows: Vec<ToolbarRow> = Vec::new();
     for (i, tile) in tiles.iter().enumerate() {
         let full_width =
@@ -384,9 +392,7 @@ fn toolbar_grid_layout(
     let expansion = (content_height - toolbar_rows_height(&rows, true, gap)).max(0.)
         / fills.max(1) as f32;
     let mut spare = (content_height - toolbar_rows_height(&rows, false, gap)).max(0.);
-    let columns = ((content_width + gap) / (style.size()[0] + gap))
-        .floor()
-        .max(1.) as usize;
+    let columns = toolbar_columns(content_width, style.size()[0], gap);
     let (col_start, col_step) = lane_positions(pad, content_width, columns, style.size()[0], gap);
     let mut bounds = vec![Bounds::default(); tiles.len()];
     let mut insertion = Vec::with_capacity(tiles.len() + 1);
@@ -673,8 +679,7 @@ pub fn tile_layout(
     let gap = style.gap();
     let cross = if horizontal { height } else { width };
     let padding = if standalone { 0.0 } else { TOOLBAR_PADDING };
-    let mut lanes = (((cross - padding * 2.0 + gap) / (cross_size + gap)).floor() as usize)
-        .clamp(1, count.max(1));
+    let mut lanes = toolbar_columns(cross - padding * 2.0, cross_size, gap).clamp(1, count.max(1));
     if standalone {
         let length = if horizontal { width } else { height };
         lanes = lanes.max(ribbon_lanes(length, count, along_size, gap));
@@ -833,6 +838,7 @@ pub enum Panel {
     Histogram,
     Waveform,
     CustomToolbar(u32),
+    QuickMenuToolbar(u32),
 }
 
 const PANEL_NAMES: [(Panel, &str); 19] = [
@@ -860,6 +866,7 @@ impl From<Panel> for String {
     fn from(panel: Panel) -> Self {
         match panel {
             Panel::CustomToolbar(id) => format!("toolbar:{id}"),
+            Panel::QuickMenuToolbar(id) => format!("quick_menu_toolbar:{id}"),
             _ => PANEL_NAMES.iter().find(|(p, _)| *p == panel).unwrap().1.into(),
         }
     }
@@ -904,7 +911,7 @@ impl Panel {
     pub fn kind(self) -> PanelKind {
         if matches!(
             self,
-            Self::Toolbar | Self::Commands | Self::CustomToolbar(_)
+            Self::Toolbar | Self::Commands | Self::CustomToolbar(_) | Self::QuickMenuToolbar(_)
         ) {
             PanelKind::Tiles
         } else {
@@ -937,7 +944,7 @@ impl Panel {
     }
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Toolbar | Self::CustomToolbar(_) => "toolbar",
+            Self::Toolbar | Self::CustomToolbar(_) | Self::QuickMenuToolbar(_) => "toolbar",
             Self::Commands => "menu",
             Self::Brushes => "tool-set",
             Self::BrushSets => "drawing-tools",
@@ -1280,6 +1287,8 @@ pub struct DockLayout {
     pub bands: Vec<DockBand>,
     #[serde(default)]
     pub panels: Vec<PanelConfig>,
+    #[serde(skip)]
+    pub(crate) quick_menu_panels: std::sync::Arc<[PanelConfig]>,
     #[serde(default)]
     pub floating: Vec<FloatingGroup>,
     #[serde(default)]
@@ -1371,6 +1380,7 @@ impl From<DecodedDockLayout> for DockLayout {
             header_presentation: Default::default(),
             bands: raw.bands,
             panels: raw.panels,
+            quick_menu_panels: std::sync::Arc::from([]),
             floating: raw.floating,
             collapsed: raw.collapsed,
             column_stacks: raw.column_stacks,
@@ -2038,6 +2048,7 @@ impl DockLayout {
                     name: None,
                     tiles,
                 },
+                icon_override: None,
             };
             if let Some(existing) = layout.panels.iter_mut().find(|p| p.id == id) {
                 *existing = config;
@@ -2242,6 +2253,7 @@ impl DockLayout {
 #[path = "layout_presets.rs"]
 mod presets;
 pub use presets::WorkspacePreset;
+pub(crate) use presets::PAINT_TOOLS_CONTROLS;
 #[path = "layout_upgrades.rs"]
 mod upgrades;
 pub use upgrades::LayoutOrigin;
@@ -2256,6 +2268,7 @@ impl Default for DockLayout {
         };
         Self {
             panels: PanelConfig::defaults(),
+            quick_menu_panels: std::sync::Arc::from([]),
             phone: None,
             phone_grid: None,
             gallery_placed: true,
@@ -2664,6 +2677,9 @@ impl DockLayout {
                         return Err("Invalid workspace tab selection".into());
                     }
                     for panel in tabs {
+                        if matches!(panel, Panel::QuickMenuToolbar(_)) {
+                            return Err("Quick menu toolbars cannot be docked".into());
+                        }
                         if panels.contains(panel) {
                             return Err("Workspace contains duplicate panels".into());
                         }
@@ -2747,6 +2763,9 @@ impl DockLayout {
         }
         let mut names = std::collections::BTreeSet::new();
         for (index, config) in self.panels.iter().enumerate() {
+            if matches!(config.id, Panel::QuickMenuToolbar(_)) {
+                return Err("Quick menu toolbars cannot be saved in workspaces".into());
+            }
             config.validate()?;
             if self.panels[..index].iter().any(|p| p.id == config.id) {
                 return Err("Duplicate panel configuration".into());
@@ -2826,6 +2845,13 @@ impl DockLayout {
     }
 
     pub fn panel(&self, id: Panel) -> Result<&PanelConfig, String> {
+        if matches!(id, Panel::QuickMenuToolbar(_)) {
+            return self
+                .quick_menu_panels
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Unknown panel".into());
+        }
         self.panels
             .iter()
             .find(|p| p.id == id)
@@ -2919,6 +2945,7 @@ impl DockLayout {
                 name: Some(name.into()),
                 tiles: Vec::new(),
             },
+            icon_override: None,
         });
         if !controls.is_empty() {
             next.insert_tools(id, None, controls)?;
@@ -3625,7 +3652,7 @@ impl DockLayout {
                     | Panel::Properties | Panel::Adjustments | Panel::Proof => PANEL_MIN_WIDTH,
                     Panel::Navigator => 192.0,
                     Panel::Color => 4.0 * TILE_SIZE,
-                    Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Sizes | Panel::Stats => 0.0,
+                    Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) | Panel::Sizes | Panel::Stats => 0.0,
                 })
                 .fold(0.0, f32::max)
         })
@@ -4496,6 +4523,7 @@ impl DockLayout {
 
     pub(crate) fn adopt_runtime(&mut self, from: &DockLayout) {
         self.measurements.clear();
+        self.quick_menu_panels = std::sync::Arc::clone(&from.quick_menu_panels);
         self.layout_grid = from.layout_grid;
         self.titlebar_insets = from.titlebar_insets;
         self.bottom_inset = from.bottom_inset;

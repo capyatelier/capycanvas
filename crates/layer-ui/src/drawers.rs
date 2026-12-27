@@ -48,6 +48,9 @@ pub enum DrawerAnchor {
         group: u32,
         origin: Panel,
     },
+    QuickMenu {
+        menu: u32,
+    },
 }
 impl DrawerAnchor {
     pub fn tile(self) -> Option<TileAnchor> {
@@ -146,6 +149,8 @@ pub struct ContentDrawer {
     pub tabs: Option<DrawerTabs>,
     /// Small tool families use their measured height beside the opening tile.
     pub compact: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_menu: Option<QuickMenuDrawer>,
 }
 
 pub const FLOATING_PANEL_MEDIUM_MIN_SIDE: f32 = 720.0;
@@ -489,6 +494,10 @@ impl DockLayout {
             Axis::Vertical,config.tiles(),false,config.tile_style);
         let content_height=layout.tiles.iter().map(|bounds|bounds.y+bounds.height+TOOLBAR_PADDING).fold(0.,f32::max);
         Ok(DrawerToolbar {layout,content_height})
+    }
+    pub fn quick_menu_toolbar_height(&self, panel: Panel, width: f32) -> f32 {
+        self.drawer_toolbar(panel, width)
+            .map_or(72.0, |tb| if tb.layout.tiles.is_empty() { 72.0 } else { tb.content_height })
     }
 }
 
@@ -994,7 +1003,7 @@ impl ContentDrawer {
                     .unwrap_or(TileStyle::Small);
                 Some(DrawerScale::from_tile_height(style.size()[1]))
             }
-            DrawerAnchor::Column { .. } => None,
+            DrawerAnchor::Column { .. } | DrawerAnchor::QuickMenu { .. } => None,
             DrawerAnchor::Phone { .. } => self.phone_scale().drawer_scale(),
         }
     }
@@ -1016,6 +1025,29 @@ impl ContentDrawer {
             compact: false,
             tool_set: None,
             sets_column: false,
+            quick_menu: None,
+        }
+    }
+    pub(crate) fn for_quick_menu(
+        menu: &QuickMenu,
+        active: Panel,
+        origin: [f32; 2],
+        top_left: Option<[f32; 2]>,
+        tab_size: Option<[f32; 2]>,
+        opened_by_keyboard: bool,
+    ) -> Self {
+        let panels: Vec<Panel> = menu.tabs.iter().map(QuickMenuTab::panel).collect();
+        Self {
+            picker: None,
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::QuickMenu { menu: menu.id },
+            columns: vec![vec![active]],
+            dismissal: DrawerDismissal::OutsideContact,
+            tabs: (panels.len() > 1).then_some(DrawerTabs { group: menu.id, panels, active }),
+            compact: false,
+            quick_menu: Some(QuickMenuDrawer { menu: menu.id, origin, top_left, tab_size, opened_by_keyboard }),
         }
     }
     pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
@@ -1031,7 +1063,7 @@ impl ContentDrawer {
             anchor,
             columns: Self::presented_columns_in(columns, fixed_settings && !control.picks_color()),
             dismissal: DrawerDismissal::OutsideContact,
-            tabs: None, compact: false, tool_set: None, sets_column: false,
+            tabs: None, compact: false, tool_set: None, sets_column: false, quick_menu: None,
         })
     }
     pub(crate) fn for_header(layout: &DockLayout, id: u32) -> Result<Self, String> {
@@ -1077,6 +1109,7 @@ impl ContentDrawer {
             compact: false,
             tool_set: None,
             sets_column: false,
+            quick_menu: None,
             dismissal: if layout.column_stack(column).auto_hide {
                 DrawerDismissal::OutsideContact
             } else {
@@ -1189,27 +1222,18 @@ impl ContentDrawer {
         Some([sets_w, tools_w])
     }
 
-    pub fn placed_column_widths(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2]) -> Option<Vec<f32>> {
+    pub fn measure_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2]) -> Option<DrawerMeasure> {
         let phone_state = input.phone_state();
         let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
-        let measure = self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)?;
-        Some(measure.placement.columns.into_iter().map(|c| c.width).collect())
+        self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)
     }
 
-    pub fn paired_color_placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], budget: &DrawerColorBudget) -> Option<DrawerPlacement> {
-        let column = self.paired_color_column()?;
-        let phone_state = input.phone_state();
-        let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
-        let mut measure = self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)?;
-        let mut heights = heights.to_vec();
-        measure.fit_color_drawer(&mut heights, column, budget);
-        measure.placement(&heights)
+    pub fn placed_column_widths(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2]) -> Option<Vec<f32>> {
+        Some(self.measure_in(input, viewport)?.column_widths())
     }
 
     pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], color: Option<&DrawerColorMeasure>) -> Option<DrawerPlacement> {
-        let phone_state = input.phone_state();
-        let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
-        let measure = self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)?;
+        let measure = self.measure_in(input, viewport)?;
         let mut heights = heights.to_vec();
         if let (Some(color), Some(column)) = (color, self.columns.iter().position(|panels| panels.contains(&Panel::Color))) {
             measure.fit_color(&mut heights, column, color.fixed_height, color.hdr);
@@ -1274,6 +1298,7 @@ impl ContentDrawer {
                     color: None,
                     clearance,
                     phone: Some((phone, viewport, widths)),
+                    quick_menu: None,
                 });
             }
             let color = self.columns.iter().position(|panels| panels.contains(&Panel::Color));
@@ -1315,9 +1340,92 @@ impl ContentDrawer {
                 color,
                 clearance: 0.0,
                 phone: Some((phone, viewport, widths)),
+                quick_menu: None,
             });
         }
-        if phone.is_some() {
+        if let (DrawerAnchor::QuickMenu { .. }, Some(qm)) = (self.anchor, &self.quick_menu) {
+            let active = self.columns.first().and_then(|c| c.first()).copied()?;
+            let [left, top, right, bottom] = safe_area;
+            let margin_l = left.max(WORKSPACE_SPACING);
+            let margin_t = top.max(WORKSPACE_SPACING);
+            let margin_r = right.max(WORKSPACE_SPACING);
+            let margin_b = bottom.max(WORKSPACE_SPACING);
+            let mut available = Bounds {
+                x: margin_l,
+                y: margin_t,
+                width: (viewport[0] - margin_l - margin_r).max(1.0),
+                height: (viewport[1] - margin_t - margin_b).max(1.0),
+            };
+            if let Some(phone) = phone
+                && let Some(clamped) = available.intersection(phone.clear_area)
+            {
+                available = clamped;
+            }
+            let natural_w = if let Some([w, _]) = qm.tab_size {
+                w
+            } else if active.kind() == PanelKind::Tiles {
+                layout
+                    .panel(active)
+                    .map_or(174.0, |p| QuickMenu::toolbar_grid_width(p.tiles(), p.tile_style))
+            } else {
+                Self::column_width(active, viewport[0])
+            };
+            let icon_only_w = PANEL_CONTROL_METRICS.tab_bar_height;
+            let tab_floor = self.tabs.as_ref().map_or(0.0, |t| t.panels.len() as f32 * icon_only_w);
+            let width = natural_w.max(tab_floor).min(available.width).max(1.0);
+            let tab_presentations = if let Some(tabs) = &self.tabs {
+                let active_index = tabs.panels.iter().position(|p| *p == tabs.active).unwrap_or(0);
+                let widths: Vec<[f32; 2]> = tabs
+                    .panels
+                    .iter()
+                    .map(|panel| {
+                        layout
+                            .measurements
+                            .iter()
+                            .find(|m| m.panel == *panel && m.tab_widths[0] > 0.0)
+                            .map_or([f32::INFINITY, icon_only_w], |m| m.tab_widths)
+                    })
+                    .collect();
+                crate::quick_menus::quick_menu_tab_presentations(width, &widths, active_index)
+            } else {
+                Vec::new()
+            };
+            let corner_radius = (active.kind() == PanelKind::Tiles)
+                .then(|| layout.panel(active).ok().map(|p| p.tile_style.corner_radius() + TOOLBAR_PADDING))
+                .flatten();
+            let bounds = Bounds { x: 0.0, y: 0.0, width, height: available.height };
+            let anchor = Bounds { x: qm.origin[0], y: qm.origin[1], width: 0.0, height: 0.0 };
+            return Some(DrawerMeasure {
+                placement: DrawerPlacement {
+                    bounds,
+                    anchor,
+                    direction: Edge::Bottom,
+                    columns: vec![Bounds { x: 0.0, y: 0.0, width, height: available.height }],
+                    tab_presentations,
+                    tile_scale: None,
+                    corner_radius,
+                    color: None,
+                },
+                available,
+                viewport_height: viewport[1],
+                options: false,
+                fits_content: true,
+                full_height: false,
+                layer_properties: false,
+                color: (active == Panel::Color).then_some(0),
+                clearance: 0.0,
+                phone: None,
+                quick_menu: Some(QuickMenuMeasure {
+                    origin: qm.origin,
+                    top_left: qm.top_left,
+                    tab_size: qm.tab_size,
+                    active,
+                    has_tabs: self.tabs.is_some(),
+                }),
+            });
+        }
+        let quick_menu_child = self.anchor.tile().is_some_and(|a| matches!(a.panel, Panel::QuickMenuToolbar(_)));
+        if phone.is_some() && !quick_menu_child {
             return None;
         }
         let resolved = layout.resolved(viewport);
@@ -1346,8 +1454,14 @@ impl ContentDrawer {
                 .intersection(column.content)?;
             (anchor, layout.group_edge(group.group), Axis::Vertical)
         } else if let Some(anchor) = measured_tile {
-            let group = layout.panel_group(self.anchor.tile()?.panel)?;
-            (anchor, layout.group_edge(group), Axis::Vertical)
+            let tile = self.anchor.tile()?;
+            let edge = if matches!(tile.panel, Panel::QuickMenuToolbar(_)) {
+                None
+            } else {
+                let group = layout.panel_group(tile.panel)?;
+                layout.group_edge(group)
+            };
+            (anchor, edge, Axis::Vertical)
         } else {
             let tile_anchor = self.anchor.tile()?;
             let group = resolved
@@ -1397,7 +1511,11 @@ impl ContentDrawer {
                 anchor.height = height;
             }
         }
-        let mut available = layout.free_area(viewport);
+        let mut available = if quick_menu_child && phone.is_some() {
+            quick_menu_available_area(phone.as_ref(), safe_area, viewport)
+        } else {
+            layout.free_area(viewport)
+        };
         if (self.is_picker() || self.paired_color_column().is_some()) && safe_area.iter().any(|&v| v > 0.0) {
             let [left, top, right, bottom] = safe_area;
             let safe = Bounds {
@@ -1475,9 +1593,21 @@ impl ContentDrawer {
             fits_content:self.compact || self.layer_properties.is_some() || single_picker,
             full_height: self.is_picker(),
             layer_properties:self.layer_properties.is_some(),
+            quick_menu: None,
         })
     }
 
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct QuickMenuMeasure {
+    origin: [f32; 2],
+    #[serde(default)]
+    top_left: Option<[f32; 2]>,
+    #[serde(default)]
+    tab_size: Option<[f32; 2]>,
+    active: Panel,
+    has_tabs: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1496,6 +1626,8 @@ pub struct DrawerMeasure {
     clearance: f32,
     #[serde(default)]
     phone: Option<(crate::PhoneLayout, [f32; 2], Vec<f32>)>,
+    #[serde(default)]
+    quick_menu: Option<QuickMenuMeasure>,
 }
 impl DrawerMeasure {
     pub fn fit_color(&self, heights: &mut [f32], column: usize, fixed_height: f32, hdr: bool) -> Option<crate::ColorPanelFit> {
@@ -1665,6 +1797,9 @@ impl DrawerMeasure {
             height, fixed_height + other, hdr, 128., scale,
         )
     }
+    pub fn column_widths(&self) -> Vec<f32> {
+        self.placement.columns.iter().map(|c| c.width).collect()
+    }
     pub fn placement(&self, heights:&[f32])->Option<DrawerPlacement> {
         if self.full_height && (!self.fits_content || heights.is_empty()) {
             if self.phone.is_some() {
@@ -1710,6 +1845,41 @@ impl DrawerMeasure {
         Some(placement)
     }
     fn bounds(&self, height: f32) -> Bounds {
+        if let Some(qm) = self.quick_menu {
+            let width = self.placement.bounds.width;
+            let available = self.available;
+            let h = match qm.tab_size {
+                Some([_, h]) => h.min(available.height),
+                None => {
+                    let cap = if qm.active.kind() == PanelKind::Tiles || qm.active == Panel::Color {
+                        available.height
+                    } else {
+                        available.height.min((self.viewport_height * 0.65).max(320.0))
+                    };
+                    height.min(cap)
+                }
+            }
+            .max(1.0);
+            let (x, y) = match qm.top_left {
+                Some([x, y]) => (x, y),
+                None => {
+                    let shift = if qm.active == Panel::Brushes {
+                        (if qm.has_tabs { TAB_BAR_HEIGHT } else { 0.0 } + 40.0) * 0.5
+                    } else {
+                        0.0
+                    };
+                    (qm.origin[0] - width * 0.5, qm.origin[1] - h * 0.5 - shift)
+                }
+            };
+            let max_x = (available.x + available.width - width).max(available.x);
+            let max_y = (available.y + available.height - h).max(available.y);
+            return Bounds {
+                x: x.clamp(available.x, max_x),
+                y: y.clamp(available.y, max_y),
+                width,
+                height: h,
+            };
+        }
         let DrawerPlacement {anchor,direction,bounds,..}=&self.placement;
         let anchor=*anchor; let direction=*direction; let width=bounds.width; let available=self.available;
         let height = if self.layer_properties { height.min(self.viewport_height * crate::LayerDrawerSizing::MAX_HEIGHT_FRACTION) } else { height };
@@ -1885,9 +2055,31 @@ impl CustomizationState {
         let layout: &DockLayout = input;
         let phone_state = input.phone_state();
         let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
-        let measured=drawer.anchor.tile().and_then(|anchor|self.drawer_tiles.iter()
-            .find(|m|m.anchor==anchor && self.accepts_drawer_tile(m)));
-        drawer.measure_with_safe_area(layout,viewport,measured.map(|m|m.bounds),input.phone_presentation(viewport),safe_area)
+        let measured = drawer.anchor.tile().and_then(|anchor| {
+            if matches!(anchor.panel, Panel::QuickMenuToolbar(_)) {
+                let qm = self.quick_menu.as_ref()?;
+                if !qm.columns.iter().flatten().any(|&p| p == anchor.panel) {
+                    return None;
+                }
+                let qm_measure = qm.measure_with_safe_area(layout, viewport, None, input.phone_presentation(viewport), safe_area)?;
+                let tb = layout.drawer_toolbar(anchor.panel, qm_measure.placement.bounds.width).ok()?;
+                let tab_h = if qm.tabs.is_some() { TAB_BAR_HEIGHT } else { 0.0 };
+                let body_h = layout.quick_menu_toolbar_height(anchor.panel, qm_measure.placement.bounds.width);
+                let qm_placement = qm_measure.placement(&[body_h + tab_h])?;
+                let index = layout.panel(anchor.panel).ok()?.tiles().iter().position(|t| t.id == anchor.tile)?;
+                let tile = *tb.layout.tiles.get(index)?;
+                return Some(Bounds {
+                    x: qm_placement.bounds.x + tile.x,
+                    y: qm_placement.bounds.y + tab_h + tile.y,
+                    ..tile
+                });
+            }
+            self.drawer_tiles
+                .iter()
+                .find(|m| m.anchor == anchor && self.accepts_drawer_tile(m))
+                .map(|m| m.bounds)
+        });
+        drawer.measure_with_safe_area(layout,viewport,measured,input.phone_presentation(viewport),safe_area)
     }
 }
 

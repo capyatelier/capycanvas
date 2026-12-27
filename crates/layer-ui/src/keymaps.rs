@@ -457,11 +457,43 @@ pub struct KeymapView {
 }
 
 #[derive(Clone, Debug)]
+struct KeymapPatch {
+    keymap: Option<KeymapRef>,
+    shortcuts: std::collections::BTreeMap<String, Vec<KeyChord>>,
+    gestures: std::collections::BTreeMap<String, String>,
+    hold_keys: Option<Vec<crate::shortcuts::HoldKey>>,
+    pen_buttons: std::collections::BTreeMap<String, std::collections::BTreeMap<crate::ToolCategory, String>>,
+    stolen_openers: Vec<crate::QuickMenuOpener>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct KeymapImport {
-    pub settings: Settings,
+    patch: KeymapPatch,
     pub preview: KeymapImportPreview,
     copy: KeymapPreviewCopy,
     platform: crate::Platform,
+}
+
+impl KeymapImport {
+    pub(crate) fn apply(&self, settings: &mut Settings, platform: crate::Platform, l: &crate::Localizer) {
+        if let Some(keymap) = &self.patch.keymap {
+            settings.keymap = Some(keymap.clone());
+        }
+        settings.shortcuts = self.patch.shortcuts.clone();
+        settings.gestures = self.patch.gestures.clone();
+        settings.hold_keys = self.patch.hold_keys.clone();
+        settings.pen_buttons = self.patch.pen_buttons.clone();
+        for opener in &self.patch.stolen_openers {
+            settings.steal_quick_menu_opener(opener, platform, l);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn applied(&self, base: &Settings, l: &crate::Localizer) -> Settings {
+        let mut copy = base.clone();
+        self.apply(&mut copy, self.platform, l);
+        copy
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -623,17 +655,28 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
     if file.version > KEYMAP_VERSION { return Err(KeymapImportError::Message(crate::MessageId::SETTINGS_KEYMAP_NEWER_VERSION)); }
     let mut candidate = settings.clone();
     let mut unavailable = Vec::new();
+    let mut patch_keymap = None;
     match file.keymap {
-        Some(keymap) if preset(&keymap.id).is_some() => candidate.keymap = Some(keymap),
+        Some(keymap) if preset(&keymap.id).is_some() => {
+            candidate.keymap = Some(keymap.clone());
+            patch_keymap = Some(keymap);
+        }
         Some(keymap) => unavailable.push(Entry::UnavailableName(keymap.id)),
         None => {}
     }
     let definitions = crate::shortcuts::definitions(platform);
     let known = |id: &str| definitions.iter().any(|(definition, _)| definition.id == id);
+    let mut stolen_openers = Vec::new();
+    let mut claim = |opener: crate::QuickMenuOpener| {
+        if !stolen_openers.contains(&opener) {
+            stolen_openers.push(opener);
+        }
+    };
     for (id, keys) in file.shortcuts {
         if !known(&id) { unavailable.push(Entry::Literal(id)); continue; }
         for key in &keys {
             for other in candidate.shortcuts.values_mut() { other.retain(|other| other != key); }
+            claim(crate::QuickMenuOpener::Key { chord: key.clone() });
         }
         candidate.shortcuts.insert(id, keys);
     }
@@ -646,20 +689,36 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
                 }
                 available
             });
+            if !hold.actions.is_empty() {
+                if hold.key.key == crate::shortcuts::RIGHT_MOUSE_BUTTON {
+                    claim(crate::QuickMenuOpener::RightClick);
+                } else {
+                    claim(crate::QuickMenuOpener::Key { chord: hold.key.clone() });
+                }
+            }
         }
         candidate.hold_keys = Some(modifiers);
     }
     for (trigger, mut actions) in file.pen_buttons {
         actions.retain(|_, id| known(id));
+        if !actions.is_empty() {
+            claim(crate::QuickMenuOpener::Gesture { trigger: trigger.clone() });
+        }
         candidate.gestures.remove(&trigger);
         candidate.pen_buttons.insert(trigger, actions);
     }
     for (trigger, id) in file.gestures {
         if crate::GESTURE_TRIGGERS.iter().any(|candidate| candidate.id == trigger) && (id.is_empty() || known(&id)) {
+            if !id.is_empty() {
+                claim(crate::QuickMenuOpener::Gesture { trigger: trigger.clone() });
+            }
             candidate.gestures.insert(trigger, id);
         } else {
             unavailable.push(Entry::Binding { action: Value::Literal(trigger), keys: Value::Literal(id) });
         }
+    }
+    for opener in &stolen_openers {
+        candidate.steal_quick_menu_opener(opener, platform, localization);
     }
     candidate.validate_localized(localization).map_err(KeymapImportError::Literal)?;
     let mut copy = KeymapPreviewCopy {
@@ -676,15 +735,48 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
             _ => copy.changed.push(Entry::Change { action, before: Value::Keys(before), after: Value::Keys(after) }),
         }
     }
+    for menu in settings.effective_quick_menus(localization).iter() {
+        let before = settings.quick_menu_keys(menu.id, platform, localization);
+        let after = candidate.quick_menu_keys(menu.id, platform, localization);
+        let action = Value::Literal(menu.first_tab_name(localization));
+        match (before.is_empty(), after.is_empty()) {
+            _ if before == after => {}
+            (true, false) => copy.added.push(Entry::Binding { action, keys: Value::Keys(after) }),
+            (false, true) => copy.removed.push(Entry::Binding { action, keys: Value::Keys(before) }),
+            _ => copy.changed.push(Entry::Change { action, before: Value::Keys(before), after: Value::Keys(after) }),
+        }
+    }
     for trigger in crate::GESTURE_TRIGGERS {
-        let binding = |settings: &Settings| definitions.iter().find(|(definition, _)| definition.id == settings.gesture_binding(trigger.id))
-            .map_or(crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING), |(definition, _)| definition.label.clone());
+        let binding = |settings: &Settings| {
+            if let Some(menu_id) = settings.quick_menu_for_gesture(trigger.id, platform, localization)
+                && let Some(menu) = settings.effective_quick_menus(localization).iter().find(|m| m.id == menu_id)
+            {
+                return crate::shortcuts::ShortcutLabel::Literal(menu.first_tab_name(localization));
+            }
+            definitions
+                .iter()
+                .find(|(definition, _)| definition.id == settings.gesture_binding(trigger.id))
+                .map_or(crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING), |(definition, _)| definition.label.clone())
+        };
         let (before, after) = (binding(settings), binding(&candidate));
         if before != after {
             copy.changed.push(Entry::Change { action: Value::Label(crate::shortcuts::ShortcutLabel::Message(trigger.label)), before: Value::Label(before), after: Value::Label(after) });
         }
     }
-    let mut imported = KeymapImport { settings: candidate, preview: Default::default(), copy, platform };
+    let patch = KeymapPatch {
+        keymap: patch_keymap,
+        shortcuts: candidate.shortcuts.clone(),
+        gestures: candidate.gestures.clone(),
+        hold_keys: candidate.hold_keys.clone(),
+        pen_buttons: candidate.pen_buttons.clone(),
+        stolen_openers,
+    };
+    let mut imported = KeymapImport {
+        patch,
+        preview: Default::default(),
+        copy,
+        platform,
+    };
     imported.set_localization(localization);
     Ok(imported)
 }
@@ -736,10 +828,15 @@ mod copy_tests {
             "keymap": {"id": "未知 { $name } 🖌", "revision": 1},
             "shortcuts": {"unknown.literal": []}, "gestures": {"unknown.trigger": "unknown.action"}}).to_string();
         let mut imported = import_typed(&settings, &source, crate::Platform::Gtk, &english).unwrap();
-        let candidate = serde_json::to_value(&imported.settings).unwrap();
+        let applied_value = |imported: &KeymapImport| {
+            let mut copy = settings.clone();
+            imported.apply(&mut copy, crate::Platform::Gtk, &english);
+            serde_json::to_value(&copy).unwrap()
+        };
+        let candidate = applied_value(&imported);
         let before = imported.preview.clone();
         imported.set_localization(&japanese);
-        assert_eq!(serde_json::to_value(&imported.settings).unwrap(), candidate);
+        assert_eq!(applied_value(&imported), candidate);
         assert_eq!(imported.preview.unavailable.len(), before.unavailable.len());
         assert!(imported.preview.unavailable.iter().any(|text| text.contains("未知 { $name } 🖌")));
         assert_ne!(imported.preview.heading, before.heading);
@@ -755,7 +852,8 @@ mod copy_tests {
         let settings = Settings::default();
         let file = serde_json::json!({"format": KEYMAP_FORMAT, "version": KEYMAP_VERSION, "keymap": {"id": "clip-studio", "revision": 1}, "shortcuts": {}}).to_string();
         let imported = import_typed(&settings, &file, crate::Platform::Gtk, &localization).unwrap();
-        assert_eq!(imported.settings.keymap.as_ref().unwrap().id, "clip-studio");
+        let applied = imported.applied(&settings, &localization);
+        assert_eq!(applied.keymap.as_ref().unwrap().id, "clip-studio");
         assert_eq!(imported.preview.heading, "Import Clip Studio Paint Style?");
         assert_eq!(imported.preview.cancel_label.as_ref(), "Cancel");
         assert_eq!(imported.preview.import_label.as_ref(), "Import");
@@ -764,6 +862,6 @@ mod copy_tests {
         assert_eq!(shortcut_default_caption(&localization, &["⌘K".into(), "Shift+Q".into()]), "Default: ⌘K / Shift+Q");
         let literal = "键 {label} 🖌";
         assert_eq!(modifier_hold_help(&localization, literal), format!("Hold {literal} to use an action until you let go."));
-        assert_eq!(view(&imported.settings, Some(&imported), false).import.unwrap(), imported.preview);
+        assert_eq!(view(&applied, Some(&imported), false).import.unwrap(), imported.preview);
     }
 }

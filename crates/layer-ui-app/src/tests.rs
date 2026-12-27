@@ -9431,6 +9431,7 @@ fn two_simultaneous_panel_placements_keep_distinct_mounts_tables_and_scroll_stat
         tabs: None,
         columns: vec![vec![Panel::Layers]],
         compact: false,
+        quick_menu: None,
     });
     snap.customization = Arc::new(cust);
 
@@ -9481,7 +9482,7 @@ fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene
         layer_properties: None, tool_set: None, sets_column: false, picker: None,
         anchor: layer_ui::DrawerAnchor::Header { id: header_id },
         dismissal: layer_ui::DrawerDismissal::OutsideContact,
-        tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false,
+        tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false, quick_menu: None,
     });
     snap.customization = Arc::new(cust);
     let mut host = WorkspaceHost::new();
@@ -10651,6 +10652,7 @@ fn with_layers_header_drawer(snap: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
         tabs: None,
         columns: vec![vec![Panel::Layers]],
         compact: false,
+        quick_menu: None,
     });
     s.customization = Arc::new(cust);
     Arc::new(s)

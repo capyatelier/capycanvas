@@ -1100,6 +1100,16 @@ fn pen_buttons_are_opt_in_and_use_the_hold_lifecycle() {
     assert!(sampling(&s));
     assert!(press(&mut s, PenButton::Primary, false).handled);
     assert!(painting_with(&s, preset));
+    assert!(press(&mut s, PenButton::Secondary, true).handled, "the upper side button opens the starter quick menu by default");
+    assert!(s.state.customization.quick_menu.is_some());
+    press(&mut s, PenButton::Secondary, false);
+    s.dispatch(UiAction::QuickMenu { action: crate::QuickMenuAction::Close }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: crate::QuickMenuAction::RemoveOpener {
+            menu: crate::STARTER_QUICK_MENU_ID,
+            opener: crate::QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() },
+        },
+    }).unwrap();
     assert!(!press(&mut s, PenButton::Secondary, true).handled, "unbound buttons stay with the driver");
     assert!(!press(&mut s, PenButton::Secondary, false).handled);
     assert!(painting_with(&s, preset));

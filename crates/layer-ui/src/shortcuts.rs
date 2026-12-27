@@ -61,7 +61,7 @@ pub fn text_edit_context_menu(platform: Platform, l: &Localizer) -> ContextMenu 
     ContextMenu { title: String::new(), sections: vec![items] }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyChord {
     pub key: String,
     #[serde(default)]
@@ -524,7 +524,7 @@ fn holdable(target: &str) -> bool {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShortcutLabel {
- Message(MessageId), Command(CommandId), Family(ToolFamily), Brush(u32), Size(f32), Opacity(u8), Held(Box<ShortcutLabel>), Modifier(KeyChord, Platform),
+ Message(MessageId), Command(CommandId), Family(ToolFamily), Brush(u32), Size(f32), Opacity(u8), Held(Box<ShortcutLabel>), Modifier(KeyChord, Platform), Literal(String),
 }
 impl ShortcutLabel {
  pub(crate) fn named_tool(&self) -> Option<CommandId> {
@@ -552,6 +552,7 @@ impl ShortcutLabel {
    Self::Opacity(value) => shortcut_brush_opacity(l, value.to_string()),
    Self::Held(label) => shortcut_while_held(l, label.resolve(l)),
    Self::Modifier(key, platform) => shortcut_modifier_key(l, key.localized_label(*platform, l)),
+   Self::Literal(text) => text.clone(),
   }
  }
 }
@@ -1147,6 +1148,11 @@ impl Settings {
                 .map_or_else(|| action.clone(), |command| UiAction::Invoke { command })
         }
         let action = canonical(action);
+        if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, .. } | QuickMenuAction::Open { menu, .. } } = &action {
+            let mut keys = self.quick_menu_keys(*menu, platform, &Localizer::shared(UiLanguage::English));
+            keys.retain(|key| key.available(platform));
+            return keys;
+        }
         let builtin = match &action {
             UiAction::Invoke { command } => Some(command.shortcut_id()),
             UiAction::SelectBrush { id } => Some(format!("brush.{id}")),
@@ -1261,7 +1267,7 @@ impl Settings {
         let defaults = self.base_keys(id);
         keys.len() != defaults.len() || keys.iter().any(|key| !defaults.contains(key))
     }
-    pub(crate) fn shortcut_match(
+    pub fn shortcut_match(
         &self,
         chord: &KeyChord,
         platform: Platform,
@@ -1287,6 +1293,16 @@ impl Settings {
             .filter(|definition| definition.scope.applies(canvas) && self.keys(&definition.id).contains(chord))
             .cloned()
             .collect();
+        if canvas.is_some() {
+            let english = Localizer::shared(UiLanguage::English);
+            let menus = self.effective_quick_menus(&english);
+            if let Some(menu) = menus
+                .iter()
+                .find(|m| self.quick_menu_openers(m, platform).contains(&QuickMenuOpener::Key { chord: chord.clone() }))
+            {
+                matches.push(self.quick_menu_definition(menu, &english));
+            }
+        }
         matches.reverse();
         matches.sort_by_key(|definition| std::cmp::Reverse(definition.scope.specificity()));
         matches
@@ -1316,8 +1332,16 @@ impl Settings {
     }
     /// Every other action this chord would also trigger in a shared context.
     pub(crate) fn conflicts(&self, id: &str, chord: &KeyChord, platform: Platform) -> Vec<ShortcutDefinition> {
+        self.conflicts_localized(id, chord, platform, &Localizer::shared(UiLanguage::English))
+    }
+    pub(crate) fn conflicts_localized(&self, id: &str, chord: &KeyChord, platform: Platform, l: &Localizer) -> Vec<ShortcutDefinition> {
         let all = definitions(platform);
-        let scope = all.iter().find(|(d, _)| d.id == id).map(|(d, _)| d.scope.clone()).unwrap_or_default();
+        let is_quick_menu = crate::parse_quick_menu_action_id(id).is_some();
+        let scope = if is_quick_menu {
+            BindingScope::Canvas
+        } else {
+            all.iter().find(|(d, _)| d.id == id).map(|(d, _)| d.scope.clone()).unwrap_or_default()
+        };
         let mut conflicts: Vec<_> = all
             .iter()
             .map(|(definition, _)| definition)
@@ -1329,7 +1353,16 @@ impl Settings {
             })
             .cloned()
             .collect();
-        let press = all.iter().any(|(d, _)| d.id == id && d.target.is_none());
+        if scope.overlaps(&BindingScope::Canvas) {
+            let needle = QuickMenuOpener::Key { chord: chord.clone() };
+            for menu in self.effective_quick_menus(l).iter() {
+                let menu_action = crate::quick_menu_action_id(menu.id);
+                if menu_action != id && self.quick_menu_openers(menu, platform).contains(&needle) {
+                    conflicts.push(self.quick_menu_definition(menu, l));
+                }
+            }
+        }
+        let press = is_quick_menu || all.iter().any(|(d, _)| d.id == id && d.target.is_none());
         if press && self.hold_keys(platform).iter().any(|h| h.key == *chord && !h.actions.is_empty()) {
             conflicts.push(ShortcutDefinition {
                 id: format!("{MODIFIER_PREFIX}{}", chord.label(platform)),
@@ -1372,10 +1405,15 @@ impl Settings {
     pub(crate) fn conflict(&self, id: &str, chord: &KeyChord, platform: Platform) -> Option<ShortcutDefinition> {
         self.conflicts(id, chord, platform).into_iter().next()
     }
+    pub(crate) fn conflict_localized(&self, id: &str, chord: &KeyChord, platform: Platform, l: &Localizer) -> Option<ShortcutDefinition> {
+        self.conflicts_localized(id, chord, platform, l).into_iter().next()
+    }
     fn ambiguous(&self, id: &str, chord: &KeyChord, platform: Platform) -> bool {
         let scope = definitions(platform).iter().find(|(d, _)| d.id == id).map(|(d, _)| &d.scope);
         self.conflicts(id, chord, platform).iter().any(|other| {
-            !other.id.starts_with(MODIFIER_PREFIX) && scope.is_some_and(|s| s.specificity() == other.scope.specificity())
+            !other.id.starts_with(MODIFIER_PREFIX)
+                && !other.id.starts_with(crate::QUICK_MENU_ACTION_PREFIX)
+                && scope.is_some_and(|s| s.specificity() == other.scope.specificity())
         })
     }
     pub(crate) fn gesture_default(&self, trigger: &str) -> &'static str {

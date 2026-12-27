@@ -728,7 +728,7 @@ fn options_preferences_round_trip_and_undo_without_losing_controls() {
         Some(style)
     );
     let loaded: DockLayout = serde_json::from_str(&serde_json::to_string(&after).unwrap()).unwrap();
-    assert_eq!(after, loaded);
+    assert_eq!(durable_layout(&after), durable_layout(&loaded));
     assert_eq!(
         serde_json::from_str::<ToolbarControl>(r#"{"kind":"tool_options"}"#).unwrap(),
         ToolbarControl::TOOL_OPTIONS
@@ -788,7 +788,7 @@ fn slider_styles_are_independent_saved_and_undoable() {
     }
     let after = s.state().workspace.layout.clone();
     let saved = serde_json::to_vec(&s.state().workspace).unwrap();
-    assert_eq!(serde_json::from_slice::<WorkspaceState>(&saved).unwrap(), s.state().workspace);
+    assert_eq!(durable_workspace(&serde_json::from_slice::<WorkspaceState>(&saved).unwrap()), durable_workspace(&s.state().workspace));
     assert_eq!(s.engine().document().revision, artwork);
     for _ in 0..4 { invoke(&mut s, CommandId::UndoWorkspace); }
     assert_eq!(s.state().workspace.layout, before);
@@ -943,9 +943,9 @@ fn compact_edge_moves_preserve_toolbar_identity_and_one_step_history() {
     let moved = s.state().workspace.layout.clone();
     assert_eq!(moved.panel(panel).unwrap().tiles(), tiles);
     invoke(&mut s, CommandId::UndoWorkspace);
-    assert_eq!(s.state().workspace.layout, layout);
+    assert_eq!(durable_layout(&s.state().workspace.layout), durable_layout(&layout));
     invoke(&mut s, CommandId::RedoWorkspace);
-    assert_eq!(s.state().workspace.layout, moved);
+    assert_eq!(durable_layout(&s.state().workspace.layout), durable_layout(&moved));
 }
 
 #[test]

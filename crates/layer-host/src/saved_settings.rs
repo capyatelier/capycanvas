@@ -20,9 +20,17 @@ pub struct SettingsStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SettingsStore {
-    pub fn file(path: std::path::PathBuf) -> Self { Self { path, earlier: None } }
-    pub fn file_or_earlier(path: std::path::PathBuf, earlier: Option<String>) -> Self { Self { path, earlier } }
-    pub fn read(&self) -> Option<String> { crate::storage::read_saved_settings(&self.path).or_else(|| self.earlier.clone()) }
+    pub fn file(path: std::path::PathBuf) -> Self {
+        Self { path, earlier: None }
+    }
+
+    pub fn file_or_earlier(path: std::path::PathBuf, earlier: Option<String>) -> Self {
+        Self { path, earlier }
+    }
+
+    pub fn read(&self) -> Option<String> {
+        crate::storage::read_saved_settings(&self.path).or_else(|| self.earlier.clone())
+    }
 
     pub fn write_changes(&self, base: &layer_ui::Settings, settings: &layer_ui::Settings) -> Result<String, String> {
         let _lock = lock_settings_file(&self.path)?;
@@ -40,8 +48,13 @@ pub struct SettingsStore;
 
 #[cfg(target_arch = "wasm32")]
 impl SettingsStore {
-    pub fn browser() -> Self { Self }
-    pub fn read(&self) -> Option<String> { local_storage().ok()?.get_item(layer_ui::BROWSER_SETTINGS_KEY).ok()? }
+    pub fn browser() -> Self {
+        Self
+    }
+
+    pub fn read(&self) -> Option<String> {
+        local_storage().ok()?.get_item(layer_ui::BROWSER_SETTINGS_KEY).ok()?
+    }
 
     pub fn write_changes(&self, base: &layer_ui::Settings, settings: &layer_ui::Settings) -> Result<String, String> {
         let storage = local_storage()?;
@@ -60,10 +73,24 @@ fn local_storage() -> Result<web_sys::Storage, String> {
 }
 
 fn merge_settings_value(disk: Option<&str>, base: &layer_ui::Settings, next: &layer_ui::Settings) -> Result<Value, String> {
-    let base_val = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    let mut base_val = serde_json::to_value(base).map_err(|e| e.to_string())?;
     let next_val = serde_json::to_value(next).map_err(|e| e.to_string())?;
-    let (Some(base_obj), Some(next_obj)) = (base_val.as_object(), next_val.as_object()) else { return Ok(next_val); };
+    let (Some(base_obj), Some(next_obj)) = (base_val.as_object_mut(), next_val.as_object()) else { return Ok(next_val); };
     let Some(Value::Object(disk_obj)) = disk.and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return Ok(next_val); };
+    if base.quick_menus.is_none()
+        && let Some(next_menus) = &next.quick_menus
+        && disk_obj.contains_key("quick_menus")
+    {
+        let starter = next_menus
+            .iter()
+            .find(|menu| menu.is_unmodified_starter())
+            .cloned()
+            .unwrap_or_else(|| {
+                layer_ui::starter_quick_menu(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+            });
+        let starter = serde_json::to_value(vec![starter]).map_err(|e| e.to_string())?;
+        base_obj.insert("quick_menus".into(), starter);
+    }
     Ok(Value::Object(merge_root(disk_obj, base_obj, next_obj)))
 }
 
@@ -364,6 +391,135 @@ mod tests {
         let restored = Settings::restore(&store.read().unwrap());
         assert_eq!(restored.pan_speed, 2.0);
         assert_eq!(restored.theme, Some(Theme::Dark));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starter_quick_menu_deleted_in_window_a_stays_deleted_when_window_b_adds_another() {
+        let (dir, store) = temp_store("starter-delete-add");
+        let base = Settings::default();
+        assert!(base.quick_menus.is_none());
+
+        let mut window_a = base.clone();
+        window_a.quick_menus = Some(Vec::new());
+        store.write_changes(&base, &window_a).unwrap();
+
+        let japanese = layer_ui::Localizer::shared(layer_ui::UiLanguage::Japanese);
+        let mut window_b = base.clone();
+        window_b.quick_menus = Some(vec![
+            layer_ui::starter_quick_menu(&japanese),
+            layer_ui::QuickMenu {
+                id: 2,
+                tabs: vec![layer_ui::QuickMenuTab {
+                    content: layer_ui::QuickMenuTabContent::Panel { panel: layer_ui::Panel::Color },
+                    size: None,
+                }],
+                openers: Some(Vec::new()),
+            },
+        ]);
+        store.write_changes(&base, &window_b).unwrap();
+
+        let restored = Settings::restore(&store.read().unwrap());
+        let menus = restored.quick_menus.expect("explicit menu list");
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].id, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_window_key_clash_between_quick_menu_and_shortcut_resolves_deterministically() {
+        let english = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let chord = KeyChord::new("k", Modifiers { command: false, shift: true, alt: true });
+
+        let run_order = |quick_menu_first: bool| -> (Settings, Option<String>) {
+            let (dir, store) = temp_store(if quick_menu_first { "key-clash-qm-first" } else { "key-clash-sc-first" });
+            let base = Settings::default();
+            store.write_changes(&base, &base).unwrap();
+
+            let mut win_qm = base.clone();
+            let mut starter = layer_ui::starter_quick_menu(&english);
+            starter.openers = Some(vec![layer_ui::QuickMenuOpener::Key { chord: chord.clone() }]);
+            win_qm.quick_menus = Some(vec![starter]);
+
+            let mut win_sc = base.clone();
+            win_sc.shortcuts.insert("command.Brush".into(), vec![chord.clone()]);
+
+            if quick_menu_first {
+                store.write_changes(&base, &win_qm).unwrap();
+                store.write_changes(&base, &win_sc).unwrap();
+            } else {
+                store.write_changes(&base, &win_sc).unwrap();
+                store.write_changes(&base, &win_qm).unwrap();
+            }
+            let saved = store.read().unwrap();
+            let restored = Settings::restore(&saved);
+            assert!(restored.validate_localized(&english).is_ok());
+            assert!(restored.shortcuts.get("command.Brush").is_some_and(|keys| keys.contains(&chord)));
+            assert_eq!(restored.quick_menu_for_key(&chord, layer_ui::Platform::Gtk, &english), Some(layer_ui::STARTER_QUICK_MENU_ID));
+            let winner = restored
+                .shortcut_definitions(layer_ui::Platform::Gtk, &english)
+                .into_iter()
+                .find(|(d, _)| d.id == layer_ui::quick_menu_action_id(layer_ui::STARTER_QUICK_MENU_ID))
+                .map(|(d, _)| d.id);
+            let _ = std::fs::remove_dir_all(&dir);
+            (restored, winner)
+        };
+
+        let (a_first, w_a) = run_order(true);
+        let (b_first, w_b) = run_order(false);
+        assert_eq!(w_a, w_b);
+        assert_eq!(a_first.shortcuts, b_first.shortcuts);
+        assert_eq!(a_first.quick_menus, b_first.quick_menus);
+        let match_a = a_first.shortcut_match(&chord, layer_ui::Platform::Gtk, Some(layer_ui::ToolCategory::Drawing)).unwrap();
+        let match_b = b_first.shortcut_match(&chord, layer_ui::Platform::Gtk, Some(layer_ui::ToolCategory::Drawing)).unwrap();
+        assert_eq!(match_a.id, match_b.id);
+        assert_eq!(match_a.id, layer_ui::quick_menu_action_id(layer_ui::STARTER_QUICK_MENU_ID));
+    }
+
+    #[test]
+    fn two_window_gesture_and_pen_button_clash_with_quick_menu_keeps_whole_maps() {
+        let english = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let (dir, store) = temp_store("gesture-pen-clash");
+        let base = Settings::default();
+        store.write_changes(&base, &base).unwrap();
+
+        let mut win_qm = base.clone();
+        let mut starter = layer_ui::starter_quick_menu(&english);
+        starter.openers = Some(vec![
+            layer_ui::QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() },
+            layer_ui::QuickMenuOpener::Gesture { trigger: "pen.button.primary".into() },
+        ]);
+        win_qm.quick_menus = Some(vec![starter]);
+
+        let mut win_other = base.clone();
+        win_other.gestures.insert("touch.tap.2".into(), "command.Redo".into());
+        win_other.gestures.insert("touch.tap.3".into(), "command.Undo".into());
+        let mut pen_primary = std::collections::BTreeMap::new();
+        pen_primary.insert(layer_ui::ToolCategory::Drawing, "command.Eyedropper".into());
+        let mut pen_secondary = std::collections::BTreeMap::new();
+        pen_secondary.insert(layer_ui::ToolCategory::Drawing, "command.Eraser".into());
+        win_other.pen_buttons.insert("pen.button.primary".into(), pen_primary.clone());
+        win_other.pen_buttons.insert("pen.button.secondary".into(), pen_secondary.clone());
+
+        store.write_changes(&base, &win_qm).unwrap();
+        store.write_changes(&base, &win_other).unwrap();
+
+        let restored = Settings::restore(&store.read().unwrap());
+        assert!(restored.validate_localized(&english).is_ok());
+        assert_eq!(restored.gestures.get("touch.tap.2").map(String::as_str), Some("command.Redo"));
+        assert_eq!(restored.gestures.get("touch.tap.3").map(String::as_str), Some("command.Undo"));
+        assert_eq!(restored.pen_buttons.get("pen.button.primary"), Some(&pen_primary));
+        assert_eq!(restored.pen_buttons.get("pen.button.secondary"), Some(&pen_secondary));
+        assert_eq!(
+            restored.quick_menu_for_gesture("touch.tap.2", layer_ui::Platform::Gtk, &english),
+            Some(layer_ui::STARTER_QUICK_MENU_ID),
+            "quick menu wins on tap clash while keeping gestures map"
+        );
+        assert_eq!(
+            restored.quick_menu_for_gesture("pen.button.primary", layer_ui::Platform::Gtk, &english),
+            Some(layer_ui::STARTER_QUICK_MENU_ID),
+            "quick menu wins on pen button clash while keeping pen_buttons map"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -337,7 +337,17 @@ fn most_common(actions: &std::collections::BTreeMap<ToolCategory, String>) -> St
 pub(crate) fn pen_editor_localized(settings: &Settings, platform: Platform, trigger: &str, per_tool: bool, l: &Localizer) -> Option<PenButtonEditor> {
     let definition = GESTURE_TRIGGERS.iter().find(|t| t.id == trigger && t.held)?;
     let all = definitions(platform);
-    let (per_tool, actions) = per_tool_rows(all, &settings.pen_actions(trigger), per_tool, l);
+    let pen_actions = settings.pen_actions(trigger);
+    let (per_tool, mut actions) = per_tool_rows(all, &pen_actions, per_tool, l);
+    if pen_actions.is_empty()
+        && let Some(menu_id) = settings.quick_menu_for_gesture(trigger, platform, l)
+        && let Some(menu) = settings.effective_quick_menus(l).iter().find(|m| m.id == menu_id)
+    {
+        let label = menu.first_tab_name(l);
+        for row in &mut actions {
+            row.action = label.clone();
+        }
+    }
     Some(PenButtonEditor {
         dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
         trigger: trigger.into(),
@@ -355,6 +365,7 @@ pub(crate) fn set_pen_button_localized(settings: &mut Settings, platform: Platfo
     if !action.is_empty() && !definitions(platform).iter().any(|(d, _)| d.id == action && d.assignable()) {
         return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
     }
+    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.to_owned() }, platform, l);
     let mut actions = settings.pen_actions(trigger);
     apply_action(&mut actions, category, action);
     settings.gestures.remove(trigger);
@@ -484,7 +495,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
             })
             .collect()
     };
-    in_page_order(platform, |d| d.target.is_none())
+    let mut rows: Vec<ShortcutRow> = in_page_order(platform, |d| d.target.is_none())
         .map(|(definition, section)| {
             let hold = hold_id(&definition.id);
             let keys = effective(&definition.id);
@@ -545,7 +556,85 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
                 group: section.id().to_string(),
             }
         })
-        .collect()
+        .collect();
+    let tools_section = ShortcutSection::Tools;
+    let scope_text = scope_label_localized(&BindingScope::Canvas, l);
+    let scope_cap = scope_caption(&BindingScope::Canvas, l);
+    for menu in settings.effective_quick_menus(l).iter() {
+        let id = crate::quick_menu_action_id(menu.id);
+        let openers = settings.quick_menu_openers(menu, platform);
+        let keys: Vec<KeyChord> = openers
+            .iter()
+            .filter_map(|o| match o {
+                crate::QuickMenuOpener::Key { chord } if chord.available(platform) => Some(chord.clone()),
+                _ => None,
+            })
+            .filter(|chord| {
+                state.context.is_none_or(|category| {
+                    settings.shortcut_match(chord, platform, Some(category)).is_some_and(|d| d.id == id)
+                })
+            })
+            .collect();
+        let gestures: Vec<String> = openers
+            .iter()
+            .filter_map(|o| match o {
+                crate::QuickMenuOpener::RightClick => Some(o.localized_label(platform, l)),
+                crate::QuickMenuOpener::Gesture { trigger }
+                    if triggers(platform).any(|t| t.id == trigger) =>
+                {
+                    Some(o.localized_label(platform, l))
+                }
+                _ => None,
+            })
+            .collect();
+        let modified = menu.openers.is_some();
+        let shortcut = [
+            keys.iter().map(|k| k.localized_label(platform, l)).collect::<Vec<_>>().join(" / "),
+            gestures.join(" · "),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let label = menu.first_tab_name(l);
+        let english_label = menu.first_tab_name(&Localizer::shared(UiLanguage::English));
+        let matched = match &state.key {
+            Some(key) => keys.contains(key),
+            None if single => keys.iter().any(|k| key_matches(k, &query, platform)),
+            None => matches(
+                &query,
+                &format!("{} {label} {shortcut} {scope_text} {english_label}", tools_section.localized_label(l)),
+            ),
+        };
+        let bound = !keys.is_empty() || !gestures.is_empty();
+        let visible = if filtering {
+            matched
+                && match state.show {
+                    ShortcutShow::All => true,
+                    ShortcutShow::Assigned => bound,
+                    ShortcutShow::Customized => modified,
+                }
+                && (state.context.is_none() || bound)
+        } else {
+            state.category.as_deref() == Some(tools_section.id())
+        };
+        rows.push(ShortcutRow {
+            visible,
+            modified,
+            shortcut,
+            bindings: keys.iter().map(|k| k.localized_label_parts(platform, l)).collect(),
+            gestures,
+            detail: String::new(),
+            subgroup: String::new(),
+            scope_caption: scope_cap.clone(),
+            subtitle: scope_cap.clone(),
+            scope: scope_text.clone(),
+            id,
+            label,
+            group: tools_section.id().to_string(),
+        });
+    }
+    rows
 }
 
 fn empty(state: &ShortcutPageState, query: &str, platform: Platform, l: &Localizer) -> ShortcutEmpty {
@@ -569,8 +658,18 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localize
     ordered
         .into_iter()
         .map(|trigger| {
+            let quick_menu = settings
+                .quick_menu_for_gesture(trigger.id, platform, l)
+                .and_then(|id| settings.effective_quick_menus(l).iter().find(|m| m.id == id).cloned());
             let (action, detail) = if trigger.held {
-                actions_summary(all, &settings.pen_actions(trigger.id), l)
+                let actions = settings.pen_actions(trigger.id);
+                if actions.is_empty() && let Some(menu) = &quick_menu {
+                    (menu.first_tab_name(l), String::new())
+                } else {
+                    actions_summary(all, &actions, l)
+                }
+            } else if let Some(menu) = &quick_menu {
+                (menu.first_tab_name(l), String::new())
             } else {
                 (action_label(all, settings.gesture_binding(trigger.id), l), String::new())
             };
@@ -747,6 +846,7 @@ pub(crate) fn choose_localized(settings: &mut Settings, platform: Platform, trig
             return Err(shortcut_cannot_hold(l, trigger.localized_label(l)));
         }
     }
+    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform, l);
     if id == settings.gesture_default(trigger.id) {
         settings.gestures.remove(trigger.id);
     } else {
@@ -877,7 +977,7 @@ mod tests {
             let l = Localizer::shared(language);
             let mut state = ShortcutPageState::default();
             let rows = rows_localized(&settings, Platform::Gtk, &state, "", &l);
-            let all = definitions(Platform::Gtk);
+            let all = settings.shortcut_definitions(Platform::Gtk, &l);
             for row in &rows {
                 let scope = &all.iter().find(|(d, _)| d.id == row.id).unwrap().0.scope;
                 match scope {

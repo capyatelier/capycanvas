@@ -564,6 +564,7 @@ pub struct InputRouter {
     pen_captures: HashMap<u64, ContactCapture>,
     pen_estimate_routes: EstimateRoutes,
     pen_over_chrome: bool,
+    pen_side_button: content_input::PressButton,
     pinch_scale: Option<f32>,
     pinch_ignored: bool,
     pinch_explicit_end: bool,
@@ -605,6 +606,7 @@ impl InputRouter {
             pen_captures: HashMap::new(),
             pen_estimate_routes: EstimateRoutes::default(),
             pen_over_chrome: false,
+            pen_side_button: content_input::PressButton::Primary,
             pinch_scale: None,
             pinch_ignored: false,
             pinch_explicit_end: false,
@@ -2503,6 +2505,15 @@ impl InputRouter {
                     self.cancel_active_touches(&actions, scale, time, &mut emit);
                     self.retire_buffered_touch_terminals(pending, true);
                     self.cancel_pointer_and_pens(scale, time, &mut emit);
+                    if self.pen_side_button != content_input::PressButton::Primary {
+                        self.pen_side_button = content_input::PressButton::Primary;
+                        self.ui_tx.send(ShellUiMsg::PenButton {
+                            button: content_input::PressButton::Primary,
+                            position_logical: [0.0, 0.0],
+                            canceled: true,
+                            input_ns: time.event_ns,
+                        });
+                    }
                     emit(RouterAction::ContentBlur);
                 }
                 self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
@@ -2530,6 +2541,19 @@ impl InputRouter {
         let scale = scale.max(f32::EPSILON);
         let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
         let (first, last) = (*batch.first(), *batch.last());
+        if batch.kind() == BatchKind::Real
+            && first.phase == PenPhase::Hover
+            && last.phase == PenPhase::Hover
+            && batch.button() != self.pen_side_button
+        {
+            self.pen_side_button = batch.button();
+            self.ui_tx.send(ShellUiMsg::PenButton {
+                button: batch.button(),
+                position_logical: logical(&last),
+                canceled: false,
+                input_ns: last.time_ns,
+            });
+        }
         let route = match batch.kind() {
             BatchKind::Real => {
                 if first.phase == PenPhase::Down { self.stop_canvas_scroll(&mut *emit); }
@@ -2864,6 +2888,15 @@ impl InputRouter {
         let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave, None, None);
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
+        if self.pen_side_button != content_input::PressButton::Primary {
+            self.pen_side_button = content_input::PressButton::Primary;
+            self.ui_tx.send(ShellUiMsg::PenButton {
+                button: content_input::PressButton::Primary,
+                position_logical: [0.0, 0.0],
+                canceled: true,
+                input_ns,
+            });
+        }
         if let Some(ContactCapture { pos: last_pos, target: CaptureTarget::Ui, .. }) = self.pen_captures.remove(&tool_id) {
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,

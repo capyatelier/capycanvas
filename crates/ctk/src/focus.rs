@@ -2,8 +2,71 @@ use std::hash::Hash;
 
 use accesskit::NodeId;
 
+use ctk_scene::Rect;
+
 use crate::mount::{MountId, MountRegistry};
-use crate::text_edit::{activation_key, KeyPress, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
+use crate::text_edit::{
+    activation_key, KeyPress, KEYSYM_DOWN, KEYSYM_ISO_LEFT_TAB, KEYSYM_LEFT, KEYSYM_RIGHT,
+    KEYSYM_TAB, KEYSYM_UP,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+pub fn step_direction(key: &KeyPress) -> Option<FocusDirection> {
+    if key.modifiers.chorded() {
+        return None;
+    }
+    match key.keysym {
+        KEYSYM_LEFT => Some(FocusDirection::Left),
+        KEYSYM_RIGHT => Some(FocusDirection::Right),
+        KEYSYM_UP => Some(FocusDirection::Up),
+        KEYSYM_DOWN => Some(FocusDirection::Down),
+        _ => None,
+    }
+}
+
+pub fn step_directional(
+    entries: &[(NodeId, Option<Rect>)],
+    current: Option<NodeId>,
+    direction: FocusDirection,
+) -> Option<NodeId> {
+    if entries.is_empty() {
+        return None;
+    }
+    let Some(idx) = current.and_then(|node| entries.iter().position(|(id, _)| *id == node)) else {
+        return Some(entries[0].0);
+    };
+    let next = || entries[(idx + 1) % entries.len()].0;
+    let prev = || entries[(idx + entries.len() - 1) % entries.len()].0;
+    match direction {
+        FocusDirection::Right => Some(next()),
+        FocusDirection::Left => Some(prev()),
+        FocusDirection::Down | FocusDirection::Up => {
+            let down = direction == FocusDirection::Down;
+            let center = |rect: Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let found = entries[idx].1.map(center).and_then(|cur| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .filter_map(|(_, &(node, rect))| {
+                        let c = center(rect?);
+                        let dy = if down { c[1] - cur[1] } else { cur[1] - c[1] };
+                        (dy > 4.0).then_some((node, dy, (c[0] - cur[0]).abs()))
+                    })
+                    .min_by(|a, b| (a.1 * 4.0 + a.2).total_cmp(&(b.1 * 4.0 + b.2)))
+                    .map(|(node, _, _)| node)
+            });
+            Some(found.unwrap_or_else(|| if down { next() } else { prev() }))
+        }
+    }
+}
 
 pub fn traversal_direction(key: &KeyPress) -> Option<bool> {
     let plain = !key.modifiers.chorded();
@@ -598,5 +661,39 @@ mod tests {
         mounts.unmount(&"row-1");
         let restored = fm.pop_scope(FocusScopeKind::InlineEditor, &mounts);
         assert_eq!(restored, None);
+    }
+
+    #[test]
+    fn directional_step_moves_across_rows_wraps_horizontally_and_handles_missing_rects() {
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() };
+        assert_eq!(step_direction(&key(KEYSYM_LEFT)), Some(FocusDirection::Left));
+        assert_eq!(step_direction(&key(KEYSYM_RIGHT)), Some(FocusDirection::Right));
+        assert_eq!(step_direction(&key(KEYSYM_UP)), Some(FocusDirection::Up));
+        assert_eq!(step_direction(&key(KEYSYM_DOWN)), Some(FocusDirection::Down));
+        let chorded = KeyPress { modifiers: KeyModifiers { ctrl: true, ..Default::default() }, ..key(KEYSYM_DOWN) };
+        assert_eq!(step_direction(&chorded), None);
+
+        assert_eq!(step_directional(&[], None, FocusDirection::Down), None);
+
+        let grid = [
+            (NodeId(1), Some(Rect::new(0.0, 0.0, 40.0, 40.0))),
+            (NodeId(2), Some(Rect::new(50.0, 0.0, 40.0, 40.0))),
+            (NodeId(3), Some(Rect::new(0.0, 50.0, 40.0, 40.0))),
+            (NodeId(4), Some(Rect::new(50.0, 50.0, 40.0, 40.0))),
+        ];
+        assert_eq!(step_directional(&grid, None, FocusDirection::Right), Some(NodeId(1)));
+        assert_eq!(step_directional(&grid, Some(NodeId(1)), FocusDirection::Right), Some(NodeId(2)));
+        assert_eq!(step_directional(&grid, Some(NodeId(4)), FocusDirection::Right), Some(NodeId(1)));
+        assert_eq!(step_directional(&grid, Some(NodeId(1)), FocusDirection::Left), Some(NodeId(4)));
+        assert_eq!(step_directional(&grid, Some(NodeId(1)), FocusDirection::Down), Some(NodeId(3)));
+        assert_eq!(step_directional(&grid, Some(NodeId(2)), FocusDirection::Down), Some(NodeId(4)));
+        assert_eq!(step_directional(&grid, Some(NodeId(4)), FocusDirection::Up), Some(NodeId(2)));
+        assert_eq!(step_directional(&grid, Some(NodeId(3)), FocusDirection::Up), Some(NodeId(1)));
+        assert_eq!(step_directional(&grid, Some(NodeId(3)), FocusDirection::Down), Some(NodeId(4)));
+        assert_eq!(step_directional(&grid, Some(NodeId(1)), FocusDirection::Up), Some(NodeId(4)));
+
+        let unmeasured = [(NodeId(10), None), (NodeId(11), None)];
+        assert_eq!(step_directional(&unmeasured, Some(NodeId(10)), FocusDirection::Down), Some(NodeId(11)));
+        assert_eq!(step_directional(&unmeasured, Some(NodeId(10)), FocusDirection::Up), Some(NodeId(11)));
     }
 }

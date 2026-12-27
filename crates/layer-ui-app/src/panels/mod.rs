@@ -220,6 +220,7 @@ pub(crate) fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &Cap
         Panel::Proof => natural(layer_ui_kit::components::panel_layout::ProofPanelLayout::natural_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
         Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m, panel == Panel::Waveform), None),
         Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
+        Panel::QuickMenuToolbar(_) => (snap.layout.workspace.layout.quick_menu_toolbar_height(panel, padded(width)), None),
     }
 }
 
@@ -641,7 +642,9 @@ impl PanelBody {
     fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>, slot: PanelSlot) -> Self {
         match panel {
             Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, secondary))),
-            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
+            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
+                Self::ToolSet(ToolSetPanel::new(panel, sk, slot == PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu)))
+            }
             Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary, slot))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
@@ -650,7 +653,7 @@ impl PanelBody {
             Panel::Adjustments => Self::Adjustments(AdjustmentsPanel::new(sk)),
             Panel::Navigator => Self::Navigator(NavigatorPanel::new()),
             Panel::Proof => Self::Proof(ProofPanel::new(sk)),
-            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Self::Toolbar(Box::new(ToolbarPanel::new(panel, secondary))),
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) => Self::Toolbar(Box::new(ToolbarPanel::new(panel, secondary))),
         }
     }
     fn as_module(&self) -> &dyn PanelModule { panel_module!(self, as_ref) }

@@ -24,7 +24,7 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
-    bind_button_target, bind_painted_panel_button, PanelButtonOptions,
+    bind_button_target, bind_painted_panel_button, bind_panel_button, PanelButtonOptions,
 };
 
 fn brush_slider_id(tile: BrushSliderTile) -> SliderId {
@@ -124,9 +124,35 @@ impl PanelModule for ToolbarPanel {
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        let Some((layout, group)) = ctx.group else { return };
-        let Some(tile_layout) = &group.tiles else { return };
-        let Ok(config) = layout.panel(group.active) else { return };
+        let (layout, active, axis, group_id, owned_tile_layout) = if let Some((layout, group)) = ctx.group {
+            let Some(tile_layout) = &group.tiles else { return };
+            (layout, group.active, group.axis, Some(group.id), std::borrow::Cow::Borrowed(tile_layout))
+        } else {
+            let layout = &ctx.snapshot.layout.workspace.layout;
+            let Ok(tb) = layout.drawer_toolbar(ctx.panel, body.width) else { return };
+            (layout, ctx.panel, Axis::Vertical, None, std::borrow::Cow::Owned(tb.layout))
+        };
+        let Ok(config) = layout.panel(active) else { return };
+        if config.tiles().is_empty() && matches!(active, Panel::QuickMenuToolbar(_)) {
+            let label = ctx.snapshot.settings.localization.text(MessageId::WORKSPACE_ADD_TOOLS_MENU);
+            let m = ctx.theme.metrics;
+            let rect = ctk::place(
+                body,
+                ctk::Span::inset(m.spacing.panel_inset, 1.0),
+                ctk::Span::Center { size: m.control_height },
+            );
+            let key = hash_key((active, "empty-add-tools"));
+            let action = UiAction::Customize {
+                action: layer_ui::CustomizationAction::InsertTools { panel: active, before: None },
+            };
+            let state = ctx.action_state(key, true);
+            let draw = CanvasBarButtonDraw::bar(label.as_ref(), Some("layer-plus-symbolic"), true, key);
+            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, draw, state);
+            ctx.record(ElementKind::Button, rect, None);
+            bind_panel_button(ctx, rect, key, action, label.as_ref(), PanelButtonOptions::default());
+            return;
+        }
+        let tile_layout = owned_tile_layout.as_ref();
         let tile_style = tile_layout.tile_style;
         let mut preview_target = None;
         let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
@@ -135,31 +161,31 @@ impl PanelModule for ToolbarPanel {
             let r = layer_ui_kit::bounds_to_rect(*tb).translate(body.x, body.y);
             if r.is_empty() { continue; }
             if tile.control == ToolbarControl::Divider {
-                let line = paint_toolbar_divider(&mut ctx.paint, ctx.theme, r, group.axis == Axis::Vertical);
+                let line = paint_toolbar_divider(&mut ctx.paint, ctx.theme, r, axis == Axis::Vertical);
                 ctx.record(ElementKind::Separator, line, None);
                 continue;
             }
             if let ToolbarControl::ToolOptions { style } = tile.control {
-                if let Some(m_r) = self.paint_tool_options(ctx, tile.id, style, tile_style, group.axis, r)
-                    && let Some(view) = ctx.snapshot.toolbar_tile(group.active, tile.id, tile.control) {
-                    bind_toolbar_tile(ctx, group.active, m_r, tile.id, view);
+                if let Some(m_r) = self.paint_tool_options(ctx, tile.id, style, tile_style, axis, r)
+                    && let Some(view) = ctx.snapshot.toolbar_tile(active, tile.id, tile.control) {
+                    bind_toolbar_tile(ctx, active, m_r, tile.id, view);
                 }
                 continue;
             }
             if let Some(binding) = tile.control.slider() {
                 if let Some((value, handle_rect, show_bookmark, bookmarked)) = paint_brush_wedge_tile(
-                    ctx, tile.id, binding, group.axis, tile_style, tile.slider_style, r,
+                    ctx, tile.id, binding, axis, tile_style, tile.slider_style, r,
                 ) && self.tiles.brush_slider.preview_tile() == Some(tile.id)
                 {
                     preview_target = Some((tile.id, tile.control, value, handle_rect, r, show_bookmark, bookmarked));
                 }
                 continue;
             }
-            let Some(view) = ctx.snapshot.toolbar_tile(group.active, tile.id, tile.control) else { continue };
-            let drawer_source = ctx.drawers.iter().find(|d| d.anchor == layer_ui::DrawerAnchor::Tile { panel: group.active, tile: tile.id })
+            let Some(view) = ctx.snapshot.toolbar_tile(active, tile.id, tile.control) else { continue };
+            let drawer_source = ctx.drawers.iter().find(|d| d.anchor == layer_ui::DrawerAnchor::Tile { panel: active, tile: tile.id })
                 .and_then(|d| d.source());
             let part = PanelPart::ToolbarTile { tile_id: tile.id, control: tile.control };
-            let tile_node = ctx.scoped_node(toolbar_tile_node_id(group.active, tile.id));
+            let tile_node = ctx.scoped_node(toolbar_tile_node_id(active, tile.id));
             let state = if view.enabled || view.has_variants {
                 ctx.interaction_for(&part, Some(tile_node))
             } else {
@@ -167,22 +193,22 @@ impl PanelModule for ToolbarPanel {
             }
             .with(Interaction::SELECTED, view.choice.selected)
             .with(Interaction::DISABLED, !view.enabled);
-            let button = ToolbarButton { key: ctk::hash_key((group.active, tile.id)), rect: r, style: tile_style, state, drawer_source };
+            let button = ToolbarButton { key: ctk::hash_key((active, tile.id)), rect: r, style: tile_style, state, drawer_source };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, &view.choice, colors, record));
-            bind_toolbar_tile(ctx, group.active, r, tile.id, view);
+            bind_toolbar_tile(ctx, active, r, tile.id, view);
         }
 
-        if let Some(grip) = tile_layout.grip {
+        if let (Some(gid), Some(grip)) = (group_id, tile_layout.grip) {
             let gr = layer_ui_kit::bounds_to_rect(grip).translate(body.x, body.y);
             if !gr.is_empty() {
-                panel_grip(&mut ctx.paint, ctx.theme, gr, group.axis == Axis::Vertical);
-                let part = PanelPart::TileGrip { group: group.id, panel: group.active, tx: ctx.paint.transform };
+                panel_grip(&mut ctx.paint, ctx.theme, gr, axis == Axis::Vertical);
+                let part = PanelPart::TileGrip { group: gid, panel: active, tx: ctx.paint.transform };
                 ctx.push_part_cursor(gr, CursorIcon::Grab, part);
             }
         }
         if let Some((tile_id, control, value, handle_rect, opener, show_bookmark, bookmarked)) = preview_target {
             let generation = self.preview_generation(ctx.panel_mount);
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, group.axis, value, handle_rect, body, opener, generation);
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, opener, generation);
         }
     }
 

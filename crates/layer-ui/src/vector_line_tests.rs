@@ -4582,6 +4582,7 @@ fn pen_drawer_on_paint_layer_ends_with_new_vector_layer_and_numbers_from_vector_
         dismissal: DrawerDismissal::OutsideContact,
         tabs: None,
         compact: false,
+        quick_menu: None,
     });
     invoke(&mut s, CommandId::NewVectorLayer);
     assert!(s.state.customization.drawer.is_none(), "New vector layer from Pen drawer closes the tool drawer");

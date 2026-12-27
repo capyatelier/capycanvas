@@ -284,6 +284,7 @@ pub enum OwnerMsg {
         divider: Option<u32>,
     },
     ReleaseKeys,
+    PenButton { held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]> },
     ShowDrawings,
     Blur,
     SelectDrawingTab(String),

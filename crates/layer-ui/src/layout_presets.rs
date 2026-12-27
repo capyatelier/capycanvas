@@ -3,6 +3,30 @@
 use super::*;
 use crate::HeaderLayout;
 
+pub(crate) const PAINT_TOOLS_CONTROLS: &[ToolbarControl] = &[
+    ToolbarControl::Command { command: crate::CommandId::Pen },
+    ToolbarControl::Command { command: crate::CommandId::Pencil },
+    ToolbarControl::Command { command: crate::CommandId::Brush },
+    ToolbarControl::Command { command: crate::CommandId::Eraser },
+    ToolbarControl::Command { command: crate::CommandId::Airbrush },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Blend },
+    ToolbarControl::Command { command: crate::CommandId::Liquify },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Retouch },
+    ToolbarControl::Divider,
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::ManualSelection },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::AutomaticSelection },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Fill },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Gradient },
+    ToolbarControl::Divider,
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Operation },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Figure },
+    ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Ruler },
+    ToolbarControl::Command { command: crate::CommandId::Hand },
+    ToolbarControl::Command { command: crate::CommandId::Zoom },
+    ToolbarControl::Command { command: crate::CommandId::Eyedropper },
+    ToolbarControl::Color,
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspacePreset {
@@ -232,13 +256,7 @@ impl WorkspacePreset {
                 Command {command:C::Blend}, Command {command:C::Liquify}, ToolSlot {slot:S::PhotoFill}, Divider,
                 Command {command:C::Hand}, Command {command:C::Zoom}, Command {command:C::Eyedropper}, Color,
             ],
-            Self::Illustrator => &[
-                Command {command:C::Pen}, Command {command:C::Pencil}, Command {command:C::Brush}, Command {command:C::Eraser},
-                Command {command:C::Airbrush}, ToolSlot {slot:S::Blend}, Command {command:C::Liquify}, ToolSlot {slot:S::Retouch}, Divider,
-                ToolSlot {slot:S::ManualSelection}, ToolSlot {slot:S::AutomaticSelection}, ToolSlot {slot:S::Fill}, ToolSlot {slot:S::Gradient}, Divider,
-                ToolSlot {slot:S::Operation}, ToolSlot {slot:S::Figure}, ToolSlot {slot:S::Ruler},
-                Command {command:C::Hand}, Command {command:C::Zoom}, Command {command:C::Eyedropper}, Color,
-            ],
+            Self::Illustrator => PAINT_TOOLS_CONTROLS,
             Self::Painter => return,
         };
         let tiles=controls.iter().map(|&control| {

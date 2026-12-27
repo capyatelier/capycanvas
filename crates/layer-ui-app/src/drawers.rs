@@ -15,7 +15,7 @@ use layer_ui_kit::{
     CAPY_METRICS,
 };
 use crate::{
-    a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
+    a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, quick_menu_drawer_node_id},
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::HostState,
     panel_ctx::paint_mounted_panel,
@@ -25,8 +25,41 @@ use crate::{
     workspace::{DockTabMount, MountedDockSurface, WorkspacePart, compose_surface, paint_mounted_tabs},
 };
 
+pub(crate) fn quick_menu_focus_scope() -> ctk::FocusScopeId {
+    ctk::FocusScopeId::popover(quick_menu_drawer_node_id().0)
+}
+
+pub(crate) fn quick_menu_initial_focus(
+    entries: &[ctk::FocusEntry],
+    drawer: Option<&ContentDrawer>,
+) -> Option<accesskit::NodeId> {
+    let scope = quick_menu_focus_scope();
+    let is_tab = |node: accesskit::NodeId| {
+        drawer.and_then(|d| d.tabs.as_ref()).is_some_and(|tabs| {
+            tabs.panels
+                .iter()
+                .any(|&panel| crate::a11y::panel_tab_node_id(tabs.group, panel) == node)
+        })
+    };
+    entries
+        .iter()
+        .find(|e| e.scope == scope && !is_tab(e.node))
+        .map(|e| e.node)
+        .or_else(|| {
+            drawer.and_then(|d| d.tabs.as_ref()).and_then(|tabs| {
+                let id = crate::a11y::panel_tab_node_id(tabs.group, tabs.active);
+                entries.iter().any(|e| e.scope == scope && e.node == id).then_some(id)
+            })
+        })
+        .or_else(|| entries.iter().find(|e| e.scope == scope).map(|e| e.node))
+}
+
 pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDrawer> + Clone {
-    snap.customization.drawer.iter().chain(snap.customization.column_drawers.iter())
+    snap.customization
+        .quick_menu
+        .iter()
+        .chain(snap.customization.drawer.iter())
+        .chain(snap.customization.column_drawers.iter())
 }
 pub(crate) fn open_reveal_align(phone: bool) -> ctk::widget::RevealAlign {
     if phone { ctk::widget::RevealAlign::Center } else { ctk::widget::RevealAlign::Nearest }
@@ -78,12 +111,19 @@ pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDra
 }
 pub(crate) fn with_content_measure<R>(snap: &UiSnapshot, f: impl FnOnce(DrawerContentMeasure<'_>) -> R) -> R {
     let measure = |panel, width, metrics: &layer_ui_kit::CapyMetrics| crate::panels::measure_panel(snap, panel, width, metrics);
+    let theme = layer_ui_kit::CapyTheme::dark_default();
+    let tab_widths = |panel| {
+        let (label, _) = snap.layout.workspace.layout.panel_label_icon(panel, &snap.settings.localization);
+        layer_ui_kit::components::surface::dock_tab_widths(&theme, &label)
+    };
     f(DrawerContentMeasure {
         properties: Some(&snap.document.layer_properties),
         palette_cells: Some(snap.brush.color_library.active_palette().swatches.len() + 1),
         palette_history_expanded: false,
         drawer_picker: snap.brush_settings.as_deref().and_then(|v| v.drawer_picker.as_deref()),
         panel_measure: Some(&measure),
+        tab_widths: Some(&tab_widths),
+        customization: Some(&snap.customization),
     })
 }
 pub use layer_ui_kit::components::surface::resolve_drawer_placement;
@@ -181,7 +221,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     for drawer in closed {
         let id = DrawerId::from_anchor(drawer.anchor);
         let detached_brush = drawer.is_brush() && next.brush_settings.as_ref().is_some_and(|view| !view.anchored);
-        let motion = if switched || torn_away || detached_brush { None }
+        let motion = if switched || torn_away || detached_brush || id == DrawerId::QuickMenu { None }
             else if swiped == Some(id) { Some(DrawerMotion::Swipe) }
             else { ctk::PopupFade::exit(menu, reduced, state.drawer_transitions.get(&id).and_then(DrawerTransition::entrance)).map(DrawerMotion::Fade) };
         match motion {
@@ -293,6 +333,8 @@ impl MountedDockSurface {
         let theme = &drawer_theme;
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
+        let is_quick_menu = matches!(drawer.anchor, DrawerAnchor::QuickMenu { .. });
+        let interactive = !animating || is_quick_menu;
         let glass = GlassMode::ElevatedBlur;
         let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
@@ -305,30 +347,46 @@ impl MountedDockSurface {
         compose_surface(out, s, ComponentKey::Drawer(id), PropertyTarget::Drawer(id), f.zen_effect, |out, surface| {
             let (opacity, tx) = frame.fade.map_or((1.0, surface.tx), |(opacity, translation, scale)|
                 (opacity, out.alloc_transform(&s.allocator, PropertyTarget::DrawerFade(id), translation, scale)));
-            out.with_transform(tx, |out| out.with_opacity(opacity, |out| out.with_accessibility(!animating, |out| {
+            out.with_transform(tx, |out| out.with_opacity(opacity, |out| out.with_accessibility(interactive, |out| {
                 let clip = drawer_surface_clipped(
                     out, theme, geometry, glass, transition.is_some_and(DrawerTransition::follows_swipe), has_tab_bar, tx,
                 );
                 let tool = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
-                let column = column_group.filter(|_| !tool);
-                let drawer_parent = column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
-                let label = snapshot.brush_settings.as_deref()
-                    .filter(|v| drawer.is_picker() && v.page == layer_ui::LibraryPage::Library)
-                    .map_or("", |v| v.library.as_deref().map(|l| l.eyebrow.as_ref()).or_else(|| v.drawer_picker.as_deref().map(|p| p.title.as_ref())).unwrap_or(""));
-                let (body_hit, body_region) = surface.bind_body(out, rect, radii, Some(WorkspacePart::DrawerBody { id, transform_id: surface.tx }), PanelShellNode {
+                let column = column_group.filter(|_| !tool && !is_quick_menu);
+                let drawer_parent = if is_quick_menu {
+                    quick_menu_drawer_node_id()
+                } else {
+                    column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)))
+                };
+                let qm_title = drawer.quick_menu.as_ref().and_then(|qm| {
+                    snapshot
+                        .settings
+                        .settings
+                        .effective_quick_menus(loc)
+                        .iter()
+                        .find(|m| m.id == qm.menu)
+                        .map(|m| m.first_tab_name(loc))
+                });
+                let label = if let Some(title) = qm_title.as_deref() {
+                    title
+                } else {
+                    snapshot.brush_settings.as_deref()
+                        .filter(|v| drawer.is_picker() && v.page == layer_ui::LibraryPage::Library)
+                        .map_or("", |v| v.library.as_deref().map(|l| l.eyebrow.as_ref()).or_else(|| v.drawer_picker.as_deref().map(|p| p.title.as_ref())).unwrap_or(""))
+                };
+                let (_, body_region) = surface.bind_body(out, rect, radii, Some(WorkspacePart::DrawerBody { id, transform_id: surface.tx }), PanelShellNode {
                     parent: WORKSPACE_CONTAINER_NODE_ID, node: drawer_parent,
-                    author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label,
+                    author: if is_quick_menu { "quick-menu".into() } else { column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")) }, label,
                 }).expect("drawer body is registered");
                 let grip_hit = column_group.map(|group| surface.grip(group, active_panel));
-                out.with_hit_parent(Some(body_region), |out| out.with_clip_id(Some(clip), |out| out.with_interactive(!animating, |out| {
+                let mut paint_inner = |out: &mut CapyPaintCtx<'_>| {
                     if let Some(tabs) = &drawer.tabs {
                         let tab_group = tabs.group;
-                        let drag_pres = s.workspace.drag_presentation(snapshot);
+                        let drag_pres = (!is_quick_menu).then(|| s.workspace.drag_presentation(snapshot)).flatten();
                         let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
-                        let fallback_grip = grip_hit.unwrap_or(body_hit);
-                        let drag = column_group.map_or(body_hit, |group| surface.tab_strip_drag(group));
+                        let grip = column_group.zip(grip_hit).map(|(group, gh)| (surface.tab_strip_drag(group), gh));
                         paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                            group: tab_group, parent: drawer_parent, drag, grip: fallback_grip, grip_node: false, accessible: !f.zen_hidden,
+                            group: tab_group, parent: drawer_parent, grip, grip_node: false, accessible: !f.zen_hidden || is_quick_menu, quick_menu: is_quick_menu,
                         }, DockTabFrame {
                             colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                             rect: content, radii, glass, layout: &snapshot.layout.workspace.layout, localizer: loc,
@@ -366,6 +424,13 @@ impl MountedDockSurface {
                                     drawer_parent, snapshot, None, None, &mut self.panel_output);
                             });
                         });
+                    }
+                };
+                out.with_hit_parent(Some(body_region), |out| out.with_clip_id(Some(clip), |out| out.with_interactive(interactive, |out| {
+                    if is_quick_menu {
+                        out.with_focus_scope(quick_menu_focus_scope(), ctk::FocusScopeKind::Drawer, paint_inner);
+                    } else {
+                        paint_inner(out);
                     }
                 })));
             })));
@@ -1918,6 +1983,700 @@ mod tests {
         ph.click(menu_rect, &enrich);
         assert!(ph.session.state().customization.drawer.is_some(), "Phone: press while blend menu is open keeps sheet open");
         assert!(!ph.host.popup_open() && !ph.last_popup_fact, "Phone: blend menu dismissed and session notified");
+    }
+
+    #[test]
+    fn quick_menu_renders_all_tabs_preserves_top_left_supports_phone_pick_and_focus_return() {
+        use layer_ui::{Panel, QuickMenuAction, QuickMenuNewTab, QuickMenuTabKey, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID};
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+
+        for dark in [false, true] {
+            let vp = [1280.0, 800.0];
+            let mut session = make_session();
+            session.set_viewport(vp, [1280, 800]).unwrap();
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(true);
+            let mut seq = 1;
+            let mut snapshot = snap(&mut session, None, seq);
+            host.update_snapshot(snapshot.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(dark), 0);
+
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([560.0, 380.0]) },
+            }).unwrap();
+            seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), seq);
+            host.update_snapshot(snapshot.clone(), 10_000_000);
+            let built = host.build_scene(vp, 1.0, Some(dark), 20_000_000);
+
+            let qm_rect = host.latest_layout().drawers.iter()
+                .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                .map(|d| d.geometry.rect)
+                .expect("quick menu drawer mounted");
+            assert!(qm_rect.width > 150.0 && qm_rect.height > 150.0, "dark={dark}: starter tiles rect {qm_rect:?}");
+            let dismissal = built.scene.hit_regions.content_dismissal().expect("quick menu outside dismissal");
+            assert!(dismissal.consume_mouse && dismissal.consume_touch && !dismissal.consume_pen);
+
+            let tile_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)))
+                    && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::ToolbarTile { .. }))
+                .then_some(*r)
+            }).expect("starter quick menu tile");
+            let tile_center = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+            assert!(host.quick_menu_pick_at(tile_center).is_some(), "dark={dark}: pick hits enabled tile");
+            assert!(host.quick_menu_pick_at([qm_rect.x + 2.0, qm_rect.y + 2.0]).is_none(), "dark={dark}: tab strip gap picks nothing");
+
+            let brushes_tab = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.workspace(*hit), Some(WorkspacePart::QuickMenuTab { panel: Panel::Brushes, .. })).then_some(*r)
+            }).expect("Brushes quick menu tab");
+            let tab_click = [brushes_tab.x + brushes_tab.width * 0.5, brushes_tab.y + brushes_tab.height * 0.5];
+            let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, tab_click, vp, 30_000_000);
+            let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, tab_click, vp, 40_000_000);
+            for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
+            seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), seq);
+            host.update_snapshot(snapshot.clone(), 50_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(dark), 60_000_000);
+            let brushes_rect = host.latest_layout().drawers.iter()
+                .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                .map(|d| d.geometry.rect)
+                .expect("quick menu on Brushes tab");
+            assert!((brushes_rect.x - qm_rect.x).abs() < 1.0 && (brushes_rect.y - qm_rect.y).abs() < 1.0,
+                "dark={dark}: switching tabs keeps top-left corner ({qm_rect:?} vs {brushes_rect:?})");
+
+            for panel in [Panel::QuickMenuToolbar(layer_ui::STARTER_TOOLS_TOOLBAR_ID), Panel::Color, Panel::Palettes] {
+                session.dispatch(UiAction::QuickMenu {
+                    action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel, top_left: None },
+                }).unwrap();
+                seq += 1;
+                snapshot = snap(&mut session, Some(&snapshot), seq);
+                host.update_snapshot(snapshot.clone(), 70_000_000);
+                let _ = host.build_scene(vp, 1.0, Some(dark), 80_000_000);
+                assert!(host.latest_layout().drawers.iter().any(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. })), "dark={dark}: {panel:?} renders");
+            }
+
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::NewToolbar },
+            }).unwrap();
+            seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), seq);
+            host.update_snapshot(snapshot.clone(), 90_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(dark), 100_000_000);
+            let has_add_tools = host.latest_layout().hits.iter_entries().any(|(_, _, owner, hit)| {
+                matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(_)))
+                    && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::Customize { action: CustomizationAction::InsertTools { .. } }, .. })))
+            });
+            assert!(has_add_tools, "dark={dark}: empty quick menu toolbar shows Add Tools…");
+
+            session.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+            seq += 1;
+            snapshot = snap(&mut session, Some(&snapshot), seq);
+            host.update_snapshot(snapshot.clone(), 110_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(dark), 120_000_000);
+            assert!(host.latest_layout().drawers.iter().all(|d| !matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. })));
+        }
+
+        let phone_vp = [390.0, 844.0];
+        let mut phone = UiSession::blank_localized(StubRenderer, [390, 844], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+        let _ = phone.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = phone.finish_workspace_startup();
+        phone.set_host_attention(true);
+        phone.set_viewport(phone_vp, [390, 844]).unwrap();
+        phone.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }), origin: Some([195.0, 420.0]) },
+        }).unwrap();
+        let mut phone_host = WorkspaceHost::with_platform(Platform::Android);
+        phone_host.set_reduced_motion(true);
+        phone_host.update_snapshot(snap(&mut phone, None, 1), 0);
+        let built = phone_host.build_scene(phone_vp, 1.0, Some(true), 10_000_000);
+        let phone_qm = phone_host.latest_layout().drawers.iter()
+            .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+            .map(|d| d.geometry.rect)
+            .expect("phone quick menu drawer mounted");
+        assert!(phone_qm.x >= 0.0 && phone_qm.max_x() <= phone_vp[0] + 0.5 && phone_qm.y >= 0.0 && phone_qm.max_y() <= phone_vp[1] + 0.5,
+            "phone quick menu stays inside viewport: {phone_qm:?}");
+        let phone_dismissal = built.scene.hit_regions.content_dismissal().expect("phone quick menu dismissal");
+        assert!(phone_dismissal.consume_mouse && phone_dismissal.consume_touch && !phone_dismissal.consume_pen);
+    }
+
+    #[test]
+    fn quick_menu_tab_bar_has_no_grip_and_gives_all_five_tabs_full_width() {
+        use ctk_scene::{CursorIcon, DrawCmd, Rect};
+        use layer_ui::{QuickMenuAction, QuickMenuTabKey, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID};
+
+        let check_tabs = |host: &WorkspaceHost, built: &crate::BuiltScene, label: &str| {
+            let qm_rect = host.latest_layout().drawers.iter()
+                .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                .map(|d| d.geometry.rect)
+                .expect("quick menu drawer mounted");
+            let strip = Rect::new(qm_rect.x, qm_rect.y, qm_rect.width, layer_ui_kit::CAPY_METRICS.tab_bar_height);
+            let mut tabs: Vec<(usize, Rect)> = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                match host.latest_layout().parts.workspace(*hit) {
+                    Some(WorkspacePart::QuickMenuTab { index, .. }) => Some((index, *r)),
+                    _ => None,
+                }
+            }).collect();
+            tabs.sort_by_key(|(idx, _)| *idx);
+            assert_eq!(tabs.len(), 5, "{label}: all five starter tabs mounted");
+            let expected_w = layer_ui_kit::CAPY_METRICS.tab_bar_height;
+            for (idx, tab_r) in &tabs {
+                assert!(
+                    (tab_r.width - expected_w).abs() < 1.0,
+                    "{label}: tab {idx} keeps full width {expected_w} (got {tab_r:?} in {qm_rect:?})"
+                );
+                assert!(
+                    tab_r.x >= qm_rect.x - 0.5 && tab_r.max_x() <= qm_rect.max_x() + 0.5,
+                    "{label}: tab {idx} stays inside menu ({tab_r:?} vs {qm_rect:?})"
+                );
+            }
+            assert!(
+                (tabs[4].1.max_x() - qm_rect.max_x()).abs() < 1.0,
+                "{label}: fifth tab reaches menu edge without grip gap ({:?} vs {qm_rect:?})",
+                tabs[4].1
+            );
+            let grip_icons: Vec<Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| {
+                match cmd {
+                    DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic" => {
+                        let world = cmd.world_bounds(&built.scene.transforms);
+                        (!world.intersect(strip).is_empty()).then_some(world)
+                    }
+                    _ => None,
+                }
+            }).collect();
+            assert!(grip_icons.is_empty(), "{label}: no grip icon painted in quick menu tab strip: {grip_icons:?}");
+            let y = strip.y + strip.height * 0.5;
+            for (idx, tab_r) in &tabs {
+                for frac in [0.25_f32, 0.5, 0.85] {
+                    let pt = [tab_r.x + tab_r.width * frac, y];
+                    let hit = host.latest_layout().hits.hit_test_owned_scrolled(pt, &[])
+                        .expect("tab strip point hits tab");
+                    assert!(
+                        matches!(host.latest_layout().parts.workspace(*hit.2), Some(WorkspacePart::QuickMenuTab { index, .. }) if index == *idx),
+                        "{label}: point {pt:?} hits tab {idx}, got {:?}",
+                        host.latest_layout().parts.workspace(*hit.2)
+                    );
+                    assert_ne!(host.latest_layout().hits.cursor_at(pt, &[]), Some(CursorIcon::Grab), "{label}: no grab cursor over tab {idx} at {pt:?}");
+                }
+            }
+        };
+
+        for dark in [false, true] {
+            let vp = [1280.0, 800.0];
+            let mut session = make_session();
+            session.set_viewport(vp, [1280, 800]).unwrap();
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(true);
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([560.0, 340.0]) },
+            }).unwrap();
+            host.update_snapshot(snap(&mut session, None, 1), 0);
+            let built = host.build_scene(vp, 1.0, Some(dark), 10_000_000);
+            let qm_rect = host.latest_layout().drawers.iter()
+                .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                .unwrap().geometry.rect;
+            assert!((qm_rect.width - 180.0).abs() < 1.0, "starter default width is 180 px, got {qm_rect:?}");
+            check_tabs(&host, &built, if dark { "desktop-dark" } else { "desktop-light" });
+        }
+
+        let phone_vp = [390.0, 844.0];
+        let mut phone = UiSession::blank_localized(StubRenderer, [390, 844], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+        let _ = phone.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = phone.finish_workspace_startup();
+        phone.set_host_attention(true);
+        phone.set_viewport(phone_vp, [390, 844]).unwrap();
+        phone.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }), origin: Some([195.0, 420.0]) },
+        }).unwrap();
+        let mut phone_host = WorkspaceHost::with_platform(Platform::Android);
+        phone_host.set_reduced_motion(true);
+        phone_host.update_snapshot(snap(&mut phone, None, 1), 0);
+        let built = phone_host.build_scene(phone_vp, 1.0, Some(false), 10_000_000);
+        check_tabs(&phone_host, &built, "phone");
+    }
+
+    #[test]
+    fn quick_menu_panel_buttons_stay_open_and_localized_tab_titles_use_real_widths() {
+        use layer_ui::{ColorAction, Panel, QuickMenuAction, QuickMenuNewTab, QuickMenuTabKey, STARTER_QUICK_MENU_ID};
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+
+        let vp = [1280.0, 800.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::Panel { panel: Panel::Navigator } },
+        }).unwrap();
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::Panel { panel: Panel::Sizes } },
+        }).unwrap();
+
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let mut seq = 1;
+        let mut snapshot = snap(&mut session, None, seq);
+        let sync = |session: &mut UiSession<StubRenderer>, host: &mut WorkspaceHost, snapshot: &mut Arc<UiSnapshot>, seq: &mut u64, time: u64| {
+            *seq += 1;
+            *snapshot = snap(session, Some(snapshot), *seq);
+            host.update_snapshot(snapshot.clone(), time);
+            host.build_scene(vp, 1.0, Some(true), time)
+        };
+        host.update_snapshot(snapshot.clone(), 0);
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Color }), origin: Some([600.0, 400.0]) },
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 10_000_000);
+
+        let swap_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Color))
+                && matches!(
+                    host.latest_layout().parts.panel(*hit),
+                    Some((_, PanelPart::Action { action: UiAction::Color { action: ColorAction::Swap }, .. }
+                        | PanelPart::CircleAction { action: UiAction::Color { action: ColorAction::Swap }, .. }))
+                ))
+            .then_some(*r)
+        }).expect("Swap button in Color tab");
+        let swap_center = [swap_rect.x + swap_rect.width * 0.5, swap_rect.y + swap_rect.height * 0.5];
+        assert!(host.quick_menu_pick_at(swap_center).is_none(), "releasing held key over Swap in Color must not pick it");
+        session.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
+        assert!(session.state().customization.quick_menu.is_some(), "Swap in Color tab keeps quick menu open");
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Navigator, top_left: None },
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 20_000_000);
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZoomIn }).unwrap();
+        assert!(session.state().customization.quick_menu.is_some(), "Zoom button in Navigator tab keeps quick menu open");
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Sizes, top_left: None },
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 30_000_000);
+        let size_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Sizes))
+                && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::SetBrushSize { .. }, .. }))))
+            .then_some(*r)
+        }).expect("size preset button in Sizes tab");
+        let size_pick = host.quick_menu_pick_at([size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5]);
+        assert!(matches!(size_pick, Some(UiAction::SetBrushSize { .. })), "Sizes preset is pickable on hold release");
+        session.dispatch(size_pick.unwrap()).unwrap();
+        assert!(session.state().customization.quick_menu.is_none(), "picking a size in Sizes tab closes quick menu");
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Brushes }), origin: Some([600.0, 400.0]) },
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 40_000_000);
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+        assert!(session.state().customization.quick_menu.is_none(), "picking a brush in Brushes tab closes quick menu");
+
+        let theme = layer_ui_kit::CapyTheme::dark_default();
+        for language in [UiLanguage::Japanese, UiLanguage::German] {
+            let mut loc_session = UiSession::blank_localized(StubRenderer, [1280, 800], Platform::Gtk, Localizer::shared(language)).unwrap();
+            let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+            let _ = loc_session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = loc_session.finish_workspace_startup();
+            loc_session.set_host_attention(true);
+            loc_session.set_viewport(vp, [1280, 800]).unwrap();
+            loc_session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Color }), origin: Some([600.0, 400.0]) },
+            }).unwrap();
+            let loc_snap = snap(&mut loc_session, None, 1);
+            let mut loc_host = WorkspaceHost::new();
+            loc_host.set_reduced_motion(true);
+            loc_host.update_snapshot(loc_snap.clone(), 0);
+            let _ = loc_host.build_scene(vp, 1.0, Some(true), 10_000_000);
+            let drawer = loc_host.latest_layout().drawers.iter()
+                .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                .expect("localized quick menu drawer");
+            let tabs = loc_snap.customization.quick_menu.as_ref().unwrap().tabs.as_ref().unwrap();
+            let total_needed: f32 = tabs.panels.iter().zip(&drawer.placement.tab_presentations).map(|(&panel, pres)| {
+                let (label, _) = loc_snap.layout.workspace.layout.panel_label_icon(panel, &loc_snap.settings.localization);
+                let widths = layer_ui_kit::components::surface::dock_tab_widths(&theme, &label);
+                if pres.show_name { widths[0] } else { widths[1] }
+            }).sum();
+            assert!(
+                total_needed <= drawer.placement.bounds.width + 0.5,
+                "{language:?}: shown titles must fit the Color tab width (needed {total_needed} vs available {})",
+                drawer.placement.bounds.width
+            );
+            assert!(
+                drawer.placement.tab_presentations.iter().any(|p| p.show_name),
+                "{language:?}: Color tab width has room for at least the active tab title"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_menu_keyboard_focus_arrows_enter_and_escape() {
+        use crate::a11y::quick_menu_drawer_node_id;
+        use layer_ui::{Panel, QuickMenuAction, UiAction, UiInput};
+
+        let vp = [1280.0, 800.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut snapshot = snap(&mut session, None, seq);
+        host.update_snapshot(snapshot.clone(), 1_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000_000);
+        let _ = host.focus_canvas(3_000_000);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
+
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        seq += 1;
+        snapshot = snap(&mut session, Some(&snapshot), seq);
+        host.update_snapshot(snapshot.clone(), 4_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 5_000_000);
+
+        let tree = host.build_accessibility_tree();
+        let drawer_node = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == quick_menu_drawer_node_id())
+            .map(|(_, node)| node)
+            .expect("quick menu drawer node in a11y tree");
+        assert_eq!(drawer_node.label(), Some("Quick Menu"), "drawer group has menu title");
+
+        let focused_open = host.focused_a11y_node().expect("keyboard open focuses first item");
+        assert_ne!(focused_open, crate::a11y::DRAWING_CANVAS_NODE_ID);
+        assert!(!host.focus_visible(), "opening with key from canvas shows no focus ring yet");
+
+        let right_key = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RIGHT,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers::default(),
+        };
+        let right_out = host.key_press(&right_key, ctk::KeyPhase::Down(None), 6_000_000);
+        assert!(right_out.consumed, "arrow key is consumed by quick menu");
+        let focused_after_right = host.focused_a11y_node().expect("focus stays in quick menu");
+        assert_ne!(focused_after_right, focused_open, "Right arrow moves focus to next item");
+        assert!(host.focus_visible(), "arrow key reveals focus ring");
+
+        let enter_key = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RETURN,
+            utf8: "\r".into(),
+            modifiers: ctk::KeyModifiers::default(),
+        };
+        let enter_out = host.key_press(&enter_key, ctk::KeyPhase::Down(None), 7_000_000);
+        assert!(enter_out.consumed);
+        let mut activated_tile = false;
+        for action in enter_out.ui_actions() {
+            let inner = match action {
+                UiAction::Control { input } => input.inner_action().unwrap_or(action),
+                other => other,
+            };
+            if matches!(inner, UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), .. }) {
+                activated_tile = true;
+            }
+            session.dispatch(action.clone()).unwrap();
+        }
+        assert!(activated_tile, "Enter activates the focused quick menu tile");
+        assert!(session.state().customization.quick_menu.is_none(), "picking tile closes quick menu");
+        seq += 1;
+        snapshot = snap(&mut session, Some(&snapshot), seq);
+        host.update_snapshot(snapshot.clone(), 8_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 9_000_000);
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID), "closing returns focus to canvas");
+
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        seq += 1;
+        snapshot = snap(&mut session, Some(&snapshot), seq);
+        host.update_snapshot(snapshot.clone(), 10_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 11_000_000);
+        let esc_key = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers::default(),
+        };
+        let esc_out = host.key_press(&esc_key, ctk::KeyPhase::Down(None), 12_000_000);
+        assert!(esc_out.consumed);
+        assert!(esc_out.ui_actions().any(|a| matches!(a, UiAction::QuickMenu { action: QuickMenuAction::Close })));
+    }
+
+    #[test]
+    fn quick_menu_phone_child_tile_drawer() {
+        use layer_ui::{ContactPhase, Panel, Platform, PointerButton, QuickMenuAction, ToolbarControl, UiAction, UiInput};
+
+        let phone_vp = [390.0, 844.0];
+        let mut p_session = UiSession::blank_localized(
+            StubRenderer,
+            [390, 844],
+            Platform::Android,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let p_layout = WorkspacePreset::initial(Platform::Android, true).layout(Platform::Android);
+        let p_capture = WorkspaceCapture::from_template(&p_layout).unwrap();
+        let _ = p_session.adopt_workspace(PreparedWorkspace::new(p_capture).unwrap()).unwrap();
+        let _ = p_session.finish_workspace_startup();
+        p_session.set_host_attention(true);
+        p_session.set_viewport(phone_vp, [390, 844]).unwrap();
+        let mut p_host = WorkspaceHost::with_platform(Platform::Android);
+        p_session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: layer_ui::STARTER_QUICK_MENU_ID, tab: None, origin: Some([120.0, 320.0]) },
+        }).unwrap();
+        let color_tile = p_session
+            .state()
+            .workspace
+            .layout
+            .panel(Panel::QuickMenuToolbar(1))
+            .unwrap()
+            .tiles()
+            .iter()
+            .find(|t| t.control == ToolbarControl::Color)
+            .unwrap()
+            .id;
+        p_session.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: color_tile }).unwrap();
+        assert!(p_session.state().customization.drawer.is_some());
+        let p_snap = snap(&mut p_session, None, 1);
+        p_host.update_snapshot(p_snap.clone(), 1_000_000);
+        let p_built = p_host.build_scene(phone_vp, 1.0, Some(true), 2_000_000);
+        let (event, facts, viewport) = p_built.chrome.expect("phone quick menu + child drawer publishes chrome facts");
+        let child_bounds = facts.content_drawer.expect("phone reports open child tile drawer before phone sheet");
+        let qm_bounds = facts.quick_menu.expect("quick menu bounds");
+        let _ = p_session.input(UiInput::Chrome { event, facts: facts.clone(), viewport });
+        let probe = [
+            if child_bounds.x + child_bounds.width > qm_bounds.x + qm_bounds.width + 6.0 {
+                child_bounds.x + child_bounds.width - 4.0
+            } else {
+                child_bounds.x + child_bounds.width * 0.5
+            },
+            if child_bounds.y + child_bounds.height > qm_bounds.y + qm_bounds.height + 6.0 {
+                child_bounds.y + child_bounds.height - 4.0
+            } else {
+                child_bounds.y + child_bounds.height * 0.5
+            },
+        ];
+        assert!(child_bounds.contains(probe[0], probe[1]));
+        let touch_out = p_host.pointer_event(ContactPhase::Down, PointerButton::Primary, probe, phone_vp, 3_000_000);
+        for op in touch_out.ops {
+            if let crate::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) = op {
+                let _ = p_session.input(UiInput::Chrome { event, facts, viewport });
+            }
+        }
+        assert!(p_session.state().customization.drawer.is_some(), "touching child drawer on phone keeps it open");
+        assert!(p_session.state().customization.quick_menu.is_some(), "touching child drawer on phone keeps quick menu open");
+    }
+
+    #[test]
+    fn quick_menu_closes_without_fade_or_canvas_block_on_tile_click_and_held_key_release() {
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+        use layer_ui::{Panel, QuickMenuAction, QuickMenuHoldSource, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID, ToolbarControl, UiAction, UiInput};
+
+        let vp = [1280.0, 800.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut snapshot = snap(&mut session, None, seq);
+        let sync = |session: &mut UiSession<StubRenderer>, host: &mut WorkspaceHost, snapshot: &mut Arc<UiSnapshot>, seq: &mut u64, time: u64| {
+            *seq += 1;
+            *snapshot = snap(session, Some(snapshot), *seq);
+            host.update_snapshot(snapshot.clone(), time);
+            host.build_scene(vp, 1.0, Some(false), time)
+        };
+        host.update_snapshot(snapshot.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(false), 0);
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([600.0, 400.0]) },
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 10_000_000);
+        assert!(host.has_animating_drawers(), "opening keeps its fade motion");
+        let open_scene = host.build_scene(vp, 1.0, Some(false), 300_000_000);
+        assert!(!host.has_animating_drawers());
+        let qm_rect = host.latest_layout().drawers.iter()
+            .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+            .expect("open quick menu").geometry.rect;
+        let middle = [qm_rect.x + qm_rect.width * 0.5, qm_rect.y + qm_rect.height * 0.5];
+        assert!(open_scene.scene.hit_regions.opaque_at(middle));
+
+        let pick_tile = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)))
+                && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ToolbarTile { control: ToolbarControl::Command { .. } | ToolbarControl::Brush { .. }, .. }))))
+            .then_some(*r)
+        }).expect("tool or brush tile in starter quick menu");
+        let tile_center = [pick_tile.x + pick_tile.width * 0.5, pick_tile.y + pick_tile.height * 0.5];
+        for (phase, t) in [(ContactPhase::Down, 310_000_000), (ContactPhase::Up, 320_000_000)] {
+            let out = host.pointer_event(phase, PointerButton::Primary, tile_center, vp, t);
+            for a in out.into_ui_actions() {
+                let _ = session.dispatch(a);
+            }
+        }
+        assert!(session.state().customization.quick_menu.is_none(), "clicking a tile closes the menu");
+        let after_click = sync(&mut session, &mut host, &mut snapshot, &mut seq, 321_000_000);
+        assert!(host.latest_layout().drawers.iter().all(|d| !matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. })));
+        assert!(!host.has_animating_drawers(), "closing after click has no fade transition");
+        assert!(!after_click.scene.hit_regions.opaque_at(middle), "old middle is immediately unblocked after click");
+
+        let hold_start = 1_000_000_000;
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, hold_start);
+        assert!(host.has_animating_drawers(), "held key open keeps its fade motion");
+        let _ = host.build_scene(vp, 1.0, Some(false), hold_start + 300_000_000);
+        let qm_rect_2 = host.latest_layout().drawers.iter()
+            .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+            .expect("held open quick menu").geometry.rect;
+        let middle_2 = [qm_rect_2.x + qm_rect_2.width * 0.5, qm_rect_2.y + qm_rect_2.height * 0.5];
+        let tile_2 = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)))
+                && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ToolbarTile { control: ToolbarControl::Command { .. } | ToolbarControl::Brush { .. }, .. }))))
+            .then_some(*r)
+        }).expect("tile under held key");
+        let tile_2_center = [tile_2.x + tile_2.width * 0.5, tile_2.y + tile_2.height * 0.5];
+        let picked = host.quick_menu_pick_at(tile_2_center).expect("held release picks tile");
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::ReleaseHold {
+                source: QuickMenuHoldSource::Key { key: "y".into() },
+                pick: Some(Box::new(picked)),
+                moved: true,
+                held_long: true,
+            },
+        }).unwrap();
+        assert!(session.state().customization.quick_menu.is_none(), "held key release closes the menu");
+        let after_hold = sync(&mut session, &mut host, &mut snapshot, &mut seq, hold_start + 401_000_000);
+        assert!(host.latest_layout().drawers.iter().all(|d| !matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. })));
+        assert!(!host.has_animating_drawers(), "closing after held key release has no fade transition");
+        assert!(!after_hold.scene.hit_regions.opaque_at(middle_2), "old middle is immediately unblocked after held release");
+    }
+
+    #[test]
+    fn quick_menu_toolbar_tiles_stay_mounted_and_inside_body_across_fractional_scales() {
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+        use ctk_scene::Rect;
+        use layer_ui::{CommandId, Panel, QuickMenuAction, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID, ToolbarControl, UiAction};
+        use std::collections::HashSet;
+
+        let vp = [1280.0, 800.0];
+        let scales = [1.0_f32, 1.1, 1.25, 1.333, 1.5, 1.75, 2.0, 2.625];
+        let origins = [[311.3_f32, 217.7], [517.6, 303.4], [720.2, 220.8]];
+        let pool = [
+            ToolbarControl::Command { command: CommandId::Brush },
+            ToolbarControl::Command { command: CommandId::Eraser },
+            ToolbarControl::Command { command: CommandId::Lasso },
+            ToolbarControl::Command { command: CommandId::Move },
+            ToolbarControl::Command { command: CommandId::Undo },
+            ToolbarControl::Command { command: CommandId::Redo },
+            ToolbarControl::Command { command: CommandId::ZoomIn },
+            ToolbarControl::Command { command: CommandId::ZoomOut },
+            ToolbarControl::Command { command: CommandId::FitCanvas },
+            ToolbarControl::Command { command: CommandId::FlipHorizontal },
+            ToolbarControl::AlphaLock,
+            ToolbarControl::ClipToLayerBelow,
+            ToolbarControl::SwapColors,
+            ToolbarControl::PreviousTool,
+        ];
+        let panel = Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID);
+        let mut session = make_session();
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        let existing: Vec<u32> = session.state().workspace.layout.panel(panel).unwrap().tiles().iter().map(|t| t.id).collect();
+        for tile in existing {
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::RemoveTile { menu: STARTER_QUICK_MENU_ID, toolbar: STARTER_QUICK_MENU_TOOLBAR_ID, tile },
+            }).unwrap();
+        }
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let mut seq = 1u64;
+        let mut snapshot = snap(&mut session, None, seq);
+        host.update_snapshot(snapshot.clone(), 0);
+
+        for (i, control) in pool.into_iter().enumerate() {
+            let count = i + 1;
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::InsertControl {
+                    menu: STARTER_QUICK_MENU_ID,
+                    toolbar: STARTER_QUICK_MENU_TOOLBAR_ID,
+                    before: None,
+                    control,
+                },
+            }).unwrap();
+            let expected_ids: HashSet<u32> = session.state().workspace.layout.panel(panel).unwrap().tiles().iter().map(|t| t.id).collect();
+            assert_eq!(expected_ids.len(), count);
+            for origin in origins {
+                session.dispatch(UiAction::QuickMenu {
+                    action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some(origin) },
+                }).unwrap();
+                seq += 1;
+                snapshot = snap(&mut session, Some(&snapshot), seq);
+                host.update_snapshot(snapshot.clone(), seq * 1_000_000);
+                for scale in scales {
+                    let _ = host.build_scene(vp, scale, Some(false), seq * 1_000_000);
+                    let layout = host.latest_layout();
+                    let qm = layout.drawers.iter()
+                        .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
+                        .expect("quick menu drawer");
+                    let tab_h = layer_ui::TAB_BAR_HEIGHT;
+                    let body = Rect::new(
+                        qm.geometry.rect.x,
+                        qm.geometry.rect.y + tab_h,
+                        qm.geometry.rect.width,
+                        (qm.geometry.rect.height - tab_h).max(0.0),
+                    );
+                    let mut seen = HashSet::new();
+                    for (r, _, owner, hit) in layout.hits.iter_entries() {
+                        if *owner == ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), panel)
+                            && let Some((_, PanelPart::ToolbarTile { tile_id, .. })) = layout.parts.panel(*hit)
+                        {
+                            assert!(seen.insert(tile_id), "scale={scale} count={count} origin={origin:?}: duplicate tile {tile_id}");
+                            assert!(
+                                r.x >= body.x - 0.01
+                                    && r.y >= body.y - 0.01
+                                    && r.max_x() <= body.max_x() + 0.01
+                                    && r.max_y() <= body.max_y() + 0.01,
+                                "scale={scale} count={count} origin={origin:?}: tile {tile_id} rect {r:?} outside body {body:?}"
+                            );
+                        }
+                    }
+                    assert_eq!(seen, expected_ids, "scale={scale} count={count} origin={origin:?}: every tile mounted once");
+                }
+            }
+        }
     }
 
 }

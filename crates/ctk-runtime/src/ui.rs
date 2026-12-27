@@ -82,6 +82,13 @@ pub enum AppInput {
         input_ns: u64,
         now_ns: u64,
     },
+    PenButton {
+        button: content_input::PressButton,
+        pos: [f32; 2],
+        canceled: bool,
+        input_ns: u64,
+        now_ns: u64,
+    },
     Scroll {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         pos: [f32; 2],
@@ -987,6 +994,10 @@ impl<App: CtkApp> UiLoop<App> {
                 self.handle_back_gesture(phase, input_ns, now);
                 return;
             }
+            UiMsg::PenButton { button, position_logical: pos, canceled, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::PenButton { button, pos, canceled, input_ns, now_ns: now }, input_ns)
+            }
             UiMsg::Ime { ime, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
@@ -1855,6 +1866,7 @@ pub(crate) mod tests {
                     self.tooltip_id = pos.map(|_| 90);
                     ("hover", InputOutcome::default())
                 },
+                AppInput::PenButton { .. } => ("pen_button", InputOutcome::default()),
                 AppInput::Scroll { delta, .. } => {
                     self.scroll_offset = (self.scroll_offset + delta[1]).clamp(0.0, 80.0);
                     (

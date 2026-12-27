@@ -533,6 +533,7 @@ pub(crate) fn session_with<R: CanvasRenderer>(renderer: R, platform: Platform) -
     )
     .unwrap();
     session.mutate_session(|m| *m.workspace = WorkspaceState::default()).unwrap();
+    session.project_quick_menu_panels();
     session = launched(session);
     session.refresh_panel_copy(false);
     session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();

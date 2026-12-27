@@ -326,6 +326,8 @@ pub struct PanelConfig {
     pub content: PanelContent,
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "crate::lenient::or_default")]
     pub zen: bool,
+    #[serde(skip)]
+    pub icon_override: Option<&'static str>,
 }
 impl Panel {
     pub fn localized_label(self, localization: &Localizer) -> std::sync::Arc<str> {
@@ -349,12 +351,15 @@ impl Panel {
             Self::Proof => localization.text(MessageId::WORKSPACE_PANEL_PROOF),
             Self::Histogram => localization.text(MessageId::NATIVE_COLOR_HISTOGRAM),
             Self::Waveform => localization.text(MessageId::RESOURCES_WAVEFORM),
-            Self::CustomToolbar(_) => localization.text(MessageId::WORKSPACE_PANEL_CUSTOM_TOOLBAR),
+            Self::CustomToolbar(_) | Self::QuickMenuToolbar(_) => localization.text(MessageId::WORKSPACE_PANEL_CUSTOM_TOOLBAR),
         }
     }
 }
 impl PanelConfig {
     pub fn icon(&self) -> &'static str {
+        if let Some(icon) = self.icon_override {
+            return icon;
+        }
         self.tiles()
             .first()
             .map(|t| t.control.icon())
@@ -396,6 +401,7 @@ impl PanelConfig {
                 hide_tab: false,
                 zen: false,
                 tile_style: TileStyle::Small,
+                icon_override: None,
                 content: if id == Panel::Toolbar {
                     PanelContent::Toolbar {
                         name: None,
@@ -563,6 +569,7 @@ pub enum ContextTarget {
     ColorWheel,
     WorkspaceRow { row: u32 },
     Preference { id: crate::PreferenceId },
+    QuickMenuTab { menu: u32, panel: Panel },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -762,7 +769,9 @@ impl WorkspaceState {
         session_menu: impl Fn(ContextTarget) -> Option<Result<ContextMenu, String>>,
     ) -> Result<ContextMenu, String> {
         let MenuScope { header_editing, managed_workspace, settings, platform, localization, phone_preset, phone_adoption_serial } = scope;
-        let mut menu = match session_menu(target) {
+        let mut menu = match session_menu(target)
+            .or_else(|| settings.quick_menu_context_menu(&self.layout, target, localization))
+        {
             Some(menu) => menu,
             None => match target {
                 ContextTarget::ZenMode => self.layout.header.capy_context_menu(self.zen_mode, localization),
@@ -782,6 +791,7 @@ impl WorkspaceState {
         if let Some(workspace) = managed_workspace {
             menu.bind_managed_workspace(target, &self.layout, workspace, localization);
         }
+        settings.append_add_to_quick_menu(&self.layout, target, platform, localization, &mut menu);
         Ok(menu.with_shortcuts_localized(settings, platform, localization))
     }
 }
@@ -789,7 +799,8 @@ pub(crate) fn menu_keeps_open(action: &UiAction) -> bool {
     matches!(action.unscoped(), UiAction::Bubble { action: BubbleAction::Option { .. } | BubbleAction::ToggleSliders { .. } | BubbleAction::ToggleRingSetting { .. } }
         | UiAction::WorkspaceManager { command: crate::WorkspaceCommand::ShowInSwitcher { .. } }
         | UiAction::Phone { action: crate::PhoneAction::SwapSides | crate::PhoneAction::MenuOpen { .. } }
-        | UiAction::Customize { action: CustomizationAction::SetTileStyle { .. } })
+        | UiAction::Customize { action: CustomizationAction::SetTileStyle { .. } }
+        | UiAction::QuickMenu { action: QuickMenuAction::SetToolbarStyle { .. } })
 }
 impl ContextMenuItem {
     pub fn keep_open(&self) -> bool {
@@ -883,7 +894,7 @@ impl ContextMenu {
                 .map(|p| p[0]),
             _ => None,
         };
-        if let Some(panel) = panel.filter(|p| p.kind() == PanelKind::Tiles) {
+        if let Some(panel) = panel.filter(|p| p.kind() == PanelKind::Tiles && !matches!(p, Panel::QuickMenuToolbar(_))) {
             self.sections.push(vec![ContextMenuItem::command(
                 localization.text(MessageId::WORKSPACE_ACTION_SAVE_TO_TOOLBAR_LIBRARY).to_string(),
                 UiAction::WorkspaceManager {
@@ -940,7 +951,7 @@ impl DockLayout {
         let entry = ContextMenuItem::edit;
         let (title, sections) = match target {
             ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel
-                | ContextTarget::WorkspaceRow { .. } | ContextTarget::Preference { .. } => {
+                | ContextTarget::WorkspaceRow { .. } | ContextTarget::Preference { .. } | ContextTarget::QuickMenuTab { .. } => {
                 return Err("Tool variations require session state".into());
             }
             ContextTarget::Header { id } => {
@@ -1817,6 +1828,9 @@ impl Serialize for CustomizationError {
     }
 }
 impl CustomizationError {
+    pub(crate) fn message(id: MessageId, localization: &Localizer) -> Self {
+        Self::new(CustomizationErrorSource::Message(id), localization)
+    }
     fn new(source: CustomizationErrorSource, localization: &Localizer) -> Self {
         let text = source.message(localization);
         Self { source, text }
@@ -2400,6 +2414,8 @@ pub struct CustomizationState {
     pub expanded: Option<Panel>,
     pub drawer: Option<ContentDrawer>,
     pub column_drawers: Vec<ContentDrawer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_menu: Option<ContentDrawer>,
     #[serde(skip)]
     pub(crate) drawer_tiles: Vec<DrawerTileMeasurement>,
     #[serde(skip)]
@@ -2450,7 +2466,10 @@ impl CustomizationState {
         }
     }
     pub fn has_drawer(&self) -> bool {
-        self.expanded.is_some() || self.drawer.is_some() || !self.column_drawers.is_empty()
+        self.expanded.is_some()
+            || self.drawer.is_some()
+            || !self.column_drawers.is_empty()
+            || self.quick_menu.is_some()
     }
     pub fn is_open(&self) -> bool {
         self.has_drawer() || self.blocks_shortcuts()
@@ -3327,7 +3346,7 @@ mod tests {
 
     #[test]
     fn toolbar_admission_preserves_numeric_size_reason_and_cold_diagnostic() {
-        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
+        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, icon_override: None, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
         let expected = crate::NumericError::Range { label: MessageId::TOOL_SETTING_SIZE.into(), min: 0.5, max: 10_000.0 };
         assert_eq!(panel.validate_admission(), Err(crate::WorkspaceValidationError::Numeric(expected.clone())));
         assert_eq!(panel.validate().unwrap_err(), expected.code());

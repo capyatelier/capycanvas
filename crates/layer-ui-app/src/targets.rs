@@ -155,6 +155,17 @@ impl ScenePartTables {
             Part::Workspace(W::CollapsedColumnBody { column, .. }) => (C::Column { column }, true),
             Part::Workspace(W::CollapsedColumnGrip { column, .. }) => (C::Column { column }, false),
             Part::Workspace(W::PanelTab { panel, .. }) => (C::Panel { panel }, true),
+            Part::Workspace(W::QuickMenuTab { menu, panel, .. }) => (C::QuickMenuTab { menu, panel }, true),
+            Part::Workspace(W::DrawerBody { id: crate::hit::DrawerId::QuickMenu, .. }) => {
+                let qm = snap.customization.quick_menu.as_ref()?;
+                let panel = qm.columns.first().and_then(|c| c.first()).copied()?;
+                let menu = qm.quick_menu.as_ref()?.menu;
+                if matches!(panel, Panel::QuickMenuToolbar(_)) {
+                    (C::Ribbon { panel }, true)
+                } else {
+                    (C::QuickMenuTab { menu, panel }, true)
+                }
+            }
             Part::Workspace(W::CollapsedColumnIcon { panel, .. }) => (C::Panel { panel }, true),
             Part::Workspace(W::GroupGrip { group, .. } | W::TabStripDrag { group }) => (C::Group { group }, true),
             Part::Panel(_, P::TileGrip { group, .. }) => (C::Group { group: *group }, true),

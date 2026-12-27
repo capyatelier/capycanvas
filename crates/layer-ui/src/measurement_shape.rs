@@ -66,7 +66,7 @@ fn body(out:&mut Vec<u8>,state:&UiState,panel:Panel) {
         Panel::Navigator=>write(out,&state.tabs.first().map(|tab|(tab.width,tab.height))),
         Panel::Histogram=>write(out,&scope(&state.histogram)),Panel::Waveform=>write(out,&scope(&state.waveform)),
         Panel::Proof=>write(out,&(&state.soft_proof,state.preview_sdr,state.display_colors().has_hdr_picker())),
-        Panel::Toolbar|Panel::Commands|Panel::Sizes|Panel::Stats|Panel::CustomToolbar(_)=>{},
+        Panel::Toolbar|Panel::Commands|Panel::Sizes|Panel::Stats|Panel::CustomToolbar(_)|Panel::QuickMenuToolbar(_)=>{},
     }
 }
 fn panel_identity(state:&UiState,panel:&PanelConfig)->PanelMeasurementIdentity {
@@ -81,7 +81,21 @@ fn panel_identity(state:&UiState,panel:&PanelConfig)->PanelMeasurementIdentity {
     PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable:!matches!(panel.id,Panel::Stats|Panel::Proof),height_for_width}
 }
 pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
-    state.workspace.layout.panels.iter().map(|panel|panel_identity(state,panel)).collect()
+    let mut list: Vec<_> = state.workspace.layout.panels.iter().map(|panel| panel_identity(state, panel)).collect();
+    if let Some(drawer) = &state.customization.quick_menu {
+        let panels = drawer.tabs.as_ref().map_or_else(
+            || drawer.columns.iter().flatten().copied().collect::<Vec<_>>(),
+            |tabs| tabs.panels.clone(),
+        );
+        for panel in panels {
+            if !list.iter().any(|existing| existing.panel == panel)
+                && let Ok(config) = state.workspace.layout.panel(panel)
+            {
+                list.push(panel_identity(state, config));
+            }
+        }
+    }
+    list
 }
 pub(crate) fn panel_identity_matches(state:&UiState,panel:&PanelConfig,prev:&PanelMeasurementIdentity)->bool {
     panel_identity(state,panel)==*prev
@@ -101,7 +115,7 @@ pub(crate) fn panel_affected_by(panel: Panel, regions: u32) -> bool {
         }
         Panel::Histogram | Panel::Waveform => regions & (regions::DOCUMENT | regions::HISTOGRAM) != 0,
         Panel::Adjustments | Panel::FilterTypes => regions & (regions::COMMANDS | regions::DOCUMENT) != 0,
-        Panel::Toolbar | Panel::Commands | Panel::Sizes | Panel::Stats | Panel::CustomToolbar(_) => false,
+        Panel::Toolbar | Panel::Commands | Panel::Sizes | Panel::Stats | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) => false,
     }
 }
 

@@ -42,6 +42,7 @@ impl WorkspaceState {
 /// Strip viewport facts without changing the user's portable logical layout.
 pub fn durable_layout(layout: &DockLayout) -> DockLayout {
     let mut layout = layout.clone();
+    layout.quick_menu_panels = std::sync::Arc::from([]);
     layout.measurements.clear();
     layout.layout_grid = 0.;
     layout.column_scroll.clear();

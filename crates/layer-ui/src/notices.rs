@@ -66,6 +66,7 @@ enum NoticeCopy {
     PsdImportedClean { name: String },
     PsdFirstSaved { location: String },
     BarHidden { bar: HiddenBar, path: BarRestorePath },
+    QuickMenuRemoved { message: MessageId, name: String },
 }
 
 #[derive(Clone)]
@@ -119,6 +120,11 @@ impl NoticeCopy {
                 args.set("type", localization.text(brush_type.label()).to_string());
                 args.set("dropped", dropped.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", "));
                 return localization.format(MessageId::BRUSH_SETTINGS_TYPE_DROPPED, &args);
+            }
+            Self::QuickMenuRemoved { message, name } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                return localization.format(*message, &args);
             }
             Self::PsdImportedClean { name } => {
                 let mut args = FluentArgs::new();
@@ -206,6 +212,7 @@ pub(super) enum NoticeRun {
     PaintLayerUnder,
     UndoBrushWindow(u64),
     UndoWorkspace { workspace: Option<String>, generation: Option<u64> },
+    UndoQuickMenu(u64),
     ExportPsd(String),
 }
 
@@ -597,6 +604,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(copy);
     }
 
+    pub(super) fn notify_quick_menu_removed(&mut self, message: MessageId, name: String, undo_id: u64) {
+        let copy = NoticeCopy::QuickMenuRemoved { message, name };
+        let text = copy.text(self.localization(), &self.tools);
+        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::UndoQuickMenu(undo_id), None);
+        self.raise_notice(text, vec![undo]);
+        self.notices.copy = Some(copy);
+        self.notices.window = true;
+    }
+
+    pub(super) fn retire_quick_menu_notice(&mut self) {
+        let stale = self.notices.actions.iter().any(|(_, run)| matches!(run, NoticeRun::UndoQuickMenu(_)));
+        if stale {
+            self.notices.actions.retain(|(_, run)| !matches!(run, NoticeRun::UndoQuickMenu(_)));
+            for notice in [self.state.notice.as_mut(), self.notices.held.as_mut()].into_iter().flatten() {
+                notice.actions.retain(|action| action.id != NoticeActionId::Undo);
+            }
+            self.notices.changed = true;
+        }
+    }
+
     pub(super) fn retire_workspace_notice(&mut self) {
         let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
         let current_generation = self.workspace_history.generation();
@@ -764,6 +791,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
                 }
+            }
+            NoticeRun::UndoQuickMenu(undo_id) => {
+                self.undo_quick_menu_removal(undo_id).map_err(GateError::Failed)
             }
             NoticeRun::ExportPsd(suggested_name) => self.request_psd_export(suggested_name).map(|()| self.changed(regions::DOCUMENT | regions::HOST, false)).map_err(GateError::Failed),
         };

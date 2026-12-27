@@ -88,6 +88,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn dispatch_spring(&mut self, key: String, action: UiAction, repeat: bool) -> Result<UiChange, String> {
+        if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin } } = action {
+            if repeat {
+                return Ok(UiChange::default());
+            }
+            return self.quick_menu_press_hold_key(key, menu, origin);
+        }
         if repeat
             && let UiAction::Invoke { command: cmd @ (CommandId::Undo | CommandId::Redo) } = action
             && self.local_transform_history(cmd == CommandId::Redo) == Some(super::transform_steps::LocalStepHistory::Disabled)

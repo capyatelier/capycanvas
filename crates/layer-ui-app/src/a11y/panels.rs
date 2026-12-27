@@ -35,12 +35,24 @@ pub(crate) fn action_dock_surface(owner: ComponentKey, ctx: &mut CapyEventCtx<'_
             }
             _ => return None,
         };
-        let (idx, panel) = panels.iter().copied().enumerate().find(|(_, panel)| panel_tab_node_id(group, *panel) == req.target_node)?;
-        if live.layout.workspace.layout.panel_group(panel) != Some(group) { return None; }
+        let idx_panel = panels.iter().copied().enumerate().find(|(_, panel)| panel_tab_node_id(group, *panel) == req.target_node)?;
+        let (idx, panel) = idx_panel;
+        if owner != ComponentKey::Drawer(crate::hit::DrawerId::QuickMenu)
+            && live.layout.workspace.layout.panel_group(panel) != Some(group)
+        {
+            return None;
+        }
         (group, idx, panel)
     };
+    let select = if owner == ComponentKey::Drawer(crate::hit::DrawerId::QuickMenu) {
+        UiAction::QuickMenu {
+            action: layer_ui::QuickMenuAction::SelectTab { menu: group, panel, top_left: None },
+        }
+    } else {
+        UiAction::SelectPanelTab { group, panel }
+    };
     let mut update = match req.action {
-        Action::Click => action_update(UiAction::SelectPanelTab { group, panel }),
+        Action::Click => action_update(select),
         Action::ScrollIntoView => Update::consumed(),
         _ => return None,
     };

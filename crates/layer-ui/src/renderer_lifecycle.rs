@@ -398,6 +398,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             show_clipped: previous.state.screen.show_clipped,
             ..Default::default()
         };
+        self.quick_menu.last_tabs = previous.quick_menu.last_tabs.clone();
         self.state.customization = Default::default();
         self.state.document_file.epoch = previous.state.document_file.epoch.checked_add(1)
             .ok_or("Document activation generation exhausted")?;

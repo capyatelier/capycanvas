@@ -343,7 +343,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         owner: O,
-        hits: (impl FnMut(usize) -> T, T, T),
+        hits: (impl FnMut(usize) -> T, Option<(T, T)>),
     ) -> DockTabAllocation {
         self.paint_with_icons(ctx, theme, owner, hits, |ctx, icon, rect, tint, _| {
             ctx.declare(rect).icon(icon, tint, Some(rect.width)).finish();
@@ -353,15 +353,19 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
 
 impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
     pub fn paint_with_icons<T: PartialEq + Hash, O: Clone + PartialEq + Hash, Th: TabBarCatalog<Class = C>>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, owner: O, hits: (impl FnMut(usize) -> T, T, T),
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, owner: O, hits: (impl FnMut(usize) -> T, Option<(T, T)>),
         paint_icon: impl Fn(&mut PaintCtx<'_, T, O>, I, Rect, Color, Interaction),
     ) -> DockTabAllocation {
-        let (mut make_tab_hit, drag_hit, grip_hit) = hits;
+        let (mut make_tab_hit, grip_hits) = hits;
+        let has_grip = grip_hits.is_some();
         let base = theme.tab_bar_measure_style(self.class, ctx.tone);
-        let grip_slot_w = self.grip_size[0].clamp(0.0, self.rect.width.max(0.0));
-        let grip_height = self.grip_size[1].clamp(0.0, self.rect.height.max(0.0));
-        let grip = Rect::new(self.rect.max_x() - grip_slot_w,
-            self.rect.y + (self.rect.height - grip_height) * 0.5, grip_slot_w, grip_height);
+        let grip_slot_w = if has_grip { self.grip_size[0].clamp(0.0, self.rect.width.max(0.0)) } else { 0.0 };
+        let grip_height = if has_grip { self.grip_size[1].clamp(0.0, self.rect.height.max(0.0)) } else { 0.0 };
+        let grip = if has_grip {
+            Rect::new(self.rect.max_x() - grip_slot_w, self.rect.y + (self.rect.height - grip_height) * 0.5, grip_slot_w, grip_height)
+        } else {
+            Rect::ZERO
+        };
         let tabs_clip_r = Rect::new(
             self.rect.x,
             self.rect.y,
@@ -490,7 +494,9 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                         let tab_fill = ctx.transition_fill(if hover_glass.is_some() { Color::TRANSPARENT } else { style.tab_fill }, style.transition);
                         let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
                         let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
+                        let flush_right = entry.idx + 1 == self.items.len() && entry.draw_r.max_x() >= self.rect.max_x() - 0.5;
                         let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
+                        let r_tr = if flush_right { self.radii.0[1].min(entry.draw_r.width * 0.5) } else { r_top };
                         let bl = f32::from(item.hover_bottom[0]).max(0.0);
                         let br = f32::from(item.hover_bottom[1]).max(0.0);
                         if let Some(hover) = hover_glass {
@@ -498,7 +504,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                             let progress = ctx.transition_control_value("glass hover", f32::from(u8::from(hovered)), style.transition);
                             if progress > 0.0 {
                                 ctx.with_opacity(progress, |ctx| {
-                                    let face = (entry.draw_r, Radii::new(r_tl, r_top, br, bl));
+                                    let face = (entry.draw_r, Radii::new(r_tl, r_tr, br, bl));
                                     for (rect, radii) in std::iter::once(face).chain(hover_feet(entry.draw_r, item.hover_bottom)) {
                                         ctx.declare(rect)
                                             .radii(radii)
@@ -512,7 +518,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                         }
                         if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
                             ctx.declare(entry.draw_r)
-                                .radii(Radii::new(r_tl, r_top, br, bl))
+                                .radii(Radii::new(r_tl, r_tr, br, bl))
                                 .shape(ShapeKind::Squircle)
                                 .fill(tab_fill)
                                 .focus_ring(style.focus_ring)
@@ -561,20 +567,24 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                 }
             });
 
-            self.grip_icon.paint(ctx, grip, self.grip_color.unwrap_or(base.grip_dot_color), false);
+            if has_grip {
+                self.grip_icon.paint(ctx, grip, self.grip_color.unwrap_or(base.grip_dot_color), false);
+            }
         });
 
-        let grip_x = x.min(self.rect.max_x() - grip_slot_w);
-        let drag_region = Rect::new(
-            grip_x,
-            self.rect.y,
-            (self.rect.max_x() - grip_x).max(grip_slot_w),
-            self.rect.height,
-        );
-        ctx.with_hit_owner(owner, |ctx| {
-            ctx.hit_cursor(drag_region, grip_cursor, drag_hit);
-            ctx.hit_cursor(grip, grip_cursor, grip_hit);
-        });
+        if let Some((drag_hit, grip_hit)) = grip_hits {
+            let grip_x = x.min(self.rect.max_x() - grip_slot_w);
+            let drag_region = Rect::new(
+                grip_x,
+                self.rect.y,
+                (self.rect.max_x() - grip_x).max(grip_slot_w),
+                self.rect.height,
+            );
+            ctx.with_hit_owner(owner, |ctx| {
+                ctx.hit_cursor(drag_region, grip_cursor, drag_hit);
+                ctx.hit_cursor(grip, grip_cursor, grip_hit);
+            });
+        }
         DockTabAllocation { clip: tabs_clip_r, tabs: tab_rects, grip, scroll_max, scroll_offset }
     }
 }
@@ -761,7 +771,7 @@ mod tests {
             items: &items,
             focus_nodes: &[],
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.tabs.len(), 3);
@@ -856,7 +866,7 @@ mod tests {
                 grip_color: None, glass_mode, dragging: false,
                 scroll_offset, items: &items, focus_nodes: &[],
             }
-            .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
+            .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
             builder
         };
         let glass = |builder: &SubtreeBuilder<u32, u32>| -> Vec<_> {
@@ -913,7 +923,7 @@ mod tests {
             top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: None, glass_mode: GlassMode::CanvasBlur, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
-        }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98, 99));
+        }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98, 99))));
         let xf = ctk_scene::TransformTree::new();
         let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
             let ctk_scene::DrawCmd::TextRun(run) = cmd else { return false };
@@ -973,7 +983,7 @@ mod tests {
             items: &items,
             focus_nodes: &[],
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.visible_tab(0).unwrap().width, 110.0);
@@ -1053,7 +1063,7 @@ mod tests {
                 items: &items,
                 focus_nodes: &[],
             }
-            .paint(&mut ctx, &theme, 7u32, (|i| i as u32, 98u32, 99u32));
+            .paint(&mut ctx, &theme, 7u32, (|i| i as u32, Some((98u32, 99u32))));
             ctx.stamp_owner(99u32);
         }
         assert_eq!(builder.mismatched_interaction_hit(&7u32), None);
