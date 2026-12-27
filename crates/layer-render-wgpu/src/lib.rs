@@ -6132,7 +6132,7 @@ impl WgpuRasterizer {
 
         self.drain_image_decodes(&mut encoder)?;
         let mut publications = [PixelRect::EMPTY; 3];
-        let animated = animates(packet.scene);
+        let animated = animates(packet.scene) && self.artwork_frame.as_ref().is_none_or(|old| !old.same_evaluation(packet));
         // Newly populated display pages change visible pixels too, even when
         // the document itself did not change (for example after navigation).
         if !dirty.is_empty() || animated || display_rebuilt || !unchanged || self.objects_outstanding()

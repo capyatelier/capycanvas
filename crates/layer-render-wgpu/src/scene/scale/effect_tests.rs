@@ -1756,6 +1756,30 @@ fn a_playing_filter_reuses_the_window_textures_of_the_filters_below_it() {
 }
 
 #[test]
+fn a_drawing_comes_to_rest_while_its_filter_stands_still() {
+    let extent = [700, 500];
+    for id in ["vhs", "ripple"] {
+        let mut doc = document_at(extent);
+        paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new((rgba8_source(extent, |x, y| [(x / 8) as u8, (y / 5) as u8, 90, 255])).into()));
+        let current = effect(&mut doc, id); insert_occurrence(&mut doc, current, 0);
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::pace(&mut r);
+        let mut frame = packet(doc.scene(), extent);
+        let mut submit = |r: &mut WgpuRasterizer, step: usize| {
+            frame.time_seconds = step as f32 / 30.;
+            frame.composite_all = step == 0;
+            crate::test_support::submit_ready(r, frame).unwrap();
+        };
+        for step in 0..4 { submit(&mut r, step); }
+        let rests = (0..64).any(|_| {
+            submit(&mut r, 3);
+            !r.outstanding_terms().iter().any(|(_, state)| *state == crate::frame_demand::Outstanding::Runnable)
+        });
+        assert!(rests, "{id} stands still, but the drawing keeps asking for frames: {:?}", r.outstanding_terms());
+    }
+}
+
+#[test]
 fn an_opened_drawing_shows_while_a_filter_plays_in_a_view_of_its_corner() {
     let extent = [1536, 768];
     let mut doc = document_at(extent);
