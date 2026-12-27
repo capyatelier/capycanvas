@@ -1,0 +1,47 @@
+The weights in weights/, the packed weights in the app and the layers in model.py
+are based on MobileSAM (https://github.com/ChaoningZhang/MobileSAM), released
+under the Apache License, Version 2.0. It builds on Segment Anything
+(https://github.com/facebookresearch/segment-anything), Apache License 2.0,
+Copyright (c) Meta Platforms, Inc. and affiliates, and TinyViT
+(https://github.com/microsoft/Cream/tree/main/TinyViT), MIT License,
+Copyright (c) Microsoft Corporation.
+
+Capy Canvas changed this model:
+- weights/start.safetensors holds the original values at half precision.
+- weights/selection.safetensors was trained further on the pictures listed in
+  sources/, with added inputs for painted areas, two added connections from the
+  picture encoder to the answer, and a decoder reduced from 2048 to 512 hidden
+  values.
+- The app ships those weights rounded to 4 and 8 bits.
+
+The full license text is in LICENSE-APACHE at the top of this repository.
+
+TinyViT's notice:
+
+TinyViT Model Architecture
+Copyright (c) 2022 Microsoft
+Adapted from LeViT and Swin Transformer
+  LeViT: (https://github.com/facebookresearch/levit)
+  Swin: (https://github.com/microsoft/swin-transformer)
+
+MIT License
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE

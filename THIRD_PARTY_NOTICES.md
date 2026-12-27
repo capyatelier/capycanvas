@@ -581,6 +581,53 @@ derived file's copyright header.
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## MobileSAM selection network — Apache-2.0 and MIT
+
+`assets/models/selection.bin`, the network behind Paint selection's Snap to
+edges, and the scripts in `tools/selection-model/` are based on
+[MobileSAM](https://github.com/ChaoningZhang/MobileSAM), released under the
+Apache License, Version 2.0, whose text is in [LICENSE-APACHE](LICENSE-APACHE).
+MobileSAM builds on [Segment Anything](https://github.com/facebookresearch/segment-anything),
+Apache License 2.0, Copyright (c) Meta Platforms, Inc. and affiliates, and on
+[TinyViT](https://github.com/microsoft/Cream/tree/main/TinyViT), MIT License,
+Copyright (c) Microsoft Corporation.
+
+Capy Canvas added inputs for painted areas and two connections from the picture
+encoder to the answer, made the decoder smaller, trained the network further and
+rounded its weights to 4 and 8 bits. The pictures and models used for training are
+listed with their licenses in `tools/selection-model/sources/NOTICES.md`; none of
+them ship with the app.
+
+```text
+TinyViT Model Architecture
+Copyright (c) 2022 Microsoft
+Adapted from LeViT and Swin Transformer
+  LeViT: (https://github.com/facebookresearch/levit)
+  Swin: (https://github.com/microsoft/swin-transformer)
+
+MIT License
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
+```
+
 ## Dependencies and binary releases
 
 The generated Gradle wrapper is provided by Gradle under Apache-2.0. Android SDK,

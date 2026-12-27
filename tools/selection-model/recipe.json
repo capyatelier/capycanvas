@@ -1,0 +1,23 @@
+{
+  "pictures": "pictures",
+  "start": "weights/start.safetensors",
+  "result": "weights/trained.safetensors",
+  "size": 768,
+  "batch": 12,
+  "workers": 3,
+  "rate": 0.0001,
+  "encoder_rate": 0.3,
+  "strokes": 6,
+  "mix": {
+    "composed": 0.10,
+    "photos": 0.35,
+    "paintings": 0.3,
+    "pieces": 0.25
+  },
+  "seed": 1,
+  "report_every": 100,
+  "hidden": 512,
+  "bits": 4,
+  "steps": 30000,
+  "rest": 0.2
+}

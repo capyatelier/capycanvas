@@ -1,0 +1,8 @@
+pictures/
+venv/
+__pycache__/
+*.json
+!recipe.json
+weights/*
+!weights/start.safetensors
+!weights/selection.safetensors
