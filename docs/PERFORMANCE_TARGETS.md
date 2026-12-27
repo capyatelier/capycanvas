@@ -219,6 +219,11 @@ measured on low and mid tiers:
   Gouache 54.5 → 71.8 gain. Second tips take Painting Knife 100.2 → 56.7, Pastel
   Stipple 92.4 → 57.7 and Paper Towel 76.9 → 59.9 below the rate, and Acrylic Fan
   105.8 → 66.3 stays above it.
+- Stamps farther apart in four brushes (2026-12-27, before → after on `f10139da0e`,
+  measured with the sharper squashed tips; TB336FU standing in for the TCL, 512 px
+  at Fit, updates/s, some repeats with late input): Painting Knife 52.6 → 70.3 and
+  Paper Towel 58.5 → 60.2 reach the rate; Granulating Wash 55.2 → 57.0 and Flaky
+  Spray 57.3 → 59.1 still miss it. GPU time per update falls by 4 to 26%.
 - Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
   TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
   G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the

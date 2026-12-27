@@ -952,7 +952,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             wet_mix: BrushWetMix { pull: 0.7, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
-        }, SecondBrushJoin::Multiply, 1., 1.8, dry_hairs(FRAYED_FLAT_TIP_ASSET, 2., 0.05, BrushGrain { edge_softness: 0.15, ..pressed_picture(THRUMPTON_STROKE_TEXTURE, 0.55) }, &[
+        }, SecondBrushJoin::Multiply, 1., 1.7, dry_hairs(FRAYED_FLAT_TIP_ASSET, 2., 0.1, BrushGrain { edge_softness: 0.15, ..pressed_picture(THRUMPTON_STROKE_TEXTURE, 0.55) }, &[
             within(fill(0.15, 1.3), 0., 0.7),
         ]))),
         P::Sumi => in_own_frame(|| BrushSnapshot {
@@ -1655,11 +1655,11 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             tip: image(PAPER_TOWEL_TIP_ASSET),
             diameter: 180.,
             opacity: 0.66,
-            spacing: 0.033,
+            spacing: 0.04,
             mappings: Arc::from([
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.5, output_bias: 0.5, curve: BrushCurve { samples: [0., 0.186667, 0.373333, 0.56, 0.64, 0.72, 0.8, 0.866667, 0.933333, 1., 1., 1., 1., 1., 1., 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.67, output_scale: 0.4, output_bias: 1., curve: BrushCurve::LINEAR, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Opacity, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.44, output_bias: 0., curve: BrushCurve { samples: [0., 0.025, 0.05, 0.075, 0.094697, 0.114394, 0.134091, 0.153788, 0.173485, 0.193182, 0.225, 0.256818, 0.288636, 0.525758, 0.762879, 1.] }, rule: None },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Opacity, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.484, output_bias: 0., curve: BrushCurve { samples: [0., 0.025, 0.05, 0.075, 0.094697, 0.114394, 0.134091, 0.153788, 0.173485, 0.193182, 0.225, 0.256818, 0.288636, 0.525758, 0.762879, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.169, output_bias: 0.966, curve: BrushCurve { samples: [1., 1., 1., 1., 0.824458, 0.648915, 0.473373, 0.382643, 0.291913, 0.201183, 0.18146, 0.161736, 0.142012, 0.094675, 0.047337, 0.] }, rule: None },
             ]),
             path: BrushPath { jitter_across: 0.052, ..Default::default() },
@@ -1683,7 +1683,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..textured_eraser()
         }, SecondBrushJoin::LinearHeight, 1., 1.05, BrushSnapshot {
             tip: image(CRUMBLED_DISC_TIP_ASSET),
-            spacing: 0.2476,
+            spacing: 0.42,
             shape: tumbling(),
             rendering: strongest_stamp(),
             grain: tooth("handmade_paper", GrainBlendMode::Multiply, 1., 0.2).map(|grain| BrushGrain { scale: 1.8, ..grain }),
@@ -1895,14 +1895,14 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(core, SecondBrushJoin::Normal, 1., 1.9, BrushSnapshot {
+            paired(core, SecondBrushJoin::Normal, 1., 1.85, BrushSnapshot {
                 hardness: 0.,
                 flow: 0.9,
-                spacing: 0.36,
+                spacing: 0.54,
                 path: BrushPath { fade_steps: 1, ..Default::default() },
                 grain: grit(Height, 1.3),
                 mappings: Arc::from([
-                    leaning(BrushTarget::Diameter, 1.3), from_stamp_to_stamp(1., 2., between(BrushTarget::Flow, 0.23, 0.3693)), between(BrushTarget::Flow, 0.381, 1.),
+                    leaning(BrushTarget::Diameter, 1.3), from_stamp_to_stamp(1., 2., between(BrushTarget::Flow, 0.23, 0.52)), between(BrushTarget::Flow, 0.45, 1.),
                 ]),
                 ..full_flow()
             })
@@ -2064,7 +2064,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 tip: image(BULLET_FELT_NATURAL_TIP_ASSET),
                 diameter: 90.,
                 opacity: 0.65,
-                spacing: 0.09,
+                spacing: 0.22,
                 shape: BrushShape { flip_x_probability: 0.5, ..tumbling() },
                 rendering: BrushRendering { wet_edge: 0.3, ..strongest_stamp() },
                 grain: Some(BrushGrain {
