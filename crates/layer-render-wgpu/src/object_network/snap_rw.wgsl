@@ -874,7 +874,7 @@ fn edge_init_state(
         cert = bitcast<f32>(in0[(gy * w) + gx]);
     }
     let ev = cert + bitcast<f32>(out0[a_base + 2u]);
-    let start = select(select(0.0, 1.0, is_inside), select(0.0, 1.0, ev > 0.0), is_near);
+    let start = select(0.0, 1.0, select(is_inside, ev > 0.0, is_near));
     out0[a_base] = bitcast<u32>(start);
     out0[a_base + 1u] = bitcast<u32>(start);
     out0[a_base + 2u] = bitcast<u32>(ev);
