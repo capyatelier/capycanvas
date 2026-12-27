@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 271] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 278] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1166,6 +1166,13 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 271] = [
     (layer_core::tip_masks::SMOKE_CURL_02_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPRAY_MIST),
     (layer_core::tip_masks::SMOKE_CURL_03_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPRAY_MIST),
     (layer_core::tip_masks::CHARCOAL_SIDE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
+    (layer_core::tip_masks::WORN_NIB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_PAINT_FELT),
+    (layer_core::tip_masks::LONG_SLAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
+    (layer_core::tip_masks::RAGGED_DAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SMALL_DAB),
+    (layer_core::tip_masks::SOFT_SLAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
+    (layer_core::tip_masks::SPLAYED_TUFTS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_DRY_BRISTLES),
+    (layer_core::tip_masks::SLAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
+    (layer_core::tip_masks::VINE_STICK_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

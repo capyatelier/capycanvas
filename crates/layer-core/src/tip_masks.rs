@@ -295,6 +295,13 @@ image_tips! {
     SMOKE_CURL_02_TIP_ASSET = "smoke-curl-02";
     SMOKE_CURL_03_TIP_ASSET = "smoke-curl-03";
     CHARCOAL_SIDE_TIP_ASSET = "charcoal-side";
+    WORN_NIB_TIP_ASSET = "worn-nib";
+    LONG_SLAB_TIP_ASSET = "long-slab";
+    RAGGED_DAB_TIP_ASSET = "ragged-dab";
+    SOFT_SLAB_TIP_ASSET = "soft-slab";
+    SPLAYED_TUFTS_TIP_ASSET = "splayed-tufts";
+    SLAB_TIP_ASSET = "slab";
+    VINE_STICK_TIP_ASSET = "vine-stick";
 }
 
 macro_rules! stroke_textures {
@@ -347,6 +354,14 @@ stroke_textures! {
     CHARCOAL_DRAG_STROKE_TEXTURE = "charcoal-drag";
     CHARCOAL_TOOTH_STROKE_TEXTURE = "charcoal-tooth";
     PIGMENT_POOLS_STROKE_TEXTURE = "pigment-pools";
+    INK_FILM_STROKE_TEXTURE = "ink-film";
+    INK_POOLS_STROKE_TEXTURE = "ink-pools";
+    VINE_TOOTH_STROKE_TEXTURE = "vine-tooth";
+    SPLIT_HAIRS_STROKE_TEXTURE = "split-hairs";
+    WORN_DOTS_STROKE_TEXTURE = "worn-dots";
+    SCUFFS_STROKE_TEXTURE = "scuffs";
+    DRY_TUFTS_STROKE_TEXTURE = "dry-tufts";
+    VEIL_TOOTH_STROKE_TEXTURE = "veil-tooth";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

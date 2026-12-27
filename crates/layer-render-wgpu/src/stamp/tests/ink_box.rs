@@ -77,7 +77,7 @@ fn stock_stroke(brush: &layer_core::BrushSnapshot, tool: StrokeTool, target: Sou
     let points: Vec<_> = (0..=48).map(|i| {
         let t = i as f32 / 48.0;
         StrokePoint {
-            position: Point { x: -30.0 + 520.0 * t, y: 160.0 + 175.0 * (t * 7.0).sin() },
+            position: Point { x: 8.0 + 482.0 * t, y: 160.0 + 175.0 * (t * 7.0).sin() },
             pressure: 0.25 + 0.7 * (t * 5.0).sin().abs(),
             tilt: [0.6 * (t * 9.0).cos(), 0.6 * (t * 9.0).sin()],
             twist: t * 6.0,

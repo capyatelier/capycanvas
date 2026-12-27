@@ -238,6 +238,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::BlottyInkFlooded, MessageId::BRUSH_PRESET_BLOTTY_INK_FLOODED, ToolGroup::Ink),
     (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
+    (DefaultBrushPreset::DryScript, MessageId::BRUSH_PRESET_DRY_SCRIPT, ToolGroup::Ink),
     (DefaultBrushPreset::FadingWash, MessageId::BRUSH_PRESET_FADING_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::InkSplash, MessageId::BRUSH_PRESET_INK_SPLASH, ToolGroup::Ink),
     (DefaultBrushPreset::Fude, MessageId::BRUSH_PRESET_FUDE, ToolGroup::Ink),
@@ -248,6 +249,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::Chisel, MessageId::BRUSH_PRESET_CHISEL, ToolGroup::Marker),
     (DefaultBrushPreset::BulletTip, MessageId::BRUSH_PRESET_BULLET_TIP, ToolGroup::Marker),
     (DefaultBrushPreset::BrushNib, MessageId::BRUSH_PRESET_BRUSH_NIB, ToolGroup::Marker),
+    (DefaultBrushPreset::WaterMarker, MessageId::BRUSH_PRESET_WATER_MARKER, ToolGroup::Marker),
     (DefaultBrushPreset::PaintMarker, MessageId::BRUSH_PRESET_PAINT_MARKER, ToolGroup::Marker),
     (DefaultBrushPreset::DryChiselMarker, MessageId::BRUSH_PRESET_DRY_CHISEL_MARKER, ToolGroup::Marker),
     (DefaultBrushPreset::PermanentFineMarker, MessageId::BRUSH_PRESET_PERMANENT_FINE_MARKER, ToolGroup::Marker),
@@ -255,6 +257,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::Charcoal, MessageId::BRUSH_PRESET_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::DeepCharcoal, MessageId::BRUSH_PRESET_DEEP_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::LightCharcoal, MessageId::BRUSH_PRESET_LIGHT_CHARCOAL, ToolGroup::Charcoal),
+    (DefaultBrushPreset::CharcoalVeil, MessageId::BRUSH_PRESET_CHARCOAL_VEIL, ToolGroup::Charcoal),
     (DefaultBrushPreset::Smoky, MessageId::BRUSH_PRESET_SMOKY, ToolGroup::Charcoal),
     (DefaultBrushPreset::CrumblingCharcoal, MessageId::BRUSH_PRESET_CRUMBLING_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::BroadCharcoal, MessageId::BRUSH_PRESET_BROAD_CHARCOAL, ToolGroup::Charcoal),
@@ -342,6 +345,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::SoftLayeredGouache, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE, ToolGroup::Paint),
     (DefaultBrushPreset::PorousGouache, MessageId::BRUSH_PRESET_POROUS_GOUACHE, ToolGroup::Paint),
     (DefaultBrushPreset::DoubleLoadedAcrylicFlat, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT, ToolGroup::Paint),
+    (DefaultBrushPreset::DryFlat, MessageId::BRUSH_PRESET_DRY_FLAT, ToolGroup::Paint),
     (DefaultBrushPreset::ScatteredGouache, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE, ToolGroup::Paint),
     (DefaultBrushPreset::AcrylicFan, MessageId::BRUSH_PRESET_ACRYLIC_FAN, ToolGroup::Paint),
     (DefaultBrushPreset::Rake, MessageId::BRUSH_PRESET_RAKE, ToolGroup::Paint),
@@ -387,6 +391,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::MistyGrain, MessageId::BRUSH_PRESET_MISTY_GRAIN, ToolGroup::Airbrush),
     (DefaultBrushPreset::FineDaggerAirbrush, MessageId::BRUSH_PRESET_FINE_DAGGER_AIRBRUSH, ToolGroup::Airbrush),
     (DefaultBrushPreset::Halftone, MessageId::BRUSH_PRESET_HALFTONE, ToolGroup::Texture),
+    (DefaultBrushPreset::WornHalftone, MessageId::BRUSH_PRESET_WORN_HALFTONE, ToolGroup::Texture),
     (DefaultBrushPreset::Crosshatch, MessageId::BRUSH_PRESET_CROSSHATCH, ToolGroup::Texture),
     (DefaultBrushPreset::PaintRoller, MessageId::BRUSH_PRESET_PAINT_ROLLER, ToolGroup::Texture),
     (DefaultBrushPreset::Worstead, MessageId::BRUSH_PRESET_WORSTEAD, ToolGroup::Texture),
@@ -565,7 +570,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             SeaSponge => p!(&["spacing", "size_jitter"], &["scatter_across", "grain_depth", "rotation_jitter"]),
             MistyGrain => p!(&["grain_depth"], &["timed_emission", "opacity", "grain_scale", T, "spacing"]),
             FineDaggerAirbrush => p!(&["hardness"], &["opacity", T]),
-            Halftone | BlackboardChalk | PavementChalk | BroadCharcoal => p!(&["grain_fill_gaps", "grain_scale"], &["opacity"]),
+            Halftone | BlackboardChalk | PavementChalk | BroadCharcoal | WornHalftone | CharcoalVeil => p!(&["grain_fill_gaps", "grain_scale"], &["opacity"]),
             Crosshatch => p!(&["grain_fill_gaps"], &["opacity"]),
             ParallelLines => p!(&["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
             CrumblingCharcoal | PaintRoller | Worstead => p!(&["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
@@ -576,7 +581,8 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Inkpen => p!(&["second_spacing", "second_strength"], &["opacity", T]),
             Leafield => p!(&["spacing", "size_jitter"], &["opacity"]),
             Rake => p!(&["grain_fill_gaps", "second_strength"], &["opacity", T]),
-            PorousGouache => p!(&["grain_fill_gaps", "second_strength"], &["opacity"]),
+            PorousGouache | WaterMarker | DryScript => p!(&["grain_fill_gaps", "second_strength"], &["opacity"]),
+            DryFlat => p!(&["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
             GranulatingWash => p!(&["grain_fill_gaps", "second_strength"], &["wet_edge", "opacity"]),
             DraggedCharcoal => p!(&["grain_fill_gaps", "second_strength"], &["grain_texture_width", "opacity"]),
             CurlingSmoke => p!(&["spacing", "size_jitter"], &["rotation_jitter", "opacity"]),
@@ -674,7 +680,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 55] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 60] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::BlockEraser,
@@ -716,6 +722,11 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 55] = [
     DefaultBrushPreset::GranulatingWash,
     DefaultBrushPreset::DraggedCharcoal,
     DefaultBrushPreset::CurlingSmoke,
+    DefaultBrushPreset::WaterMarker,
+    DefaultBrushPreset::DryScript,
+    DefaultBrushPreset::WornHalftone,
+    DefaultBrushPreset::DryFlat,
+    DefaultBrushPreset::CharcoalVeil,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::PaintMarkerChisel,
@@ -2739,7 +2750,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 177);
+        assert_eq!(PRESETS.len(), 182);
         assert_eq!(ToolGroup::ALL.len(), 17);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2873,6 +2884,7 @@ mod tests {
                 DefaultBrushPreset::BlottyInkFlooded,
                 DefaultBrushPreset::InkWash,
                 DefaultBrushPreset::FlyingWhite,
+                DefaultBrushPreset::DryScript,
                 DefaultBrushPreset::FadingWash,
                 DefaultBrushPreset::InkSplash,
                 DefaultBrushPreset::Fude,
@@ -2889,6 +2901,7 @@ mod tests {
                 DefaultBrushPreset::Charcoal,
                 DefaultBrushPreset::DeepCharcoal,
                 DefaultBrushPreset::LightCharcoal,
+                DefaultBrushPreset::CharcoalVeil,
                 DefaultBrushPreset::Smoky,
                 DefaultBrushPreset::CrumblingCharcoal,
                 DefaultBrushPreset::BroadCharcoal,
@@ -2919,6 +2932,7 @@ mod tests {
                 DefaultBrushPreset::Chisel,
                 DefaultBrushPreset::BulletTip,
                 DefaultBrushPreset::BrushNib,
+                DefaultBrushPreset::WaterMarker,
                 DefaultBrushPreset::PaintMarker,
                 DefaultBrushPreset::DryChiselMarker,
                 DefaultBrushPreset::PermanentFineMarker,
@@ -2935,6 +2949,7 @@ mod tests {
                 DefaultBrushPreset::SoftLayeredGouache,
                 DefaultBrushPreset::PorousGouache,
                 DefaultBrushPreset::DoubleLoadedAcrylicFlat,
+                DefaultBrushPreset::DryFlat,
                 DefaultBrushPreset::ScatteredGouache,
                 DefaultBrushPreset::AcrylicFan,
                 DefaultBrushPreset::Rake,
@@ -2964,6 +2979,7 @@ mod tests {
             ]),
             (ToolGroup::Texture, &[
                 DefaultBrushPreset::Halftone,
+                DefaultBrushPreset::WornHalftone,
                 DefaultBrushPreset::Crosshatch,
                 DefaultBrushPreset::PaintRoller,
                 DefaultBrushPreset::Worstead,
