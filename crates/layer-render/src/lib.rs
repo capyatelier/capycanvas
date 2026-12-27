@@ -2288,13 +2288,34 @@ pub struct EdgeStripRequest {
     pub source: RegionSource,
     pub strip: EdgeStrip,
 }
+/// Pixels with any coverage in `open` get a new coverage; everywhere else the
+/// result equals `opening`. All coverage is in document pixels.
+#[derive(Clone, Debug)]
+pub struct RefineEdgeRequest {
+    pub request_id: u64,
+    pub source: RegionSource,
+    pub opening: std::sync::Arc<layer_core::Selection>,
+    pub open: std::sync::Arc<layer_core::Selection>,
+    pub colors: bool,
+}
+/// `colors` holds the subject's own straight color, opaque where the request
+/// was open and transparent elsewhere. A result that isn't `finished` is
+/// followed by a finer one under the same `request_id`; the first can lack the
+/// colors a request asked for.
+#[derive(Clone, Debug)]
+pub struct RefineEdgeResult {
+    pub request_id: u64,
+    pub pixels: std::sync::Arc<layer_core::SelectionPixels>,
+    pub colors: Option<layer_core::raster::RasterRevision>,
+    pub finished: bool,
+}
 #[derive(Clone,Debug)]
-pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>),EdgeStrip(EdgeStripRequest)}
+pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>),EdgeStrip(EdgeStripRequest),RefineEdge(Box<RefineEdgeRequest>)}
 impl From<RegionRequest> for RegionTask {fn from(request:RegionRequest)->Self {Self::Mask(request)}}
 #[derive(Clone,Debug)]
-pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision},EdgeStrip {request_id:u64,colors:Vec<[f32;4]>}}
+pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision},EdgeStrip {request_id:u64,colors:Vec<[f32;4]>},RefineEdge(RefineEdgeResult)}
 impl RegionOutput {
-    pub fn request_id(&self)->u64 {match self {Self::Mask(result)=>result.request_id,Self::FlatAreas {request_id,..}|Self::EdgeStrip {request_id,..}=>*request_id}}
+    pub fn request_id(&self)->u64 {match self {Self::Mask(result)=>result.request_id,Self::FlatAreas {request_id,..}|Self::EdgeStrip {request_id,..}=>*request_id,Self::RefineEdge(result)=>result.request_id}}
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -35,7 +35,7 @@ fn frame(r: &mut WgpuRasterizer, scene: SceneView<'_>, extent: [u32; 2], dabs: &
     .unwrap();
 }
 /// Words of `extent` pixels' coverage `value`, `count` pixels per word.
-pub(super) fn packed(extent: [u32; 2], count: u32, value: impl Fn(u32, u32) -> u32) -> Vec<u32> {
+pub(crate) fn packed(extent: [u32; 2], count: u32, value: impl Fn(u32, u32) -> u32) -> Vec<u32> {
     let mut words = Vec::new();
     for y in 0..extent[1] {
         for w in 0..extent[0].div_ceil(count) {

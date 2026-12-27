@@ -22,7 +22,7 @@ fn receive_source(r:&mut WgpuRasterizer,source:RegionSource,close_gaps:bool)->Ra
     let RegionOutput::FlatAreas {request_id,raster}=crate::test_support::wait_until("flat areas readback timed out",||r.take_region().ok_or(())).unwrap() else {panic!("expected flat areas raster")};
     assert_eq!(request_id,83);raster
 }
-fn pixels(raster:&RasterRevision,extent:[u32;2])->Vec<[u8;4]> {
+pub(crate) fn pixels(raster:&RasterRevision,extent:[u32;2])->Vec<[u8;4]> {
     let mut pixels=vec![[0;4];(extent[0]*extent[1])as usize];
     for (key,tile) in &raster.wait_data().unwrap().tiles {
         assert_eq!(key.plane,RasterPlane::Color);

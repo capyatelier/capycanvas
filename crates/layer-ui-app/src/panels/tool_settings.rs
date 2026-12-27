@@ -3612,6 +3612,7 @@ mod tests {
                     | layer_render::RegionTask::FlatAreas(r) => r.request_id,
                     layer_render::RegionTask::Snap(r) => r.request_id,
                     layer_render::RegionTask::EdgeStrip(r) => r.request_id,
+                    layer_render::RegionTask::RefineEdge(r) => r.request_id,
                 };
                 let pixels = std::sync::Arc::new(
                     layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff804020]).unwrap(),

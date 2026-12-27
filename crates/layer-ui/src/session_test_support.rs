@@ -60,6 +60,7 @@ pub(crate) struct Recorder {
     pub(crate) flat_requests: Vec<layer_render::RegionRequest>,
     pub(crate) snap_requests: Vec<layer_render::SnapSelectionRequest>,
     pub(crate) strip_requests: Vec<layer_render::EdgeStripRequest>,
+    pub(crate) refine_edge_requests: Vec<layer_render::RefineEdgeRequest>,
     pub(crate) snap_unavailable: bool,
     pub(crate) object_weights_loaded: Option<bool>,
     pub(crate) object_weights_load_fails: bool,
@@ -298,6 +299,7 @@ impl CanvasRenderer for Recorder {
             layer_render::RegionTask::FlatAreas(request)=>self.flat_requests.push(request),
             layer_render::RegionTask::Snap(request) => self.snap_requests.push(*request),
             layer_render::RegionTask::EdgeStrip(request) => self.strip_requests.push(request),
+            layer_render::RegionTask::RefineEdge(request) => self.refine_edge_requests.push(*request),
         }
         Ok(true)
     }

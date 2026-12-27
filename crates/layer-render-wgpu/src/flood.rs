@@ -67,7 +67,7 @@ pub(super) struct Chunks {
     queued: std::collections::VecDeque<(Piece, f64)>,
 }
 impl Chunks {
-    fn op(&mut self, encode: impl FnOnce(&mut Piece) -> f64) {
+    pub fn op(&mut self, encode: impl FnOnce(&mut Piece) -> f64) {
         let mut op=Piece::default();
         let cost=encode(&mut op);
         if self.queued.back().is_none_or(|(_,spent)|*spent>0. && spent+cost>lines::CHUNK_NANOSECONDS) {
@@ -78,6 +78,12 @@ impl Chunks {
     }
     pub fn next(&mut self, encoder: &mut crate::submission::CommandEncoder, pieces: u32) {
         for encode in self.queued.drain(..(pieces as usize).min(self.queued.len())).flat_map(|(piece,_)|piece.0) {encode(encoder);}
+    }
+    pub fn next_within(&mut self, encoder: &mut crate::submission::CommandEncoder, pieces: u32, limit: f64) -> f64 {
+        let (mut taken,mut planned)=(1,self.queued.front().map_or(0.,|(_,spent)|*spent));
+        while taken<pieces && let Some((_,spent))=self.queued.get(taken as usize) && planned+spent<=limit {planned+=spent;taken+=1;}
+        self.next(encoder,taken);
+        planned
     }
     pub fn is_empty(&self) -> bool {self.queued.is_empty()}
     #[cfg(test)]

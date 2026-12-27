@@ -946,6 +946,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 request.request_id = self.region_tools.generation;
                 (request.request_id, None)
             }
+            RegionTask::RefineEdge(request) => {
+                request.request_id = self.region_tools.generation;
+                (request.request_id, None)
+            }
         };
         let doc = self.engine.document();
         self.region_tools.target = Some(Target {
@@ -1025,6 +1029,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.answer_edge_ask(ask, &colors);
                         return self.poll_region_tool();
                     }
+                    RegionOutput::RefineEdge(_)=>return Err("Unexpected region result".into()),
                     RegionOutput::Mask(result)=>result,
                 };
                 if self.region_tools.gesture.is_none() && let Some(next)=result.next && let Some(mut request)=target.repeats {

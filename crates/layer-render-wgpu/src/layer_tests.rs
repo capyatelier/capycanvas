@@ -16,7 +16,7 @@ mod selection_painting;
 #[path = "submission_tests.rs"]
 mod submissions;
 #[path = "paint_transform_tests.rs"]
-mod transforms;
+pub(crate) mod transforms;
 #[path = "transform_latency_tests.rs"]
 mod transform_latency;
 #[path = "transform_oracle_tests.rs"]

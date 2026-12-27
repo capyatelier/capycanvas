@@ -12,6 +12,8 @@ mod cache;
 mod areas;
 #[path = "region_strips.rs"]
 mod strips;
+#[path = "refine_edge/mod.rs"]
+mod refine_edge;
 
 pub(crate) fn same_region_source(
     r: &WgpuRasterizer,
@@ -25,20 +27,23 @@ const CLASSIFIED_TILES:usize=4;
 const MAX_PIECES:u32=256;
 const GROW_WITHIN:std::time::Duration=std::time::Duration::from_millis(8);
 const SHRINK_PAST:std::time::Duration=std::time::Duration::from_millis(16);
+const RAISE_LIMIT_WITHIN:std::time::Duration=std::time::Duration::from_millis(4);
+const LEAST_LIMIT_NANOSECONDS:f64=16e6;
 const GRANT_TAP_NANOSECONDS:f64=0.5;
-struct Pace {in_flight:u32,completed:Option<web_time::Instant>,pieces:u32}
-impl Default for Pace {fn default()->Self {Self {in_flight:0,completed:None,pieces:1}}}
+struct Pace {in_flight:u32,completed:Option<web_time::Instant>,pieces:u32,limit:f64}
+impl Default for Pace {fn default()->Self {Self {in_flight:0,completed:None,pieces:1,limit:LEAST_LIMIT_NANOSECONDS}}}
 impl Pace {
-    fn complete(&mut self,submitted:web_time::Instant,completed:web_time::Instant) {
+    fn complete(&mut self,submitted:web_time::Instant,completed:web_time::Instant,planned:f64) {
         let busy=completed.saturating_duration_since(self.completed.map_or(submitted,|previous|previous.max(submitted)));
         self.completed=Some(completed);
+        if busy<=RAISE_LIMIT_WITHIN {self.limit=self.limit.max(2.*planned);}
         if busy<=GROW_WITHIN {self.pieces=(self.pieces*2).min(MAX_PIECES);}
-        else if busy>SHRINK_PAST {self.pieces=(self.pieces/2).max(1);}
+        else if busy>SHRINK_PAST {self.pieces=(self.pieces/2).max(1);self.limit=(self.limit/2.).max(LEAST_LIMIT_NANOSECONDS);}
     }
 }
-struct InFlight {pace:Arc<Mutex<Pace>>,submitted:web_time::Instant}
-impl InFlight {fn new(pace:&Arc<Mutex<Pace>>)->Self {pace.lock().unwrap().in_flight+=1;Self {pace:pace.clone(),submitted:web_time::Instant::now()}}}
-impl Drop for InFlight {fn drop(&mut self) {let mut pace=self.pace.lock().unwrap();pace.in_flight-=1;pace.complete(self.submitted,web_time::Instant::now());}}
+struct InFlight {pace:Arc<Mutex<Pace>>,submitted:web_time::Instant,planned:f64}
+impl InFlight {fn new(pace:&Arc<Mutex<Pace>>,planned:f64)->Self {pace.lock().unwrap().in_flight+=1;Self {pace:pace.clone(),submitted:web_time::Instant::now(),planned}}}
+impl Drop for InFlight {fn drop(&mut self) {let mut pace=self.pace.lock().unwrap();pace.in_flight-=1;pace.complete(self.submitted,web_time::Instant::now(),self.planned);}}
 enum Scope {Check(frame_demand::Delivery<[u32;1]>),Probe(frame_demand::Delivery<flood::ScopeProbe>,flood::Chunks),Known(flood::ScopeProbe),Full}
 pub(super) struct RegionRequests {
     pub(super) flood: Flood,
@@ -60,11 +65,14 @@ pub(super) struct RegionRequests {
     footprint: u64,
     pace: Arc<Mutex<Pace>>,
     pieces: u32,
+    planned: f64,
     submitted: u64,
     areas: Option<areas::AreasJob>,
     snap: Option<object_network::SnapJob>,
     strip: Option<strips::StripJob>,
     strip_pipelines: Option<Arc<crate::analysis_compute::Pipelines>>,
+    refine: Option<refine_edge::RefineJob>,
+    refine_pipelines: Option<Arc<refine_edge::Pipelines>>,
     running: Option<Running>,
     /// Rasterizes a warp mesh for selections resampled through it.
     positions: Option<paint_transform::mesh::Positions>,
@@ -106,6 +114,7 @@ impl RegionRequests {
             + self.areas.as_ref().map_or(0,areas::AreasJob::storage_bytes)
             + self.snap.as_ref().map_or(0, object_network::SnapJob::storage_bytes)
             + self.strip.as_ref().map_or(0, strips::StripJob::storage_bytes)
+            + self.refine.as_ref().map_or(0, refine_edge::RefineJob::storage_bytes)
             + self.cache.as_ref().map_or(0,|cache|cache.seeds.size())
             + self.cache.as_ref().and_then(|cache|cache.mask.as_ref()).filter(|mask|self.raw.mask().as_ref()!=Some(mask)).map_or(0,wgpu::Buffer::size)
             + self.stop_mask.as_ref().map_or(0,wgpu::Buffer::size)
@@ -124,6 +133,7 @@ impl RegionRequests {
             refiner: None,
             pace: Default::default(),
             pieces: 1,
+            planned: 0.,
             submitted: 0,
             readback: None,fill_seed:None,
             pending: None,
@@ -136,6 +146,8 @@ impl RegionRequests {
             snap: None,
             strip: None,
             strip_pipelines: None,
+            refine: None,
+            refine_pipelines: None,
             running: None,
             positions: None,
             rx: None,
@@ -158,6 +170,7 @@ impl RegionRequests {
         self.areas = None;
         self.snap = None;
         self.strip = None;
+        self.refine = None;
         self.running = None;
         self.lease = None;
         if self.pending.take().is_some() {
@@ -166,7 +179,7 @@ impl RegionRequests {
         }
     }
     fn active(&self) -> bool {
-        self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.snap.is_some() || self.strip.is_some()
+        self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.snap.is_some() || self.strip.is_some() || self.refine.is_some()
     }
     fn refiner(&mut self, r: &WgpuRasterizer) -> &mut selection_refine::SelectionRefiner {
         self.refiner.get_or_insert_with(|| selection_refine::SelectionRefiner::new(&r.device, &r.queue))
@@ -455,7 +468,7 @@ impl RegionRequests {
         if !encoder.has_work() {return;}
         r.uploads.finish(&encoder);
         self.latest=Some(encoder.submission());
-        self.submitted+=1;encoder.hold(InFlight::new(&self.pace));
+        self.submitted+=1;encoder.hold(InFlight::new(&self.pace,std::mem::take(&mut self.planned)));
         encoder.submit(&r.queue);
     }
     fn recipes<'a>(recipes:impl IntoIterator<Item=&'a Deferred<wgpu::ComputePipeline>>)->compile::Needs {
@@ -492,6 +505,9 @@ impl RegionRequests {
         }
         if let Some(job) = &self.strip {
             return job.demand(r);
+        }
+        if let Some(job) = &self.refine {
+            return job.demand(r, self, &gpu_wait);
         }
         if let Some((_, wait)) = &self.waiting {
             if !self.slot_free() && let Outstanding::Blocked(input) = gpu_wait(&|| self.slot_free()) {
@@ -1040,7 +1056,7 @@ impl WgpuRasterizer {
             Arc::new(recipes)
         });
         let Some(mut regions)=self.regions.take() else {return;};
-        if regions.areas.is_some() || regions.snap.is_some() || regions.strip.is_some() {self.keep_regions(regions);return;}
+        if regions.areas.is_some() || regions.snap.is_some() || regions.strip.is_some() || regions.refine.is_some() {self.keep_regions(regions);return;}
         if invalid && regions.pending.is_none() && regions.waiting.is_none() && regions.running.is_none() {
             regions.raw.cancel();regions.flood.cancel_lines();
             if regions.cache.as_ref().is_some_and(|cache|!cache.ready) {regions.cache=None;}
@@ -1083,6 +1099,7 @@ impl WgpuRasterizer {
             || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
             || r.snap.as_ref().is_some_and(|job| job.awaits_result(self))
             || r.strip.as_ref().is_some_and(strips::StripJob::awaits_result)
+            || r.refine.as_ref().is_some_and(|job| job.awaits_result() || r.pace.lock().unwrap().in_flight > 0)
             || r.waiting.as_ref().is_some_and(|(_,wait)|matches!(wait,frame_demand::UnitWait::Ready(_))))
     }
     pub fn region_cache_prepared(&self) -> bool {
@@ -1109,6 +1126,7 @@ impl WgpuRasterizer {
             .regions
             .take()
             .unwrap_or_else(|| RegionRequests::new(self));
+        if matches!(task, RegionTask::RefineEdge(_)) { regions.refine = None; }
         if regions.active() {self.keep_regions(regions);return Ok(false);}
         regions.sampling=region_sources::Sampling::Transparent;
         regions.cache_request=None;regions.scope=None;
@@ -1128,6 +1146,7 @@ impl WgpuRasterizer {
             RegionTask::Mask(request) | RegionTask::FlatAreas(request) => (&request.source, None),
             RegionTask::Snap(request) => (&request.source, None),
             RegionTask::EdgeStrip(request) => (&request.source, None),
+            RegionTask::RefineEdge(request) => (&request.source, None),
         };
         regions.lease=Some(self.wet.lease(cache::read_targets(self.artwork_frame.as_ref().map(|frame|frame.scene.view()), source_ref).into_iter().chain(fill)));
         let result = match task {
@@ -1150,6 +1169,14 @@ impl WgpuRasterizer {
                         regions.snap = Some(object_network::SnapJob::new(*request, self.document_extent));
                         Ok(true)
                     }
+                }
+            }
+            RegionTask::RefineEdge(request) => {
+                if self.document_extent.contains(&0) || self.factory.adapter().get_info().backend == wgpu::Backend::Gl {
+                    Err(GpuRasterError::ExtentUnsupported)
+                } else {
+                    regions.refine = Some(refine_edge::RefineJob::new(*request));
+                    Ok(true)
                 }
             }
         };
@@ -1215,6 +1242,15 @@ impl WgpuRasterizer {
             return res.err().map(Err);
         }
         let regions=self.regions.as_mut()?;regions.pieces=regions.pace.lock().unwrap().pieces;
+        if regions.refine.is_some() {
+            let mut regions = self.regions.take().unwrap();
+            let mut job = regions.refine.take().unwrap();
+            let result = job.advance(self, &mut regions);
+            if result.is_ok() && !job.finished() { regions.refine = Some(job); } else { regions.lease = None; }
+            if result.is_err() { regions.cancel(); }
+            self.keep_regions(regions);
+            return result.transpose();
+        }
         if let Some(failure)=regions.waiting.as_ref().and_then(|(_,wait)|wait.ended()) {
             regions.cancel();
             return Some(Err(failure));
@@ -1442,18 +1478,18 @@ pub(crate) mod tests {
     #[test]
     fn region_pieces_grow_while_submissions_finish_within_8_ms_and_drop_to_one_while_each_takes_20_ms() {
         let held=Arc::new(Mutex::new(Pace::default()));
-        let in_flight:Vec<_>=(0..2).map(|_|InFlight::new(&held)).collect();
+        let in_flight:Vec<_>=(0..2).map(|_|InFlight::new(&held,0.)).collect();
         {let held=held.lock().unwrap();assert_eq!((held.in_flight,held.pieces),(2,1));}
         drop(in_flight);
         assert_eq!(held.lock().unwrap().in_flight,0);
         let start=web_time::Instant::now();
         let at=|milliseconds|start+std::time::Duration::from_millis(milliseconds);
         let mut pace=Pace::default();
-        let instant:Vec<_>=(0..10).map(|submitted|{pace.complete(at(submitted),at(submitted));pace.pieces}).collect();
+        let instant:Vec<_>=(0..10).map(|submitted|{pace.complete(at(submitted),at(submitted),0.);pace.pieces}).collect();
         assert_eq!(instant,[2,4,8,16,32,64,128,256,256,256]);
-        pace.complete(at(10),at(20));pace.complete(at(10),at(30));
+        pace.complete(at(10),at(20),0.);pace.complete(at(10),at(30),0.);
         assert_eq!(pace.pieces,MAX_PIECES,"two 10 ms submissions in flight together count 10 ms each");
-        let slow:Vec<_>=(1..=10).map(|completion|{pace.complete(at(30),at(30+20*completion));pace.pieces}).collect();
+        let slow:Vec<_>=(1..=10).map(|completion|{pace.complete(at(30),at(30+20*completion),0.);pace.pieces}).collect();
         assert_eq!(slow,[128,64,32,16,8,4,2,1,1,1]);
     }
 
