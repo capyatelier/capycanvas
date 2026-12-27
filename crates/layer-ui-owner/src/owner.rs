@@ -14562,15 +14562,8 @@ mod tests {
             let id = owner.session().new_drawing_view().unwrap().id;
             owner.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::Depth { depth: SampleDepth::F16 } });
             owner.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::Create });
-            for _ in 0..16 {
-                owner.turn();
-                if owner.runtime().drawing_tabs.order().len() >= expected_tabs
-                    && owner.session().engine().document().composition().color.depth == SampleDepth::F16
-                {
-                    break;
-                }
-            }
-            assert_eq!(owner.session().engine().document().composition().color.depth, SampleDepth::F16);
+            assert!(settle_until(owner, |owner| owner.runtime().drawing_tabs.order().len() >= expected_tabs
+                && owner.session().engine().document().composition().color.depth == SampleDepth::F16));
         };
 
         create_float_tab(&mut owner, 1);
