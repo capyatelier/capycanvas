@@ -342,7 +342,7 @@ pub fn forward_opened_files(sink: Option<OpenedFilesSink>) {
 }
 
 pub(crate) fn content_file(uri: String, name: String) -> FileHandle {
-    FileHandle::new(ContentFile { uri, name })
+    FileHandle::new(ContentFile { uri, name, opened: None })
 }
 
 pub(crate) fn host() -> Result<&'static Host, String> {
@@ -597,6 +597,13 @@ impl Host {
         }).filter(|&opened| opened).map(drop).ok_or_else(|| ServiceError::Failed("Android could not open the link".into()))
     }
 
+    fn can_write_content(&self, uri: &str) -> bool {
+        self.with_env(|env| {
+            let uri = env.new_string(uri)?;
+            self.call(env, "canWriteContent", "(Ljava/lang/String;)Z", &[JValue::Object(&uri)])?.z()
+        }).unwrap_or(false)
+    }
+
     pub(crate) fn release_folder_permission(&self, uri: &str) {
         let _ = self.with_env(|env| {
             let uri = env.new_string(uri)?;
@@ -812,15 +819,29 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
 struct ContentFile {
     uri: String,
     name: String,
+    opened: Option<std::fs::File>,
 }
 
 impl PlatformFile for ContentFile {
     fn name(&self) -> &str { &self.name }
     fn uri(&self) -> &str { &self.uri }
     fn local_path(&self) -> Option<&std::path::Path> { None }
-    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { Ok(Box::new(host().map_err(std::io::Error::other)?.open_content(&self.uri, "r")?)) }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Ok(Box::new(match &self.opened {
+            Some(file) => file.try_clone()?,
+            None => host().map_err(std::io::Error::other)?.open_content(&self.uri, "r")?,
+        }))
+    }
     fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
         Ok(Box::new(host().map_err(std::io::Error::other)?.open_content(&self.uri, "rwt")?))
+    }
+    fn request_write_access(&self, done: Completion<()>) {
+        done(host().map_err(ServiceError::Failed).and_then(|host| if host.can_write_content(&self.uri) { Ok(()) } else { Err(ServiceError::Denied) }));
+    }
+    fn current(&self, done: Completion<FileHandle>) {
+        let opened = host().map_err(std::io::Error::other).and_then(|host| host.open_content(&self.uri, "r"));
+        done(opened.map(|file| FileHandle::new(Self { uri: self.uri.clone(), name: self.name.clone(), opened: Some(file) }))
+            .map_err(|error| ServiceError::Failed(error.to_string())));
     }
 }
 

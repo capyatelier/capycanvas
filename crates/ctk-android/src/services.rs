@@ -343,6 +343,10 @@ mod platform {
             }
         }
 
+        fn saved_file(&self, uri: &str, name: &str) -> Option<FileHandle> {
+            uri.starts_with("content://").then(|| crate::host::content_file(uri.to_owned(), name.to_owned()))
+        }
+
         fn share_files(&self, files: Vec<FileHandle>, done: Completion<()>) {
             let host = self.host;
             complete_on_worker(done, move || {

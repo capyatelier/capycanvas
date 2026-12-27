@@ -220,7 +220,11 @@ impl SaveDestination {
             .then_some(existing)
     }
 
-    fn writable(location: DocumentLocation) -> Option<Self> {
+    async fn writable(location: DocumentLocation, file: Option<FileHandle>) -> Option<Self> {
+        if let Some(file) = file {
+            file.request_write_access().await.ok()?;
+            return Some(Self { location, target: SaveTarget::Handle(file), expectation: None });
+        }
         if !is_local_location(&location) {
             return None;
         }
@@ -1249,7 +1253,8 @@ impl HostRequests {
         match repeat {
             Some(location) => {
                 self.running.insert(id, CaptureControl::default());
-                self.submit(id, move || ResultKind::Reused(SaveDestination::writable(location), chooser));
+                let file = self.platform.saved_file(&location.uri, &location.name);
+                self.submit_async(id, move || async move { ResultKind::Reused(SaveDestination::writable(location, file).await, chooser) });
             }
             None => self.choose_destination(id, session, chooser)?,
         }
@@ -1507,12 +1512,13 @@ impl HostRequests {
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
-                    let kept = location.as_ref().and_then(|location| self.kept.remove(&tab).filter(|kept| kept.drawing == drawing && kept.location == *location));
+                    let kept = location.as_ref().and_then(|location| self.kept.remove(&tab).filter(|kept| kept.drawing == drawing && kept.location == *location)
+                        .map(|kept| kept.file).or_else(|| self.platform.saved_file(&location.uri, &location.name)));
                     match (session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref()), kept) {
-                        (Some(expected), Some(kept)) => {
+                        (Some(expected), Some(file)) => {
                             let job = CaptureControl::default();
                             self.running.insert(id, job.clone());
-                            self.submit_async(id, move || async move { ResultKind::Reused(SaveDestination::kept(kept.file, expected, job.cancellation_flag()).await, chooser) });
+                            self.submit_async(id, move || async move { ResultKind::Reused(SaveDestination::kept(file, expected, job.cancellation_flag()).await, chooser) });
                             continue;
                         }
                         (Some(expected), None) => self.submit(id, move || ResultKind::Reused(SaveDestination::reusable(expected), chooser)),
@@ -2878,7 +2884,7 @@ mod tests {
         let dest = SaveDestination::chosen(&png_handle, &localization).unwrap();
         assert_eq!(dest.extension(), "png");
         assert!(!is_local_location(&dest.location));
-        assert!(SaveDestination::writable(dest.location.clone()).is_none());
+        assert!(pollster::block_on(SaveDestination::writable(dest.location.clone(), None)).is_none());
         assert!(SaveDestination::reusable(DestinationExpectation {
             location: dest.location,
             fingerprint: None,
@@ -3080,6 +3086,37 @@ mod tests {
         }
         assert_eq!(file.asked(), 2);
         assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn a_drawing_whose_file_the_platform_can_reopen_saves_there_and_asks_only_once_it_changed_or_refuses() {
+        let file = PickedFile { handle: false, ..PickedFile::new("content://documents/1/Orca.capy", ORCA) };
+        let (mut owner, chooser) = opened(&file);
+        chooser.reaches(FileHandle::new(file.clone()));
+        for save in 1..=2 {
+            let layers = edit_and_save(&mut owner);
+            assert_eq!(chooser.chooser_requests().len(), 1, "save {save} asks for no location");
+            assert!(!owner.state().document_file.modified, "save {save} clears the unsaved mark");
+            assert_eq!(file.layers(), layers, "save {save} reaches the opened file");
+        }
+        let saved = file.contents();
+        *file.access.lock().unwrap() = Err(ServiceError::Denied);
+        edit_and_save(&mut owner);
+        assert_eq!((chooser.chooser_requests().len(), file.contents() == saved), (2, true), "a refusal asks for a location");
+        *file.access.lock().unwrap() = Ok(());
+        *file.bytes.lock().unwrap() = b"saved by another app".to_vec();
+        edit_and_save(&mut owner);
+        assert_eq!((chooser.chooser_requests().len(), file.contents()), (3, b"saved by another app".to_vec()), "a changed file asks for a location");
+        assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn export_again_writes_to_the_file_the_platform_can_reopen() {
+        let file = PickedFile::new("content://documents/2/Orca.png", b"");
+        let destination = || pollster::block_on(SaveDestination::writable(DocumentLocation { uri: file.uri.clone(), name: "Orca.png".into() }, Some(FileHandle::new(file.clone()))));
+        assert!(matches!(destination().unwrap().target, SaveTarget::Handle(chosen) if chosen.uri() == file.uri));
+        *file.access.lock().unwrap() = Err(ServiceError::Denied);
+        assert!(destination().is_none(), "a file that can't be written asks for a location");
     }
 
     #[test]

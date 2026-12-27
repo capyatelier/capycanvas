@@ -170,6 +170,7 @@ pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities::default() }
     fn has_user_activation(&self) -> bool { true }
     fn download_target(&self, _name: &str) -> Option<FileHandle> { None }
+    fn saved_file(&self, _uri: &str, _name: &str) -> Option<FileHandle> { None }
     fn reveal_file(&self, _file: &FileHandle, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn share_files(&self, _files: Vec<FileHandle>, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn persist_folder_access(&self, file: &FileHandle, done: Completion<PersistedFolder>) {

@@ -9,6 +9,7 @@ import android.content.ComponentCallbacks2
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
@@ -635,6 +636,10 @@ object CtkShell {
     } catch (_: Exception) {
         -1
     }
+
+    @JvmStatic
+    fun canWriteContent(uri: String): Boolean =
+        activity?.checkCallingOrSelfUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
 
     fun openIntent(activity: Activity, intent: Intent?) {
         val uris = when (intent?.action) {

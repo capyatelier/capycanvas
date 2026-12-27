@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending,
-    PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
+    FileHandle, PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 
 #[derive(Default)]
@@ -20,6 +20,7 @@ struct ServiceState {
     settings: SystemSettingsSource,
     capabilities: Mutex<ServiceCapabilities>,
     activation_expired: AtomicBool,
+    saved_files: Mutex<Vec<FileHandle>>,
 }
 
 #[derive(Clone, Default)]
@@ -37,6 +38,8 @@ impl HeadlessServices {
     pub fn set_capabilities(&self, capabilities: ServiceCapabilities) { *self.0.capabilities.lock().unwrap() = capabilities; }
 
     pub fn set_user_activation(&self, active: bool) { self.0.activation_expired.store(!active, Ordering::SeqCst); }
+
+    pub fn reaches(&self, file: FileHandle) { self.0.saved_files.lock().unwrap().push(file); }
 }
 
 impl PlatformServices for HeadlessServices {
@@ -75,6 +78,8 @@ impl PlatformServices for HeadlessServices {
     fn capabilities(&self) -> ServiceCapabilities { *self.0.capabilities.lock().unwrap() }
 
     fn has_user_activation(&self) -> bool { !self.0.activation_expired.load(Ordering::SeqCst) }
+
+    fn saved_file(&self, uri: &str, _name: &str) -> Option<FileHandle> { self.0.saved_files.lock().unwrap().iter().find(|file| file.uri() == uri).cloned() }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.0.settings }
 }
