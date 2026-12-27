@@ -60,6 +60,7 @@ enum ResultKind {
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
     Keymap(Result<Option<String>, String>),
     Credits(Option<Arc<layer_ui::CreditsDocument>>),
+    SelectionModel(Option<Arc<[u8]>>),
     Palette(Result<Option<ColorLibraryAction>, String>),
     Then(Result<FileChoice, ServiceError>, FileJob),
     Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
@@ -1569,6 +1570,16 @@ impl HostRequests {
                         ResultKind::Credits(document)
                     });
                 }
+                HostRequestKind::LoadSelectionModel => {
+                    let packaged = services.packaged_files();
+                    self.submit_async(id, move || async move {
+                        let bytes = match packaged {
+                            Some(files) => files.read(layer_ui::SELECTION_MODEL_FILE_NAME).await.ok(),
+                            None => None,
+                        };
+                        ResultKind::SelectionModel(bytes)
+                    });
+                }
                 HostRequestKind::Document { request: DocumentRequest::RasterizeSource { .. } | DocumentRequest::RepairSourceProfile { .. } } => {
                     sources.push(id);
                     continue;
@@ -2074,6 +2085,7 @@ impl HostRequests {
             },
             ResultKind::Keymap(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Credits(document) => session.complete_credits_load(id.request, document),
+            ResultKind::SelectionModel(bytes) => session.complete_selection_model_load(id.request, bytes),
             ResultKind::Cancelled => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
             ResultKind::Failed(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),

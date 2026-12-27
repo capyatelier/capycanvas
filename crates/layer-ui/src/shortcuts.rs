@@ -859,7 +859,7 @@ fn command_section(command: CommandId) -> ShortcutSection {
         }
         C::TonalSelect | C::QuickMask | C::ReturnToArtwork | C::NewSelectionLayer | C::SaveSelectionLayer | C::Reselect
         | C::SelectionOutline | C::MaskOverlay | C::MaskOverlayProtected | C::ResetMaskColors | C::SwapMaskColors
-        | C::FillSelectionMask | C::ClearSelectionMask | C::SelectionBrushPressure | C::SelectionNew | C::SelectionAdd
+        | C::FillSelectionMask | C::ClearSelectionMask | C::SelectionBrushPressure | C::SelectionSnap | C::SelectionNew | C::SelectionAdd
         | C::SelectionSubtract | C::SelectionIntersect | C::SelectionAntialias | C::SelectionConstrainAngles
         | C::SelectionFixedRatio | C::SelectionFixedSize | C::SelectionFromCenter | C::CompleteSelection
         | C::CancelSelection | C::FinishPath | C::CancelPath | C::SelectionVisible | C::SelectionEditing | C::SelectionReference | C::SelectAll

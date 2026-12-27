@@ -486,7 +486,7 @@ fn complete_editing(english:&Localizer)->EditingState {
     value["canvas_tool"]="hand".into();
     value["selection"]=json!({
         "tool":"ellipse","tonal":{"tone":7,"custom":[-2.,2.],"softness":0.5},
-        "brush":{"subtract":true,"pressure_size":true,"size":19.,"hardness":0.4,"opacity":0.6},
+        "brush":{"subtract":true,"pressure_size":true,"snap":true,"size":19.,"hardness":0.4,"opacity":0.6},
         "display":{"outline":false,"overlay":false,"color":[0.2,0.3,0.8,0.4]},
         "constraint":"ratio","from_center":true,"mode":"add","antialias":false,
         "feather":2.,"constrain_angles":true,"ratio":[2.,3.],"size":[123.,234.],

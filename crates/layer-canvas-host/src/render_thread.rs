@@ -1179,6 +1179,8 @@ enum Command {
     DisplayRate(u32),
     WatercolorEvaporation(f32),
     Regions(Option<layer_render::RegionPreparation>),
+    ObjectReading(Option<layer_render::RegionSource>),
+    LoadObjectWeights(Arc<[u8]>),
     StampDisplay(layer_render::StampDisplay),
     ExpeditePendingMerge,
     RetireStrokeSources,
@@ -1408,6 +1410,7 @@ enum Reply {
     BrushStamp(Result<ReadbackImage, String>),
     ThumbnailCancelled(u64),
     ColorSample(Result<layer_render::ColorSample, String>),
+    ObjectWeightsFailed,
     HdrDisplay(bool),
     Screen(layer_color::screen::ScreenColor),
     Error(String),
@@ -1529,6 +1532,9 @@ pub struct RenderWorker {
     retouch: Option<layer_render::RetouchPreparation>,
     liquify: Vec<SourceTarget>,
     regions:Option<layer_render::RegionPreparation>,
+    object_reading: Option<layer_render::RegionSource>,
+    object_weights_sent: bool,
+    object_weights_failed: bool,
     thread: Option<WorkerThread>,
     color: layer_core::color::DocumentColor,
     next_color_request: u64,
@@ -1934,6 +1940,9 @@ impl RenderWorker {
             retouch: None,
             liquify: Vec::new(),
             regions:None,
+            object_reading: None,
+            object_weights_sent: false,
+            object_weights_failed: false,
             thread: None,
             color,
             next_color_request: 0,
@@ -2058,6 +2067,10 @@ impl RenderWorker {
                     Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
                     Reply::Screen(color) => self.screen_color = color,
                     Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
+                    Reply::ObjectWeightsFailed => {
+                        self.object_weights_sent = false;
+                        self.object_weights_failed = true;
+                    }
                 Reply::Error(error) => { self.stop(); return Err(error); },
                     _ => (),
                 }
@@ -2114,6 +2127,10 @@ impl RenderWorker {
                 Reply::ColorSample(color) => {
                     self.color_sample = Some(color);
                     self.color_sample_pending = false;
+                }
+                Reply::ObjectWeightsFailed => {
+                    self.object_weights_sent = false;
+                    self.object_weights_failed = true;
                 }
                 Reply::HdrDisplay(brighter_than_sdr) => self.hdr_display = brighter_than_sdr,
                 Reply::Screen(color) => self.screen_color = color,
@@ -2282,6 +2299,23 @@ impl CanvasRenderer for RenderWorker {
     fn memory_headroom(&self) -> Option<u64> {
         self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_headroom())
     }
+    fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
+        self.snapshot_gpu.as_ref().is_some_and(|gpu| gpu.snap_selection_available(extent))
+    }
+    fn object_weights_loaded(&self) -> bool {
+        self.object_weights_sent
+            || self.snapshot_gpu.as_ref().is_some_and(|gpu| gpu.object_weights_loaded())
+    }
+    fn load_object_weights(&mut self, bytes: Arc<[u8]>) -> Result<(), Self::Error> {
+        self.send(Command::LoadObjectWeights(bytes))?;
+        self.object_weights_sent = true;
+        self.object_weights_failed = false;
+        Ok(())
+    }
+    fn take_object_weights_failure(&mut self) -> bool {
+        let _ = self.ready();
+        std::mem::take(&mut self.object_weights_failed)
+    }
     fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         self.report
             .paint_timing
@@ -2385,6 +2419,7 @@ impl CanvasRenderer for RenderWorker {
             || self.selection_paint.is_some()
             || self.effect_validation.is_some()
             || self.color_sample.is_some()
+            || self.object_weights_failed
             || !self.launch_presented.is_empty()
             || self.report.retouch_miss.load(Ordering::Acquire) != 0
             || self.report.has_live_edit_outcomes.load(Ordering::Acquire)
@@ -2444,6 +2479,11 @@ impl CanvasRenderer for RenderWorker {
     }
     fn prepare_regions(&mut self, regions:Option<&layer_render::RegionPreparation>) {
         if self.regions.as_ref()!=regions && self.send(Command::Regions(regions.cloned())).is_ok() {self.regions=regions.cloned();}
+    }
+    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) {
+        if self.object_reading.as_ref() != source && self.send(Command::ObjectReading(source.cloned())).is_ok() {
+            self.object_reading = source.cloned();
+        }
     }
     fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
         let stroke = self.report.retouch_miss.swap(0, Ordering::AcqRel);
@@ -2550,9 +2590,15 @@ impl CanvasRenderer for RenderWorker {
     }
     fn take_region(&mut self) -> Option<Result<layer_render::RegionOutput, Self::Error>> {
         self.ready().ok()?;
-        self.region
-            .take()
-            .map(|result| result.map_err(|_| BackendError("Region detection failed")))
+        self.region.take().map(|result| {
+            result.map_err(|message| {
+                if message == MEMORY_REFUSED.0 {
+                    MEMORY_REFUSED
+                } else {
+                    BackendError("Region detection failed")
+                }
+            })
+        })
     }
     fn set_selection_outline(&mut self, selection: Option<&layer_core::Selection>) -> Result<(), Self::Error> {
         if self.overlays.selection.as_ref() != selection {
@@ -3599,6 +3645,13 @@ impl Worker {
                 }
                 Command::WatercolorEvaporation(evaporation) => self.renderer.set_watercolor_evaporation(evaporation),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
+                Command::ObjectReading(source) => self.renderer.prepare_object_reading(source.as_ref()),
+                Command::LoadObjectWeights(bytes) => {
+                    if let Err(err) = self.renderer.load_object_weights(bytes) {
+                        ctk_loop::report_error(format_args!("Selection model load: {err}"));
+                        reply.send(Reply::ObjectWeightsFailed).map_err(error)?;
+                    }
+                }
                 Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
                 Command::Startup(generation, inputs) => {
                     let (document, brush, transform) = *inputs;

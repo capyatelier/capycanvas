@@ -16,7 +16,7 @@ fn stopped_copy(cause: &layer_engine::WetCaptureError) -> Option<DocumentHostErr
 
 pub(super) enum EditInput {
     Action(UiAction),
-    Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve },
+    Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve, modifiers: Modifiers },
 }
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
@@ -127,7 +127,13 @@ pub(super) fn configures_brush(action: &UiAction) -> bool {
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }
             | UiAction::ResetToolSetting { .. }
+            | UiAction::Invoke { command: CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionSnap | CommandId::SelectionBrushPressure }
     )
+}
+
+fn configures_selection(action: &UiAction) -> bool {
+    configures_brush(action) || held_actions::selects_tool(action)
+        || matches!(mode_command(action), Some(CommandId::SelectionVisible | CommandId::SelectionEditing | CommandId::SelectionReference))
 }
 
 fn edits_layers(action: &UiAction) -> bool {
@@ -192,7 +198,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             SelectionAction::BeginRefine { .. } | SelectionAction::LoadLayer { .. } | SelectionAction::LoadThumbnail { .. } => Some(Reads),
             SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. } | SelectionAction::NewLayer { .. }
                 | SelectionAction::LoadCoverage { .. } | SelectionAction::ReplaceLayer { .. } | SelectionAction::InvertLayer { .. }
-                | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } => None,
+                | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } | SelectionAction::QuickSelection => None,
         },
         UiAction::CanvasSize { action, .. } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
         UiAction::ImageSize { action, .. } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
@@ -323,7 +329,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
     }
     fn pen_edit(&self, event: PenEvent) -> EditInput {
-        EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone() }
+        EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone(), modifiers: self.interaction.modifiers }
     }
     fn release_deferred(&mut self, edit: &DeferredEdit) {
         if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
@@ -795,7 +801,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
         let workspace = matches!(action, UiAction::WorkspaceManager { .. });
         let applying = self.applying_mode() && self.applies_open_mode(action);
-        applying || self.fill_waits_for_commit() || !self.deferred_edits.is_empty() || self.painted_selections.busy()
+        applying || self.fill_waits_for_commit() || !self.deferred_edits.is_empty() || self.painting_selection()
             || (self.pen_contact && edits_layers(action))
             || ((history || workspace) && (self.region_tools.publishing_edit() || self.files.pending.is_some()))
             || (workspace && self.stroke_lifecycle() == StrokeLifecycle::Committing)
@@ -855,6 +861,36 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(WetUse::Writes) => self.handoff_for(wet_writes(self.engine.document(), action).as_deref(), &[]),
         }
     }
+    pub(super) fn spend_stroke_undo(&mut self, strokes_before: usize) {
+        self.spend_undo_from(0, strokes_before);
+    }
+    fn spend_undo_from(&mut self, start: usize, strokes_before: usize) {
+        let undos: Vec<usize> = self.deferred_edits.iter().enumerate().skip(start)
+            .take_while(|(_, edit)| matches!(edit.input, EditInput::Action(_)))
+            .filter_map(|(index, edit)| match &edit.input {
+                EditInput::Action(action) => Some((index, self.deferred_action_preview(action)?)),
+                EditInput::Pen { .. } => None,
+            })
+            .filter(|(_, action)| !configures_selection(action))
+            .map_while(|(index, action)| (mode_command(action) == Some(CommandId::Undo)).then_some(index))
+            .collect();
+        if undos.len() > strokes_before && let Some(edit) = self.deferred_edits.remove(undos[0]) {
+            self.release_deferred(&edit);
+            self.sync_stamp_display();
+        }
+    }
+    pub(super) fn withdraw_waiting_contact(&mut self) -> bool {
+        let Some(start) = self.deferred_edits.iter().rposition(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event))) else { return false; };
+        let mut contact = self.deferred_edits.split_off(start);
+        if let Some(DeferredEdit { input: EditInput::Pen { event, .. }, .. }) = contact.front() {
+            let event = *event;
+            if !drop_contact(&mut contact, &event) { self.discarded_contacts.push(event.device_id); }
+        }
+        self.deferred_edits.append(&mut contact);
+        self.spend_undo_from(start, 0);
+        self.sync_stamp_display();
+        true
+    }
     fn deferred_edit_retired(&self, edit: &DeferredEdit) -> bool {
         self.state.document_file.close_ready || self.rendering_suspended
             || edit.drawing != (self.engine.document().owner, self.state.document_file.epoch)
@@ -880,7 +916,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.engine.live_edit_settle_pending()
                 && preview.is_some_and(|action| detaches_live_edit(action, self.edit_last_stroke.enabled)))
             || (preview.is_some_and(|action| !configures_brush(action))
-                && (self.pen_contact || self.painted_selections.busy() || self.region_tools.publishing_edit()
+                && (self.pen_contact || self.painting_selection() || self.region_tools.publishing_edit()
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }
     pub(super) fn deferred_edits_runnable(&self) -> bool {
@@ -941,13 +977,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         Err(error) => { if applying { self.deferred_edits.append(&mut deferred); self.discard_mode_actions(); } self.notify(error); changed |= regions::COMMANDS; }
                     }
                 },
-                EditInput::Pen { event, camera, pressure, tilt } => {
+                EditInput::Pen { event, camera, pressure, tilt, modifiers } => {
                     let refused = match edit.capture {
                         Some((capture, tool)) if tool != Some(self.layer_interaction.tool) => Some((Some(capture), None)),
                         Some((capture, _)) => self.engine.wet_capture(capture).and_then(Result::err).map(|cause| (Some(capture), Some(self.wet_capture_failure(cause)))),
                         None => match self.region_tap_capture(&event) {
                             Ok(Some(capture)) => {
-                                deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt }, capture: Some((capture, Some(self.layer_interaction.tool))), ..edit });
+                                deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers }, capture: Some((capture, Some(self.layer_interaction.tool))), ..edit });
                                 break;
                             }
                             Ok(None) => None,
@@ -964,13 +1000,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let current_tilt=self.engine.configured_tilt_curve().clone();
                     self.engine.set_pressure_curve(pressure.clone());self.engine.set_tilt_curve(tilt.clone());
                     let current = std::mem::replace(&mut self.state.camera, camera);
+                    let held = std::mem::replace(&mut self.interaction.modifiers, modifiers);
                     self.sync_camera();
                     let result = self.pen_ready(event);
+                    self.interaction.modifiers = held;
                     self.engine.set_pressure_curve(current_pressure);self.engine.set_tilt_curve(current_tilt);
                     let camera = std::mem::replace(&mut self.state.camera, current);
                     self.sync_camera();
                     if let Err(event) = result {
-                        deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt }, ..edit });
+                        deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt, modifiers }, ..edit });
                         break;
                     }
                     if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }

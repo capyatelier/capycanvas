@@ -1683,6 +1683,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Ok(blurred) = self.input(UiInput::Blur) {
             self.defer_publication(blurred.change);
         }
+        self.abandon_region();
         self.end_color_contact();
         let _ = self.return_to_artwork();
         self.finish_document_retirement();

@@ -15,6 +15,7 @@ pub mod snapshot;
 pub mod local_tone;
 mod analysis_compute;
 mod dehaze;
+pub mod object_network;
 pub mod effect_analysis;
 mod attached;
 pub use attached::AttachedRenderer;
@@ -455,7 +456,11 @@ pub struct GpuRasterMetrics {
 }
 
 pub fn rendering_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::FLOAT32_BLENDABLE | wgpu::Features::PIPELINE_CACHE)
+    adapter.features()
+        & (wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::FLOAT32_BLENDABLE
+            | wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::SHADER_F16)
         | native_tiles::native_in_place_features(adapter)
 }
 
@@ -1272,6 +1277,8 @@ pub struct WgpuRasterizer {
     retouch: Option<Box<retouch_sources::RetouchSources>>,
     liquify: Option<Box<liquify::Liquify>>,
     liquify_sources: Option<liquify_sources::LiquifySources>,
+    object_reading: Option<object_network::Runner>,
+    object_reading_prepared: Option<layer_render::RegionSource>,
     watercolor_layout: bindings::Layout,
     style_buffer: wgpu::Buffer,
     style_bind_group: wgpu::BindGroup,
@@ -1699,6 +1706,8 @@ impl WgpuRasterizer {
             retouch: None,
             liquify: None,
             liquify_sources: None,
+            object_reading: None,
+            object_reading_prepared: None,
             watercolor_layout,
             style_buffer,
             style_bind_group,
@@ -3809,6 +3818,7 @@ impl WgpuRasterizer {
     fn frame_results_pending(&self) -> bool {
         self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             || self.color_sample_pending() || self.selection_paint_pending() || self.region_pending()
+            || self.object_reading_in_flight()
             || self.filter_previews_pending() || self.effect_validation_pending() || self.brush_stamp_pending() || self.fill_preview_in_flight()
             || self.scene.as_deref().is_some_and(scene::Scene::objects_in_flight)
     }
@@ -4153,6 +4163,19 @@ impl CanvasRenderer for WgpuRasterizer {
     fn region_fits(&self, extent: [u32; 2]) -> bool {
         flood::fits(extent, &self.device.limits())
     }
+    fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
+        self.factory.snap_selection_available(extent)
+    }
+    fn object_weights_loaded(&self) -> bool {
+        self.factory.object_weights_loaded()
+    }
+    fn load_object_weights(&mut self, bytes: Arc<[u8]>) -> Result<(), Self::Error> {
+        self.factory.load_object_weights(&bytes)?;
+        if let Some(wake) = &self.preparation_wake {
+            wake();
+        }
+        Ok(())
+    }
     fn memory_headroom(&self) -> Option<u64> {
         Some(self.factory.memory_budget().import_headroom_bytes())
     }
@@ -4310,6 +4333,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) { self.select_liquify_targets(targets); }
     fn prepare_regions(&mut self,regions:Option<&layer_render::RegionPreparation>) {self.prepare_region_cache(regions);}
+    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.set_object_reading_source(source); }
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         self.retouch.as_mut()?.take_miss()
     }
@@ -4391,7 +4415,16 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn paint_selection(&mut self, update: &layer_render::SelectionPaint) -> Result<bool,Self::Error> { self.update_selection_paint(update) }
     fn take_selection_paint(&mut self) -> Option<Result<layer_render::SelectionPaintResult,Self::Error>> { self.poll_selection_paint() }
-    fn cancel_selection_paint(&mut self) { self.selection_painter = None; self.display_selection = None; self.pending_display_selection = None; }
+    fn cancel_selection_paint(&mut self) {
+        let had = self.selection_painter.is_some() || self.display_selection.is_some();
+        self.selection_painter = None;
+        self.display_selection = None;
+        self.pending_display_selection = None;
+        if had {
+            self.selection_paint_revision = self.selection_paint_revision.wrapping_add(1);
+            self.selection_paint_damage = PixelRect::full(self.document_extent);
+        }
+    }
     fn set_quick_mask_thumbnail(&mut self, selection: Option<&layer_core::Selection>) {
         if let Some(selection) = selection { self.selection_previews.definitions.insert(SourceTarget::Selection(layer_core::authored::SelectionHandle::INVALID), selection.clone()); }
         else { self.selection_previews.definitions.remove(&SourceTarget::Selection(layer_core::authored::SelectionHandle::INVALID)); }
@@ -6232,6 +6265,7 @@ impl WgpuRasterizer {
             || self.artwork_frame.as_ref().is_none_or(|old| !old.same_artwork(packet));
         self.prefetch_retouch(&frame, moving, &mut encoder)?;
         self.prefetch_regions(&frame,&mut encoder,&mut work)?;
+        let busy_interactive = !original_batches.is_empty() || self.transform_preview.is_some();
         let settled = !motion && !reset && !animated && !display_rebuilt && unchanged && dirty.is_empty()
             && original_batches.is_empty() && packet.dabs.is_empty() && native_commit.is_none() && !stamp_merging;
         if match scene::scale::Floor::publish(self,&mut encoder,settled) {Err(error) if error.is_preparation_pending()=>false,result=>result?} {
@@ -6287,6 +6321,7 @@ impl WgpuRasterizer {
         test_support::observe_submitted_artwork(FramePacket {dab_batches:original_batches,..packet}, artwork_revision_before, self.artwork_revision);
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
+        self.prefetch_object_reading(busy_interactive)?;
         self.compose_ink(changed);
         self.preview_producer = if reuse_preview {preview_producer}else {Some(publication)}.filter(|_| preview_retained);
         self.stamp.clear_display_dirty();

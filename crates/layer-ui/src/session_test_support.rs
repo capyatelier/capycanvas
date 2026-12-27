@@ -58,6 +58,15 @@ pub(crate) struct Recorder {
     pub(crate) region_requests: Vec<layer_render::RegionRequest>,
     pub(crate) region_fill_seed:Option<(SourceTarget,Point)>,
     pub(crate) flat_requests: Vec<layer_render::RegionRequest>,
+    pub(crate) snap_requests: Vec<layer_render::SnapSelectionRequest>,
+    pub(crate) snap_unavailable: bool,
+    pub(crate) object_weights_loaded: Option<bool>,
+    pub(crate) object_weights_load_fails: bool,
+    pub(crate) object_weights_failed: bool,
+    pub(crate) loaded_object_weights: Vec<std::sync::Arc<[u8]>>,
+    pub(crate) region_request_refusal: bool,
+    pub(crate) selection_cancels: usize,
+    pub(crate) object_reading_preparation: Option<layer_render::RegionSource>,
     pub(crate) region_output: Option<layer_render::RegionOutput>,
     pub(crate) region_preparation: Option<layer_render::RegionPreparation>,
     pub(crate) region_reply: Option<layer_render::RegionResult>,
@@ -151,6 +160,24 @@ impl CanvasRenderer for Recorder {
         }
     }
     fn prepare_regions(&mut self, preparation: Option<&layer_render::RegionPreparation>) { self.region_preparation=preparation.cloned(); }
+    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) { self.object_reading_preparation = source.cloned(); }
+    fn object_weights_loaded(&self) -> bool { self.object_weights_loaded.unwrap_or(true) }
+    fn load_object_weights(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
+        if self.object_weights_load_fails {
+            return Err(BackendError("selection model load failed"));
+        }
+        self.loaded_object_weights.push(bytes);
+        self.object_weights_loaded = Some(true);
+        Ok(())
+    }
+    fn take_object_weights_failure(&mut self) -> bool {
+        if std::mem::take(&mut self.object_weights_failed) {
+            self.object_weights_loaded = Some(false);
+            true
+        } else {
+            false
+        }
+    }
     fn evaluation_context(&self) -> EvaluationContext { self.evaluation.clone() }
     fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.evaluation = context; }
     fn set_clipping_preview(&mut self, shadows:bool, highlights:bool) {self.clipping_previews.push((shadows,highlights));}
@@ -202,6 +229,7 @@ impl CanvasRenderer for Recorder {
     }
     fn supports_tiled_sources(&self) -> bool { self.tiled_sources }
     fn region_fits(&self, extent: [u32; 2]) -> bool { self.region_pixels.is_none_or(|limit| u64::from(extent[0]) * u64::from(extent[1]) <= limit) }
+    fn snap_selection_available(&self, extent: [u32; 2]) -> bool { !self.snap_unavailable && self.region_fits(extent) }
     fn preflight_image_object_affine(&self,_scene:layer_core::SceneView<'_>,object:layer_core::ImageObjectHandle,affine:layer_core::Affine64,view:layer_render::ViewState)->Result<(),Self::Error> {
         self.image_affine_requests.borrow_mut().push((object,affine,view));
         self.image_affine_error.clone().map_or(Ok(()),Err)
@@ -247,6 +275,9 @@ impl CanvasRenderer for Recorder {
         if std::mem::take(&mut self.selection_refusal) {return Some(Err(BackendError(MEMORY_REFUSAL)));}
         self.selection_reply.take().map(Ok)
     }
+    fn cancel_selection_paint(&mut self) {
+        self.selection_cancels += 1;
+    }
     fn set_fill_preview(&mut self,preview:Option<layer_render::FillPreview>) {self.fill_preview=preview;}
     fn fill_preview_ready(&self)->Option<(u64,u64)> {self.fill_preview.as_ref().filter(|_|!self.settling).map(|preview|(preview.transaction,preview.revision))}
     fn set_fill_reveal(&mut self,reveal:Option<layer_render::FillReveal>) {self.fill_reveal=reveal;}
@@ -257,10 +288,14 @@ impl CanvasRenderer for Recorder {
         &mut self,
         request: layer_render::RegionTask,
     ) -> Result<bool, Self::Error> {
+        if std::mem::take(&mut self.region_request_refusal) {
+            return Err(BackendError(MEMORY_REFUSAL));
+        }
         match request {
             layer_render::RegionTask::Fill {request,target,position}=>{self.region_fill_seed=Some((target,position));self.region_requests.push(request);},
             layer_render::RegionTask::Mask(request)=>self.region_requests.push(request),
             layer_render::RegionTask::FlatAreas(request)=>self.flat_requests.push(request),
+            layer_render::RegionTask::Snap(request) => self.snap_requests.push(*request),
         }
         Ok(true)
     }

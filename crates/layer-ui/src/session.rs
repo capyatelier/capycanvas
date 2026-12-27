@@ -159,7 +159,7 @@ mod selection_properties;
 pub use selection_masks::{SelectionAction, SelectionDisplayOptions, MaskEditingView, SelectionMenu};
 #[path = "region_tools.rs"]
 mod region_tools;
-pub use region_tools::{FillScope,FillGestureView,FillPillView};
+pub use region_tools::{FillScope,FillGestureView,FillPillView,SELECTION_MODEL_FILE_NAME};
 #[path = "rulers.rs"]
 pub(crate) mod rulers;
 #[path = "perspective_guides.rs"]
@@ -397,6 +397,7 @@ pub struct UiSession<R: CanvasRenderer> {
     selection_tools: selection_tools::SelectionTools,
     tonal_tools: tonal_selection::TonalTools,
     painted_selections: painted_selections::PaintedSelections,
+    phone_selection_bar: Option<SelectionTool>,
     vector_lines: Box<vector_lines::VectorLines>,
     vector_moves: vector_moves::VectorMoves,
     vector_paths: vector_paths::VectorPaths,
@@ -735,6 +736,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             selection_tools: Default::default(),
             tonal_tools: Default::default(),
             painted_selections: Default::default(),
+            phone_selection_bar: None,
             vector_lines: Default::default(),
             vector_moves: Default::default(),
             vector_paths: Default::default(),
@@ -1971,7 +1973,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
-                        let cancelled = self.cancel_layer_gesture()? | self.cancel_perspective_rechoose() | self.cancel_vector_stroke() | self.cancel_straight_line(true);
+                        let cancelled = self.withdraw_selection_stroke() || self.cancel_layer_gesture()? | self.cancel_perspective_rechoose() | self.cancel_vector_stroke() | self.cancel_straight_line(true);
                         if cancelled || !self.canvas_contact_idle() {
                             if cancelled {
                                 self.interaction.pointer = None;
@@ -3220,6 +3222,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn tool_settings_bar_shown(&self) -> bool {
         if self.phone_layout().is_some() {
             self.state.workspace.layout.phone_tool_settings_bar(self.state.phone.preset)
+                || (self.phone_selection_bar.is_some()
+                    && self.phone_selection_bar == self.layer_interaction.tool.selection_tool())
         } else {
             self.state.workspace.layout.tool_settings_bar
         }
@@ -3467,6 +3471,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FillAreasTransparent | CommandId::FillAreasTransparentOrWhite | CommandId::FillAreasAnyColour => idle && self.layer_interaction.tool.encloses(),
             CommandId::StopAtColors => idle && !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference),
             CommandId::SmoothRegionEdges => idle && self.layer_interaction.tool.region().is_some_and(|(fill, _, _)| fill),
+            CommandId::SelectionSnap => idle && self.selection_brush_active() && self.snap_refusal().is_none(),
             CommandId::SelectionVisible => idle && (self.layer_interaction.tool.selection_tool().is_some() || self.layer_interaction.tool.region().is_some()),
             CommandId::SelectionEditing | CommandId::SelectionReference => {
                 idle && (self.layer_interaction.tool.selection_tool().is_some() || self.layer_interaction.tool.region().is_some() || self.retouching())
@@ -3631,6 +3636,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::MaskOverlay && self.selection_tools.options.display.overlay)
             || (id == CommandId::MaskOverlayProtected && self.grayscale_masks())
             || (id == CommandId::SelectionBrushPressure && self.selection_tools.options.brush.pressure_size)
+            || (id == CommandId::SelectionSnap && self.selection_tools.options.brush.snap && self.selection_masks.target().is_none() && self.engine.backend().snap_selection_available(document.composition().size))
             || (id == CommandId::Select && selection.is_some())
             || selection.is_some_and(|tool| tool.command() == id)
             || id == SelectionOptions::mode_command(selection_mode)
@@ -3660,6 +3666,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (CommandId::SelectionVisible, Some((_, RegionSource::Visible, _)))
                 | (CommandId::SelectionEditing, Some((_, RegionSource::Editing, _)))
                 | (CommandId::SelectionReference, Some((_, RegionSource::Reference, _))))
+            || (self.snap_selection_active()
+                && matches!((id, self.lines_from(self.region_tools.source[0])),
+                    (CommandId::SelectionVisible, RegionSource::Visible)
+                    | (CommandId::SelectionEditing, RegionSource::Editing)
+                    | (CommandId::SelectionReference, RegionSource::Reference)))
             || (tool == LayerCanvasTool::Paint
                 && if self.is_erasing() {
                     id == CommandId::Eraser
@@ -4526,6 +4537,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                         } else {
                             return Ok(UiChange::default());
                         }
+                    }
+                    PhoneAction::SelectionToolBar => {
+                        let Some(tool) = self.layer_interaction.tool.selection_tool() else {
+                            return Ok(UiChange::default());
+                        };
+                        cancelled |= self.close_phone_sheets_except(None);
+                        self.phone_selection_bar = Some(tool);
+                        self.state.phone.hidden = false;
+                        cancelled |= regions::SETTINGS_BAR | regions::LAYOUT | regions::CUSTOMIZATION;
                     }
                     PhoneAction::SwapSides => {
                         self.state.settings.phone_swap_sides = !self.state.settings.phone_swap_sides;
@@ -7371,6 +7391,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.selection_tools.options.brush.pressure_size = !self.selection_tools.options.brush.pressure_size;
                 Ok((BRUSH | COMMANDS, false))
             }
+            CommandId::SelectionSnap => {
+                self.selection_tools.options.brush.snap = !self.selection_tools.options.brush.snap;
+                if self.snap_selection_active() {
+                    self.region_tools.selection_model_failed = false;
+                }
+                self.refresh_tools();
+                Ok((BRUSH | COMMANDS, false))
+            }
             CommandId::CompleteSelection => {
                 self.finish_polygon_selection()?;
                 Ok((DOCUMENT | BRUSH | COMMANDS, true))
@@ -7482,7 +7510,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::SelectionNew | CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionIntersect
             | CommandId::SelectionAntialias | CommandId::SelectionConstrainAngles => {
-                self.abandon_region();
                 if self.selection_brush_active() {
                     match command {
                         CommandId::SelectionAdd => self.selection_tools.options.brush.subtract = false,
@@ -7492,6 +7519,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.refresh_tools();
                     return Ok((BRUSH | COMMANDS, true));
                 }
+                self.abandon_region();
                 let options = &mut self.selection_tools.options;
                 match command {
                     CommandId::SelectionNew => options.mode = SelectionMode::New,
@@ -7531,6 +7559,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     CommandId::SelectionEditing => RegionSource::Editing,
                     _ => RegionSource::Reference,
                 };
+                if self.snap_selection_active() {
+                    self.region_tools.source[0] = source;
+                    if source == RegionSource::Reference && self.engine.document().scene().references().is_empty() { self.notify_missing_reference(); }
+                    self.refresh_tools();
+                    return Ok((BRUSH | COMMANDS, false));
+                }
                 let tool = tool_with_region_source(self.layer_interaction.tool, source).ok_or("Choose a region tool first")?;
                 self.layer_action(LayerAction::Tool { tool })?;
                 if source == RegionSource::Reference && self.engine.document().scene().references().is_empty() { self.notify_missing_reference(); }
@@ -8366,6 +8400,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     C::SelectionFixedSize => sel.constraint == SelectionConstraint::Size,
                     C::SelectionFromCenter => sel.from_center, C::SelectionConstrainAngles => sel.constrain_angles,
                     C::SelectionBrushPressure => sel.brush.pressure_size,
+                    C::SelectionSnap => sel.brush.snap,
                     C::CloneAligned => cl.aligned, C::CloneFlipHorizontal => cl.flip[0], C::CloneFlipVertical => cl.flip[1],
                     C::CropDeleteCroppedPixels => crop::CropOptions::default().delete,
                     _ => return None,
@@ -8865,6 +8900,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         };
         self.sync_retouch();
+        if self.phone_selection_bar.is_some()
+            && self.phone_selection_bar != self.layer_interaction.tool.selection_tool()
+        {
+            self.phone_selection_bar = None;
+        }
         self.prepare_region_tools();
         if self.layer_interaction.tool.region().is_some_and(|(fill, _, _)| fill) {
             self.state.tool_actions.push(ToolSettingAction::new(CommandId::SmoothRegionEdges, true));
@@ -8887,7 +8927,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 SelectionOptions::mode_command(SelectionOptions::default().mode)
             };
             self.state.tool_actions = if tool == SelectionTool::Brush {
-                [CommandId::SelectionAdd, CommandId::SelectionSubtract, CommandId::SelectionBrushPressure].into_iter()
+                [CommandId::SelectionAdd, CommandId::SelectionSubtract, CommandId::SelectionSnap, CommandId::SelectionBrushPressure].into_iter()
                     .map(|command| ToolSettingAction::new(command, true).with_default(command == def_mode)).collect()
             } else { [CommandId::SelectionNew, CommandId::SelectionAdd, CommandId::SelectionSubtract,
                 CommandId::SelectionIntersect, CommandId::SelectionAntialias].into_iter().chain(commands.iter().copied())
@@ -8932,7 +8972,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         } else if let LayerCanvasTool::Selection { kind } = self.layer_interaction.tool {
             if kind == SelectionTool::Tonal {self.selection_tools.options.tonal.controls(&self.state.localization)}
-            else if kind == SelectionTool::Brush { self.selection_tools.options.brush.controls(&self.state.localization) }
+            else if kind == SelectionTool::Brush { self.selection_tools.options.brush.controls(&self.state.localization, self.snap_selection_active()) }
             else if kind.geometric() { self.selection_tools.options.controls(&self.state.localization) } else { Vec::new() }
         } else if let Some((fill, _, _)) = self.layer_interaction.tool.region() {
             let mut controls = self.region_tools.controls(&self.state.localization);
@@ -9216,7 +9256,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & regions::COMMAND_SEARCH != 0 {
             self.command_search.revision += 1;
         }
-        if regions & (regions::DOCUMENT|regions::BRUSH)!=0 {self.prepare_region_tools();}
+        if regions & (regions::DOCUMENT|regions::BRUSH)!=0 {
+            self.prepare_region_tools();
+            if std::mem::take(&mut self.host_requests_changed) { regions |= regions::HOST; }
+        }
         self.update_shader_idle();
         regions |= self.update_toolbar_context();
         self.sync_phone_bound_sliders();

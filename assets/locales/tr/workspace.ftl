@@ -724,3 +724,4 @@ workspace-tool-description-export-brush-set = Etkin fırça setini dışa aktar�
 workspace-tool-brush-set-description = Doğrudan bu fırça setine geçer
 workspace-refusal-brushes-changed-in-another-window = Fırçalar başka bir pencerede değiştirildi. Tekrar deneyin.
 workspace-tool-description-import-report = Özgün dosyadan değiştirilen veya içe aktarılmayan öğeleri inceleyin
+workspace-tool-description-selection-snap = Nesneyi kenarlarına kadar seçmek için içini boyayın

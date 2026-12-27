@@ -59,6 +59,15 @@ impl CanvasRenderer for AttachedRenderer {
     fn region_fits(&self, extent: [u32; 2]) -> bool {
         self.0.as_deref().is_none_or(|gpu| gpu.region_fits(extent))
     }
+    fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
+        self.0.as_deref().is_some_and(|gpu| gpu.snap_selection_available(extent))
+    }
+    fn object_weights_loaded(&self) -> bool {
+        self.0.as_deref().is_some_and(|gpu| gpu.object_weights_loaded())
+    }
+    fn load_object_weights(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
+        self.gpu()?.load_object_weights(bytes)
+    }
     fn memory_headroom(&self) -> Option<u64> {
         self.0.as_deref().and_then(CanvasRenderer::memory_headroom)
     }
@@ -147,6 +156,9 @@ impl CanvasRenderer for AttachedRenderer {
     }
     fn prepare_regions(&mut self, regions:Option<&layer_render::RegionPreparation>) {
         if let Some(gpu)=self.0.as_mut() {gpu.prepare_regions(regions);}
+    }
+    fn prepare_object_reading(&mut self, source: Option<&layer_render::RegionSource>) {
+        if let Some(gpu) = self.0.as_mut() { gpu.prepare_object_reading(source); }
     }
     fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
         self.0.as_mut()?.take_retouch_miss()

@@ -157,6 +157,12 @@ impl SnapshotGpu {
     pub fn memory_headroom(&self) -> Option<u64> {
         Some(self.factory.memory_budget().import_headroom_bytes())
     }
+    pub fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
+        self.factory.snap_selection_available(extent)
+    }
+    pub fn object_weights_loaded(&self) -> bool {
+        self.factory.object_weights_loaded()
+    }
     pub fn new_drawing_working_bytes(&self,viewport:[u32;2])->u64 {
         crate::memory::new_drawing_working_bytes(viewport,self.factory.unified_memory())
     }

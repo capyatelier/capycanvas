@@ -2477,8 +2477,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let prompt = self.cancel_perspective_prompt();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
-        let region = self.region_tools.cancellable();
-        self.abandon_region();
+        let snapping = self.region_tools.snapping();
+        let region = !snapping && self.region_tools.cancellable();
+        if !snapping { self.abandon_region(); }
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {

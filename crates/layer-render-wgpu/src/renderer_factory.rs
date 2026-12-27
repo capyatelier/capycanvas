@@ -18,6 +18,7 @@ struct Factory {
     shared: pipeline_device::DeviceRecipes,
     budget: layer_core::MemoryBudget,
     memory_device: layer_core::MemoryDevice,
+    object_weights: Mutex<Option<Arc<object_network::Weights>>>,
     #[cfg(target_arch = "wasm32")]
     memory_summary: Mutex<Option<Arc<layer_render::MemoryBudgetSummary>>>,
     #[cfg(target_arch = "wasm32")]
@@ -66,7 +67,7 @@ impl RendererFactory {
         let mut shared = pipeline_device::DeviceRecipes::from(device);
         shared.watercolor_carry = crate::watercolor::carry_variant_for_adapter(&adapter_info);
         shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
-        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
+        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device, object_weights: Mutex::new(None),
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
             #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
@@ -92,6 +93,33 @@ impl RendererFactory {
     }
     pub fn adapter(&self) -> &wgpu::Adapter { &self.0.adapter }
     pub(super) fn adapter_summary(&self) -> Arc<layer_render::GpuAdapter> { self.0.adapter_summary.clone() }
+    pub(super) fn object_weights_loaded(&self) -> bool {
+        self.0.object_weights.lock().unwrap().is_some()
+    }
+    pub(super) fn object_weights(&self) -> Option<Arc<object_network::Weights>> {
+        self.0.object_weights.lock().unwrap().clone()
+    }
+    pub(super) fn load_object_weights(&self, bytes: &[u8]) -> Result<(), GpuRasterError> {
+        let loaded = object_network::Weights::from_bytes(&self.0.device, bytes)?;
+        *self.0.object_weights.lock().unwrap() = Some(loaded);
+        Ok(())
+    }
+    pub(super) fn snap_working_bytes(&self, extent: [u32; 2]) -> u64 {
+        let limits = self.0.device.limits();
+        let eb = if self.0.device.features().contains(wgpu::Features::SHADER_F16) { 2 } else { 4 };
+        let weights_bytes = self.0.object_weights.lock().unwrap().as_ref().map(|w| w.buffer_bytes());
+        object_network::snap_working_bytes(extent, &limits, eb, weights_bytes)
+    }
+    pub fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
+        if self.0.adapter.get_info().backend == wgpu::Backend::Gl {
+            return false;
+        }
+        let limits = self.0.device.limits();
+        if !flood::fits(extent, &limits) || !object_network::snap_fits(extent, &limits) {
+            return false;
+        }
+        self.0.budget.ram_limit_bytes() >= self.snap_working_bytes(extent)
+    }
     pub fn device(&self) -> &wgpu::Device { &self.0.device }
     pub fn on_device_lost(&self) -> impl Fn(String) + Send + Sync + 'static { let loss = self.0.shared.loss.clone(); move |message| loss.report(message) }
     pub fn memory_device(&self) -> layer_core::MemoryDevice { self.0.memory_device }

@@ -1528,7 +1528,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             let label = self.state.settings_bar_title(key);
-            let mut items: Vec<_> = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+            let hide_hardness = phone && key == "select/brush" && self.snap_selection_active();
+            let mut items: Vec<_> = entries
+                .iter()
+                .filter(|e| e.visible && !(hide_hardness && e.id == "selection_brush_hardness"))
+                .filter_map(|e| e.item.clone())
+                .collect();
             if key == "vector_eraser" && self.has_brush_guides() {
                 items.push(self.brush_guides_bar_item());
             }

@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(brush, before);
         assert_eq!(brush.edit("selection_brush_size", 0., &canonical).unwrap_err(), "Size is out of range.");
         brush.edit("selection_brush_size", 48., &active).unwrap();
-        assert_eq!(brush.controls(&active).iter().find(|control| control.id == "selection_brush_size").unwrap().value, 48.);
+        assert_eq!(brush.controls(&active, false).iter().find(|control| control.id == "selection_brush_size").unwrap().value, 48.);
     }
 
     #[test]

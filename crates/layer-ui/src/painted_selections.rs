@@ -13,6 +13,8 @@ use std::{collections::VecDeque, sync::Arc};
 pub struct SelectionBrushOptions {
     pub subtract: bool,
     pub pressure_size: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snap: bool,
     size: f32,
     hardness: f32,
     opacity: f32,
@@ -22,6 +24,7 @@ impl Default for SelectionBrushOptions {
         Self {
             subtract: false,
             pressure_size: false,
+            snap: false,
             size: 32.,
             hardness: 1.,
             opacity: 1.,
@@ -58,17 +61,24 @@ impl SelectionBrushOptions {
             ),
         ]
     }
-    pub fn controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
+    pub fn controls(&self, localizer: &Localizer, snap: bool) -> Vec<ToolSetting> {
         self.fields().into_iter()
-        .map(|(id, label, value, numeric)| ToolSetting { preview: false,
-            id,
-            label: localizer.text(label),
-            label_id: label,
-            value,
-            numeric,
-            group_id: "",
-            group: std::sync::Arc::from(""),
-            details: Default::default(),
+        .map(|(id, label, value, numeric)| {
+            let mut details = crate::ToolSettingDetails::default();
+            if snap && matches!(id, "selection_brush_hardness" | "selection_brush_opacity") {
+                details.disabled = true;
+            }
+            ToolSetting {
+                preview: false,
+                id,
+                label: localizer.text(label),
+                label_id: label,
+                value,
+                numeric,
+                group_id: "",
+                group: std::sync::Arc::from(""),
+                details,
+            }
         })
         .collect()
     }
@@ -97,9 +107,91 @@ impl SelectionBrushOptions {
             ..Default::default()
         }
     }
+    fn brush_for_snap(&self) -> BrushSnapshot {
+        BrushSnapshot {
+            diameter: (self.size * SNAP_PAINTED_SHARE).max(1.2),
+            hardness: 1.,
+            flow: 1.,
+            spacing: 0.08,
+            color_rgba_linear: [1.; 4],
+            mappings: if self.pressure_size {
+                Arc::from([layer_core::BrushMapping::pressure_size()])
+            } else {
+                Arc::from([])
+            },
+            ..Default::default()
+        }
+    }
+}
+const SNAP_PAINTED_SHARE: f32 = 0.8;
+const SNAP_MARKS_CAPACITY: usize = 64;
+pub(super) const SNAP_MAX_STROKES: usize = 32;
+pub(super) const SNAP_MAX_POINTS: usize = 24;
+
+#[derive(Clone, Default)]
+pub(super) struct SnapMarks {
+    pub points: Vec<layer_render::SnapPoint>,
+    pub strokes: Vec<layer_render::SnapStroke>,
+}
+pub(super) struct SnapCapture {
+    pub adding: bool,
+    pub path: Vec<[f32; 2]>,
+    pub max_radius: f32,
+}
+pub(super) fn snap_points_along(path: &[[f32; 2]], max_radius: f32, max_side: u32) -> Vec<[f32; 2]> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    if path.len() == 1 {
+        return vec![path[0]];
+    }
+    let mut lengths = Vec::with_capacity(path.len());
+    lengths.push(0.0f32);
+    for w in path.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        lengths.push(lengths.last().unwrap() + len);
+    }
+    let total = *lengths.last().unwrap();
+    if total <= 1e-6 {
+        return vec![path[0]];
+    }
+    let step = (max_radius * 1.5).max(max_side as f32 / 20.0);
+    let count = ((total / step).round_ties_even() as usize + 1).clamp(2, 5);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let target = (i as f32 + 0.5) / count as f32 * total;
+        let idx = lengths.partition_point(|&l| l < target).saturating_sub(1).min(path.len() - 2);
+        let seg = lengths[idx + 1] - lengths[idx];
+        let t = if seg > 1e-6 { ((target - lengths[idx]) / seg).clamp(0.0, 1.0) } else { 0.0 };
+        out.push([
+            path[idx][0] + (path[idx + 1][0] - path[idx][0]) * t,
+            path[idx][1] + (path[idx + 1][1] - path[idx][1]) * t,
+        ]);
+    }
+    out
+}
+pub(super) fn snap_keep_points(
+    points: &[layer_render::SnapPoint],
+    adding: bool,
+    area: &Selection,
+    new_points: &[[f32; 2]],
+) -> Vec<layer_render::SnapPoint> {
+    let mut kept: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.adding == adding
+                || area.coverage_at(layer_core::Point { x: p.x.round() + 0.5, y: p.y.round() + 0.5 }) <= 0.5
+        })
+        .collect();
+    for &[x, y] in new_points {
+        kept.push(layer_render::SnapPoint { x, y, adding });
+    }
+    kept
 }
 struct Gesture {
     unfilled:Option<region_tools::EnclosurePaint>,
+    snap: Option<SnapCapture>,
     id: u64,
     owner: u64,
     target: SelectionTarget,
@@ -126,6 +218,7 @@ struct RegionJob {
 pub(super) struct PaintedSelections {
     next_id: u64,
     gestures: VecDeque<Gesture>,
+    marks: VecDeque<(layer_core::raster::ContentStamp, SnapMarks)>,
 }
 impl PaintedSelections {
     pub fn renderer_replaced(&mut self) {
@@ -136,6 +229,18 @@ impl PaintedSelections {
     }
     pub fn has_contact(&self) -> bool {
         self.gestures.back().is_some_and(|g| !g.ended)
+    }
+    pub fn marks_for(&self, version: layer_core::raster::ContentVersion) -> Option<SnapMarks> {
+        let id = version.identity();
+        self.marks.iter().rev().find(|(v, _)| *v == id).map(|(_, m)| m.clone())
+    }
+    pub fn remember_marks(&mut self, version: layer_core::raster::ContentVersion, marks: SnapMarks) {
+        let id = version.identity();
+        self.marks.retain(|(v, _)| *v != id);
+        self.marks.push_back((id, marks));
+        while self.marks.len() > SNAP_MARKS_CAPACITY {
+            self.marks.pop_front();
+        }
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
@@ -166,6 +271,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let id = self.painted_selections.next_id;
         self.painted_selections.gestures.push_back(Gesture {
             unfilled:None,
+            snap: None,
             id,
             owner:self.engine.document().owner,
             target,
@@ -303,11 +409,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return false;
         }
+        self.drop_last_selection_stroke();
+        true
+    }
+    pub(super) fn withdraw_selection_stroke(&mut self) -> bool {
+        if !self.region_tools.snapping() && self.painted_selections.gestures.iter().all(|g| g.snap.is_none()) { return false; }
+        if !self.withdraw_waiting_contact() {
+            match self.painted_selections.gestures.back() {
+                Some(g) if g.ended => {
+                    self.drop_last_selection_stroke();
+                    self.spend_stroke_undo(0);
+                }
+                Some(_) => return false,
+                None => self.abandon_region(),
+            }
+        }
+        true
+    }
+    pub(super) fn selection_stroke_left_nothing(&mut self) {
+        let pending = self.painted_selections.gestures.len() + usize::from(self.region_tools.snapping());
+        self.spend_stroke_undo(pending);
+    }
+    fn drop_last_selection_stroke(&mut self) {
         self.painted_selections.gestures.pop_back();
         if self.painted_selections.gestures.is_empty() {
             self.engine.backend_mut().cancel_selection_paint();
         }
-        true
+    }
+    pub(super) fn painting_selection(&self) -> bool {
+        self.painted_selections.busy() || self.region_tools.snapping()
     }
     pub(super) fn selection_brush_pen(&mut self, event: PenEvent) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED)
@@ -330,28 +460,37 @@ impl<R: CanvasRenderer> UiSession<R> {
             }else{refused(self.mask_brush_reason())?;}
             let physical_eraser =
                 event.tool == ToolKind::Eraser || event.flags.contains(SampleFlags::INVERTED);
-            let subtract = !unfilled && (physical_eraser
+            let mut subtract = !unfilled && (physical_eraser
                 || (self.effective_selection_mode() == SelectionMode::Subtract));
             let target = self
                 .selection_masks
                 .target()
                 .unwrap_or(SelectionTarget::Current);
             let mask = self.selection_masks.target().is_some();
+            let snap = !unfilled && !mask && self.snap_selection_active();
             if !mask
                 && subtract
                 && self.engine.document().working.selection.is_none()
                 && self.painted_selections.gestures.is_empty()
+                && !self.region_tools.busy()
             {
-                return Ok(());
+                if physical_eraser || !std::mem::take(&mut self.selection_tools.options.brush.subtract) { return Ok(()); }
+                subtract = false;
+                self.refresh_tools();
             }
             self.painted_selections.next_id = self.painted_selections.next_id.wrapping_add(1);
             let id = self.painted_selections.next_id;
+            let brush = if snap {
+                self.selection_tools.options.brush.brush_for_snap()
+            } else {
+                self.selection_paint_brush()
+            };
             let stroke = SelectionStroke::new(
                 id,
-                self.selection_paint_brush(),
+                brush,
                 self.state.camera.input_transform(),
                 self.engine.configured_pressure_curve().clone(),
-                (!mask && !unfilled).then_some(
+                (!mask && !unfilled && !snap).then_some(
                     6. * self
                         .logical_viewport
                         .map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]),
@@ -359,19 +498,31 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.working_symmetry(),
             );
             let paint=unfilled.then(||self.capture_enclosure_paint());
+            let snap_capture = snap.then(|| SnapCapture {
+                adding: !subtract,
+                path: Vec::new(),
+                max_radius: if self.selection_tools.options.brush.pressure_size {
+                    0.0
+                } else {
+                    self.selection_tools.options.brush.size * 0.5
+                },
+            });
             self.painted_selections.gestures.push_back(Gesture {
                 unfilled:paint,
+                snap: snap_capture,
                 id,
                 owner:self.engine.document().owner,
                 target,
                 mode: if mask {
                     SelectionPaintMode::Gray
+                } else if snap {
+                    SelectionPaintMode::Add
                 } else if subtract {
                     SelectionPaintMode::Subtract
                 } else {
                     SelectionPaintMode::Add
                 },
-                opacity: if mask || unfilled {
+                opacity: if mask || unfilled || snap {
                     1.
                 } else {
                     self.selection_tools.options.brush.opacity
@@ -388,6 +539,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 update: None,
             });
         }
+        let extent = self.engine.document().composition().size;
+        let doc_pos = self.state.camera.input_transform().map(event.surface_position);
         let Some(gesture) = self
             .painted_selections
             .gestures
@@ -404,7 +557,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             gesture.chunks.push_back((Vec::new(), None));
         }
         let (dabs, _) = gesture.chunks.back_mut().unwrap();
+        let before_dabs = dabs.len();
         let areas = gesture.stroke.push(event, dabs);
+        if let Some(snap) = &mut gesture.snap
+            && matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up)
+            && doc_pos.x.is_finite()
+            && doc_pos.y.is_finite()
+        {
+            let max_x = extent[0].saturating_sub(1) as f32;
+            let max_y = extent[1].saturating_sub(1) as f32;
+            let pt = [(doc_pos.x - 0.5).clamp(0.0, max_x), (doc_pos.y - 0.5).clamp(0.0, max_y)];
+            if snap.path.last().is_none_or(|last| (last[0] - pt[0]).hypot(last[1] - pt[1]) > 1e-4) {
+                snap.path.push(pt);
+            }
+            for dab in &dabs[before_dabs..] {
+                let r = dab.radii[0].max(dab.radii[1]) / SNAP_PAINTED_SHARE;
+                if r > snap.max_radius {
+                    snap.max_radius = r;
+                }
+            }
+        }
         for area in areas {
             gesture.chunks.push_back((Vec::new(), Some(Arc::new(area))));
         }
@@ -476,7 +648,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .painted_selections
             .gestures
             .front()
-            .is_some_and(|g| g.capturing && (g.unfilled.is_none() || !(self.region_tools.busy() || self.region_tools.publishing_edit())))
+            .is_some_and(|g| g.capturing && ((g.unfilled.is_none() && g.snap.is_none()) || !(self.region_tools.busy() || self.region_tools.publishing_edit())))
             && !self.engine.raster_backing_pending()
             && let Some(result) = self.engine.backend_mut().take_selection_paint()
         {
@@ -491,7 +663,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(paint)=gesture.unfilled {
                 self.engine.backend_mut().cancel_selection_paint();
                 if result.changed {self.enclose_painted_footprint(Selection::pixels(result.pixels),paint);}
-            } else if result.changed {
+            } else if result.changed && gesture.snap.is_none() {
                 let selection = Selection::pixels(result.pixels);
                 let edit = self
                     .engine
@@ -500,25 +672,28 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .map_err(error)?;
                 self.layer_edit(edit)?;
                 changed |= regions::DOCUMENT | regions::COMMANDS;
+            } else if let Some(snap) = gesture.snap && result.changed && self.request_snap_selection(Selection::pixels(result.pixels), snap) {
             } else {
                 self.engine.backend_mut().cancel_selection_paint();
+                self.selection_stroke_left_nothing();
             }
         }
         if let Some(target) = self
             .painted_selections
             .gestures
             .front()
-            .filter(|g| g.before.is_none())
+            .filter(|g| g.before.is_none() && (g.snap.is_some() || !self.region_tools.snapping()))
             .map(|g| g.target)
         {
-            let before = Arc::new(if self.painted_selections.gestures.front().unwrap().unfilled.is_some() {Selection::empty()}else{self.mask_coverage(target)?});
+            let front = self.painted_selections.gestures.front().unwrap();
+            let before = Arc::new(if front.unfilled.is_some() || front.snap.is_some() {Selection::empty()}else{self.mask_coverage(target)?});
             self.painted_selections.gestures.front_mut().unwrap().before = Some(before);
         }
         if let Some(gesture) = self
             .painted_selections
             .gestures
             .front_mut()
-            .filter(|g| !g.capturing)
+            .filter(|g| !g.capturing && g.before.is_some())
         {
             if gesture.update.is_none() {
                 if gesture.ended && gesture.chunks.is_empty() {
@@ -558,6 +733,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn refuse_selection_memory(&mut self) -> u32 {
         self.painted_selections.renderer_replaced();
         self.engine.backend_mut().cancel_selection_paint();
+        self.selection_stroke_left_nothing();
         self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
         regions::COMMANDS
     }

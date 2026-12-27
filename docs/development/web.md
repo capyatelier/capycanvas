@@ -34,7 +34,10 @@ Chromium.
 
 `./apps/layer-web-gpu/run.sh` builds the ctk app into `apps/layer-web-gpu/site`
 and serves it at `http://127.0.0.1:4174` (`LAYER_WEB_GPU_PORT`,
-`LAYER_WEB_GPU_SITE`). The page calls `start` with its glue URL so Workers can
+`LAYER_WEB_GPU_SITE`). Development runs from `run.sh` have no packaged files
+(`credits.json`, `models/selection.bin`); run `node apps/layer-web-gpu/package.mjs`
+and serve `dist/capycanvas` ([Web packaging](web-packaging.md)) when testing them.
+The page calls `start` with its glue URL so Workers can
 instantiate the same module: byte jobs run on `ctk-web` worker lanes, and
 workspaces use its `workspace-store.js` on `workspace-worker.js`. The page hands
 `store-worker.js` to `configure_store_transport`; `layer_host::browser_recovery`

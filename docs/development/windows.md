@@ -105,9 +105,10 @@ storage never hand launches to each other.
 
 Build a Windows 11 ZIP for the PC's native architecture from a committed
 checkout, then check it on an unlocked desktop. `package.ps1` requires Node.js on
-`PATH` to generate `packaged/credits.json` and `packaged/packaged-files.json`
-through `tools/build/packaged-files.mjs`; normal development builds do not need
-Node.js.
+`PATH` to generate `packaged/` (`packaged-files.json`, `credits.json` and
+`models/selection.bin`) through `tools/build/packaged-files.mjs`; normal
+development builds do not need Node.js and omit packaged files (use
+`package.ps1` when testing Credits or Snap to edges).
 
 ```powershell
 ./apps/layer-windows-gpu/packaging/package.ps1

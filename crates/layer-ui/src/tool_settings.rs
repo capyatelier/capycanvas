@@ -2745,7 +2745,7 @@ mod tests {
             controls.extend(selection.edge_controls(localizer));
             selection.constraint = crate::SelectionConstraint::Size;
             controls.extend(selection.controls(localizer));
-            controls.extend(crate::SelectionBrushOptions::default().controls(localizer));
+            controls.extend(crate::SelectionBrushOptions::default().controls(localizer, false));
             controls.extend(crate::TonalOptions { tone: 7, ..Default::default() }.controls(localizer));
             controls
         };

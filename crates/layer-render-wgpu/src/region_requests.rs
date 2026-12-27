@@ -11,6 +11,14 @@ mod cache;
 #[path = "region_areas.rs"]
 mod areas;
 
+pub(crate) fn same_region_source(
+    r: &WgpuRasterizer,
+    old: &layer_render::RegionSource,
+    new: &layer_render::RegionSource,
+) -> bool {
+    cache::same_source(r, old, new)
+}
+
 const CLASSIFIED_TILES:usize=4;
 const MAX_PIECES:u32=256;
 const GROW_WITHIN:std::time::Duration=std::time::Duration::from_millis(8);
@@ -52,6 +60,7 @@ pub(super) struct RegionRequests {
     pieces: u32,
     submitted: u64,
     areas: Option<areas::AreasJob>,
+    snap: Option<object_network::SnapJob>,
     running: Option<Running>,
     /// Rasterizes a warp mesh for selections resampled through it.
     positions: Option<paint_transform::mesh::Positions>,
@@ -91,6 +100,7 @@ impl RegionRequests {
         self.flood.storage_bytes()
             + self.raw.storage_bytes()
             + self.areas.as_ref().map_or(0,areas::AreasJob::storage_bytes)
+            + self.snap.as_ref().map_or(0, object_network::SnapJob::storage_bytes)
             + self.cache.as_ref().map_or(0,|cache|cache.seeds.size())
             + self.cache.as_ref().and_then(|cache|cache.mask.as_ref()).filter(|mask|self.raw.mask().as_ref()!=Some(mask)).map_or(0,wgpu::Buffer::size)
             + self.stop_mask.as_ref().map_or(0,wgpu::Buffer::size)
@@ -118,6 +128,7 @@ impl RegionRequests {
             latest: None,
             footprint: 0,
             areas: None,
+            snap: None,
             running: None,
             positions: None,
             rx: None,
@@ -138,6 +149,7 @@ impl RegionRequests {
         self.compiling = None;
         self.awaiting = None;
         self.areas = None;
+        self.snap = None;
         self.running = None;
         self.lease = None;
         if self.pending.take().is_some() {
@@ -464,6 +476,9 @@ impl RegionRequests {
         if let Some(job) = &self.areas {
             return job.demand(r);
         }
+        if let Some(job) = &self.snap {
+            return job.demand(r);
+        }
         if let Some((_, wait)) = &self.waiting {
             if !self.slot_free() && let Outstanding::Blocked(input) = gpu_wait(&|| self.slot_free()) {
                 return Some(Outstanding::Blocked(input));
@@ -513,7 +528,7 @@ impl RegionRequests {
     }
     pub fn background_pending(&self)->bool {self.preparation.as_ref().is_some_and(|preparation|!preparation.recipes.ready() || self.cache.as_ref().is_none_or(|cache|!cache.ready || !cache.submitted()))}
     fn prewarm_idle(&self,r:&WgpuRasterizer)->bool {
-        self.pending.is_none() && self.waiting.is_none() && self.running.is_none() && self.areas.is_none() && r.compilation.is_idle() && r.compilation.check().is_ok()
+        self.pending.is_none() && self.waiting.is_none() && self.running.is_none() && self.areas.is_none() && self.snap.is_none() && r.compilation.is_idle() && r.compilation.check().is_ok()
             && flood::fits(r.document_extent,&r.device.limits())
     }
     fn prewarm_outstanding(&self,r:&WgpuRasterizer)->Option<frame_demand::Outstanding> {
@@ -551,7 +566,7 @@ impl RegionRequests {
         request: RegionRequest,
         allowance: frame_demand::Allowance,
     ) -> Result<bool, GpuRasterError> {
-        if self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() {
+        if self.pending.is_some() || self.waiting.is_some() || self.running.is_some() || self.areas.is_some() || self.snap.is_some() {
             return Ok(false);
         }
         self.compiling=None;self.awaiting=None;
@@ -1011,7 +1026,7 @@ impl WgpuRasterizer {
             Arc::new(recipes)
         });
         let Some(mut regions)=self.regions.take() else {return;};
-        if regions.areas.is_some() {self.keep_regions(regions);return;}
+        if regions.areas.is_some() || regions.snap.is_some() {self.keep_regions(regions);return;}
         if invalid && regions.pending.is_none() && regions.waiting.is_none() && regions.running.is_none() {
             regions.raw.cancel();regions.flood.cancel_lines();
             if regions.cache.as_ref().is_some_and(|cache|!cache.ready) {regions.cache=None;}
@@ -1039,14 +1054,20 @@ impl WgpuRasterizer {
         self.regions.as_ref().and_then(|regions| regions.active_demand(self)) == Some(frame_demand::Outstanding::Runnable)
     }
     pub(super) fn regions_outstanding(&self) -> Option<frame_demand::Outstanding> {
-        let regions = self.regions.as_ref()?;
-        if let Some(state) = regions.active_demand(self) {
-            return (state != frame_demand::Outstanding::Runnable).then_some(state);
+        if let Some(regions) = self.regions.as_ref() {
+            if let Some(state) = regions.active_demand(self) {
+                return (state != frame_demand::Outstanding::Runnable).then_some(state);
+            }
+            if let Some(state) = regions.prewarm_outstanding(self) {
+                return Some(state);
+            }
         }
-        regions.prewarm_outstanding(self)
+        self.object_reading_outstanding()
     }
     pub(super) fn region_results_awaited(&self) -> bool {
-        self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some() || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
+        self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some()
+            || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
+            || r.snap.as_ref().is_some_and(|job| job.awaits_result(self))
             || r.waiting.as_ref().is_some_and(|(_,wait)|matches!(wait,frame_demand::UnitWait::Ready(_))))
     }
     pub fn region_cache_prepared(&self) -> bool {
@@ -1055,7 +1076,7 @@ impl WgpuRasterizer {
     pub fn region_pending(&self) -> bool {
         self.regions
             .as_ref()
-            .is_some_and(|r| r.pending.is_some() || r.waiting.is_some() || r.running.is_some() || r.areas.is_some())
+            .is_some_and(|r| r.pending.is_some() || r.waiting.is_some() || r.running.is_some() || r.areas.is_some() || r.snap.is_some())
     }
     pub(super) fn cancel_region(&mut self) {
         if let Some(mut regions) = self.regions.take() {
@@ -1073,7 +1094,7 @@ impl WgpuRasterizer {
             .regions
             .take()
             .unwrap_or_else(|| RegionRequests::new(self));
-        if regions.pending.is_some() || regions.waiting.is_some() || regions.running.is_some() || regions.areas.is_some() {self.keep_regions(regions);return Ok(false);}
+        if regions.pending.is_some() || regions.waiting.is_some() || regions.running.is_some() || regions.areas.is_some() || regions.snap.is_some() {self.keep_regions(regions);return Ok(false);}
         regions.sampling=region_sources::Sampling::Transparent;
         regions.cache_request=None;regions.scope=None;
         if let RegionTask::Fill {request,..}=&task {
@@ -1087,8 +1108,12 @@ impl WgpuRasterizer {
             regions=self.regions.take().unwrap();
         }
         regions.fill_seed=None;regions.footprint=regions.raw.committed();
-        let (request,fill)=match &task {RegionTask::Fill {request,target,..}=>(request,Some(*target)),RegionTask::Mask(request)|RegionTask::FlatAreas(request)=>(request,None)};
-        regions.lease=Some(self.wet.lease(cache::read_targets(self.artwork_frame.as_ref().map(|frame|frame.scene.view()),&request.source).into_iter().chain(fill)));
+        let (source_ref, fill) = match &task {
+            RegionTask::Fill { request, target, .. } => (&request.source, Some(*target)),
+            RegionTask::Mask(request) | RegionTask::FlatAreas(request) => (&request.source, None),
+            RegionTask::Snap(request) => (&request.source, None),
+        };
+        regions.lease=Some(self.wet.lease(cache::read_targets(self.artwork_frame.as_ref().map(|frame|frame.scene.view()), source_ref).into_iter().chain(fill)));
         let result = match task {
             RegionTask::Fill {request,target,position}=>{
                 regions.fill_seed=Some((target,position,None));
@@ -1096,6 +1121,20 @@ impl WgpuRasterizer {
             },
             RegionTask::Mask(request)=>regions.start(self,request,frame_demand::Allowance::Fresh),
             RegionTask::FlatAreas(request)=>{regions.areas=Some(areas::AreasJob::new(request));Ok(true)},
+            RegionTask::Snap(request) => {
+                if self.document_extent.contains(&0) || !self.factory.snap_selection_available(self.document_extent) {
+                    Err(GpuRasterError::ExtentUnsupported)
+                } else {
+                    let already = self.object_reading_storage_bytes() + regions.flood.storage_bytes();
+                    let needed = self.factory.snap_working_bytes(self.document_extent).saturating_sub(already);
+                    if self.factory.memory_budget().import_headroom_bytes() < needed {
+                        Err(GpuRasterError::StrokeMemory)
+                    } else {
+                        regions.snap = Some(object_network::SnapJob::new(*request, self.document_extent));
+                        Ok(true)
+                    }
+                }
+            }
         };
         if result.is_err() { regions.cancel(); }
         self.keep_regions(regions);
@@ -1110,6 +1149,44 @@ impl WgpuRasterizer {
             if result.is_err() {regions.cancel();}
             self.keep_regions(regions);
             return result.transpose();
+        }
+        if self.regions.as_ref()?.snap.is_some() {
+            let mut regions = self.regions.take().unwrap();
+            let mut job = regions.snap.take().unwrap();
+            let res: Result<(), GpuRasterError> = match job.advance(self, &mut regions.flood) {
+                Ok(object_network::SnapAdvance::Pending) => {
+                    regions.snap = Some(job);
+                    Ok(())
+                }
+                Ok(object_network::SnapAdvance::Refine(handoff)) => {
+                    match job.prepare_refinement(self, regions.refiner(self), handoff) {
+                        Ok(None) => {
+                            regions.snap = Some(job);
+                            Ok(())
+                        }
+                        Ok(Some((encoder, refine_job, request_id))) => {
+                            let running = Running {
+                                flood: flood::Chunks::default(),
+                                then: Then::Refine(refine_job),
+                                request_id,
+                                probe: None,
+                                placement: layer_core::Affine::IDENTITY,
+                                levels: Vec::new(),
+                                underfill: None,
+                                next: None,
+                            };
+                            regions.advance(self, encoder, running)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if res.is_err() {
+                regions.cancel();
+            }
+            self.keep_regions(regions);
+            return res.err().map(Err);
         }
         let regions=self.regions.as_mut()?;regions.pieces=regions.pace.lock().unwrap().pieces;
         if let Some(failure)=regions.waiting.as_ref().and_then(|(_,wait)|wait.ended()) {

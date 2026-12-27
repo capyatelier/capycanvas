@@ -169,7 +169,7 @@ val generateRustNotices by tasks.registering(Exec::class) {
     workingDir = rootDir.resolve("../..")
     commandLine(listOf("node", script.absolutePath, rootDir.resolve("../layer-android-gpu/Cargo.toml").absolutePath, packagedOut.absolutePath) + capyAbis)
     inputs.file(script)
-    inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("../../THIRD_PARTY_NOTICES.md"), rootDir.resolve("../layer-android-gpu/Cargo.toml"))
+    inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("../../THIRD_PARTY_NOTICES.md"), rootDir.resolve("../../assets/models/selection.bin"), rootDir.resolve("../layer-android-gpu/Cargo.toml"))
     inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/Cargo.toml") })
     inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/Cargo.toml", "**/LICENSE*", "**/COPYING*") })
     inputs.files(fileTree(rootDir.resolve("../../tools/build")) { include("dependency-notices.mjs", "packaged-files.mjs", "about.toml", "licenses/**") })

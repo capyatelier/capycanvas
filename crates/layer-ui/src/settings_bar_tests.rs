@@ -1929,7 +1929,7 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
         (CommandId::AutoSelect, vec!["selection-mode", "tolerance", "close-gaps"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
         (CommandId::ColorSelect, vec!["selection-mode", "tolerance"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
         (CommandId::TonalSelect, vec!["selection-mode", "tonal-tones", "tonal_softness"], vec!["selection_feather"]),
-        (CommandId::SelectionBrush, vec!["selection-mode", "selection_brush_size", "selection_brush_hardness"], vec!["selection_brush_opacity", "selection_brush_pressure"]),
+        (CommandId::SelectionBrush, vec!["selection-mode", "selection_brush_size", "selection_snap", "selection_brush_hardness"], vec!["selection_brush_opacity", "selection_brush_pressure"]),
     ] {
         invoke(&mut s, cmd);
         assert_eq!(visible_ids(&s), expected_vis, "{cmd:?} visible");

@@ -183,6 +183,33 @@ Hardware checks live in `layer_tests::selection_options`,
 `layer_tests::selection_painting` and the existing selection and region tests.
 Keep machine-specific logs and screenshots in ignored `artifacts/`, not Git.
 
+## Snap to edges
+
+With Snap on, a Paint selection stroke selects the thing it was painted over, or
+takes it off. A small neural network on the device decides which pixels belong to
+it. It only selects: it never makes or changes pixels, and nothing leaves the
+device. [`tools/selection-model`](../../tools/selection-model/README.md) holds the
+network's weights, the scripts that train it and its scores.
+
+- `region_tools.rs` asks for `assets/models/selection.bin` the first time Snap is the
+  tool in hand (`HostRequestKind::LoadSelectionModel`); hosts read it as a
+  [packaged file](../development/linux.md) off the UI thread.
+- `object_network/` runs it in WGSL. `reading.rs` reads the picture once per source,
+  at most 1,024 px on the long side, in small steps between frames, while Paint
+  selection with Snap is the tool in hand. `answer.rs` answers each lifted stroke from
+  that reading, all earlier strokes and the current selection.
+- `snap.rs` moves the answer's outline onto the picture's edges at full size, and
+  changes only what the stroke's own answer reaches. The result goes through the same
+  commit as any painted selection: one edit, one undo step.
+- A lifted stroke counts. Commands and plain strokes that follow wait for its answer;
+  Escape alone drops the newest one.
+- Add, Subtract, the pen's eraser and Alt choose adding or taking off. Quick Mask
+  and Selection Layers paint without Snap.
+- OpenGL devices have no Snap. The switch is dimmed and says so.
+
+`object_network/tests.rs` and `snap_tests.rs` check the numbers against the training
+code's own answers on pictures made in the tests.
+
 ## Paintable coverage and saved masks
 
 `selection_stroke.rs` shares the ordinary dab generator; Paint selection indexes

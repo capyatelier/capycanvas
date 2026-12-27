@@ -371,6 +371,9 @@ fn entry(
                 tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective },
             },
         } => Some(MessageId::COMMANDS_ALIAS_PERSPECTIVE),
+        UiAction::Selection {
+            action: SelectionAction::QuickSelection,
+        } => Some(MessageId::COMMANDS_ALIAS_QUICK_SELECTION),
         _ => None,
     };
     let english = Localizer::shared(UiLanguage::English);
@@ -418,6 +421,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             SpotHeal => l.text(MessageId::COMMANDS_HELP_SPOT_HEAL).to_string(),
             Select => l.text(MessageId::COMMANDS_HELP_SELECT).to_string(),
             SelectionBrush => l.text(MessageId::COMMANDS_HELP_SELECTION_BRUSH).to_string(),
+            SelectionSnap => l.text(MessageId::COMMANDS_HELP_SELECTION_SNAP).to_string(),
             SelectionIntersect => l.text(MessageId::COMMANDS_HELP_SELECTION_INTERSECT).to_string(),
             SelectionVisible => l.text(MessageId::COMMANDS_HELP_SELECTION_VISIBLE).to_string(),
             SelectionEditing => l.text(MessageId::COMMANDS_HELP_SELECTION_EDITING).to_string(),
@@ -519,6 +523,9 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             _ => String::new(),
         },
         UiAction::CycleTool { .. } => l.text(MessageId::COMMANDS_CYCLE_THROUGH_TOOLS_IN_THIS_FAMILY).to_string(),
+        UiAction::Selection { action: SelectionAction::QuickSelection } => {
+            l.text(MessageId::COMMANDS_HELP_SELECTION_SNAP).to_string()
+        }
         _ => String::new(),
     }
 }
@@ -662,6 +669,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (settings, platform, l),
             ));
         }
+        let quick_label = command_text(
+            l,
+            MessageId::COMMANDS_PATH,
+            &[
+                ("path", l.text(MessageId::COMMAND_SELECTION_BRUSH).to_string()),
+                ("label", l.text(MessageId::COMMAND_SELECTION_SNAP).to_string()),
+            ],
+        );
+        entries.push(entry(
+            &quick_label,
+            l.text(MessageId::COMMANDS_TOOLS),
+            UiAction::Selection { action: SelectionAction::QuickSelection },
+            idle && self.snap_refusal().is_none(),
+            Some(self.snap_selection_active()),
+            (settings, platform, l),
+        ));
         for family in ToolFamily::ALL {
             entries.push(entry(
                 family.localized_label(l),
@@ -1330,6 +1353,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::MaskSelection => l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER),
             C::SelectionVisible => l.text(MessageId::COMMANDS_CHOOSE_A_SELECTION_TOOL_FIRST),
             C::SelectionEditing | C::SelectionReference => l.text(MessageId::COMMANDS_CHOOSE_A_SELECTION_OR_RETOUCHING_TOOL_FIRST),
+            C::SelectionSnap => l.text(self.snap_refusal().unwrap_or(MessageId::COMMANDS_CHOOSE_A_SELECTION_TOOL_FIRST)),
             C::CloneSourceArm | C::CloneAligned | C::CloneFlipHorizontal | C::CloneFlipVertical | C::CloneResetOffset
                 if self.state.brush.tool == Tool::SpotHeal && self.retouching() =>
             {
@@ -1398,6 +1422,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             .scene().occurrence(document.working.occurrence.unwrap_or_default())
             .and_then(|l| art_layers::apply_mask_refusal(l.kind(), self.localization()));
         let reason = match action {
+            UiAction::Selection { action: SelectionAction::QuickSelection } => {
+                self.snap_refusal().map(|reason| l.text(reason).to_string())
+            }
             UiAction::Layer { action: LayerAction::GroupSelected } => {
                 document.group_layers_edit(&roots, layer_core::LayerBlend::Normal, "").err().map(|e| layer_error(e, l).to_string())
             }
@@ -1534,6 +1561,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .entries
             .iter()
             .filter(|entry| entry.action.is_some() && entry.descriptor.id != "command.search_commands"
+                && (entry.descriptor.enabled || entry.descriptor.id != "command.selection_snap")
                 && !(brushes_hidden && entry.category == EntryCategory::Brushes))
             .filter_map(|entry| {
                 let (kind, score) = [&entry.label_search, &entry.canonical_search, &entry.alias_search].into_iter()

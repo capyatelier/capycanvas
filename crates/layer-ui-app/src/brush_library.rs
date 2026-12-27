@@ -26,7 +26,7 @@ use layer_ui_kit::components::brush_library::{
     LibraryPhoneLayout, SingleColumnPickerLayout, default_row_width, default_set_width,
     library_narrow_rename_field_rect, library_set_rename_field_rect, narrow_chip_width,
     paint_library_button, paint_library_drag_overlay, paint_library_error_pill,
-    paint_library_set_row,
+    paint_library_set_row, RowTrailing,
 };
 use layer_ui_kit::components::controls::{
     BrushLibraryRowSpec, BrushPreviewRowSpec, brush_library_row_height, paint_brush_preview_row,
@@ -57,7 +57,7 @@ const A11Y_MOVE_DOWN: i32 = 2;
 pub enum LibraryItem {
     Back, Search, Recent, Set(SetKey), SetRename, NewSet,
     Brush(u32), BrushChevron(u32), BrushSwipeAction(u32, u8), SetSwipeAction(SetKey, u8),
-    ToolSet(ToolSlotId), ToolRow(ToolVariant), FilterSet(u64), FilterRow(u64),
+    ToolSet(ToolSlotId), ToolRow(ToolVariant), ToolChevron(ToolVariant), FilterSet(u64), FilterRow(u64),
 }
 
 fn picker_set_item(key: &layer_ui::DrawerPickerSetKey) -> LibraryItem {
@@ -442,7 +442,7 @@ impl BrushLibraryHost {
         };
         if let Some(tp) = view.drawer_picker.as_deref() {
             if tp.picker.is_single_column() {
-                self.paint_single_column_picker(frame_ctx, out, mount, rect, tp, theme, bottom_clearance[0].max(bottom_clearance[1]));
+                self.paint_single_column_picker(frame_ctx, out, mount, rect, tp, loc, theme, view.phone, bottom_clearance[0].max(bottom_clearance[1]));
                 return;
             }
             if let Some(vp) = strip_vp {
@@ -499,7 +499,9 @@ impl BrushLibraryHost {
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
         vp: Rect,
         tp: &DrawerPickerView,
+        loc: &Localizer,
         theme: &CapyTheme,
+        phone: bool,
         bottom_extra: f32,
     ) {
         self.list_bounds.set(vp);
@@ -522,6 +524,7 @@ impl BrushLibraryHost {
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
         let pad = theme.metrics.drawer.padding;
         let row_w = (vp.width - pad * 2.0).max(0.0);
+        let chev_tip = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
         self.rows_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
             for (idx, row) in tp.rows.iter().enumerate() {
                 let r = Rect::new(vp.x + pad, vp.y + layout.row_y[idx], row_w, layout.row_height);
@@ -545,9 +548,23 @@ impl BrushLibraryHost {
                 let st = MountedButton { hit, node, enabled: row.item.enabled && offered }
                     .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
                     .with(Interaction::SELECTED, row.item.selected);
-                with_scroll_top_fade(out, r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, picker_row_item(&row.key), r, row.item.icon, &row.item.label, None, st, false, false, false);
+                let chevron = match &row.key {
+                    layer_ui::DrawerPickerRowKey::Tool { variant: variant @ ToolVariant::Command { command } }
+                        if phone && tp.picker == layer_ui::DrawerPicker::Select && row.item.selected && row.item.enabled && offered
+                            && layer_ui::SelectionTool::ALL.iter().any(|tool| tool.command() == *command) =>
+                    {
+                        Some(mount.form_hit(form_part(LibraryItem::ToolChevron(*variant), FormTarget::Activate), &chev_tip))
+                    }
+                    _ => None,
+                };
+                let trailing = chevron.as_ref().map_or(RowTrailing::None, |(hit, node)| RowTrailing::Chevron(out.interaction_for_owned(&owner, hit, Some(*node))));
+                let chevron_rect = with_scroll_top_fade(out, r, vp, offset_y, |out| {
+                    paint_library_set_row(out, theme, picker_row_item(&row.key), r, row.item.icon, &row.item.label, trailing, st, false, false, false)
                 });
+                if let Some(((hit, node), rect)) = chevron.zip(chevron_rect) {
+                    MountedButton { hit, node, enabled: true }
+                        .bind(out, owner, rect, ButtonParent::Node(list_node), || ctk::a11y::action_button(chev_tip.as_ref(), rect));
+                }
             }
         });
     }
@@ -575,7 +592,7 @@ impl BrushLibraryHost {
                     .with(Interaction::SELECTED, set.selected);
                 let count = set.count.to_string();
                 with_scroll_top_fade(out, r, vp, oy, |out| {
-                    paint_library_set_row(out, theme, picker_set_item(&set.key), r, set.icon, &set.label, Some(&count), st, false, false, false);
+                    paint_library_set_row(out, theme, picker_set_item(&set.key), r, set.icon, &set.label, RowTrailing::Count(&count), st, false, false, false);
                 });
             }
         });
@@ -623,7 +640,7 @@ impl BrushLibraryHost {
                             accent_ring: false, chevron: None, swipe_offset: 0.0, lifted: false, flush_horizontal,
                             raise_preview: false,
                         }),
-                    });
+                    })
                 });
             },
             |idx, r| (item_node(picker_row_item(&tp.rows[idx].key), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, r)),
@@ -669,7 +686,7 @@ impl BrushLibraryHost {
             let recent_selected = matches!(lib.source, LibrarySource::Recent);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, in_scroll_hit_range(recent_r.translate(0.0, -offset_y), vp), recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
                 with_scroll_top_fade(out, recent_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, LibraryItem::Recent, recent_r, "layer-star-symbolic", &recent_label, None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::Recent, recent_r, "layer-star-symbolic", &recent_label, RowTrailing::None, st, false, false, false);
                 });
             }
 
@@ -688,7 +705,7 @@ impl BrushLibraryHost {
                 if lib.renaming_set == Some(set.key) && self.rename.is_open() {
                     let st = Interaction::NONE.with(Interaction::SELECTED, set.selected);
                     with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
-                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), row_r, set.icon, "", None, st, false, false, false);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), row_r, set.icon, "", RowTrailing::None, st, false, false, false);
                         let field_r = library_set_rename_field_rect(theme, row_r);
                         self.paint_rename_field(out, mount, field_r, vp, lib, loc, theme);
                     });
@@ -708,7 +725,7 @@ impl BrushLibraryHost {
                 with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
                     let paint_inner = |out: &mut CapyPaintCtx<'_>| {
                         let count = set.count.to_string();
-                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), shifted, set.icon, &set.label, Some(&count), st, lifted, set.highlighted || drop_into, drop_into);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), shifted, set.icon, &set.label, RowTrailing::Count(&count), st, lifted, set.highlighted || drop_into, drop_into);
                     };
                     if swipe_off > 0.0 { out.with_clip(row_r, Radii::ZERO, paint_inner); } else { paint_inner(out); }
                 });
@@ -726,7 +743,7 @@ impl BrushLibraryHost {
             let new_r = Rect::new(vp.x + pad_x, vp.y + new_rel_y, row_w, row_h);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::NewSet, &new_set_label, new_r, vp, in_scroll_hit_range(new_r.translate(0.0, -offset_y), vp), false, || ctk::a11y::action_button(new_set_label.as_ref(), new_r)) {
                 with_scroll_top_fade(out, new_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, LibraryItem::NewSet, new_r, "layer-plus-symbolic", &new_set_label, None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::NewSet, new_r, "layer-plus-symbolic", &new_set_label, RowTrailing::None, st, false, false, false);
                 });
             }
         });
@@ -1242,7 +1259,7 @@ pub(crate) fn toggle_search(ctx: &mut CapyEventCtx<'_>, _snap: &UiSnapshot, view
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<ctk::LeafOffers> {
     let FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate } = part else { return None };
     let view = presented_snap(ctx)?.brush_settings.as_deref()?;
-    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) {
+    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::ToolChevron(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) {
         return Some(GestureOffers::TAP.into());
     }
     let lib = view.library.as_deref()?;
@@ -1318,6 +1335,11 @@ pub(crate) fn activate_item(
             ctx.state_mut().brush_settings.library.search_open = false;
             act(BrushLibraryAction::SelectDrawerPickerSet { key })
         }
+        LibraryItem::ToolChevron(_) => {
+            Some(Update::intent(AppIntent::from(UiAction::Phone {
+                action: layer_ui::PhoneAction::SelectionToolBar,
+            })))
+        }
         LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => {
             let row = ctx.snapshot()?.brush_settings.as_deref()?.drawer_picker.as_deref()?
                 .rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
@@ -1351,6 +1373,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
             r.source_file.as_deref().map_or_else(|| r.label.to_string(), |f| format!("{} · {f}", r.label))
         }),
         LibraryItem::BrushChevron(_) => Some(layer_ui::CommandId::EditBrush.localized_label(loc).to_string()),
+        LibraryItem::ToolChevron(_) => Some(layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc).to_string()),
         LibraryItem::Set(set) => lib.and_then(|l| l.sets.iter().find(|s| s.key == set)).map(|s| s.label.to_string()),
         LibraryItem::ToolSet(_) | LibraryItem::FilterSet(_) => view.drawer_picker.as_deref().and_then(|p| p.sets.iter().find(|s| picker_set_item(&s.key) == item)).map(|s| s.label.to_string()),
         LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => view.drawer_picker.as_deref().and_then(|p| p.rows.iter().find(|r| picker_row_item(&r.key) == item)).map(|r| r.item.disabled_reason.as_deref().or(r.item.tooltip.as_deref()).unwrap_or(&r.item.label).to_string()),
@@ -2913,6 +2936,8 @@ mod tests {
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Add), FormTarget::Activate).is_none());
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).is_some());
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::RectangleSelect }))), FormTarget::Activate).is_some());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolChevron(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).is_some());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolChevron(ToolVariant::Command { command: CommandId::RectangleSelect }))), FormTarget::Activate).is_none());
         let portrait_rect = phone_host.target_rect(crate::TargetQuery::Drawer).expect("phone portrait Select drawer");
         let portrait_open = phone_host.resolved_layout().unwrap().phone.as_ref().unwrap().sheet_layout(false).open;
         assert!((portrait_rect.height - portrait_open.height).abs() < 1.5);

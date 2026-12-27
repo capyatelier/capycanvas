@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 mod gesture;
 pub use gesture::{FillGestureView,FillPillView};
 
+pub const SELECTION_MODEL_FILE_NAME: &str = "models/selection.bin";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FillScope { #[default] Connected, Everywhere }
@@ -40,6 +42,7 @@ pub(super) struct RegionTools {
     pending: bool,
     target: Option<Target>,
     trace: Option<TraceJob>,
+    pub(super) selection_model_failed: bool,
 }
 pub(super) struct EnclosurePaint {
     operation:layer_core::RasterOperationKind,
@@ -68,12 +71,17 @@ struct TraceJob {
 }
 struct VectorTrace {source:layer_render::RegionSource,points:Vec<[f64;2]>,filled:Option<VectorObject>}
 impl Target {
+    fn snaps(&self) -> bool { matches!(self.purpose, Purpose::Snap { .. }) }
     fn current(&self,doc:&layer_core::Document)->bool {
         doc.owner==self.owner && doc.revision==self.revision && doc.working.occurrence==self.layer && doc.working.target==self.source
     }
 }
 #[derive(Clone, Copy)]
 enum Lines { Tap, Enclosure, Flats }
+enum SampledSource {
+    Scene(layer_render::RegionSource),
+    References(Vec<OccurrenceHandle>),
+}
 
 pub(super) fn repeated_taps(symmetry:Option<layer_core::Symmetry>,point:Point)->Vec<[[f32;2];2]> {
     symmetry.into_iter().flat_map(layer_core::Symmetry::copies).map(|copy|{let p=copy.point(point);[[p.x,p.y];2]}).collect()
@@ -89,6 +97,7 @@ enum Purpose {
     Tonal,
     Transform,
     Refine,
+    Snap { marks: painted_selections::SnapMarks },
 }
 impl Default for RegionTools {
     fn default() -> Self {
@@ -118,6 +127,7 @@ impl Default for RegionTools {
             pending: false,
             target: None,
             trace: None,
+            selection_model_failed: false,
         }
     }
 }
@@ -205,7 +215,7 @@ impl RegionTools {
         Ok(())
     }
     pub(super) fn should_reconfigure(&self) -> bool {
-        self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..}))
+        self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..}) && !matches!(target.purpose, Purpose::Snap { .. }))
     }
     fn cancel(&mut self) {
         if let Some(gesture)=self.gesture.take() {
@@ -228,6 +238,7 @@ impl RegionTools {
     pub fn renderer_replaced(&mut self) {
         self.cancel();
         self.pending = false;
+        self.selection_model_failed = false;
     }
     pub fn busy(&self) -> bool { self.pending || self.runnable() }
     pub fn runnable(&self) -> bool {
@@ -236,7 +247,10 @@ impl RegionTools {
     }
     pub fn requesting(&self) -> bool { self.pending || self.queued.is_some() }
     pub fn publishing_edit(&self) -> bool {
-        self.trace.is_some() || self.gesture.is_some() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas))
+        self.trace.is_some() || self.gesture.is_some() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas|Purpose::Snap {..}))
+    }
+    pub fn snapping(&self) -> bool {
+        self.target.as_ref().is_some_and(Target::snaps)
     }
     pub fn applying_transform(&self) -> bool {
         self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform))
@@ -249,10 +263,21 @@ impl RegionTools {
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
+    fn take_region_target(&mut self, predicate: impl FnOnce(&Target) -> bool) -> Option<Target> {
+        let target = self.region_tools.target.take_if(|target| predicate(target));
+        if target.as_ref().is_some_and(Target::snaps)
+            && !self.painted_selections.busy()
+        {
+            self.engine.backend_mut().cancel_selection_paint();
+        }
+        target
+    }
     pub(super) fn abandon_region(&mut self) {
+        let snap = self.take_region_target(|_| true).is_some_and(|t| t.snaps());
         if self.region_tools.abandon() {
             self.engine.backend_mut().cancel_region();
         }
+        if snap { self.selection_stroke_left_nothing(); }
     }
     pub(super) fn reconfigure_region(&mut self) {
         if self.region_tools.should_reconfigure() {
@@ -466,37 +491,151 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.request_region_at(Point {x:x as f32,y:y as f32}, None, Some(VectorTrace {source,points,filled}), None);
         Ok(())
     }
+    pub(super) fn snap_selection_active(&self) -> bool {
+        self.selection_brush_active()
+            && self.selection_tools.options.brush.snap
+            && self.snap_refusal().is_none()
+    }
+    pub(super) fn snap_refusal(&self) -> Option<MessageId> {
+        if self.selection_masks.target().is_some() { return Some(MessageId::COMMANDS_SELECTION_SNAP_MASK_UNAVAILABLE); }
+        (!self.engine.backend().snap_selection_available(self.engine.document().composition().size))
+            .then_some(MessageId::COMMANDS_SELECTION_SNAP_UNAVAILABLE)
+    }
+    fn ensure_selection_model_requested(&mut self) {
+        if self.engine.backend().object_weights_loaded()
+            || self.region_tools.selection_model_failed
+            || self.state.requests.iter().any(|req| matches!(req.kind, HostRequestKind::LoadSelectionModel))
+        {
+            return;
+        }
+        let _ = self.request(HostRequestKind::LoadSelectionModel);
+    }
+    fn fail_selection_model_load(&mut self) -> u32 {
+        self.region_tools.selection_model_failed = true;
+        if self.region_tools.snapping() {
+            self.abandon_region();
+            self.raise_message_notice(MessageId::COMMANDS_SELECTION_SNAP_LOAD_FAILED);
+            regions::COMMANDS
+        } else {
+            0
+        }
+    }
+    pub fn complete_selection_model_load(
+        &mut self,
+        request_id: u32,
+        bytes: Option<std::sync::Arc<[u8]>>,
+    ) -> Result<UiChange, String> {
+        self.retire_host_request(request_id)?;
+        let loaded = bytes.is_some_and(|bytes| self.engine.backend_mut().load_object_weights(bytes).is_ok());
+        if loaded {
+            self.region_tools.selection_model_failed = false;
+            self.prepare_region_tools();
+            Ok(self.changed(crate::regions::HOST, true))
+        } else {
+            let extra = self.fail_selection_model_load();
+            Ok(self.changed(crate::regions::HOST | crate::regions::COMMANDS | extra, false))
+        }
+    }
+    pub(super) fn snap_reading_source(&self) -> Option<layer_render::RegionSource> {
+        let doc = self.engine.document();
+        match self.sampled_source(self.region_tools.source[0], doc.drawing_target().or(doc.active_target()), true)? {
+            SampledSource::Scene(source) => Some(source),
+            SampledSource::References(leaves) => {
+                let leaves: Vec<_> = leaves.into_iter().filter(|&id| doc.scene().visible(id)).collect();
+                (!leaves.is_empty()).then(|| layer_render::RegionSource::Scene {
+                    snapshot: doc.snapshot(),
+                    scope: SceneScope::Members(leaves.into()),
+                })
+            }
+        }
+    }
+    pub(super) fn request_snap_selection(&mut self, footprint: Selection, capture: painted_selections::SnapCapture) -> bool {
+        let doc = self.engine.document();
+        let extent = doc.composition().size;
+        if !self.engine.backend().snap_selection_available(extent) {
+            self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
+            return false;
+        }
+        let Some(source) = self.snap_reading_source() else {
+            if self.lines_from(self.region_tools.source[0]) == RegionSource::Reference {
+                self.notify_missing_reference();
+            }
+            return false;
+        };
+        let previous = doc.working.selection.clone().map(std::sync::Arc::new);
+        let _ = self.engine.backend_mut().take_object_weights_failure();
+        self.region_tools.selection_model_failed = false;
+        self.ensure_selection_model_requested();
+        let mut marks = previous
+            .as_ref()
+            .and_then(|sel| self.painted_selections.marks_for(sel.content_version()))
+            .unwrap_or_default();
+        let max_side = extent[0].max(extent[1]);
+        let radius = capture.max_radius.max(0.75);
+        let new_pts = painted_selections::snap_points_along(&capture.path, radius, max_side);
+        marks.points = painted_selections::snap_keep_points(&marks.points, capture.adding, &footprint, &new_pts);
+        let footprint = std::sync::Arc::new(footprint);
+        marks.strokes.push(layer_render::SnapStroke {
+            footprint: footprint.clone(),
+            adding: capture.adding,
+        });
+        if marks.strokes.len() > painted_selections::SNAP_MAX_STROKES {
+            marks.strokes.remove(0);
+        }
+        let recent_start = marks.points.len().saturating_sub(painted_selections::SNAP_MAX_POINTS);
+        let points: std::sync::Arc<[layer_render::SnapPoint]> = marks.points[recent_start..].into();
+        let strokes: std::sync::Arc<[layer_render::SnapStroke]> = marks.strokes.as_slice().into();
+        let request = layer_render::SnapSelectionRequest {
+            request_id: 0,
+            source,
+            strokes,
+            points,
+            previous,
+            antialias: self.selection_tools.options.antialias,
+        };
+        self.queue_region_task(RegionTask::Snap(Box::new(request)), Purpose::Snap { marks });
+        true
+    }
     pub(super) fn region_controls(&self) -> Vec<ToolOption> {
-        let Some((fill, source, contiguous)) = self.layer_interaction.tool.region() else { return Vec::new(); };
+        let region = self.layer_interaction.tool.region();
+        let source = match region {
+            Some((_, source, _)) => source,
+            None if self.snap_selection_active() => self.region_tools.source[0],
+            None => return Vec::new(),
+        };
         let def = RegionTools::default();
-        let def_src = def.source[if self.layer_interaction.tool.encloses() { 2 } else { usize::from(fill) }];
-        let src_reset = super::tool_with_region_source(self.layer_interaction.tool, def_src)
-            .map(|tool| crate::ChoiceReset::Action(UiAction::Layer { action: LayerAction::Tool { tool } }));
+        let src_reset = region.and_then(|(fill, _, _)| {
+            let def_src = def.source[if self.layer_interaction.tool.encloses() { 2 } else { usize::from(fill) }];
+            super::tool_with_region_source(self.layer_interaction.tool, def_src)
+                .map(|tool| crate::ChoiceReset::Action(UiAction::Layer { action: LayerAction::Tool { tool } }))
+        });
         let mut controls = vec![ToolOption::Choice { id: "selection-source", label: self.localization().text(MessageId::TOOL_ACTION_GROUP_LINES_FROM),
             segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: src_reset,
             items: [CommandId::SelectionReference, CommandId::SelectionVisible, CommandId::SelectionEditing].into_iter()
                 .map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect() }];
-        if self.layer_interaction.tool.encloses() {
-            let cmds = [CommandId::FillAreasTransparent, CommandId::FillAreasTransparentOrWhite, CommandId::FillAreasAnyColour];
-            let def_cmd = RegionTools::fill_areas_command(def.fill_areas);
-            controls.push(ToolOption::Choice {
-                id: "fill-areas", label: self.localization().text(MessageId::TOOL_ACTION_GROUP_FILL_AREAS),
-                segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
-                reset: cmds.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
-                items: cmds.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect(),
-            });
-        }
-        for (id, label, commands, def_cmd) in [
-            ("close-gaps", MessageId::TOOL_CONTROL_CLOSE_GAPS, &[CommandId::CloseGapsAuto, CommandId::CloseGapsOff][..], RegionTools::close_gaps_command(def.refinement.close_gaps)),
-            ("region-edges", MessageId::TOOL_CONTROL_GROUP_EDGES, &[CommandId::EdgesLineMiddle, CommandId::EdgesExact, CommandId::EdgesGrowShrink][..], RegionTools::edges_command(def.refinement.edges)),
-        ] {
-            if id == "close-gaps" && (!contiguous || fill && self.region_tools.scope == FillScope::Everywhere) { continue; }
-            let beside=(id=="region-edges" && matches!(self.region_tools.refinement.edges,layer_render::RegionEdges::GrowShrink(_))).then_some("edge_offset");
-            controls.push(ToolOption::Choice { id, label:self.localization().text(label), segmented:true, labeled:beside.is_none(), columns:None, beside, before:None,heading:None,
-                reset: commands.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
-                items:commands.iter().map(|command| {let state=self.command(*command);
-                    let label=if matches!(self.layer_interaction.tool,LayerCanvasTool::Region {fill:true,..}) && *command==CommandId::CloseGapsAuto {self.region_tools.gap_reach.map(|reach|NumericControl::whole_pixels(0.,64.).compact_text(f64::from(reach)).into()).unwrap_or_else(||state.label.clone())}else{state.label.clone()};
-                    state.choice_item(label)}).collect() });
+        if let Some((fill, _, contiguous)) = region {
+            if self.layer_interaction.tool.encloses() {
+                let cmds = [CommandId::FillAreasTransparent, CommandId::FillAreasTransparentOrWhite, CommandId::FillAreasAnyColour];
+                let def_cmd = RegionTools::fill_areas_command(def.fill_areas);
+                controls.push(ToolOption::Choice {
+                    id: "fill-areas", label: self.localization().text(MessageId::TOOL_ACTION_GROUP_FILL_AREAS),
+                    segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
+                    reset: cmds.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
+                    items: cmds.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect(),
+                });
+            }
+            for (id, label, commands, def_cmd) in [
+                ("close-gaps", MessageId::TOOL_CONTROL_CLOSE_GAPS, &[CommandId::CloseGapsAuto, CommandId::CloseGapsOff][..], RegionTools::close_gaps_command(def.refinement.close_gaps)),
+                ("region-edges", MessageId::TOOL_CONTROL_GROUP_EDGES, &[CommandId::EdgesLineMiddle, CommandId::EdgesExact, CommandId::EdgesGrowShrink][..], RegionTools::edges_command(def.refinement.edges)),
+            ] {
+                if id == "close-gaps" && (!contiguous || fill && self.region_tools.scope == FillScope::Everywhere) { continue; }
+                let beside=(id=="region-edges" && matches!(self.region_tools.refinement.edges,layer_render::RegionEdges::GrowShrink(_))).then_some("edge_offset");
+                controls.push(ToolOption::Choice { id, label:self.localization().text(label), segmented:true, labeled:beside.is_none(), columns:None, beside, before:None,heading:None,
+                    reset: commands.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
+                    items:commands.iter().map(|command| {let state=self.command(*command);
+                        let label=if matches!(self.layer_interaction.tool,LayerCanvasTool::Region {fill:true,..}) && *command==CommandId::CloseGapsAuto {self.region_tools.gap_reach.map(|reach|NumericControl::whole_pixels(0.,64.).compact_text(f64::from(reach)).into()).unwrap_or_else(||state.label.clone())}else{state.label.clone()};
+                        state.choice_item(label)}).collect() });
+            }
         }
         if self.lines_from(source) != RegionSource::Reference { return controls; }
         let scene = self.engine.document().scene();
@@ -513,61 +652,79 @@ impl<R: CanvasRenderer> UiSession<R> {
         if source != RegionSource::Auto { return source; }
         if self.engine.document().scene().references().is_empty() { RegionSource::Visible } else { RegionSource::Reference }
     }
-    fn region_source(&mut self, source: RegionSource, from: Option<layer_render::RegionSource>, source_target: Option<SourceTarget>,lines:Lines) -> Option<layer_render::RegionSource> {
+    fn sampled_source(
+        &self,
+        source: RegionSource,
+        source_target: Option<SourceTarget>,
+        visible_with_paper: bool,
+    ) -> Option<SampledSource> {
         let doc = self.engine.document();
-        let source = self.lines_from(source);
-        let mut sources = match (from, source) {
-                (Some(from), _) => return Some(from),
-                (None, RegionSource::Auto) => unreachable!(),
-                (None, RegionSource::Visible) => vec![match lines {
-                    Lines::Tap=>layer_render::RegionSource::Scene {snapshot:doc.snapshot(),scope:SceneScope::All},
-                    Lines::Enclosure|Lines::Flats=>layer_render::RegionSource::visible_without_paper(doc.snapshot()),
-                }],
-                (None, RegionSource::Editing) => {
-                    if let Some(target) = source_target {
-                        vec![layer_render::RegionSource::Scene {snapshot:doc.snapshot(),scope:SceneScope::Raw(target)}]
-                    } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().holds_objects(*handle)) {
-                        vec![layer_render::RegionSource::Scene {snapshot:doc.snapshot(),scope:SceneScope::RawObjects(handle)}]
-                    } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().occurrence(*handle).is_some_and(|o| o.kind() == LayerKind::Group)) {
-                        let members = doc.layer_subtrees(&[handle]);
-                        if !members.iter().any(|h| *h != handle && doc.scene().occurrence(*h).is_some_and(|o| o.is_artwork())) { return None; }
-                        let scope = SceneScope::Members(doc.scene().order().iter().copied().filter(|h| members.contains(h)).collect::<Vec<_>>().into());
-                        let mut snapshot = doc.snapshot();
-                        if doc.scene().occurrence(handle).is_some_and(|o| !o.visible) {
-                            std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(handle).unwrap().visible = true;
-                        }
-                        vec![layer_render::RegionSource::Scene {snapshot, scope}]
-                    } else {
-                        let handle = doc.working.occurrence.filter(|handle| doc.scene().effect(*handle).is_some_and(|effect| effect.constant_color().is_some()))?;
-                        let mut snapshot = doc.snapshot();
-                        let occurrence = std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(handle).unwrap();
-                        occurrence.visible = true;
-                        occurrence.opacity = 1.;
-                        occurrence.blend = layer_core::LayerBlend::Normal;
-                        occurrence.attachment = layer_core::Attachment::None;
-                        occurrence.mask = None;
-                        vec![layer_render::RegionSource::Scene {snapshot,scope:SceneScope::Members(vec![handle].into())}]
+        match self.lines_from(source) {
+            RegionSource::Auto => unreachable!(),
+            RegionSource::Visible => Some(SampledSource::Scene(if visible_with_paper {
+                layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All }
+            } else {
+                layer_render::RegionSource::visible_without_paper(doc.snapshot())
+            })),
+            RegionSource::Editing => {
+                let scene = if let Some(target) = source_target {
+                    layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::Raw(target) }
+                } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().holds_objects(*handle)) {
+                    layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::RawObjects(handle) }
+                } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().occurrence(*handle).is_some_and(|o| o.kind() == LayerKind::Group)) {
+                    let members = doc.layer_subtrees(&[handle]);
+                    if !members.iter().any(|h| *h != handle && doc.scene().occurrence(*h).is_some_and(|o| o.is_artwork())) { return None; }
+                    let scope = SceneScope::Members(doc.scene().order().iter().copied().filter(|h| members.contains(h)).collect::<Vec<_>>().into());
+                    let mut snapshot = doc.snapshot();
+                    if doc.scene().occurrence(handle).is_some_and(|o| !o.visible) {
+                        std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(handle).unwrap().visible = true;
                     }
-                }
-                (None, RegionSource::Reference) => {
-                    if doc.scene().reference_leaves().is_empty() {
-                        self.notify_missing_reference();
-                        return None;
-                    }
-                    let snapshot = doc.snapshot();
-                    doc.scene().reference_leaves().into_iter().filter_map(|leaf| layer_render::RegionSource::reference(snapshot.clone(), leaf)).collect()
-                }
-            };
-        if matches!(lines,Lines::Tap) && self.region_tools.stop_at_colors && source == RegionSource::Reference {
-            let doc = self.engine.document();
-            if let Some(target) = source_target.and_then(|target| doc.target_owner(target))
-                && !doc.scene().reference_leaves().contains(&target)
-                && let Some(target) = layer_render::RegionSource::reference(doc.snapshot(), target) { sources.push(target); }
+                    layer_render::RegionSource::Scene { snapshot, scope }
+                } else {
+                    let handle = doc.working.occurrence.filter(|handle| doc.scene().effect(*handle).is_some_and(|effect| effect.constant_color().is_some()))?;
+                    let mut snapshot = doc.snapshot();
+                    let occurrence = std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(handle).unwrap();
+                    occurrence.visible = true;
+                    occurrence.opacity = 1.;
+                    occurrence.blend = layer_core::LayerBlend::Normal;
+                    occurrence.attachment = layer_core::Attachment::None;
+                    occurrence.mask = None;
+                    layer_render::RegionSource::Scene { snapshot, scope: SceneScope::Members(vec![handle].into()) }
+                };
+                Some(SampledSource::Scene(scene))
+            }
+            RegionSource::Reference => Some(SampledSource::References(doc.scene().reference_leaves())),
         }
-        if source == RegionSource::Reference { Some(layer_render::RegionSource::Intersection(sources)) }
-        else { sources.pop() }
+    }
+    fn region_source(&mut self, source: RegionSource, from: Option<layer_render::RegionSource>, source_target: Option<SourceTarget>, lines: Lines) -> Option<layer_render::RegionSource> {
+        if let Some(from) = from { return Some(from); }
+        match self.sampled_source(source, source_target, matches!(lines, Lines::Tap))? {
+            SampledSource::Scene(source) => Some(source),
+            SampledSource::References(leaves) => {
+                if leaves.is_empty() {
+                    self.notify_missing_reference();
+                    return None;
+                }
+                let doc = self.engine.document();
+                let snapshot = doc.snapshot();
+                let mut sources: Vec<_> = leaves.iter().copied().filter_map(|leaf| layer_render::RegionSource::reference(snapshot.clone(), leaf)).collect();
+                if matches!(lines, Lines::Tap) && self.region_tools.stop_at_colors
+                    && let Some(target) = source_target.and_then(|target| doc.target_owner(target))
+                    && !leaves.contains(&target)
+                    && let Some(target) = layer_render::RegionSource::reference(snapshot, target)
+                {
+                    sources.push(target);
+                }
+                Some(layer_render::RegionSource::Intersection(sources))
+            }
+        }
     }
     pub(super) fn prepare_region_tools(&mut self) {
+        let snap_prep = self.snap_selection_active().then(|| self.snap_reading_source()).flatten();
+        if snap_prep.is_some() {
+            self.ensure_selection_model_requested();
+        }
+        self.engine.backend_mut().prepare_object_reading(snap_prep.as_ref());
         let tool=self.layer_interaction.tool;
         if tool.region().is_some_and(|(fill,_,_)|fill) {
             self.region_tools.last_fill=Some(if tool.encloses() {CommandId::EncloseFill}else{CommandId::Fill});
@@ -757,28 +914,43 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_region_task(task,purpose);
     }
     fn queue_region_task(&mut self,mut task:RegionTask,mut purpose:Purpose) {
-        let request=match &mut task {RegionTask::Mask(request)|RegionTask::Fill {request,..}|RegionTask::FlatAreas(request)=>request};
-        if let Purpose::Region {operation:Some(layer_core::RasterOperationKind::Fill {edges:Some(edges),..}),..}=&mut purpose {
-            edges.position=Point{x:request.position[0] as f32,y:request.position[1] as f32};
-            edges.tolerance=request.tolerance;
-        }
         let gesture=matches!(&purpose,Purpose::Region {operation:Some(_),..}).then(||self.region_tools.gesture.take()).flatten();
         let reveal=gesture.as_ref().and(self.region_tools.reveal.take());
-        self.abandon_region();
+        let is_snap = matches!(task, RegionTask::Snap(_));
+        if is_snap {
+            if self.region_tools.abandon() {
+                self.engine.backend_mut().cancel_region();
+            }
+        } else {
+            self.abandon_region();
+        }
         self.region_tools.gesture=gesture;self.region_tools.reveal=reveal;
-        request.request_id = self.region_tools.generation;
+        let (request_id, repeats) = match &mut task {
+            RegionTask::Mask(request) | RegionTask::Fill { request, .. } | RegionTask::FlatAreas(request) => {
+                if let Purpose::Region { operation: Some(layer_core::RasterOperationKind::Fill { edges: Some(edges), .. }), .. } = &mut purpose {
+                    edges.position = Point { x: request.position[0] as f32, y: request.position[1] as f32 };
+                    edges.tolerance = request.tolerance;
+                }
+                request.request_id = self.region_tools.generation;
+                if let Some(gesture) = &mut self.region_tools.gesture { gesture.request = Some(request.clone()); }
+                (request.request_id, request.trail.is_some().then(|| request.clone()))
+            }
+            RegionTask::Snap(request) => {
+                request.request_id = self.region_tools.generation;
+                (request.request_id, None)
+            }
+        };
         let doc = self.engine.document();
         self.region_tools.target = Some(Target {
             tool:self.layer_interaction.tool,
-            generation: request.request_id,
+            generation: request_id,
             revision: doc.revision,
             layer: doc.working.occurrence,
             source:doc.working.target,
             owner:doc.owner,
-            repeats:request.trail.is_some().then(||request.clone()),
+            repeats,
             purpose,
         });
-        if let Some(gesture)=&mut self.region_tools.gesture {gesture.request=Some(request.clone());}
         self.region_tools.queued = Some(task);
     }
     pub(super) fn queue_selection(&mut self, selection: Selection, options: layer_render::SelectionRefinement) {
@@ -806,13 +978,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_region(request, Purpose::Refine);
     }
     pub(super) fn poll_region_tool(&mut self) -> Result<u32, String> {
+        if self.engine.backend_mut().take_object_weights_failure() {
+            return Ok(self.fail_selection_model_load());
+        }
         if self.region_tools.trace.is_some() {return self.advance_vector_trace();}
         if self.region_tools.pending && !self.engine.raster_backing_pending()
             && let Some(result) = self.engine.backend_mut().take_region()
         {
             self.region_tools.pending = false;
             let queued = self.region_tools.queued.is_some();
-            let target = self.region_tools.target.take_if(|t| {
+            let target = self.take_region_target(|t| {
                 result.as_ref().map_or(!queued, |result| t.generation == result.request_id())
             });
             let result = match result {
@@ -820,6 +995,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Err(cause) => {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform)) { self.discard_mode_actions(); }
                     if target.is_some() {self.abandon_region();}
+                    if target.is_some_and(|t| t.snaps()) { self.selection_stroke_left_nothing(); }
                     if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
                     self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
                     return Ok(regions::COMMANDS);
@@ -852,6 +1028,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refine_result(result)?;
                         return Ok(0);
                     }
+                    Purpose::Snap { marks } => {
+                        if result.pixels.bounds() == [0; 4] && self.engine.document().working.selection.is_none() {
+                            self.selection_stroke_left_nothing();
+                            self.raise_message_notice(MessageId::COMMANDS_SELECTION_SNAP_NOTHING_FOUND);
+                            return Ok(regions::COMMANDS);
+                        }
+                        let selection = Selection::pixels(result.pixels);
+                        let version = selection.content_version();
+                        self.set_mask_coverage(layer_core::SelectionTarget::Current, selection)?;
+                        self.painted_selections.remember_marks(version, marks);
+                        return Ok(regions::DOCUMENT | regions::COMMANDS);
+                    }
                     Purpose::Transform => {
                         return match self.apply_transform_selection(result.pixels) {
                             Ok(changed) => Ok(changed),
@@ -873,20 +1061,27 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                 }
-            } else {
-                if !queued {self.abandon_region();}
+            } else if !queued {
+                self.abandon_region();
             }
         }
         if !self.region_tools.pending
             && let Some(request) = self.region_tools.queued.as_ref()
-            && self
-                .engine
-                .backend_mut()
-                .request_region(request.clone())
-                .map_err(error)?
         {
-            self.region_tools.queued = None;
-            self.region_tools.pending = true;
+            match self.engine.backend_mut().request_region(request.clone()) {
+                Ok(true) => {
+                    self.region_tools.queued = None;
+                    self.region_tools.pending = true;
+                }
+                Ok(false) => {}
+                Err(cause) => {
+                    if self.region_tools.applying_transform() { self.discard_mode_actions(); }
+                    self.abandon_region();
+                    if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
+                    self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
+                    return Ok(regions::COMMANDS);
+                }
+            }
         }
         Ok(0)
     }

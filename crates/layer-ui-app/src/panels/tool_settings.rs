@@ -1700,6 +1700,7 @@ mod tests {
         fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
         fn release_asset(&mut self, _: &layer_core::AssetId) {}
         fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn snap_selection_available(&self, _: [u32; 2]) -> bool { true }
     }
 
     fn session() -> UiSession<TestRenderer> {
@@ -3609,6 +3610,7 @@ mod tests {
                     layer_render::RegionTask::Mask(r)
                     | layer_render::RegionTask::Fill { request: r, .. }
                     | layer_render::RegionTask::FlatAreas(r) => r.request_id,
+                    layer_render::RegionTask::Snap(r) => r.request_id,
                 };
                 let pixels = std::sync::Arc::new(
                     layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff804020]).unwrap(),
@@ -9450,5 +9452,45 @@ mod tests {
             phhost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(bar_arrow), vp, pht));
             assert!(phhost.active_menu_popup().is_some());
         }
+    }
+
+    #[test]
+    fn snap_on_hides_hardness_from_phone_bar_and_keeps_it_dimmed_on_desktop() {
+        let phone_vp = [360.0, 760.0];
+        let (mut s, mut host, mut snap, mut t) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, phone_vp);
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, phone_vp, vec![
+            UiAction::Invoke { command: CommandId::SelectionBrush },
+            UiAction::Phone { action: layer_ui::PhoneAction::SelectionToolBar },
+        ]);
+        let bar_off = s.state().settings_bar.as_ref().expect("phone settings bar with snap off");
+        assert!(bar_off.items.iter().any(|i| i.setting_id() == Some("selection_brush_hardness")));
+        assert!(bar_off.entries.iter().any(|e| e.id == "selection_brush_hardness" && e.item.is_some()));
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, phone_vp, vec![
+            UiAction::Invoke { command: CommandId::SelectionSnap },
+        ]);
+        let bar_on = s.state().settings_bar.as_ref().expect("phone settings bar with snap on");
+        assert!(!bar_on.items.iter().any(|i| i.setting_id() == Some("selection_brush_hardness")));
+        assert!(bar_on.entries.iter().any(|e| e.id == "selection_brush_hardness" && e.item.is_some()));
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, phone_vp, vec![
+            UiAction::Invoke { command: CommandId::SelectionSnap },
+        ]);
+        let bar_back = s.state().settings_bar.as_ref().expect("phone settings bar back to snap off");
+        assert!(bar_back.items.iter().any(|i| i.setting_id() == Some("selection_brush_hardness")));
+
+        let desktop_vp = [1280.0, 800.0];
+        let (mut ds, mut dhost, mut dsnap, mut dt) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, desktop_vp);
+        sync_host_at(&mut ds, &mut dhost, &mut dsnap, &mut dt, desktop_vp, vec![
+            UiAction::Invoke { command: CommandId::SelectionBrush },
+            UiAction::Invoke { command: CommandId::SelectionSnap },
+        ]);
+        let dbar = ds.state().settings_bar.as_ref().expect("desktop settings bar with snap on");
+        let hardness = dbar
+            .items
+            .iter()
+            .find(|i| i.setting_id() == Some("selection_brush_hardness"))
+            .expect("Hardness stays on desktop bar with snap on");
+        assert!(matches!(&hardness.option, layer_ui::ToolOption::Numeric(f) if f.details.disabled));
     }
 }

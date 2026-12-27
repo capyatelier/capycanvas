@@ -559,7 +559,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// has stopped new canvas input. Unsubmitted samples are discarded; only
     /// completed raster captures can supply recovery pixels.
     pub fn suspend_renderer(&mut self) -> Result<UiChange, String> {
-        let interrupted_selection = self.painted_selections.busy();
+        let interrupted_selection = self.painting_selection();
         let abandoned = self.abandon_touch_contacts()?;
         let retired_regions = abandoned.change.regions | self.input(UiInput::Blur)?.change.regions;
         self.cancel_transform()?;

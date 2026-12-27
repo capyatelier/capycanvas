@@ -1185,6 +1185,7 @@ pub enum HostRequestKind {
     ExportKeymap { name: String, text: String },
     ImportKeymap,
     LoadCredits,
+    LoadSelectionModel,
     Paper { request: crate::paper_library::PaperRequest },
     BrushLibrary { request: crate::brush_pack::BrushLibraryHostRequest },
 }

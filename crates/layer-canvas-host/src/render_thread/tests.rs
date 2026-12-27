@@ -8530,3 +8530,50 @@ fn stale_startup_reply_is_ignored_and_presenter_replacement_bumps_generation() {
     assert_eq!(detached_worker.presenter_generation(), g0 + 1);
     assert!(detached_worker.glass_ready());
 }
+
+#[test]
+fn invalid_object_weights_reset_loaded_state_and_wake_waiting_snap_stroke() {
+    let mut harness = QuietWorker::start([64, 64], false);
+    let extent = harness.document.composition().size;
+    let source = layer_render::RegionSource::Scene {
+        snapshot: harness.document.snapshot(),
+        scope: layer_core::SceneScope::All,
+    };
+    let footprint = Arc::new(
+        layer_core::Selection::polygon(vec![
+            layer_core::Point { x: 8.0, y: 8.0 },
+            layer_core::Point { x: 24.0, y: 8.0 },
+            layer_core::Point { x: 24.0, y: 24.0 },
+            layer_core::Point { x: 8.0, y: 24.0 },
+        ])
+        .unwrap(),
+    );
+    let request = layer_render::RegionTask::Snap(Box::new(layer_render::SnapSelectionRequest {
+        request_id: 1,
+        source,
+        strokes: Arc::from([layer_render::SnapStroke { footprint, adding: true }]),
+        points: Arc::from([layer_render::SnapPoint { x: 16.0, y: 16.0, adding: true }]),
+        previous: None,
+        antialias: true,
+    }));
+    assert!(harness.worker.snap_selection_available(extent));
+    assert!(!harness.worker.object_weights_loaded());
+    assert!(harness.worker.request_region(request).unwrap());
+    harness.worker.load_object_weights(Arc::from(&b"not a network"[..])).unwrap();
+    assert!(harness.worker.object_weights_loaded());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut failed = false;
+    while std::time::Instant::now() < deadline {
+        if harness.worker.take_object_weights_failure() {
+            failed = true;
+            break;
+        }
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(failed, "invalid selection model bytes must wake UI and report failure");
+    assert!(!harness.worker.object_weights_loaded(), "failed load must reset object_weights_loaded");
+    assert!(!harness.worker.take_object_weights_failure(), "failure flag clears once taken");
+    harness.worker.cancel_region();
+    harness.stop();
+}

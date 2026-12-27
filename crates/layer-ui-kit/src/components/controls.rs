@@ -856,6 +856,16 @@ pub struct BrushPreviewRowLayout {
     pub chevron_rect: Option<Rect>,
 }
 
+pub(crate) fn paint_row_chevron<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, line_height: f32, state: Interaction) -> Rect {
+    let m = &theme.metrics;
+    let (cw, ch) = ((m.icon.md + 8.0).min(row.width * 0.25), m.icon.md.max(line_height).min(row.height));
+    let slot = Rect::new(0.0, row.y + (row.height - ch) * 0.5, cw, ch);
+    let ink = crate::icons::ink_rect(m.icons.submenu_arrow, centered_square(slot, m.icon.md.min(cw).min(ch)));
+    let rect = slot.translate(row.max_x() - (ink.y - row.y) - ink.max_x(), 0.0);
+    Button::new(CapyButton::Ghost, rect).icon(m.icons.submenu_arrow).state(state).paint(ctx, theme);
+    rect
+}
+
 pub fn paint_brush_preview_row<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -934,12 +944,7 @@ pub fn paint_brush_preview_row<T, O>(
             let mut trail_max_x = preview_rect.max_x();
             let mut chevron_rect = None;
             if let Some(chev_state) = lib.and_then(|l| l.chevron) {
-                let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
-                let ch = m.icon.md.max(name_style.line_height).min(row_rect.height);
-                let slot = Rect::new(0.0, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
-                let ink = crate::icons::ink_rect(m.icons.submenu_arrow, centered_square(slot, m.icon.md.min(cw).min(ch)));
-                let r = slot.translate(row_rect.max_x() - (ink.y - row_rect.y) - ink.max_x(), 0.0);
-                Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
+                let r = paint_row_chevron(ctx, theme, row_rect, name_style.line_height, chev_state);
                 chevron_rect = Some(r);
                 trail_max_x = r.x - m.spacing.xs;
             }
@@ -2561,6 +2566,21 @@ mod tests {
             _ => None,
         });
         assert_eq!(row_bg, Some(0.0));
+    }
+
+    #[test]
+    fn a_library_set_row_ends_its_name_before_its_chevron() {
+        use crate::components::brush_library::{RowTrailing, paint_library_set_row};
+        let theme = CapyTheme::dark_default();
+        let row = Rect::new(0.0, 0.0, 190.0, 44.0);
+        let paint = |trailing| capture([200.0, 60.0], |ctx| {
+            paint_library_set_row(ctx, &theme, 1, row, "brush", "Rechteckige Auswahl mit Kanten", trailing, Interaction::SELECTED, false, false, false)
+        });
+        let name_end = |cmds: &[DrawCmd]| cmds.iter().find_map(|c| if let DrawCmd::TextRun(run) = c { Some(run.rect.max_x()) } else { None }).unwrap();
+        let ((none, plain), (chevron, marked)) = (paint(RowTrailing::None), paint(RowTrailing::Chevron(Interaction::NONE)));
+        let chevron = chevron.unwrap();
+        assert!(none.is_none() && name_end(&plain) > chevron.x);
+        assert!(name_end(&marked) <= chevron.x && chevron.max_x() <= row.max_x());
     }
 
     #[test]

@@ -9,6 +9,8 @@ import { dependencyNotices } from "./dependency-notices.mjs";
 import {
   CREDITS_FILE_NAME,
   PACKAGED_MANIFEST_NAME,
+  SELECTION_MODEL_FILE_NAME,
+  SELECTION_MODEL_REPO_PATH,
   buildCreditsDocument,
   cleanNoticeMarkdown,
   normalizeFontNotices,
@@ -369,6 +371,10 @@ test("writeTargetPackagedFiles and writeWindowsNoticePackagedFiles produce valid
     });
     assert.equal(manifestPath, join(dir, "target", PACKAGED_MANIFEST_NAME));
     assert.ok(manifest.files[CREDITS_FILE_NAME]);
+    const modelBytes = readFileSync(join(root, SELECTION_MODEL_REPO_PATH));
+    assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.path, SELECTION_MODEL_FILE_NAME);
+    assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.size, modelBytes.length);
+    assert.equal(manifest.files[SELECTION_MODEL_FILE_NAME]?.sha256, sha256Hex(modelBytes));
     assert.ok(manifest.files["sample/hello.txt"]);
     assert.ok(credits.open_source.some((entry) => entry.name === "sample-dep"));
 
@@ -407,6 +413,8 @@ test("writeTargetPackagedFiles and writeWindowsNoticePackagedFiles produce valid
     assert.ok(win.credits.texts.some((text) => text.includes("Notices\\VisualCpp\\ThirdPartyNotices.txt")));
     assert.ok(win.credits.open_source.some((entry) => entry.name === "Rust" && entry.version === "1.101.0"));
     assert.ok(win.manifest.files[CREDITS_FILE_NAME]);
+    assert.equal(win.manifest.files[SELECTION_MODEL_FILE_NAME]?.size, modelBytes.length);
+    assert.equal(win.manifest.files[SELECTION_MODEL_FILE_NAME]?.sha256, sha256Hex(modelBytes));
 
     rmSync(join(noticesDir, "Cargo", "win-dep-1.0.0", "LICENSE-MIT"));
     assert.throws(

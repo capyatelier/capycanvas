@@ -215,6 +215,55 @@ fn selection_paint_overlay_is_coverage_scaled_and_excluded_from_artwork() {
     assert_eq!(r.readback_srgb_rgba8().unwrap(), artwork);
 }
 
+#[test]
+fn cancel_selection_paint_clears_painted_tint_on_retained_target() {
+    let mut r = renderer();
+    let paint = request(1, Selection::empty(), SelectionPaintMode::Add, 1.0);
+    assert!(self::paint(&mut r, &paint).unwrap());
+    r.set_selection_overlay(Some(layer_render::SelectionOverlay {
+        active: true,
+        editing: None,
+        color: [1., 0., 0., 0.5],
+        protected: false,
+        saved_protected: false,
+    }));
+    let target = crate::create_target(&r.device, [128, 128], wgpu::TextureFormat::Rgba8UnormSrgb, "retained cancel").0;
+    let mut presenter = crate::ViewportPresenter::for_surface(
+        &r,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        crate::SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+    presenter.set_target_retention(crate::TargetRetention::Kept);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    presenter
+        .present(&r, &target.create_view(&Default::default()), view(), [1.; 4])
+        .unwrap();
+    let before = page_bytes(&r, &target);
+    let center_before = &before[(64 * 128 + 64) * 4..][..4];
+    assert!(center_before[0] > center_before[1] + 15, "painted tint shown {center_before:?}");
+
+    r.cancel_selection_paint();
+    let corner = Selection::polygon(vec![
+        Point { x: 96., y: 96. },
+        Point { x: 120., y: 96. },
+        Point { x: 120., y: 120. },
+        Point { x: 96., y: 120. },
+    ])
+    .unwrap();
+    r.set_selection_outline(Some(&corner)).unwrap();
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    presenter
+        .present(&r, &target.create_view(&Default::default()), view(), [1.; 4])
+        .unwrap();
+    let after = page_bytes(&r, &target);
+    let center_after = &after[(64 * 128 + 64) * 4..][..4];
+    let corner_after = &after[(108 * 128 + 108) * 4..][..4];
+    let bg_after = &after[(10 * 128 + 10) * 4..][..4];
+    assert!(corner_after[0] > corner_after[1] + 15, "new selection tinted {corner_after:?}");
+    assert_eq!(center_after, bg_after, "cancelled tint must clear outside new selection");
+}
+
 
 #[test]
 fn saved_selection_overlay_uses_working_visibility_without_changing_authored_artwork() {

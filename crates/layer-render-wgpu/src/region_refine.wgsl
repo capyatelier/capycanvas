@@ -140,3 +140,51 @@ fn area_tokens(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgrou
     let q=origin()+p;let word=q.y*mask_stride()+q.x/32u;
     region_mask[word]&=~thin;
 }
+
+@compute @workgroup_size(64)
+fn mark_touched(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let p = window_word(id, groups);
+    if p.y >= size().y { return; }
+    let q = origin() + p;
+    let stride = mask_stride();
+    let seed_bits = region_mask[stride * params.extent_seed.y + q.y * stride + q.x / 32u];
+    if seed_bits == 0u { return; }
+    var previous = NONE;
+    var label = NONE;
+    for (var i = 0u; i < 32u && p.x + i < size().x; i++) {
+        if (seed_bits & (1u << i)) == 0u { continue; }
+        let parent = atomicLoad(&parents[local_index(p + vec2(i, 0u), size())]);
+        if parent != previous { previous = parent; label = root(parent); }
+        if label != NONE { set_bit(marks(), label); }
+    }
+}
+
+@compute @workgroup_size(64)
+fn marked_mask(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let p = window_word(id, groups);
+    if p.y >= size().y { return; }
+    let s = size();
+    let border = perimeter(s);
+    let joined = params.grid.y > 1u || params.grid.z > 1u;
+    let base = slots() + slot_base(window_index());
+    var packed = 0u;
+    var previous = NONE;
+    var marked = false;
+    for (var i = 0u; i < 32u && p.x + i < s.x; i++) {
+        let parent = atomicLoad(&parents[local_index(p + vec2(i, 0u), s)]);
+        if parent != previous {
+            previous = parent;
+            let label = root(parent);
+            if label == NONE { marked = false; }
+            else if joined && label < border {
+                let global = root(base + label);
+                marked = global != NONE && bit_set(flags(), global - slots());
+            } else {
+                marked = bit_set(marks(), label);
+            }
+        }
+        if marked { packed |= 1u << i; }
+    }
+    let q = origin() + p;
+    region_mask[q.y * mask_stride() + q.x / 32u] = packed;
+}

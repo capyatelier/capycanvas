@@ -502,11 +502,13 @@ mod painted_selection_checks {
     fn selection_brush_latches_alt_preserves_empty_and_keeps_its_settings() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::SelectionBrush);
-        invoke(&mut s, CommandId::SelectionSubtract);
+        s.interaction.modifiers.alt = true;
         send(&mut s, PenPhase::Down, 100.);
         send(&mut s, PenPhase::Up, 100.);
         s.frame(1, 1).unwrap();
         assert!(s.engine.backend().selection_updates.is_empty());
+        s.interaction.modifiers.alt = false;
+        invoke(&mut s, CommandId::SelectionSubtract);
         s.interaction.modifiers.alt = true;
         send(&mut s, PenPhase::Down, 100.);
         s.interaction.modifiers.alt = false;
@@ -543,7 +545,7 @@ mod painted_selection_checks {
             s.selection_tools.options.brush
         );
         assert_eq!(restored.state.tool_settings[0].value, 75.);
-        assert_eq!(restored.state.tool_actions.len(), 3);
+        assert_eq!(restored.state.tool_actions.len(), 4);
         assert!(restored.state.tool_actions.iter().all(|a| !matches!(
             a.command,
             CommandId::SelectionNew | CommandId::SelectionIntersect
@@ -599,5 +601,778 @@ mod painted_selection_checks {
         assert_eq!(s.mask_properties().opacity,0.4);
         assert_eq!(s.engine.document().artwork,artwork);
         assert_eq!(s.engine.checkpoint(),checkpoint);
+    }
+
+    fn snap_reply(s: &mut UiSession<Recorder>, mask_byte: u8) {
+        let req = s.engine.backend().snap_requests.last().unwrap().clone();
+        let extent = s.engine.document().composition().size;
+        let stride = extent[0].div_ceil(4);
+        let mut words = vec![0u32; (stride * extent[1]) as usize];
+        let val = u32::from(mask_byte);
+        let word = val | (val << 8) | (val << 16) | (val << 24);
+        for y in 0..8u32 {
+            words[(y * stride) as usize] = word;
+        }
+        s.engine.backend_mut().region_reply = Some(layer_render::RegionResult {
+            request_id: req.request_id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::bytes(extent, [0, 0, 4, 8], words).unwrap(),
+            ),
+            placement: layer_core::Affine::IDENTITY,
+            underfill: None,
+            gaps: None,
+            tonal_sample: None,
+            next: None,
+            colour_on_solid: false,
+            translucent_seed: false,
+        });
+    }
+
+    fn snap_footprint_reply(s: &mut UiSession<Recorder>, x0: u32, y0: u32) {
+        let id = s.engine.backend().selection_updates.last().unwrap().id;
+        let extent = s.engine.document().composition().size;
+        let stride = extent[0].div_ceil(4);
+        let mut words = vec![0u32; (stride * extent[1]) as usize];
+        for y in y0..(y0 + 16).min(extent[1]) {
+            for x in x0..(x0 + 16).min(extent[0]) {
+                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
+            }
+        }
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::bytes(extent, [x0, y0, (x0 + 16).min(extent[0]), (y0 + 16).min(extent[1])], words).unwrap(),
+            ),
+        });
+    }
+
+    fn has_tool_extra(s: &UiSession<Recorder>, target: &str) -> bool {
+        s.state.tool_extra.iter().any(|o| match o {
+            ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => *id == target,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn snap_footprint_queues_region_commits_one_undo_step_and_skips_loop_fill() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        assert!(s.engine.backend().object_reading_preparation.is_none());
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.frame(1, 1).unwrap();
+        assert!(s.engine.backend().object_reading_preparation.is_none());
+
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(2, 2).unwrap();
+        assert!(s.selection_tools.options.brush.snap);
+        assert!(s.engine.backend().object_reading_preparation.is_some());
+
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 40. }).unwrap();
+        let before_undo = s.engine.undo_len();
+
+        let pts = [(100., 100.), (140., 100.), (140., 140.), (100., 140.), (100., 100.)];
+        for (idx, (x, y)) in pts.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+            let mut e = event(&s, 1, phase, 0.8);
+            e.surface_position = Point { x: *x, y: *y };
+            s.pen(e);
+        }
+        s.frame(3, 3).unwrap();
+        let paint = s.engine.backend().selection_updates.last().unwrap().clone();
+        assert_eq!(*paint.before, layer_core::Selection::empty());
+        assert!(paint.enclosed.is_none());
+        assert_eq!(paint.mode, layer_render::SelectionPaintMode::Add);
+        assert!(!paint.dabs.is_empty());
+        assert!((paint.dabs[0].radii[0] - 16.0).abs() < 0.25);
+
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(4, 4).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        let req = &s.engine.backend().snap_requests[0];
+        assert!(req.strokes[0].adding);
+        assert!(req.previous.is_none());
+        assert!(!req.points.is_empty());
+        assert_eq!(req.strokes.len(), 1);
+
+        snap_reply(&mut s, 255);
+        s.frame(5, 5).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+        assert_eq!(s.engine.undo_len(), before_undo + 1);
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.engine.document().working.selection.is_none());
+        assert_eq!(s.engine.undo_len(), before_undo);
+    }
+
+    #[test]
+    fn snap_orders_second_stroke_ignores_undo_late_answer_document_switch_and_renderer_replace() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(2, 2).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+
+        send(&mut s, PenPhase::Down, 140.);
+        send(&mut s, PenPhase::Up, 160.);
+        s.frame(4, 4).unwrap();
+        snap_footprint_reply(&mut s, 136, 96);
+        s.frame(5, 5).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+
+        snap_reply(&mut s, 255);
+        s.frame(6, 6).unwrap();
+        let after_first = s.engine.document().working.selection.clone().expect("first selection");
+        s.frame(7, 7).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 2);
+        assert!(s.engine.backend().snap_requests[1].previous.is_some());
+        assert_eq!(s.engine.backend().snap_requests[1].strokes.len(), 2);
+
+        invoke(&mut s, CommandId::Undo);
+        snap_reply(&mut s, 200);
+        s.frame(8, 8).unwrap();
+        s.frame(9, 9).unwrap();
+        assert_eq!(s.engine.document().working.selection.as_ref(), Some(&after_first));
+
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.engine.document().working.selection.is_none());
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(10, 10).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(11, 11).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 3);
+        invoke(&mut s, CommandId::Undo);
+        snap_reply(&mut s, 220);
+        s.frame(12, 12).unwrap();
+        s.frame(13, 13).unwrap();
+        assert!(s.engine.document().working.selection.is_none());
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(14, 14).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(15, 15).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 4);
+        s.replace_renderer(Recorder::default()).unwrap();
+        assert!(!s.region_tools.busy());
+        assert!(!s.painted_selections.busy());
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(16, 16).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(17, 17).unwrap();
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        let new_doc = Document::new(
+            layer_core::PortableId::random(),
+            128,
+            128,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        s.discard_closed_document(new_doc);
+        assert!(!s.region_tools.busy());
+        assert!(s.engine.document().working.selection.is_none());
+    }
+
+    fn snapping_session() -> UiSession<Recorder> {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+        s
+    }
+    fn escape(s: &mut UiSession<Recorder>) {
+        for pressed in [true, false] {
+            s.input(UiInput::Key { latin: None, key: "Escape".into(), pressed, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+        }
+    }
+    fn lift_snap_stroke(s: &mut UiSession<Recorder>, x: f32, tick: u64) {
+        send(s, PenPhase::Down, x);
+        send(s, PenPhase::Up, x + 20.);
+        s.frame(tick, tick).unwrap();
+    }
+    fn answer_snap_stroke(s: &mut UiSession<Recorder>, value: u8, tick: u64) {
+        if s.painted_selections.busy() {
+            snap_footprint_reply(s, 96, 96);
+            s.frame(tick, tick).unwrap();
+        }
+        snap_reply(s, value);
+        for tick in tick + 1..tick + 4 { s.frame(tick, tick).unwrap(); }
+    }
+
+    #[test]
+    fn commands_after_a_lifted_snap_stroke_wait_for_it_or_leave_it_alone() {
+        for solving in [false, true] {
+            for command in [CommandId::SelectionSubtract, CommandId::SelectionSnap, CommandId::Undo, CommandId::Brush, CommandId::Deselect] {
+                let case = format!("{command:?}, solving {solving}");
+                let mut s = snapping_session();
+                lift_snap_stroke(&mut s, 100., 2);
+                answer_snap_stroke(&mut s, 255, 3);
+                let first = s.engine.document().working.selection.clone().expect("first selection");
+                let depth = s.engine.undo_len();
+
+                lift_snap_stroke(&mut s, 140., 10);
+                if solving {
+                    snap_footprint_reply(&mut s, 136, 96);
+                    s.frame(11, 11).unwrap();
+                }
+                invoke(&mut s, command);
+                let brush = &s.selection_tools.options.brush;
+                match command {
+                    CommandId::SelectionSubtract => assert!(brush.subtract, "{case}: the next stroke's mode shows at once"),
+                    CommandId::SelectionSnap => assert!(!brush.snap, "{case}: the switch shows at once"),
+                    _ => {}
+                }
+                answer_snap_stroke(&mut s, 200, 12);
+                let now = s.engine.document().working.selection.clone();
+                match command {
+                    CommandId::Undo => {
+                        assert_eq!(now, Some(first), "{case}: only the last stroke is undone");
+                        assert_eq!(s.engine.undo_len(), depth, "{case}");
+                    }
+                    CommandId::Deselect => {
+                        assert_eq!(now, None, "{case}");
+                        invoke(&mut s, CommandId::Undo);
+                        assert!(s.engine.document().working.selection.as_ref().is_some_and(|s| *s != first), "{case}: the stroke came first");
+                    }
+                    _ => {
+                        assert!(now.is_some_and(|now| now != first), "{case}: the stroke is kept");
+                        assert_eq!(s.engine.undo_len(), depth + 1, "{case}");
+                    }
+                }
+                if command == CommandId::Brush { assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "{case}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_stroke_after_turning_snap_off_builds_on_the_snapped_result() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        invoke(&mut s, CommandId::SelectionSnap);
+        let painted = s.engine.backend().selection_updates.len();
+        lift_snap_stroke(&mut s, 140., 4);
+        assert_eq!(s.engine.backend().selection_updates.len(), painted, "it waits for the answer");
+        snap_reply(&mut s, 255);
+        s.frame(5, 5).unwrap();
+        s.frame(6, 6).unwrap();
+        let snapped = s.engine.document().working.selection.clone().expect("snapped selection");
+        assert_eq!(*s.engine.backend().selection_updates.last().unwrap().before, snapped);
+    }
+
+    #[test]
+    fn escape_withdraws_the_newest_lifted_snap_stroke_and_keeps_the_one_before() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        lift_snap_stroke(&mut s, 140., 4);
+        escape(&mut s);
+        assert!(!s.painted_selections.busy());
+        assert!(s.region_tools.snapping());
+        snap_reply(&mut s, 255);
+        s.frame(5, 5).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+        lift_snap_stroke(&mut s, 180., 6);
+        escape(&mut s);
+        assert!(!s.painting_selection());
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+    }
+
+    #[test]
+    fn escape_withdraws_a_plain_stroke_that_waits_for_a_snapped_one() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        invoke(&mut s, CommandId::SelectionSnap);
+        lift_snap_stroke(&mut s, 140., 4);
+        escape(&mut s);
+        assert!(!s.painted_selections.busy());
+        snap_reply(&mut s, 255);
+        s.frame(5, 5).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+    }
+
+    #[test]
+    fn escape_withdraws_a_plain_stroke_before_the_snapped_one_is_read() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        invoke(&mut s, CommandId::SelectionSnap);
+        lift_snap_stroke(&mut s, 140., 3);
+        escape(&mut s);
+        answer_snap_stroke(&mut s, 255, 4);
+        assert!(s.engine.document().working.selection.is_some());
+        for tick in 9..12 { s.frame(tick, tick).unwrap(); }
+        assert!(!s.painting_selection(), "only the plain stroke is withdrawn");
+    }
+
+    #[test]
+    fn escape_withdraws_a_stroke_that_waits_behind_a_setting() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        invoke(&mut s, CommandId::SelectionEditing);
+        lift_snap_stroke(&mut s, 140., 4);
+        escape(&mut s);
+        assert!(s.region_tools.snapping());
+        answer_snap_stroke(&mut s, 255, 5);
+        s.frame(9, 9).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+        assert!(!s.painting_selection());
+        assert_eq!(s.engine.backend().snap_requests.len(), 1);
+        assert!(s.command(CommandId::SelectionEditing).selected);
+    }
+
+    #[test]
+    fn escape_leaves_the_undo_meant_for_an_earlier_stroke() {
+        for undo_after in [false, true] {
+            let mut s = snapping_session();
+            let depth = s.engine.undo_len();
+            lift_snap_stroke(&mut s, 100., 2);
+            snap_footprint_reply(&mut s, 96, 96);
+            s.frame(3, 3).unwrap();
+            invoke(&mut s, CommandId::Undo);
+            lift_snap_stroke(&mut s, 140., 4);
+            if undo_after { invoke(&mut s, CommandId::Undo); }
+            escape(&mut s);
+            assert!(s.region_tools.snapping());
+            answer_snap_stroke(&mut s, 255, 5);
+            for tick in 9..12 { s.frame(tick, tick).unwrap(); }
+            assert!(!s.painting_selection());
+            assert!(s.engine.document().working.selection.is_none());
+            assert_eq!(s.engine.undo_len(), depth);
+            assert!(s.engine.can_redo());
+        }
+    }
+
+    #[test]
+    fn two_undos_take_back_two_strokes_even_when_the_first_found_nothing() {
+        let mut s = snapping_session();
+        invoke(&mut s, CommandId::SelectAll);
+        invoke(&mut s, CommandId::Deselect);
+        let depth = s.engine.undo_len();
+        lift_snap_stroke(&mut s, 100., 2);
+        lift_snap_stroke(&mut s, 140., 3);
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::Undo);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(4, 4).unwrap();
+        let extent = s.engine.document().composition().size;
+        snap_reply(&mut s, 0);
+        let empty = layer_core::SelectionPixels::bytes(extent, [0; 4], vec![0; (extent[0].div_ceil(4) * extent[1]) as usize]).unwrap();
+        s.engine.backend_mut().region_reply.as_mut().unwrap().pixels = std::sync::Arc::new(empty);
+        s.frame(5, 5).unwrap();
+        s.frame(6, 6).unwrap();
+        answer_snap_stroke(&mut s, 255, 7);
+        for tick in 11..14 { s.frame(tick, tick).unwrap(); }
+        assert!(s.engine.document().working.selection.is_none());
+        assert_eq!(s.engine.undo_len(), depth);
+    }
+
+    #[test]
+    fn leaving_the_window_keeps_a_lifted_snap_stroke() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        s.input(UiInput::Blur).unwrap();
+        snap_reply(&mut s, 255);
+        s.frame(4, 4).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+    }
+
+    #[test]
+    fn a_stroke_behind_waiting_commands_keeps_the_keys_it_was_drawn_with() {
+        let mut s = snapping_session();
+        lift_snap_stroke(&mut s, 100., 2);
+        answer_snap_stroke(&mut s, 255, 3);
+        lift_snap_stroke(&mut s, 140., 10);
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.interaction.modifiers.alt = true;
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.interaction.modifiers.alt = false;
+        answer_snap_stroke(&mut s, 200, 11);
+        s.frame(20, 20).unwrap();
+        assert_eq!(s.engine.backend().selection_updates.last().unwrap().mode, layer_render::SelectionPaintMode::Subtract);
+    }
+
+    #[test]
+    fn searching_for_snap_to_edges_offers_the_tool_while_a_brush_is_in_hand() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SearchCommands);
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "snap to edges".into() } }).unwrap();
+        let first = s.state.command_search.as_ref().unwrap().results[0].clone();
+        assert!(first.enabled, "{first:?}");
+        assert_eq!(first.label, "Paint selection › Snap to edges");
+    }
+
+    #[test]
+    fn subtract_starts_over_in_add_when_nothing_is_selected() {
+        for snap in [false, true] {
+            let mut s = session(Platform::Gtk);
+            invoke(&mut s, CommandId::SelectionBrush);
+            if snap { invoke(&mut s, CommandId::SelectionSnap); }
+            invoke(&mut s, CommandId::SelectionSubtract);
+            assert!(s.command(CommandId::SelectionSubtract).selected);
+            lift_snap_stroke(&mut s, 100., 1);
+            assert!(s.command(CommandId::SelectionAdd).selected);
+            assert_eq!(s.engine.backend().selection_updates.last().unwrap().mode, layer_render::SelectionPaintMode::Add);
+        }
+    }
+
+    #[test]
+    fn a_snap_stroke_that_finds_nothing_says_so_and_adds_no_undo_step() {
+        let mut s = snapping_session();
+        invoke(&mut s, CommandId::SelectAll);
+        invoke(&mut s, CommandId::Deselect);
+        let depth = s.engine.undo_len();
+        assert!(depth > 0);
+        lift_snap_stroke(&mut s, 100., 2);
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        snap_reply(&mut s, 0);
+        let extent = s.engine.document().composition().size;
+        let empty = layer_core::SelectionPixels::bytes(extent, [0; 4], vec![0; (extent[0].div_ceil(4) * extent[1]) as usize]).unwrap();
+        s.engine.backend_mut().region_reply.as_mut().unwrap().pixels = std::sync::Arc::new(empty);
+        invoke(&mut s, CommandId::SelectionEditing);
+        invoke(&mut s, CommandId::Undo);
+        s.frame(4, 4).unwrap();
+        s.frame(5, 5).unwrap();
+        assert!(s.engine.document().working.selection.is_none());
+        assert_eq!(s.engine.undo_len(), depth, "Undo was meant for the stroke that found nothing");
+        assert_eq!(s.state.notice.as_ref().unwrap().text, s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_NOTHING_FOUND).as_ref());
+    }
+
+    #[test]
+    fn snap_marks_survive_undo_and_redo_and_reset_on_clear_or_other_tool() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(2, 2).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        snap_reply(&mut s, 255);
+        s.frame(4, 4).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[0].strokes.len(), 1);
+
+        send(&mut s, PenPhase::Down, 140.);
+        send(&mut s, PenPhase::Up, 160.);
+        s.frame(5, 5).unwrap();
+        snap_footprint_reply(&mut s, 136, 96);
+        s.frame(6, 6).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[1].strokes.len(), 2);
+        snap_reply(&mut s, 200);
+        s.frame(7, 7).unwrap();
+
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::Redo);
+        send(&mut s, PenPhase::Down, 180.);
+        send(&mut s, PenPhase::Up, 200.);
+        s.frame(8, 8).unwrap();
+        snap_footprint_reply(&mut s, 176, 96);
+        s.frame(9, 9).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[2].strokes.len(), 3);
+        snap_reply(&mut s, 180);
+        s.frame(10, 10).unwrap();
+
+        invoke(&mut s, CommandId::Undo);
+        send(&mut s, PenPhase::Down, 180.);
+        send(&mut s, PenPhase::Up, 200.);
+        s.frame(11, 11).unwrap();
+        snap_footprint_reply(&mut s, 176, 96);
+        s.frame(12, 12).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[3].strokes.len(), 3);
+        snap_reply(&mut s, 170);
+        s.frame(13, 13).unwrap();
+
+        invoke(&mut s, CommandId::SelectAll);
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(14, 14).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(15, 15).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[4].strokes.len(), 1);
+        assert!(s.engine.backend().snap_requests[4].previous.is_some());
+        snap_reply(&mut s, 160);
+        s.frame(16, 16).unwrap();
+
+        invoke(&mut s, CommandId::Deselect);
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(17, 17).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(18, 18).unwrap();
+        assert_eq!(s.engine.backend().snap_requests[5].strokes.len(), 1);
+        assert!(s.engine.backend().snap_requests[5].previous.is_none());
+    }
+
+    #[test]
+    fn snap_controls_dimming_lines_from_quick_selection_search_and_phone_chevron() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        assert!(!s.selection_tools.options.brush.snap);
+        assert!(s.state.tool_settings.iter().all(|c| !c.details.disabled));
+        assert!(!has_tool_extra(&s, "selection-source"));
+
+        invoke(&mut s, CommandId::SelectionSnap);
+        assert!(s.selection_tools.options.brush.snap);
+        let disabled: Vec<_> = s.state.tool_settings.iter().filter(|c| c.details.disabled).map(|c| c.id).collect();
+        assert_eq!(disabled, vec!["selection_brush_hardness", "selection_brush_opacity"]);
+        assert!(has_tool_extra(&s, "selection-source"));
+
+        invoke(&mut s, CommandId::SelectionReference);
+        assert_eq!(s.region_tools.source[0], RegionSource::Reference);
+        assert!(has_tool_extra(&s, "reference-layers"));
+        invoke(&mut s, CommandId::AutoSelect);
+        assert_eq!(s.region_tools.source[0], RegionSource::Reference);
+        invoke(&mut s, CommandId::SelectionVisible);
+        invoke(&mut s, CommandId::SelectionBrush);
+        assert_eq!(s.region_tools.source[0], RegionSource::Visible);
+
+        invoke(&mut s, CommandId::QuickMask);
+        assert!(!s.command(CommandId::SelectionSnap).enabled);
+        invoke(&mut s, CommandId::QuickMask);
+
+        invoke(&mut s, CommandId::NewSelectionLayer);
+        assert!(!s.command(CommandId::SelectionSnap).enabled);
+        invoke(&mut s, CommandId::ReturnToArtwork);
+
+        s.engine.backend_mut().snap_unavailable = true;
+        s.refresh_commands();
+        assert!(!s.command(CommandId::SelectionSnap).enabled);
+        s.engine.backend_mut().snap_unavailable = false;
+        s.refresh_commands();
+        assert!(s.command(CommandId::SelectionSnap).enabled);
+
+        invoke(&mut s, CommandId::Brush);
+        s.selection_tools.options.brush.snap = false;
+        invoke(&mut s, CommandId::SearchCommands);
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "quick selection".into() } }).unwrap();
+        let search = s.state.command_search.as_ref().unwrap();
+        assert!(search.results.iter().any(|item| item.label.contains("Snap to edges")));
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Commit { text: "quick selection".into() } }).unwrap();
+        assert_eq!(s.layer_interaction.tool.selection_tool(), Some(SelectionTool::Brush));
+        assert!(s.selection_tools.options.brush.snap);
+
+        let mut phone = session(Platform::Gtk);
+        phone.set_viewport([360., 780.], [360, 780]).unwrap();
+        phone.adopt_workspace(
+            PreparedWorkspace::new(
+                WorkspaceCapture::from_template(&WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap(),
+            ).unwrap(),
+        ).unwrap();
+        invoke(&mut phone, CommandId::SelectionBrush);
+        phone.frame(1, 1).unwrap();
+        assert!(phone.state.settings_bar.is_none());
+        phone.dispatch(UiAction::Phone { action: PhoneAction::SelectionToolBar }).unwrap();
+        phone.frame(2, 2).unwrap();
+        let bar = phone.state.settings_bar.as_ref().expect("phone selection settings bar");
+        assert_eq!(bar.key.as_deref(), Some("select/brush"));
+        invoke(&mut phone, CommandId::DrawingBrush);
+        phone.frame(3, 3).unwrap();
+        assert!(phone.state.settings_bar.as_ref().is_none_or(|b| b.key.as_deref() != Some("select/brush")));
+    }
+
+    #[test]
+    fn snap_saved_workspace_round_trips_on_and_defaults_off_without_key() {
+        let english = Localizer::shared(UiLanguage::English);
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        let off_json = serde_json::to_string(&s.editing_state()).unwrap();
+        let off_val: serde_json::Value = serde_json::from_str(&off_json).unwrap();
+        assert!(off_val["selection"]["brush"].get("snap").is_none());
+        let restored_off = EditingState::restore(&off_json, &english);
+        assert!(!restored_off.selection.brush.snap);
+
+        invoke(&mut s, CommandId::SelectionSnap);
+        let on_json = serde_json::to_string(&s.editing_state()).unwrap();
+        let on_val: serde_json::Value = serde_json::from_str(&on_json).unwrap();
+        assert_eq!(on_val["selection"]["brush"]["snap"], serde_json::json!(true));
+        let restored_on = EditingState::restore(&on_json, &english);
+        assert!(restored_on.selection.brush.snap);
+    }
+
+    #[test]
+    fn snap_keep_points_drops_covered_opposite_points_and_keeps_same_side() {
+        let extent = [64u32, 64];
+        let stride = extent[0].div_ceil(4);
+        let mut words = vec![0u32; (stride * extent[1]) as usize];
+        for y in 10..20u32 {
+            for x in 10..20u32 {
+                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
+            }
+        }
+        let area = layer_core::Selection::pixels(std::sync::Arc::new(
+            layer_core::SelectionPixels::bytes(extent, [10, 10, 20, 20], words).unwrap(),
+        ));
+        let existing = vec![
+            layer_render::SnapPoint { x: 14.2, y: 14.8, adding: true },
+            layer_render::SnapPoint { x: 40.0, y: 40.0, adding: true },
+            layer_render::SnapPoint { x: 12.0, y: 12.0, adding: false },
+        ];
+        let kept = painted_selections::snap_keep_points(&existing, false, &area, &[[15.0, 15.0]]);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().any(|p| p.x == 40.0 && p.adding));
+        assert!(kept.iter().any(|p| p.x == 12.0 && !p.adding));
+        assert!(kept.iter().any(|p| p.x == 15.0 && !p.adding));
+        assert!(!kept.iter().any(|p| p.x == 14.2));
+    }
+
+    #[test]
+    fn snap_loads_selection_model_lazily_handles_failure_clears_tint_and_retries_on_next_stroke() {
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().object_weights_loaded = Some(false);
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.frame(1, 1).unwrap();
+        assert!(!s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel)));
+
+        invoke(&mut s, CommandId::SelectionSnap);
+        assert!(s.command(CommandId::SelectionSnap).enabled);
+        let first_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("first model load request");
+        s.frame(2, 2).unwrap();
+        assert_eq!(s.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel)).count(), 1);
+
+        s.complete_selection_model_load(first_req, None).unwrap();
+        assert!(s.state.notice.is_none());
+        s.frame(3, 3).unwrap();
+        assert!(!s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel)));
+
+        let cancels_before = s.engine.backend().selection_cancels;
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(4, 4).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(5, 5).unwrap();
+        let retry_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("stroke retries model load");
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before);
+        assert!(s.region_tools.snapping());
+
+        s.complete_selection_model_load(retry_req, None).unwrap();
+        assert!(!s.region_tools.snapping());
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_LOAD_FAILED).as_ref()
+        );
+
+        s.state.notice = None;
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(6, 6).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(7, 7).unwrap();
+        let ok_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("next stroke tries again");
+        s.complete_selection_model_load(ok_req, Some(std::sync::Arc::from(&b"weights"[..]))).unwrap();
+        assert!(s.state.notice.is_none());
+        assert_eq!(s.engine.backend().loaded_object_weights.len(), 1);
+        assert!(s.engine.backend().object_weights_loaded());
+        snap_reply(&mut s, 255);
+        s.frame(8, 8).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 2);
+
+        s.engine.backend_mut().region_request_refusal = true;
+        send(&mut s, PenPhase::Down, 140.);
+        send(&mut s, PenPhase::Up, 160.);
+        s.frame(9, 9).unwrap();
+        snap_footprint_reply(&mut s, 136, 96);
+        s.frame(10, 10).unwrap();
+        assert!(!s.region_tools.snapping());
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 3);
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            s.localization().text(MessageId::DOCUMENTS_TOO_LARGE_MEMORY).as_ref()
+        );
+    }
+
+    #[test]
+    fn snap_reads_only_while_paint_selection_with_snap_is_active() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+        assert!(s.engine.backend().object_reading_preparation.is_some());
+
+        invoke(&mut s, CommandId::Brush);
+        s.frame(2, 2).unwrap();
+        assert!(s.engine.backend().object_reading_preparation.is_none());
+
+        for stroke in 0..3u64 {
+            let x = 60. + stroke as f32 * 24.;
+            send(&mut s, PenPhase::Down, x);
+            send(&mut s, PenPhase::Move, x + 10.);
+            send(&mut s, PenPhase::Up, x + 16.);
+            s.frame(3 + stroke, 3 + stroke).unwrap();
+            assert!(
+                s.engine.backend().object_reading_preparation.is_none(),
+                "ordinary brush stroke {stroke} must not request an object reading"
+            );
+        }
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.frame(10, 10).unwrap();
+        assert!(s.engine.backend().object_reading_preparation.is_some());
+    }
+
+    #[test]
+    fn snap_render_thread_weight_failure_ends_stroke_clears_tint_and_retries() {
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().object_weights_loaded = Some(false);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        let req1 = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("initial load request");
+        s.frame(1, 1).unwrap();
+
+        let cancels_before = s.engine.backend().selection_cancels;
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(2, 2).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(3, 3).unwrap();
+        assert!(s.region_tools.snapping());
+
+        s.complete_selection_model_load(req1, Some(std::sync::Arc::from(&b"not a network"[..]))).unwrap();
+        assert!(s.region_tools.snapping());
+        assert!(s.engine.backend().object_weights_loaded());
+
+        s.engine.backend_mut().object_weights_failed = true;
+        s.frame(4, 4).unwrap();
+        assert!(!s.region_tools.snapping());
+        assert!(!s.engine.backend().object_weights_loaded());
+        assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_LOAD_FAILED).as_ref()
+        );
+
+        s.state.notice = None;
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(5, 5).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(6, 6).unwrap();
+        let req2 = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("next stroke retries after render-thread rejection");
+        s.complete_selection_model_load(req2, Some(std::sync::Arc::from(&b"valid"[..]))).unwrap();
+        assert!(s.engine.backend().object_weights_loaded());
+        snap_reply(&mut s, 255);
+        s.frame(7, 7).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
     }
 }

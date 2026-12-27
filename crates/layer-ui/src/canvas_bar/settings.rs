@@ -760,9 +760,12 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ("select/brush", &[
         ("selection-mode", true),
         ("selection_brush_size", true),
+        ("selection_snap", true),
+        ("selection-source", false),
         ("selection_brush_hardness", true),
         ("selection_brush_opacity", false),
         ("selection_brush_pressure", false),
+        ("reference-layers", false),
     ]),
 ];
 
@@ -815,6 +818,7 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
         CommandId::FigureSquare => "figure_square",
         CommandId::SelectionConstrainAngles => "selection_constrain_angles",
         CommandId::SelectionBrushPressure => "selection_brush_pressure",
+        CommandId::SelectionSnap => "selection_snap",
         CommandId::MoveLeaveCopy => "move_leave_copy",
         CommandId::TransformSnapping => "transform_snapping",
         CommandId::CenterZoomClicks => "center_zoom_clicks",

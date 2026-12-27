@@ -1414,6 +1414,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::TonalSelect => label.to_string(),
                 CommandId::SelectionBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_BRUSH).to_string(),
                 CommandId::SelectionBrushPressure => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_BRUSH_PRESSURE).to_string(),
+                CommandId::SelectionSnap => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SELECTION_SNAP).to_string(),
                 CommandId::RectangleSelect => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_RECTANGLE_SELECT).to_string(),
                 CommandId::EllipseSelect => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ELLIPSE_SELECT).to_string(),
                 CommandId::PolygonSelect => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_POLYGON_SELECT).to_string(),

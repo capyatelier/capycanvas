@@ -291,6 +291,7 @@ pub enum PhoneAction {
         #[serde(default, skip_serializing_if = "Option::is_none")] context: Option<crate::CanvasBarContext>,
         #[serde(default, skip_serializing_if = "Option::is_none")] sheet: Option<u64>,
     },
+    SelectionToolBar,
     MenuSelect { route: PhoneMenuRoute, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },
     MenuBack { route: PhoneMenuRoute, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },
     MenuOpen { page: crate::MenuPageId, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },

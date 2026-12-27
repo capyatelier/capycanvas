@@ -74,7 +74,7 @@ fn reads(source:&RegionSource,frame:Option<SceneView<'_>>,target:SourceTarget)->
         RegionSource::Composite=>true,
     }
 }
-pub(super) fn read_targets(frame:Option<SceneView<'_>>,source:&RegionSource)->BTreeSet<SourceTarget> {
+pub(crate) fn read_targets(frame:Option<SceneView<'_>>,source:&RegionSource)->BTreeSet<SourceTarget> {
     fn scenes<'a>(source:&'a RegionSource,views:&mut Vec<SceneView<'a>>) {
         match source {
             RegionSource::Scene {snapshot,..}=>views.push(snapshot.view()),
@@ -135,7 +135,7 @@ fn dependencies(scene:layer_core::authored::SceneView<'_>,members:&[OccurrenceHa
     }
     required
 }
-pub(super) fn same_source(r:&WgpuRasterizer,old:&RegionSource,new:&RegionSource)->bool {
+pub(crate) fn same_source(r:&WgpuRasterizer,old:&RegionSource,new:&RegionSource)->bool {
     match (old,new) {
         (RegionSource::Scene {snapshot:a,scope:x},RegionSource::Scene {snapshot:b,scope:y}) if x==y=>{
             let a=a.view();let b=b.view();

@@ -236,7 +236,7 @@ pub use glass::{BlurStyle, GlassColor, GlassContrast, GlassPalette, Transparency
 mod workspace;
 mod workspace_manager_ui;
 mod workspace_manager_view;
-pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for};
+pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, SELECTION_MODEL_FILE_NAME, image_drop_position, layer_footer_overflow, layer_footer_overflow_for};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
 pub use workspace_manager_view::{WORKSPACE_TOOLBAR_PANES, FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
     ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};
@@ -633,6 +633,7 @@ command_ids! {
     FillSelectionMask,
     ClearSelectionMask,
     SelectionBrushPressure,
+    SelectionSnap,
     SelectionNew,
     SelectionAdd,
     SelectionSubtract,
@@ -902,7 +903,7 @@ impl CommandId {
     pub fn is_toggle(self) -> bool {
         matches!(
             self,
-            Self::FillConnected | Self::FillEverywhere | Self::SmoothRegionEdges | Self::StopAtColors | Self::CloseGapsAuto | Self::CloseGapsOff | Self::EdgesLineMiddle | Self::EdgesExact | Self::EdgesGrowShrink | Self::CenterZoomClicks | Self::QuickMask | Self::SelectionOutline | Self::MaskOverlay | Self::MaskOverlayProtected | Self::SelectionBrushPressure | Self::SelectionNew | Self::SelectionAdd | Self::SelectionSubtract | Self::SelectionIntersect | Self::SelectionAntialias | Self::SelectionConstrainAngles
+            Self::FillConnected | Self::FillEverywhere | Self::SmoothRegionEdges | Self::StopAtColors | Self::CloseGapsAuto | Self::CloseGapsOff | Self::EdgesLineMiddle | Self::EdgesExact | Self::EdgesGrowShrink | Self::CenterZoomClicks | Self::QuickMask | Self::SelectionOutline | Self::MaskOverlay | Self::MaskOverlayProtected | Self::SelectionBrushPressure | Self::SelectionSnap | Self::SelectionNew | Self::SelectionAdd | Self::SelectionSubtract | Self::SelectionIntersect | Self::SelectionAntialias | Self::SelectionConstrainAngles
                 | Self::SelectionFixedRatio | Self::SelectionFixedSize | Self::SelectionFromCenter | Self::FigureSquare
                 | Self::SelectionVisible | Self::SelectionEditing | Self::SelectionReference
                 | Self::CropRatioFree | Self::CropRatioOriginal | Self::CropRatioSquare | Self::CropRatioFourFive
@@ -989,6 +990,7 @@ impl CommandId {
             Self::ClearSelectionMask => "clear-selection",
 
             Self::SelectionBrushPressure => "pen",
+            Self::SelectionSnap => "ruler-snap",
             Self::SelectionNew => "selection-new",
             Self::SelectionAdd => "selection-add",
             Self::SelectionSubtract => "selection-subtract",
@@ -1325,6 +1327,7 @@ impl CommandId {
             Self::FillSelectionMask => MessageId::COMMAND_FILL_SELECTION_MASK,
             Self::ClearSelectionMask => MessageId::COMMAND_CLEAR_SELECTION_MASK,
             Self::SelectionBrushPressure => MessageId::COMMAND_SELECTION_BRUSH_PRESSURE,
+            Self::SelectionSnap => MessageId::COMMAND_SELECTION_SNAP,
             Self::SelectionNew => MessageId::COMMAND_SELECTION_NEW,
             Self::SelectionAdd => MessageId::COMMAND_SELECTION_ADD,
             Self::SelectionSubtract => MessageId::COMMAND_SELECTION_SUBTRACT,
@@ -2450,7 +2453,7 @@ impl UiAction {
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,
             Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),
             Self::Phone { action } => match action {
-                P::Capy | P::Menu | P::SettingsBar { .. } | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }
+                P::Capy | P::Menu | P::SettingsBar { .. } | P::SelectionToolBar | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }
                 | P::ClearPendingWorkspaceSwitch | P::RemoveTool { .. } | P::InsertTools { .. } | P::MoveTool { .. } | P::Panel { .. } | P::Picker { .. }
                 | P::Drawing { .. } | P::SwapSides | P::Metrics { .. } => true,
                 P::Tool { .. } | P::ActivateTile { .. } | P::MenuActivate { .. } => false,

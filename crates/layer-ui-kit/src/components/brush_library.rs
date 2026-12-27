@@ -4,6 +4,7 @@ use ctk::layout::place;
 use ctk::{Button, Interaction, PaintCtx};
 use ctk_scene::{Rect, TextAlign, TextTruncate};
 
+use crate::components::controls::paint_row_chevron;
 use crate::components::layer_row::paint_layer_drag_ghost;
 use crate::metrics::brush_library as bl;
 use crate::{CapyButton, CapyTheme};
@@ -217,6 +218,13 @@ pub fn library_narrow_rename_field_rect(theme: &CapyTheme, bar: Rect) -> Rect {
     Rect::new(bar.x + pad, bar.y + (bar.height - field_h) * 0.5, (bar.width - pad * 2.0).max(40.0), field_h)
 }
 
+#[derive(Clone, Copy)]
+pub enum RowTrailing<'a> {
+    None,
+    Count(&'a str),
+    Chevron(Interaction),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_library_set_row<T, O>(
     out: &mut PaintCtx<'_, T, O>,
@@ -225,12 +233,12 @@ pub fn paint_library_set_row<T, O>(
     rect: Rect,
     icon: &'static str,
     label: &str,
-    trailing: Option<&str>,
+    trailing: RowTrailing<'_>,
     state: Interaction,
     lifted: bool,
     accent_ring: bool,
     drop_target: bool,
-) {
+) -> Option<Rect> {
     let press_state = state.with(Interaction::DISABLED, state.is_disabled() || lifted || drop_target);
     out.press_surface(("library-set-row", key), rect, press_state, theme.press(), |out, effective| {
         let state = state.with(Interaction::PRESSED, effective.is_pressed());
@@ -244,22 +252,32 @@ pub fn paint_library_set_row<T, O>(
         let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
         let icon_r = place(rect, ctk::layout::Span::start(pad, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
         out.declare(icon_r).icon(icon, fg, None).finish();
+        let lh = m.typography.body.line_height;
         let mut right = rect.max_x() - pad;
-        if let Some(text) = trailing {
-            let cw = out.measure_text(text, m.typography.caption, None).width.ceil().max(12.0);
-            let cr = Rect::new(right - cw, rect.y + (rect.height - m.typography.caption.line_height) * 0.5, cw, m.typography.caption.line_height);
-            out.declare(cr).text(text, m.typography.caption, c.secondary_text, TextAlign::End).max_lines(Some(1)).finish();
-            right = cr.x - m.spacing.sm;
+        let mut chevron = None;
+        match trailing {
+            RowTrailing::None => {}
+            RowTrailing::Count(text) => {
+                let cw = out.measure_text(text, m.typography.caption, None).width.ceil().max(12.0);
+                let cr = Rect::new(right - cw, rect.y + (rect.height - m.typography.caption.line_height) * 0.5, cw, m.typography.caption.line_height);
+                out.declare(cr).text(text, m.typography.caption, c.secondary_text, TextAlign::End).max_lines(Some(1)).finish();
+                right = cr.x - m.spacing.sm;
+            }
+            RowTrailing::Chevron(state) => {
+                let r = paint_row_chevron(out, theme, rect, lh, state);
+                chevron = Some(r);
+                right = r.x - m.spacing.xs;
+            }
         }
         let tx = icon_r.max_x() + m.spacing.sm;
-        let lh = m.typography.body.line_height;
         let label_r = Rect::new(tx, rect.y + (rect.height - lh) * 0.5, (right - tx).max(8.0), lh);
         out.declare(label_r)
             .text(label, m.typography.body, fg, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
-    });
+        chevron
+    })
 }
 
 pub fn paint_library_error_pill<T, O>(

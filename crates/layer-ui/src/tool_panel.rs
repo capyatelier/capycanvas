@@ -181,6 +181,9 @@ impl UiState {
             if !compact && self.layer_tools.tool.selection_tool().is_some() {
                 rows.push(ToolPanelRow::SelectMenu { label: l.text(MessageId::MENU_SELECT) });
             }
+            if let Some(&(action, state)) = joined.iter().find(|(_, c)| c.id == CommandId::SelectionSnap) {
+                rows.push(ToolPanelRow::Check(command(action, state, caption(state))));
+            }
         }
         rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none()).map(option));
         let number = |setting: &ToolSetting, entry| ToolPanelNumber { setting: setting.clone(), entry, reset: ToolPanelReset::for_setting(setting) };
@@ -258,6 +261,9 @@ impl UiState {
         let mut dropdowns = Vec::new();
         let mut open_row = None;
         for &(action, state) in &joined {
+            if state.id == CommandId::SelectionSnap {
+                continue;
+            }
             if let Some(group) = action.group() {
                 if top_mode(group) { continue; }
                 if action.checkable {

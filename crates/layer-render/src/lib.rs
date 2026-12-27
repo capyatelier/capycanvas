@@ -2253,8 +2253,28 @@ pub struct RegionResult {
     /// exact result.
     pub placement: layer_core::Affine,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapPoint {
+    pub x: f32,
+    pub y: f32,
+    pub adding: bool,
+}
+#[derive(Clone, Debug)]
+pub struct SnapStroke {
+    pub footprint: std::sync::Arc<layer_core::Selection>,
+    pub adding: bool,
+}
+#[derive(Clone, Debug)]
+pub struct SnapSelectionRequest {
+    pub request_id: u64,
+    pub source: RegionSource,
+    pub strokes: std::sync::Arc<[SnapStroke]>,
+    pub points: std::sync::Arc<[SnapPoint]>,
+    pub previous: Option<std::sync::Arc<layer_core::Selection>>,
+    pub antialias: bool,
+}
 #[derive(Clone,Debug)]
-pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest)}
+pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>)}
 impl From<RegionRequest> for RegionTask {fn from(request:RegionRequest)->Self {Self::Mask(request)}}
 #[derive(Clone,Debug)]
 pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision}}
@@ -2456,6 +2476,18 @@ pub trait CanvasRenderer {
     fn region_fits(&self, _extent: [u32; 2]) -> bool {
         true
     }
+    fn snap_selection_available(&self, _extent: [u32; 2]) -> bool {
+        false
+    }
+    fn object_weights_loaded(&self) -> bool {
+        false
+    }
+    fn load_object_weights(&mut self, _bytes: std::sync::Arc<[u8]>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn take_object_weights_failure(&mut self) -> bool {
+        false
+    }
     /// Device memory still free for this drawing's layers, when the driver
     /// reports it.
     fn memory_headroom(&self) -> Option<u64> {
@@ -2520,6 +2552,7 @@ pub trait CanvasRenderer {
     fn prepare_retouch(&mut self, _retouch: Option<&RetouchPreparation>) {}
     fn prepare_liquify(&mut self, _targets: Vec<SourceTarget>) {}
     fn prepare_regions(&mut self, _regions: Option<&RegionPreparation>) {}
+    fn prepare_object_reading(&mut self, _source: Option<&RegionSource>) {}
     fn set_fill_preview(&mut self, _preview: Option<FillPreview>) {}
     fn fill_preview_ready(&self)->Option<(u64,u64)> {None}
     fn set_fill_reveal(&mut self, _reveal: Option<FillReveal>) {}

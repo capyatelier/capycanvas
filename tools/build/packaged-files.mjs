@@ -1,15 +1,27 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, posix } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, extname, join, posix, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectDependencyNotices } from "./dependency-notices.mjs";
 
 export const PACKAGED_MANIFEST_SCHEMA = 1;
 export const CREDITS_SCHEMA = 1;
 export const PACKAGED_MANIFEST_NAME = "packaged-files.json";
 export const CREDITS_FILE_NAME = "credits.json";
+export const SELECTION_MODEL_FILE_NAME = "models/selection.bin";
+export const SELECTION_MODEL_REPO_PATH = "assets/models/selection.bin";
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const FONT_EXTENSIONS = new Set([".woff2", ".woff", ".ttf", ".otf", ".ttc"]);
+
+function defaultAssetFiles(root, extraFiles = []) {
+  if (extraFiles.some((file) => file.name === SELECTION_MODEL_FILE_NAME)) return [];
+  const modelPath = join(root, SELECTION_MODEL_REPO_PATH);
+  if (!existsSync(modelPath)) {
+    throw new Error(`Missing packaged selection model: ${modelPath}`);
+  }
+  return [{ name: SELECTION_MODEL_FILE_NAME, sourcePath: modelPath }];
+}
 
 export function sha256Hex(data) {
   return createHash("sha256").update(data).digest("hex");
@@ -433,7 +445,7 @@ export function writeTargetPackagedFiles({
     outputDir,
     manifestDir,
     contentHashedPaths,
-    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...extraFiles],
+    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...defaultAssetFiles(root, extraFiles), ...extraFiles],
   });
   return { credits, ...result };
 }
@@ -470,6 +482,7 @@ function readCargoTomlAuthors(tomlText) {
 }
 
 export function writeWindowsNoticePackagedFiles({
+  root = REPO_ROOT,
   noticesDir,
   outputDir,
   rustVersion = null,
@@ -567,7 +580,7 @@ export function writeWindowsNoticePackagedFiles({
   const creditsBytes = Buffer.from(JSON.stringify(credits) + "\n");
   const result = writePackagedFiles({
     outputDir,
-    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...extraFiles],
+    files: [{ name: CREDITS_FILE_NAME, data: creditsBytes }, ...defaultAssetFiles(root, extraFiles), ...extraFiles],
   });
   return { credits, ...result };
 }

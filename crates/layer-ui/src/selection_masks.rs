@@ -92,6 +92,7 @@ pub enum SelectionAction {
     FillLayer {
         id: u64,
     },
+    QuickSelection,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -851,6 +852,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             )?,
             SelectionAction::FillLayer { id } => {
                 self.queue_mask_fill(SelectionTarget::Saved(occurrence_handle(id)?), Selection::full())?
+            }
+            SelectionAction::QuickSelection => {
+                refused(self.snap_refusal().map(|reason| self.localization().text(reason)))?;
+                self.selection_tools.options.brush.snap = true;
+                self.layer_action(LayerAction::Tool {
+                    tool: LayerCanvasTool::Selection { kind: SelectionTool::Brush },
+                })?;
+                self.refresh_tools();
             }
         }
         self.refresh_document();
