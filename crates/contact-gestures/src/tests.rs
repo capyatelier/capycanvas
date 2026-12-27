@@ -174,6 +174,7 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
         max_hold_ns: hold_ns,
         distance: 100.0,
         inclusive_distance: false,
+        axis: None,
         slop: TapSlop::Inclusive(8.0),
         max_count: 2,
     };
@@ -232,6 +233,7 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
         max_hold_ns: hold_ns,
         distance: 100.0,
         inclusive_distance: false,
+        axis: None,
         slop: TapSlop::Strict(8.0),
         max_count: 2,
     };
@@ -267,6 +269,42 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
         let u2 = short.up(dev, 2, [10.0, 10.0], down2 + 10 * ms, true);
         assert!(d2.is_some() || u2.is_some(), "{clock:?}: press under hold_ns must seed double-tap");
     }
+}
+
+#[test]
+fn a_tap_on_an_axis_pairs_along_it_and_its_release_says_where_a_second_tap_counts() {
+    let ms = 1_000_000u64;
+    let spec = |axis| TapSpec {
+        clock: TapClock::UpToDownOnRelease,
+        min_gap_ns: MIN_DOUBLE_TAP_NS,
+        max_gap_ns: DEFAULT_DOUBLE_TAP_NS,
+        max_hold_ns: Policy::logical(1.0).hold_ns(),
+        distance: 24.0,
+        inclusive_distance: false,
+        axis,
+        slop: TapSlop::Inclusive(8.0),
+        max_count: 2,
+    };
+    let first = [10.0, 100.0];
+    let tap = |seq: &mut TapSequence<u8>, spec: TapSpec, contact: u64, pos: [f32; 2], at: u64, held: u64| {
+        let _ = seq.down(1, TapDevice::Touch, contact, pos, at * ms, spec);
+        let release = seq.finish_up(TapDevice::Touch, contact, pos, (at + held) * ms, true);
+        seq.commit_release(release.clone(), true);
+        release
+    };
+    for (axis, second, pairs) in [
+        (None, [38.0, 100.0], false), (None, [10.0, 123.0], true),
+        (Some(Axis::Vertical), [90.0, 123.0], true), (Some(Axis::Vertical), [10.0, 124.0], false),
+        (Some(Axis::Horizontal), [33.0, 300.0], true), (Some(Axis::Horizontal), [34.0, 100.0], false),
+    ] {
+        let mut seq = TapSequence::new();
+        let opened = tap(&mut seq, spec(axis), 1, first, 10, 16);
+        assert_eq!((opened.hit, opened.second_tap), (None, Some(SecondTap { at: first, reach: 24.0, within_ns: DEFAULT_DOUBLE_TAP_NS })));
+        let closed = tap(&mut seq, spec(axis), 2, second, 106, 16);
+        assert_eq!(closed.hit.is_some(), pairs, "{axis:?} {second:?}");
+        assert_eq!(closed.second_tap.is_none(), pairs, "a pair leaves nothing to wait for");
+    }
+    assert_eq!(tap(&mut TapSequence::new(), spec(None), 1, first, 10, 450).second_tap, None, "a held press is no first tap");
 }
 
 #[test]
@@ -605,6 +643,7 @@ fn up_to_down_on_release_confirms_clean_lift_and_yields_to_drag_or_hold() {
         max_hold_ns: DEFAULT_HOLD_MS as u64 * ms,
         distance: 24.0,
         inclusive_distance: false,
+        axis: None,
         slop: TapSlop::Inclusive(DEFAULT_SLOP),
         max_count: 2,
     };

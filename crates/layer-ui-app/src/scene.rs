@@ -383,13 +383,7 @@ impl Component for CapyComponent {
                         .and_then(|binding| {
                             let snap = ctx.snapshot()?;
                             let bound = snap.controls.resolve_toolbar_slider(binding)?;
-                            bound.reset.map(|_| T::CONTROL.keyed(ctk::hash_key((
-                                "toolbar-slider",
-                                hit.mount,
-                                id,
-                                snap.brush.toolbar_context,
-                                bound.field.id,
-                            ))))
+                            crate::panels::brush_rail_tap(snap, bound, ("toolbar-slider", hit.mount, id), *vertical, ev.display_density)
                         });
                         (R::scrub_slider(ev.source, *vertical), tap)
                     }

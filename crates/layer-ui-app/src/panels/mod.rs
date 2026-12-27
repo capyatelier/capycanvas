@@ -1237,6 +1237,27 @@ pub(crate) fn wrap_contact_tail(contact: Option<layer_ui::ContactId>, phase: Con
     })
 }
 
+pub(crate) type BrushRailContact = (layer_ui::ContactId, &'static str, Option<layer_ui::ControlRef>);
+
+pub(crate) fn brush_rail_tap(
+    snap: &UiSnapshot, bound: &layer_ui::SliderBinding, rail: impl std::hash::Hash, vertical: bool, density: ctk::DisplayDensity,
+) -> Option<ctk::TapBinding> {
+    bound.reset.map(|_| layer_ui_kit::components::brush_slider::brush_slider_tap(
+        (rail, snap.brush.toolbar_context, snap.phone_turn_generation, bound.field.id), vertical, density,
+    ))
+}
+
+pub(crate) fn brush_rail_reset((contact, setting, reset): BrushRailContact, value: Option<f32>) -> AppIntent {
+    let up = layer_ui::ControlInput::Up {
+        id: contact,
+        action: Box::new(UiAction::ToolSettingContact { id: setting.into(), phase: ContactPhase::Up, value, gesture_id: 0 }),
+    };
+    AppIntent::from(match reset {
+        Some(reset) => layer_ui::ControlInput::double_tap(reset, UiAction::ResetToolSetting { id: setting.into() }, Some(up)),
+        None => UiAction::Control { input: up },
+    })
+}
+
 pub(crate) fn begin_panel_contact(ctx: &PanelEventCtx<'_>, stream: u64, action: UiAction) -> (Option<layer_ui::ContactId>, AppIntent) {
     let Some(surface) = ctx.control_surface.or_else(|| action.is_contact_action().then_some(layer_ui::ControlSurface::LayerProperties)) else {
         return (None, AppIntent::from(action));

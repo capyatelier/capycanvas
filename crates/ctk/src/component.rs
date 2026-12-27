@@ -1759,7 +1759,8 @@ impl<C: Component> Components<C> {
                         let tap_hit = tap_release.as_ref().and_then(|r| r.hit);
                         let click_count = tap_hit.map_or(u8::from(activated), |hit| hit.count);
                         let ev = &ev.delivered(activated, None, click_count, tap_hit.map(|h| (h.first, h.down)))
-                            .with_tap_key(tap_hit.and(pending_key));
+                            .with_tap_key(tap_hit.and(pending_key))
+                            .with_second_tap(tap_release.as_ref().and_then(|r| r.second_tap));
                         let resp = entries[idx].handle(ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(ev, Interaction::PRESSED.with(Interaction::HOVER, hovered)));
                         if resp.tap_vetoed { interaction.clicks[lane.index()].clear(); }
                         else if let Some(release) = tap_release { interaction.clicks[lane.index()].commit_release(release, true); }

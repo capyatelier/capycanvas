@@ -7613,6 +7613,66 @@ fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep
 }
 
 #[test]
+fn a_lift_says_where_its_second_tap_counts_and_an_axis_control_pairs_along_that_axis() {
+    use crate::*;
+    struct Rail;
+    impl Component for Rail {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, Option<SecondTap>);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::gestures(GestureOffers::direct_surface()).with_tap(TapBinding::CONTROL.within(20.0, 20.0).along(GestureAxis::Vertical))
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 200.0, 200.0), None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            match ev.phase {
+                PointerPhase::Up => Update::intent((ev.click_count(), ev.second_tap())).with_release(),
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                PointerPhase::Move => { assert_eq!(ev.second_tap(), None); Update::consumed() }
+            }
+        }
+    }
+
+    let (vp, ms) = ([200.0, 200.0], 1_000_000u64);
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    for (s1, s2) in [(PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }), (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), (mouse, mouse)] {
+        let lifts = |presses: &[(PointerSource, [f32; 2], f32, u64)]| {
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Rail);
+            let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+            let hits = assembly.hits;
+            let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+            let (mut now, mut out) = (0, Vec::new());
+            for &(source, pos, travel, held) in presses {
+                let end = [pos[0], pos[1] + travel];
+                for (phase, at, after) in [(PointerPhase::Down, pos, 80), (PointerPhase::Move, end, 8), (PointerPhase::Up, end, held)] {
+                    now += after * ms;
+                    let ev = PointerEvent::from_source(source, phase, at, vp, now).with_device_ns(now);
+                    out.extend(dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec());
+                }
+            }
+            out
+        };
+        let at = [40.0, 100.0];
+        let first = lifts(&[(s1, at, 0.0, 16)]);
+        let [(1, Some(spot))] = first[..] else { panic!("{s1:?}: a tap waits for a second one: {first:?}") };
+        assert_eq!((spot.at, spot.reach), (at, 20.0));
+        assert_eq!(lifts(&[(s1, at, 0.0, 16), (s2, [150.0, 118.0], 0.0, 16)])[1], (2, None), "{s1:?}: far across the axis still pairs");
+        assert_eq!(lifts(&[(s1, at, 0.0, 16), (s2, [40.0, 122.0], 0.0, 16)])[1].0, 1, "{s1:?}: past the reach along the axis is a new tap");
+        assert_eq!(lifts(&[(s1, at, 40.0, 16)])[0].1, None, "{s1:?}: a drag waits for nothing");
+        assert_eq!(lifts(&[(s1, at, 0.0, 450)])[0].1, None, "{s1:?}: a held press waits for nothing");
+    }
+}
+
+#[test]
 fn held_press_past_policy_hold_ns_does_not_seed_double_tap() {
     use crate::*;
     struct Knob;

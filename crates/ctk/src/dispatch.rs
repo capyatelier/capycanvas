@@ -115,6 +115,7 @@ pub struct PointerEvent {
     click_count: u8,
     double_click_origins: Option<([f32; 2], [f32; 2])>,
     double_click_key: Option<u64>,
+    second_tap: Option<contact_gestures::SecondTap>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,7 +187,7 @@ impl PointerEvent {
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
             display_density: crate::DisplayDensity::DEFAULT,
-            window_leave: false, palm: PalmTouch::NONE, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
+            window_leave: false, palm: PalmTouch::NONE, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
         }
     }
 
@@ -286,9 +287,7 @@ impl PointerEvent {
 
     pub const fn is_double_click(&self) -> bool { self.click_count >= 2 }
 
-    pub const fn control_double_tap_ns(&self) -> u64 {
-        if matches!(self.source, PointerSource::Mouse { .. }) { self.double_click.interval_ns } else { self.policy.double_tap_ns() }
-    }
+    pub const fn second_tap(&self) -> Option<contact_gestures::SecondTap> { self.second_tap }
 
     pub const fn double_click_first(&self) -> Option<[f32; 2]> {
         match self.double_click_origins { Some((first, _)) => Some(first), None => None }
@@ -310,6 +309,11 @@ impl PointerEvent {
 
     pub(crate) fn with_tap_key(mut self, key: Option<u64>) -> Self {
         self.double_click_key = key;
+        self
+    }
+
+    pub(crate) fn with_second_tap(mut self, second_tap: Option<contact_gestures::SecondTap>) -> Self {
+        self.second_tap = second_tap;
         self
     }
 
@@ -348,7 +352,7 @@ impl PointerEvent {
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
             policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
-            activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
+            activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
         }
     }
 }
@@ -372,13 +376,14 @@ pub enum MultiTap {
 pub struct TapBinding {
     pub role: TapRole,
     pub mode: MultiTap,
+    pub axis: Option<contact_gestures::Axis>,
     pub key: Option<u64>,
 }
 
 impl TapBinding {
-    pub const CONTROL: Self = Self { role: TapRole::Control, mode: MultiTap::Target, key: None };
-    pub const TEXT: Self = Self { role: TapRole::Text, mode: MultiTap::Target, key: None };
-    pub const TITLE: Self = Self { role: TapRole::Title, mode: MultiTap::Target, key: None };
+    pub const CONTROL: Self = Self { role: TapRole::Control, mode: MultiTap::Target, axis: None, key: None };
+    pub const TEXT: Self = Self { role: TapRole::Text, mode: MultiTap::Target, axis: None, key: None };
+    pub const TITLE: Self = Self { role: TapRole::Title, mode: MultiTap::Target, axis: None, key: None };
 
     pub const fn keyed(mut self, key: u64) -> Self {
         self.key = Some(key);
@@ -387,6 +392,11 @@ impl TapBinding {
 
     pub const fn within(mut self, finger: f32, precise: f32) -> Self {
         self.mode = MultiTap::Within { finger, precise };
+        self
+    }
+
+    pub const fn along(mut self, axis: contact_gestures::Axis) -> Self {
+        self.axis = Some(axis);
         self
     }
 
@@ -413,7 +423,7 @@ impl TapBinding {
             (TapRole::Title, false) => (TapClock::UpToDown, MIN_DOUBLE_TAP_NS, policy.double_tap_ns(), control_dist, TapSlop::Inclusive(policy.slop), 2),
             (TapRole::Title, true) => (TapClock::DownToDown, 0, double_click.interval_ns, double_click.distance, TapSlop::None, 2),
         };
-        contact_gestures::TapSpec { clock, min_gap_ns, max_gap_ns, max_hold_ns: policy.hold_ns(), distance, inclusive_distance: false, slop, max_count }
+        contact_gestures::TapSpec { clock, min_gap_ns, max_gap_ns, max_hold_ns: policy.hold_ns(), distance, inclusive_distance: false, axis: self.axis, slop, max_count }
     }
 }
 

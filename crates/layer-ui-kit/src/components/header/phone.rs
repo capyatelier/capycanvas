@@ -86,14 +86,9 @@ pub fn phone_slider_open_rect(layout: &PhoneLayout, index: usize) -> Rect {
     if active.is_empty() { bounds_to_rect(layout.slider_rect(index)) } else { active }
 }
 
-pub fn phone_slider_double_tap_zone(layout: &PhoneLayout, index: usize, fill: f32, density: ctk::DisplayDensity) -> Rect {
-    let rest = phone_slider_layout(layout, bounds_to_rect(layout.slider_rect(index)), fill);
-    let rail = phone_slider_layout(layout, phone_slider_open_rect(layout, index), fill).with_rest_envelope(&rest);
-    let (thumb, reach) = (rail.geometry.thumb_rect_at(fill), rail.geometry.grab_reach(fill, density));
-    let across = rail.track_peek_hit.union(rail.touch_thumb_hit);
-    Rect::new(across.x, thumb.y + thumb.height * 0.5 - reach, across.width, reach * 2.0)
-        .union(rail.touch_thumb_hit)
-        .union(rail.drawn_thumb)
+fn phone_slider_second_tap_rects(layout: &PhoneLayout, index: usize, fill: f32, tap: ctk::SecondTap) -> [Rect; 2] {
+    let rail = phone_slider_layout(layout, phone_slider_open_rect(layout, index), fill);
+    [rail.track_peek_hit, rail.touch_thumb_hit].map(|area| area.intersect(Rect::new(area.x, tap.at[1] - tap.reach, area.width, tap.reach * 2.0)))
 }
 
 pub fn phone_slider_geometry_in(layout: &PhoneLayout, rect: Rect) -> BrushSliderGeometry {
@@ -208,7 +203,7 @@ pub fn phone_sliders_translation(layout: &PhoneLayout, sheet_progress: f32) -> [
 pub struct PhoneSliderMountEntry<'a> {
     pub binding: ToolbarNumericBinding,
     pub rect: Rect,
-    pub rest_rect: Rect,
+    pub takes_open_presses: bool,
     pub fill: f32,
     pub value: f32,
     pub value_text: &'a str,
@@ -231,7 +226,7 @@ pub struct PhoneSlidersContent<'a> {
     pub root_transform: TransformId,
     pub effect: EffectId,
     pub preview: Option<PhoneSliderPreviewMount<'a>>,
-    pub double_tap: Option<(usize, Rect, u64)>,
+    pub second_tap: Option<(usize, ctk::SecondTap, u64)>,
 }
 
 pub struct PhoneGridNeighbor<'a> {
@@ -422,12 +417,22 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
     let viewport = Rect::from_size(layout.viewport);
     let rects = content.entries.each_ref().map(|entry| entry.as_ref().map_or(Rect::ZERO, |e| e.rect));
     let fills = content.entries.each_ref().map(|entry| entry.as_ref().map_or(0.0, |e| e.fill));
-    let (active_layouts, default_rest_layouts) = phone_slider_layouts(layout, rects, fills);
+    let (active_layouts, rest_layouts) = phone_slider_layouts(layout, rects, fills);
     out.set_root_transform(content.root_transform);
 
     let mut painted = Rect::ZERO;
     let mut hit_layouts = active_layouts;
     out.with_transform(content.root_transform, |out| {
+        if let Some((index, tap, generation)) = content.second_tap {
+            let [track, thumb] = phone_slider_second_tap_rects(layout, index, fills[index], tap);
+            let hit = controls.hit(PhonePart::SliderTrack(index));
+            out.with_exclusive_touch(|out| {
+                out.hit_unconditional(track, hit);
+                out.hit_touch_only(thumb, hit);
+            });
+            let bounds = ctk_scene::PopupOutline::rectangular(thumb);
+            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: track, bounds, consume_outside: false });
+        }
         out.with_effect(content.effect, |out| {
             for (index, entry) in content.entries.iter().enumerate() {
                 let Some(entry) = entry else {
@@ -437,13 +442,10 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                     continue;
                 }
                 let active_layout = active_layouts[index];
-                let hit_layout = if entry.rest_rect.is_empty() {
-                    active_layout
-                } else if entry.rest_rect == bounds_to_rect(layout.slider_rect(index)) {
-                    active_layout.with_rest_envelope(&default_rest_layouts[index])
-                } else {
-                    active_layout.with_rest_envelope(&phone_slider_layout(layout, entry.rest_rect, entry.fill))
-                };
+                let mut hit_layout = active_layout.covering(&rest_layouts[index]);
+                if entry.takes_open_presses {
+                    hit_layout = hit_layout.covering(&phone_slider_layout(layout, phone_slider_open_rect(layout, index), entry.fill));
+                }
                 hit_layouts[index] = hit_layout;
                 let part = PhonePart::Slider(index);
                 let a11y_rect = entry.rect.intersect(viewport);
@@ -481,12 +483,6 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             }
         });
 
-        if let Some((index, zone, generation)) = content.double_tap {
-            let hit = controls.hit(PhonePart::Slider(index));
-            out.with_exclusive_touch(|out| out.hit_unconditional(zone, hit));
-            let bounds = ctk_scene::PopupOutline::rectangular(zone);
-            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: zone, bounds, consume_outside: false });
-        }
         if let Some(preview) = &content.preview
             && let Some(Some(entry)) = content.entries.get(preview.index)
             && !entry.rect.is_empty()
@@ -746,7 +742,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: size_rect,
-                    rest_rect: size_rect,
+                    takes_open_presses: false,
                     fill: 0.5,
                     value: 24.0,
                     value_text: "24 px",
@@ -757,7 +753,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: strength_rect,
-                    rest_rect: strength_rect,
+                    takes_open_presses: false,
                     fill: 0.8,
                     value: 0.8,
                     value_text: "80 %",
@@ -768,7 +764,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            double_tap: None,
+            second_tap: None,
             preview: None,
         };
         let ((parts, _slider_parts), commands) = capture_local([390.0, 844.0], |ctx| {
@@ -897,7 +893,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: bounds_to_rect(portrait.size_active),
-                    rest_rect: bounds_to_rect(portrait.size),
+                    takes_open_presses: false,
                     fill: 0.5,
                     value: 24.0,
                     value_text: "24 px",
@@ -908,7 +904,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: bounds_to_rect(portrait.strength),
-                    rest_rect: bounds_to_rect(portrait.strength),
+                    takes_open_presses: false,
                     fill: 0.5,
                     value: 0.5,
                     value_text: "50 %",
@@ -919,7 +915,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            double_tap: None,
+            second_tap: None,
             preview: Some(PhoneSliderPreviewMount {
                 index: 0,
                 generation: 1,
@@ -943,7 +939,7 @@ mod tests {
 
         let rest_l = phone_slider_layout(&portrait, bounds_to_rect(portrait.size), 0.5);
         let active_l = phone_slider_layout(&portrait, bounds_to_rect(portrait.size_active), 0.5);
-        let env = active_l.with_rest_envelope(&rest_l);
+        let env = active_l.covering(&rest_l);
         let rest_thumb_pt = [rest_l.drawn_thumb.x + rest_l.drawn_thumb.width * 0.5, rest_l.drawn_thumb.y + rest_l.drawn_thumb.height * 0.5];
         let touch_margin_pt = [env.touch_thumb_hit.x + 2.0, env.touch_thumb_hit.y + 2.0];
         let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
@@ -1021,7 +1017,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushSize,
                         rect: size_rect,
-                        rest_rect: size_rect,
+                        takes_open_presses: false,
                         fill: fills[0],
                         value: 24.0,
                         value_text: "24 px",
@@ -1032,7 +1028,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushStrength,
                         rect: strength_rect,
-                        rest_rect: strength_rect,
+                        takes_open_presses: false,
                         fill: fills[1],
                         value: 0.5,
                         value_text: "50 %",
@@ -1043,7 +1039,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
-                double_tap: None,
+                second_tap: None,
                 preview: None,
             };
             let mut slider_parts_out = None;
@@ -1057,20 +1053,10 @@ mod tests {
             let (slider_parts, _) = slider_parts_out.unwrap();
 
             let touch = ctk::PointerSource::Touch { id: 7 };
-            let controller = crate::components::brush_slider::PhoneEdgeSliderController::<layer_ui::ToolbarContext>::new();
             let visible_x = if swapped { 10.0 } else { 380.0 };
             let thumb_cy = active_layouts[0].drawn_thumb.y + active_layouts[0].drawn_thumb.height * 0.5;
             let thumb_pt = [visible_x, thumb_cy];
             let track_pt = [visible_x, size_rect.y + 8.0];
-
-            assert_eq!(
-                controller.hit_test_press(&active_layouts, &rest_layouts, touch, thumb_pt),
-                Some((0, crate::components::brush_slider::PhoneEdgeSliderHit::Thumb))
-            );
-            assert_eq!(
-                controller.hit_test_press(&active_layouts, &rest_layouts, touch, track_pt),
-                Some((0, crate::components::brush_slider::PhoneEdgeSliderHit::Track))
-            );
 
             let mounted_thumb = assembly.hits.hit_test_owned_for(thumb_pt, touch).expect("mounted touch thumb hit");
             assert_eq!(slider_parts.get(mounted_thumb.2.local), Some(&PhonePart::Slider(0)));
@@ -1241,7 +1227,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: size_rect,
-                    rest_rect: size_rect,
+                    takes_open_presses: false,
                     fill: size_fill,
                     value: 14.0,
                     value_text: size_text.as_str(),
@@ -1252,7 +1238,7 @@ mod tests {
                 Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: strength_rect,
-                    rest_rect: strength_rect,
+                    takes_open_presses: false,
                     fill: strength_fill,
                     value: 1.0,
                     value_text: strength_text.as_str(),
@@ -1263,7 +1249,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            double_tap: None,
+            second_tap: None,
             preview: None,
         };
 
@@ -1663,7 +1649,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushSize,
                         rect: r0,
-                        rest_rect: rest0,
+                        takes_open_presses: false,
                         fill: 0.5,
                         value: 24.0,
                         value_text: "24",
@@ -1674,7 +1660,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushStrength,
                         rect: r1,
-                        rest_rect: rest1,
+                        takes_open_presses: false,
                         fill: 0.5,
                         value: 100.0,
                         value_text: "100%",
@@ -1688,7 +1674,7 @@ mod tests {
                     entries,
                     root_transform: TransformId::ROOT,
                     effect: EffectId::ROOT,
-                    double_tap: None,
+                    second_tap: None,
                     preview: None,
                 };
                 let ((_, painted), _) = capture_local(viewport, |ctx| {
@@ -1722,7 +1708,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushSize,
                         rect: size_rect,
-                        rest_rect: bounds_to_rect(layout.slider_rect(0)),
+                        takes_open_presses: false,
                         fill: 0.5,
                         value: 24.0,
                         value_text: "24 px",
@@ -1733,7 +1719,7 @@ mod tests {
                     Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushStrength,
                         rect: strength_rect,
-                        rest_rect: bounds_to_rect(layout.slider_rect(1)),
+                        takes_open_presses: false,
                         fill: 0.5,
                         value: 0.5,
                         value_text: "50 %",
@@ -1744,7 +1730,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
-                double_tap: None,
+                second_tap: None,
                 preview: Some(PhoneSliderPreviewMount {
                     index: preview_index,
                     generation: 1,

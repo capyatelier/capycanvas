@@ -56,12 +56,16 @@ pub struct TapSpec {
     pub max_hold_ns: u64,
     pub distance: f32,
     pub inclusive_distance: bool,
+    pub axis: Option<Axis>,
     pub slop: TapSlop,
     pub max_count: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TapHit { pub count: u8, pub first: [f32; 2], pub down: [f32; 2] }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SecondTap { pub at: [f32; 2], pub reach: f32, pub within_ns: u64 }
 
 #[derive(Clone, Debug)]
 struct TapSeed<K> { key: K, device: TapDevice, first: [f32; 2], time_ns: u64, count: u8 }
@@ -72,10 +76,10 @@ struct PendingTap<K> {
 }
 
 #[derive(Clone, Debug)]
-pub struct TapRelease<K> { pub hit: Option<TapHit>, seed: Option<TapSeed<K>>, drop_seed_on_reject: bool }
+pub struct TapRelease<K> { pub hit: Option<TapHit>, pub second_tap: Option<SecondTap>, seed: Option<TapSeed<K>>, drop_seed_on_reject: bool }
 
 impl<K> TapRelease<K> {
-    const fn empty() -> Self { Self { hit: None, seed: None, drop_seed_on_reject: false } }
+    const fn empty() -> Self { Self { hit: None, second_tap: None, seed: None, drop_seed_on_reject: false } }
 }
 
 #[derive(Clone, Debug)]
@@ -158,17 +162,19 @@ impl<K> TapSequence<K> {
             self.seed = None;
             return TapRelease::empty();
         }
-        if p.spec.clock == TapClock::DownToDown { return TapRelease { hit: None, seed: None, drop_seed_on_reject: true }; }
+        if p.spec.clock == TapClock::DownToDown { return TapRelease { drop_seed_on_reject: true, ..TapRelease::empty() }; }
         if matches!(p.spec.clock, TapClock::UpToUp | TapClock::UpToDownOnRelease) {
             let match_ns = if p.spec.clock == TapClock::UpToUp { time_ns } else { p.down_ns };
             if let Some(seed) = self.seed.as_ref().filter(|s| Self::matches_seed(s, &p.key, p.device, p.down_pos, match_ns, p.spec)) {
                 let hit = TapHit { count: seed.count.saturating_add(1), first: seed.first, down: p.down_pos };
                 self.seed = None;
-                return TapRelease { hit: Some(hit), seed: None, drop_seed_on_reject: false };
+                return TapRelease { hit: Some(hit), ..TapRelease::empty() };
             }
         }
         if self.seed.as_ref().is_some_and(|s| time_ns < s.time_ns) { self.seed = None; return TapRelease::empty(); }
-        TapRelease { hit: None, seed: Some(TapSeed { key: p.key, device: p.device, first: p.down_pos, time_ns, count: p.next_count }), drop_seed_on_reject: false }
+        let second_tap = Self::within_cap(p.next_count, p.spec.max_count)
+            .then_some(SecondTap { at: p.down_pos, reach: p.spec.distance, within_ns: p.spec.max_gap_ns });
+        TapRelease { hit: None, second_tap, seed: Some(TapSeed { key: p.key, device: p.device, first: p.down_pos, time_ns, count: p.next_count }), drop_seed_on_reject: false }
     }
 
     pub fn commit_release(&mut self, release: TapRelease<K>, accept: bool) {
@@ -189,7 +195,8 @@ impl<K> TapSequence<K> {
         if seed.key != *key || seed.device != device || !Self::within_cap(seed.count, spec.max_count) || time_ns < seed.time_ns { return false; }
         let gap = time_ns - seed.time_ns;
         if gap < spec.min_gap_ns || gap > spec.max_gap_ns { return false; }
-        let dist = (down_pos[0] - seed.first[0]).hypot(down_pos[1] - seed.first[1]);
+        let apart = [down_pos[0] - seed.first[0], down_pos[1] - seed.first[1]];
+        let dist = spec.axis.map_or_else(|| apart[0].hypot(apart[1]), |axis| axis.along(apart).abs());
         dist.is_finite() && if spec.inclusive_distance { dist <= spec.distance } else { dist < spec.distance }
     }
 }

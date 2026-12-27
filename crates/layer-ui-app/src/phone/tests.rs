@@ -10383,8 +10383,10 @@ fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_tak
     let thumb = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0).thumb_rect_at(fill);
     let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
     let knob = [track.x + track.width * 0.5, thumb.y + thumb.height * 0.5];
-    let zone = layer_ui_kit::components::header::phone::phone_slider_double_tap_zone(&h.layout(), 0, fill, ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625));
-    let beside = [zone.x + 1.0, knob[1]];
+    let reach = ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625).mm_to_logical_px(5.0);
+    let open_rail = layer_ui_kit::components::header::phone::phone_slider_open_rect(&h.layout(), 0);
+    let open_knob = layer_ui_kit::components::header::phone::phone_slider_layout(&h.layout(), open_rail, fill).touch_thumb_hit;
+    let beside = [if track.x < 200.0 { open_knob.max_x() - 1.0 } else { open_knob.x + 1.0 }, knob[1]];
     let rail = |h: &mut PhoneHarness| {
         let built = h.frame();
         let rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
@@ -10412,7 +10414,8 @@ fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_tak
         receipt.expect("the knob zone passes outside presses through to the canvas")
     };
     let receipt = open_then_tap_knob(&mut h);
-    assert!(!receipt.consume_outside && receipt.bounds.rect == zone);
+    let spot = receipt.opener;
+    assert!(!receipt.consume_outside && (spot.y - (knob[1] - reach)).abs() < 0.01 && (spot.max_y() - (knob[1] + reach)).abs() < 0.01, "the spot is where a second tap would count");
     let due = h.host.next_timer_ns().expect("the knob zone closes when the double-tap window ends");
     h.now = due;
     let _ = h.host.tick_timers(due);
@@ -10428,6 +10431,264 @@ fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_tak
     assert!((h.snap.brush.brush.diameter - default_size).abs() < 1e-3, "a double tap resets the size");
     let (rect, preview, beside_hit, receipt) = rail(&mut h);
     assert!(rect != parked && !preview && !beside_hit && receipt.is_none() && h.host.next_timer_ns().is_none(), "the reset keeps parking");
+}
+
+struct RailTaps {
+    h: PhoneHarness,
+    index: usize,
+    numeric: layer_ui::NumericControl,
+    default: f32,
+    framed: bool,
+    held: Vec<UiAction>,
+}
+
+impl RailTaps {
+    const START: f32 = 0.3;
+    const MARK: f32 = 0.6;
+
+    fn new(viewport: [f32; 2], index: usize) -> Self {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+            .with_display_density(ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)));
+        h.host.set_reduced_motion(false);
+        let field = h.snap.controls.resolve_phone_slider(index).expect("rail").field.clone();
+        h.apply([UiAction::ResetToolSetting { id: field.id.into() }]);
+        let mut rail = Self { h, index, numeric: field.numeric, default: 0.0, framed: true, held: Vec::new() };
+        rail.default = rail.value();
+        let control = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider][index];
+        rail.set(Self::MARK);
+        rail.h.apply([UiAction::ToggleSliderBookmark { control }]);
+        rail.set(Self::START);
+        rail
+    }
+
+    fn value(&self) -> f32 { self.h.snap.controls.resolve_phone_slider(self.index).expect("rail").field.value }
+
+    fn at(&self, fill: f32) -> f32 {
+        self.numeric.resolve(f64::from(self.default), layer_ui::NumericOperation::Position { position: f64::from(fill) }).expect("value").value as f32
+    }
+
+    fn set(&mut self, fill: f32) {
+        let id = self.h.snap.controls.resolve_phone_slider(self.index).expect("rail").field.id;
+        let value = self.at(fill);
+        self.h.apply([UiAction::SetToolSetting { id: id.into(), value }]);
+    }
+
+    fn spot(&self, fill: f32) -> [f32; 2] {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(&self.numeric, self.at(fill)).0;
+        let layout = self.h.layout();
+        let thumb = layer_ui_kit::components::header::phone::phone_slider_geometry(&layout, self.index).thumb_rect_at(fill);
+        let rest = layer_ui_kit::bounds_to_rect(layout.slider_rect(self.index)).intersect(ctk_scene::Rect::from_size(layout.viewport));
+        [rest.x + rest.width * 0.5, thumb.y + thumb.height * 0.5]
+    }
+
+    fn inward(&self) -> f32 {
+        let layout = self.h.layout();
+        layer_ui_kit::components::header::phone::phone_slider_open_rect(&layout, self.index).x - layout.slider_rect(self.index).x
+    }
+
+    fn send(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], after_ms: u64) -> bool {
+        self.h.now += after_ms * MS;
+        let event = PointerEvent::from_source(source, phase, pos, self.h.viewport, self.h.now).with_device_ns(self.h.now);
+        let out = self.h.host.dispatch_pointer(event);
+        let consumed = out.consumed;
+        self.held.extend(out.into_ui_actions());
+        if self.framed { self.present(); }
+        consumed
+    }
+
+    fn present(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        self.h.apply(held);
+        let due = self.h.host.next_timer_ns().filter(|&due| due <= self.h.now);
+        if due.is_some() { let _ = self.h.host.tick_timers(self.h.now); }
+        let _ = self.h.host.build_scene(self.h.viewport, self.h.scale, Some(self.h.dark), self.h.now);
+    }
+
+    fn tap(&mut self, source: PointerSource, pos: [f32; 2], after_ms: u64) -> bool {
+        let consumed = self.send(source, PointerPhase::Down, pos, after_ms);
+        self.send(source, PointerPhase::Up, pos, 16);
+        consumed
+    }
+
+    fn settled(&mut self) -> (f32, bool, bool) {
+        self.present();
+        self.h.now += 1_000 * MS;
+        self.present();
+        let built = self.h.frame();
+        (self.value(), self.is_out(&built, self.index), built.panels.requested_toolbar_stamp)
+    }
+
+    fn is_out(&self, built: &crate::BuiltScene, index: usize) -> bool {
+        let rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::GlassRail { rect, tapered, transform, .. } if *tapered == (index == 0) => Some(built.scene.transforms.transform_rect(*transform, *rect)),
+            _ => None,
+        }).expect("rail");
+        (rect.x - self.h.layout().slider_rect(index).x).abs() > 0.5
+    }
+}
+
+fn rail_sources() -> [(PointerSource, PointerSource, f32); 3] {
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    [
+        (PointerSource::Touch { id: 71 }, PointerSource::Touch { id: 72 }, 30.0),
+        (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }, 24.0),
+        (mouse, mouse, 24.0),
+    ]
+}
+
+#[test]
+fn a_double_tap_resets_and_closes_a_brush_rail_whatever_the_first_tap_did() {
+    let (portrait, landscape) = ([411.0, 869.0], [869.0, 411.0]);
+    for (rail, viewport, opened) in [("parked", portrait, false), ("open", portrait, true), ("fixed", landscape, false), ("fixed with preview", landscape, true)] {
+        for index in 0..2 {
+            let mut t = RailTaps::new(viewport, index);
+            for (first, second, reach) in rail_sources().into_iter().take(if index == 0 { 3 } else { 1 }) {
+                for (tapped, fill, along) in [("knob", RailTaps::START, 0.0), ("knob edge", RailTaps::START, 9.0), ("track", 0.85, 0.0), ("mark", RailTaps::MARK, 0.0), ("beside a mark", RailTaps::MARK, 12.0)] {
+                    let opens = rail == "parked" && fill != RailTaps::MARK;
+                    for (moved, follows_knob, framed) in [(0.0, false, true), (0.0, false, false), (0.0, true, true), (reach - 2.0, false, true), (reach + 2.0, false, true)] {
+                        if follows_knob && !opens { continue; }
+                        let case = format!("{rail} rail {index}, {first:?}, first on {tapped}, second {moved} px on, followed knob {follows_knob}, framed {framed}");
+                        t.framed = true;
+                        let _ = t.h.host.dismiss_transient(None);
+                        t.set(RailTaps::START);
+                        t.h.now += 1_000 * MS;
+                        if opened {
+                            t.tap(first, t.spot(RailTaps::START), 16);
+                            t.h.now += 1_000 * MS;
+                            t.present();
+                        }
+                        t.framed = framed;
+                        let spot = t.spot(fill);
+                        let at = [spot[0] + if opened { t.inward() } else { 0.0 }, spot[1] + along];
+                        t.tap(first, at, 16);
+                        let next = [at[0] + if follows_knob { t.inward() } else { 0.0 }, at[1] + moved];
+                        assert!(t.tap(second, next, 80), "{case}: the second tap stays on the rail");
+                        let (value, out, preview) = t.settled();
+                        let pairs = moved < reach;
+                        assert_eq!((value - t.default).abs() < 1e-3, pairs, "{case}: value {value}, default {}", t.default);
+                        if pairs { assert!(!out && !preview, "{case}: a double tap closes the rail"); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_two_quick_still_taps_on_the_same_brush_rail_reset_it() {
+    let portrait = [411.0, 869.0];
+    let (touch, other) = (PointerSource::Touch { id: 71 }, PointerSource::Touch { id: 72 });
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let kept = |label: &str, second: &dyn Fn(&mut RailTaps, [f32; 2])| {
+        for opened in [false, true] {
+            let mut t = RailTaps::new(portrait, 0);
+            if opened { t.tap(touch, t.spot(RailTaps::START), 16); t.settled(); }
+            let knob = t.spot(RailTaps::START);
+            t.tap(touch, knob, 16);
+            second(&mut t, knob);
+            let value = t.settled().0;
+            assert!((value - t.default).abs() > 1e-3, "{label}, opened first {opened}: got the default {value}");
+        }
+    };
+    kept("a second tap after the window", &|t, knob| { t.tap(other, knob, 320); });
+    kept("a drag after a tap", &|t, knob| {
+        t.send(other, PointerPhase::Down, knob, 80);
+        t.send(other, PointerPhase::Move, [knob[0], knob[1] - 30.0], 16);
+        t.send(other, PointerPhase::Up, [knob[0], knob[1] - 30.0], 16);
+    });
+    kept("a drag seen only at the lift", &|t, knob| {
+        t.send(other, PointerPhase::Down, knob, 80);
+        t.send(other, PointerPhase::Up, [knob[0], knob[1] - 30.0], 16);
+    });
+    kept("a second press held down", &|t, knob| {
+        t.send(other, PointerPhase::Down, knob, 80);
+        t.send(other, PointerPhase::Up, knob, 450);
+    });
+    kept("a pen after a finger", &|t, knob| { t.tap(PointerSource::Pen { tool_id: 7 }, knob, 80); });
+    kept("another tool in between", &|t, knob| {
+        t.h.apply([UiAction::Invoke { command: CommandId::Eraser }]);
+        t.tap(other, knob, 80);
+        t.h.apply([UiAction::Invoke { command: CommandId::Brush }]);
+    });
+    kept("a first tap held down", &|t, knob| {
+        t.settled();
+        t.send(other, PointerPhase::Down, knob, 16);
+        t.send(other, PointerPhase::Up, knob, 450);
+        t.tap(touch, knob, 80);
+    });
+
+    let mut t = RailTaps::new(portrait, 0);
+    let track = t.spot(0.85);
+    t.tap(mouse, track, 16);
+    t.send(mouse, PointerPhase::Down, track, 80);
+    t.send(mouse, PointerPhase::Up, [track[0], track[1] - 5.0], 16);
+    assert!((t.settled().0 - t.default).abs() > 1e-3, "a short mouse drag is not a second click");
+
+    let mut t = RailTaps::new(portrait, 0);
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let mark = RailTaps::START - 20.0 * (RailTaps::MARK - RailTaps::START) / (t.spot(RailTaps::START)[1] - t.spot(RailTaps::MARK)[1]);
+    t.set(mark);
+    t.h.apply([UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider }]);
+    t.set(RailTaps::START);
+    let knob = t.spot(RailTaps::START);
+    t.tap(pen, knob, 16);
+    t.settled();
+    let open_knob = [knob[0] + t.inward(), knob[1]];
+    t.tap(pen, open_knob, 16);
+    t.present();
+    let on_mark = [open_knob[0], t.spot(mark)[1]];
+    assert!(t.send(pen, PointerPhase::Down, on_mark, 50), "the parking rail is still under the pen");
+    t.h.now += 180 * MS;
+    t.present();
+    t.send(pen, PointerPhase::Up, on_mark, 8);
+    assert_eq!(t.settled(), (t.default, false, false), "a second tap held while the rail parks under it, on a mark, still resets");
+
+    let mut t = RailTaps::new(portrait, 0);
+    t.h.host.set_reduced_motion(true);
+    let knob = t.spot(RailTaps::START);
+    t.tap(touch, knob, 16);
+    t.settled();
+    t.tap(touch, [knob[0] + t.inward(), knob[1] - 26.0], 16);
+    let past_the_track = |t: &RailTaps, dy: f32| [knob[0] + t.inward() + 12.0 * t.inward().signum(), knob[1] + dy];
+    let over_rail = |t: &mut RailTaps, dy: f32| {
+        let pos = past_the_track(t, dy);
+        t.h.frame().scene.hit_regions.hit_test(pos).is_some()
+    };
+    assert!(over_rail(&mut t, -20.0), "beside the knob a finger still finds it");
+    assert!(!over_rail(&mut t, -45.0), "beside the bare track is canvas");
+
+    let mut t = RailTaps::new(portrait, 0);
+    let strength = t.h.snap.controls.resolve_phone_slider(1).expect("strength rail").field.value;
+    t.tap(touch, t.spot(RailTaps::START), 16);
+    t.index = 1;
+    let on_strength = t.spot(RailTaps::START);
+    t.index = 0;
+    t.tap(other, on_strength, 80);
+    let _ = t.settled();
+    assert!((t.value() - t.default).abs() > 1e-3, "a tap on the other rail keeps the size");
+    assert!(t.h.snap.controls.resolve_phone_slider(1).expect("strength rail").field.value != strength, "and moves the other rail's knob");
+    let built = t.h.frame();
+    assert_eq!([0, 1].map(|i| t.is_out(&built, i)), [false, true], "one rail is open at a time");
+
+    let mut t = RailTaps::new(portrait, 0);
+    t.h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
+    let fill = crate::panel_ctx::resolve_slider_fill_and_text(&t.numeric, t.default).0;
+    t.tap(touch, t.spot(fill), 16);
+    t.tap(other, t.spot(fill), 80);
+    assert_eq!(t.settled(), (t.default, false, false), "at its default a double tap only closes the rail");
+
+    let mut t = RailTaps::new(portrait, 0);
+    let knob = t.spot(RailTaps::START);
+    t.tap(touch, knob, 16);
+    t.settled();
+    let open_knob = [knob[0] + t.inward(), knob[1]];
+    t.tap(touch, open_knob, 16);
+    t.send(other, PointerPhase::Down, open_knob, 270);
+    t.h.now += 40 * MS;
+    t.present();
+    t.send(other, PointerPhase::Up, open_knob, 40);
+    assert_eq!(t.settled(), (t.default, false, false), "a second press inside the window may lift after it");
 }
 
 fn finger_drawing(mode: u32) -> UiAction {
@@ -11041,7 +11302,7 @@ fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss()
 }
 
 #[test]
-fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywhere_resets() {
+fn steer37_phone_hidden_rail_opens_for_all_inputs_and_a_double_tap_anywhere_resets() {
     use ctk::{DisplayDensity, WindowChromeState};
 
     let default_size = {
@@ -11050,10 +11311,10 @@ fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywh
         ref_h.snap.brush.brush.diameter
     };
 
-    for (src_name, s1, s2, s3) in [
-        ("touch", PointerSource::Touch { id: 31 }, PointerSource::Touch { id: 32 }, PointerSource::Touch { id: 33 }),
-        ("pen", PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }),
-        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }),
+    for (src_name, s1, s2) in [
+        ("touch", PointerSource::Touch { id: 31 }, PointerSource::Touch { id: 32 }),
+        ("pen", PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }),
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }),
     ] {
         let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
         h.host.set_window_chrome(
@@ -11083,20 +11344,8 @@ fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywh
         let u2: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s2, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
         h.apply(d2.into_iter().chain(u2));
         assert!(
-            (h.snap.brush.brush.diameter - default_size).abs() > 10.0 && h.snap.brush.brush.diameter > 200.0,
-            "{src_name}: second tap after hidden reveal is an ordinary tap that moves knob, not reset (got {})",
-            h.snap.brush.brush.diameter,
-        );
-        let _ = h.frame();
-
-        h.now += 80 * MS;
-        let d3: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s3, PointerPhase::Down, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
-        h.now += 16 * MS;
-        let u3: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s3, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
-        h.apply(d3.into_iter().chain(u3));
-        assert!(
             (h.snap.brush.brush.diameter - default_size).abs() < 1e-2,
-            "{src_name}: double-tap away from knob on open rail must reset to default {default_size} (got {})",
+            "{src_name}: a double tap that starts on a hidden rail resets to {default_size} (got {})",
             h.snap.brush.brush.diameter,
         );
         assert!(!h.frame().panels.requested_toolbar_stamp, "{src_name}: reset closes preview");

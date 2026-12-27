@@ -4,7 +4,7 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    Axis, ContactId, ContactPhase, ControlInput, ControlRef, ControlSurface, MessageId, Panel,
+    Axis, ContactPhase, ControlInput, ControlSurface, MessageId, Panel,
     TileView, ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction,
 };
 use layer_ui_kit::components::brush_slider::{
@@ -45,7 +45,7 @@ struct ToolbarInteraction {
     brush_slider: BrushSliderState<ToolbarContext>,
     preview_serial: u64,
     extra_rev: u64,
-    active_contact: Option<(ContactId, &'static str, Option<ControlRef>, ContactLane, bool)>,
+    active_contact: Option<(super::BrushRailContact, ContactLane)>,
 }
 
 impl ToolbarPanel {
@@ -254,11 +254,11 @@ impl ToolbarInteraction {
     ) -> Option<Update<AppIntent>> {
         let lane = ContactLane::of(event.source);
         if self.brush_slider.is_dragging()
-            && self.active_contact.is_some_and(|(_, _, _, active_lane, _)| active_lane != lane)
+            && self.active_contact.is_some_and(|(_, active_lane)| active_lane != lane)
         {
             return Some(Update::consumed());
         }
-        let (tile, change, mut out, began, released, ended) = if event.phase == PointerPhase::Down {
+        if event.phase == PointerPhase::Down {
             let PanelPart::Slider { id, track_offset, vertical, numeric, value, .. } = part? else { return None };
             let tile = match id {
                 SliderId::ToolbarSize(id) => BrushSliderTile { id: *id, binding: ToolbarNumericBinding::BrushSize },
@@ -275,19 +275,6 @@ impl ToolbarInteraction {
             let value = sliders.optimistic_value(id).unwrap_or(*value);
             let fill = resolve_slider_fill_and_text(numeric, value).0;
             let geom = BrushSliderGeometry::for_tile_hit(hit_rect, track_offset.translate(hit_rect.x, hit_rect.y), *vertical);
-            let on_knob = geom.is_press_on_knob(event.pos, fill, event.source, event.display_density);
-            if event.is_double_click() {
-                if !on_knob { return Some(Update::ignored()); }
-                let Some(reset_ref) = bound.reset else { return Some(Update::ignored()); };
-                let _ = self.brush_slider.hide_preview();
-                let _ = sliders.discard_optimistic_where(|sid| sid == id);
-                self.bump_rev();
-                return Some(Update::intent(AppIntent::from(ControlInput::double_tap(
-                    reset_ref,
-                    UiAction::ResetToolSetting { id: bound.field.id.into() },
-                    Some(ControlInput::Tap { source: bound.edit }),
-                ))).with_rebuild());
-            }
             let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
                 bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
             } else { Vec::new() };
@@ -312,7 +299,7 @@ impl ToolbarInteraction {
             self.preview_serial = self.preview_serial.wrapping_add(1);
             let setting_id = bound.field.id;
             let contact_id = super::alloc_contact_id(super::STREAM_TOOLBAR_SLIDER);
-            self.active_contact = Some((contact_id, setting_id, bound.reset, lane, on_knob));
+            self.active_contact = Some(((contact_id, setting_id, bound.reset), lane));
             let initial = match change {
                 BrushSliderEvent::Updated { value: next, .. } => Some(next),
                 _ => None,
@@ -325,85 +312,26 @@ impl ToolbarInteraction {
                 UiAction::ToolSettingContact { id: setting_id.into(), phase: ContactPhase::Down, value: initial, gesture_id: 0 },
             ));
             match change {
-                BrushSliderEvent::Updated { value: next, commit, .. } => {
-                    out.merge(sliders.set_value(brush_slider_id(tile), next, commit.then(|| ctx.alloc_action_seq()), down_msg));
-                    if commit {
-                        self.active_contact = None;
-                        out.push_intent(AppIntent::from(ControlInput::up(
-                            contact_id,
-                            UiAction::ToolSettingContact { id: setting_id.into(), phase: ContactPhase::Up, value: Some(next), gesture_id: 0 },
-                        )));
-                    }
-                    self.bump_rev();
-                    return Some(out);
-                }
-                _ => {
-                    self.bump_rev();
-                    out.push_intent(down_msg);
-                }
+                BrushSliderEvent::Updated { value, .. } => out.merge(sliders.set_value(brush_slider_id(tile), value, None, down_msg)),
+                _ => out.push_intent(down_msg),
             }
-            (tile, change, out, true, false, false)
-        } else {
-            let (tile, _) = self.brush_slider.target()?;
-            let mut out = Update::consumed();
-            let mut released = false;
-            let mut veto = false;
-            let change = match event.phase {
-                PointerPhase::Move => {
-                    let res = self.brush_slider.move_pointer(event.pos);
-                    veto = matches!(res, BrushSliderEvent::Updated { .. });
-                    res
-                }
-                PointerPhase::Up => {
-                    released = true;
-                    let dragged = matches!(self.brush_slider.move_pointer(event.pos), BrushSliderEvent::Updated { .. })
-                        || self.brush_slider.is_moved();
-                    if !dragged
-                        && event.is_double_click()
-                        && let Some((contact_id, setting_id, Some(reset_ref), _, true)) = self.active_contact
-                    {
-                        let release = self.brush_slider.release(event.pos);
-                        let _ = self.brush_slider.hide_preview();
-                        self.active_contact = None;
-                        let id = brush_slider_id(tile);
-                        let _ = sliders.discard_optimistic_where(|sid| sid == &id);
-                        self.bump_rev();
-                        let fallback_value = match release {
-                            BrushSliderEvent::Updated { value, .. } => Some(value),
-                            _ => None,
-                        };
-                        let fallback = ControlInput::Up {
-                            id: contact_id,
-                            action: Box::new(UiAction::ToolSettingContact {
-                                id: setting_id.into(),
-                                phase: ContactPhase::Up,
-                                value: fallback_value,
-                                gesture_id: 0,
-                            }),
-                        };
-                        return Some(Update::intent(AppIntent::from(ControlInput::double_tap(
-                            reset_ref,
-                            UiAction::ResetToolSetting { id: setting_id.into() },
-                            Some(fallback),
-                        ))).with_release().with_rebuild());
-                    }
-                    veto = dragged;
-                    self.brush_slider.release(event.pos)
-                }
-                _ => self.brush_slider.cancel(),
-            };
-            let ended = event.phase != PointerPhase::Move;
-            if ended { out = out.with_release().with_rebuild(); }
-            if veto { out = out.veto_tap(); }
-            (tile, change, out, false, released, ended)
-        };
-        if began {
+            self.bump_rev();
             return Some(out);
         }
+        let (tile, _) = self.brush_slider.target()?;
+        let mut out = Update::consumed();
+        let change = match event.phase {
+            PointerPhase::Move => self.brush_slider.move_pointer(event.pos),
+            PointerPhase::Up => self.brush_slider.release(event.pos, event.is_double_click()),
+            _ => self.brush_slider.cancel(),
+        };
+        let ended = event.phase != PointerPhase::Move;
+        if ended { out = out.with_release().with_rebuild(); }
         let id = brush_slider_id(tile);
         match change {
-            BrushSliderEvent::Updated { value, commit, .. } => {
-                if let Some((contact_id, setting_id, _, _, _)) = self.active_contact {
+            BrushSliderEvent::Updated { value, commit, dragged, .. } => {
+                if dragged { out = out.veto_tap(); }
+                if let Some(((contact_id, setting_id, _), _)) = self.active_contact {
                     let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
                     let action = UiAction::ToolSettingContact { id: setting_id.into(), phase, value: Some(value), gesture_id: 0 };
                     let msg = if commit {
@@ -416,24 +344,24 @@ impl ToolbarInteraction {
                 }
                 self.bump_rev();
             }
+            BrushSliderEvent::Reset { value } => {
+                let _ = sliders.discard_optimistic_where(|sid| sid == &id);
+                if let Some((contact, _)) = self.active_contact.take() { out.push_intent(super::brush_rail_reset(contact, value)); }
+                self.bump_rev();
+            }
             BrushSliderEvent::Cancelled { .. } => {
                 let _ = sliders.discard_optimistic_where(|sid| sid == &id);
-                if let Some((contact_id, _, _, _, _)) = self.active_contact.take() {
+                if let Some(((contact_id, _, _), _)) = self.active_contact.take() {
                     out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
                 }
                 self.bump_rev();
             }
             BrushSliderEvent::None => {
-                if released && let Some((contact_id, setting_id, _, _, _)) = self.active_contact.take() {
+                if ended && let Some(((contact_id, setting_id, _), _)) = self.active_contact.take() {
                     out.push_intent(AppIntent::from(ControlInput::up(
                         contact_id,
                         UiAction::ToolSettingContact { id: setting_id.into(), phase: ContactPhase::Up, value: None, gesture_id: 0 },
                     )));
-                } else if !released && ended {
-                    let _ = sliders.discard_optimistic_where(|sid| sid == &id);
-                    if let Some((contact_id, _, _, _, _)) = self.active_contact.take() {
-                        out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
-                    }
                 }
             }
         }
@@ -2485,6 +2413,70 @@ mod tests {
         let _ = publish(&mut session, &mut host);
         assert!(!host.has_pointer_capture(), "docked blur releases capture");
         assert!((session.state().brush.diameter - 30.0).abs() < 1e-2, "docked blur rolls back drag");
+    }
+
+    #[test]
+    fn a_double_tap_resets_and_closes_a_docked_brush_rail_whatever_the_first_tap_did() {
+        use ctk::PointerSource;
+        use layer_ui::WorkspacePreset;
+        const MS: u64 = 1_000_000;
+        let vp = [1440.0f32, 900.0];
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        session.dispatch(UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+        let default = session.state().brush.diameter;
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let mut now = MS;
+        let publish = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, now: u64| {
+            host.update_snapshot(crate::tests::snap_from(session, None, now), now);
+            host.build_scene(vp, 1.0, Some(true), now)
+        };
+        session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 24.0 }).unwrap();
+        session.dispatch(UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider }).unwrap();
+        let _ = publish(&mut session, &mut host, now);
+        let (geom, numeric) = host.latest_layout().hits.iter().find_map(|(r, h)| {
+            host.latest_layout().parts.with_panel(*h, |_, part| match part {
+                PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, vertical, numeric, .. } =>
+                    Some((BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), *vertical), numeric.clone())),
+                _ => None,
+            }).flatten()
+        }).expect("docked size rail");
+        let spot = |value: f32| {
+            let thumb = geom.thumb_rect_at(resolve_slider_fill_and_text(&numeric, value).0);
+            [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+        };
+        let finger = ctk::DisplayDensity::default().mm_to_logical_px(5.0);
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        for (first, second, reach) in [
+            (PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, finger),
+            (PointerSource::Pen { tool_id: 5 }, PointerSource::Pen { tool_id: 5 }, finger.min(24.0)),
+            (mouse, mouse, finger.min(24.0)),
+        ] {
+            for opened in [false, true] {
+                for (tapped, at) in [("knob", spot(84.0)), ("knob edge", [spot(84.0)[0], spot(84.0)[1] + 9.0]), ("track", spot(300.0)), ("mark", spot(24.0)), ("beside a mark", [spot(24.0)[0], spot(24.0)[1] + 12.0])] {
+                    for (moved, wait, pairs) in [(0.0, 80, true), (reach - 2.0, 80, true), (reach + 2.0, 80, false), (0.0, 700, false)] {
+                        let case = format!("{first:?}, opened {opened}, first on {tapped}, second {moved} px on after {wait} ms");
+                        let _ = host.dismiss_transient(None);
+                        session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 84.0 }).unwrap();
+                        now += 1_000 * MS;
+                        let _ = publish(&mut session, &mut host, now);
+                        let mut tap = |source, pos, after: u64| {
+                            for (phase, after) in [(PointerPhase::Down, after), (PointerPhase::Up, 16)] {
+                                now += after * MS;
+                                let out = host.dispatch_pointer(PointerEvent::from_source(source, phase, pos, vp, now).with_device_ns(now));
+                                for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+                                let _ = publish(&mut session, &mut host, now);
+                            }
+                        };
+                        if opened { tap(first, spot(84.0), 16); }
+                        tap(first, at, if opened { 1_000 } else { 16 });
+                        tap(second, [at[0], at[1] + moved], wait);
+                        let size = session.state().brush.diameter;
+                        assert_eq!((size - default).abs() < 1e-2, pairs, "{case}: {size}, default {default}");
+                        if pairs { assert!(!publish(&mut session, &mut host, now).panels.requested_toolbar_stamp, "{case}: a double tap closes the preview"); }
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Default)]

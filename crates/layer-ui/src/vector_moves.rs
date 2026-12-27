@@ -201,6 +201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             max_hold_ns: self.interaction.touch_policy.hold_ns(),
             distance,
             inclusive_distance: true,
+            axis: None,
             slop: if is_mouse { contact_gestures::TapSlop::Strict(slop) } else { contact_gestures::TapSlop::Inclusive(slop) },
             max_count: 2,
         }

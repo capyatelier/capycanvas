@@ -152,8 +152,10 @@ layout. Content and toolbar panels use the same phone sheet path.
 - **Hit targets and drag.** Any press on the rail or thumb grabs at
   once and drags relative from the press (visible rail and 48 × 48 px touch
   target around the thumb for touch, or the drawn rail and thumb for pen and
-  mouse); a stationary tap on the rail may peek. The rest of the edge stays
-  canvas so strokes can start near the edge. The knob moves in 1:1 lockstep
+  mouse). A tap on the knob opens or closes the slider, a tap elsewhere moves
+  the knob there, and a second tap within 5 mm along the rail (at most 24 px
+  for pen and mouse) resets the value and closes the slider whatever the first
+  tap did. The rest of the edge stays canvas so strokes can start near the edge. The knob moves in 1:1 lockstep
   with the finger along the rail at any distance from the edge, and Size keeps
   its logarithmic numeric curve.
 - **Coordination.** When a sheet opens, sliders slide off their edge in step
