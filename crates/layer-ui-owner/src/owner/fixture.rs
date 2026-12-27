@@ -280,6 +280,22 @@ impl ctk_runtime::platform::WorkerRunner for HeldWorker {
         }));
     }
 
+    fn submit_file(
+        &self,
+        job: ctk_runtime::platform::WorkerFileJob,
+        input: Vec<u8>,
+        file: ctk_runtime::platform::WorkerInputFile,
+        done: ctk_runtime::platform::WorkerFileDone,
+    ) {
+        self.2.submitted.fetch_add(1, Ordering::AcqRel);
+        let (gate, count) = (self.1.clone(), self.2.clone());
+        self.0.submit_file(job, input, file, Box::new(move |outcome| {
+            gate.pass();
+            done(outcome);
+            count.finished.fetch_add(1, Ordering::AcqRel);
+        }));
+    }
+
     fn cancel(&self) {
         self.0.cancel();
     }
@@ -510,6 +526,10 @@ impl OwnerFixture {
 
     pub(super) fn web_without_workers(initial_logical: [u32; 2]) -> Self {
         Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()), StartOptions { fail_workers: true, ..Default::default() })
+    }
+
+    pub(super) fn web_with_services(storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>, fail_workers: bool) -> Self {
+        Self::start_with([1200, 800], Some(storage), services, Some(layer_ui::Platform::Web), Some(Arc::default()), StartOptions { detached_spawns: true, fail_workers, ..Default::default() })
     }
 
     pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {

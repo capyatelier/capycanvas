@@ -2541,7 +2541,7 @@ impl OwnerRuntime {
         } else if !workspace_returning && let Some(files) = self.queued_opens.pop_front() {
             match self.session.request_file_drop(layer_ui::ImportIntent::Open) {
                 Ok((request, change)) => {
-                    self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, None, None));
+                    self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, requests::Dropped::Files(files, None, None));
                     self.publish_snapshot(change, SnapshotSource::Action);
                 }
                 Err(error) => self.surface_host_error(error),
@@ -2644,8 +2644,18 @@ impl OwnerRuntime {
         let intent = target.intent_for_kinds(&kinds).map_err(|refusal| refusal.message(&self.localization).to_string())?;
         let raw_files: Vec<_> = files.into_iter().map(|(file, _, _)| file).collect();
         let (request, change) = self.session.request_file_drop(intent)?;
-        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (raw_files, center, destination));
+        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, requests::Dropped::Files(raw_files, center, destination));
         Ok(Some(change))
+    }
+
+    fn drop_brush_files(&mut self, files: Vec<ctk_runtime::services::FileHandle>, mixed: bool) {
+        match self.session.request_brush_drop() {
+            Ok((request, change)) => {
+                self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, requests::Dropped::Brushes(files, mixed));
+                self.publish_snapshot(change, SnapshotSource::Action);
+            }
+            Err(error) => self.surface_host_error(error),
+        }
     }
 
     fn open_workspace_close_recovery(&mut self) {
@@ -4499,24 +4509,17 @@ impl OwnerLoopState {
                         }
                     }
                 }
-                let ppi = self.rt.session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
                 if let Some((layer_ui::FileDropTarget::BrushLibrary { .. }, _)) = drop {
                     if brushes.is_empty() {
                         self.rt.surface_host_error(self.rt.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
                     } else {
-                        self.rt.requests.stage_dropped_brush_files(
-                            self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                            brushes, !workspaces_in.is_empty() || !others.is_empty(), ppi, self.rt.localization.clone(),
-                        );
+                        self.rt.drop_brush_files(brushes, !workspaces_in.is_empty() || !others.is_empty());
                     }
                     *immediate_expedite = true;
                     return;
                 }
                 if !brushes.is_empty() {
-                    self.rt.requests.stage_dropped_brush_files(
-                        self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                        brushes, !workspaces_in.is_empty() || !others.is_empty(), ppi, self.rt.localization.clone(),
-                    );
+                    self.rt.drop_brush_files(brushes, !workspaces_in.is_empty() || !others.is_empty());
                 }
                 for (file, kind) in workspaces_in {
                     let pkg_kind = match kind {
@@ -11346,15 +11349,16 @@ mod tests {
         std::fs::write(&tip_pack_path, &tip_pack_bytes).unwrap();
         std::fs::write(&bad_alongside_path, b"PK\x03\x04damaged-brush-archive").unwrap();
 
-        let before_err = owner.runtime().session.state().host_error.clone();
+        let before_notice = owner.runtime().session.state().notice.as_ref().map(|n| n.id);
         owner.send(OwnerMsg::FileDrop {
             files: vec![FileHandle::local(tip_pack_path), FileHandle::local(bad_alongside_path)],
             target: layer_ui::FileDropTarget::Canvas,
             position_logical: [200.0, 200.0],
         });
-        assert!(settle_until(&mut owner, |o| o.runtime().session.state().host_error != before_err));
-        let err_text = owner.runtime().session.state().host_error.as_deref().unwrap_or_default();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().notice.as_ref().map(|n| n.id) != before_notice));
+        let err_text = owner.notice().unwrap_or_default();
         assert!(err_text.contains("corrupt-alongside-admission.capybrushes"), "{err_text}");
+        assert_eq!(owner.host_error(), None);
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

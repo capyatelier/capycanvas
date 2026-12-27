@@ -54,6 +54,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed(crate::regions::BRUSH | crate::regions::COMMANDS, false)
     }
 
+    pub fn request_brush_drop(&mut self) -> Result<(u32, UiChange), String> {
+        let id = self.reserve_request_id()?;
+        self.queue_host_request(id, HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::PickImport });
+        Ok((id, self.changed(crate::regions::HOST, false)))
+    }
+
     pub fn open_brush_restore_sheet(&mut self, staged: StagedBrushBackup) -> UiChange {
         self.open_library_sheet(BrushLibrarySheet::RestoreBackup {
             id: crate::next_dialog_id(),

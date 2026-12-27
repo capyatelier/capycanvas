@@ -328,6 +328,10 @@ impl WorkerByteSource for WebWorkerBuffer {
             .ok_or_else(|| "Worker buffer range out of bounds".to_owned())?;
         Ok(Arc::from(self.0.subarray(start, end).to_vec()))
     }
+
+    fn read_all(&self) -> Result<Vec<u8>, String> {
+        Ok(self.0.to_vec())
+    }
 }
 
 fn receive(lane: u32, data: JsValue) {

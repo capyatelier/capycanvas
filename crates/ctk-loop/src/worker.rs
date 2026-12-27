@@ -39,6 +39,10 @@ pub enum WorkerInputFile {
 pub trait WorkerByteSource: Send + Sync + 'static {
     fn byte_len(&self) -> u64;
     fn read_range(&self, offset: u64, len: usize) -> Result<Arc<[u8]>, String>;
+    fn read_all(&self) -> Result<Vec<u8>, String> {
+        let len = usize::try_from(self.byte_len()).map_err(|_| "Worker buffer length overflow".to_owned())?;
+        Ok(self.read_range(0, len)?.to_vec())
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +94,14 @@ impl WorkerBuffer {
         match &self.0 {
             WorkerBufferKind::Arc(bytes) => Some(Arc::clone(bytes)),
             WorkerBufferKind::Vec(_) | WorkerBufferKind::External(_) => None,
+        }
+    }
+
+    pub fn into_vec(self) -> Result<Vec<u8>, String> {
+        match self.0 {
+            WorkerBufferKind::Vec(bytes) => Ok(Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone())),
+            WorkerBufferKind::Arc(bytes) => Ok(bytes.to_vec()),
+            WorkerBufferKind::External(source) => source.read_all(),
         }
     }
 

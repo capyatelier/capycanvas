@@ -40,7 +40,7 @@ pub use sut::read_sut;
 
 pub const MAX_BRUSH_JOB_FILES: usize = 64;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BrushJobBudget {
     pub max_bytes: u64, pub used_bytes: u64, pub max_brushes: usize, pub used_brushes: usize,
     pub max_assets: usize, pub used_assets: usize, pub max_files: usize, pub used_files: usize,
@@ -89,7 +89,7 @@ pub(super) fn manifest_refusal(err: ManifestError) -> BrushImportRefusal {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadBrushes {
     pub pack: BrushPack,
     pub pictures: BTreeMap<String, Vec<u8>>,

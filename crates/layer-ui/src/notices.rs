@@ -373,6 +373,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notify(text);
         self.notices.window = true;
     }
+    pub fn publish_window_notice(&mut self, text: impl Into<String>) -> UiChange {
+        self.notify_window(text);
+        self.changed(regions::HOST, false)
+    }
 
     pub fn raise_message_notice(&mut self, message: MessageId) {
         self.raise_notice(self.localization().text(message).to_string(), Vec::new());

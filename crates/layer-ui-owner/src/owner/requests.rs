@@ -65,9 +65,8 @@ enum ResultKind {
     PaperPicked(Box<PaperTask>, Result<FileChoice, ServiceError>, layer_host::photo_reader::Decoder),
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
-    BrushPicked { choice: Result<FileChoice, ServiceError> },
+    BrushPicked { choice: Result<FileChoice, ServiceError>, mixed: bool },
     BrushBackupStaged { mixed_other_files: bool, capacity: BrushAssetCapacity, asset_count: usize, asset_bytes: u64, source_name: String, read: Box<ReadBrushes> },
-    BrushPackImported(Result<(Vec<ImportPackFilePlan>, Vec<ImportPackSkipped>), String>),
     BrushAssetsAdmitted(Result<BrushLibraryAction, String>),
     BrushExportReady { name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, result: Result<Vec<u8>, String> },
     ExportBytesChosen { bytes: Vec<u8>, choice: Result<FileChoice, ServiceError> },
@@ -95,11 +94,13 @@ struct StagedExport {
     reservations: Vec<layer_core::MemoryReservation>,
 }
 
-async fn admit_brush_assets(services: &dyn HostServices, pictures: &BTreeMap<String, Vec<u8>>, loc: &Localizer) -> Result<(), String> {
+async fn admit_brush_assets(services: &dyn HostServices, pictures: BTreeMap<String, Vec<u8>>, loc: &Localizer, control: &CaptureControl, yielder: TurnYielder) -> Result<bool, String> {
+    if control.is_cancelled() { return Ok(false); }
     if !pictures.is_empty() && let Some(store) = services.paper_store().ok().flatten() {
-        store.admit_brush_assets(pictures).await.map_err(|e| e.message(loc))?;
+        let cancel = control.clone();
+        return store.admit_brush_assets(pictures, move || cancel.is_cancelled(), move || yielder.yield_turn()).await.map_err(|e| e.message(loc));
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn load_brush_pictures(services: &dyn HostServices, pictures: impl IntoIterator<Item = (BrushAssetKind, String)>) -> Result<BTreeMap<String, Vec<u8>>, String> {
@@ -134,7 +135,7 @@ pub(super) fn sanitize_export_filename(name: &str, fallback: &str, ext: &str) ->
     if stem.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext)) { stem.to_owned() } else { format!("{stem}.{ext}") }
 }
 
-pub(super) type Dropped = (Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>);
+pub(super) enum Dropped { Files(Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>), Brushes(Vec<FileHandle>, bool) }
 
 struct PsdRepeatPrompt {
     source: DocumentExport,
@@ -549,6 +550,7 @@ pub(super) struct HostRequests {
     previews: JobLane,
     lane_work: std::sync::Weak<()>,
     psd_worker: Option<WorkerLane>,
+    psd_probes: Arc<()>,
     export_worker: Option<WorkerLane>,
     worker_jobs: HashMap<RequestId, WorkerLane>,
     owner: OwnerSender,
@@ -576,22 +578,25 @@ pub(super) struct HostRequests {
     kept: HashMap<u64, KeptFile>,
 }
 
-async fn stage_brush_handles(
-    files: Vec<FileHandle>,
-    document_ppi: Option<f64>,
-    budget: &mut BrushJobBudget,
-    cancelled: &AtomicBool,
-) -> Vec<(String, Result<ReadBrushes, BrushImportRefusal>)> {
+pub(super) async fn stage_brush_handles(
+    files: Vec<FileHandle>, document_ppi: Option<f64>, budget: &mut BrushJobBudget,
+    cancelled: &AtomicBool, worker: Option<&WorkerLane>, yielder: TurnYielder,
+) -> Outcome<Vec<(String, Result<ReadBrushes, BrushImportRefusal>)>> {
     let mut results = Vec::with_capacity(files.len());
     for file in files {
+        if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
         let name = file.name().to_owned();
         let remaining = budget.max_bytes.saturating_sub(budget.used_bytes);
-        let res = if cancelled.load(Ordering::Relaxed) {
-            Err(BrushImportRefusal::Cancelled)
-        } else if budget.used_files >= budget.max_files {
+        let res = if budget.used_files >= budget.max_files {
             Err(BrushImportRefusal::TooManyFiles)
         } else if file.byte_len().is_some_and(|len| len > remaining) {
             Err(BrushImportRefusal::MemoryBudget)
+        } else if let Some(lane) = worker {
+            match psd_worker::read_brush_file_in_worker(lane, &file, &name, document_ppi, budget, cancelled, yielder).await {
+                Outcome::Done(res) => res,
+                Outcome::Cancelled => return Outcome::Cancelled,
+                Outcome::Failed(error) => return Outcome::Failed(error),
+            }
         } else {
             file.ensure_readable()
                 .await
@@ -599,9 +604,10 @@ async fn stage_brush_handles(
                 .and_then(|()| file.read().map_err(|_| BrushImportRefusal::Unreadable))
                 .and_then(|mut r| read_brush_file(&mut r, &name, document_ppi, budget, cancelled))
         };
+        if matches!(res, Err(BrushImportRefusal::Cancelled)) || cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
         results.push((name, res));
     }
-    results
+    Outcome::Done(results)
 }
 
 impl HostRequests {
@@ -609,7 +615,7 @@ impl HostRequests {
         platform: Arc<dyn PlatformServices>, memory_budget: layer_core::MemoryBudget) -> Result<Self, String> {
         let lane_work = Arc::new(());
         let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
-        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(),
+        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_probes: Arc::new(()),
             export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, worker_jobs: HashMap::new(), owner, comp, services, platform, memory_budget,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new() })
@@ -617,21 +623,37 @@ impl HostRequests {
 
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
         let owner = self.owner.clone();
-        let zip_probe = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
-        self.worker.request_async(|| false, move || async move { psd_worker::classify_files(files, zip_probe.as_ref()).await },
-            move |outcome| { if let Outcome::Done(Some(files)) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
+        let zip_probe = self.uses_web_worker().then(|| self.psd_worker.clone()).flatten();
+        let probe_guard = zip_probe.as_ref().map(|_| Arc::clone(&self.psd_probes));
+        self.worker.request_async(|| false, move || async move {
+            let _probe = probe_guard;
+            psd_worker::classify_files(files, zip_probe.as_ref()).await
+        }, move |outcome| { if let Outcome::Done(Some(files)) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
     }
 
-    fn stage_brush_files(&mut self, id: RequestId, files: Vec<FileHandle>, mixed_other_files: bool, document_ppi: Option<f64>, loc: Arc<Localizer>) {
-        let (services, control) = (self.services.clone(), self.running.get(&id).cloned().unwrap_or_default());
+    fn uses_web_worker(&self) -> bool { self.services.platform().web() }
+
+    fn stage_brush_files(&mut self, id: RequestId, ppi: Option<f64>, loc: Arc<Localizer>, files: Vec<FileHandle>, mixed_other_files: bool) {
+        self.track_title(id, loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORTING));
+        let require_worker = self.uses_web_worker();
+        let worker = require_worker.then(|| self.psd_worker.clone()).flatten();
+        if let Some(lane) = &worker { self.worker_jobs.insert(id, lane.clone()); }
+        let (services, control, yielder) = (self.services.clone(), self.running.get(&id).cloned().unwrap_or_default(), self.worker.turn_yielder());
         self.submit_async(id, move || async move {
+            let unavailable = || loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string();
+            if require_worker && worker.is_none() { return ResultKind::BrushAssetsAdmitted(Err(unavailable())); }
+            let mut budget = BrushJobBudget::for_process();
+            let mut results = match stage_brush_handles(files, ppi, &mut budget, control.cancellation_flag(), worker.as_ref(), yielder).await {
+                Outcome::Done(results) => results,
+                Outcome::Cancelled => return ResultKind::Cancelled,
+                Outcome::Failed(_) => return ResultKind::BrushAssetsAdmitted(Err(unavailable())),
+            };
             let default_cap = BrushAssetCapacity { used_entries: 0, max_entries: BRUSH_ASSET_ENTRIES, used_bytes: 0, max_bytes: BRUSH_ASSET_BYTES };
             let (capacity, existing) = match services.paper_store().ok().flatten() {
                 Some(s) => s.brush_asset_inventory().await.unwrap_or_else(|_| (default_cap, HashSet::new())),
                 None => (default_cap, HashSet::new()),
             };
-            let mut budget = BrushJobBudget::for_process();
-            let mut results = stage_brush_handles(files, document_ppi, &mut budget, control.cancellation_flag()).await;
+            if control.is_cancelled() { return ResultKind::Cancelled; }
             if results.len() == 1 && matches!(&results[0].1, Ok(read) if read.pack.library.is_some()) {
                 let (source_name, Ok(mut read)) = results.pop().unwrap() else { unreachable!() };
                 let (asset_count, asset_bytes) = match layer_ui::brush_pack::fit_library_pictures(
@@ -667,7 +689,7 @@ impl HostRequests {
                 } else {
                     format_skipped(&skipped)
                 };
-                return ResultKind::BrushPackImported(Err(err));
+                return ResultKind::BrushAssetsAdmitted(Err(err));
             }
             let mut pictures: BTreeMap<_, _> = packs.iter_mut().flat_map(|(_, read)| std::mem::take(&mut read.pictures)).collect();
             let mut brush_packs: Vec<_> = packs.iter_mut().map(|(_, read)| std::mem::take(&mut read.pack)).collect();
@@ -675,19 +697,19 @@ impl HostRequests {
                 && let Some(err) = layer_ui::import_capacity_error(capacity, needed_entries, needed_bytes, &loc)
             {
                 let err = if skipped.is_empty() { err } else { format!("{err}\n{}", format_skipped(&skipped)) };
-                return ResultKind::BrushPackImported(Err(err));
+                return ResultKind::BrushAssetsAdmitted(Err(err));
             }
-            if let Err(err) = admit_brush_assets(services.as_ref(), &pictures, &loc).await {
-                let err = if skipped.is_empty() { err } else { format!("{err}\n{}", format_skipped(&skipped)) };
-                return ResultKind::BrushPackImported(Err(err));
+            match admit_brush_assets(services.as_ref(), pictures, &loc, &control, yielder).await {
+                Ok(true) => {}
+                Ok(false) => return ResultKind::Cancelled,
+                Err(err) => {
+                    let err = if skipped.is_empty() { err } else { format!("{err}\n{}", format_skipped(&skipped)) };
+                    return ResultKind::BrushAssetsAdmitted(Err(err));
+                }
             }
-            let plans = packs.into_iter().zip(brush_packs).map(|((source_name, read), pack)| ImportPackFilePlan { source_name, pack, notes: read.notes }).collect();
-            ResultKind::BrushPackImported(Ok((plans, skipped)))
+            let files = packs.into_iter().zip(brush_packs).map(|((source_name, read), pack)| ImportPackFilePlan { source_name, pack, notes: read.notes }).collect();
+            ResultKind::BrushAssetsAdmitted(Ok(BrushLibraryAction::CommitImportPack { files, skipped }))
         });
-    }
-
-    pub(super) fn stage_dropped_brush_files(&mut self, tab: u64, drawing: u64, files: Vec<FileHandle>, mixed_other_files: bool, document_ppi: Option<f64>, loc: Arc<Localizer>) {
-        self.stage_brush_files(RequestId { tab, drawing, request: 0 }, files, mixed_other_files, document_ppi, loc);
     }
 
     pub(super) fn deliver_exported_package(&mut self, tab: u64, drawing: u64, pkg: layer_workspace::ExportedPackage, loc: &Localizer) {
@@ -733,10 +755,13 @@ impl HostRequests {
         self.progress.iter().find(|(id, _)| id.tab == tab).map(|(_, job)| job.clone())
     }
 
-    fn track(&mut self, id: RequestId, session: &Session) {
-        let Ok(request) = session.document_request(id.request) else { return };
+    fn track_title(&mut self, id: RequestId, title: Arc<str>) {
         self.next_job += 1;
-        self.progress.insert(id, Arc::new(RequestProgress { job: self.next_job, title: request.progress_title(session.localization()), cancellable: true }));
+        self.progress.insert(id, Arc::new(RequestProgress { job: self.next_job, title, cancellable: true }));
+    }
+
+    fn track(&mut self, id: RequestId, session: &Session) {
+        if let Ok(r) = session.document_request(id.request) { self.track_title(id, r.progress_title(session.localization())); }
     }
 
     fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
@@ -1498,8 +1523,8 @@ impl HostRequests {
                     }
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
-                    Some((files, center, destination)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center, destination) })),
-                    None => self.choose_now(id, document_chooser(request, session)),
+                    Some(Dropped::Files(files, center, destination)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center, destination) })),
+                    _ => self.choose_now(id, document_chooser(request, session)),
                 },
                 HostRequestKind::Document { request: request @ DocumentRequest::ImportLookup { .. } } => self.choose(id, document_chooser(request, session)),
                 HostRequestKind::Document { request: DocumentRequest::New } => {
@@ -1571,23 +1596,26 @@ impl HostRequests {
                     }
                 }
                 HostRequestKind::BrushLibrary { request } => match request {
-                    BrushLibraryHostRequest::PickImport => {
-                        let loc = session.localization();
-                        let title = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT);
-                        let chooser = Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
-                            mode: FileChooserMode::Open { multiple: true }, title: title.clone(),
-                            accept_label: loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
-                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes", "abr", "sut", "sutg", "brush", "brushset"] }], folder: None,
-                        } };
-                        self.choose_into(id, chooser, move |choice| ResultKind::BrushPicked { choice });
-                    }
+                    BrushLibraryHostRequest::PickImport => match self.drops.remove(&id) {
+                        Some(Dropped::Brushes(files, mixed)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::BrushPicked { choice: Ok(FileChoice::Selected(files)), mixed } })),
+                        _ => {
+                            let loc = session.localization();
+                            let title = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT);
+                            let chooser = Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
+                                mode: FileChooserMode::Open { multiple: true }, title: title.clone(),
+                                accept_label: loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
+                                filters: vec![FileFilter { name: title, extensions: vec!["capybrushes", "abr", "sut", "sutg", "brush", "brushset"] }], folder: None,
+                            } };
+                            self.choose_into(id, chooser, move |choice| ResultKind::BrushPicked { choice, mixed: false });
+                        }
+                    },
                     BrushLibraryHostRequest::CommitRestoreBackup { token, mode } => {
-                        let (loc, mode) = (session.localization().clone(), *mode);
+                        let (loc, mode, yielder) = (session.localization().clone(), *mode, self.worker.turn_yielder());
                         let staged = self.staged_backup.take().filter(|(t, _)| *t == *token).map(|(_, f)| f);
                         self.submit_async(id, move || async move {
                             let Some(mut read) = staged else { return ResultKind::BrushAssetsAdmitted(Err("Brush restore session expired".into())); };
                             let skipped = skipped_brushes(&mut read, &loc).collect();
-                            ResultKind::BrushAssetsAdmitted(admit_brush_assets(services.as_ref(), &read.pictures, &loc).await.map(|()| BrushLibraryAction::CommitRestoreBackup { pack: Box::new(read.pack), mode, skipped }))
+                            ResultKind::BrushAssetsAdmitted(admit_brush_assets(services.as_ref(), read.pictures, &loc, &CaptureControl::default(), yielder).await.map(|_| BrushLibraryAction::CommitRestoreBackup { pack: Box::new(read.pack), mode, skipped }))
                         });
                     }
                     BrushLibraryHostRequest::Export { target } => {
@@ -1709,6 +1737,7 @@ impl HostRequests {
         };
         control.cancel();
         if let Some(lane) = self.worker_jobs.remove(&id)
+            && !self.psd_worker.as_ref().is_some_and(|psd| Arc::ptr_eq(psd, &lane) && Arc::strong_count(&self.psd_probes) > 1)
             && !self.worker_jobs.values().any(|other| Arc::ptr_eq(other, &lane))
         {
             lane.cancel();
@@ -1764,37 +1793,6 @@ impl HostRequests {
             let change = session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() })?;
             return Ok(selected.then_some(change));
         }
-        if let ResultKind::BrushBackupStaged { mixed_other_files, capacity, asset_count, asset_bytes, source_name, read } = completion {
-            let mut done_change = UiChange::default();
-            if id.request != 0 {
-                let _ = self.retire(&id);
-                if let Some((session, _)) = requester(tabs, active, id) { done_change = session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })?; }
-            }
-            self.next_brush_stage += 1;
-            let token = self.next_brush_stage;
-            self.staged_backup = Some((token, *read));
-            let sheet_change = active.open_brush_restore_sheet(StagedBrushBackup { token, source_name, asset_count, asset_bytes, capacity, mixed_other_files });
-            return Ok(Some(done_change.merged(sheet_change)));
-        }
-        if let ResultKind::BrushPackImported(result) = completion {
-            if id.request != 0 {
-                let Some(_) = self.retire(&id) else { return Ok(None) };
-                let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
-                let change = match result {
-                    Ok((files, skipped)) => match session.dispatch_workspace_completion(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }) {
-                        Ok(applied) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
-                            .map(|done| applied.merged(done))?,
-                        Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) })?,
-                    },
-                    Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) })?,
-                };
-                return Ok(selected.then_some(change));
-            }
-            return match result {
-                Ok((files, skipped)) => active.dispatch_workspace_completion(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }).map(Some),
-                Err(error) => Err(error),
-            };
-        }
         let completion = match completion {
             ResultKind::Preview(revision, images) => {
                 let Some(preview) = self.show_preview(id, revision, images) else { return Ok(None) };
@@ -1813,6 +1811,41 @@ impl HostRequests {
             result => result,
         };
         let Some(job) = self.retire(&id) else { return Ok(None) };
+        let cancelled = job.is_cancelled();
+        if matches!(completion, ResultKind::BrushPicked { .. } | ResultKind::BrushBackupStaged { .. } | ResultKind::BrushAssetsAdmitted(_)) {
+            let completion = match completion {
+                ResultKind::BrushPicked { choice: Ok(FileChoice::Selected(files)), mixed } if !files.is_empty() && !cancelled => {
+                    let ppi = match requester(tabs, active, id) { Some((s, _)) => s.engine().document().composition().resolution, None => active.engine().document().composition().resolution }.map(|r| r.pixels_per_inch()[0]);
+                    self.running.insert(id, job);
+                    self.stage_brush_files(id, ppi, active.localization().clone(), files, mixed);
+                    return Ok(None);
+                }
+                other => other,
+            };
+            let mut change = UiChange::default();
+            if let Some((session, selected)) = requester(tabs, active, id) {
+                let done = session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })?;
+                if selected { change = done; }
+            }
+            let err = match completion {
+                ResultKind::BrushAssetsAdmitted(Ok(action)) => match active.dispatch_workspace_completion(UiAction::BrushLibrary { action }) {
+                    Ok(applied) => { change = change.merged(applied); None }
+                    Err(error) => Some(error),
+                },
+                ResultKind::BrushBackupStaged { mixed_other_files, capacity, asset_count, asset_bytes, source_name, read } if !cancelled => {
+                    self.next_brush_stage += 1;
+                    let token = self.next_brush_stage;
+                    self.staged_backup = Some((token, *read));
+                    change = change.merged(active.open_brush_restore_sheet(StagedBrushBackup { token, source_name, asset_count, asset_bytes, capacity, mixed_other_files }));
+                    None
+                }
+                ResultKind::BrushPicked { choice: Err(e), .. } if !cancelled => Some(e.into()),
+                ResultKind::BrushAssetsAdmitted(Err(error)) if !cancelled => Some(error),
+                _ => None,
+            };
+            if let Some(error) = err { change = change.merged(active.publish_window_notice(error)); }
+            return Ok((change.regions != 0 || change.revision != 0).then_some(change));
+        }
         if let ResultKind::Paper(task, result, cancelled) = completion {
             let selected = id.tab == tabs.selected();
             let requester_session = if selected {
@@ -1842,7 +1875,6 @@ impl HostRequests {
             self.forget_color(&id);
             return Ok(None);
         };
-        let cancelled = job.is_cancelled();
         let packaging = matches!(self.parked.get(&id), Some(Parked::Package { saving: Some(_), .. }));
         let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
@@ -2056,23 +2088,6 @@ impl HostRequests {
                 None => task.adopt(session, Err(String::new()), true).map(Option::unwrap_or_default),
             },
             ResultKind::PaperPicked(task, Err(error), _) => task.adopt(session, Err(error.into()), false).map(Option::unwrap_or_default),
-            ResultKind::BrushPicked { choice } => match choice {
-                Ok(FileChoice::Selected(files)) if !files.is_empty() => {
-                    let ppi = session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
-                    let loc = session.localization().clone();
-                    self.running.insert(id, job);
-                    self.stage_brush_files(id, files, false, ppi, loc);
-                    return Ok(None);
-                }
-                Ok(_) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
-                Err(e) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(e.into()) }),
-            },
-            ResultKind::BrushAssetsAdmitted(Ok(action)) => match session.dispatch_workspace_completion(UiAction::BrushLibrary { action }) {
-                Ok(applied) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
-                    .map(|done| applied.merged(done)),
-                Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
-            },
-            ResultKind::BrushAssetsAdmitted(Err(error)) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::BrushExportReady { name, ext, title, accept, result } => match result {
                 Ok(bytes) => {
                     self.running.insert(id, job);
@@ -2081,7 +2096,7 @@ impl HostRequests {
                 }
                 Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             },
-            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) | ResultKind::BrushBackupStaged { .. } | ResultKind::BrushPackImported(_) | ResultKind::ExportBytesChosen { .. } | ResultKind::ExportPackageDone(_) => unreachable!(),
+            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) | ResultKind::BrushPicked { .. } | ResultKind::BrushBackupStaged { .. } | ResultKind::BrushAssetsAdmitted(_) | ResultKind::ExportBytesChosen { .. } | ResultKind::ExportPackageDone(_) => unreachable!(),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
@@ -2922,7 +2937,9 @@ mod tests {
         });
         let mut budget = BrushJobBudget::for_process().with_max_bytes(1024);
         let cancel = AtomicBool::new(false);
-        let results = pollster::block_on(stage_brush_handles(vec![handle], None, &mut budget, &cancel));
+        let Outcome::Done(results) = pollster::block_on(stage_brush_handles(
+            vec![handle], None, &mut budget, &cancel, None, TurnYielder::immediate(),
+        )) else { panic!("expected Outcome::Done") };
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, "huge.abr");
         assert!(matches!(results[0].1, Err(BrushImportRefusal::MemoryBudget)));
@@ -3361,15 +3378,27 @@ mod tests {
         assert_eq!(owner.host_error(), None);
     }
 
+    struct CountingLane {
+        inner: Option<WorkerLane>,
+        cancels: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl ctk_runtime::platform::WorkerRunner for CountingLane {
+        fn submit(&self, job: ctk_runtime::platform::WorkerJob, input: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+            if let Some(inner) = &self.inner { inner.submit(job, input, done); }
+        }
+        fn submit_file(&self, job: ctk_runtime::platform::WorkerFileJob, input: Vec<u8>, file: ctk_runtime::platform::WorkerInputFile, done: ctk_runtime::platform::WorkerFileDone) {
+            if let Some(inner) = &self.inner { inner.submit_file(job, input, file, done); }
+        }
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::Relaxed);
+            if let Some(inner) = &self.inner { inner.cancel(); }
+        }
+    }
+
     #[test]
     fn cancelling_one_request_on_a_shared_worker_lane_leaves_other_requests_running() {
-        struct CountingLane(Arc<std::sync::atomic::AtomicUsize>);
-        impl ctk_runtime::platform::WorkerRunner for CountingLane {
-            fn submit(&self, _: ctk_runtime::platform::WorkerJob, _: Vec<u8>, _: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {}
-            fn cancel(&self) { self.0.fetch_add(1, Ordering::Relaxed); }
-        }
         let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let lane: WorkerLane = Arc::new(CountingLane(Arc::clone(&cancels)));
+        let lane: WorkerLane = Arc::new(CountingLane { inner: None, cancels: Arc::clone(&cancels) });
         let dir = std::env::temp_dir().join(format!("capy-cancel-lane-{}", layer_core::PortableId::random()));
         let mut owner = Fixture::released(Platform::Mac, layer_host::StorageRoots::within(&dir));
         let requests = &mut owner.app_mut().rt.requests;
@@ -3387,6 +3416,542 @@ mod tests {
         assert!(requests.cancel(11));
         assert!(cb.is_cancelled());
         assert_eq!(cancels.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_tip_pack(set_name: &str, fill: u8) -> (Vec<u8>, String) {
+        use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
+        use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef};
+        let pixels = vec![fill; 16 * 16];
+        let png = encode_tip_png(16, 16, &pixels).unwrap();
+        let sha = layer_ui::paper_library::sha256_hex(&png);
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.name = Some(set_name.into());
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(layer_core::DefaultBrushPreset::Paintbrush),
+            name: format!("{set_name} Brush"),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&tip_identity(16, 16, &pixels)) }),
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        let mut archive = Vec::new();
+        write_capybrushes(&mut archive, &manifest.into_pack().unwrap(), |_, _| Ok(png.clone())).unwrap();
+        (archive, sha)
+    }
+
+    fn own_set_names(owner: &Fixture) -> Vec<String> {
+        let tools = &owner.runtime().session.editing_state().tools;
+        let resolved = layer_ui::ResolvedLibrary::of(tools);
+        let loc = owner.runtime().session.localization();
+        resolved.all_sets().iter().filter(|s| s.is_own()).map(|&s| resolved.set_label(tools, s, loc).to_string()).collect()
+    }
+
+    #[test]
+    fn web_brush_import_uses_worker_without_page_reads_and_refuses_when_worker_is_missing() {
+        let (archive, tip_id) = sample_tip_pack("Web Worker Pack", 111);
+
+        let dir_ok = std::env::temp_dir().join(format!("capy-web-brush-ok-{}", layer_core::PortableId::random()));
+        let roots_ok = layer_host::StorageRoots::within(&dir_ok);
+        let chooser_ok = ctk_headless::HeadlessServices::default();
+        let (file_ok, page_reads_ok) = psd_worker::tests::DroppedFile::new("pack.capybrushes", archive.clone());
+        chooser_ok.answer(FileChoice::Selected(vec![FileHandle::new(file_ok)]));
+        let mut ok_owner = Fixture::web_with_services(roots_ok.clone(), Arc::new(chooser_ok), false);
+        ok_owner.report_launch_presented();
+        settle(&mut ok_owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        ok_owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        settle(&mut ok_owner, "web brush import completes", |o| {
+            own_set_names(o).iter().any(|n| n == "Web Worker Pack")
+        });
+        assert_eq!(page_reads_ok.load(Ordering::Relaxed), 0, "page thread must never read brush file when worker is required");
+        assert!(ok_owner.worker_lane_jobs("capy-psd") >= 1, "web brush import must run on capy-psd worker");
+        assert!(layer_host::papers::read_tip_png(&roots_ok.papers(), &tip_id).is_ok());
+        drop(ok_owner);
+        let _ = std::fs::remove_dir_all(&dir_ok);
+
+        let dir_fail = std::env::temp_dir().join(format!("capy-web-brush-noworker-{}", layer_core::PortableId::random()));
+        let roots_fail = layer_host::StorageRoots::within(&dir_fail);
+        let chooser_fail = ctk_headless::HeadlessServices::default();
+        let (file_fail, page_reads_fail) = psd_worker::tests::DroppedFile::new("pack.capybrushes", archive);
+        chooser_fail.answer(FileChoice::Selected(vec![FileHandle::new(file_fail)]));
+        let mut fail_owner = Fixture::web_with_services(roots_fail.clone(), Arc::new(chooser_fail), true);
+        fail_owner.report_launch_presented();
+        settle(&mut fail_owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        fail_owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        let expected = fail_owner.runtime().session.localization()
+            .text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE)
+            .to_string();
+        settle(&mut fail_owner, "missing worker refuses import", |o| {
+            o.pending_requests() == 0 && !o.runtime().requests.busy()
+        });
+        assert_eq!(page_reads_fail.load(Ordering::Relaxed), 0, "missing worker must never fall back to page read");
+        assert!(own_set_names(&fail_owner).is_empty(), "missing worker must import no brushes");
+        assert!(layer_host::papers::read_tip_png(&roots_fail.papers(), &tip_id).is_err(), "missing worker must store no pictures");
+        assert_eq!(fail_owner.notice().as_deref(), Some(expected.as_str()));
+        drop(fail_owner);
+        let _ = std::fs::remove_dir_all(&dir_fail);
+    }
+
+    #[test]
+    fn brush_import_picker_and_drop_show_progress_and_cancel_leaves_nothing_while_sibling_worker_job_survives() {
+        let (archive, tip_id) = sample_tip_pack("Cancel Pack", 145);
+        for from_drop in [false, true] {
+            let dir = std::env::temp_dir().join(format!("capy-brush-cancel-{from_drop}-{}", layer_core::PortableId::random()));
+            let roots = layer_host::StorageRoots::within(&dir);
+            let chooser = ctk_headless::HeadlessServices::default();
+            if !from_drop {
+                chooser.answer(FileChoice::Selected(vec![FileHandle::new(MemoryFile {
+                    uri: "memory:cancel.capybrushes".into(),
+                    name: "cancel.capybrushes".into(),
+                    bytes: Arc::from(archive.clone()),
+                })]));
+            }
+            let mut owner = Fixture::web_with_services(roots.clone(), Arc::new(chooser), false);
+            owner.report_launch_presented();
+            settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+            owner.app_mut().rt.session.set_host_error(None);
+            let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inner = owner.app_mut().rt.requests.psd_worker.take().expect("capy-psd worker lane");
+            let counting: WorkerLane = Arc::new(CountingLane { inner: Some(inner), cancels: Arc::clone(&cancels) });
+            owner.app_mut().rt.requests.psd_worker = Some(Arc::clone(&counting));
+            owner.hold_lane("capy-psd", true);
+            if from_drop {
+                owner.send(OwnerMsg::FileDrop {
+                    files: vec![FileHandle::new(MemoryFile {
+                        uri: "memory:cancel.capybrushes".into(),
+                        name: "cancel.capybrushes".into(),
+                        bytes: Arc::from(archive.clone()),
+                    })],
+                    target: layer_ui::FileDropTarget::Canvas,
+                    position_logical: [200.0, 200.0],
+                });
+            } else {
+                owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+            }
+            turn_until(&mut owner, "brush import shows progress", |o| progress(o).is_some());
+            let shown = progress(&owner).unwrap();
+            assert!(shown.cancellable);
+            assert_eq!(shown.title.as_ref(), "Importing brushes");
+
+            let sibling_id = RequestId { tab: 999, drawing: 999, request: 999 };
+            owner.app_mut().rt.requests.worker_jobs.insert(sibling_id, Arc::clone(&counting));
+            let sibling_reply = Arc::new(Mutex::new(None));
+            let sibling_store = Arc::clone(&sibling_reply);
+            counting.submit(
+                Ok,
+                b"alive".to_vec(),
+                Box::new(move |outcome| *sibling_store.lock().unwrap() = Some(outcome)),
+            );
+
+            owner.send(OwnerMsg::CancelRequest(shown.job));
+            owner.turn();
+            assert_eq!(cancels.load(Ordering::Relaxed), 0, "from_drop={from_drop}: cancel must not stop shared lane while sibling is tracked");
+            owner.hold_lane("capy-psd", false);
+            settle(&mut owner, "cancelled brush import settles", |o| {
+                o.pending_requests() == 0 && !o.runtime().requests.busy() && progress(o).is_none()
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while sibling_reply.lock().unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "sibling worker job never finished");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(
+                matches!(sibling_reply.lock().unwrap().as_ref(), Some(Outcome::Done(bytes)) if bytes == b"alive"),
+                "from_drop={from_drop}: sibling job on capy-psd must survive cancel",
+            );
+            assert_eq!(owner.host_error(), None, "from_drop={from_drop}: cancel must leave no host_error");
+            assert_eq!(owner.notice(), None, "from_drop={from_drop}: cancel must leave no notice");
+            assert!(own_set_names(&owner).is_empty(), "from_drop={from_drop}: cancel must add no brushes");
+            assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_id).is_err(), "from_drop={from_drop}: cancel must store no pictures");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn cancel_after_brush_pictures_publish_keeps_both_pictures_and_brushes() {
+        let (archive, tip_id) = sample_tip_pack("Published Pack", 155);
+        let dir = std::env::temp_dir().join(format!("capy-brush-cancel-published-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = Fixture::web_with_services(roots.clone(), Arc::new(ctk_headless::HeadlessServices::default()), false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        owner.hold_lane("capy-psd", true);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::new(MemoryFile {
+                uri: "memory:published.capybrushes".into(),
+                name: "published.capybrushes".into(),
+                bytes: Arc::from(archive),
+            })],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        turn_until(&mut owner, "brush import shows progress", |o| progress(o).is_some() && o.worker_lane_jobs("capy-psd") >= 1);
+        let shown = progress(&owner).unwrap();
+        owner.hold_lane("capy-psd", false);
+        turn_until(&mut owner, "pictures publish before HostCompleted runs", |_| {
+            layer_host::papers::read_tip_png(&roots.papers(), &tip_id).is_ok()
+        });
+        assert!(owner.app_mut().rt.requests.cancel(shown.job));
+        settle(&mut owner, "brushes still arrive after late cancel", |o| {
+            own_set_names(o).iter().any(|n| n == "Published Pack")
+        });
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_id).is_ok());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_brush_import_keeps_renamed_zip_drop_probe_alive() {
+        let (first_pack, first_tip) = sample_tip_pack("Cancelled Import", 165);
+        let (second_pack, second_tip) = sample_tip_pack("Renamed Drop Pack", 175);
+        let dir = std::env::temp_dir().join(format!("capy-brush-cancel-probe-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(MemoryFile {
+            uri: "memory:first.capybrushes".into(),
+            name: "first.capybrushes".into(),
+            bytes: Arc::from(first_pack),
+        })]));
+        let mut owner = Fixture::web_with_services(roots.clone(), Arc::new(chooser), false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = owner.app_mut().rt.requests.psd_worker.take().expect("capy-psd worker lane");
+        owner.app_mut().rt.requests.psd_worker = Some(Arc::new(CountingLane { inner: Some(inner), cancels: Arc::clone(&cancels) }));
+
+        owner.hold_lane("capy-psd", true);
+        owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        turn_until(&mut owner, "first import running on held lane", |o| progress(o).is_some() && o.worker_lane_jobs("capy-psd") >= 1);
+        let shown = progress(&owner).unwrap();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::new(MemoryFile {
+                uri: "memory:renamed.bin".into(),
+                name: "renamed.bin".into(),
+                bytes: Arc::from(second_pack),
+            })],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        owner.turn();
+        owner.send(OwnerMsg::CancelRequest(shown.job));
+        owner.turn();
+        assert_eq!(cancels.load(Ordering::Relaxed), 0, "cancel must not stop capy-psd while a drop probe is active");
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "second renamed drop arrives after first import cancels", |o| {
+            own_set_names(o).iter().any(|n| n == "Renamed Drop Pack")
+        });
+        assert!(!own_set_names(&owner).iter().any(|n| n == "Cancelled Import"));
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &first_tip).is_err());
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &second_tip).is_ok());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brush_import_uses_requesting_drawings_ppi_after_tab_switch() {
+        use layer_psd::sqlite::{Value as SqlVal, test_database};
+        struct DeferredChooser {
+            base: ctk_headless::HeadlessServices,
+            pending: Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
+        }
+        impl PlatformServices for DeferredChooser {
+            fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { self.base.system_settings() }
+            fn choose_files(&self, _: FileChooserRequest, done: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending {
+                self.pending.lock().unwrap().push(done);
+                ctk_runtime::services::Pending::done()
+            }
+            fn read_clipboard(&self, s: ctk_runtime::services::ClipboardSource, a: ctk_runtime::services::DataKinds, d: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>) -> ctk_runtime::services::Pending {
+                self.base.read_clipboard(s, a, d)
+            }
+            fn write_clipboard(&self, s: ctk_runtime::services::ClipboardSource, p: ctk_runtime::services::DataPayload, d: ctk_runtime::services::Completion<()>) {
+                self.base.write_clipboard(s, p, d)
+            }
+            fn clipboard_kinds(&self, s: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
+                self.base.clipboard_kinds(s)
+            }
+        }
+        let doc_with_ppi = |ppi: u32| {
+            let mut doc = layer_core::Document::new(
+                layer_core::PortableId::random(), 64, 64,
+                layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+            );
+            doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().resolution = Some(layer_core::ImageResolution::ppi(ppi));
+            doc
+        };
+        let (u_root, u_brush) = (vec![1u8; 16], vec![2u8; 16]);
+        let sut_mm = test_database(&[
+            ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![SqlVal::Blob(u_root.clone())]]),
+            ("Node", "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)", vec![
+                vec![SqlVal::Blob(u_root), SqlVal::Text("Root".into()), SqlVal::Int(0), SqlVal::Blob(u_brush.clone()), SqlVal::Blob(vec![0])],
+                vec![SqlVal::Blob(u_brush), SqlVal::Text("Inch Brush".into()), SqlVal::Int(10), SqlVal::Blob(vec![0]), SqlVal::Blob(vec![0])],
+            ]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushHardness REAL, BrushInterval REAL)", vec![
+                vec![SqlVal::Int(10), SqlVal::Real(25.4), SqlVal::Int(2), SqlVal::Real(80.0), SqlVal::Real(15.0)],
+            ]),
+        ]);
+        let own_brush_sizes = |o: &Fixture| -> Vec<f32> {
+            let tools = &o.runtime().session.editing_state().tools;
+            let resolved = layer_ui::ResolvedLibrary::of(tools);
+            resolved.all_sets().iter().filter(|s| s.is_own())
+                .flat_map(|&s| resolved.brushes_of(s))
+                .filter_map(|&id| tools.brush(id).ok().map(|b| b.diameter))
+                .collect()
+        };
+
+        let dir = std::env::temp_dir().join(format!("capy-brush-ppi-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let chooser = Arc::new(DeferredChooser { base: ctk_headless::HeadlessServices::default(), pending: Mutex::default() });
+        let mut owner = Fixture::web_with_services(roots, Arc::clone(&chooser) as Arc<dyn PlatformServices>, false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        owner.app_mut().rt.adopt_project(doc_with_ppi(300), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+        turn_until(&mut owner, "300 PPI tab modified", |o| o.runtime().session.state().document_file.modified);
+
+        owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        turn_until(&mut owner, "picker opens on 300 PPI tab", |_| !chooser.pending.lock().unwrap().is_empty());
+        owner.app_mut().rt.adopt_project(doc_with_ppi(72), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner.runtime().drawing_tabs.tabs.order().len(), 2);
+
+        let reply = chooser.pending.lock().unwrap().pop().unwrap();
+        reply(Ok(FileChoice::Selected(vec![FileHandle::new(MemoryFile {
+            uri: "memory:inch.sut".into(),
+            name: "inch.sut".into(),
+            bytes: Arc::from(sut_mm.clone()),
+        })])));
+        settle(&mut owner, "mm brush imports into active session", |o| !own_brush_sizes(o).is_empty());
+        let sizes = own_brush_sizes(&owner);
+        assert!(sizes.iter().any(|&d| (d - 300.0).abs() < 1.0), "expected 300 px from requesting tab's 300 PPI, got {sizes:?}");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir_gone = std::env::temp_dir().join(format!("capy-brush-ppi-gone-{}", layer_core::PortableId::random()));
+        let chooser_gone = Arc::new(DeferredChooser { base: ctk_headless::HeadlessServices::default(), pending: Mutex::default() });
+        let mut owner_gone = Fixture::web_with_services(layer_host::StorageRoots::within(&dir_gone), Arc::clone(&chooser_gone) as Arc<dyn PlatformServices>, false);
+        owner_gone.report_launch_presented();
+        settle(&mut owner_gone, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        owner_gone.app_mut().rt.adopt_project(doc_with_ppi(300), None, true, crate::owner::SwapPublish::ShowOpened).unwrap();
+        owner_gone.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        turn_until(&mut owner_gone, "picker opens on replaceable 300 PPI start drawing", |_| !chooser_gone.pending.lock().unwrap().is_empty());
+        owner_gone.app_mut().rt.adopt_project(doc_with_ppi(72), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner_gone.runtime().drawing_tabs.tabs.order().len(), 1);
+        let reply = chooser_gone.pending.lock().unwrap().pop().unwrap();
+        reply(Ok(FileChoice::Selected(vec![FileHandle::new(MemoryFile {
+            uri: "memory:inch-gone.sut".into(),
+            name: "inch-gone.sut".into(),
+            bytes: Arc::from(sut_mm),
+        })])));
+        settle(&mut owner_gone, "mm brush falls back to active drawing PPI when requester is gone", |o| !own_brush_sizes(o).is_empty());
+        let sizes_gone = own_brush_sizes(&owner_gone);
+        assert!(sizes_gone.iter().any(|&d| (d - 72.0).abs() < 1.0), "expected 72 px fallback from active tab, got {sizes_gone:?}");
+        drop(owner_gone);
+        let _ = std::fs::remove_dir_all(&dir_gone);
+    }
+
+    #[test]
+    fn two_consecutive_brush_drops_both_arrive() {
+        let (pack_a, tip_a) = sample_tip_pack("Drop One", 61);
+        let (pack_b, tip_b) = sample_tip_pack("Drop Two", 191);
+        let dir = std::env::temp_dir().join(format!("capy-two-brush-drops-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = Fixture::web_with_services(roots.clone(), Arc::new(ctk_headless::HeadlessServices::default()), false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        owner.hold_lane("capy-psd", true);
+        for (name, bytes) in [("one.capybrushes", pack_a), ("two.capybrushes", pack_b)] {
+            owner.send(OwnerMsg::FileDrop {
+                files: vec![FileHandle::new(MemoryFile {
+                    uri: format!("memory:{name}"),
+                    name: name.into(),
+                    bytes: Arc::from(bytes),
+                })],
+                target: layer_ui::FileDropTarget::Canvas,
+                position_logical: [200.0, 200.0],
+            });
+        }
+        turn_until(&mut owner, "both drops enter running requests", |o| o.runtime().requests.running.len() >= 2);
+        assert!(progress(&owner).is_some());
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "both dropped brush sets arrive", |o| {
+            let names = own_set_names(o);
+            names.iter().any(|n| n == "Drop One") && names.iter().any(|n| n == "Drop Two")
+        });
+        assert_eq!(owner.pending_requests(), 0);
+        assert!(progress(&owner).is_none());
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_a).is_ok());
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_b).is_ok());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_brushes_keep_read_only_and_regaining_ownership_behavior() {
+        use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+        let (pack_checking, _) = sample_tip_pack("Regained Pack", 81);
+        let (pack_readonly, _) = sample_tip_pack("Blocked Pack", 91);
+        let dir = std::env::temp_dir().join(format!("capy-brush-drop-ws-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = Fixture::released(Platform::Android, roots);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        owner.report_launch_presented();
+        owner.turn();
+
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+        turn_until(&mut owner, "workspace suspended into checking", |o| {
+            o.runtime().workspaces.as_ref().is_some_and(layer_workspace::WorkspaceController::suspend_settled)
+                && o.runtime().session.workspace_access() == layer_ui::WorkspaceAccess::Checking
+        });
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::new(MemoryFile {
+                uri: "memory:regained.capybrushes".into(),
+                name: "regained.capybrushes".into(),
+                bytes: Arc::from(pack_checking),
+            })],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        settle(&mut owner, "drop while checking queues without error", |o| {
+            o.runtime().session.has_queued_brush_input()
+        });
+        assert_eq!(owner.notice(), None);
+        assert_eq!(owner.host_error(), None);
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        settle(&mut owner, "queued drop applies once writable", |o| {
+            !o.runtime().session.workspace_read_only()
+                && own_set_names(o).iter().any(|n| n == "Regained Pack")
+        });
+
+        let prev_notice = owner.runtime().session.state().notice.as_ref().map(|n| n.id);
+        owner.app_mut().rt.workspaces = None;
+        let _ = owner.app_mut().rt.session.set_workspace_access(layer_ui::WorkspaceAccess::OwnerLost);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::new(MemoryFile {
+                uri: "memory:readonly.capybrushes".into(),
+                name: "readonly.capybrushes".into(),
+                bytes: Arc::from(pack_readonly),
+            })],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        settle(&mut owner, "drop while read-only surfaces notice", |o| {
+            o.runtime().session.state().notice.as_ref().map(|n| n.id) != prev_notice
+        });
+        assert!(owner.notice().unwrap().contains("ownership"));
+        assert!(!own_set_names(&owner).iter().any(|n| n == "Blocked Pack"));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brush_import_and_backup_land_on_active_session_when_drawing_changes() {
+        let blank_doc = || layer_core::Document::new(
+            layer_core::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let drop_brush = |owner: &mut Fixture, name: &str, bytes: Vec<u8>| {
+            owner.send(OwnerMsg::FileDrop {
+                files: vec![FileHandle::new(MemoryFile {
+                    uri: format!("memory:{name}"),
+                    name: name.into(),
+                    bytes: Arc::from(bytes),
+                })],
+                target: layer_ui::FileDropTarget::Canvas,
+                position_logical: [200.0, 200.0],
+            });
+        };
+
+        let (pack_a, tip_a) = sample_tip_pack("Replaced Start Pack", 131);
+        let (pack_b, tip_b) = sample_tip_pack("Second Tab Pack", 141);
+        let dir = std::env::temp_dir().join(format!("capy-brush-active-session-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = Fixture::web_with_services(roots.clone(), Arc::new(ctk_headless::HeadlessServices::default()), false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+
+        let backup_pack = owner.runtime().session.editing_state().tools
+            .capture_brush_pack(&BrushExportTarget::LibraryBackup, owner.runtime().session.localization())
+            .unwrap();
+        let mut backup_bytes = Vec::new();
+        write_capybrushes(&mut backup_bytes, &backup_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+
+        let start_doc = owner.runtime().session.engine().document().owner;
+        assert!(owner.runtime().drawing_tabs.startup_replaceable);
+        owner.hold_lane("capy-psd", true);
+        drop_brush(&mut owner, "replaced.capybrushes", pack_a);
+        turn_until(&mut owner, "first brush import enters capy-psd worker", |o| o.worker_lane_jobs("capy-psd") >= 1);
+        owner.app_mut().rt.adopt_project(blank_doc(), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_ne!(owner.runtime().session.engine().document().owner, start_doc);
+        assert_eq!(owner.runtime().drawing_tabs.tabs.order().len(), 1);
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "brushes land on active session when start drawing is replaced", |o| {
+            own_set_names(o).iter().any(|n| n == "Replaced Start Pack")
+        });
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_a).is_ok());
+
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+        turn_until(&mut owner, "drawing becomes modified", |o| o.runtime().session.state().document_file.modified);
+        let tab1_id = owner.runtime().drawing_tabs.selected();
+        let jobs_before_tab2 = owner.worker_lane_jobs("capy-psd");
+        owner.hold_lane("capy-psd", true);
+        drop_brush(&mut owner, "tab2.capybrushes", pack_b);
+        turn_until(&mut owner, "second brush import enters capy-psd worker", |o| o.worker_lane_jobs("capy-psd") > jobs_before_tab2);
+        owner.app_mut().rt.adopt_project(blank_doc(), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner.runtime().drawing_tabs.tabs.order().len(), 2);
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "brushes land on active second tab", |o| {
+            own_set_names(o).iter().any(|n| n == "Second Tab Pack")
+        });
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &tip_b).is_ok());
+        assert!(
+            owner.runtime().drawing_tabs.entries.get(&tab1_id)
+                .and_then(|e| e.parked.as_deref())
+                .is_some_and(|s| s.state().requests.is_empty()),
+            "parked requester tab must have its completed request retired",
+        );
+
+        let jobs_before_backup = owner.worker_lane_jobs("capy-psd");
+        owner.hold_lane("capy-psd", true);
+        drop_brush(&mut owner, "backup.capybrushes", backup_bytes);
+        turn_until(&mut owner, "backup import enters capy-psd worker", |o| o.worker_lane_jobs("capy-psd") > jobs_before_backup);
+        owner.app_mut().rt.adopt_project(blank_doc(), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner.runtime().drawing_tabs.tabs.order().len(), 3);
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "staged backup restore sheet opens on active tab", |o| {
+            matches!(
+                o.runtime().session.state().brush_settings.as_ref()
+                    .and_then(|v| v.library.as_deref())
+                    .and_then(|l| l.sheet.as_ref()),
+                Some(layer_ui::BrushLibrarySheetView::RestoreBackup { source_name, .. }) if source_name == "backup.capybrushes"
+            )
+        });
+
+        let prev_notice = owner.runtime().session.state().notice.as_ref().map(|n| n.id);
+        let jobs_before_err = owner.worker_lane_jobs("capy-psd");
+        owner.hold_lane("capy-psd", true);
+        drop_brush(&mut owner, "broken.capybrushes", b"PK\x03\x04bad".to_vec());
+        turn_until(&mut owner, "broken brush import enters capy-psd worker", |o| o.worker_lane_jobs("capy-psd") > jobs_before_err);
+        owner.app_mut().rt.adopt_project(blank_doc(), None, false, crate::owner::SwapPublish::ShowOpened).unwrap();
+        assert_eq!(owner.runtime().drawing_tabs.tabs.order().len(), 4);
+        owner.hold_lane("capy-psd", false);
+        settle(&mut owner, "broken brush import error settles on active tab", |o| {
+            o.runtime().session.state().notice.as_ref().map(|n| n.id) != prev_notice
+        });
+        assert!(owner.notice().unwrap_or_default().contains("broken.capybrushes"));
+
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

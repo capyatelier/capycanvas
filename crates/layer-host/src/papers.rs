@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 type BrushAssetKey = (Option<BrushAssetKind>, String);
 const BRUSH_ASSET_PREFIXES: [(Option<BrushAssetKind>, &str); 3] = [(Some(BrushAssetKind::Tip), "tip"), (Some(BrushAssetKind::Texture), "tex"), (None, "src")];
+pub const BRUSH_PICTURE_STEP_BYTES: usize = 1024 * 1024;
+pub const BRUSH_PICTURE_STEP_COUNT: usize = 128;
 
 fn brush_asset_name(kind: Option<BrushAssetKind>, separator: char, id: &str) -> String {
     let (_, prefix) = BRUSH_ASSET_PREFIXES.into_iter().find(|(known, _)| *known == kind).unwrap();
@@ -22,14 +24,15 @@ fn parse_brush_asset_name(name: &str, separator: char) -> Option<BrushAssetKey> 
     BRUSH_ASSET_PREFIXES.into_iter().find(|(_, known)| *known == prefix).map(|(kind, _)| (kind, id.to_owned()))
 }
 
-fn new_pictures<'a>(
-    existing: &HashSet<BrushAssetKey>, used_bytes: u64, pictures: &'a BTreeMap<String, Vec<u8>>,
-) -> Result<Vec<(&'a String, &'a Vec<u8>)>, PaperLibraryError> {
-    let pending: Vec<_> = pictures.iter().filter(|(name, _)| !existing.contains(&(None, (*name).clone()))).collect();
-    if pending.iter().any(|(name, png)| sha256_hex(png) != **name) { return Err(PaperLibraryError::Unsupported); }
-    let total_bytes = pending.iter().fold(used_bytes, |total, (_, png)| total.saturating_add(png.len() as u64));
-    if existing.len() + pending.len() > BRUSH_ASSET_ENTRIES || total_bytes > BRUSH_ASSET_BYTES { return Err(PaperLibraryError::Full); }
-    Ok(pending)
+fn check_new_picture(existing: &HashSet<BrushAssetKey>, added_bytes: &mut u64, name: &str, png: &[u8]) -> Result<bool, PaperLibraryError> {
+    if existing.contains(&(None, name.to_owned())) { return Ok(false); }
+    if sha256_hex(png) != name { return Err(PaperLibraryError::Unsupported); }
+    *added_bytes = added_bytes.saturating_add(png.len() as u64);
+    Ok(true)
+}
+fn check_brush_capacity(existing: &HashSet<BrushAssetKey>, used_bytes: u64, added_entries: usize, added_bytes: u64) -> Result<(), PaperLibraryError> {
+    BrushAssetCapacity { used_entries: existing.len(), max_entries: BRUSH_ASSET_ENTRIES, used_bytes, max_bytes: BRUSH_ASSET_BYTES }
+        .fits(added_entries, added_bytes).then_some(()).ok_or(PaperLibraryError::Full)
 }
 
 static LIBRARY: Mutex<()> = Mutex::new(());
@@ -88,13 +91,25 @@ pub fn brush_asset_capacity(directory: &Path) -> Result<BrushAssetCapacity, Stri
     brush_asset_inventory(directory).map(|(capacity, _)| capacity)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub fn admit_brush_assets(directory: &Path, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
+fn admit_brush_assets_checked(directory: &Path, pictures: &BTreeMap<String, Vec<u8>>, cancelled: impl Fn() -> bool) -> Result<bool, PaperLibraryError> {
+    if cancelled() { return Ok(false); }
     let (_g, _l) = (LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?, lock_brush_assets(directory).map_err(PaperLibraryError::Failed)?);
     let (existing, used_bytes) = scan_brush_assets(directory).map_err(PaperLibraryError::Failed)?;
-    for (name, png) in new_pictures(&existing, used_bytes, pictures)? {
+    let (mut staged, mut added_bytes) = (Vec::new(), 0u64);
+    for (name, png) in pictures {
+        if cancelled() { return Ok(false); }
+        if check_new_picture(&existing, &mut added_bytes, name, png)? { staged.push((name, png)); }
+    }
+    check_brush_capacity(&existing, used_bytes, staged.len(), added_bytes)?;
+    if cancelled() { return Ok(false); }
+    for (name, png) in staged {
         atomic_publish(&brush_asset_path(directory, None, name), |f| std::io::Write::write_all(f, png).map_err(|e| e.to_string()), || Ok(()))?;
     }
-    Ok(())
+    Ok(true)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn admit_brush_assets(directory: &Path, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
+    admit_brush_assets_checked(directory, pictures, || false).map(|_| ())
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sweep_brush_assets(directory: &Path, referenced: &BTreeSet<String>) -> Result<usize, String> {
@@ -338,8 +353,8 @@ impl PaperStore {
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         brush_asset_capacity(&self.directory)
     }
-    pub async fn admit_brush_assets(&self, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
-        admit_brush_assets(&self.directory, pictures)
+    pub async fn admit_brush_assets<F: std::future::Future<Output = ()>>(&self, pictures: BTreeMap<String, Vec<u8>>, cancelled: impl Fn() -> bool, _yield_turn: impl Fn() -> F) -> Result<bool, PaperLibraryError> {
+        admit_brush_assets_checked(&self.directory, &pictures, cancelled)
     }
     pub async fn sweep_brush_assets(&self, referenced: &BTreeSet<String>) -> Result<usize, String> {
         sweep_brush_assets(&self.directory, referenced)
@@ -376,8 +391,8 @@ impl PaperStore {
     pub async fn brush_asset_capacity(&self) -> Result<BrushAssetCapacity, String> {
         browser::brush_asset_capacity().await
     }
-    pub async fn admit_brush_assets(&self, pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
-        browser::admit_brush_assets(pictures).await
+    pub async fn admit_brush_assets<F: std::future::Future<Output = ()> + 'static>(&self, pictures: BTreeMap<String, Vec<u8>>, cancelled: impl Fn() -> bool + 'static, yield_turn: impl Fn() -> F + 'static) -> Result<bool, PaperLibraryError> {
+        browser::admit_brush_assets(pictures, cancelled, yield_turn).await
     }
     pub async fn sweep_brush_assets(&self, referenced: &BTreeSet<String>) -> Result<usize, String> {
         browser::sweep_brush_assets(referenced).await
@@ -793,17 +808,31 @@ mod browser {
         brush_asset_inventory().await.map(|(capacity, _)| capacity)
     }
 
-    pub(super) async fn admit_brush_assets(pictures: &BTreeMap<String, Vec<u8>>) -> Result<(), PaperLibraryError> {
-        let owned = pictures.clone();
-        with_paper_lock::<(), PaperLibraryError, _>(async move {
+    pub(super) async fn admit_brush_assets<F: std::future::Future<Output = ()> + 'static>(
+        pictures: BTreeMap<String, Vec<u8>>, cancelled: impl Fn() -> bool + 'static, yield_turn: impl Fn() -> F + 'static,
+    ) -> Result<bool, PaperLibraryError> {
+        with_paper_lock::<bool, PaperLibraryError, _>(async move {
+            if cancelled() { return Ok(false); }
             let db = open_for_write().await.map_err(PaperLibraryError::Failed)?;
             let res = async {
                 let (existing, used_bytes) = scan_brush_assets_in(&db).await.map_err(PaperLibraryError::Failed)?;
-                let pending = super::new_pictures(&existing, used_bytes, &owned)?;
-                if pending.is_empty() { return Ok(()); }
+                let (mut staged, mut added_bytes, mut step_bytes, mut step_count) = (Vec::new(), 0u64, 0usize, 0usize);
+                for (name, png) in pictures {
+                    if step_bytes >= super::BRUSH_PICTURE_STEP_BYTES || step_count >= super::BRUSH_PICTURE_STEP_COUNT { (step_bytes, step_count) = (0, 0); yield_turn().await; }
+                    if cancelled() { return Ok(false); }
+                    if super::check_new_picture(&existing, &mut added_bytes, &name, &png)? {
+                        step_bytes = step_bytes.saturating_add(png.len());
+                        step_count += 1;
+                        staged.push((brush_asset_name(None, ':', &name), js_sys::Uint8Array::from(png.as_slice())));
+                    }
+                }
+                super::check_brush_capacity(&existing, used_bytes, staged.len(), added_bytes)?;
+                if cancelled() { return Ok(false); }
+                if staged.is_empty() { return Ok(true); }
                 let (tx, store) = begin_tx(&db, BRUSH_ASSETS, "readwrite").map_err(PaperLibraryError::Failed)?;
-                for (name, png) in pending { store.put_with_key(&js_sys::Uint8Array::from(png.as_slice()), &brush_asset_name(None, ':', name).into()).map_err(|e| PaperLibraryError::Failed(describe(e)))?; }
-                settle(&tx, "complete", &["abort", "error"]).await.map_err(PaperLibraryError::Failed)
+                for (key, value) in &staged { store.put_with_key(value, &key.into()).map_err(|e| PaperLibraryError::Failed(describe(e)))?; }
+                settle(&tx, "complete", &["abort", "error"]).await.map_err(PaperLibraryError::Failed)?;
+                Ok(true)
             }.await;
             db.close();
             res
@@ -1366,6 +1395,38 @@ mod tests {
         let texture = load(&directory, &tip).unwrap();
         let open = layer_core::Image::with_id(paper_image_id(&tip).unwrap(), Arc::new(texture.clone()));
         assert!(canonical_source(&tip, texture, &[open]).is_ok(), "a texture that a drawing holds loads again");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn admit_brush_assets_honors_cancel_before_publish_only() {
+        use layer_core::tip_masks::encode_tip_png;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = std::env::temp_dir().join(format!("capy-brush-cancel-admit-{}", layer_core::PortableId::random()));
+        let png_a = encode_tip_png(16, 16, &[11; 256]).unwrap();
+        let png_b = encode_tip_png(16, 16, &[22; 256]).unwrap();
+        let (id_a, id_b) = (sha256_hex(&png_a), sha256_hex(&png_b));
+        let pictures = BTreeMap::from([(id_a.clone(), png_a), (id_b.clone(), png_b)]);
+
+        let checks = AtomicUsize::new(0);
+        let store = PaperStore::directory(directory.clone());
+        let admitted = pollster::block_on(store.admit_brush_assets(
+            pictures.clone(),
+            || checks.fetch_add(1, Ordering::Relaxed) >= 2,
+            || std::future::ready(()),
+        )).unwrap();
+        assert!(!admitted, "cancel between pictures while hashing must stop before publishing");
+        assert!(read_tip_png(&directory, &id_a).is_err());
+        assert!(read_tip_png(&directory, &id_b).is_err());
+
+        let admitted = pollster::block_on(store.admit_brush_assets(
+            pictures,
+            || false,
+            || std::future::ready(()),
+        )).unwrap();
+        assert!(admitted);
+        assert!(read_tip_png(&directory, &id_a).is_ok());
+        assert!(read_tip_png(&directory, &id_b).is_ok());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

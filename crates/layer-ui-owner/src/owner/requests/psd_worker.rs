@@ -22,7 +22,7 @@ use layer_core::{
     raster::TileBlob,
     tile_io,
 };
-use layer_host::brush_files::{BrushJobBudget, PrefixClass, classify_prefix, is_procreate_zip, sqlite_schema_prefix_len};
+use layer_host::brush_files::{BrushJobBudget, PrefixClass, ReadBrushes, classify_prefix, is_procreate_zip, read_brush_file, sqlite_schema_prefix_len};
 use layer_host::gallery::{GalleryDecodedThumb, premultiply_rgba};
 use layer_psd::{PsdError, PsdImportLimits, ReadAt, SavedComposite, Source};
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -1197,6 +1197,47 @@ pub(super) async fn decode_picture_open_response_async(
     Ok(Opened::Drawing(Box::new(OpenedDrawing::imported(imported, None, None))))
 }
 
+type BrushWorkerMeta = (layer_ui::brush_pack::BrushPack, Vec<layer_ui::brush_pack::BrushImportNote>, Vec<(String, layer_ui::brush_pack::BrushImportRefusal)>, Vec<String>);
+type BrushWorkerReply = (BrushJobBudget, Result<BrushWorkerMeta, layer_ui::brush_pack::BrushImportRefusal>);
+
+pub(in crate::owner) fn brush_read_file_worker_job(input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    let (name, ppi, mut budget): (String, Option<f64>, BrushJobBudget) = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+    let mut buffers = Vec::new();
+    let result = read_brush_file(&mut file, &name, ppi, &mut budget, &AtomicBool::new(false)).map(|read| {
+        let names = read.pictures.into_iter().map(|(k, v)| { buffers.push(WorkerBuffer::from_vec(v)); k }).collect();
+        (read.pack, read.notes, read.skipped, names)
+    });
+    let meta = serde_json::to_vec::<BrushWorkerReply>(&(budget, result)).map_err(|e| e.to_string())?;
+    Ok(WorkerFileOutput { meta, buffers })
+}
+
+pub(in crate::owner) async fn read_brush_file_in_worker(
+    lane: &WorkerLane, file: &FileHandle, source_name: &str, document_ppi: Option<f64>,
+    budget: &mut BrushJobBudget, cancelled: &AtomicBool, yielder: TurnYielder,
+) -> Outcome<Result<ReadBrushes, layer_ui::brush_pack::BrushImportRefusal>> {
+    let input = match serde_json::to_vec(&(source_name, document_ppi, &*budget)) { Ok(v) => v, Err(e) => return Outcome::Failed(e.to_string()) };
+    let output = match lane.call_file(brush_read_file_worker_job, input, worker_input_file(file)).await {
+        Outcome::Done(output) => output,
+        Outcome::Cancelled => return Outcome::Cancelled,
+        Outcome::Failed(error) => return Outcome::Failed(error),
+    };
+    if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
+    let (next_budget, result): BrushWorkerReply = match serde_json::from_slice(&output.meta) { Ok(v) => v, Err(e) => return Outcome::Failed(e.to_string()) };
+    *budget = next_budget;
+    let (pack, notes, skipped, names) = match result { Ok(meta) => meta, Err(refusal) => return Outcome::Done(Err(refusal)) };
+    if names.len() != output.buffers.len() { return Outcome::Failed("Mismatched brush worker picture count".into()); }
+    let (mut pictures, mut copied, mut count) = (BTreeMap::new(), 0usize, 0usize);
+    for (name, buffer) in names.into_iter().zip(output.buffers) {
+        if copied >= layer_host::papers::BRUSH_PICTURE_STEP_BYTES || count >= layer_host::papers::BRUSH_PICTURE_STEP_COUNT { (copied, count) = (0, 0); yielder.yield_turn().await; }
+        if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
+        let bytes = match buffer.into_vec() { Ok(bytes) => bytes, Err(error) => return Outcome::Failed(error) };
+        copied = copied.saturating_add(bytes.len());
+        count += 1;
+        pictures.insert(name, bytes);
+    }
+    Outcome::Done(Ok(ReadBrushes { pack, pictures, notes, skipped }))
+}
+
 pub(in crate::owner) fn encode_drawing_open_request() -> Vec<u8> {
     let limit = layer_ui::ImportSource::Master.input_bytes_limit(ProjectLimits::default(), layer_ui::photo_decode_limits());
     encode_capy_stage_request(limit, None)
@@ -1299,7 +1340,7 @@ pub(in crate::owner) async fn decode_capy_stage_response_async(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::owner::requests::clipboard::{ImageSource, Imported, read_images_async};
     use ctk_runtime::platform::{
@@ -1535,36 +1576,44 @@ mod tests {
         assert_eq!(cancel_reads.load(Ordering::Relaxed), 0);
     }
 
+    pub(in super::super) struct DroppedFile {
+        name: String,
+        bytes: Vec<u8>,
+        caller: std::thread::ThreadId,
+        whole_reads_on_caller: Arc<AtomicUsize>,
+    }
+    impl DroppedFile {
+        pub(in super::super) fn new(name: impl Into<String>, bytes: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            (Self { name: name.into(), bytes, caller: std::thread::current().id(), whole_reads_on_caller: Arc::clone(&reads) }, reads)
+        }
+    }
+    impl PlatformFile for DroppedFile {
+        fn name(&self) -> &str { &self.name }
+        fn uri(&self) -> &str { &self.name }
+        fn local_path(&self) -> Option<&std::path::Path> { None }
+        fn byte_len(&self) -> Option<u64> { Some(self.bytes.len() as u64) }
+        fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+            if std::thread::current().id() == self.caller {
+                self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Box::new(Cursor::new(self.bytes.clone())))
+        }
+        fn read_prefix(&self, max_bytes: usize, done: ctk_runtime::services::Completion<Vec<u8>>) {
+            done(Ok(self.bytes[..max_bytes.min(self.bytes.len())].to_vec()));
+        }
+        fn ensure_readable(&self, done: ctk_runtime::services::Completion<()>) {
+            self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
+            done(Ok(()));
+        }
+        fn write(&self) -> io::Result<Box<dyn io::Write + Send>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
+        }
+    }
+
     #[test]
     fn a_renamed_brush_zip_is_recognised_off_the_calling_lane_and_its_drop_is_abandoned_when_an_open_cancel_stops_the_check() {
         use layer_core::package::archive::{InputMember, crc32, write_archive};
-        struct DroppedFile {
-            bytes: Vec<u8>,
-            caller: std::thread::ThreadId,
-            whole_reads_on_caller: Arc<AtomicUsize>,
-        }
-        impl PlatformFile for DroppedFile {
-            fn name(&self) -> &str { "stamp.bin" }
-            fn uri(&self) -> &str { "web-file:1/stamp.bin" }
-            fn local_path(&self) -> Option<&std::path::Path> { None }
-            fn byte_len(&self) -> Option<u64> { Some(self.bytes.len() as u64) }
-            fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
-                if std::thread::current().id() == self.caller {
-                    self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(Box::new(Cursor::new(self.bytes.clone())))
-            }
-            fn read_prefix(&self, max_bytes: usize, done: ctk_runtime::services::Completion<Vec<u8>>) {
-                done(Ok(self.bytes[..max_bytes.min(self.bytes.len())].to_vec()));
-            }
-            fn ensure_readable(&self, done: ctk_runtime::services::Completion<()>) {
-                self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
-                done(Ok(()));
-            }
-            fn write(&self) -> io::Result<Box<dyn io::Write + Send>> {
-                Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
-            }
-        }
         let (thumbnail, archive) = (vec![0u8; 9000], b"bplist00".to_vec());
         let (mut thumbnail_reader, mut archive_reader) = (thumbnail.as_slice(), archive.as_slice());
         let mut members = [
@@ -1573,8 +1622,8 @@ mod tests {
         ];
         let mut bytes = Vec::new();
         write_archive(&mut bytes, &mut members, 1 << 20).unwrap();
-        let whole_reads_on_caller = Arc::new(AtomicUsize::new(0));
-        let file = FileHandle::new(DroppedFile { bytes, caller: std::thread::current().id(), whole_reads_on_caller: Arc::clone(&whole_reads_on_caller) });
+        let (dropped, whole_reads_on_caller) = DroppedFile::new("stamp.bin", bytes);
+        let file = FileHandle::new(dropped);
         let lane = ThreadLoopHost::default().worker_lane("test-brush-zip-probe").unwrap();
         let (class, _) = pollster::block_on(classify_file(&file, Some(&lane))).unwrap();
         assert_eq!(class, PrefixClass::BrushArchive);
@@ -2224,5 +2273,251 @@ mod tests {
             assert_eq!(prepared.len(), 1);
             assert_eq!(prepared[0].1.extent, [8, 6]);
         }
+    }
+
+    #[test]
+    fn brush_worker_job_matches_read_brush_file_across_all_formats_budgets_refusals_and_skips() {
+        use layer_core::package::archive::{InputMember, crc32, write_archive};
+        use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
+        use layer_host::brush_files::{export_abr, write_capybrushes};
+        use layer_psd::plist::{Value as PVal, writer::ArchiveBuilder};
+        use layer_psd::sqlite::{Value as SqlVal, test_database};
+        use layer_ui::brush_pack::{
+            BrushArchiveKind, BrushArchiveManifest, BrushImportRefusal, PackBrush, PortableBrushRef,
+        };
+
+        let tip_pixels: Vec<u8> = (0..16 * 16).map(|i| ((i * 13 + 29) % 256) as u8).collect();
+        let tip_png = encode_tip_png(16, 16, &tip_pixels).unwrap();
+        let grain_pixels: Vec<u8> = (0..8 * 8).map(|i| ((i * 17 + 41) % 256) as u8).collect();
+        let grain_png = encode_tip_png(8, 8, &grain_pixels).unwrap();
+
+        let make_pack_bytes = |name: &str| {
+            let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+            manifest.name = Some(name.into());
+            manifest.brushes.push(PackBrush {
+                uid: PortableId::random(),
+                base: PortableBrushRef::Builtin(layer_core::DefaultBrushPreset::Paintbrush),
+                name: format!("{name} Tip"),
+                set: None,
+                settings: Default::default(),
+                colors: Default::default(),
+                curves: Default::default(),
+                tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&tip_identity(16, 16, &tip_pixels)) }),
+                second_tip: None,
+                texture: None,
+                brush_type: None,
+                options: None,
+                meta: None,
+            });
+            let pack = manifest.into_pack().unwrap();
+            let mut bytes = Vec::new();
+            write_capybrushes(&mut bytes, &pack, |_, _| Ok(tip_png.clone())).unwrap();
+            (bytes, pack)
+        };
+        let (capy_bytes, capy_pack) = make_pack_bytes("Roundtrip");
+
+        let abr_bytes = export_abr(&capy_pack, |_, _| Ok(tip_png.clone())).unwrap();
+
+        let make_sut_db = |group: bool| {
+            let u_root = vec![1, 1, 1, 1];
+            let u_folder = vec![2, 2, 2, 2];
+            let u_b1 = vec![3, 3, 3, 3];
+            let u_fill = vec![4, 4, 4, 4];
+            let nodes = if group {
+                vec![
+                    vec![SqlVal::Blob(u_root.clone()), SqlVal::Text("Root".into()), SqlVal::Int(0), SqlVal::Blob(u_folder.clone()), SqlVal::Blob(vec![0])],
+                    vec![SqlVal::Blob(u_folder), SqlVal::Text("Inks".into()), SqlVal::Int(0), SqlVal::Blob(u_b1.clone()), SqlVal::Blob(vec![0])],
+                    vec![SqlVal::Blob(u_b1), SqlVal::Text("Pen".into()), SqlVal::Int(10), SqlVal::Blob(vec![0]), SqlVal::Blob(u_fill.clone())],
+                    vec![SqlVal::Blob(u_fill), SqlVal::Text("Bucket".into()), SqlVal::Int(12), SqlVal::Blob(vec![0]), SqlVal::Blob(vec![0])],
+                ]
+            } else {
+                vec![
+                    vec![SqlVal::Blob(u_root.clone()), SqlVal::Text("Root".into()), SqlVal::Int(0), SqlVal::Blob(u_b1.clone()), SqlVal::Blob(vec![0])],
+                    vec![SqlVal::Blob(u_b1), SqlVal::Text("Single".into()), SqlVal::Int(10), SqlVal::Blob(vec![0]), SqlVal::Blob(vec![0])],
+                ]
+            };
+            let variants = if group {
+                vec![
+                    vec![SqlVal::Int(10), SqlVal::Real(12.0), SqlVal::Int(0), SqlVal::Real(80.0), SqlVal::Real(15.0)],
+                    vec![SqlVal::Int(12), SqlVal::Null, SqlVal::Null, SqlVal::Null, SqlVal::Null],
+                ]
+            } else {
+                vec![vec![SqlVal::Int(10), SqlVal::Real(12.0), SqlVal::Int(0), SqlVal::Real(80.0), SqlVal::Real(15.0)]]
+            };
+            test_database(&[
+                ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![SqlVal::Blob(u_root)]]),
+                ("Node", "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)", nodes),
+                ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushHardness REAL, BrushInterval REAL)", variants),
+            ])
+        };
+        let sut_bytes = make_sut_db(false);
+        let sutg_bytes = make_sut_db(true);
+
+        let build_zip = |entries: &[(&str, &[u8])]| {
+            let mut cursors: Vec<Cursor<&[u8]>> = entries.iter().map(|(_, data)| Cursor::new(*data)).collect();
+            let mut members: Vec<_> = entries
+                .iter()
+                .zip(cursors.iter_mut())
+                .map(|((name, data), cursor)| InputMember {
+                    name,
+                    length: data.len() as u64,
+                    crc32: crc32(data),
+                    input: cursor,
+                })
+                .collect();
+            let mut out = Vec::new();
+            write_archive(&mut out, &mut members, 4 << 20).unwrap();
+            out
+        };
+        let mut ab = ArchiveBuilder::new();
+        let pname = ab.string("Pro Tip");
+        let root = ab.object(&["SilicaBrush", "NSObject"], vec![("name", pname), ("paintSize", PVal::Real(0.3))]);
+        let pro_archive = ab.finish_version(root, 100_000);
+        let brush_bytes = build_zip(&[
+            ("Brush.archive", &pro_archive),
+            ("Shape.png", &tip_png),
+            ("Grain.png", &grain_png),
+        ]);
+        let brushset_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>name</key><string>Pro Set</string><key>brushes</key><array><string>b1</string></array></dict></plist>"#;
+        let brushset_bytes = build_zip(&[
+            ("brushset.plist", brushset_plist),
+            ("b1/Brush.archive", &pro_archive),
+            ("b1/Shape.png", &tip_png),
+        ]);
+
+        let written_capy = read_brush_file(
+            &mut Cursor::new(capy_bytes.as_slice()),
+            "pack.capybrushes",
+            None,
+            &mut BrushJobBudget::for_process(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let good_id = written_capy.pack.brushes[0].recipe.id().unwrap();
+        let bad_id = PortableId::random();
+        let good_recipe = written_capy.pack.brushes[0].recipe.text().as_bytes().to_vec();
+        let tip_sha = layer_ui::paper_library::sha256_hex(&tip_png);
+        let tip_path = format!("images/{tip_sha}.png");
+        let skip_manifest = serde_json::json!({
+            "format": "capy.brushes",
+            "version": 5,
+            "kind": "pack",
+            "name": "With Skip",
+            "sets": [{
+                "id": PortableId::random(),
+                "name": "With Skip",
+                "tool": "brush",
+                "brushes": [good_id, bad_id]
+            }]
+        });
+        let skip_manifest_bytes = serde_json::to_vec(&skip_manifest).unwrap();
+        let good_path = format!("brushes/{good_id}.json");
+        let bad_path = format!("brushes/{bad_id}.json");
+        let skipped_pack_bytes = build_zip(&[
+            ("mimetype", layer_core::package::archive::BRUSHES_MIMETYPE),
+            ("manifest.json", &skip_manifest_bytes),
+            (&tip_path, &tip_png),
+            (&good_path, &good_recipe),
+            (&bad_path, br#"{"name":"Broken Brush","bad":true}"#),
+        ]);
+
+        let lane = ThreadLoopHost::default().worker_lane("test-brush-worker").unwrap();
+        let cases: &[(&str, Vec<u8>, Option<f64>)] = &[
+            ("pack.capybrushes", capy_bytes.clone(), None),
+            ("set.abr", abr_bytes, None),
+            ("single.sut", sut_bytes, Some(300.0)),
+            ("group.sutg", sutg_bytes, Some(300.0)),
+            ("one.brush", brush_bytes, None),
+            ("set.brushset", brushset_bytes, None),
+            ("skipped.capybrushes", skipped_pack_bytes, None),
+            ("damaged.capybrushes", b"PK\x03\x04broken".to_vec(), None),
+        ];
+
+        let normalize_random_ids = |res: &Result<ReadBrushes, BrushImportRefusal>| {
+            let mut res = res.clone();
+            if let Ok(read) = &mut res {
+                let zero = PortableId::from_bytes([0; 16]);
+                for set in &mut read.pack.sets {
+                    set.id = zero;
+                }
+                for brush in &mut read.pack.brushes {
+                    brush.recipe = brush.recipe.with_id(zero).unwrap_or_else(|| brush.recipe.clone());
+                }
+            }
+            res
+        };
+
+        for (name, bytes, ppi) in cases {
+            let mut direct_budget = BrushJobBudget::for_process();
+            let direct = read_brush_file(
+                &mut Cursor::new(bytes.as_slice()),
+                name,
+                *ppi,
+                &mut direct_budget,
+                &AtomicBool::new(false),
+            );
+            let mut worker_budget = BrushJobBudget::for_process();
+            let (file, _) = BytesFile::new(*name, bytes.clone());
+            let Outcome::Done(via_worker) = pollster::block_on(read_brush_file_in_worker(
+                &lane,
+                &FileHandle::new(file),
+                name,
+                *ppi,
+                &mut worker_budget,
+                &AtomicBool::new(false),
+                TurnYielder::immediate(),
+            )) else {
+                panic!("{name}: expected worker Outcome::Done");
+            };
+            if name.ends_with(".capybrushes") {
+                assert_eq!(via_worker, direct, "{name}: decoded result must equal read_brush_file");
+            } else {
+                assert_eq!(
+                    normalize_random_ids(&via_worker),
+                    normalize_random_ids(&direct),
+                    "{name}: decoded result must equal read_brush_file",
+                );
+            }
+            assert_eq!(worker_budget, direct_budget, "{name}: post-read budget must equal read_brush_file");
+            if *name == "damaged.capybrushes" {
+                assert_eq!(via_worker, Err(BrushImportRefusal::Unreadable));
+            } else {
+                let read = via_worker.as_ref().unwrap_or_else(|e| panic!("{name}: expected Ok, got {e:?}"));
+                assert!(!read.pack.brushes.is_empty(), "{name}: expected imported brushes");
+                if *name == "skipped.capybrushes" {
+                    assert_eq!(read.pack.brushes.len(), 1);
+                    assert_eq!(read.skipped.len(), 1);
+                    assert_eq!(read.skipped[0].0, "Broken Brush");
+                }
+            }
+        }
+
+        let (pack_a, _) = make_pack_bytes("First");
+        let (pack_b, _) = make_pack_bytes("Second");
+        let stage_pair = |budget: &mut BrushJobBudget, worker: Option<&WorkerLane>| {
+            let (fa, _) = BytesFile::new("a.capybrushes", pack_a.clone());
+            let (fb, _) = BytesFile::new("b.capybrushes", pack_b.clone());
+            let Outcome::Done(res) = pollster::block_on(crate::owner::requests::stage_brush_handles(
+                vec![FileHandle::new(fa), FileHandle::new(fb)], None, budget, &AtomicBool::new(false), worker, TurnYielder::immediate(),
+            )) else { panic!("two-file import failed"); };
+            res
+        };
+        let (mut direct_pair_budget, mut worker_pair_budget) = (BrushJobBudget::for_process(), BrushJobBudget::for_process());
+        let direct_pair = stage_pair(&mut direct_pair_budget, None);
+        let worker_pair = stage_pair(&mut worker_pair_budget, Some(&lane));
+        assert_eq!(worker_pair, direct_pair);
+        assert_eq!(worker_pair_budget, direct_pair_budget);
+        assert_eq!(worker_pair_budget.used_files, 2);
+
+        let tight_limit = direct_pair_budget.used_bytes.saturating_sub(1);
+        let mut tight_direct = BrushJobBudget::for_process().with_max_bytes(tight_limit);
+        let mut tight_worker = BrushJobBudget::for_process().with_max_bytes(tight_limit);
+        let tight_direct_res = stage_pair(&mut tight_direct, None);
+        let tight_worker_res = stage_pair(&mut tight_worker, Some(&lane));
+        assert_eq!(tight_worker_res, tight_direct_res);
+        assert_eq!(tight_worker, tight_direct);
+        assert!(tight_worker_res[0].1.is_ok());
+        assert_eq!(tight_worker_res[1].1, Err(BrushImportRefusal::MemoryBudget));
     }
 }
