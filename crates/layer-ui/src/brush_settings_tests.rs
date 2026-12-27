@@ -1592,6 +1592,7 @@ fn liquify_hides_stamp_controls_and_type_switch_drops_them() {
     assert!(eraser.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).is_none());
 
     let mut spray = open_brush_settings(DefaultBrushPreset::Spray);
+    spray.dispatch(UiAction::SetToolSetting { id: "rotation_jitter".into(), value: 0.5 }).unwrap();
     spray.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::DryMedia } }).unwrap();
     let rebased = spray.engine.configured_brush();
     assert_eq!(rebased.shape.count, 1);
