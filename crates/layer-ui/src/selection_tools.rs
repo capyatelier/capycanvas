@@ -571,7 +571,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if corners == 0 { return Ok(false); }
         match command {
             CommandId::CompleteSelection if corners < 3 => (),
-            command if self.has_deferred_edits() => { let _ = self.dispatch(UiAction::Invoke { command })?; }
+            command if self.has_deferred_edits() => {
+                let change = self.dispatch(UiAction::Invoke { command })?;
+                self.defer_publication(change);
+            }
             CommandId::CompleteSelection => self.finish_polygon_selection()?,
             _ => self.remove_polygon_point(),
         }
