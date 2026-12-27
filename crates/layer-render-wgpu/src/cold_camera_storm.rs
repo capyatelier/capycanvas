@@ -657,14 +657,14 @@ fn host_journey(context:&str,document:Document,renderer:WgpuRasterizer,view:View
             if let Some(layer)=layer {live.set_active_layer(layer).unwrap();}
             pending=stroke.into_iter();first=true;continue;
         }
-        let timeout=match demand {
-            layer_render::FrameDemand::WaitUntil(deadline)=>deadline.saturating_duration_since(web_time::Instant::now()),
-            _ if reads.gated() || pending.len()!=0=>Duration::from_millis(1),
-            _=>Duration::from_secs(10),
+        let (timeout,must_wake)=match demand {
+            layer_render::FrameDemand::WaitUntil(deadline)=>(deadline.saturating_duration_since(web_time::Instant::now()),false),
+            _ if reads.gated() || pending.len()!=0=>(Duration::from_millis(1),false),
+            _=>(Duration::from_secs(10),true),
         };
         match wakes.recv_timeout(timeout) {
             Ok(())=>while wakes.try_recv().is_ok() {},
-            Err(_) if reads.gated() || pending.len()!=0 || matches!(demand,layer_render::FrameDemand::WaitUntil(_))=>{},
+            Err(_) if !must_wake || reads.gated()=>{},
             Err(_)=>panic!("{context}: the renderer waits unsettled and nothing wakes it: {}, settled {}",state(&live,step,frames),live.backend().settled()),
         }
     }
