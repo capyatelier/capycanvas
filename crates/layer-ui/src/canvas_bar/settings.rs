@@ -235,6 +235,7 @@ pub struct SettingsBarFit {
     pub completion: Vec<FittedBarRect>,
 }
 
+pub const BRUSH_GUIDES_SETTING_ID: &str = "brush-guides";
 const MAX_ORDINARY_SLIDERS: usize = 3;
 pub(crate) const TWO_ROW_OUTER_PADDING: f32 = 4.;
 pub(crate) const TWO_ROW_GAP: f32 = 2.;
@@ -335,38 +336,44 @@ pub fn fit_settings_bar_in(
         shed(slots, remaining, &|s| if s.compact { 56.0_f32.min(s.width) } else { s.min });
         total_w_for(slots, compact) <= inner_limit + 0.5
     };
-    if !shrink(&mut slots, scope_compact) {
+    let fit_now = |slots: &mut [Slot<'_>], scope_compact: &mut bool| {
+        for s in slots.iter_mut() { s.compact = false; }
+        *scope_compact = false;
+        if shrink(slots, *scope_compact) { return true; }
         let collapsed = slots.iter_mut().fold(false, |any, s| if s.compact_w.is_some() && !s.compact { s.compact = true; true } else { any });
-        if !collapsed || !shrink(&mut slots, scope_compact) {
-            if scope_natural.is_some_and(|w| w > bottom_height) {
-                scope_compact = true;
-            }
-            if !shrink(&mut slots, scope_compact) {
-                let reserved = reserved_for(scope_compact);
-                while !slots.is_empty() && !shrink(&mut slots, scope_compact) {
-                    if slots.len() == 1
-                        && (slots[0].compact
-                            || !matches!(
-                                slots[0].face,
-                                CanvasBarFace::Action
-                                    | CanvasBarFace::Toggle
-                                    | CanvasBarFace::ChoiceIcon
-                                    | CanvasBarFace::ColorSwatch
-                                    | CanvasBarFace::Count
-                                    | CanvasBarFace::ChoiceMode
-                                    | CanvasBarFace::ColorDots
-                            ))
-                    {
-                        let room = (inner_limit - if reserved > 0. { reserved + gap } else { 0. }).floor();
-                        if room >= 48. {
-                            slots[0].width = room;
-                            break;
-                        }
-                    }
-                    slots.pop();
-                }
+        if collapsed && shrink(slots, *scope_compact) { return true; }
+        if scope_natural.is_some_and(|w| w > bottom_height) {
+            *scope_compact = true;
+            if shrink(slots, *scope_compact) { return true; }
+        }
+        false
+    };
+    while !slots.is_empty() && !fit_now(&mut slots, &mut scope_compact) {
+        let reserved = reserved_for(scope_compact);
+        if slots.len() == 1
+            && (slots[0].compact
+                || !matches!(
+                    slots[0].face,
+                    CanvasBarFace::Action
+                        | CanvasBarFace::Toggle
+                        | CanvasBarFace::ChoiceIcon
+                        | CanvasBarFace::ColorSwatch
+                        | CanvasBarFace::Count
+                        | CanvasBarFace::ChoiceMode
+                        | CanvasBarFace::ColorDots
+                ))
+        {
+            let room = (inner_limit - if reserved > 0. { reserved + gap } else { 0. }).floor();
+            if room >= 48. {
+                slots[0].width = room;
+                break;
             }
         }
+        let drop_idx = slots
+            .iter()
+            .rposition(|s| s.id != BRUSH_GUIDES_SETTING_ID)
+            .unwrap_or(slots.len() - 1);
+        slots.remove(drop_idx);
     }
 
     let bottom_w = total_w_for(&slots, scope_compact);
@@ -1360,6 +1367,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
+    pub(super) fn brush_guides_bar_item(&self) -> CanvasBarItem {
+        let state = self.published_command(CommandId::SnapRulers).into_owned();
+        CanvasBarItem {
+            icon: state.icon.or(Some("ruler-snap")),
+            icon_only: true,
+            menu: Some(CanvasBarMenu::Guides),
+            ..CanvasBarItem::plain(
+                ToolOption::Action { checkable: true, state, menu: None },
+                self.localization().text(MessageId::TOOL_RULER_GUIDES),
+            )
+        }
+        .with_setting(BRUSH_GUIDES_SETTING_ID, CanvasBarFace::Toggle, CanvasBarRow::Bottom)
+    }
+
     pub(super) fn brush_settings_bar(&self) -> Option<SettingsBarSource> {
         if self.state.layer_tools.tool != LayerCanvasTool::Paint
             || self.state.settings_bar_key().is_some()
@@ -1394,20 +1415,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !entries.iter().any(|e| e.item.is_some()) {
             return None;
         }
-        let items: Vec<CanvasBarItem> = if saved.is_some() {
+        let mut items: Vec<CanvasBarItem> = if saved.is_some() {
             entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect()
         } else {
             ring_ids.iter()
                 .filter_map(|&id| entries.iter().find(|e| e.id == id && e.visible).and_then(|e| e.item.clone()))
                 .collect()
         };
+        if self.brush_guides_active() {
+            items.push(self.brush_guides_bar_item());
+        }
         let resettable = own.is_some() || self.command_flags(CommandId::ResetBrush).0;
         Some(SettingsBarSource { key: Some(key), label, items, entries, completion: Vec::new(), resettable })
     }
 
     fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>, Vec<&'static str>) {
         let ring_ids: Vec<&'static str> = self.brush_ring_settings().iter().map(|s| s.id).collect();
-        let panel_ids = panel_row_setting_ids(&self.state.tool_settings_panel());
+        let panel_ids: Vec<&'static str> = panel_row_setting_ids(&self.state.tool_settings_panel())
+            .into_iter()
+            .filter(|&id| id != "snap_rulers")
+            .collect();
         let mut options = self.state.tool_setting_options();
         let (brush, brush_defaults) = (self.engine.configured_brush(), self.paint_setting_defaults());
         for setting in self.bound_brush_settings() {

@@ -256,15 +256,22 @@ impl<B: CanvasRenderer> UiSession<B> {
         };
         l.text(ids[pos])
     }
-    pub(super) fn perspective_directions(&self) -> Option<ToolOption> {
-        let guide = self.selected_ruler()?.geometry.perspective()?;
+    pub(super) fn perspective_direction_items(&self, guide: Perspective) -> Vec<ToolSetItem> {
         let slots = guide.display_slots().into_iter().chain((3..layer_core::MAX_PERSPECTIVE_SLOTS).filter(|&s| guide.extra[s - 3].is_some()));
-        let items = slots.map(|slot| ToolSetItem {
+        slots.map(|slot| ToolSetItem {
             enabled: true, disabled_reason: None, tooltip: None, label: self.perspective_direction_label(guide, slot), icon: "",
             selected: !guide.off.contains(slot), action: UiAction::Ruler { action: RulerAction::PerspectiveDirection { slot: slot as u8 } },
             tap_action: None, preview: None, changed: false,
-        }).collect();
-        Some(ToolOption::Checklist { id: "perspective-directions", label: self.localization().text(MessageId::TOOL_PERSPECTIVE_DIRECTIONS), before: None, items })
+        }).collect()
+    }
+    pub(super) fn perspective_directions(&self) -> Option<ToolOption> {
+        let guide = self.selected_ruler()?.geometry.perspective()?;
+        Some(ToolOption::Checklist {
+            id: "perspective-directions",
+            label: self.localization().text(MessageId::TOOL_PERSPECTIVE_DIRECTIONS),
+            before: None,
+            items: self.perspective_direction_items(guide),
+        })
     }
     pub(super) fn perspective_edge_sets(&self) -> Option<ToolOption> {
         let guide = self.selected_ruler()?.geometry.perspective()?;

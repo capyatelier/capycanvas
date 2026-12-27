@@ -2,7 +2,7 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
+pub use settings::{BRUSH_GUIDES_SETTING_ID, CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
 use super::*;
@@ -90,6 +90,7 @@ pub enum CanvasBarMenu {
     EditShape,
     Symmetry,
     Perspective,
+    Guides,
 }
 impl CanvasBarMenu {
     pub fn id(self) -> &'static str {
@@ -102,6 +103,7 @@ impl CanvasBarMenu {
             Self::EditShape => "edit_shape",
             Self::Symmetry => "symmetry",
             Self::Perspective => "perspective",
+            Self::Guides => "guides",
         }
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
@@ -114,6 +116,7 @@ impl CanvasBarMenu {
             Self::EditShape => MessageId::TOOLBAR_EDIT_SHAPE,
             Self::Symmetry => MessageId::TOOL_RULERS_SYMMETRY,
             Self::Perspective => MessageId::TOOL_RULERS_PERSPECTIVE,
+            Self::Guides => MessageId::TOOL_RULER_GUIDES,
         })
     }
     pub fn icon(self) -> Option<&'static str> {
@@ -123,6 +126,7 @@ impl CanvasBarMenu {
             Self::Mask => Some("mask"),
             Self::Refine => Some("feather"),
             Self::WarpGrid => Some("warp"),
+            Self::Guides => Some("ruler-snap"),
             Self::EditShape | Self::Symmetry | Self::Perspective => None,
         }
     }
@@ -132,6 +136,7 @@ impl CanvasBarMenu {
             Self::Copy => Some(CommandId::CopySelectionToLayer),
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
+            Self::Guides => Some(CommandId::SnapRulers),
             Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective => None,
         }
     }
@@ -139,7 +144,7 @@ impl CanvasBarMenu {
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective | Self::Guides => &[],
         }
     }
 }
@@ -637,7 +642,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
     let mut hash = DefaultHasher::new();
     for item in items {
         let label = (!item.is_caption()).then_some(&item.label);
-        (&item.setting, label, item.icon.is_some(), item.icon_only, item.separated, item.accent).hash(&mut hash);
+        (&item.setting, label, item.menu, item.icon.is_some(), item.icon_only, item.separated, item.accent).hash(&mut hash);
         match &item.option {
             ToolOption::Numeric(f) => {
                 (f.id, &f.label, f.numeric.min.to_bits(), f.numeric.max.to_bits(), f.numeric.digits, f.numeric.scale.to_bits(), &f.numeric.unit, &f.numeric.endpoint_labels).hash(&mut hash);
@@ -656,7 +661,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
             }
             ToolOption::Checklist { id, label, .. } => (id, label).hash(&mut hash),
             ToolOption::Button { id, item, .. } => (id, &item.label, item.icon).hash(&mut hash),
-            ToolOption::Action { state, checkable } => (state.id, &state.label, state.icon, checkable).hash(&mut hash),
+            ToolOption::Action { state, checkable, menu } => (state.id, &state.label, state.icon, checkable, menu.is_some()).hash(&mut hash),
             ToolOption::Gradient(control) => (&control.key, &control.label).hash(&mut hash),
             ToolOption::Property { control, .. } => {
                 (&control.key, &control.label, control.paper.is_some()).hash(&mut hash);
@@ -1523,7 +1528,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             let label = self.state.settings_bar_title(key);
-            let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+            let mut items: Vec<_> = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+            if key == "vector_eraser" && self.has_brush_guides() {
+                items.push(self.brush_guides_bar_item());
+            }
             return Some(settings::SettingsBarSource {
                 key: Some(key.into()),
                 label,
@@ -1660,6 +1668,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && bar.completion == source.completion
                 && bar.resettable == source.resettable
         }) {
+            if source.items.iter().any(|item| item.menu == Some(CanvasBarMenu::Guides)) {
+                self.sync_bar_offers(CanvasBarSlot::Settings);
+            }
             return retired;
         }
         self.state.settings_bar = Some(CanvasBarView {
@@ -1789,7 +1800,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             icon: matches!(item, PlanItem::Button(_, MessageId::TOOLBAR_CANCEL)).then_some("close"),
             icon_only: label.is_empty(),
             ..CanvasBarItem::plain(
-                ToolOption::Action { checkable: state.checkable && matches!(item, PlanItem::Command(_)), state },
+                ToolOption::Action { checkable: state.checkable && matches!(item, PlanItem::Command(_)), state, menu: None },
                 label,
             )
         }
@@ -1915,6 +1926,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
             CanvasBarMenu::Symmetry => self.symmetry_menu(),
             CanvasBarMenu::Perspective => self.perspective_menu(),
+            CanvasBarMenu::Guides => self.brush_guides_menu_sections(),
             CanvasBarMenu::EditShape => self.active_recent_snap().map(|snap| {
                 vec![snap.set.candidates.iter().enumerate().map(|(index, candidate)| ContextMenuItem {
                     selected: Some(index == snap.set.chosen),
@@ -2392,7 +2404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 menu.label(self.localization()).as_ref(),
                 wrap_sections(self.canvas_bar_menu_sections(menu), &wrap),
             )],
-            (ToolOption::Action { state, checkable }, None) => {
+            (ToolOption::Action { state, checkable, .. }, None) => {
                 let action = state.enabled.then(|| wrap(UiAction::Invoke { command: state.id })).flatten();
                 vec![ContextMenuItem {
                     selected: checkable.then_some(state.selected),

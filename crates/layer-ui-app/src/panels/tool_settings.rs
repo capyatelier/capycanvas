@@ -11,7 +11,8 @@ use layer_ui::{
 };
 use layer_ui_kit::components::controls::{
     GradientBarGeometry, TextRole, ToolChoiceItem, ToolChoices, ToolControlStyle, ToolField,
-    ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_panel_menu, reset_dot_reserve,
+    ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_canvas_bar_split_button,
+    paint_panel_menu, paint_split_toggle_row, reset_dot_reserve,
 };
 use layer_ui_kit::components::form::{
     OrderedListDrag, OrderedListGeometry, OrderedListStep, paint_eye_toggle,
@@ -145,7 +146,7 @@ fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option
         (_, ToolOption::Button { item, .. }) => {
             Some((ToolChoiceItem::Choice(item), item.disabled_reason.as_deref(), false))
         }
-        (_, ToolOption::Action { state, checkable }) => {
+        (_, ToolOption::Action { state, checkable, .. }) => {
             Some((ToolChoiceItem::Command(state), state.disabled_reason.as_deref(), *checkable))
         }
         _ => None,
@@ -734,10 +735,17 @@ impl ToolSettingsPanel {
                 accent: item.accent,
                 ..CanvasBarButtonDraw::bar(
                     if item.label.is_empty() { choice.label() } else { item.label.as_ref() },
-                    icon, (item.icon_only && icon.is_some()) || tile_toggle, hash_key((ctx.panel_mount, key)),
+                    icon, (item.icon_only && icon.is_some()) || tile_toggle || item.menu.is_some(), hash_key((ctx.panel_mount, key)),
                 )
             };
-            paint_bar_slot_button(ctx, slot_rect, key, draw, checkable, choice_action(choice), reason.unwrap_or(choice.label()), Some(&author));
+            let tip = reason.unwrap_or(choice.label());
+            if item.menu.is_some() && let Some(dropdown) = item.dropdown_in(true) {
+                let arrow_author = format!("settings-bar-{entry_id}-menu");
+                paint_split_button(ctx, (slot_rect, key), (choice_action(choice), checkable), (tip, Some(&author)),
+                    SplitButtonLook::Bar(draw), SplitMenuSpec::Published { context, dropdown, author: &arrow_author });
+            } else {
+                paint_bar_slot_button(ctx, slot_rect, key, draw, checkable, choice_action(choice), tip, Some(&author));
+            }
             return;
         }
         match (face, &item.option) {
@@ -1202,6 +1210,63 @@ impl PanelModule for ToolSettingsPanel {
     }
 }
 
+enum SplitButtonLook<'a> {
+    Bar(CanvasBarButtonDraw<'a>),
+    PanelRow { icon: &'static str, label: &'a str, selected: bool, enabled: bool },
+}
+
+enum SplitMenuSpec<'a> {
+    Published { context: layer_ui::CanvasBarContext, dropdown: layer_ui::CanvasBarDropdown<'a>, author: &'a str },
+    Frozen(&'a layer_ui::ContextMenu),
+}
+
+fn paint_split_button(
+    ctx: &mut PanelContentContext<'_>, (rect, key): (Rect, u64), (action, checkable): (UiAction, bool),
+    (tip, author): (&str, Option<&str>), look: SplitButtonLook<'_>, menu: SplitMenuSpec<'_>,
+) {
+    let arrow_key = hash_key((key, "split-menu"));
+    let arrow_node = ctx.button_node(&PanelPartKey::Menu(arrow_key)).unwrap();
+    let (menu_key, source, menu_label, menu_enabled, arrow_author) = match menu {
+        SplitMenuSpec::Published { context, dropdown, author } => (
+            crate::popup::PanelMenuKey::canvas_bar(arrow_key, context, dropdown.menu, ctx.snapshot),
+            crate::popup::MenuSource::Published(crate::popup::AppPopupKey::CanvasBarMenu { context, id: dropdown.menu }),
+            dropdown.label,
+            dropdown.enabled && ctx.snapshot.canvas_bar_menu(context, dropdown.menu).is_some(),
+            Some(author),
+        ),
+        SplitMenuSpec::Frozen(model) => {
+            let mut key = crate::popup::PanelMenuKey::new(arrow_key, ctx.panel, ctx.snapshot);
+            key.popup = layer_ui_kit::CapyMenu::Button;
+            let source = crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(key), std::sync::Arc::new(ctx.scope_menu(model.clone())));
+            (key, source, model.title.as_str(), true, None)
+        }
+    };
+    let (selected, enabled, icon_only) = match &look {
+        SplitButtonLook::Bar(draw) => (draw.selected, draw.enabled, true),
+        SplitButtonLook::PanelRow { selected, enabled, .. } => (*selected, *enabled, false),
+    };
+    let main_state = ctx.action_state(key, enabled).with(Interaction::SELECTED, checkable && selected);
+    let arrow_state = ctx.interaction_for_part(&PanelPartKey::Menu(arrow_key), Some(arrow_node));
+    let (main_rect, arrow_rect) = match look {
+        SplitButtonLook::Bar(draw) => paint_canvas_bar_split_button(
+            &mut ctx.paint, ctx.theme, rect, draw, hash_key((ctx.panel_mount, arrow_key)), menu_enabled, [main_state, arrow_state],
+        ),
+        SplitButtonLook::PanelRow { icon, label, .. } => ctx.with_inventory(|paint, theme, record| {
+            paint_split_toggle_row(paint, theme, rect, icon, label, [main_state, arrow_state], record)
+        }),
+    };
+    super::bind_button_target(ctx, arrow_rect, PanelPart::Menu { key: menu_key, source: source.clone(), node: arrow_node }, arrow_node, menu_label,
+        super::PanelButtonOptions { enabled: menu_enabled, has_popup: true, icon_only, author_id: arrow_author, ..Default::default() });
+    let part = PanelPart::SplitAction { key, action: ctx.scope_action(action, enabled), menu_key, source };
+    let node = ctx.button_node(&part.key()).unwrap();
+    super::bind_button_target(ctx, main_rect, part, node, tip, super::PanelButtonOptions {
+        role: if checkable { accesskit::Role::CheckBox } else { accesskit::Role::Button },
+        selected: (icon_only && checkable).then_some(selected),
+        toggled: checkable.then_some(selected),
+        enabled, icon_only, context_menu: true, author_id: author, ..Default::default()
+    });
+}
+
 pub(super) struct PendingNumericEvent {
     blur: Update<AppIntent>,
     focus: Option<accesskit::NodeId>,
@@ -1436,6 +1501,13 @@ impl NumericPanelControls {
                     }
                 }
             }
+            ToolField::Buttons(ToolChoices::One(ToolChoiceItem::Panel(cmd)), style, kind)
+                if let Some(menu) = cmd.menu.as_deref() =>
+            {
+                let icon = cmd.icon.or_else(|| cmd.command.icon()).unwrap_or("");
+                paint_split_button(ctx, (rect, key(kind, None)), (cmd.action.clone(), matches!(style, ToolControlStyle::Check { .. })),
+                    (&cmd.label, None), SplitButtonLook::PanelRow { icon, label: &cmd.label, selected: cmd.selected, enabled: cmd.enabled }, SplitMenuSpec::Frozen(menu));
+            }
             ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
             ToolField::Menu(label, items, kind, class) => {
@@ -1476,15 +1548,20 @@ impl NumericPanelControls {
                     }
                 }
             },
-            ToolField::BarAction { state: cmd, checkable } => {
+            ToolField::BarAction { state: cmd, checkable, menu } => {
                 let akey = key(17, None);
                 let icon = cmd.icon.or_else(|| cmd.id.icon());
                 let draw = CanvasBarButtonDraw {
                     selected: checkable && cmd.selected,
                     enabled: cmd.enabled,
-                    ..CanvasBarButtonDraw::bar(&cmd.label, icon, icon.is_some(), hash_key((ctx.panel_mount, akey)))
+                    ..CanvasBarButtonDraw::bar(&cmd.label, icon, icon.is_some() || menu.is_some(), hash_key((ctx.panel_mount, akey)))
                 };
-                paint_bar_slot_button(ctx, rect, akey, draw, checkable, UiAction::Invoke { command: cmd.id }, &cmd.tooltip, None);
+                if let Some(menu) = menu {
+                    paint_split_button(ctx, (rect, akey), (UiAction::Invoke { command: cmd.id }, checkable), (&cmd.tooltip, None),
+                        SplitButtonLook::Bar(draw), SplitMenuSpec::Frozen(menu));
+                } else {
+                    paint_bar_slot_button(ctx, rect, akey, draw, checkable, UiAction::Invoke { command: cmd.id }, &cmd.tooltip, None);
+                }
             }
             ToolField::Choices(choices) => {
                 let rows = labeled_control_rows(&ctx.paint, ctx.theme, rect, choices.iter().map(|choice| choice.label.as_ref()));
@@ -9208,5 +9285,168 @@ mod tests {
         assert!(fit.more.width > 0.0);
         let sq = fit.items.iter().find(|r| r.id == "figure_square").unwrap();
         assert!((sq.bounds.width - sq.bounds.height).abs() < 0.5, "1:1 toggle uses icon tile: {:?}", sq.bounds);
+    }
+
+    #[test]
+    fn brush_guides_split_button_works_in_settings_bar_phone_360_tool_panel_and_photo_toolbar_in_light_and_dark() {
+        let find_snap_toggle = |host: &WorkspaceHost| -> (Rect, Panel) {
+            host.latest_layout().hits.iter().find_map(|(r, h)| {
+                host.latest_layout().parts.with_panel(*h, |panel, part| {
+                    let action = part.button_action()?;
+                    let inner = match action.unscoped() {
+                        UiAction::Control { input } => input.inner_action().unwrap_or(action),
+                        other => other,
+                    };
+                    (part.split_menu().is_some() && *inner == UiAction::Invoke { command: CommandId::SnapRulers })
+                        .then_some((*r, panel))
+                }).flatten()
+            }).expect("brush guides SnapRulers toggle")
+        };
+        let find_guides_arrow = |host: &WorkspaceHost| -> Rect {
+            host.latest_layout().hits.iter().find_map(|(r, h)| {
+                host.latest_layout().parts.with_panel(*h, |_, part| match part {
+                    PanelPart::Menu { source: crate::popup::MenuSource::Published(crate::popup::AppPopupKey::CanvasBarMenu { id: layer_ui::CanvasBarMenuId::Named(layer_ui::CanvasBarMenu::Guides), .. }), .. } => Some(*r),
+                    PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. } if model.title == "Guides" => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("brush guides split menu arrow")
+        };
+        let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        let sync_settled = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t: &mut u64, vp: [f32; 2], actions: Vec<UiAction>| {
+            sync_host_at(s, host, snap, t, vp, actions);
+            *t += 500_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), *t);
+        };
+
+        for dark in [false, true] {
+            let theme = Some(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+            let vp = [1440.0, 900.0];
+            let (mut s, mut host, mut snap, mut t) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp);
+            let chosen_brush = layer_core::DefaultBrushPreset::HogFlat as u32;
+            let mut setup = vec![
+                UiAction::SetTheme { theme },
+                UiAction::SelectBrush { id: chosen_brush },
+            ];
+            if !s.command(CommandId::ShowToolSettingsBar).selected {
+                setup.push(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+            }
+            sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, setup);
+            let before_xs: Vec<f32> = snap.settings_bar_fit.as_ref().as_ref().unwrap().items.iter().map(|i| i.bounds.x).collect();
+            assert!(!before_xs.is_empty());
+
+            sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, vec![
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
+                UiAction::SelectBrush { id: chosen_brush },
+            ]);
+            let fit = snap.settings_bar_fit.as_ref().as_ref().unwrap();
+            assert_eq!(fit.items.last().unwrap().id, layer_ui::BRUSH_GUIDES_SETTING_ID);
+            let after_xs: Vec<f32> = fit.items[..before_xs.len()].iter().map(|i| i.bounds.x).collect();
+            assert_eq!(after_xs, before_xs);
+
+            let (toggle_r, _) = find_snap_toggle(&host);
+            let arrow_r = find_guides_arrow(&host);
+            assert!((toggle_r.max_x() - arrow_r.x).abs() < 0.5);
+            assert!(s.command(CommandId::SnapRulers).selected);
+
+            t += 10_000_000;
+            let tap_acts: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(toggle_r), vp, t)).into_ui_actions()
+                .chain(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, center(toggle_r), vp, t + 1)).into_ui_actions())
+                .collect();
+            sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, tap_acts);
+            assert!(!s.command(CommandId::SnapRulers).selected);
+
+            let (toggle_r, _) = find_snap_toggle(&host);
+            let arrow_r = find_guides_arrow(&host);
+            t += 10_000_000;
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(arrow_r), vp, t));
+            assert!(host.active_menu_popup().is_some());
+            assert!(host.close_menu_popup());
+
+            t += 10_000_000;
+            let sec = ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: MouseButton::Secondary }, pos: center(toggle_r), modifiers: Default::default(), now_ns: t };
+            assert!(host.secondary_click_for_scene(sec, 0, None).popup_changed);
+            assert!(host.active_menu_popup().is_some());
+            assert!(!s.command(CommandId::SnapRulers).selected);
+            assert!(host.close_menu_popup());
+
+            t += 10_000_000;
+            let down = host.touch_event(41, ContactPhase::Down, center(toggle_r), vp, t);
+            assert!(down.ui_actions().next().is_none());
+            let held = host.tick_timers(t + ctk::LONG_PRESS_NS);
+            assert!(held.popup_changed && host.active_menu_popup().is_some());
+            let up = host.touch_event(41, ContactPhase::Up, center(toggle_r), vp, t + ctk::LONG_PRESS_NS + 1_000_000);
+            assert!(up.ui_actions().next().is_none());
+            assert!(!s.command(CommandId::SnapRulers).selected);
+            let adjust = host.active_menu_popup().unwrap().items.last().unwrap().action.clone().unwrap();
+            assert!(host.close_menu_popup());
+            sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, vec![adjust]);
+            assert!(matches!(s.state().layer_tools.tool, layer_ui::LayerCanvasTool::Ruler { .. }));
+            sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::PreviousTool]);
+            assert_eq!(s.state().layer_tools.tool, layer_ui::LayerCanvasTool::Paint);
+            assert_eq!(s.state().brush.preset, chosen_brush);
+
+            let phone_vp = [360.0, 740.0];
+            let (mut ps, mut phost, mut psnap, mut pt) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, phone_vp);
+            let mut pbase = vec![
+                UiAction::SetTheme { theme },
+                UiAction::Invoke { command: CommandId::Pen },
+            ];
+            if !ps.command(CommandId::ShowToolSettingsBar).selected {
+                pbase.insert(1, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+            }
+            sync_settled(&mut ps, &mut phost, &mut psnap, &mut pt, phone_vp, pbase);
+            let pfit_before = psnap.settings_bar_fit.as_ref().as_ref().expect("phone brush bar fit before guides").clone();
+            let smooth_before = pfit_before.items.iter().find(|i| i.id == "smoothing_strength").expect("Smoothing before guides").bounds.width;
+            assert!(smooth_before >= 230.0, "Smoothing starts near full lone-slider width: {smooth_before}");
+
+            sync_settled(&mut ps, &mut phost, &mut psnap, &mut pt, phone_vp, vec![
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
+                UiAction::Invoke { command: CommandId::Pen },
+            ]);
+            let pfit = psnap.settings_bar_fit.as_ref().as_ref().expect("phone brush bar fit");
+            assert_eq!(pfit.items.last().unwrap().id, layer_ui::BRUSH_GUIDES_SETTING_ID);
+            assert!(pfit.more.width > 0.0);
+            let smooth_after = pfit.items.iter().find(|i| i.id == "smoothing_strength").expect("Smoothing after guides").bounds.width;
+            assert!(smooth_after >= 210.0, "Smoothing keeps its room alongside magnet at 360px: {smooth_after}");
+            assert!(pfit.size[0] >= pfit_before.size[0], "bar widens rather than shrinking when magnet joins: {} vs {}", pfit.size[0], pfit_before.size[0]);
+            let (ptoggle, _) = find_snap_toggle(&phost);
+            assert!(ptoggle.x > 225.0, "magnet sits past former Smoothing track at x=222: {ptoggle:?}");
+            let _ = find_guides_arrow(&phost);
+
+            let (mut is, mut ihost, mut isnap, mut it) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, vp);
+            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![
+                UiAction::SetTheme { theme },
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
+                UiAction::Invoke { command: CommandId::Pen },
+            ]);
+            let (panel_toggle, panel_id) = find_snap_toggle(&ihost);
+            assert_eq!(panel_id, Panel::ToolSettings);
+            let panel_arrow = find_guides_arrow(&ihost);
+            assert!((panel_toggle.max_x() - panel_arrow.x).abs() < 0.5);
+            it += 10_000_000;
+            ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(panel_arrow), vp, it));
+            let none_act = ihost.active_menu_popup().expect("tool panel guides menu").items.iter()
+                .find(|i| i.label == "None").and_then(|i| i.action.clone()).expect("None menu item");
+            assert!(ihost.close_menu_popup());
+            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![none_act]);
+            let panel_menu = isnap.tool_panel.rows.iter().find_map(|row| match row {
+                layer_ui::ToolPanelRow::Check(cmd) if cmd.command == CommandId::SnapRulers => cmd.menu.as_deref(),
+                _ => None,
+            }).expect("tool panel guides menu");
+            assert!(panel_menu.sections[0].iter().any(|i| i.label == "None" && i.selected == Some(true)));
+
+            let (mut phs, mut phhost, mut phsnap, mut pht) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Photographer, vp);
+            sync_settled(&mut phs, &mut phhost, &mut phsnap, &mut pht, vp, vec![
+                UiAction::SetTheme { theme },
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
+                UiAction::Invoke { command: CommandId::Pen },
+            ]);
+            let (bar_toggle, _) = find_snap_toggle(&phhost);
+            let bar_arrow = find_guides_arrow(&phhost);
+            assert!((bar_toggle.max_x() - bar_arrow.x).abs() < 0.5);
+            pht += 10_000_000;
+            phhost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(bar_arrow), vp, pht));
+            assert!(phhost.active_menu_popup().is_some());
+        }
     }
 }

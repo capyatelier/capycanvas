@@ -198,7 +198,7 @@ pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCaptur
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;
-pub use canvas_bar::{LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
+pub use canvas_bar::{BRUSH_GUIDES_SETTING_ID, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
@@ -8321,7 +8321,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn option_reset_plan(&self, option: &ToolOption) -> Option<control_offers::ResetPlan> {
         use {CommandId as C, control_offers::ResetPlan};
         match option {
-            ToolOption::Action { state, checkable } if *checkable && state.enabled => {
+            ToolOption::Action { state, checkable, .. } if *checkable && state.enabled => {
                 let (reg, rlr, op, zm, sel, cl) = (
                     region_tools::RegionTools::default(), rulers::RulerInteraction::default(),
                     operation::Operation::default(), zoom_tool::ZoomToolSettings::default(),
@@ -8802,6 +8802,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let moving = tool == LayerCanvasTool::Move;
             let guide = self.selected_ruler().filter(|_| moving || matches!(tool, LayerCanvasTool::Ruler { .. }));
             let guides = matches!(tool, LayerCanvasTool::Ruler { .. }) || guide.is_some();
+            let brush_guides_menu = self.brush_guides_menu().map(std::sync::Arc::new);
             let mixing = tool == LayerCanvasTool::Paint && tool_settings::color_mixing_visible_for(self.state.brush.base, self.engine.configured_brush());
             let editing_points = tool == LayerCanvasTool::EditPoints && self.selected_vector_items().is_some();
             let arranging = moving && self.selected_vector_items().is_some();
@@ -8810,7 +8811,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .then_some(CommandId::MoveLeaveCopy)
                 .into_iter()
                 .chain(moving.then_some(CommandId::TransformSnapping))
-                .chain(guides.then_some([CommandId::SnapRulers, CommandId::ShowRulers]).into_iter().flatten())
+                .chain((guides || brush_guides_menu.is_some()).then_some(CommandId::SnapRulers))
+                .chain(guides.then_some(CommandId::ShowRulers))
                 .chain(guide.map(|_| CommandId::PauseRuler))
                 .chain(guide.filter(|r| r.geometry.center().is_some()).map(|_| CommandId::CenterRuler))
                 .chain(guide.filter(|_| !moving).and_then(|r| match r.geometry.kind() {
@@ -8825,7 +8827,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle | FigureShape::Ellipse | FigureShape::Polygon | FigureShape::Star, .. }).then_some(CommandId::FigureSquare))
                 .chain(arranging.then_some(CommandId::ScaleOutlineWidths))
                 .chain(editing_points.then_some([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath]).into_iter().flatten())
-                .map(|command| ToolSettingAction::new(command, command.is_toggle()))
+                .map(|command| {
+                    let mut action = ToolSettingAction::new(command, command.is_toggle());
+                    if command == CommandId::SnapRulers {
+                        action.menu = brush_guides_menu.clone();
+                    }
+                    action
+                })
                 .collect()
         };
         self.sync_retouch();

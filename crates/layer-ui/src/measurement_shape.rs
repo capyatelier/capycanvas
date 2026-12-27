@@ -35,7 +35,7 @@ fn option(out:&mut Vec<u8>,value:&ToolOption) {
         }
         ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items,reset:_}=>
             write(out,&(id,label,labeled,segmented,columns,beside,before,heading,tool_items(items))),
-        ToolOption::Action {state,checkable}=>write(out,&(state.id,&state.label,state.icon,checkable)),
+        ToolOption::Action {state,checkable,menu}=>write(out,&(state.id,&state.label,state.icon,checkable,menu.is_some())),
         ToolOption::Button {id,item,..}=>write(out,&(id,&item.label,item.icon)),
     }
 }

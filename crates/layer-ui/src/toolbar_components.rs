@@ -201,6 +201,8 @@ pub enum ToolOption {
     Action {
         state: CommandState,
         checkable: bool,
+        #[serde(skip)]
+        menu: Option<std::sync::Arc<crate::ContextMenu>>,
     },
 }
 
@@ -275,12 +277,14 @@ impl ToolOption {
                 Self::Action {
                     state: a,
                     checkable: x,
+                    menu: m,
                 },
                 Self::Action {
                     state: b,
                     checkable: y,
+                    menu: n,
                 },
-            ) => a.id == b.id && x == y && a.icon.is_some() == b.icon.is_some(),
+            ) => a.id == b.id && x == y && a.icon.is_some() == b.icon.is_some() && m.is_some() == n.is_some(),
             _ => false,
         }
     }
@@ -419,7 +423,7 @@ impl UiState {
                 }
                 continue;
             }
-            options.push(ToolOption::Action { state: state.clone(), checkable: action.checkable });
+            options.push(ToolOption::Action { state: state.clone(), checkable: action.checkable, menu: action.menu.clone() });
         }
         options.extend(self.tool_extra.iter().cloned());
         for entry in self.setting_entries(&self.tool_settings, true) {
@@ -485,6 +489,7 @@ impl UiState {
         let to_action = |(a, state): &(&ToolSettingAction, &CommandState)| ToolOption::Action {
             state: (*state).clone(),
             checkable: a.checkable,
+            menu: a.menu.clone(),
         };
         options.extend(joined.iter().filter(|(a, _)| completion(a.command)).map(to_action));
         let choice = Self::choice_option;
@@ -570,6 +575,28 @@ impl UiState {
 pub struct ToolOptionsLayout {
     pub fields: Vec<Option<Bounds>>,
     pub more: Bounds,
+}
+impl ToolOptionsLayout {
+    pub fn pin_trailing(&mut self, index: usize, size: [f32; 2], axis: Axis, gap: f32) {
+        if self.fields.get(index).is_none_or(Option::is_some) { return; }
+        let ([w, h], gap, horiz) = (size.map(finite_size), finite_size(gap), axis == Axis::Horizontal);
+        let limit = if horiz { self.more.x - gap } else { self.more.y - gap };
+        if w == 0. || h == 0. || (if horiz { w } else { h }) > limit { return; }
+        loop {
+            match self.fields.iter().enumerate().rev().find_map(|(i, f)| f.map(|b| (i, b))) {
+                Some((_, b)) if horiz && b.x + b.width + gap + w <= limit => {
+                    self.fields[index] = Some(Bounds { x: b.x + b.width + gap, y: b.y, width: w, height: b.height.max(h) });
+                    return;
+                }
+                Some((_, b)) if !horiz && b.y + b.height + gap + h <= limit => {
+                    self.fields[index] = Some(Bounds { x: 0., y: b.y + b.height + gap, width: w, height: h });
+                    return;
+                }
+                Some((i, _)) => self.fields[i] = None,
+                None => { self.fields[index] = Some(Bounds { x: 0., y: 0., width: w, height: h }); return; }
+            }
+        }
+    }
 }
 pub fn tool_options_layout(
     width: f32,

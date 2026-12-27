@@ -22,7 +22,7 @@ use crate::components::surface::{GlassTileStateSpec, HeaderChip, header_chip, he
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{ColorPair, ControlGlyph, TileButton, TileSurface, paint_tool_group_marker, tile_radii};
 pub(crate) use super::controls::{DISABLED_BAR_ALPHA, bar_button_fill};
-pub use super::controls::{CanvasBarButtonDraw, paint_canvas_bar_button, paint_canvas_bar_separator};
+pub use super::controls::{CanvasBarButtonDraw, SPLIT_MENU_ARROW_WIDTH, paint_canvas_bar_button, paint_canvas_bar_separator};
 #[cfg(test)]
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
@@ -843,7 +843,7 @@ impl<'a> CanvasBarControlSpec<'a> {
             return;
         }
         match &item.option {
-            ToolOption::Action { state, checkable } => {
+            ToolOption::Action { state, checkable, .. } => {
                 let icon = item.icon.or(state.icon);
                 let fallback = item.label.is_empty() && icon.is_none();
                 push(Self {
@@ -999,6 +999,7 @@ pub(super) struct OptionWidthSpec<'a> {
     pub icon_only: bool,
     pub label: &'a str,
     pub has_setting: bool,
+    pub has_menu: bool,
     pub lone_slider: bool,
     pub toolbar: bool,
     pub tile_size: f32,
@@ -1118,11 +1119,11 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
                 ((text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
             }
         }
-        ToolOption::Action { state, checkable } => {
+        ToolOption::Action { state, checkable, .. } => {
             let text_toggle = !spec.icon_only && face == Some(layer_ui::CanvasBarFace::Toggle) && !spec.label.is_empty();
             let icon = (!text_toggle).then(|| spec.icon.or(state.icon)).flatten();
             if spec.icon_only && icon.is_some() {
-                spec.tile_size
+                if spec.has_menu { spec.tile_size + SPLIT_MENU_ARROW_WIDTH } else { spec.tile_size }
             } else {
                 let caption = if spec.label.is_empty() { state.label.as_ref() } else { spec.label };
                 if text_toggle && text_w(caption) + m.spacing.sm * 2.0 <= spec.tile_size {
@@ -1143,6 +1144,7 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
         icon_only: item.icon_only,
         label: item.label.as_ref(),
         has_setting: item.setting.is_some(),
+        has_menu: item.menu.is_some(),
         lone_slider,
         toolbar: false,
         tile_size: CANVAS_BAR_HEIGHT,
@@ -1152,7 +1154,9 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
 
 pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localizer) -> layer_ui::CanvasBarMeasure {
     let settings = bar.context.kind.is_settings();
-    let visible: Vec<_> = bar.items.iter().filter(|i| i.setting_id() != Some("filter-scope") && !i.is_caption()).collect();
+    let visible: Vec<_> = bar.items.iter().filter(|i| {
+        !matches!(i.setting_id(), Some("filter-scope" | layer_ui::BRUSH_GUIDES_SETTING_ID)) && !i.is_caption()
+    }).collect();
     let lone_slider = settings
         && visible.len() == 1
         && matches!(visible[0].setting.as_ref().map(|s| s.face), Some(layer_ui::CanvasBarFace::ScalarGlyph | layer_ui::CanvasBarFace::ScalarName));
@@ -2744,6 +2748,7 @@ mod tests {
                 disabled_reason: None, selected: true, shortcut: String::new(), tooltip: String::new(), bindings: Vec::new(),
             },
             checkable,
+            menu: None,
         };
         let item = |option, icon| {
             let mut item = CanvasBarItem::plain(option, "".into());
@@ -2755,7 +2760,7 @@ mod tests {
         };
         let measure = |option: &layer_ui::ToolOption, icon, toolbar, theme: &CapyTheme| measure_option_width(&OptionWidthSpec {
             option, face: Some(layer_ui::CanvasBarFace::ChoiceWord), icon, icon_only: false, label: "",
-            has_setting: true, lone_slider: false, toolbar, tile_size: CANVAS_BAR_HEIGHT, lane_height: CANVAS_BAR_HEIGHT,
+            has_setting: true, has_menu: false, lone_slider: false, toolbar, tile_size: CANVAS_BAR_HEIGHT, lane_height: CANVAS_BAR_HEIGHT,
         }, theme, &loc);
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let icon_w = theme.metrics.icon.md + theme.metrics.spacing.md;
@@ -3127,7 +3132,7 @@ mod tests {
                 tooltip: String::new(),
                 bindings: Vec::new(),
             };
-            let mut item = CanvasBarItem::plain(ToolOption::Action { state, checkable: false }, label);
+            let mut item = CanvasBarItem::plain(ToolOption::Action { state, checkable: false, menu: None }, label);
             item.accent = accent;
             item.icon = icon;
             item

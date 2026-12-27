@@ -399,7 +399,10 @@ impl OfferBuilder {
     }
     fn push_option(&mut self, target: u32, option: &ToolOption) {
         match option {
-            ToolOption::Action { state, .. } if state.enabled => self.push_action(target, UiAction::Invoke { command: state.id }),
+            ToolOption::Action { state, menu, .. } => {
+                if state.enabled { self.push_action(target, UiAction::Invoke { command: state.id }); }
+                if let Some(menu) = menu { self.push_menu_sections(target, &menu.sections); }
+            }
             ToolOption::Button { item, .. } if item.enabled => self.push_action(target, item.action.clone()),
             ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => {
                 for item in items.iter().filter(|i| i.enabled) { self.push_action(target, item.action.clone()); }
@@ -850,9 +853,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     for c in items.iter().filter(|c| c.enabled) { builder.push_action(target, c.action.clone()); }
                     if let Some(reset) = reset { builder.push_action(target, reset.action.clone()); }
                 }
-                ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) if cmd.enabled => builder.push_action(target, cmd.action.clone()),
                 ToolPanelRow::SelectMenu { .. } => builder.push_menu_sections(target, &self.selection_menu(SelectionMenu::Selection).sections),
-                ToolPanelRow::Check(_) | ToolPanelRow::Button(_) | ToolPanelRow::Heading { .. } => {}
+                ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) => {
+                    if cmd.enabled { builder.push_action(target, cmd.action.clone()); }
+                    if let Some(menu) = &cmd.menu { builder.push_menu_sections(target, &menu.sections); }
+                }
+                ToolPanelRow::Heading { .. } => {}
             }
         }
         Some(builder)

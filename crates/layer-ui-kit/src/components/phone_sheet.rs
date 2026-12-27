@@ -2075,6 +2075,7 @@ mod tests {
                         bindings: Vec::new(),
                     },
                     checkable: false,
+                    menu: None,
                 },
                 std::sync::Arc::from(""),
             );

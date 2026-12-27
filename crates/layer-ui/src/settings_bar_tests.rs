@@ -3877,3 +3877,90 @@ fn settings_bar_reset_engine_sync_for_rulers_clone_and_enclose_fill() {
     assert!(s.command(CommandId::FillAreasAnyColour).selected, "Finding 8: fill-areas stays AnyColour during enclosure");
     pen_at(&mut s, PenPhase::Cancel, [460., 420.]);
 }
+
+#[test]
+fn settings_bar_restarts_from_natural_widths_after_dropping_a_slot() {
+    let slider = |id: &'static str| {
+        CanvasBarItem::plain(
+            ToolOption::Numeric(ToolSetting {
+                preview: false,
+                id,
+                label: id.into(),
+                label_id: MessageId::TOOL_SETTING_SIZE,
+                group_id: "",
+                group: "".into(),
+                numeric: NumericControl::percent(),
+                value: 0.5,
+                details: Default::default(),
+            }),
+            id.into(),
+        )
+        .with_setting(id, CanvasBarFace::ScalarName, CanvasBarRow::Bottom)
+    };
+    let mode = CanvasBarItem::plain(
+        ToolOption::Choice {
+            id: "mode",
+            label: "Mode".into(),
+            segmented: true,
+            labeled: false,
+            columns: None,
+            beside: None,
+            before: None,
+            heading: None,
+            reset: None,
+            items: Vec::new(),
+        },
+        "Mode".into(),
+    )
+    .with_setting("mode", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom);
+    let scope = CanvasBarItem::plain(
+        ToolOption::Choice {
+            id: "filter-scope",
+            label: "Scope".into(),
+            segmented: false,
+            labeled: false,
+            columns: None,
+            beside: None,
+            before: None,
+            heading: None,
+            reset: None,
+            items: Vec::new(),
+        },
+        "Scope".into(),
+    )
+    .with_setting("filter-scope", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom);
+    let toggle = CanvasBarItem::plain(
+        ToolOption::Checklist {
+            id: "wide-toggle",
+            label: "Wide".into(),
+            before: None,
+            items: Vec::new(),
+        },
+        "Wide".into(),
+    )
+    .with_setting("wide-toggle", CanvasBarFace::Toggle, CanvasBarRow::Bottom);
+    let bar = CanvasBarView {
+        context: CanvasBarContext { kind: CanvasBarKind::Settings, generation: 1 },
+        key: Some("test".into()),
+        label: None,
+        items: vec![mode, slider("first"), toggle, scope],
+        entries: Vec::new(),
+        completion: Vec::new(),
+        resettable: false,
+        placement: CanvasBarPlacement::BottomEdge,
+        anchor: None,
+    };
+    let measure = CanvasBarMeasure {
+        context: bar.context,
+        label: 0.,
+        items: vec![108., 150., 200., 96.],
+        completion: Vec::new(),
+        more: 36.,
+        height: 36.,
+        gap: 4.,
+        padding: 0.,
+    };
+    let fit = fit_settings_bar_in(&bar, &measure, 404., false);
+    let widths: Vec<(&str, f32, bool)> = fit.items.iter().map(|r| (r.id.as_str(), r.bounds.width, r.compact)).collect();
+    assert_eq!(widths, vec![("mode", 108., false), ("first", 150., false), ("filter-scope", 96., false)]);
+}

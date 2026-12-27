@@ -284,6 +284,34 @@ pub fn paint_canvas_bar_button<T, O>(
     paint_canvas_bar_button_radii(ctx, theme, rect, radii, spec, interaction);
 }
 
+pub const SPLIT_MENU_ARROW_WIDTH: f32 = 24.0;
+
+fn split_bar_rects(slot: Rect) -> (Rect, Rect) {
+    let arrow_w = SPLIT_MENU_ARROW_WIDTH.min((slot.width * 0.4).max(16.0)).min(slot.width);
+    let main = Rect::new(slot.x, slot.y, (slot.width - arrow_w).max(0.0), slot.height);
+    let arrow = Rect::new(main.max_x(), slot.y, arrow_w, slot.height);
+    (main, arrow)
+}
+
+fn paint_split_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, x: f32, rect: Rect, h: f32) {
+    ctx.declare(Rect::new(x, rect.y + (rect.height - h) * 0.5, 1.0, h)).fill(theme.palette.border).finish();
+}
+
+pub fn paint_canvas_bar_split_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, main_spec: CanvasBarButtonDraw<'_>,
+    arrow_key: u64, arrow_enabled: bool, [main_state, arrow_state]: [Interaction; 2],
+) -> (Rect, Rect) {
+    let ((main_rect, arrow_rect), radii) = (split_bar_rects(slot), Radii::capsule(slot));
+    paint_canvas_bar_button_radii(ctx, theme, main_rect, radii.squared([false, true, true, false]), main_spec, main_state);
+    let arrow_spec = CanvasBarButtonDraw {
+        selected: arrow_state.is_selected(), enabled: arrow_enabled,
+        ..CanvasBarButtonDraw::bar("", Some(theme.metrics.icons.dropdown_arrow), true, arrow_key)
+    };
+    paint_canvas_bar_button_radii(ctx, theme, arrow_rect, radii.squared([true, false, false, true]), arrow_spec, arrow_state);
+    paint_split_divider(ctx, theme, main_rect.max_x(), slot, layer_ui::DIVIDER_LENGTH.min((slot.height - 8.0).max(8.0)));
+    (main_rect, arrow_rect)
+}
+
 pub(crate) fn paint_canvas_bar_button_radii<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, spec: CanvasBarButtonDraw<'_>, interaction: Interaction,
 ) {
@@ -1138,6 +1166,37 @@ pub fn paint_tool_action_button<T, O>(
     tr
 }
 
+pub fn paint_split_toggle_row<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon: &'static str, label: &str,
+    [main_state, arrow_state]: [Interaction; 2], mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+) -> (Rect, Rect) {
+    let m = &theme.metrics;
+    let ((main_rect, arrow_rect), base_radii) = (split_bar_rects(rect), Radii::uniform(m.radius.control.min(rect.height * 0.5)));
+    let paint_half = |ctx: &mut PaintCtx<'_, T, O>, r: Rect, radii: Radii, state: Interaction| {
+        let style = theme.button_style(CapyButton::PanelAction, ctx.tone, state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
+        ctx.declare(r).shape(style.shape).radii(radii).fill(fill).border(style.border).focus_ring(style.focus_ring).finish();
+        style
+    };
+    let main_style = paint_half(ctx, main_rect, base_radii.squared([false, true, true, false]), main_state);
+    let arrow_style = paint_half(ctx, arrow_rect, base_radii.squared([true, false, false, true]), arrow_state);
+    let pad = PANEL_CONTROL_METRICS.field_padding;
+    let icon_r = Rect::new(main_rect.x + pad, main_rect.y + (main_rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
+    ctx.declare(icon_r).icon(icon, main_style.icon_color, None).finish();
+    let text_x = icon_r.max_x() + m.spacing.md;
+    let text_r = Rect::new(text_x, main_rect.y + (main_rect.height - m.typography.body.line_height) * 0.5, (main_rect.max_x() - pad - text_x).max(0.0), m.typography.body.line_height);
+    paint_text_styled(ctx, text_r, label, m.typography.body, main_style.text_color, TextAlign::Start, Some(1));
+    let chev = centered_square(arrow_rect, m.icon.chevron);
+    ctx.declare(chev).icon(m.icons.dropdown_arrow, arrow_style.icon_color, Some(m.icon.chevron)).finish();
+    paint_split_divider(ctx, theme, main_rect.max_x(), rect, (rect.height - 8.0).max(8.0));
+    record(super::ElementKind::Button, main_rect, Some(label));
+    record(super::ElementKind::Icon, icon_r, Some(icon));
+    record(super::ElementKind::TextRun, text_r, Some(label));
+    record(super::ElementKind::Button, arrow_rect, None);
+    record(super::ElementKind::Icon, chev, Some(m.icons.dropdown_arrow));
+    (main_rect, arrow_rect)
+}
+
 pub fn paint_choice_grid_cell<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1695,7 +1754,7 @@ pub enum ToolField<'a> {
     Buttons(ToolChoices<'a>, ToolControlStyle, u8),
     Menu(&'a str, ToolChoices<'a>, u8, CapyMenuButton),
     BarChoice { id: &'static str, label: &'a str, face: layer_ui::CanvasBarFace, items: &'a [ToolSetItem], icon: Option<&'static str> },
-    BarAction { state: &'a CommandState, checkable: bool },
+    BarAction { state: &'a CommandState, checkable: bool, menu: Option<&'a layer_ui::ContextMenu> },
     Choices(Vec<&'a ToolPanelChoice>),
     SelectMenu(&'a str),
 }
@@ -1953,6 +2012,10 @@ fn resolve_tool_option_choice(
     }
 }
 
+fn pinned_action_index(options: &[ToolOption]) -> Option<usize> {
+    options.iter().position(|o| matches!(o, ToolOption::Action { menu: Some(_), .. }))
+}
+
 pub fn place_tool_options<'a>(
     options: &'a [ToolOption], slot: ToolOptionsSlot, theme: &CapyTheme, loc: &Localizer,
     mut place: impl FnMut(usize, Rect, ToolField<'a>),
@@ -1964,7 +2027,11 @@ pub fn place_tool_options<'a>(
     let vertical = axis == Axis::Vertical;
     let button = tiles.size();
     let sizes = tool_options_slot_sizes_for(options, style, axis, rect, button[1], theme, loc);
-    let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, tiles.gap());
+    let mut fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, tiles.gap());
+    let pinned_idx = pinned_action_index(options);
+    if let Some(idx) = pinned_idx {
+        fit.pin_trailing(idx, sizes[idx], axis, tiles.gap());
+    }
     for (i, (option, slot)) in options.iter().zip(fit.fields).enumerate() {
         let Some(slot) = slot else { continue };
         let r = bounds_to_rect(slot).translate(rect.x, rect.y);
@@ -1992,16 +2059,16 @@ pub fn place_tool_options<'a>(
             ToolOption::Checklist { items, .. } => (if vertical { r } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Check { compact: true }, 4)),
             ToolOption::Button { item, .. } => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Button, 3)),
             ToolOption::Gradient(control) => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Gradient(control)),
-            ToolOption::Action { state, checkable } if vertical => {
+            ToolOption::Action { state, checkable, menu: None } if vertical => {
                 let s = if *checkable && state.icon.is_none() { ToolControlStyle::Check { compact: true } } else { ToolControlStyle::Button };
                 (inset(tbm::OPTION_BTN_MIN_HEIGHT), F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), s, 2))
             }
-            ToolOption::Action { state, checkable } if *checkable && layer_ui::tool_option_icon(id, option).is_none() => {
+            ToolOption::Action { state, checkable, menu: None } if *checkable && layer_ui::tool_option_icon(id, option).is_none() => {
                 (super::header::canvas_bar_control_rect(r, theme), F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), ToolControlStyle::Check { compact: true }, 2))
             }
-            ToolOption::Action { state, checkable } => {
+            ToolOption::Action { state, checkable, menu } => {
                 let has_icon = state.icon.or_else(|| state.id.icon()).is_some();
-                (if has_icon { bar_row } else { r }, F::BarAction { state, checkable: *checkable })
+                (if has_icon || menu.is_some() { bar_row } else { r }, F::BarAction { state, checkable: *checkable, menu: menu.as_deref() })
             }
             ToolOption::Property { .. } | ToolOption::Levels { .. } => continue,
         };
@@ -2294,7 +2361,7 @@ fn tool_options_slot_sizes_for(
                 };
                 let w = super::header::measure_option_width(&super::header::OptionWidthSpec {
                     option: opt, face: Some(face), icon, icon_only, label,
-                    has_setting: true, lone_slider: false, toolbar: true, tile_size: row_h, lane_height: lane_h,
+                    has_setting: true, has_menu: matches!(opt, ToolOption::Action { menu: Some(_), .. }), lone_slider: false, toolbar: true, tile_size: row_h, lane_height: lane_h,
                 }, theme, loc);
                 [w, row_h]
             }
@@ -3402,6 +3469,7 @@ mod tests {
                     shortcut: String::new(), tooltip: String::new(), bindings: Vec::new(),
                 },
                 checkable: false,
+                menu: None,
             },
         ];
         let mut small_inner_widths = Vec::new();

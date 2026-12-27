@@ -1176,7 +1176,7 @@ fn exercise_mounted_controls(
                 layer_ui::Panel::Toolbar | layer_ui::Panel::Commands | layer_ui::Panel::CustomToolbar(_) | layer_ui::Panel::ToolSettings
             );
             match part {
-                PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. } => {
+                PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. } | PanelPart::SplitAction { action, .. } => {
                     if let UiAction::Control { input: ControlInput::Activate { source, action: inner } } = &action {
                         if !seen_refs.contains(source) {
                             seen_refs.push(*source);

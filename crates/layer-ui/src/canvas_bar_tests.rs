@@ -1200,7 +1200,7 @@ fn bar_items(items: &[CanvasBarItem]) -> Vec<(CommandId, &str, bool)> {
     items
         .iter()
         .map(|item| match &item.option {
-            ToolOption::Action { state, checkable } => (state.id, item.label.as_ref(), *checkable),
+            ToolOption::Action { state, checkable, .. } => (state.id, item.label.as_ref(), *checkable),
             ToolOption::Choice { .. } => (CommandId::SearchCommands, item.label.as_ref(), false),
             ToolOption::Checklist { .. } | ToolOption::Button { .. } | ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } | ToolOption::Numeric(_) | ToolOption::Range { .. } => unreachable!("bars hold no values"),
         })
@@ -1386,7 +1386,7 @@ fn layer_mask_bar_inverts_disables_applies_and_edits_content() {
     assert!(!mask(&s).unwrap().enabled);
     let disabled = s.state.canvas_bar.clone().unwrap();
     assert_eq!(disabled.context, bar.context);
-    assert!(matches!(&disabled.items[1].option, ToolOption::Action { state, checkable: true } if !state.selected), "the eye shows the mask is off");
+    assert!(matches!(&disabled.items[1].option, ToolOption::Action { state, checkable: true, .. } if !state.selected), "the eye shows the mask is off");
     assert_eq!(s.command_disabled_reason(CommandId::ApplyLayerMask).as_deref(), Some("Enable the mask before applying it"));
     invoke(&mut s, CommandId::Undo);
     assert!(mask(&s).unwrap().enabled, "Disable is one undo step");
@@ -1588,7 +1588,7 @@ fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
 
     invoke(&mut s, CommandId::Brush);
     assert!(s.state.canvas_bar.is_none(), "painting tools leave the guide alone");
-    assert_eq!(actions(&s), [CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
+    assert_eq!(actions(&s), [CommandId::SnapRulers, CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
     invoke(&mut s, CommandId::Move);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "above the selection bar");
     assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);

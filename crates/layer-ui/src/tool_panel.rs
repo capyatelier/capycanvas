@@ -48,6 +48,7 @@ pub struct ToolPanelCommand {
     pub selected: bool,
     pub changed: bool,
     pub action: UiAction,
+    pub menu: Option<Arc<crate::ContextMenu>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +169,7 @@ impl UiState {
             visible: c.enabled || !a.row().is_some_and(ToolActionRow::hides_disabled),
             changed: c.id == CommandId::EditBrush && self.brush_changed,
             action: UiAction::Invoke { command: c.id },
+            menu: a.menu.clone(),
         };
         let compact = self.layer_tools.tool.selection_tool() == Some(SelectionTool::Tonal);
         let top_mode = |group: ToolActionGroup| group.segmented() && group != ToolActionGroup::ColorMixing;

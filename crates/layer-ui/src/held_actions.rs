@@ -390,7 +390,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn note_tool(&mut self) {
         let tool = Some(self.current_tool_choice());
         if self.interaction.hold_base.is_none() && !self.operation.active() && self.interaction.tools[0] != tool {
-            self.interaction.tools = [tool, self.interaction.tools[0]];
+            if matches!(
+                (self.interaction.tools[0].map(|t| t.canvas), tool.map(|t| t.canvas)),
+                (Some(LayerCanvasTool::Ruler { .. }), Some(LayerCanvasTool::Ruler { .. }))
+            ) {
+                self.interaction.tools[0] = tool;
+            } else {
+                self.interaction.tools = [tool, self.interaction.tools[0]];
+            }
         }
     }
 

@@ -1277,7 +1277,7 @@ mod tests {
                 let size_bm = snap.controls.wrap_action(layer_ui::ControlSurface::Toolbar, UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider });
                 let is_bookmark = matches!(layout.parts.panel(*target), Some((_, PanelPart::Action { ref action, .. })) if Some(action) == size_bm.as_ref());
                 let is_icon_button = layout.parts.with_panel(*target, |_, part| {
-                    matches!(part, PanelPart::Action { .. } | PanelPart::CircleAction { .. } | PanelPart::LocalButton { .. }
+                    matches!(part, PanelPart::Action { .. } | PanelPart::CircleAction { .. } | PanelPart::SplitAction { .. } | PanelPart::LocalButton { .. }
                         | PanelPart::ToolbarTile { .. } | PanelPart::LayerFooterMore { .. })
                 }) == Some(true)
                     || matches!(layout.parts.header(*target), Some(crate::header::HeaderPart::Item { .. }))

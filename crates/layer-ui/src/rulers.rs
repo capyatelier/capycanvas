@@ -57,6 +57,8 @@ pub enum RulerAction {
     ToggleEllipseCircle,
     ToggleEllipseRings,
     Select { guide: PortableId },
+    ChooseNone,
+    AdjustGuides,
     Layer { layer: Option<PortableId> },
     Color { color: HexColor },
 }
@@ -539,7 +541,20 @@ impl<B: CanvasRenderer> UiSession<B> {
             RulerAction::PerspectiveDirection { slot } => {
                 let slot = usize::from(slot);
                 if slot >= layer_core::MAX_PERSPECTIVE_SLOTS { return Err("Unknown ruler action".into()); }
-                self.change_ruler(|ruler| if let RulerGeometry::Perspective(p) = &mut ruler.geometry && p.target(slot).is_some() { p.off.toggle(slot); })?;
+                let target = if self.guide_bar_tool() {
+                    self.selected_ruler().filter(|r| r.geometry.perspective().is_some())
+                } else {
+                    self.engine
+                        .document()
+                        .page_guide(self.active_guide())
+                        .filter(|r| r.geometry.perspective().is_some())
+                        .or_else(|| self.selected_ruler().filter(|r| r.geometry.perspective().is_some()))
+                };
+                let mut ruler = target.ok_or("Select a guide first")?;
+                if let RulerGeometry::Perspective(p) = &mut ruler.geometry && p.target(slot).is_some() {
+                    p.off.toggle(slot);
+                }
+                self.put_ruler(ruler)?;
             }
             RulerAction::PerspectiveEdge { slot } => {
                 let p = self.selected_ruler().and_then(|r| r.geometry.perspective()).ok_or("Select a guide first")?;
@@ -581,7 +596,20 @@ impl<B: CanvasRenderer> UiSession<B> {
             RulerAction::ToggleEllipseRings => self.change_ruler(|r| if let RulerGeometry::Ellipse { rings, .. } = &mut r.geometry { *rings = !*rings; })?,
             RulerAction::Select { guide } => {
                 let ruler = self.engine.document().rulers().find(|r| r.id == guide).ok_or("Select a guide first")?;
+                if !self.guide_bar_tool() {
+                    self.rulers.snapping = true;
+                }
                 self.select_ruler(ruler);
+            }
+            RulerAction::ChooseNone => {
+                self.rulers.choice = GuideChoice::None;
+                self.sync_ruler_snapping();
+            }
+            RulerAction::AdjustGuides => {
+                let guide = self.adjust_target_guide().ok_or("Select a guide first")?;
+                self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: guide.geometry.kind() } })?;
+                self.select_ruler(guide);
+                self.refresh_document();
             }
             RulerAction::Layer { layer } => self.change_ruler(|ruler| ruler.layer = layer)?,
             RulerAction::Color { color } => self.state.settings.guide_look.color = color,
@@ -932,8 +960,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         if switched { self.layer_interaction.changed = true; }
         let face_stale = self.shape_uses_perspective_face()
             && self.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-face", .. })) != self.perspective_face_option().as_ref();
+        let brush_guides_stale = self.layer_interaction.tool == LayerCanvasTool::Paint
+            && !self.retouching()
+            && self.state.tool_actions.iter().find(|a| a.command == CommandId::SnapRulers).and_then(|a| a.menu.as_deref())
+                != self.brush_guides_menu().as_ref();
         self.sync_ruler_snapping();
-        if matching || prompt || preview || selected || switched || face_stale { self.refresh_tools(); }
+        if matching || prompt || preview || selected || switched || face_stale || brush_guides_stale { self.refresh_tools(); }
     }
     fn follow_layer_guide(&mut self) -> bool {
         let Some(selected) = self.rulers.selected.and_then(|id| self.engine.document().rulers().find(|r| r.id == id)) else { return false };
@@ -1043,16 +1075,92 @@ impl<B: CanvasRenderer> UiSession<B> {
             columns: None, beside: None, before: Some(GUIDE_OPACITY), heading: Some(l.text(MessageId::SETTINGS_PAGE_APPEARANCE)), reset: Some(crate::ChoiceReset::Item(0)), items,
         }
     }
+    pub(crate) fn has_brush_guides(&self) -> bool {
+        let doc = self.engine.document();
+        self.rulers.visible && doc.rulers().any(|r| !r.paused && doc.ruler_reaches_active_layer(&r))
+    }
+    pub(crate) fn brush_guides_active(&self) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Paint && !self.retouching() && self.has_brush_guides()
+    }
+    fn guide_display_name(&self, ruler: &Ruler) -> String {
+        let kind = ruler.geometry.kind();
+        let of_kind = || self.engine.document().rulers().filter(move |other| other.geometry.kind() == kind);
+        let name = ToolVariant::Ruler { kind }.label(self.localization());
+        let place = of_kind().take_while(|other| other.id != ruler.id).count() + 1;
+        if of_kind().nth(1).is_none() { name.to_string() } else { format!("{name} {place}") }
+    }
+    fn adjust_target_guide(&self) -> Option<Ruler> {
+        let doc = self.engine.document();
+        doc.page_guide(self.active_guide())
+            .or_else(|| self.selected_ruler().filter(|r| !r.paused && doc.ruler_reaches_active_layer(r)))
+            .or_else(|| {
+                doc.rulers()
+                    .rev()
+                    .find(|r| !r.paused && doc.ruler_reaches_active_layer(r) && r.geometry.kind() != RulerKind::Symmetry)
+            })
+            .or_else(|| doc.symmetry_guide())
+            .or_else(|| doc.rulers().next_back())
+    }
+    pub(crate) fn brush_guides_menu_sections(&self) -> Vec<Vec<ContextMenuItem>> {
+        if !self.has_brush_guides() { return Vec::new(); }
+        let doc = self.engine.document();
+        let l = self.localization();
+        let mut sections = Vec::new();
+        let mut guides: Vec<ContextMenuItem> = doc
+            .rulers()
+            .filter(|r| !r.paused && doc.ruler_reaches_active_layer(r) && r.geometry.kind() != RulerKind::Symmetry)
+            .map(|ruler| ContextMenuItem {
+                selected: Some(self.guide_leads(&ruler)),
+                exclusive: ruler.geometry.is_page_wide(),
+                ..ContextMenuItem::command(
+                    self.guide_display_name(&ruler),
+                    UiAction::Ruler { action: RulerAction::Select { guide: ruler.id } },
+                )
+            })
+            .collect();
+        if !guides.is_empty() {
+            guides.push(
+                ContextMenuItem::command(
+                    l.text(MessageId::SETTINGS_NONE).as_ref(),
+                    UiAction::Ruler { action: RulerAction::ChooseNone },
+                )
+                .radio(self.rulers.choice == GuideChoice::None),
+            );
+            sections.push(guides);
+        }
+        if let Some(p) = doc.page_guide(self.active_guide()).and_then(|r| r.geometry.perspective()) {
+            let dirs: Vec<_> = self
+                .perspective_direction_items(p)
+                .into_iter()
+                .map(|item| ContextMenuItem {
+                    selected: Some(item.selected),
+                    exclusive: false,
+                    ..ContextMenuItem::command(item.label.as_ref(), item.action)
+                })
+                .collect();
+            if !dirs.is_empty() {
+                sections.push(dirs);
+            }
+        }
+        sections.push(vec![ContextMenuItem::command(
+            l.text(MessageId::TOOL_RULER_ADJUST_GUIDES).as_ref(),
+            UiAction::Ruler { action: RulerAction::AdjustGuides },
+        )]);
+        sections
+    }
+    pub(crate) fn brush_guides_menu(&self) -> Option<ContextMenu> {
+        self.brush_guides_active().then(|| ContextMenu {
+            title: self.localization().text(MessageId::TOOL_RULER_GUIDES).to_string(),
+            sections: self.brush_guides_menu_sections(),
+        })
+    }
     pub(super) fn saved_guides(&self) -> Option<ToolOption> {
         let selected = self.selected_ruler();
         let resting = selected.is_some_and(|ruler| ruler.paused || !self.engine.document().ruler_reaches_active_layer(&ruler));
         let sole = selected.is_some() && self.engine.document().rulers().count() == 1;
-        let of_kind = |kind| self.engine.document().rulers().filter(move |ruler| ruler.geometry.kind() == kind);
         let items: Vec<_> = self.engine.document().rulers().map(|ruler| {
             let variant = ToolVariant::Ruler { kind: ruler.geometry.kind() };
-            let name = variant.label(self.localization());
-            let place = of_kind(ruler.geometry.kind()).take_while(|other| other.id != ruler.id).count() + 1;
-            let name = if of_kind(ruler.geometry.kind()).nth(1).is_none() { name.to_string() } else { format!("{name} {place}") };
+            let name = self.guide_display_name(&ruler);
             ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None, icon: variant.icon(),
                 label: match self.guide_rest(&ruler, sole) {

@@ -93,6 +93,7 @@ pub(crate) enum SliderSurface { Track, Scrub, Bar }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PanelPart {
     Action { key: u64, action: UiAction }, CircleAction { key: u64, action: UiAction },
+    SplitAction { key: u64, action: UiAction, menu_key: crate::popup::PanelMenuKey, source: crate::popup::MenuSource },
     ToolChoice { key: u64, action: UiAction, grab: layer_ui::BubbleGrab, source: ComponentKey },
     PaletteSwatch { palette: u64, id: u64, geometry: layer_ui_kit::components::charts::PaletteSwatchGeometry },
     PaletteName { target: palettes::NameTarget }, PaletteChoice(u64),
@@ -141,7 +142,14 @@ impl PanelPart {
 
     pub(crate) fn button_action(&self) -> Option<&UiAction> {
         match self {
-            Self::Action { action, .. } | Self::CircleAction { action, .. } | Self::ToolChoice { action, .. } | Self::LayerSwipeAction { action, .. } => Some(action),
+            Self::Action { action, .. } | Self::CircleAction { action, .. } | Self::SplitAction { action, .. } | Self::ToolChoice { action, .. } | Self::LayerSwipeAction { action, .. } => Some(action),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn split_menu(&self) -> Option<(&crate::popup::PanelMenuKey, &crate::popup::MenuSource)> {
+        match self {
+            Self::SplitAction { menu_key, source, .. } => Some((menu_key, source)),
             _ => None,
         }
     }
@@ -149,7 +157,7 @@ impl PanelPart {
     pub fn key(&self) -> PanelPartKey {
         use PanelPartKey as K;
         match self {
-            Self::Action { key, .. } | Self::ToolChoice { key, .. } | Self::LayerSwipeAction { key, .. } => K::Action(*key),
+            Self::Action { key, .. } | Self::SplitAction { key, .. } | Self::ToolChoice { key, .. } | Self::LayerSwipeAction { key, .. } => K::Action(*key),
             Self::PaletteSwatch { id, .. } => K::Action(hash_key((2u8, *id))),
             Self::CircleAction { key, .. } => K::CircleAction(*key),
             Self::Menu { key, .. } => K::Menu(key.id),
@@ -483,6 +491,15 @@ pub(crate) fn menu_part_update(part: &PanelPart, anchor: Rect, mount: MountId, s
     Some(Update::intent(source.clone().open(anchor, Some((mount, Some(*node))))).with_focus(*node))
 }
 
+fn split_menu_update(
+    part: Option<&PanelPart>, anchor: Rect, opener: Option<NodeId>, ctx: &PanelEventCtx<'_>, release: bool,
+) -> Option<Update<AppIntent>> {
+    let (key, source) = part?.split_menu()?;
+    if !key.is_live(ctx.snapshot?) { return Some(Update::ignored()); }
+    let upd = Update::intent(source.clone().open(anchor, Some((ctx.panel_mount, opener))));
+    Some(if release { upd.with_release() } else { upd })
+}
+
 pub fn dispatch_standard_panel_event(
     scroll: Option<&mut ScrollView>, sliders: Option<&mut AppSliderGroup>,
     event: PanelEvent<'_, '_>,
@@ -497,6 +514,15 @@ pub fn dispatch_standard_panel_event(
                 Some(sv) => handle_scrollbar_pointer(sv, event, part).unwrap_or_else(Update::ignored),
                 None => Update::ignored(),
             }
+        }
+        PanelEvent::SecondaryClick { part, hit_rect, ctx, .. } => {
+            split_menu_update(part, hit_rect, None, ctx, false).unwrap_or_else(Update::ignored)
+        }
+        PanelEvent::LongPress { part, hit_rect, ctx, .. } => {
+            split_menu_update(part, hit_rect, None, ctx, true).unwrap_or_else(Update::ignored)
+        }
+        PanelEvent::ContextMenu { part, anchor, opener, ctx } => {
+            split_menu_update(Some(part), anchor, Some(opener), ctx, false).unwrap_or_else(Update::ignored)
         }
         PanelEvent::Reconcile { snapshot, .. } => {
             if let Some(sg) = sliders { let _ = sg.reconcile(snapshot.acked_action_seq); }

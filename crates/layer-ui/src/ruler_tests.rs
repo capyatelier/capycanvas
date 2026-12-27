@@ -4964,34 +4964,42 @@ fn choosing_a_guide_works_without_undo_or_dirty_state_and_undo_removes_only_crea
     assert!(dabs.iter().all(|d| (d.center.y - 420.).abs() < 1.5), "active guide A wins even near B's origin");
 }
 
+fn paint_straight_stroke(
+    s: &mut UiSession<Recorder>,
+    seq: &mut u64,
+    start: Point,
+    end: Point,
+    t0: u64,
+) -> Vec<layer_render::Dab> {
+    s.engine.backend_mut().canvas_batches.clear();
+    s.engine.backend_mut().last_style = None;
+    for (i, (phase, pt)) in [
+        (PenPhase::Down, start),
+        (PenPhase::Move, Point { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 }),
+        (PenPhase::Move, end),
+        (PenPhase::Up, end),
+    ].into_iter().enumerate() {
+        let mut ev = event(s, *seq, phase, if phase == PenPhase::Up { 0. } else { 0.8 });
+        ev.device_id = 1;
+        ev.surface_position = on_surface(s, pt);
+        ev.timestamp_ns = t0 + i as u64 * 10_000_000;
+        ev.flags = layer_engine::SampleFlags::PRIMARY;
+        s.pen(ev);
+        *seq += 1;
+    }
+    for step in 0..6 {
+        let t = t0 + 50_000_000 + step * 16_000_000;
+        s.frame(t, t).unwrap();
+    }
+    s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect()
+}
+
 #[test]
 fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
     use crate::session_recovery::tests::{checkpoint, restore};
 
     let mut s = page_session();
-    let paint_stroke = |s: &mut UiSession<Recorder>, seq: &mut u64, start: Point, end: Point, t0: u64| {
-        s.engine.backend_mut().canvas_batches.clear();
-        s.engine.backend_mut().last_style = None;
-        for (i, (phase, pt)) in [
-            (PenPhase::Down, start),
-            (PenPhase::Move, Point { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 }),
-            (PenPhase::Move, end),
-            (PenPhase::Up, end),
-        ].into_iter().enumerate() {
-            let mut ev = event(s, *seq, phase, if phase == PenPhase::Up { 0. } else { 0.8 });
-            ev.device_id = 1;
-            ev.surface_position = on_surface(s, pt);
-            ev.timestamp_ns = t0 + i as u64 * 10_000_000;
-            ev.flags = layer_engine::SampleFlags::PRIMARY;
-            s.pen(ev);
-            *seq += 1;
-        }
-        for step in 0..6 {
-            let t = t0 + 50_000_000 + step * 16_000_000;
-            s.frame(t, t).unwrap();
-        }
-        s.engine.backend().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect::<Vec<_>>()
-    };
+    let paint_stroke = paint_straight_stroke;
 
     pick_ruler(&mut s, RulerKind::Parallel);
     guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
@@ -5085,4 +5093,246 @@ fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
     paused_doc.apply(edit).unwrap();
     fresh.discard_closed_document(paused_doc);
     assert_eq!(fresh.engine.document().page_guide(fresh.active_guide()).map(|r| r.id), Some(radial.id), "paused guides stay paused on reopen");
+}
+
+#[test]
+fn brush_guides_appear_last_before_more_never_save_into_bar_settings_and_keep_priority_at_360px() {
+    let mut s = page_session();
+    let sketch = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&sketch).unwrap()).unwrap()).unwrap();
+    let _ = s.finish_workspace_startup();
+    if !s.command(CommandId::ShowToolSettingsBar).selected {
+        invoke(&mut s, CommandId::ShowToolSettingsBar);
+    }
+
+    let baseline_ids: Vec<String> = s
+        .state()
+        .settings_bar
+        .as_ref()
+        .expect("sketch brush bar")
+        .items
+        .iter()
+        .filter_map(|i| i.setting_id().map(str::to_owned))
+        .collect();
+    assert!(!baseline_ids.iter().any(|id| id == BRUSH_GUIDES_SETTING_ID));
+    assert!(s.brush_guides_menu().is_none());
+    assert!(!s.state().tool_actions.iter().any(|a| a.command == CommandId::SnapRulers));
+
+    pick_ruler(&mut s, RulerKind::Parallel);
+    guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
+    let parallel = s.selected_ruler().unwrap();
+    let layer1 = s.engine.document().working.occurrence.and_then(|at| s.engine.document().artwork.occurrences.id(at));
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: layer1 } }).unwrap();
+    invoke(&mut s, CommandId::Pen);
+
+    let bar = s.state().settings_bar.as_ref().expect("sketch brush bar with guide");
+    let with_guide_ids: Vec<String> = bar.items.iter().filter_map(|i| i.setting_id().map(str::to_owned)).collect();
+    assert_eq!(&with_guide_ids[..baseline_ids.len()], baseline_ids.as_slice());
+    assert_eq!(with_guide_ids.last().map(String::as_str), Some(BRUSH_GUIDES_SETTING_ID));
+    assert_eq!(bar.items.last().unwrap().menu, Some(CanvasBarMenu::Guides));
+    assert!(!bar.entries.iter().any(|e| e.id == BRUSH_GUIDES_SETTING_ID));
+    assert!(!bar.resettable);
+    assert!(s.state().workspace.layout.bar_settings.is_empty());
+
+    let mut widths: Vec<f32> = vec![120.0; 3];
+    widths.push(60.0);
+    let mut fit_items = Vec::new();
+    for id in ["size", "opacity", "flow"] {
+        fit_items.push(CanvasBarItem::plain(
+            ToolOption::Numeric(ToolSetting {
+                preview: false,
+                id,
+                label: id.into(),
+                label_id: MessageId::TOOL_SETTING_SIZE,
+                group_id: "",
+                group: "".into(),
+                numeric: NumericControl::percent(),
+                value: 0.5,
+                details: Default::default(),
+            }),
+            id.into(),
+        ).with_setting(id, CanvasBarFace::ScalarName, CanvasBarRow::Bottom));
+    }
+    fit_items.push(bar.items.last().unwrap().clone());
+    let fit_bar = CanvasBarView {
+        context: bar.context,
+        key: bar.key.clone(),
+        label: None,
+        items: fit_items,
+        entries: Vec::new(),
+        completion: Vec::new(),
+        resettable: false,
+        placement: CanvasBarPlacement::BottomEdge,
+        anchor: None,
+    };
+    let measure = CanvasBarMeasure {
+        context: bar.context,
+        label: 0.0,
+        items: widths,
+        completion: Vec::new(),
+        more: 36.0,
+        height: 36.0,
+        gap: 6.0,
+        padding: 0.0,
+    };
+    let phone_fit = fit_settings_bar_in(&fit_bar, &measure, 336.0, true);
+    let fitted_ids: Vec<&str> = phone_fit.items.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(fitted_ids, vec!["size", "opacity", BRUSH_GUIDES_SETTING_ID]);
+    assert!(phone_fit.more.width > 0.0);
+
+    let layer1_row = s.state().layers.iter().find(|l| l.selected).unwrap().id;
+    invoke(&mut s, CommandId::AddLayer);
+    assert!(!s.has_brush_guides());
+    assert!(s.brush_guides_menu().is_none());
+    let other_layer_ids: Vec<String> = s
+        .state()
+        .settings_bar
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| i.setting_id().map(str::to_owned))
+        .collect();
+    assert_eq!(other_layer_ids, baseline_ids);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: layer1_row, mask: false } }).unwrap();
+    assert!(s.has_brush_guides());
+    assert_eq!(s.engine.document().page_guide(s.active_guide()).map(|r| r.id), Some(parallel.id));
+
+    let paint = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    s.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&paint).unwrap()).unwrap()).unwrap();
+    assert!(s.state().tool_settings_panel().rows.iter().any(|row| {
+        matches!(row, ToolPanelRow::Check(cmd) if cmd.command == CommandId::SnapRulers)
+    }));
+    assert!(s.brush_guides_menu().is_some());
+
+    invoke(&mut s, CommandId::AddLayer);
+    assert!(!s.state().tool_settings_panel().rows.iter().any(|row| {
+        matches!(row, ToolPanelRow::Check(cmd) if cmd.command == CommandId::SnapRulers)
+    }));
+    assert!(s.brush_guides_menu().is_none());
+}
+
+#[test]
+fn brush_guides_menu_switches_guides_none_perspective_directions_and_returns_to_same_brush() {
+    let mut s = page_session();
+    let sketch = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&sketch).unwrap()).unwrap()).unwrap();
+    let _ = s.finish_workspace_startup();
+    if !s.command(CommandId::ShowToolSettingsBar).selected {
+        invoke(&mut s, CommandId::ShowToolSettingsBar);
+    }
+
+    let chosen_brush = layer_core::DefaultBrushPreset::HogFlat as u32;
+    s.dispatch(UiAction::SelectBrush { id: chosen_brush }).unwrap();
+    assert_eq!(s.state().brush.preset, chosen_brush);
+
+    pick_ruler(&mut s, RulerKind::Parallel);
+    guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
+    let parallel = s.selected_ruler().unwrap();
+    pick_ruler(&mut s, RulerKind::Perspective);
+    let persp = s.selected_ruler().unwrap();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let sym = s.selected_ruler().unwrap();
+
+    s.dispatch(UiAction::SelectBrush { id: chosen_brush }).unwrap();
+    s.rulers.selected = None;
+
+    let ctx = s.state().settings_bar.as_ref().expect("brush bar").context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).expect("guides menu");
+    assert_eq!(menu.sections.len(), 3);
+    assert_eq!(menu.sections[0].len(), 3);
+    assert_eq!(menu.sections[0][0].selected, Some(false));
+    assert_eq!(menu.sections[0][1].selected, Some(true));
+    assert_eq!(menu.sections[0][2].selected, Some(false));
+    assert!(!menu.sections[0].iter().any(|item| item.action.as_ref().is_some_and(|a| {
+        let inner = match a.unscoped() {
+            UiAction::Control { input } => input.inner_action().unwrap_or(a),
+            other => other,
+        };
+        *inner == UiAction::Ruler { action: RulerAction::Select { guide: sym.id } }
+    })));
+    assert!(menu.sections[1].len() >= 2 && menu.sections[1].iter().all(|item| item.selected == Some(true)));
+    assert_eq!(menu.sections[2].len(), 1);
+
+    let toggle_dir = menu.sections[1][0].action.clone().unwrap();
+    s.dispatch(toggle_dir).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint);
+    let updated_persp = s.engine.document().rulers().find(|r| r.id == persp.id).unwrap();
+    assert!(updated_persp.geometry.perspective().unwrap().off.contains(0));
+
+    s.files.saved_checkpoint = s.engine.checkpoint();
+    s.files.unpublished = false;
+    s.refresh_file_state();
+    let undo_before = s.engine.undo_len();
+
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    let pick_parallel = menu.sections[0][0].action.clone().unwrap();
+    s.dispatch(pick_parallel).unwrap();
+    assert_eq!(s.engine.undo_len(), undo_before);
+    assert!(!s.state().document_file.modified);
+    assert!(s.guide_works(&parallel) && !s.guide_works(&updated_persp));
+
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    assert_eq!(menu.sections.len(), 2);
+    let pick_none = menu.sections[0].last().unwrap().action.clone().unwrap();
+    s.dispatch(pick_none).unwrap();
+    assert_eq!(s.engine.undo_len(), undo_before);
+    assert!(!s.state().document_file.modified);
+    assert_eq!(s.rulers.choice, rulers::GuideChoice::None);
+    assert!(!s.guide_works(&parallel) && s.guide_works(&sym));
+
+    let mut seq = 1u64;
+    let free = paint_straight_stroke(&mut s, &mut seq, Point { x: 200., y: 200. }, Point { x: 300., y: 280. }, 10_000_000);
+    assert!(free.iter().any(|d| (d.center.y - 200.).abs() > 30.));
+    assert!(s.engine.backend().last_style.as_ref().unwrap().symmetry.is_some());
+
+    invoke(&mut s, CommandId::SnapRulers);
+    invoke(&mut s, CommandId::SnapRulers);
+    assert_eq!(s.rulers.choice, rulers::GuideChoice::None);
+
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(!s.rulers.snapping && !s.command(CommandId::SnapRulers).selected);
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    let pick_none_again = menu.sections[0].last().unwrap().action.clone().unwrap();
+    s.dispatch(pick_none_again).unwrap();
+    assert!(!s.rulers.snapping, "picking None while Snap is off keeps Snap off");
+
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    let pick_parallel_on = menu.sections[0][0].action.clone().unwrap();
+    s.dispatch(pick_parallel_on).unwrap();
+    assert!(s.rulers.snapping && s.command(CommandId::SnapRulers).selected, "picking a guide in magnet menu turns Snap on");
+    assert!(s.guide_works(&parallel));
+    let snapped = paint_straight_stroke(&mut s, &mut seq, Point { x: 200., y: 200. }, Point { x: 300., y: 280. }, 100_000_000);
+    assert!(snapped.iter().all(|d| (d.center.y - 200.).abs() < 1.0), "stroke catches newly chosen guide immediately");
+
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(!s.rulers.snapping);
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    let pick_same_parallel = menu.sections[0][0].action.clone().unwrap();
+    s.dispatch(pick_same_parallel).unwrap();
+    assert!(s.rulers.snapping && s.guide_works(&parallel), "picking the already-active guide while Snap is off turns Snap on");
+
+    let ctx = s.state().settings_bar.as_ref().unwrap().context;
+    let menu = s.canvas_bar_choice_menu(ctx, CanvasBarMenu::Guides.id()).unwrap();
+    let adjust = menu.sections.last().unwrap()[0].action.clone().unwrap();
+    s.dispatch(adjust).unwrap();
+    assert!(matches!(s.layer_interaction.tool, LayerCanvasTool::Ruler { .. }));
+    assert!(s.selected_ruler().is_some());
+
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(!s.rulers.snapping);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: persp.id } }).unwrap();
+    assert!(!s.rulers.snapping, "selecting a guide in Ruler tool leaves Snap off");
+    invoke(&mut s, CommandId::SnapRulers);
+
+    pick_ruler(&mut s, RulerKind::Radial);
+    s.dispatch(UiAction::PreviousTool).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint);
+    assert_eq!(s.state().brush.preset, chosen_brush);
 }

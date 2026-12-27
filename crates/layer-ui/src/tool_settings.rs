@@ -11,17 +11,18 @@ pub(crate) mod profiles;
 
 /// Reusable tool settings actions. Labels, enabled/checked state and shortcuts
 /// come from the same command model as menus and toolbar tiles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(into = "ToolSettingActionView")]
 pub struct ToolSettingAction {
     pub command: crate::CommandId,
     pub checkable: bool,
     pub(crate) reset_default: bool,
+    pub menu: Option<Arc<crate::ContextMenu>>,
 }
 
 impl ToolSettingAction {
     pub(crate) const fn new(command: crate::CommandId, checkable: bool) -> Self {
-        Self { command, checkable, reset_default: false }
+        Self { command, checkable, reset_default: false, menu: None }
     }
     pub(crate) const fn with_default(mut self, reset_default: bool) -> Self {
         self.reset_default = reset_default;
@@ -75,7 +76,7 @@ macro_rules! tool_action_groups {
             pub fn label(self) -> Arc<str> { self.localized_label(&Localizer::shared(UiLanguage::English)) }
         }
         impl ToolSettingAction {
-            pub fn group(self) -> Option<ToolActionGroup> {
+            pub fn group(&self) -> Option<ToolActionGroup> {
                 match self.command {
                     $($(crate::CommandId::$command)|+ => Some(ToolActionGroup::$group),)+
                     _ => None,
@@ -121,7 +122,7 @@ impl ToolActionRow {
     pub fn hides_disabled(self) -> bool { self == Self::Brush }
 }
 impl ToolSettingAction {
-    pub fn row(self) -> Option<ToolActionRow> {
+    pub fn row(&self) -> Option<ToolActionRow> {
         ToolActionRow::ALL.iter().copied().find(|row| row.commands().contains(&self.command))
     }
 }

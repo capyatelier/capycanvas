@@ -689,7 +689,9 @@ impl UiSnapshot {
             || self.layout.phone.bound_sliders != state.phone.bound_sliders;
         let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation
             || self.brush.toolbar_context != state.toolbar_context();
-        let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
+        let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW)
+            || toolbar_context_changed
+            || self.brush.tool_actions != state.tool_actions;
         let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
             || (has(regions::HOST) && self.document.new_drawing != state.new_drawing)
             || (has(regions::COMMANDS) && self.document.layer_tools.footer != state.layer_tools.footer);
@@ -1212,7 +1214,7 @@ impl UiSnapshot {
             }
         }
         if !Arc::ptr_eq(&self.settings_bar, &next.settings_bar)
-            || (mask & (regions::SETTINGS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
+            || (mask & (regions::DOCUMENT | regions::SETTINGS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
         {
             fn choices(b: &crate::CanvasBarView) -> impl Iterator<Item = &crate::CanvasBarItem> {
                 b.items.iter()
@@ -1221,7 +1223,9 @@ impl UiSnapshot {
                     .filter(|item| item.dropdown_in(true).is_some())
             }
             if let Some(bar) = next.settings_bar.as_ref().as_ref() {
-                let unchanged = (mask & regions::SETTINGS) == 0
+                let has_guides = bar.items.iter().any(|item| item.menu == Some(crate::CanvasBarMenu::Guides));
+                let unchanged = !has_guides
+                    && (mask & regions::SETTINGS) == 0
                     && self.settings_bar.as_ref().as_ref().is_some_and(|prev| {
                         prev.context == bar.context && choices(prev).eq(choices(bar))
                     });

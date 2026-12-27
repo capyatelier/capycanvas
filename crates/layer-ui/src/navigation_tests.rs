@@ -900,7 +900,7 @@ mod navigation_controls {
                     let options = s.state.tool_options();
                     assert_eq!(s.state.tool_extra.len(), 2);
                     assert!(options.iter().any(|option| matches!(option,
-                        ToolOption::Action {state,checkable:true} if state.id == CommandId::CenterZoomClicks && state.icon.is_none())));
+                        ToolOption::Action {state,checkable:true,..} if state.id == CommandId::CenterZoomClicks && state.icon.is_none())));
                     for extra in &s.state.tool_extra {
                         assert!(options.iter().any(|option|option == extra), "Zoom settings belong in Tool Options on {platform:?}");
                     }
