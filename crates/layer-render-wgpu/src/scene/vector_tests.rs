@@ -2083,17 +2083,19 @@ fn zooming_past_one_hundred_percent_keeps_finer_stand_in_and_sharp_vector_motion
     assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
 
     let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    r.frame_pace.pin(0., [crate::scene::PASS_TAPS; 2]);
     loop {
         r.submit(FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
         r.wait_idle().unwrap();
         assert_eq!(r.scale_display.as_ref().unwrap().plan.level, -2);
         let page = r.presentation_page(Some(v4)).expect("zoomed transition must remain presentable");
-        if !r.metrics.frame_composited_pages.is_empty() {
-            assert_eq!(page.stand_in_scale(), 1.0, "zooming 1x->4x across >4 pages must keep the level-0 stand-in while finer cells refine");
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "level -2 must start refining within timeout");
+        if page.is_whole() { break; }
+        assert!(page.covers_view(), "a gap in the finer view shows nothing");
+        let (stand_in, whole_picture) = (page.stand_in_scale(), page.next_scale() / 2.);
+        assert!(if stand_in != 0. { stand_in == 1. } else { whole_picture <= 1. }, "zooming 1x->4x must keep the level-0 picture while finer cells refine: stand-in {stand_in}, whole picture {whole_picture}");
+        assert!(std::time::Instant::now() < deadline, "level -2 must finish refining within timeout");
     }
+    crate::test_support::pace(&mut r);
     submit_ready(&mut r, FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) });
 
     let items: Arc<std::collections::BTreeSet<ItemId>> = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
