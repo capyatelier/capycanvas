@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AssetId, BrushCombine, BrushExecution, BrushMapping, BrushRule, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondColorSource,
+    AssetId, BrushCombine, BrushExecution, BrushMapping, BrushRule, BrushSensor, BrushSnapshot, BrushTip, BrushTipImage, DefaultBrushPreset, SecondColorSource,
     TaperMode, default_brush,
 };
 use needs::View;
@@ -74,12 +74,14 @@ fn without_what_the_engine_ignores(mut b: BrushSnapshot, recipe: &Recipe) -> Bru
 
 fn rules_as_compiled(brush: &mut BrushSnapshot, spoken: impl Fn(usize) -> bool) {
     let steps = std::mem::replace(&mut brush.path.fade_steps, 0).max(1) as f32;
-    let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, _)| spoken(*index)).map(|(_, mapping)| {
+    let compiled = |mapping: &BrushMapping| {
         let mut mapping = mapping.clone();
         mapping.change_ranges(BrushSensor::FadeSteps, |end| end * steps);
         let said = mapping.rule.take().filter(|rule| rule.curve.is_some() || rule.scale.is_some() || !rule.when.is_empty());
         BrushMapping { rule: said.map(|rule| BrushRule { key: 0, ..(*rule).clone() }.into()), ..mapping }
-    }).collect();
+    };
+    brush.tip_images = brush.tip_images.iter().map(|image| BrushTipImage { rules: image.rules.iter().map(compiled).collect(), ..image.clone() }).collect();
+    let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, _)| spoken(*index)).map(|(_, mapping)| compiled(mapping)).collect();
     mappings.sort_by_key(|mapping| mapping.target as u8);
     brush.mappings = mappings.into();
 }

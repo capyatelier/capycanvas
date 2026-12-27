@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 278] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 297] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1173,6 +1173,25 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 278] = [
     (layer_core::tip_masks::SPLAYED_TUFTS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_DRY_BRISTLES),
     (layer_core::tip_masks::SLAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
     (layer_core::tip_masks::VINE_STICK_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_01_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_02_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_03_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_04_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_05_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_06_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_07_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_HEIGHT_08B_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_01_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_02_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_03_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_04_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_05_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_06_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_01_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_02_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_03_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_04_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_05_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

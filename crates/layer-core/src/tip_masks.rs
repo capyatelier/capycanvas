@@ -302,6 +302,25 @@ image_tips! {
     SPLAYED_TUFTS_TIP_ASSET = "splayed-tufts";
     SLAB_TIP_ASSET = "slab";
     VINE_STICK_TIP_ASSET = "vine-stick";
+    SEA_SPONGE_HEIGHT_01_TIP_ASSET = "sea-sponge-height-01";
+    SEA_SPONGE_HEIGHT_02_TIP_ASSET = "sea-sponge-height-02";
+    SEA_SPONGE_HEIGHT_03_TIP_ASSET = "sea-sponge-height-03";
+    SEA_SPONGE_HEIGHT_04_TIP_ASSET = "sea-sponge-height-04";
+    SEA_SPONGE_HEIGHT_05_TIP_ASSET = "sea-sponge-height-05";
+    SEA_SPONGE_HEIGHT_06_TIP_ASSET = "sea-sponge-height-06";
+    SEA_SPONGE_HEIGHT_07_TIP_ASSET = "sea-sponge-height-07";
+    SEA_SPONGE_HEIGHT_08B_TIP_ASSET = "sea-sponge-height-08b";
+    TOOTHBRUSH_MIST_01_TIP_ASSET = "toothbrush-mist-01";
+    TOOTHBRUSH_MIST_02_TIP_ASSET = "toothbrush-mist-02";
+    TOOTHBRUSH_MIST_03_TIP_ASSET = "toothbrush-mist-03";
+    TOOTHBRUSH_MIST_04_TIP_ASSET = "toothbrush-mist-04";
+    TOOTHBRUSH_MIST_05_TIP_ASSET = "toothbrush-mist-05";
+    TOOTHBRUSH_MIST_06_TIP_ASSET = "toothbrush-mist-06";
+    TOOTHBRUSH_MIST_DROPS_01_TIP_ASSET = "toothbrush-mist-drops-01";
+    TOOTHBRUSH_MIST_DROPS_02_TIP_ASSET = "toothbrush-mist-drops-02";
+    TOOTHBRUSH_MIST_DROPS_03_TIP_ASSET = "toothbrush-mist-drops-03";
+    TOOTHBRUSH_MIST_DROPS_04_TIP_ASSET = "toothbrush-mist-drops-04";
+    TOOTHBRUSH_MIST_DROPS_05_TIP_ASSET = "toothbrush-mist-drops-05";
 }
 
 macro_rules! stroke_textures {
@@ -362,6 +381,8 @@ stroke_textures! {
     SCUFFS_STROKE_TEXTURE = "scuffs";
     DRY_TUFTS_STROKE_TEXTURE = "dry-tufts";
     VEIL_TOOTH_STROKE_TEXTURE = "veil-tooth";
+    THICK_OIL_BODY_2_STROKE_TEXTURE = "thick-oil-body-2";
+    BRIGHTLING_LOOSE_FRINGE_2_STROKE_TEXTURE = "brightling-loose-fringe-2";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {
