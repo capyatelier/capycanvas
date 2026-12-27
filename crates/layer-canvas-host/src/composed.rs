@@ -30,6 +30,7 @@ pub struct ComposedFrame {
     pub texture: wgpu::Texture,
     pub elevated: Vec<ElevatedComposedLayer>,
     pub geometry: u64,
+    pub turned_at: u64,
     pub physical: [u32; 2],
     pub scale: f64,
     pub corner_radius: f32,
@@ -43,15 +44,11 @@ pub struct ComposedFrame {
     pub lease: Option<Arc<dyn FrameLease>>,
 }
 
-pub trait FrameLease: MaybeSend + MaybeSync {}
-
-impl<T: MaybeSend + MaybeSync> FrameLease for T {}
+pub trait FrameLease: MaybeSend + MaybeSync {
+    fn commit(&self) {}
+}
 
 impl ComposedFrame {
-    pub fn shows_over(&self, canvas_geometry: u64, canvas_extent: [u32; 2]) -> bool {
-        self.geometry >= canvas_geometry && self.physical == canvas_extent
-    }
-
     pub fn self_contained_ui(&self) -> bool {
         self.covers_canvas || self.hides_content
     }

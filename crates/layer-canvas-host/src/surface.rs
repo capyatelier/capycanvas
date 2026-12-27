@@ -145,9 +145,11 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     fn attached(&self) -> bool {
         true
     }
-    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
-        present();
-        true
+    fn present_if_permitted(
+        &mut self,
+        _handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
+    ) -> Option<Result<bool, String>> {
+        None
     }
     fn compositor_gpu(&mut self) -> Result<Option<String>, String>;
     fn target(&self) -> wgpu::SurfaceTargetUnsafe;

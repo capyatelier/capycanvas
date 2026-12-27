@@ -1698,6 +1698,7 @@ impl BackdropBlur {
         let turns = turns % 4;
         if self.turns != turns {
             self.turns = turns;
+            self.invalidate();
             self.uploaded.store(false, Ordering::Release);
         }
         let extent = if turns.is_multiple_of(2) { logical } else { [logical[1], logical[0]] };

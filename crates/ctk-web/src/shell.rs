@@ -640,7 +640,7 @@ impl WebShell {
             display_density: ctk::DisplayDensity::from_logical_ppi(ctk::DisplayDensity::WEB_LOGICAL_PPI),
             ..ShellLayout::default()
         };
-        self.input.link.publish_layout(layout, self.serial, false, now_ns());
+        self.input.publish_layout(layout, self.serial, false, now_ns());
     }
 
     fn safe_area(&self) -> EdgeInsets {

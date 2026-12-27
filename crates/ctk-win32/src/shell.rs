@@ -1162,8 +1162,12 @@ impl ShellState {
             screen: screen_metrics(self.hwnd),
             ..ShellLayout::default()
         };
+        self.sync_content_sink();
+        let sink = self.content.sink();
+        let layout = self.router.store_layout(layout, input_ns, |action| {
+            ctk_runtime::router::dispatch_content_action(sink, action);
+        });
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&layout, self.configure_serial, self.resizing, input_ns);
-        self.shared.shell.layout.store(Arc::new(layout));
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.content.send_geometry(&self.shared);

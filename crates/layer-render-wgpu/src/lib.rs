@@ -195,8 +195,7 @@ pub use thumbnails::ThumbnailBatch;
 mod source_thumbnails;
 pub use present::{
     OverviewPlacement, PaperCopyRegion, PresentedCanvasFrame, PresentedPaperCopy, TargetRetention,
-    ViewportPresenter, copy_presented_paper, native_quarter_turns, pre_rotate_surface,
-    presented_paper_copy_region,
+    ViewportPresenter, copy_presented_paper, presented_paper_copy_region,
 };
 pub use present_screen::ScreenCheck;
 

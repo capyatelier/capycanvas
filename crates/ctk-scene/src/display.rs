@@ -1486,6 +1486,7 @@ impl HitTestRegions {
     pub fn with_content_dismissal(mut self, dismissal: Option<PresentedContentDismissal>) -> Self { self.9 = dismissal.map(Box::new); self }
     pub fn with_transform_bands(mut self, bands: Vec<(TransformClipBand, [f32; 2])>) -> Self { self.10 = Arc::from(bands); self }
     pub fn corner_curve(&self) -> CornerCurve { self.5 }
+    pub fn scroll_viewports(&self) -> &[(ScrollId, Rect, [f32; 2])] { &self.6 }
     pub fn preferences_open(&self) -> bool { self.7 }
     pub fn edge_candidate(&self) -> Option<&PresentedEdgeCandidate> { self.8.as_deref() }
     pub fn content_dismissal(&self) -> Option<&PresentedContentDismissal> { self.9.as_deref() }

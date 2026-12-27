@@ -87,29 +87,6 @@ impl OverviewPlacement {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
-pub fn native_quarter_turns(surface: &wgpu::Surface<'_>, adapter: &wgpu::Adapter) -> Result<u32, String> {
-    match unsafe { (surface.as_hal::<wgpu::hal::api::Vulkan>(), adapter.as_hal::<wgpu::hal::api::Vulkan>()) } {
-        (Some(surface), Some(adapter)) => surface.pre_rotate(&adapter).map_err(|error| error.to_string()),
-        _ => Ok(0),
-    }
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
-pub fn native_quarter_turns(_surface: &wgpu::Surface<'_>, _adapter: &wgpu::Adapter) -> Result<u32, String> {
-    Ok(0)
-}
-
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
-pub fn pre_rotate_surface(surface: &wgpu::Surface<'_>, clockwise_quarter_turns: u32) {
-    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
-        surface.set_pre_rotation(clockwise_quarter_turns);
-    }
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
-pub fn pre_rotate_surface(_surface: &wgpu::Surface<'_>, _clockwise_quarter_turns: u32) {}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TargetRetention {
     #[default]
@@ -483,6 +460,8 @@ pub struct ViewportPresenter {
     held: Option<crate::HeldCanvas>,
     held_draw: Option<crate::present_transition::TransitionDraw>,
     held_generation: u64,
+    committed_generation: u64,
+    min_held_generation: u64,
     held_alpha: layer_render::CanvasFade,
     held_fade_started_ns: Option<u64>,
     reduced_motion: bool,
@@ -1542,6 +1521,8 @@ impl ViewportPresenter {
             held: None,
             held_draw: None,
             held_generation: 0,
+            committed_generation: 0,
+            min_held_generation: 0,
             held_alpha: Default::default(),
             held_fade_started_ns: None,
             reduced_motion: false,
@@ -1782,7 +1763,19 @@ impl ViewportPresenter {
         }
     }
 
-    pub fn has_compatible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32) -> bool {
+    pub fn committed_generation(&self) -> u64 {
+        self.committed_generation
+    }
+
+    pub fn set_committed_generation(&mut self, generation: u64) {
+        self.committed_generation = generation;
+    }
+
+    pub fn set_min_held_generation(&mut self, generation: u64) {
+        self.min_held_generation = generation;
+    }
+
+    pub fn has_compatible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32, min_generation: u64) -> bool {
         let view = ViewState {
             width_px: physical[0].max(1),
             height_px: physical[1].max(1),
@@ -1794,7 +1787,7 @@ impl ViewportPresenter {
         });
         self.held.as_ref().is_some_and(|held| {
             held.canvas.is_some()
-                && held.compatible(&renderer.device, size, self.format, self.color, quarter_turns)
+                && held.compatible(&renderer.device, size, self.format, self.color, quarter_turns, min_generation)
                 && held.covers(renderer.presentation.document, presented)
         })
     }
@@ -1822,7 +1815,7 @@ impl ViewportPresenter {
         self.tab_switch_fade_end_ns().is_some()
     }
 
-    fn invalidate_unsubmitted_uploads(&mut self) {
+    fn invalidate_unsubmitted_uploads(&mut self, clear_fill: bool) {
         self.history.invalidate();
         self.camera_data = None;
         self.source_camera = None;
@@ -1835,17 +1828,32 @@ impl ViewportPresenter {
         if let Some(draw) = &mut self.held_draw {
             draw.invalidate();
         }
+        self.sharp_rail = None;
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.clear_sharp_rail();
+            backdrop.invalidate();
+        }
+        for slot in &mut self.elevated_backdrops {
+            slot.blur.invalidate();
+        }
+        if let Some(still) = &mut self.still {
+            still.blurred = false;
+        }
+        if clear_fill {
+            self.fill_before = None;
+            self.bind_group = None;
+        }
     }
 
     pub fn commit_present(&mut self, presented: bool) {
         let Some(commit) = self.pending_commit.take() else {
             if !presented {
-                self.invalidate_unsubmitted_uploads();
+                self.invalidate_unsubmitted_uploads(false);
             }
             return;
         };
         if !presented {
-            self.invalidate_unsubmitted_uploads();
+            self.invalidate_unsubmitted_uploads(commit.capture_before);
             return;
         }
         self.target_displayed = true;
@@ -1917,6 +1925,7 @@ impl ViewportPresenter {
             self.committed_shade_data = None;
             self.committed_overviews.clear();
             self.committed_held_navigator = false;
+            self.committed_generation = 0;
             self.history.invalidate();
         }
     }
@@ -2236,7 +2245,13 @@ impl ViewportPresenter {
     /// Rotate the logical viewport into a display's native buffer orientation.
     /// Cursor, selection and Navigator coordinates remain in logical pixels.
     pub fn set_surface_rotation(&mut self, clockwise_quarter_turns: u32) {
-        self.quarter_turns = clockwise_quarter_turns % 4;
+        let turns = clockwise_quarter_turns % 4;
+        if self.quarter_turns == turns {
+            return;
+        }
+        self.quarter_turns = turns;
+        self.set_target_retention(self.retention);
+        self.invalidate_unsubmitted_uploads(true);
     }
 
     pub fn quarter_turns(&self) -> u32 { self.quarter_turns }
@@ -2381,8 +2396,15 @@ impl ViewportPresenter {
         } else {
             drawing.document.map(|(_,id)|id)
         };
+        let captured_gen = if old_canvas_alpha == Some(1.0) && let Some(old) = old_held.as_ref() {
+            old.generation
+        } else if old_canvas_alpha.is_some() && let Some(old) = old_held.as_ref() {
+            self.committed_generation.min(old.generation)
+        } else {
+            self.committed_generation
+        };
         let held=crate::HeldCanvas::new(&self.transition_device,size,self.format,self.color,captured_doc,canvas,navigator)
-            .with_blended_papers(paper_layers, paper_count, paper_turns);
+            .with_blended_papers(paper_layers, paper_count, paper_turns, captured_gen);
         held.retain_until_complete(&self.transition_device,encoder);
         Some(held)
     }
@@ -2688,7 +2710,7 @@ impl ViewportPresenter {
         }
         Ok(Some(texture))
     }
-    fn buffer_extent(view:ViewState, quarter_turns:u32)->[u32;2] {
+    pub fn buffer_extent(view:ViewState, quarter_turns:u32)->[u32;2] {
         if quarter_turns.is_multiple_of(2) {[view.width_px,view.height_px]} else {[view.height_px,view.width_px]}
     }
     #[allow(clippy::too_many_arguments)]
@@ -3165,7 +3187,7 @@ impl ViewportPresenter {
         let margin = self.backdrop_margin().unwrap_or(0) as f32;
         let Some(held)=self.held.as_ref().filter(|held| {
             held.canvas.is_some()
-                && held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns)
+                && held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns, self.min_held_generation)
                 && held.covers(renderer.presentation.document, presented)
                 && self.recipes.transition.pipeline.ready()
         }) else {return Ok(None);};
@@ -3195,7 +3217,7 @@ impl ViewportPresenter {
         let Some(held) = self.held.as_ref() else {
             return (layer_render::CanvasFade::default(), None, false, false, false);
         };
-        if !held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns)
+        if !held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns, self.min_held_generation)
             || !held.covers(renderer.presentation.document, renderer.presentation.showing)
         {
             return (layer_render::CanvasFade::default(), None, true, true, true);
@@ -3361,8 +3383,8 @@ impl ViewportPresenter {
         override_page: Option<crate::scene::scale::PresentedPage<'_>>,
     ) -> Result<(), GpuRasterError> {
         if !self.pipelines_ready(renderer) { return Ok(()); }
-        if self.pending_commit.take().is_some() {
-            self.invalidate_unsubmitted_uploads();
+        if let Some(commit) = self.pending_commit.take() {
+            self.invalidate_unsubmitted_uploads(commit.capture_before);
         }
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
         let main_presentation = self.presentation_for_main(renderer, page.as_ref());
@@ -5774,5 +5796,57 @@ mod tests {
             after_commit_clear.navigator.is_none(),
             "committed frame with cleared placements must drop navigator crop"
         );
+    }
+
+    #[test]
+    fn set_surface_rotation_invalidates_retained_caches_and_rejects_mismatched_held() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        let extent = [64u32, 32];
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let surround = [0.1, 0.1, 0.1, 1.0];
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let mut doc = paint_document(extent, "rot-cache");
+        set_source(&mut doc, layer_core::color::source::rgba8_source(extent, |_, _| [200, 40, 40, 255]));
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc.scene(), extent));
+        let mut presenter = ViewportPresenter::for_renderer(&r, format);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let (_tex, target) = crate::create_target(r.device(), extent, format, "rot target");
+        presenter.present(&r, &target, view, surround).unwrap();
+        presenter.set_committed_generation(1);
+        assert!(presenter.history.valid());
+        assert!(presenter.camera_data.is_some());
+        presenter.set_surface_rotation(0);
+        assert!(presenter.history.valid(), "unchanged surface rotation must not invalidate history");
+
+        let held0 = presenter.capture_held(r.device(), r.queue()).unwrap();
+        assert_eq!(held0.generation, 1);
+        presenter.adopt_held(Some(held0.clone()));
+        assert!(presenter.has_compatible_held(&r, extent, 0, 0));
+        assert!(presenter.has_compatible_held(&r, extent, 0, 1));
+        assert!(!presenter.has_compatible_held(&r, extent, 0, 2), "held frame at gen 1 must not satisfy bound 2 after 180 turn with q=0");
+        assert!(!presenter.has_compatible_held(&r, [extent[1], extent[0]], 1, 0), "held frame at q=0 must not match mismatched q=1");
+        assert!(!presenter.has_compatible_held(&r, extent, 2, 0), "held frame at q=0 must not match mismatched q=2");
+
+        let mut doc_b = paint_document(extent, "rot-tab-b");
+        set_source(&mut doc_b, layer_core::color::source::rgba8_source(extent, |_, _| [20, 60, 220, 255]));
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        let mut p_b = ViewportPresenter::for_renderer(&r, format);
+        pollster::block_on(p_b.prepare(&r)).unwrap();
+        p_b.adopt_held(Some(held0.with_crossfade_distinct(true)));
+        p_b.set_min_held_generation(2);
+        let (tex_b, target_b) = crate::create_target(r.device(), extent, format, "rot tab b");
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        p_b.set_committed_generation(2);
+        let px = &crate::layer_tests::page_bytes(&r, &tex_b)[..4];
+        assert!(px[2] > 180 && px[0] < 60, "tab switch after 180 turn at q=0 must not fade pre-turn red paper over blue doc: {px:?}");
+        assert!(p_b.held.is_none(), "stale pre-turn held picture must be dropped on commit");
+
+        presenter.set_surface_rotation(1);
+        assert_eq!(presenter.quarter_turns(), 1);
+        assert!(!presenter.history.valid(), "changing surface rotation must invalidate retained history");
+        assert!(presenter.camera_data.is_none());
+        assert!(presenter.fill_before.is_none());
+        assert!(presenter.sharp_rail.is_none());
     }
 }

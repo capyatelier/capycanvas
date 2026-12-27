@@ -92,6 +92,56 @@ fn fill_reveal_presents_before_after_and_circles_without_raster_work() {
 }
 
 #[test]
+fn fill_reveal_cleared_before_180_turn_drops_populated_cache_at_same_extent() {
+    let extent = [64; 2];
+    let mut document = paint_document(extent, "Fill turn");
+    set_source(
+        &mut document,
+        layer_core::color::source::rgba8_source(extent, |_, y| if y < 32 { [0, 0, 255, 255] } else { [0, 255, 0, 255] }),
+    );
+    let target = target(&document);
+    let renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let mut engine = CanvasEngine::new(renderer, document, input_queue(8).1, view(extent), ViewTransform::IDENTITY).unwrap();
+    flush_engine(&mut engine);
+    let snapshot = engine.document().clone();
+    submit_settled(engine.backend_mut(), packet(snapshot.scene(), extent));
+    let mut presenter = ViewportPresenter::for_renderer(engine.backend(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    presenter.set_target_retention(crate::TargetRetention::Kept);
+    pollster::block_on(presenter.prepare(engine.backend())).unwrap();
+    let (texture, surface) = crate::create_target(engine.backend().device(), extent, wgpu::TextureFormat::Rgba8UnormSrgb, "fill turn viewport");
+    let present_view = |presenter: &mut ViewportPresenter, engine: &CanvasEngine<WgpuRasterizer>, v: layer_render::ViewState| {
+        presenter.present(engine.backend(), &surface, v, [1.; 4]).unwrap();
+        crate::layer_tests::page_bytes(engine.backend(), &texture)
+    };
+    let mut coverage = reveal_all(extent, [0; 2]);
+    coverage.source.default_coverage = 0.;
+    coverage.selection = Some(Selection::polygon(vec![Point { x: 24., y: 24. }, Point { x: 40., y: 24. }, Point { x: 40., y: 40. }, Point { x: 24., y: 40. }]).unwrap());
+    let operation = RasterOperation {
+        placement: Affine::IDENTITY,
+        coverage,
+        kind: RasterOperationKind::Fill { color: [1., 0., 0., 1.], texture: Default::default(), alpha_locked: false, edges: None, underfill: None },
+    };
+    let reveal = FillReveal { transaction: 9, center: [32.5, 32.5], radius: -1. };
+    engine.set_fill_reveal(Some(reveal));
+    engine.render_frame().unwrap();
+    let _ = present_view(&mut presenter, &engine, view(extent));
+    assert_eq!(presenter.fill_before.as_ref().map(|(id, _)| *id), Some(9));
+    engine.set_fill_preview(Some(FillPreview { transaction: 9, revision: 0, target, operations: vec![operation] }));
+    flush_engine(&mut engine);
+    engine.set_fill_reveal(Some(FillReveal { radius: 8., ..reveal }));
+    engine.render_frame().unwrap();
+    let mid = present_view(&mut presenter, &engine, view(extent));
+    assert_eq!(&mid[(4 * 64 + 4) * 4..][..4], &[0, 0, 255, 255], "pre-turn top corner is blue");
+    let flipped = layer_render::ViewState { width_px: 64, height_px: 64, document_to_surface: [-1., 0., 0., -1., 64., 64.] };
+    engine.set_fill_reveal(None);
+    engine.render_frame().unwrap();
+    let after = present_view(&mut presenter, &engine, flipped);
+    assert!(presenter.fill_before.is_none(), "finishing reveal on 180 turn must clear populated fill_before cache");
+    assert_eq!(&after[(4 * 64 + 4) * 4..][..4], &[0, 255, 0, 255], "180-rotated top corner must show bottom green, not stale pre-turn blue");
+    assert_eq!(&after[(32 * 64 + 32) * 4..][..4], &[255, 0, 0, 255], "center shows fill");
+}
+
+#[test]
 fn a_dropped_fill_frame_is_not_ready_and_the_next_frame_draws_its_fill() {
     let extent=[32;2];
     let document=paint_document(extent,"Dropped fill frame");

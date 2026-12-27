@@ -98,9 +98,20 @@ impl ShellLink {
         self.content.request_close(&self.core);
     }
 
-    pub fn publish_layout(&mut self, layout: ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> SurfaceConfigure {
+    pub fn publish_layout(
+        &mut self,
+        router: &mut InputRouter,
+        layout: ShellLayout,
+        serial: u32,
+        resizing: bool,
+        input_ns: u64,
+    ) -> SurfaceConfigure {
         let geometry_epoch = self.core.shell.layout.load().geometry_epoch.wrapping_add(1).max(1);
-        self.core.shell.layout.store(Arc::new(ShellLayout { geometry_epoch, ..layout }));
+        self.sync_sink();
+        let sink = self.content.sink();
+        router.store_layout(ShellLayout { geometry_epoch, ..layout }, input_ns, |action| {
+            crate::router::dispatch_content_action(sink, action);
+        });
         self.send_configure(serial, resizing, input_ns)
     }
 
@@ -296,6 +307,10 @@ impl InWindowShell {
         self.link.route(&mut self.router, input);
     }
 
+    pub fn publish_layout(&mut self, layout: ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> SurfaceConfigure {
+        self.link.publish_layout(&mut self.router, layout, serial, resizing, input_ns)
+    }
+
     pub fn open_popup(&mut self, spec: PopupOpenSpec, scale: f64) {
         let PopupSlot::Tooltip = spec.slot;
         let _ = self.popups.open(&spec, self.link.core.shell.layout.load().logical_size(), scale, &self.link.comp_tx);
@@ -467,17 +482,65 @@ mod tests {
         let (raw_comp, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))));
         let (raw_ui, ui_rx) = mpsc::channel();
-        let (mut link, bind) = ShellLink::new(core.clone(), comp_tx, ShellUiSender::from_channel(raw_ui));
+        let (mut link, bind) = ShellLink::new(core.clone(), comp_tx.clone(), ShellUiSender::from_channel(raw_ui));
         link.request_close();
         let events = Arc::new(Events::default());
         bind.send(events.clone()).unwrap();
+        let mut router = InputRouter::new(core.clone(), comp_tx, ShellUiSender::from_channel(mpsc::channel().0));
         let layout = ShellLayout { size: SurfaceSize::Physical([800, 600]), scale: 2.0, configured: true, ..ShellLayout::default() };
-        let configure = link.publish_layout(layout.clone(), 7, false, 11);
-        link.publish_layout(layout, 8, true, 12);
+        let configure = link.publish_layout(&mut router, layout.clone(), 7, false, 11);
+        link.publish_layout(&mut router, layout, 8, true, 12);
         assert_eq!((configure.generation, configure.serial, configure.input_ns), (1, 7, 11));
         assert_eq!(core.shell.layout.load().geometry_epoch, 2);
         assert_eq!(*events.0.lock().unwrap(), ["close", "geometry 1", "geometry 2"]);
         assert_eq!(comp_rx.try_iter().filter(|msg| matches!(msg, CompMsg::Configure(_))).count(), 2);
         assert_eq!(ui_rx.try_iter().filter(|msg| matches!(msg, ShellUiMsg::Viewport(_))).count(), 2);
+    }
+
+    #[test]
+    fn in_window_shell_publish_layout_cancels_holds_and_gates_stale_presses_on_turn() {
+        use crate::state::{DisplayRotation, PresentedHitSnapshot, SampledPresentation};
+        use ctk_scene::HitRegionBuilder;
+
+        let (mut shell, _events, ui_rx, _comp_rx) = test_shell(Arc::new(TooltipLayer::default()));
+        let core = Arc::clone(&shell.link.core);
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 200.0, 120.0), true, None);
+        let regions = Arc::new(hits.build());
+        let accept = |seq, generation| {
+            let _ = core.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot { scene_seq: seq, regions: Arc::clone(&regions), geometry_generation: generation, ..Default::default() },
+                direct_scroll_targets: Vec::new(),
+            });
+        };
+        let pointer_phases = |rx: &mpsc::Receiver<ShellUiMsg>| -> Vec<PointerPhase> {
+            rx.try_iter().filter_map(|m| match m { ShellUiMsg::Pointer { phase, .. } => Some(phase), _ => None }).collect()
+        };
+
+        let mut layout = ShellLayout { size: SurfaceSize::Physical([400, 800]), scale: 1.0, configured: true, rotation: Some(DisplayRotation::R0), ..ShellLayout::default() };
+        let c1 = shell.publish_layout(layout.clone(), 1, false, 10);
+        accept(1, c1.generation);
+
+        shell.touch(1, PointerPhase::Down, [80.0, 60.0], 1.0, InputTimestamp::same(20));
+        shell.touch_frame();
+        assert_eq!(pointer_phases(&ui_rx), [PointerPhase::Down]);
+
+        layout.size = SurfaceSize::Physical([800, 400]);
+        layout.rotation = Some(DisplayRotation::R90);
+        let c2 = shell.publish_layout(layout, 2, false, 30);
+        assert_eq!(pointer_phases(&ui_rx), [PointerPhase::Cancel], "web publish_layout turn must cancel active hold before storing");
+
+        shell.touch(1, PointerPhase::Up, [80.0, 60.0], 1.0, InputTimestamp::same(40));
+        shell.touch_frame();
+        shell.touch(2, PointerPhase::Down, [80.0, 60.0], 1.0, InputTimestamp::same(50));
+        shell.touch(2, PointerPhase::Up, [80.0, 60.0], 1.0, InputTimestamp::same(60));
+        shell.touch_frame();
+        assert!(pointer_phases(&ui_rx).is_empty(), "held Up and stale new press after web turn must not fire");
+
+        accept(2, c2.generation);
+        shell.touch(3, PointerPhase::Down, [80.0, 60.0], 1.0, InputTimestamp::same(70));
+        shell.touch(3, PointerPhase::Up, [80.0, 60.0], 1.0, InputTimestamp::same(80));
+        shell.touch_frame();
+        assert_eq!(pointer_phases(&ui_rx), [PointerPhase::Down, PointerPhase::Up], "press after accepted turn generation fires");
     }
 }

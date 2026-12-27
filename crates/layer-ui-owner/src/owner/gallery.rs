@@ -12435,7 +12435,7 @@ mod tests {
             "screen={:?} awaiting={:?} configured={} drawings={} host_error={:?}",
             owner.runtime().gallery.state.screen,
             owner.runtime().awaiting_document_frame,
-            owner.runtime().configured_geometry,
+            owner.runtime().applied_geometry.configured,
             owner.runtime().gallery.state.drawings.len(),
             owner.session().state().host_error,
         );

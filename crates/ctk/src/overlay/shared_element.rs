@@ -518,17 +518,25 @@ impl ScreenSwitch {
         canvas_rect: Rect,
         now_ns: u64,
         motion: SharedElementMotion,
+        remap_from: impl FnOnce(Rect) -> Rect,
     ) {
         let now_ns = self.clock.at(now_ns);
-        let from = self.sample_at(now_ns, motion).hero_rect;
+        let unmapped = self.sample_at(now_ns, motion).hero_rect;
+        let from = unmapped.map(remap_from);
         let rect_same = |a: Rect, b: Rect| {
             (a.x - b.x).abs() <= 0.01
                 && (a.y - b.y).abs() <= 0.01
                 && (a.width - b.width).abs() <= 0.01
                 && (a.height - b.height).abs() <= 0.01
         };
+        let remapped = matches!((unmapped, from), (Some(a), Some(b)) if !rect_same(a, b));
         let (moved, reduced) = match &mut self.state {
-            SwitchState::Settled(_) | SwitchState::Revealing(_) => (false, false),
+            SwitchState::Settled(_) => (false, false),
+            SwitchState::Revealing(reveal) => {
+                reveal.canvas = canvas_rect;
+                self.glide = None;
+                (false, reveal.reduced_motion)
+            }
             SwitchState::Opening { element, canvas, reduced_motion, .. }
             | SwitchState::Closing { element, canvas, reduced_motion, .. }
             | SwitchState::Scrubbing { element, canvas, reduced_motion, .. } => {
@@ -538,14 +546,15 @@ impl ScreenSwitch {
                     let previous_tile = el.tile;
                     el.tile = tile_rect.unwrap_or_else(|| canvas_rect.scale_about_center(motion.grid_scale));
                     el.on_screen = tile_rect.is_some();
-                    (!rect_same(previous_tile, el.tile) || !rect_same(previous_canvas, *canvas), *reduced_motion)
+                    (remapped || !rect_same(previous_tile, el.tile) || !rect_same(previous_canvas, *canvas), *reduced_motion)
                 } else {
                     (false, false)
                 }
             }
         };
         if moved && !reduced && let Some(from) = from {
-            self.glide = Some(Glide { from, start_ns: now_ns });
+            let target = self.sample_at_target(now_ns, motion).hero_rect;
+            self.glide = (!target.is_some_and(|next| rect_same(from, next))).then_some(Glide { from, start_ns: now_ns });
         }
     }
 
@@ -1301,7 +1310,7 @@ mod tests {
 
         let rotated_canvas = Rect::new(0.0, 0.0, 900.0, 1200.0);
         let rotated_tile = Rect::new(20.0, 120.0, 160.0, 120.0);
-        sw.retarget(Some(rotated_tile), rotated_canvas, rev_t + 90_000_000, motion);
+        sw.retarget(Some(rotated_tile), rotated_canvas, rev_t + 90_000_000, motion, |r| r);
         let after_rotate = sw.sample(rev_t + 100_000_000, motion);
         assert!(after_rotate.active);
 
@@ -1333,7 +1342,7 @@ mod tests {
         let retarget_ns = travel_end_ns - glide_ns / 3;
         let _ = sw.advance(retarget_ns, motion, false, false);
         let before = sw.sample(retarget_ns, motion).hero_rect.expect("hero before retarget");
-        sw.retarget(Some(slot_one), canvas, retarget_ns, motion);
+        sw.retarget(Some(slot_one), canvas, retarget_ns, motion, |r| r);
         assert_eq!(sw.sample(retarget_ns, motion).hero_rect, Some(before), "retarget starts continuously where hero was");
 
         let repeat_ns = retarget_ns + glide_ns / 2;
@@ -1341,7 +1350,7 @@ mod tests {
         let mid_before_repeat = sw.sample(repeat_ns, motion);
         assert!(mid_before_repeat.active, "close must stay active past travel_end while glide finishes");
         let probe = sw;
-        sw.retarget(Some(slot_one), canvas, repeat_ns, motion);
+        sw.retarget(Some(slot_one), canvas, repeat_ns, motion, |r| r);
         assert_eq!(
             sw.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
             probe.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
@@ -1657,7 +1666,7 @@ mod tests {
             for step in 0..=250 {
                 let t = step * SAMPLE_NS;
                 if step == 8 {
-                    sw.retarget(Some(first_card), resized, t, motion);
+                    sw.retarget(Some(first_card), resized, t, motion, |r| r);
                     assert_eq!(sw.hero_key(), None);
                 }
                 let s = sw.advance(t, motion, false, false);
@@ -1693,7 +1702,7 @@ mod tests {
 
             let mut scrub = ScreenSwitch::new(ScreenTarget::Primary);
             scrub.scrub_close(None, canvas, ScrubSample { progress: 0.4, now_ns: 0 }, reduced, motion);
-            scrub.retarget(Some(first_card), resized, 16_000_000, motion);
+            scrub.retarget(Some(first_card), resized, 16_000_000, motion, |r| r);
             let mid = scrub.sample(16_000_000, motion);
             assert!(mid.active && mid.hero_rect.is_none() && !mid.hides_tile && !mid.hide_live_canvas);
             let mut cancelled = scrub;
@@ -1825,5 +1834,74 @@ mod tests {
                 && (first_close.height - before.height).abs() < 0.5,
             "first closing frame jumped from {before:?} to {first_close:?}"
         );
+    }
+
+    #[test]
+    fn retarget_with_remaps_opening_closing_scrub_reverse_and_revealing_poses() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let vp = [800.0f32, 800.0];
+        let flip180 = |r: Rect| Rect::new(vp[0] - r.x - r.width, vp[1] - r.y - r.height, r.width, r.height);
+        let rot90 = |r: Rect| Rect::new(r.y, vp[0] - r.x - r.width, r.height, r.width);
+        let tile_a = Rect::new(40.0, 100.0, 200.0, 160.0);
+        let canvas_a = Rect::new(0.0, 0.0, 800.0, 800.0);
+        let tile_b = Rect::new(560.0, 540.0, 200.0, 160.0);
+        let canvas_b = Rect::new(20.0, 20.0, 760.0, 760.0);
+        let near = |a: Rect, b: Rect| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5 && (a.width - b.width).abs() < 0.5 && (a.height - b.height).abs() < 0.5;
+
+        for reduced in [false, true] {
+            let mut opening = ScreenSwitch::new(ScreenTarget::Secondary);
+            opening.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
+            let before = opening.advance(40_000_000, motion, false, false).hero_rect.unwrap();
+            opening.retarget(Some(tile_b), canvas_b, 40_000_000, motion, flip180);
+            let after = opening.sample(40_000_000, motion).hero_rect.unwrap();
+            assert!(near(after, if reduced { canvas_b } else { flip180(before) }), "opening reduced={reduced}: got {after:?} vs {:?}", flip180(before));
+            let settled = opening.advance(2_000_000_000, motion, true, false);
+            assert!(settled.target == ScreenTarget::Primary);
+
+            let mut same_ep = ScreenSwitch::new(ScreenTarget::Secondary);
+            same_ep.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
+            let before_same = same_ep.advance(40_000_000, motion, false, false).hero_rect.unwrap();
+            same_ep.retarget(Some(tile_a), canvas_a, 40_000_000, motion, flip180);
+            let after_same = same_ep.sample(40_000_000, motion).hero_rect.unwrap();
+            assert!(near(after_same, if reduced { canvas_a } else { flip180(before_same) }), "same-endpoint flip reduced={reduced}: got {after_same:?} vs {:?}", flip180(before_same));
+
+            let mut closing = ScreenSwitch::new(ScreenTarget::Primary);
+            closing.begin_close(Some((7, Some(tile_a))), canvas_a, reduced, 0, motion);
+            let before_c = closing.advance(40_000_000, motion, true, false).hero_rect.unwrap();
+            closing.retarget(Some(tile_b), canvas_b, 40_000_000, motion, rot90);
+            let after_c = closing.sample(40_000_000, motion).hero_rect.unwrap();
+            assert!(near(after_c, if reduced { canvas_b } else { rot90(before_c) }), "closing reduced={reduced}: got {after_c:?} vs {:?}", rot90(before_c));
+            assert!(!closing.advance(2_000_000_000, motion, true, false).active);
+
+            let mut scrub = ScreenSwitch::new(ScreenTarget::Primary);
+            scrub.scrub_close(Some((7, Some(tile_a))), canvas_a, ScrubSample { progress: 0.45, now_ns: 0 }, reduced, motion);
+            scrub.retarget(Some(tile_b), canvas_b, 20_000_000, motion, flip180);
+            let s = scrub.sample(20_000_000, motion);
+            assert!(s.active && s.hero_rect.is_some());
+            scrub.commit_scrub(20_000_000, motion);
+            assert!(!scrub.advance(2_000_000_000, motion, true, false).active);
+
+            let mut rev = ScreenSwitch::new(ScreenTarget::Secondary);
+            rev.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
+            let _ = rev.advance(50_000_000, motion, false, false);
+            rev.begin_close(Some((7, Some(tile_a))), canvas_a, reduced, 50_000_000, motion);
+            let before_r = rev.advance(70_000_000, motion, true, false).hero_rect.unwrap();
+            rev.retarget(Some(tile_b), canvas_b, 70_000_000, motion, flip180);
+            let after_r = rev.sample(70_000_000, motion).hero_rect.unwrap();
+            assert!(near(after_r, if reduced { canvas_b } else { flip180(before_r) }), "reverse reduced={reduced}: got {after_r:?}");
+
+            let mut revealing = ScreenSwitch::new(ScreenTarget::Secondary);
+            revealing.begin_open(Some((7, Some(tile_a))), canvas_a, reduced, true, 0, motion);
+            let rev_t = 600_000_000u64;
+            let at_reveal = revealing.advance(rev_t, motion, true, false);
+            assert!(at_reveal.active && !at_reveal.hide_live_canvas && at_reveal.hero_rect == Some(canvas_a));
+            revealing.retarget(Some(tile_b), canvas_b, rev_t + 16_000_000, motion, flip180);
+            let remapped = revealing.sample(rev_t + 16_000_000, motion);
+            assert!(remapped.active && !remapped.hide_live_canvas && remapped.hero_rect == Some(canvas_b), "revealing reduced={reduced} must retarget canvas rect: {remapped:?}");
+            for step in 1..=20 {
+                let _ = revealing.advance(rev_t + 16_000_000 + step * 25_000_000, motion, true, false);
+            }
+            assert!(!revealing.is_animating(), "revealing reduced={reduced} must settle after retarget");
+        }
     }
 }

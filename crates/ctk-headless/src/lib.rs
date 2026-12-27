@@ -401,4 +401,38 @@ mod tests {
         ready.shell.stop();
         thread.join();
     }
+
+    #[test]
+    fn headless_shell_turn_cancels_active_hold_and_swallows_stale_presses() {
+        use ctk::{PointerPhase, WindowInsets};
+        use ctk_runtime::state::{DisplayRotation, RuntimeCore, ShellUiMsg};
+        use ctk_scene::{HitRegionBuilder, Rect};
+
+        let shared = Arc::new(RuntimeCore::default());
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 200.0, 200.0), true, None);
+        shared.ui.set_hit_regions(hits.build());
+        let (ready, controller, ui_rx, thread) = spawn_test_shell(Arc::clone(&shared));
+        while ui_rx.try_recv().is_ok() {}
+        let pointer_phases = || -> Vec<PointerPhase> {
+            ui_rx.try_iter().filter_map(|m| match m { ShellUiMsg::Pointer { phase, .. } => Some(phase), _ => None }).collect()
+        };
+
+        controller.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Down, position_logical: [60.0, 60.0] });
+        controller.sync_shell();
+        assert_eq!(pointer_phases(), [PointerPhase::Down]);
+
+        controller.inject(HeadlessEvent::Insets { insets: WindowInsets::default(), rotation: DisplayRotation::R90 });
+        controller.sync_shell();
+        assert_eq!(pointer_phases(), [PointerPhase::Cancel], "headless turn must cancel active UI hold");
+
+        controller.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Up, position_logical: [60.0, 60.0] });
+        controller.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: [60.0, 60.0] });
+        controller.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Up, position_logical: [60.0, 60.0] });
+        controller.sync_shell();
+        assert!(pointer_phases().is_empty(), "held Up and stale press before accepted turn frame must not fire");
+
+        ready.shell.stop();
+        thread.join();
+    }
 }

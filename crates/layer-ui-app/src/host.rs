@@ -493,9 +493,18 @@ pub(crate) struct ClosingDocument {
 
 impl ClosingDocument {
     pub(crate) fn overlay_live(&mut self, next: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
-        self.latest = next;
+        let prev = std::mem::replace(&mut self.latest, next);
+        if self.latest.geometry_epoch != prev.geometry_epoch
+            || self.latest.phone_turn_generation != prev.phone_turn_generation
+            || self.latest.camera.viewport != prev.camera.viewport
+        {
+            let turns = layer_ui::Camera::quarter_turns_between(prev.camera.rotation, self.latest.camera.rotation);
+            Arc::make_mut(&mut Arc::make_mut(&mut self.shown).camera).resize_rotated(self.latest.camera.viewport, turns);
+        }
         let mut presented = (*self.shown).clone();
         presented.revision = self.latest.revision;
+        presented.geometry_epoch = self.latest.geometry_epoch;
+        presented.phone_turn_generation = self.latest.phone_turn_generation;
         presented.change = self.latest.change;
         presented.acked_action_seq = self.latest.acked_action_seq;
         presented.workspace_ready = self.latest.workspace_ready;

@@ -10,11 +10,11 @@ pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, Output
 pub mod text;
 
 pub use composed::{
-    BackdropMask, BackdropMaskShape, CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeBackdrop,
-    ChromeConfigure, ChromeDamage, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome,
-    ElevatedChromeLayer, ElevatedLayerMasks, GlassClassification, GlassFallback, GlassPunch,
-    MAX_ELEVATED_LAYERS, PresentChrome, RequestFeedback, chrome_coverage, chrome_coverage_range,
-    classify_glass, classify_glass_into, glass_path_triangles,
+    BackdropMask, BackdropMaskShape, CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeAcceptance,
+    ChromeBackdrop, ChromeConfigure, ChromeDamage, ChromeFrame, ChromeOverlay, CommitConfigure,
+    ComposedChrome, ElevatedChromeLayer, ElevatedLayerMasks, GlassClassification, GlassFallback,
+    GlassPunch, MAX_ELEVATED_LAYERS, PresentChrome, RequestFeedback, chrome_coverage,
+    chrome_coverage_range, classify_glass, classify_glass_into, glass_path_triangles,
 };
 pub use compositor::{CompositorDriver, LayerRenderOutput, PassTarget, UiRenderer};
 pub use icons::IconSet;

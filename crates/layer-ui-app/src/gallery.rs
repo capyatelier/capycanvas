@@ -330,18 +330,21 @@ pub(crate) fn hero_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().hero_frame.is_some()
 }
 
+fn hero_images(flight: Option<ActiveGalleryFlight>, progress: f32, doc_aspect: Option<f32>) -> TransitionHeroImages {
+    TransitionHeroImages {
+        presented: flight.and_then(|fl| fl.presented),
+        whole: flight.and_then(|fl| fl.whole),
+        canvas_bounds: flight.map(|fl| fl.canvas_bounds),
+        progress,
+        doc_aspect,
+    }
+}
+
 pub(crate) fn build_transition_hero(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let ctx = inputs.current_frame();
     let f = ctx.frame();
     let Some((rect, radius)) = f.hero_frame else { return };
-    let flight = ctx.state().gallery_flight;
-    let images = TransitionHeroImages {
-        presented: flight.and_then(|fl| fl.presented),
-        whole: flight.and_then(|fl| fl.whole),
-        canvas_bounds: flight.map(|fl| fl.canvas_bounds),
-        progress: f.hero_progress,
-        doc_aspect: f.hero_doc_aspect,
-    };
+    let images = hero_images(ctx.state().gallery_flight, f.hero_progress, f.hero_doc_aspect);
     out.with_effect(f.hero_effect, |out| {
         paint_transition_hero(out, &f.theme, rect, radius, images, f.hero_backing);
     });
@@ -351,10 +354,7 @@ pub(crate) fn glass_still(state: &mut HostState, theme: &layer_ui_kit::CapyTheme
     let flight = state.gallery_flight?;
     let canvas = flight.canvas_bounds;
     let paper = canvas.paper_rect.unwrap_or(canvas.clip_rect);
-    let images = TransitionHeroImages {
-        presented: flight.presented, whole: flight.whole,
-        canvas_bounds: Some(canvas), progress: 0.0, doc_aspect,
-    };
+    let images = hero_images(Some(flight), 0.0, doc_aspect);
     let key = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), theme.colors_fingerprint(), ctk::rect_bits(canvas.clip_rect), ctk::rect_bits(paper),
         canvas.rotated_paper.map(|(r, a)| (ctk::rect_bits(r), a.to_bits())),
@@ -8729,5 +8729,158 @@ mod tests {
         host.update_snapshot(Arc::new(invalidated), now_ns);
         assert_eq!(host.snapshot().unwrap().gallery.borrowed_whole(k1), None, "settled host must drop invalidated texture on consumed close");
         assert!(host.is_gallery_settled(), "invalidating consumed close must not replay travel");
+    }
+
+    #[test]
+    fn flight_retargets_on_breakpoint_resize_180_flip_and_square_turn_with_new_layout() {
+        use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+        let desktop_vp = [1280.0, 800.0];
+        let phone_vp = [390.0, 844.0];
+        let mut session = test_session_with_preset(Platform::Android, [1280, 800], WorkspacePreset::Painter);
+        let _ = session.set_device_class(layer_ui::DeviceClass::Phone);
+        let base = apply_host_measurements(&mut session, desktop_vp, 1.0, 1);
+        let k1 = DrawingKey::new(11).unwrap();
+        let drawing_id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("a.capy").unwrap() };
+        let item = GalleryItem::Drawing(GalleryDrawing {
+            id: drawing_id.clone(), name: "A".into(), stack: None, canvas_size: Some([1200, 900]),
+            modified_ms: 1, bytes: 1, cloud: CloudState::Local, on_this_device: true, open_tab: None,
+            deleted_ms: None, original_stack: None, has_import_report: false, has_import_notes: false, importing: false,
+        });
+        let make_view = |screen, flight| GalleryView {
+            screen,
+            flight,
+            active_drawing: (screen == ScreenMode::Canvas).then(|| drawing_id.clone()),
+            items: vec![item.clone()],
+            ref_keys: Arc::new([(drawing_id.clone(), k1)].into()),
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        let mut now_ns = 1_000_000_000u64;
+        let mut gallery_snap = (*gallery_snapshot(&base, make_view(ScreenMode::Gallery, None))).clone();
+        gallery_snap.geometry_epoch = 1;
+        gallery_snap.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(gallery_snap.clone()), now_ns);
+        prepare_glass(&mut host, true, now_ns);
+        now_ns += 16_000_000;
+        let _ = host.build_scene(desktop_vp, 1.0, Some(true), now_ns);
+
+        let open_f = GalleryFlight::new(next_test_serial(), None, Dir::Open, Target::Card(k1), Phase::Adopted);
+        let mut snap = (*gallery_snapshot(&base, make_view(ScreenMode::Canvas, Some(open_f)))).clone();
+        snap.geometry_epoch = 1;
+        snap.launch = layer_ui::LaunchView::SETTLED;
+        now_ns += 16_000_000;
+        host.update_snapshot(Arc::new(snap.clone()), now_ns);
+        now_ns += 48_000_000;
+        let _ = host.build_scene(desktop_vp, 1.0, Some(true), now_ns);
+        assert!(host.screen_switch().is_animating());
+
+        let mut phone_snap = snap.clone();
+        phone_snap.geometry_epoch = 2;
+        Arc::make_mut(&mut phone_snap.camera).resize([390, 844]);
+        host.update_snapshot(Arc::new(phone_snap), now_ns + 16_000_000);
+        let _ = host.build_scene(phone_vp, 1.0, Some(true), now_ns + 16_000_000);
+        let target_rect = switch_sample(&host, now_ns + 400_000_000).hero_rect.expect("mid-open hero rect");
+        assert!(target_rect.width <= phone_vp[0] + 1.0, "first breakpoint-resize retarget must use new phone layout, got {target_rect:?}");
+
+        let sq_vp = [600.0, 600.0];
+        let mut sq_host = WorkspaceHost::with_platform(Platform::Android);
+        let mut sq_gallery = gallery_snap;
+        Arc::make_mut(&mut sq_gallery.camera).resize([600, 600]);
+        sq_host.update_snapshot(Arc::new(sq_gallery), 1_000_000_000);
+        prepare_glass(&mut sq_host, true, 1_000_000_000);
+        let _ = sq_host.build_scene(sq_vp, 1.0, Some(true), 1_016_000_000);
+        let mut sq_snap = snap.clone();
+        sq_snap.geometry_epoch = 1;
+        Arc::make_mut(&mut sq_snap.camera).resize([600, 600]);
+        sq_host.update_snapshot(Arc::new(sq_snap.clone()), 1_032_000_000);
+        let _ = sq_host.build_scene(sq_vp, 1.0, Some(true), 1_064_000_000);
+        let pre_turn_rect = switch_sample(&sq_host, 1_064_000_000).hero_rect.expect("pre-turn hero");
+
+        let mut sq_rot = sq_snap.clone();
+        sq_rot.geometry_epoch = 2;
+        Arc::make_mut(&mut sq_rot.camera).resize_rotated([600, 600], 1);
+        sq_host.update_snapshot(Arc::new(sq_rot.clone()), 1_080_000_000);
+        let _ = sq_host.build_scene(sq_vp, 1.0, Some(true), 1_080_000_000);
+        let post_rot = switch_sample(&sq_host, 1_080_000_000).hero_rect.expect("post-rot hero");
+        assert_ne!(post_rot, pre_turn_rect, "unchanged-size square 90 deg turn must retarget and remap flight pose");
+
+        let mut closing = crate::host::ClosingDocument { shown: Arc::new(sq_snap.clone()), latest: Arc::new(sq_snap) };
+        let mut sq_180 = sq_rot;
+        sq_180.geometry_epoch = 3;
+        sq_180.phone_turn_generation = 4;
+        Arc::make_mut(&mut sq_180.camera).resize_rotated([600, 600], 2);
+        let overlaid = closing.overlay_live(Arc::new(sq_180));
+        assert_eq!(overlaid.geometry_epoch, 3);
+        assert_eq!(overlaid.phone_turn_generation, 4);
+        assert!((overlaid.camera.rotation - closing.shown.camera.rotation).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dirty_zoomed_close_drops_pre_turn_crop_for_hero_and_glass_and_accepts_late_whole() {
+        use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+        let vp = [600.0, 600.0];
+        let mut session = test_session_with_preset(Platform::Android, [600, 600], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let k1 = DrawingKey::new(22).unwrap();
+        let drawing_id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("dirty.capy").unwrap() };
+        let item = GalleryItem::Drawing(GalleryDrawing {
+            id: drawing_id.clone(), name: "Dirty".into(), stack: None, canvas_size: Some([1200, 900]),
+            modified_ms: 1, bytes: 1, cloud: CloudState::Local, on_this_device: true, open_tab: None,
+            deleted_ms: None, original_stack: None, has_import_report: false, has_import_notes: false, importing: false,
+        });
+        let make_snap = |screen, flight, epoch, turns: u32| {
+            let view = GalleryView {
+                screen,
+                flight,
+                active_drawing: (screen == ScreenMode::Canvas).then(|| drawing_id.clone()),
+                items: vec![item.clone()],
+                ref_keys: Arc::new([(drawing_id.clone(), k1)].into()),
+                ..GalleryView::default()
+            };
+            let mut s = (*gallery_snapshot(&base, view)).clone();
+            s.geometry_epoch = epoch;
+            s.launch = layer_ui::LaunchView::SETTLED;
+            Arc::make_mut(&mut s.document).document_file.modified = true;
+            Arc::make_mut(&mut s.camera).resize_rotated([600, 600], turns);
+            Arc::new(s)
+        };
+        let has_tex = |list: &ctk_scene::DisplayList, id: u64| {
+            list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == id))
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        let t0 = 1_000_000_000u64;
+        host.update_snapshot(make_snap(ScreenMode::Canvas, None, 1, 0), t0);
+        prepare_glass(&mut host, true, t0);
+        let _ = host.build_scene(vp, 1.0, Some(true), t0 + 16_000_000);
+
+        let serial = next_test_serial();
+        let crop_tex = 9001u64;
+        let whole_tex = 9002u64;
+        let mut close_f = GalleryFlight::new(serial, None, Dir::Close, Target::Card(k1), Phase::Adopted);
+        close_f.presented = Some((crop_tex, [0.0, 0.0, 600.0, 600.0]));
+        close_f.whole = None;
+        close_f.capture_pending = false;
+        host.update_snapshot(make_snap(ScreenMode::Gallery, Some(close_f.clone()), 1, 0), t0 + 32_000_000);
+        let pre_built = host.build_scene(vp, 1.0, Some(true), t0 + 48_000_000);
+        assert!(has_tex(&pre_built.scene.display_list, crop_tex), "pre-turn hero uses presented crop");
+
+        host.update_snapshot(make_snap(ScreenMode::Gallery, Some(close_f.clone()), 2, 2), t0 + 64_000_000);
+        let flipped = host.build_scene(vp, 1.0, Some(true), t0 + 64_000_000);
+        assert!(!has_tex(&flipped.scene.display_list, crop_tex), "post-turn hero must drop pre-turn crop even without clean fallback");
+        if let Some(still) = flipped.glass_still.as_ref() {
+            assert!(!has_tex(&still.scene.display_list, crop_tex), "post-turn glass still must not paint pre-turn crop");
+        }
+
+        let mut late_whole = close_f;
+        late_whole.whole = Some(whole_tex);
+        host.update_snapshot(make_snap(ScreenMode::Gallery, Some(late_whole), 2, 2), t0 + 80_000_000);
+        let after_whole = host.build_scene(vp, 1.0, Some(true), t0 + 80_000_000);
+        assert!(!has_tex(&after_whole.scene.display_list, crop_tex), "late whole must not resurrect pre-turn crop");
+        assert!(has_tex(&after_whole.scene.display_list, whole_tex), "late whole must paint in hero after pre-turn crop was dropped");
+        if let Some(still) = after_whole.glass_still.as_ref() {
+            assert!(has_tex(&still.scene.display_list, whole_tex), "late whole must paint in glass still");
+        }
     }
 }

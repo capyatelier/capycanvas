@@ -3243,7 +3243,7 @@ impl PublishedLayer {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
             let glass_fallbacks = self.fallbacks.lock().unwrap().clone();
-            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: self.chrome.lock().unwrap().clone(), covers_canvas, hides_content, feedback: 0, lease: None });
+            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, turned_at: 0, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: self.chrome.lock().unwrap().clone(), covers_canvas, hides_content, feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3288,9 +3288,6 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
         chrome.publish(&texture, geometry);
         assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "UI frame {geometry} presents through the idle canvas");
     }
-    let frame = chrome.latest().unwrap();
-    assert!(frame.shows_over(1, [128, 128]) && !frame.shows_over(2, [128, 128]), "a canvas frame waits only for UI laid out for its geometry");
-    assert!(!frame.shows_over(1, [64, 64]), "a mismatched canvas extent must not composite a differently sized UI frame");
     while harness.presented_rx.try_recv().is_ok() {}
     chrome.publish_extent(&texture, 2, [96, 64], 1.0);
     assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "active canvas waits instead of pairing resized UI over old canvas pixels");
@@ -3614,8 +3611,8 @@ fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_d
     glass.publish(1, true);
     glass.next_serial();
     let frame1 = glass.chrome.latest().unwrap();
-    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &frame1), ComposedRoute::Ui { draw_held_base: false });
-    assert_eq!(glass.worker.prepare_composed_route(glass.chrome.as_ref(), &frame1), ComposedRoute::Hold);
+    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &frame1, Some(0)), ComposedRoute::Ui { draw_held_base: false });
+    assert_eq!(glass.worker.prepare_composed_route(glass.chrome.as_ref(), &frame1, Some(0)), ComposedRoute::Hold);
     assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a frame waiting for its pipelines leaves the browser frame to compilation");
     assert_eq!(glass.flush(), (0, 0, None), "a cold picture neither presents nor acknowledges its panels");
     drop(paused);
@@ -3648,7 +3645,7 @@ fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_d
 
     glass.publish(3, false);
     glass.next_serial();
-    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &glass.chrome.latest().unwrap()), ComposedRoute::Hold);
+    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &glass.chrome.latest().unwrap(), Some(0)), ComposedRoute::Hold);
     assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "panels with nothing to blur leave the browser frame to compilation");
     assert_eq!(glass.flush(), (0, 2, None), "panels with nothing to blur are neither drawn nor acknowledged");
     glass.publish(4, false);
@@ -3886,43 +3883,43 @@ fn surface_presentation_front_buffers_only_settled_or_inking_canvas_frames() {
     let mut presentation = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, true);
 
     assert_eq!(presentation.ui_mode(true), fifo, "a new worker presents the open flight buffered");
-    assert_eq!(presentation.mode(None, v0, true), fifo, "the dissolve into a new drawing stays buffered");
-    assert_eq!(presentation.mode(Some(v0), v1, true), fifo, "a camera move before settling keeps settling");
+    assert_eq!(presentation.mode(None, v0, true, false), fifo, "the dissolve into a new drawing stays buffered");
+    assert_eq!(presentation.mode(Some(v0), v1, true, false), fifo, "a camera move before settling keeps settling");
     assert!(presentation.settling());
     presentation.settle();
     assert!(!presentation.settling());
-    assert_eq!(presentation.mode(Some(v1), v1, true), shared, "the settled drawing waits for the pen front-buffered");
+    assert_eq!(presentation.mode(Some(v1), v1, true, false), shared, "the settled drawing waits for the pen front-buffered");
 
-    assert_eq!(presentation.mode(Some(v1), v2, true), fifo);
-    assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "navigation stays buffered across pauses");
+    assert_eq!(presentation.mode(Some(v1), v2, true, false), fifo);
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), fifo, "navigation stays buffered across pauses");
     presentation.settle();
-    assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "only ink leaves navigation");
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), fifo, "only ink leaves navigation");
     presentation.request_ink(now);
-    assert_eq!(presentation.mode(Some(v2), v2, true), shared);
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), shared);
 
-    assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "the close flight leaves the front buffer at its first frame");
-    assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "the gallery presents buffered");
+    assert_eq!(presentation.mode(Some(v2), v2, false, false), fifo, "the close flight leaves the front buffer at its first frame");
+    assert_eq!(presentation.mode(Some(v2), v2, false, false), fifo, "the gallery presents buffered");
     assert_eq!(presentation.ui_mode(false), fifo, "the idle gallery presents buffered");
     assert!(!presentation.settling(), "the gallery never settles into the front buffer");
     presentation.request_ink(now);
-    assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "nothing front-buffers while the gallery shows");
-    assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "the open flight from the gallery presents buffered");
+    assert_eq!(presentation.mode(Some(v2), v2, false, false), fifo, "nothing front-buffers while the gallery shows");
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), fifo, "the open flight from the gallery presents buffered");
     assert!(presentation.settling(), "the drawing settles again once the open flight stops");
     presentation.settle();
-    assert_eq!(presentation.mode(Some(v2), v2, true), shared);
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), shared);
 
     presentation.request_ink(now);
     assert_eq!(presentation.ui_mode(true), fifo, "a flight that starts while ink is front-buffered presents buffered");
     assert!(presentation.settling());
-    assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "composed flight frames stay buffered until the screen settles");
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), fifo, "composed flight frames stay buffered until the screen settles");
     presentation.request_ink(now);
-    assert_eq!(presentation.mode(Some(v2), v2, true), shared, "a stroke front-buffers at once");
+    assert_eq!(presentation.mode(Some(v2), v2, true, false), shared, "a stroke front-buffers at once");
 
     let mut non_shared = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, false);
     assert!(!non_shared.settling());
     non_shared.settle();
     non_shared.request_ink(now);
-    assert_eq!(non_shared.mode(None, v0, true), fifo);
+    assert_eq!(non_shared.mode(None, v0, true, false), fifo);
     assert_eq!(non_shared.ui_mode(true), fifo);
 }
 
@@ -4430,6 +4427,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
                     texture: texture.clone(),
                     elevated: Vec::new(),
                     geometry,
+                    turned_at: 0,
                     physical: [texture.width(), texture.height()],
                     scale: 1.0,
                     corner_radius: 0.0,
@@ -4582,6 +4580,7 @@ fn startup_chrome_grants_visibility_and_moving_masks_do_not_wake_owner() {
                     texture: texture.clone(),
                     elevated: Vec::new(),
                     geometry: 0,
+                    turned_at: 0,
                     physical: [texture.width(), texture.height()],
                     scale: 1.0,
                     corner_radius: 0.0,
@@ -4688,7 +4687,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
                 let mut slot = self.frame.lock().unwrap();
                 let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
                 *slot = Some(ComposedFrame {
-                    texture: texture.clone(), elevated: Vec::new(), geometry, physical: [texture.width(), texture.height()],
+                    texture: texture.clone(), elevated: Vec::new(), geometry, turned_at: 0, physical: [texture.width(), texture.height()],
                     scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
                     chrome: Some(chrome), covers_canvas: false, hides_content: false, feedback: 0, lease: None,
                 });
@@ -4793,7 +4792,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
                 let mut slot = self.frame.lock().unwrap();
                 let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
                 *slot = Some(ComposedFrame {
-                    texture: texture.clone(), elevated: Vec::new(), geometry, physical: [texture.width(), texture.height()],
+                    texture: texture.clone(), elevated: Vec::new(), geometry, turned_at: 0, physical: [texture.width(), texture.height()],
                     scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
                     chrome: Some(chrome), covers_canvas: false, hides_content: false, feedback: 0, lease: None,
                 });
@@ -5294,6 +5293,7 @@ fn chrome_presents_continue_while_worker_processes_split_wet_preview() {
                 texture: tex.clone(),
                 elevated: Vec::new(),
                 geometry: 0,
+                turned_at: 0,
                 physical: [tex.width(), tex.height()],
                 scale: 1.,
                 corner_radius: 0.,
@@ -5445,6 +5445,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
                 texture: tex.clone(),
                 elevated: Vec::new(),
                 geometry: 0,
+                turned_at: 0,
                 physical: [tex.width(), tex.height()],
                 scale: 1.,
                 corner_radius: 0.,
@@ -6185,19 +6186,19 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
     let held_red = seed_presenter.capture_held(seed_r.device(), seed_r.queue()).unwrap();
     worker.presenter.adopt_held(Some(held_red.clone()));
     assert!(
-        worker.presenter.has_compatible_held(&worker.renderer, extent, 0),
+        worker.presenter.has_compatible_held(&worker.renderer, extent, 0, 0),
         "held red canvas must be compatible with worker device and extent"
     );
 
     chrome.publish(&tex_full, 0);
     let cold_frame = chrome.latest().unwrap();
     assert_eq!(
-        worker.select_composed_route(chrome.as_ref(), &cold_frame),
+        worker.select_composed_route(chrome.as_ref(), &cold_frame, Some(0)),
         ComposedRoute::Ui { draw_held_base: true },
         "compatible held canvas must select Ui(true)"
     );
     assert_eq!(
-        worker.prepare_composed_route(chrome.as_ref(), &cold_frame),
+        worker.prepare_composed_route(chrome.as_ref(), &cold_frame, Some(0)),
         ComposedRoute::Hold,
         "cold pipelines must turn Ui(true) into Hold"
     );
@@ -6224,7 +6225,7 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
 
     chrome.publish_extent(&tex_small, 1, [96, 64], 1.0);
     assert_eq!(
-        worker.select_composed_route(chrome.as_ref(), &chrome.latest().unwrap()),
+        worker.select_composed_route(chrome.as_ref(), &chrome.latest().unwrap(), Some(0)),
         ComposedRoute::Hold,
         "incompatible held extent on switch must select Hold"
     );
@@ -6258,12 +6259,12 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
     chrome.publish(&tex_full, 0);
     let elevated_frame = chrome.latest().unwrap();
     assert_eq!(
-        worker.select_composed_route(chrome.as_ref(), &elevated_frame),
+        worker.select_composed_route(chrome.as_ref(), &elevated_frame, Some(0)),
         ComposedRoute::Ui { draw_held_base: true },
         "elevated layer with held canvas selects Ui(true)"
     );
     assert_eq!(
-        worker.prepare_composed_route(chrome.as_ref(), &elevated_frame),
+        worker.prepare_composed_route(chrome.as_ref(), &elevated_frame, Some(0)),
         ComposedRoute::Hold,
         "uncompiled elevated layer must turn Ui(true) into Hold"
     );
@@ -6970,7 +6971,6 @@ fn rapid_a_to_b_to_a_within_50ms_never_presents_black_or_flat_glass_during_initi
         fn geometry(&mut self, g: Geometry) -> bool { self.inner.geometry(g) }
         fn dispatch(&mut self) -> Result<(), String> { self.inner.dispatch() }
         fn synchronize(&mut self) -> Result<(), String> { self.inner.synchronize() }
-        fn present_attached(&self, p: &mut dyn FnMut()) -> bool { self.inner.present_attached(p) }
         fn initial_commit(&self) {
             self.pending.store(true, Ordering::Release);
             self.inner.initial_commit();
@@ -7531,7 +7531,6 @@ fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_
         fn geometry(&mut self, g: Geometry) -> bool { self.0.geometry(g) }
         fn dispatch(&mut self) -> Result<(), String> { self.0.dispatch() }
         fn synchronize(&mut self) -> Result<(), String> { self.0.synchronize() }
-        fn present_attached(&self, p: &mut dyn FnMut()) -> bool { self.0.present_attached(p) }
         fn initial_commit(&self) { self.0.initial_commit(); }
         fn take_initial_commit(&mut self) -> bool { self.0.take_initial_commit() }
         fn launch_frame(&self, c: Arc<LaunchCompletion>) { self.0.launch_frame(c); }
@@ -7657,7 +7656,7 @@ fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_
     );
     let latest_chrome = chrome.latest().unwrap();
     assert_eq!(
-        worker.select_composed_route(chrome.as_ref(), &latest_chrome),
+        worker.select_composed_route(chrome.as_ref(), &latest_chrome, Some(0)),
         ComposedRoute::Hold,
         "temporary loss of readiness mid-fade must Hold instead of flashing held A"
     );
@@ -8024,7 +8023,6 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
         fn geometry(&mut self, g: Geometry) -> bool { self.inner.geometry(g) }
         fn dispatch(&mut self) -> Result<(), String> { self.inner.dispatch() }
         fn synchronize(&mut self) -> Result<(), String> { self.inner.synchronize() }
-        fn present_attached(&self, p: &mut dyn FnMut()) -> bool { self.inner.present_attached(p) }
         fn initial_commit(&self) { self.inner.initial_commit(); }
         fn take_initial_commit(&mut self) -> bool { self.inner.take_initial_commit() }
         fn launch_frame(&self, c: Arc<LaunchCompletion>) { self.inner.launch_frame(c); }
@@ -8583,4 +8581,233 @@ fn a_waiting_snap_stroke_outlives_a_failed_load_and_counts_its_shaders_after_a_g
     assert!(counts.is_sorted(), "{counts:?}");
     assert_eq!(harness.worker.snap_loading_progress(), None);
     harness.stop();
+}
+
+#[test]
+fn rotation_route_selection_and_rejected_present_preserve_all_commit_invariants() {
+    #[derive(Default)]
+    struct GateCounts {
+        initial_commits: AtomicUsize,
+        geometries: AtomicUsize,
+        launch_frames: AtomicUsize,
+        feedbacks: AtomicUsize,
+        presents: AtomicUsize,
+    }
+
+    struct GatedSurface {
+        attached: Arc<AtomicBool>,
+        reject_next: Arc<AtomicBool>,
+        counts: Arc<GateCounts>,
+        has_vp: Arc<AtomicBool>,
+    }
+
+    impl CanvasSurface for GatedSurface {
+        fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { Some(wgpu::TextureFormat::Rgba8UnormSrgb) }
+        fn on_offscreen_present(&mut self, _: [u32; 2]) { self.counts.presents.fetch_add(1, Ordering::AcqRel); }
+        fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+        fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { Ok(None) }
+        fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+        fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
+        fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+        fn take_initial_commit(&mut self) -> bool { false }
+        fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { Default::default() }
+        fn feedback_pending(&self) -> bool { false }
+        fn watching_display(&self) -> bool { false }
+        fn set_clock(&mut self, _: Arc<FrameClock>) {}
+        fn attached(&self) -> bool { self.attached.load(Ordering::Acquire) }
+        fn has_viewport(&self) -> bool { self.has_vp.load(Ordering::Acquire) }
+        fn geometry(&mut self, _: Geometry) -> bool { self.counts.geometries.fetch_add(1, Ordering::AcqRel); false }
+        fn initial_commit(&self) { self.counts.initial_commits.fetch_add(1, Ordering::AcqRel); }
+        fn launch_frame(&self, _: Arc<LaunchCompletion>) { self.counts.launch_frames.fetch_add(1, Ordering::AcqRel); }
+        fn feedback(&mut self, _: u64, _: FrameFeedback) { self.counts.feedbacks.fetch_add(1, Ordering::AcqRel); }
+        fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
+        fn present_if_permitted(&mut self, handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>) -> Option<Result<bool, String>> {
+            if self.reject_next.load(Ordering::Acquire) || !self.attached() {
+                return Some(Ok(false));
+            }
+            Some(handoff(self).map(|()| true))
+        }
+    }
+
+    struct GatedParent {
+        attached: Arc<AtomicBool>,
+        reject_next: Arc<AtomicBool>,
+        counts: Arc<GateCounts>,
+        has_vp: Arc<AtomicBool>,
+    }
+    impl CanvasParent for GatedParent {
+        fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Ok(Box::new(GatedSurface {
+                attached: Arc::clone(&self.attached),
+                reject_next: Arc::clone(&self.reject_next),
+                counts: Arc::clone(&self.counts),
+                has_vp: Arc::clone(&self.has_vp),
+            }))
+        }
+    }
+
+    let extent = [64u32, 64];
+    let doc = solid_paint_doc(extent, [40, 140, 220, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = |epoch| Geometry { epoch, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+    let attached = Arc::new(AtomicBool::new(true));
+    let reject_next = Arc::new(AtomicBool::new(false));
+    let counts = Arc::new(GateCounts::default());
+    let has_vp = Arc::new(AtomicBool::new(true));
+    let chrome = Arc::new(PublishedLayer::default());
+    let report = Arc::new(FrameReport::default());
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(GatedParent { attached: Arc::clone(&attached), reject_next: Arc::clone(&reject_next), counts: Arc::clone(&counts), has_vp: Arc::clone(&has_vp) }),
+            transition: None,
+            chrome: Some(chrome.clone()),
+            runtime: Arc::new(SetClock(Arc::new(AtomicU64::new(1_000_000_000)))),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: Arc::clone(&report), ..WorkerSlots::default() },
+        doc.composition().color,
+        &layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )).unwrap();
+    let tex = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("rot-route-chrome"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    worker.chrome = visible_chrome();
+    worker.set_view(view, geom(1)).unwrap();
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() { let _ = worker.renderer.submit_when_ready(solid_packet(&doc, view, extent), None); }
+        worker.renderer.wait_idle().unwrap();
+    }
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    chrome.publish(&tex, 1);
+    let f1 = chrome.latest().unwrap();
+    assert!(matches!(worker.select_composed_route(chrome.as_ref(), &f1, Some(0)), ComposedRoute::Canvas(_)));
+    assert_eq!(worker.select_composed_route(chrome.as_ref(), &f1, None), ComposedRoute::Hold, "detached target must hold");
+    worker.set_view(view, geom(2)).unwrap();
+    assert_eq!(worker.select_composed_route(chrome.as_ref(), &f1, Some(0)), ComposedRoute::Geometry, "newer camera over older chrome must wait");
+    worker.set_view(view, geom(1)).unwrap();
+    chrome.publish(&tex, 2);
+    let f2_kb = chrome.latest().unwrap();
+    assert!(matches!(worker.select_composed_route(chrome.as_ref(), &f2_kb, Some(0)), ComposedRoute::Canvas(_)), "keyboard slide (turned_at=0 <= cam=1 <= chrome=2) must compose without waiting for owner");
+    let mut f2_turn = f2_kb.clone();
+    f2_turn.turned_at = 2;
+    assert_eq!(worker.select_composed_route(chrome.as_ref(), &f2_turn, Some(0)), ComposedRoute::Geometry, "180 turn at same extent must reject pre-turn camera (1 < turned_at 2)");
+    let mut f3_aba = f2_turn.clone();
+    f3_aba.geometry = 3;
+    f3_aba.turned_at = 3;
+    worker.set_view(view, geom(2)).unwrap();
+    assert_eq!(worker.select_composed_route(chrome.as_ref(), &f3_aba, Some(0)), ComposedRoute::Geometry, "A->B->A must reject intermediate camera 2 < turned_at 3");
+    worker.set_view(view, geom(3)).unwrap();
+    assert!(matches!(worker.select_composed_route(chrome.as_ref(), &f3_aba, Some(0)), ComposedRoute::Canvas(_)), "matching post-turn camera 3 composes");
+    worker.set_view(view, geom(1)).unwrap();
+
+    let mut sp = SurfacePresentation::new(wgpu::PresentMode::Fifo, worker.config.usage, true);
+    sp.settle();
+    assert_eq!(sp.mode(Some(view), view, true, false), wgpu::PresentMode::SharedDemandRefresh);
+    assert_eq!(sp.mode(Some(view), view, true, true), wgpu::PresentMode::Fifo, "unchanged-size 180 flip must leave SharedDemandRefresh");
+
+    chrome.publish(&tex, 1);
+    worker.chrome.first = FirstChrome::Granted;
+    worker.launch_frame.request(Some(LaunchRequest::new(1, worker.renderer.active_document().unwrap().0)));
+    reject_next.store(true, Ordering::Release);
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert_eq!(worker.shown_chrome, 0, "rejected live present must not advance shown_chrome");
+    assert_eq!(counts.initial_commits.load(Ordering::Acquire), 0);
+    assert_eq!(counts.geometries.load(Ordering::Acquire), 0);
+    assert_eq!(counts.launch_frames.load(Ordering::Acquire), 0);
+    assert_eq!(counts.feedbacks.load(Ordering::Acquire), 0);
+    assert_eq!(counts.presents.load(Ordering::Acquire), 0);
+    assert!(chrome.committed.lock().unwrap().is_empty(), "rejected live present must not commit chrome hits");
+    assert!(report.presented_receipt().is_none(), "rejected live present must not earn open receipt");
+
+    reject_next.store(false, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    let rev1 = chrome.latest().unwrap().revision;
+    assert_eq!(worker.shown_chrome, rev1);
+    assert_eq!(counts.initial_commits.load(Ordering::Acquire), 1);
+    assert_eq!(counts.geometries.load(Ordering::Acquire), 1);
+    assert_eq!(counts.launch_frames.load(Ordering::Acquire), 1);
+    assert_eq!(counts.feedbacks.load(Ordering::Acquire), 1);
+    assert_eq!(counts.presents.load(Ordering::Acquire), 1);
+    assert_eq!(chrome.committed.lock().unwrap().len(), 1);
+    assert!(report.presented_receipt().is_some());
+
+    let held_from_gen1 = worker.presenter.capture_held(worker.renderer.device(), worker.renderer.queue()).expect("captured gen-1 held paper");
+    worker.presenter.adopt_held(Some(held_from_gen1.with_crossfade_distinct(true)));
+    worker.chrome.first = FirstChrome::Visible;
+    worker.presented_view = None;
+    worker.last_view = None;
+    chrome.publish(&tex, 2);
+    let mut f2_ipad_turn = chrome.latest().unwrap();
+    f2_ipad_turn.turned_at = 2;
+    let mut f2_no_turn = f2_ipad_turn.clone();
+    f2_no_turn.turned_at = 1;
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &f2_no_turn, Some(0)),
+        ComposedRoute::Ui { draw_held_base: true },
+        "same-bound held paper still bridges tab switch"
+    );
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &f2_ipad_turn, Some(0)),
+        ComposedRoute::Hold,
+        "180 turn with buffer_turns=0 before tab takeover must not show pre-turn held paper under turned chrome"
+    );
+    worker.set_view(view, geom(1)).unwrap();
+
+    chrome.idle.store(true, Ordering::Release);
+    chrome.publish_covered(&tex, 1, extent, 1.0, true);
+    let ui_rev = chrome.latest().unwrap().revision;
+    reject_next.store(true, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert_eq!(worker.shown_chrome, rev1, "rejected UI-only present must not advance shown_chrome");
+    assert_eq!(chrome.committed.lock().unwrap().len(), 1, "rejected UI-only present must not commit chrome hits");
+    reject_next.store(false, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert_eq!(worker.shown_chrome, ui_rev, "subsequent matching UI-only frame commits once");
+    assert_eq!(chrome.committed.lock().unwrap().len(), 2);
+
+    has_vp.store(true, Ordering::Release);
+    let padded_view = ViewState { width_px: 48, height_px: 48, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    assert!(worker.acquire_target(padded_view, 0, wgpu::PresentMode::Fifo).unwrap().is_some(), "padded allocation >= expected must be accepted");
+    has_vp.store(false, Ordering::Release);
+    worker.surface_configured = true;
+    worker.config.width = 48;
+    worker.config.height = 48;
+    assert!(worker.acquire_target(padded_view, 0, wgpu::PresentMode::Fifo).unwrap().is_none(), "exact-extent acquisition mismatch must be rejected");
+    assert!(!worker.surface_configured, "mismatched acquisition must mark surface unconfigured");
+
+    worker.set_view(view, geom(1)).unwrap();
+    worker.presentation = SurfacePresentation::new(wgpu::PresentMode::Fifo, worker.config.usage, true);
+    worker.presentation.request_ink(web_time::Instant::now());
+    worker.presented_view = Some(view);
+    worker.presenter.set_committed_generation(1);
+    chrome.idle.store(false, Ordering::Release);
+    chrome.publish(&tex, 2);
+    let f2_epoch_only = chrome.latest().unwrap();
+    worker.set_view(view, geom(2)).unwrap();
+    worker.present_to_surface(view, 0, Some((chrome.clone(), f2_epoch_only)), FrameAim::default(), None, None).unwrap();
+    assert_eq!(
+        worker.presentation.current(),
+        wgpu::PresentMode::SharedDemandRefresh,
+        "epoch-only keyboard update during active shared ink must not switch to navigation"
+    );
+    chrome.publish(&tex, 3);
+    let mut f3_turn = chrome.latest().unwrap();
+    f3_turn.turned_at = 3;
+    worker.set_view(view, geom(3)).unwrap();
+    worker.present_to_surface(view, 0, Some((chrome.clone(), f3_turn)), FrameAim::default(), None, None).unwrap();
+    assert_eq!(
+        worker.presentation.current(),
+        wgpu::PresentMode::Fifo,
+        "real turn at unchanged extent must leave SharedDemandRefresh"
+    );
 }

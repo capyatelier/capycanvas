@@ -89,6 +89,39 @@ pub(crate) fn mouse_buttons(contact: Contact, button_state: i32) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mouse_inputs(
+    held: &mut i32,
+    contact: Contact,
+    buttons: i32,
+    pos: [f32; 2],
+    scale: f32,
+    modifiers: KeyModifiers,
+    time_ns: u64,
+    mut emit: impl FnMut(RouterInput),
+) {
+    let time = InputTimestamp::same(time_ns);
+    match contact {
+        Contact::Cancel => {
+            *held = 0;
+            emit(RouterInput::PointerCancel { scale, time });
+        }
+        Contact::Leave => {
+            *held = 0;
+            emit(RouterInput::PointerLeave { scale, time_ns });
+        }
+        _ => {
+            emit(RouterInput::PointerMove { buttons: None, position_logical: pos, scale, modifiers, time });
+            let previous = std::mem::replace(held, buttons);
+            for &(bit, button) in &MOUSE_BUTTONS {
+                if (previous ^ buttons) & bit != 0 {
+                    emit(RouterInput::PointerButton { button, pressed: buttons & bit != 0, scale, modifiers, press_grant: None, time });
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn button_changes(previous: i32, current: i32) -> Vec<(MouseButton, bool)> {
     MOUSE_BUTTONS.iter().filter(|(bit, _)| (previous ^ current) & bit != 0).map(|&(bit, button)| (button, current & bit != 0)).collect()
 }
@@ -266,9 +299,17 @@ pub fn finger_touch_inputs(
     .collect()
 }
 
-pub(crate) fn has_finger_down(action: i32, tool_types: impl IntoIterator<Item = i32>) -> bool {
-    matches!(action & ACTION_MASK, ACTION_DOWN | ACTION_POINTER_DOWN)
-        && tool_types.into_iter().nth(((action >> ACTION_POINTER_INDEX_SHIFT) & ACTION_MASK) as usize).is_some_and(|t| tool(t) == Tool::Finger)
+pub(crate) fn has_press_down(action: i32, button_state: i32, tool_types: impl IntoIterator<Item = i32>) -> bool {
+    let kind = action & ACTION_MASK;
+    let index = if kind == ACTION_BUTTON_PRESS { 0 } else { ((action >> ACTION_POINTER_INDEX_SHIFT) & ACTION_MASK) as usize };
+    let (mut explicit, mut mouse) = (false, false);
+    for (i, t) in tool_types.into_iter().enumerate() {
+        let t = tool(t);
+        if i == index && t != Tool::Palm { explicit = true; }
+        if t == Tool::Mouse { mouse = true; }
+    }
+    (matches!(kind, ACTION_DOWN | ACTION_POINTER_DOWN | ACTION_BUTTON_PRESS) && explicit)
+        || (mouse && !matches!(kind, ACTION_CANCEL | ACTION_HOVER_EXIT) && button_state & 0x1f != 0)
 }
 
 pub(crate) struct EventQueue<E> { shared: Option<Arc<RuntimeCore>>, events: Vec<E> }
@@ -280,6 +321,7 @@ impl<E> Default for EventQueue<E> {
 impl<E> EventQueue<E> {
     pub(crate) fn connect(&mut self, shared: Arc<RuntimeCore>) -> Vec<E> { self.shared = Some(shared); std::mem::take(&mut self.events) }
     pub(crate) fn disconnect(&mut self) -> Vec<E> { self.shared = None; std::mem::take(&mut self.events) }
+    pub(crate) fn last(&self) -> Option<&E> { self.events.last() }
     pub(crate) fn push(&mut self, event: E) -> bool { self.shared.is_some() && { self.events.push(event); true } }
     pub(crate) fn push_motion(&mut self, finger_down: bool, build: impl FnOnce(Option<PinnedPresentation>) -> E) -> bool {
         let Some(shared) = self.shared.as_ref() else { return false };
@@ -403,8 +445,8 @@ mod event {
             unsafe { ndk_sys::AMotionEvent_getToolType(self.ptr(), pointer) }
         }
 
-        pub(crate) fn has_finger_down(&self) -> bool {
-            super::has_finger_down(self.action(), (0..self.pointer_count()).map(|pointer| self.tool_type(pointer)))
+        pub(crate) fn has_press_down(&self) -> bool {
+            super::has_press_down(self.action(), self.button_state(), (0..self.pointer_count()).map(|pointer| self.tool_type(pointer)))
         }
 
         pub(crate) fn history_size(&self) -> usize {
@@ -687,10 +729,16 @@ mod tests {
         let _ = queue.connect(Arc::clone(&shared));
 
         let down_action = ACTION_DOWN;
-        assert!(has_finger_down(down_action, [1]));
-        assert!(!has_finger_down(down_action, [TOOL_TYPE_STYLUS]));
-        assert!(!has_finger_down(ACTION_MOVE, [1]));
-        assert!(queue.push_motion(has_finger_down(down_action, [1]), |pin| (down_action, [48.0, 434.0], 10 * ms, pin)));
+        assert!(has_press_down(down_action, 0, [1]));
+        assert!(has_press_down(down_action, 0, [TOOL_TYPE_STYLUS]));
+        assert!(has_press_down(down_action, 0, [TOOL_TYPE_ERASER]));
+        assert!(has_press_down(down_action, 0, [TOOL_TYPE_MOUSE]));
+        assert!(has_press_down(ACTION_BUTTON_PRESS, 0x01, [TOOL_TYPE_MOUSE]));
+        assert!(has_press_down(ACTION_MOVE, 0x01, [TOOL_TYPE_MOUSE]));
+        assert!(!has_press_down(ACTION_MOVE, 0, [TOOL_TYPE_MOUSE]));
+        assert!(!has_press_down(down_action, 0, [TOOL_TYPE_PALM]));
+        assert!(!has_press_down(ACTION_MOVE, 0, [1]));
+        assert!(queue.push_motion(has_press_down(down_action, 0, [1]), |pin| (down_action, [48.0, 434.0], 10 * ms, pin)));
         shared.ui.publish_presented_hits(2, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(shared.ui.presentation().1, 1, "queued finger Down must pin its press presentation across sheet closure");
 
@@ -708,8 +756,8 @@ mod tests {
                     time: InputTimestamp::same(s.time_ns),
                 })
                 .collect();
-            if let Some(frame) = RouterInput::touch_frame_with(1.0, contacts, pin) {
-                router.handle(frame, |act| {
+            if let Some(frame) = RouterInput::touch_frame(1.0, contacts) {
+                router.handle_pinned(frame, pin.as_ref().map(PinnedPresentation::snapshot), |act| {
                     if let RouterAction::ContentTouch(items) = act {
                         content_phases.extend(items.into_iter().map(|c| c.phase));
                     }
@@ -727,7 +775,7 @@ mod tests {
         assert_eq!(shared.ui.presentation().1, 2, "delayed Android Down must release its pin after dequeue");
 
         shared.ui.publish_presented_hits(3, open_regions);
-        assert!(queue.push_motion(has_finger_down(ACTION_DOWN, [1]), |pin| (ACTION_DOWN, [48.0, 434.0], 40 * ms, pin)));
+        assert!(queue.push_motion(has_press_down(ACTION_DOWN, 0, [1]), |pin| (ACTION_DOWN, [48.0, 434.0], 40 * ms, pin)));
         shared.ui.publish_presented_hits(4, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(shared.ui.presentation().1, 3);
         drop(queue.disconnect());
@@ -796,5 +844,121 @@ mod tests {
             motion: ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0., 0.]), phase: ScrollPhase::Cancel, host_momentum: false },
             time_ns, ..
         }] if *time_ns == 310 * ms), "cancelled two-finger swipe must emit ScrollPhase::Cancel");
+    }
+
+    #[test]
+    fn mouse_cancel_during_turn_emits_pointer_cancel_and_never_clicks() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::InputRouter;
+        use ctk_runtime::state::{CompSender, ShellUiMsg, ShellUiSender};
+        use std::sync::mpsc;
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+
+        let shared = Arc::new(RuntimeCore::default());
+        let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(ctk_scene::Rect::new(0.0, 0.0, 200.0, 120.0), true, None);
+        shared.ui.set_hit_regions(hits.build());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+
+        let mut held = 0;
+        let mods = KeyModifiers::default();
+        let send = |router: &mut InputRouter, held: &mut i32, action: i32, flags: i32, raw_buttons: i32, t: u64| {
+            let c = mouse_contact(action, flags, 0).expect("mouse contact");
+            let b = mouse_buttons(c, raw_buttons);
+            let mut content = Vec::new();
+            mouse_inputs(held, c, b, [80.0, 40.0], 1.0, mods, t, |input| {
+                router.handle(input, |act| content.push(act));
+            });
+            let phases: Vec<_> = ui_rx.try_iter().filter_map(|m| match m {
+                ShellUiMsg::Pointer { phase, .. } => Some(phase),
+                _ => None,
+            }).collect();
+            (phases, content)
+        };
+
+        for (name, cancel_action, cancel_flags) in [
+            ("ACTION_CANCEL", ACTION_CANCEL, 0),
+            ("ACTION_UP+FLAG_CANCELED", ACTION_UP, FLAG_CANCELED),
+        ] {
+            let (down, _) = send(&mut router, &mut held, ACTION_DOWN, 0, 0x01, 10);
+            assert_eq!(down, [ctk::PointerPhase::Down], "{name}: press hits button");
+            assert_eq!(held, 0x01);
+            let (cancelled, content) = send(&mut router, &mut held, cancel_action, cancel_flags, 0, 20);
+            assert_eq!(held, 0, "{name}: mouse_buttons cleared on cancel");
+            assert_eq!(cancelled, [ctk::PointerPhase::Cancel], "{name}: cancel must not become Up/click");
+            assert!(content.is_empty());
+            assert!(!router.has_pointer_capture());
+        }
+
+        let mut q: EventQueue<(u8, u32)> = EventQueue::default();
+        let _ = q.connect(shared);
+        let push_view = |q: &mut EventQueue<(u8, u32)>, v: u32| {
+            if !matches!(q.last(), Some((0, prev)) if *prev == v) { let _ = q.push((0, v)); }
+        };
+        push_view(&mut q, 1);
+        push_view(&mut q, 1);
+        let _ = q.push_motion(true, |_| (1, 10));
+        push_view(&mut q, 2);
+        push_view(&mut q, 1);
+        assert_eq!(q.take(), [(0, 1), (1, 10), (0, 2), (0, 1)]);
+    }
+
+    #[test]
+    fn mouse_leave_then_queued_move_with_held_button_pins_scene_before_new_scene_accepts() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::{InputRouter, RouterAction};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+        use std::sync::mpsc;
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+
+        let shared = Arc::new(RuntimeCore::default());
+        let mut hits1 = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits1.push(ctk_scene::Rect::new(0.0, 0.0, 200.0, 120.0), true, None);
+        shared.ui.publish_presented_hits(1, hits1.build());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+        let mut queue: EventQueue<(i32, i32, Option<PinnedPresentation>)> = EventQueue::default();
+        let _ = queue.connect(Arc::clone(&shared));
+
+        let mut held = 0;
+        let mods = KeyModifiers::default();
+        mouse_inputs(&mut held, Contact::Down, 0x01, [260.0, 40.0], 1.0, mods, 10, |input| {
+            router.handle(input, |_| {});
+        });
+        mouse_inputs(&mut held, Contact::Leave, 0, [260.0, 40.0], 1.0, mods, 20, |input| {
+            router.handle(input, |_| {});
+        });
+        assert_eq!(held, 0, "Leave clears tracked mouse buttons");
+        let _ = ui_rx.try_iter().count();
+
+        assert!(queue.push_motion(has_press_down(ACTION_MOVE, 0x01, [TOOL_TYPE_MOUSE]), |pin| (ACTION_MOVE, 0x01, pin)));
+        shared.ui.publish_presented_hits(2, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(shared.ui.presentation().1, 1, "queued mouse Move with held button must pin scene 1 across scene 2 acceptance");
+
+        let mut content = Vec::new();
+        for (action, raw_buttons, pin) in queue.take() {
+            let c = mouse_contact(action, 0, 0).unwrap();
+            let b = mouse_buttons(c, raw_buttons);
+            let pinned_snap = pin.as_ref().map(PinnedPresentation::snapshot);
+            mouse_inputs(&mut held, c, b, [80.0, 40.0], 1.0, mods, 30, |input| {
+                router.handle_pinned(input, pinned_snap, |act| content.push(act));
+            });
+        }
+        assert!(
+            !content.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. })),
+            "synthesized Down from queued Move must route against pinned scene 1 button, not scene 2 canvas: {content:?}"
+        );
+        let ui_phases: Vec<_> = ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(ui_phases, [ctk::PointerPhase::Down], "synthesized Down must hit pinned scene 1 button: {ui_phases:?}");
     }
 }

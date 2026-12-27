@@ -31,7 +31,7 @@ use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, DisplayRotation, ShellCmd, SurfaceSize, TextureKey};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize, TextureKey};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::frame_record::FrameRecorder;
 use layer_canvas_host::pacing::{
@@ -744,12 +744,7 @@ struct OwnerRuntime {
     shown_snapshot: Arc<UiSnapshot>,
     cursor: CanvasCursor,
     cursor_dirty: bool,
-    configured_geometry: bool,
-    geometry_epoch: u64,
-    display_rotation: Option<(u64, DisplayRotation)>,
-    size: SurfaceSize,
-    scale: OutputScale,
-    corner_radius: f32,
+    applied_geometry: Arc<ctk_runtime::state::ShellLayout>,
     needs_present: bool,
     pending_regions: u32,
     waiting_for_worker: bool,
@@ -1422,7 +1417,7 @@ impl OwnerRuntime {
         }
         let extent = self.navigator.extent(now_ns);
         let generation = self.host_textures.navigator_generation();
-        let scale = self.scale.factor().max(0.5);
+        let scale = self.scale_factor().max(0.5);
         let state = self.session.state();
         let document = state.tabs.iter().find(|t| t.active).or_else(|| state.tabs.first()).map(|t| [t.width, t.height]);
         let target = extent.zip(self.navigator.spec).zip(document).and_then(|((extent, spec), document)| {
@@ -1480,17 +1475,17 @@ impl OwnerRuntime {
             .max(1_000_000)
     }
 
-    fn logical_viewport(&self) -> [f32; 2] {
-        self.size.logical_size(self.scale).map(|n| n.max(1) as f32)
-    }
-    fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(self.scale) }
+    fn output_scale(&self) -> OutputScale { OutputScale::new(self.applied_geometry.scale) }
+    fn scale_factor(&self) -> f32 { self.output_scale().factor() }
+    fn logical_viewport(&self) -> [f32; 2] { self.applied_geometry.logical_size().map(|n| n.max(1) as f32) }
+    fn physical_extent(&self) -> [u32; 2] { self.applied_geometry.physical_extent() }
 
     fn geometry(&self) -> Geometry {
         Geometry {
-            epoch: self.geometry_epoch,
+            epoch: self.applied_geometry.geometry_epoch,
             position: [0, 0],
-            scale: self.scale,
-            corner_radius: self.corner_radius,
+            scale: self.output_scale(),
+            corner_radius: self.applied_geometry.outer_corner_radius(),
         }
     }
 
@@ -1807,6 +1802,7 @@ impl OwnerRuntime {
     pub(super) fn publish_gallery_transition_now(&mut self) {
         self.withhold_document_snapshot = false;
         let mut snap = self.snapshot.clone();
+        snap.geometry_epoch = self.applied_geometry.geometry_epoch;
         snap.acked_action_seq = self.sync_acked_seq();
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
@@ -1895,7 +1891,7 @@ impl OwnerRuntime {
 
     fn maybe_emit_launch_probe(&mut self) {
         if self.launch_probe_emitted
-            || !self.configured_geometry
+            || !self.applied_geometry.configured
             || !self.services.wants_launch_probe()
             || !self.launch_settled()
         {
@@ -1908,7 +1904,7 @@ impl OwnerRuntime {
             process_id: std::process::id(),
             ready_qpc_ns: self.now_ns(),
             viewport: self.logical_viewport(),
-            density: self.scale.factor().max(0.5),
+            density: self.scale_factor().max(0.5),
             backend: surface.backend,
             adapter: surface.adapter,
             format: surface.format,
@@ -2014,10 +2010,49 @@ impl OwnerRuntime {
         }
     }
 
+    fn publish_geometry_change(&mut self, regions: u32, camera_changed: bool, delta_turns: u32) {
+        let turn_pending = self.shown_snapshot.geometry_epoch < self.applied_geometry.turned_at;
+        if regions == 0 && !turn_pending {
+            return;
+        }
+        if !self.withhold_document_snapshot {
+            self.publish_snapshot(
+                UiChange { revision: self.session.state().revision, regions, ..Default::default() },
+                SnapshotSource::Action,
+            );
+            return;
+        }
+        self.batch_regions |= regions;
+        if !camera_changed && !turn_pending {
+            return;
+        }
+        let epoch = self.applied_geometry.geometry_epoch;
+        self.snapshot.geometry_epoch = epoch;
+        let mut shown = (*self.shown_snapshot).clone();
+        shown.geometry_epoch = epoch;
+        if camera_changed {
+            Arc::make_mut(&mut shown.camera).resize_rotated(self.physical_extent(), delta_turns);
+            let turn_gen = self.session.state().phone.turn_generation;
+            if shown.phone_turn_generation != turn_gen {
+                shown.phone_turn_generation = turn_gen;
+                shown.active_phone_sheet = None;
+            }
+            shown.system_bars = layer_ui::SystemBars::for_phone(
+                shown.settings.platform,
+                self.session.device_class(),
+                self.session.phone_layout().as_ref(),
+                shown.gallery.screen == layer_ui::gallery::ScreenMode::Gallery,
+                shown.settings.theme,
+            );
+        }
+        self.show_snapshot(Arc::new(shown));
+    }
+
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let batched = std::mem::take(&mut self.batch_force_notify);
         let ack_advanced = self.sync_acked_seq() != self.snapshot.acked_action_seq;
-        let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced;
+        let turn_pending = self.shown_snapshot.geometry_epoch < self.applied_geometry.turned_at;
+        let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced || turn_pending;
         let effective_source = if force_notify_ui { SnapshotSource::Action } else { source };
         change.regions |= std::mem::take(&mut self.batch_regions);
         if force_notify_ui || change.regions != 0 || change.presentation_wake { self.update_cursor(); }
@@ -2045,6 +2080,7 @@ impl OwnerRuntime {
             self.brush_pad.pending = self.brush_pad.enabled();
         }
         let mut next = self.publish_acked_session(change, true);
+        next.geometry_epoch = self.applied_geometry.geometry_epoch;
         next.launch.progress = if next.launch.finished { 1.0 } else { self.launch_progress };
         self.sync_tabs_snapshot(&mut next);
         self.snapshot = next;
@@ -2059,7 +2095,9 @@ impl OwnerRuntime {
                 == self.last_ui_notify_slot;
         let view_only = change.regions & layer_ui::regions::CAMERA != 0
             && change.regions & !(layer_ui::regions::CAMERA | CHROME_IGNORED_REGIONS) == 0;
-        let delivery = if view_only && !hdr_display_changed && self.navigating_now(now_ns) {
+        let delivery = if turn_pending {
+            SnapshotDelivery::SendNow
+        } else if view_only && !hdr_display_changed && self.navigating_now(now_ns) {
             self.view_ui_deferred = true;
             SnapshotDelivery::Defer
         } else {
@@ -2303,10 +2341,11 @@ impl OwnerRuntime {
 
     fn sync_host_measurements(&mut self) -> u32 {
         let viewport = self.logical_viewport();
-        let scale_f = self.scale.factor().clamp(0.5, 8.0);
+        let scale = self.output_scale();
+        let scale_f = scale.factor().clamp(0.5, 8.0);
         let dark = self.resolved_dark();
-        if self.last_measure_style != Some((self.scale, dark)) {
-            self.last_measure_style = Some((self.scale, dark));
+        if self.last_measure_style != Some((scale, dark)) {
+            self.last_measure_style = Some((scale, dark));
             self.measurement_generation = self.measurement_generation.saturating_add(1).max(1);
         }
         let mut regions = 0u32;
@@ -2894,7 +2933,7 @@ impl OwnerRuntime {
     fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<FrameOutcome, String> {
         #[cfg(any(test, feature = "bench"))]
         let started = web_time::Instant::now();
-        if !self.configured_geometry || self.is_canvas_idle() {
+        if !self.applied_geometry.configured || self.is_canvas_idle() {
             return Ok(FrameOutcome::Skipped);
         }
         let extent = self.physical_extent();
@@ -2922,8 +2961,9 @@ impl OwnerRuntime {
             return Ok(FrameOutcome::Blocked { engine_ran: false });
         }
         renderer.present_frames = true;
+        let scale = self.scale_factor();
         if self.pan_momentum.is_coasting()
-            && let Ok(step) = self.pan_momentum.step_coast(&mut self.session, self.scale.factor(), now_ns)
+            && let Ok(step) = self.pan_momentum.step_coast(&mut self.session, scale, now_ns)
             && step.moved
         {
             self.pending_regions |= step.change.regions;
@@ -3213,7 +3253,7 @@ impl OwnerRuntime {
         if let Ok(resized) = self.session.set_viewport(self.logical_viewport(), self.physical_extent()) {
             self.session.defer_publication(resized);
         }
-        let _ = self.session.set_touch_policy(session_touch_policy(&self.system, self.scale.factor()));
+        let _ = self.session.set_touch_policy(session_touch_policy(&self.system, self.scale_factor()));
         self.last_panel_batch = None;
         self.deferred_ui_snapshot = false;
         self.last_ui_notify_slot = 0;
@@ -3236,17 +3276,18 @@ impl OwnerRuntime {
             full_change,
             ack,
         );
+        snap.geometry_epoch = self.applied_geometry.geometry_epoch;
         snap.recording_button = self.snapshot.recording_button;
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
         let publish_now = (publish == SwapPublish::ShowOpened && self.gallery.is_enabled())
             || ((publish == SwapPublish::Canvas || startup.is_err()) && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing());
-        if self.configured_geometry && (startup.is_ok() || publish_now) {
+        if self.applied_geometry.configured && (startup.is_ok() || publish_now) {
             self.set_awaiting_document_frame(Some(self.session.engine().metrics().frames));
         } else {
             self.set_awaiting_document_frame(None);
-            if !self.configured_geometry {
+            if !self.applied_geometry.configured {
                 self.sync_window_title();
                 let arc = Arc::new(self.snapshot.clone());
                 self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
@@ -3439,7 +3480,7 @@ impl OwnerRuntime {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let work_area_logical = logical_work_area(state.camera.work_area, f64::from(self.scale.factor()));
+        let work_area_logical = logical_work_area(state.camera.work_area, f64::from(self.scale_factor()));
         let layout = &state.workspace.layout;
         let placement_json = serde_json::json!([
             &layout.bands,
@@ -3564,7 +3605,7 @@ impl OwnerRuntime {
             }).collect(),
             document_to_surface: state.camera.document_to_surface(),
             work_area: state.camera.work_area,
-            scale: self.scale.factor(),
+            scale: self.scale_factor(),
             prediction: serde_json::json!({
                 "feedback": settings.feedback, "platform_prediction": settings.platform_prediction, "prediction_ms": settings.prediction_ms,
             }),
@@ -3707,7 +3748,7 @@ impl OwnerRuntime {
 
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
-        let (viewport, scale) = (self.logical_viewport(), self.scale.factor());
+        let (viewport, scale) = (self.logical_viewport(), self.scale_factor());
         let Ok(reply) = contact.apply(&mut self.session, viewport, scale) else { return };
         self.apply_pointer_reply(&reply, time.receipt_ns);
         if reply.cancel_paint {
@@ -3828,7 +3869,16 @@ impl OwnerRuntime {
             let started = finish_startup_without_workspaces(&mut session, platform)?;
             session.defer_publication(started);
         }
-        let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
+        let initial_layout = Arc::new(ctk_runtime::state::ShellLayout {
+            geometry_epoch: 0,
+            configured: false,
+            size: SurfaceSize::Logical(init.initial_logical),
+            scale: f64::from(scale.factor()),
+            rotation: None,
+            placement: None,
+            ..(**shared.shell.layout.load()).clone()
+        });
+        let initial_corner_radius = initial_layout.outer_corner_radius();
         session.renderer_mut().geometry = Some(Geometry {
             epoch: 0,
             position: [0, 0],
@@ -3888,12 +3938,7 @@ impl OwnerRuntime {
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
-            configured_geometry: false,
-            geometry_epoch: 0,
-            display_rotation: None,
-            size: SurfaceSize::Logical(init.initial_logical),
-            scale,
-            corner_radius: initial_corner_radius,
+            applied_geometry: initial_layout,
             needs_present: true,
             pending_regions: 0,
             waiting_for_worker: false,
@@ -4011,7 +4056,7 @@ impl OwnerLoopState {
         }
         self.rt.session.register_pen_device(info);
         if batch.kind() == content_input::BatchKind::Real {
-            let scale = self.rt.scale.factor().max(f32::EPSILON);
+            let scale = self.rt.output_scale().factor().max(f32::EPSILON);
             let origin = batch.samples().first().map(|s| [s.position[0] / scale, s.position[1] / scale]);
             self.rt.sync_pen_side_button(crate::capy_app::press_button_to_pen(batch.button()), origin);
         }
@@ -4212,7 +4257,8 @@ impl OwnerLoopState {
             }
             OwnerMsg::Scroll(scroll) => {
                 let now_ns = self.rt.now_ns();
-                if let Ok(change) = self.rt.pan_momentum.scroll(&mut self.rt.session, scroll, self.rt.scale.factor(), now_ns)
+                let scale = self.rt.scale_factor();
+                if let Ok(change) = self.rt.pan_momentum.scroll(&mut self.rt.session, scroll, scale, now_ns)
                     && (change.regions != 0 || change.needs_present())
                 {
                     self.rt.note_navigation(change);
@@ -4222,76 +4268,45 @@ impl OwnerLoopState {
             OwnerMsg::CanvasGeometry { layout } => {
                 self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.session.rendering_suspended());
                 self.rt.session.set_mouse_double_click_ns(layout.double_click.interval_ns);
-                if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
-                let scale = OutputScale::new(layout.scale);
-                let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
-                self.rt.geometry_epoch = layout.geometry_epoch;
+                let prev = Arc::clone(&self.rt.applied_geometry);
+                if !layout.configured || (prev.configured && layout.geometry_epoch <= prev.geometry_epoch) { return; }
                 if let Some(screen) = layout.screen { self.rt.screen = Some(crate::capy_app::screen_info(screen)); }
-                let corner_radius = layout.outer_corner_radius();
+                let scale = OutputScale::new(layout.scale);
+                let prev_scale = OutputScale::new(prev.scale);
+                let logical = layout.logical_size().map(|n| n.max(1) as f32);
+                let physical = layout.physical_extent();
+                let first_configure = !prev.configured;
+                let size_or_scale_changed = first_configure || prev.size != layout.size || prev_scale != scale;
+                let delta_turns = if prev.configured { layout.pure_turn_from(&prev).unwrap_or(0) } else { 0 };
+                let rotation_changed = delta_turns != 0;
                 let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
                     .map_or(0, |change| change.regions);
                 self.rt.pending_regions |= regions;
-                let size_or_scale_changed = !self.rt.configured_geometry
-                    || self.rt.size != layout.size
-                    || self.rt.scale != scale;
-                let delta_turns = match (self.rt.display_rotation, layout.rotation) {
-                    (Some((prev_display, prev_rot)), Some(next_rot)) if prev_display == layout.display_id => prev_rot.delta_to(next_rot),
-                    _ => 0,
-                };
-                let rotation_changed = delta_turns != 0;
-                let display_changed = self.rt.display_rotation.is_some_and(|(prev_display, _)| prev_display != layout.display_id);
-                let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
-                if size_or_scale_changed || rotation_changed || radius_changed || epoch_changed {
-                    let first_configure = !self.rt.configured_geometry;
-                    let scale_changed = self.rt.scale != scale;
-                    self.rt.configured_geometry = true;
-                    self.rt.size = layout.size;
-                    self.rt.scale = scale;
-                    if scale_changed {
+                if size_or_scale_changed || rotation_changed {
+                    let Ok(resized) = self.rt.session.set_viewport_rotated(logical, physical, delta_turns) else {
+                        return;
+                    };
+                    if prev_scale != scale {
                         let _ = self.rt.session.set_touch_policy(session_touch_policy(&self.rt.system, scale.factor()));
                     }
-                    self.rt.corner_radius = corner_radius;
-                    if size_or_scale_changed || rotation_changed {
-                        if let Ok(resized) = self.rt.session.set_viewport_rotated(
-                            self.rt.logical_viewport(),
-                            self.rt.physical_extent(),
-                            delta_turns,
-                        ) {
-                            if let Some(rotation) = layout.rotation {
-                                self.rt.display_rotation = Some((layout.display_id, rotation));
-                            } else if display_changed {
-                                self.rt.display_rotation = None;
-                            }
-                            self.rt.pending_regions |= resized.regions;
-                            regions |= resized.regions;
-                        }
-                        if size_or_scale_changed {
-                            let measured = self.rt.sync_host_measurements();
-                            if measured != 0 {
-                                self.rt.pending_regions |= measured;
-                            }
-                            regions |= measured;
-                            if first_configure {
-                                regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
-                            }
-                        }
-                    } else if let Some(rotation) = layout.rotation {
-                        if display_changed || self.rt.display_rotation.is_none() {
-                            self.rt.display_rotation = Some((layout.display_id, rotation));
-                        }
-                    } else if display_changed {
-                        self.rt.display_rotation = None;
+                    self.rt.pinch_anchor = None;
+                    self.rt.pending_regions |= resized.regions;
+                    regions |= resized.regions;
+                }
+                self.rt.applied_geometry = layout;
+                if size_or_scale_changed {
+                    let measured = self.rt.sync_host_measurements();
+                    if measured != 0 {
+                        self.rt.pending_regions |= measured;
                     }
-                    self.rt.needs_present = true;
-                    *immediate_expedite = true;
+                    regions |= measured;
+                    if first_configure {
+                        regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
+                    }
                 }
-                if regions != 0 {
-                    self.rt.publish_snapshot(UiChange {
-                        revision: self.rt.session.state().revision,
-                        regions,
-                        ..Default::default()
-                    }, SnapshotSource::Action);
-                }
+                self.rt.needs_present = true;
+                *immediate_expedite = true;
+                self.rt.publish_geometry_change(regions, size_or_scale_changed || rotation_changed, delta_turns);
             }
             OwnerMsg::Dispatch(action, reply) if !self.rt.workspace_admits(&action) => {
                 let _ = reply.send(Ok(()));
@@ -4383,7 +4398,7 @@ impl OwnerLoopState {
                 let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
-                let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale.factor()));
+                let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale_factor()));
                 self.rt.system = settings;
                 self.rt.request_language();
             }
@@ -4531,7 +4546,7 @@ impl OwnerLoopState {
                 if self.rt.close_state != WindowCloseState::Open || self.rt.window_close_queued {
                     self.rt.surface_host_error(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string());
                 } else if !files.is_empty() {
-                    let scale = self.rt.scale.factor();
+                    let scale = self.rt.scale_factor();
                     self.rt.requests.classify_files(files, Some((target, layer_core::Point { x: x * scale, y: y * scale })));
                 }
                 *immediate_expedite = true;
@@ -5093,7 +5108,7 @@ impl ModelApp for OwnerLoopState {
             thumbnail_queue_full: self.rt.thumbnails.full(),
             has_pending_document_edits: self.rt.session.engine().has_pending_document_edits(),
             last_thumbnail_submit_ns: self.rt.thumbnails.last_submit_ns,
-            awaiting_launch_probe: self.rt.configured_geometry
+            awaiting_launch_probe: self.rt.applied_geometry.configured
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
         });
@@ -5578,6 +5593,7 @@ fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk_runtime::state::DisplayRotation;
     use layer_canvas_host::clock::FRAME_NS;
     use layer_canvas_host::pacing::FrameFeedback;
     use layer_ui::UiLanguage;
@@ -14021,7 +14037,7 @@ mod tests {
             queued: Mutex::default(),
             workspace: AtomicBool::new(false),
         });
-        app.rt.configured_geometry = false;
+        Arc::make_mut(&mut app.rt.applied_geometry).configured = false;
         app.rt.needs_present = true;
         app.rt.waiting_for_worker = false;
         let now_ns = app.now_ns();
@@ -14052,15 +14068,16 @@ mod tests {
             (delta.cos() - 1.0).abs() < 1e-4 && delta.sin().abs() < 1e-4
         };
 
-        assert_eq!(owner.runtime().display_rotation, None);
+        let rot = |o: &super::fixture::OwnerFixture| o.runtime().applied_geometry.rotation.map(|r| (o.runtime().applied_geometry.display_id, r));
+        assert_eq!(rot(&owner), None);
 
         owner.send(configure(1, 1, None, size, true));
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
         owner.settle(64);
-        assert_eq!(owner.runtime().display_rotation, None);
-        assert_eq!(owner.runtime().geometry_epoch, 1);
+        assert_eq!(rot(&owner), None);
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 1);
         let base_camera = owner.state().camera.clone();
         assert_eq!(base_camera.viewport, size);
         assert!(angle_matches(base_camera.rotation, 0.0));
@@ -14069,24 +14086,32 @@ mod tests {
 
         owner.send(configure(2, 1, Some(DisplayRotation::R90), size, true));
         owner.settle(64);
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
-        assert_eq!(owner.runtime().geometry_epoch, 2);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 2);
         assert_eq!(owner.state().camera, base_camera);
         let _ = owner.take_frames();
         let _ = owner.ui_messages();
 
         owner.send(configure(3, 1, None, size, true));
         owner.settle(64);
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
-        assert_eq!(owner.runtime().geometry_epoch, 3);
+        assert_eq!(rot(&owner), None);
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 3);
         assert_eq!(owner.state().camera, base_camera);
         let _ = owner.take_frames();
         let _ = owner.ui_messages();
 
-        owner.send(configure(4, 1, Some(DisplayRotation::R270), size, true));
+        owner.send(configure(4, 1, Some(DisplayRotation::R90), size, true));
+        owner.settle(64);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 4);
+        assert_eq!(owner.state().camera, base_camera);
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(5, 1, Some(DisplayRotation::R270), size, true));
         owner.deliver();
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
-        assert_eq!(owner.runtime().geometry_epoch, 4);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 5);
         assert!(owner.runtime().needs_present);
         assert!(owner.app_mut().urgency.expedite);
         let flipped_camera = owner.state().camera.clone();
@@ -14107,28 +14132,28 @@ mod tests {
         let _ = owner.take_frames();
         let _ = owner.ui_messages();
 
-        owner.send(configure(5, 1, Some(DisplayRotation::R270), size, true));
+        owner.send(configure(6, 1, Some(DisplayRotation::R270), size, true));
         owner.settle(64);
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
-        assert_eq!(owner.runtime().geometry_epoch, 5);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 6);
         assert_eq!(owner.state().camera, flipped_camera);
         let _ = owner.take_frames();
         let _ = owner.ui_messages();
 
         owner.send(configure(2, 1, Some(DisplayRotation::R90), size, true));
-        owner.send(configure(5, 1, Some(DisplayRotation::R90), size, true));
+        owner.send(configure(6, 1, Some(DisplayRotation::R90), size, true));
         owner.send(configure(99, 1, Some(DisplayRotation::R90), size, false));
         owner.deliver();
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
-        assert_eq!(owner.runtime().geometry_epoch, 5);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 6);
         assert_eq!(owner.state().camera, flipped_camera);
         assert!(!owner.runtime().needs_present);
         assert!(owner.ui_messages().is_empty());
 
-        owner.send(configure(6, 1, Some(DisplayRotation::R90), size, true));
+        owner.send(configure(7, 1, Some(DisplayRotation::R90), size, true));
         owner.deliver();
-        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
-        assert_eq!(owner.runtime().geometry_epoch, 6);
+        assert_eq!(rot(&owner), Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 7);
         assert!(owner.runtime().needs_present);
         assert!(owner.app_mut().urgency.expedite);
         let returned_camera = owner.state().camera.clone();
@@ -14142,23 +14167,23 @@ mod tests {
         assert!(owner.take_frames() > 0);
         assert_eq!(owner.state().camera, returned_camera);
 
-        owner.send(configure(7, 2, None, size, true));
+        owner.send(configure(8, 2, None, size, true));
         owner.turn();
-        assert_eq!(owner.runtime().display_rotation, None);
-        assert_eq!(owner.runtime().geometry_epoch, 7);
+        assert_eq!(rot(&owner), None);
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 8);
         assert_eq!(owner.state().camera, returned_camera);
 
-        owner.send(configure(8, 2, Some(DisplayRotation::R0), size, true));
+        owner.send(configure(9, 2, Some(DisplayRotation::R0), size, true));
         owner.turn();
-        assert_eq!(owner.runtime().display_rotation, Some((2, DisplayRotation::R0)));
-        assert_eq!(owner.runtime().geometry_epoch, 8);
+        assert_eq!(rot(&owner), Some((2, DisplayRotation::R0)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 9);
         assert_eq!(owner.state().camera, returned_camera);
 
         let portrait = [390u32, 844];
-        owner.send(configure(9, 2, Some(DisplayRotation::R90), portrait, true));
+        owner.send(configure(10, 2, Some(DisplayRotation::R90), portrait, true));
         owner.turn();
-        assert_eq!(owner.runtime().display_rotation, Some((2, DisplayRotation::R90)));
-        assert_eq!(owner.runtime().geometry_epoch, 9);
+        assert_eq!(rot(&owner), Some((2, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 10);
         assert_eq!(owner.state().camera.viewport, portrait);
         assert_eq!(owner.state().camera.zoom, base_camera.zoom);
         assert!(angle_matches(owner.state().camera.rotation, returned_camera.rotation - std::f32::consts::FRAC_PI_2));
@@ -17779,12 +17804,20 @@ mod tests {
 
         h.owner.clock.advance_ms(16);
         let t0 = InputTimestamp::same(h.owner.clock.now_ns());
-        let frame = RouterInput::touch_frame_with(
+        let frame = RouterInput::touch_frame(
             1.0,
             vec![TouchInput { slot: 0, phase: ctk::PointerPhase::Down, position_logical: Some([48.0, sheet.y - 12.0]), press_grant: None, time: t0 }],
-            Some(pin),
         ).unwrap();
-        assert!(h.route(frame).is_empty());
+        let mut emitted = Vec::new();
+        h.router.handle_pinned(frame, Some(pin.snapshot()), |action| {
+            if let ctk_runtime::router::RouterAction::ContentTouch(items) = &action {
+                h.content_touches += items.len();
+                emitted.extend_from_slice(items);
+            }
+            ctk_runtime::router::dispatch_content_action(Some(&h.sink), action);
+        });
+        drop(pin);
+        assert!(emitted.is_empty());
         h.settle();
         assert!(h.send_touch(&[(0, ctk::PointerPhase::Move, [48.0, sheet.y + 48.0])]).is_empty());
         assert!(h.send_touch(&[(0, ctk::PointerPhase::Up, [48.0, sheet.y + 48.0])]).is_empty());
@@ -19473,5 +19506,255 @@ mod tests {
         owner.clock.advance_ms(500);
         owner.turn();
         assert_eq!(owner.session().camera().view(), saved2);
+    }
+
+    #[test]
+    fn pen_stroke_across_quarter_turn_keeps_one_continuous_stroke_at_glass_points() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::{ContactInput, InputRouter, RouterAction, RouterInput};
+        use ctk_runtime::state::{CompSender, DisplayPlacement, DisplayRotation, PresentedHitSnapshot, RuntimeCore, ShellLayout, ShellUiSender, SurfaceSize};
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+
+        let size_a = [390u32, 844];
+        let size_b = [844u32, 390];
+        let layout = |epoch, rot, size: [u32; 2]| ShellLayout {
+            geometry_epoch: epoch,
+            display_id: 1,
+            rotation: Some(rot),
+            size: SurfaceSize::Physical(size),
+            scale: 1.0,
+            configured: true,
+            placement: Some(DisplayPlacement { natural_extent: size_a, drawable_origin: [0, 0] }),
+            ..ShellLayout::default()
+        };
+        let l1 = layout(1, DisplayRotation::R0, size_a);
+        let l2 = layout(2, DisplayRotation::R90, size_b);
+        let shared = Arc::new(RuntimeCore::default());
+        shared.shell.layout.store(Arc::new(l1.clone()));
+        let mut s1 = PresentedHitSnapshot::default();
+        s1.geometry_generation = 1;
+        let mut s2 = PresentedHitSnapshot::default();
+        s2.geometry_generation = 2;
+        let (snap1, snap2) = (Arc::new(s1), Arc::new(s2));
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(comp_tx, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+
+        let mut owner = super::fixture::OwnerFixture::unconfigured(size_a);
+        owner.worker.publish_backing();
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l1.clone()) });
+        owner.turn();
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
+        owner.settle(16);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+
+        let pen_device = Arc::new(content_input::InputDevice::pen(17, content_input::Axes::PRESSURE, content_input::DeviceFeatures::HOVER, 1));
+        let pen_info = Arc::new(crate::capy_app::headless_pen_device_info(&pen_device));
+        let to_surface = |cam: &layer_ui::Camera, doc: [f32; 2]| {
+            let p = layer_core::Affine(cam.document_to_surface()).map(layer_core::Point { x: doc[0], y: doc[1] });
+            [p.x, p.y]
+        };
+        let [dw, dh] = owner.session().engine().document().composition().size.map(|v| v as f32);
+        let docs = [[dw * 0.2, dh * 0.25], [dw * 0.35, dh * 0.3], [dw * 0.72, dh * 0.6], [dw * 0.8, dh * 0.75]];
+        let cam_a = owner.session().state().camera.clone();
+        let mut norm = content_input::ContactNormalizer::new();
+        let mut route_pen = |router: &mut InputRouter, owner: &mut super::fixture::OwnerFixture, phase, pos, t, snap: Option<&Arc<PresentedHitSnapshot>>| {
+            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 17, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
+            let s = content_input::Sample { position: pos, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
+            let batch = norm.normalize_real(meta, &[s]).pop().unwrap();
+            let mut routed = Vec::new();
+            router.handle_pinned(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), snap, |a| routed.push(a));
+            assert!(routed.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "pen {phase:?} must route to content");
+            for act in routed {
+                if let RouterAction::ContentContact { batch, .. } = act {
+                    owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+                }
+            }
+        };
+
+        let t0 = owner.clock.now_ns() + 10_000_000;
+        route_pen(&mut router, &mut owner, PenPhase::Down, to_surface(&cam_a, docs[0]), t0, Some(&snap1));
+        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_a, docs[1]), t0 + 8_000_000, None);
+        owner.turn();
+        router.store_layout(l2.clone(), t0 + 12_000_000, |_| {});
+        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(l2.clone()) });
+        owner.turn();
+        let cam_b = owner.session().state().camera.clone();
+        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_b, docs[2]), t0 + 16_000_000, None);
+        route_pen(&mut router, &mut owner, PenPhase::Up, to_surface(&cam_b, docs[3]), t0 + 24_000_000, None);
+        owner.settle(32);
+
+        let vector_layer = owner.session().engine().document().working.occurrence.expect("vector layer active");
+        let vec_layer = owner.session().engine().document().scene().vector_layer(vector_layer).unwrap();
+        assert_eq!(vec_layer.path_count(), 1, "pen stroke across quarter turn must stay one continuous stroke");
+        let anchors: Vec<_> = vec_layer.paths().next().unwrap().1.geometry.subpaths()[0].anchors().map(|a| a.point()).collect();
+        let first = anchors.first().unwrap();
+        let last = anchors.last().unwrap();
+        assert!((first[0] as f32 - docs[0][0]).abs() < 2.0 && (first[1] as f32 - docs[0][1]).abs() < 2.0, "start drifted: {first:?} vs {:?}", docs[0]);
+        assert!((last[0] as f32 - docs[3][0]).abs() < 2.0 && (last[1] as f32 - docs[3][1]).abs() < 2.0, "end drifted: {last:?} vs {:?}", docs[3]);
+
+        let t1 = owner.clock.now_ns() + 40_000_000;
+        route_pen(&mut router, &mut owner, PenPhase::Down, to_surface(&cam_b, docs[0]), t1, Some(&snap2));
+        route_pen(&mut router, &mut owner, PenPhase::Move, to_surface(&cam_b, docs[1]), t1 + 8_000_000, None);
+        route_pen(&mut router, &mut owner, PenPhase::Cancel, to_surface(&cam_b, docs[1]), t1 + 16_000_000, None);
+        owner.settle(32);
+        assert_eq!(owner.session().engine().document().scene().vector_layer(vector_layer).unwrap().path_count(), 2, "OS Cancel ends and commits provisional stroke");
+        let after_cancel_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 17, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t1 + 24_000_000);
+        let after_cancel_s = content_input::Sample { position: to_surface(&cam_b, docs[3]), pressure: 0.7, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t1 + 24_000_000, phase: PenPhase::Move, estimate: None };
+        assert!(norm.normalize_real(after_cancel_meta, &[after_cancel_s]).is_empty(), "OS Cancel must retire the pen contact");
+    }
+
+    #[test]
+    fn withheld_document_turn_projects_shown_snapshot_without_releasing_incoming_and_handles_aba() {
+        let portrait = [390u32, 844];
+        let landscape = [844u32, 390];
+        let cfg = |epoch, rot, size: [u32; 2]| OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: epoch,
+                display_id: 1,
+                rotation: Some(rot),
+                size: SurfaceSize::Logical(size),
+                scale: 1.0,
+                configured: true,
+                ..Default::default()
+            }),
+        };
+        let mut owner = super::fixture::OwnerFixture::unconfigured(portrait);
+        owner.send(cfg(1, DisplayRotation::R0, portrait));
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(32);
+        let _ = owner.ui_messages();
+
+        let shown_a = Arc::clone(&owner.runtime().shown_snapshot);
+        let a_rot = shown_a.camera.rotation;
+        let a_doc_id = shown_a.document_id;
+        let mut b_doc_id = a_doc_id;
+        b_doc_id[0] = b_doc_id[0].wrapping_add(1);
+        owner.app_mut().rt.withhold_document_snapshot = true;
+        owner.app_mut().rt.snapshot.document_id = b_doc_id;
+        Arc::make_mut(&mut owner.app_mut().rt.snapshot.camera).zoom = 3.5;
+
+        owner.send(cfg(2, DisplayRotation::R90, landscape));
+        owner.deliver();
+        assert!(owner.runtime().withhold_document_snapshot, "turning must not release withheld document B");
+        let projected = Arc::clone(&owner.runtime().shown_snapshot);
+        assert_eq!(projected.geometry_epoch, 2, "projected shown snapshot carries new geometry epoch");
+        assert_eq!(projected.document_id, a_doc_id, "projected shown snapshot keeps document A");
+        assert_eq!(projected.camera.zoom, shown_a.camera.zoom, "must not copy B's camera into A");
+        let delta = (projected.camera.rotation - (a_rot - std::f32::consts::FRAC_PI_2)).rem_euclid(std::f32::consts::TAU);
+        assert!(delta < 1e-3 || (std::f32::consts::TAU - delta) < 1e-3, "shown A camera rotates cleanly");
+        assert!(owner.ui_messages().iter().any(|m| matches!(m, UiMsg::Snapshot(s) if s.geometry_epoch == 2 && s.document_id == a_doc_id)));
+
+        owner.send(cfg(3, DisplayRotation::R0, portrait));
+        owner.deliver();
+        let back_a = Arc::clone(&owner.runtime().shown_snapshot);
+        assert_eq!(back_a.geometry_epoch, 3);
+        let delta_back = (back_a.camera.rotation - a_rot).rem_euclid(std::f32::consts::TAU);
+        assert!(delta_back < 1e-3 || (std::f32::consts::TAU - delta_back) < 1e-3, "A->B->A restores shown A orientation");
+    }
+
+    #[test]
+    fn ten_keyboard_inset_steps_match_main_build_count_without_extra_owner_snapshots() {
+        use ctk_runtime::state::{DisplayRotation, ShellLayout, SurfaceConfigure, SurfaceSize};
+
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        let drain_ui_builds = |h: &mut PhoneRouterHarness| -> usize {
+            let (tx, rx) = mpsc::channel();
+            h.ui_tx.send(UiMsg::App(crate::capy_app::CapyUiEvent::Sync(tx), ctk_runtime::state::Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ui sync");
+            let mut builds = 0;
+            while let Ok(msg) = h.comp_rx.try_recv() {
+                if let CompMsg::Scene { frame, .. } = msg {
+                    builds += 1;
+                    h.shared.ui.present_frame(&frame);
+                    let _ = h.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+                }
+            }
+            builds
+        };
+        let forward_owner_snaps = |h: &mut PhoneRouterHarness| -> usize {
+            h.owner.turn();
+            let mut snaps = 0;
+            for msg in h.owner.ui.try_iter() {
+                if matches!(msg, UiMsg::Snapshot(_)) {
+                    snaps += 1;
+                }
+                let _ = h.ui_tx.send(msg);
+            }
+            snaps
+        };
+
+        let mut layout = ShellLayout {
+            geometry_epoch: 2,
+            display_id: 1,
+            rotation: Some(DisplayRotation::R0),
+            size: SurfaceSize::Logical([390, 844]),
+            scale: 1.0,
+            configured: true,
+            ..ShellLayout::default()
+        };
+        let l1 = h.router.store_layout(layout.clone(), 1, |_| {});
+        h.ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&l1, 2, false, 1))).unwrap();
+        h.owner.send(OwnerMsg::CanvasGeometry { layout: l1 });
+        h.settle();
+        let _ = drain_ui_builds(&mut h);
+        let _ = forward_owner_snaps(&mut h);
+        let _ = drain_ui_builds(&mut h);
+
+        let mut viewport_builds = 0usize;
+        let mut metrics_builds = 0usize;
+        let mut late_geom_snapshots = 0usize;
+        let mut late_geom_builds = 0usize;
+        for step in 1u64..=10 {
+            layout.geometry_epoch = 2 + step;
+            layout.insets.keyboard.bottom = (step * 24) as f32;
+            let stored = h.router.store_layout(layout.clone(), step * 10, |_| {});
+            h.ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&stored, (2 + step) as u32, false, step * 10))).unwrap();
+            viewport_builds += drain_ui_builds(&mut h);
+            let _ = forward_owner_snaps(&mut h);
+            metrics_builds += drain_ui_builds(&mut h);
+            h.owner.send(OwnerMsg::CanvasGeometry { layout: stored });
+            late_geom_snapshots += forward_owner_snaps(&mut h);
+            late_geom_builds += drain_ui_builds(&mut h);
+        }
+        assert_eq!(h.owner.runtime().geometry().epoch, 12, "worker geometry epoch must stay current across keyboard steps");
+        assert_eq!(
+            (viewport_builds, metrics_builds, late_geom_snapshots, late_geom_builds),
+            (10, 10, 0, 0),
+            "ten keyboard steps must match main (20 total UI builds, 0 snapshots/builds from late zero-region CanvasGeometry)",
+        );
+
+        h.owner.app_mut().rt.withhold_document_snapshot = true;
+        layout.geometry_epoch = 13;
+        layout.insets.keyboard.bottom = 264.0;
+        let withheld_kb = h.router.store_layout(layout.clone(), 150, |_| {});
+        h.owner.send(OwnerMsg::CanvasGeometry { layout: withheld_kb });
+        assert_eq!(forward_owner_snaps(&mut h), 0, "withheld zero-region keyboard step must emit no snapshot");
+        assert_eq!(h.owner.runtime().geometry().epoch, 13);
+
+        layout.geometry_epoch = 14;
+        layout.rotation = Some(DisplayRotation::R180);
+        let withheld_turn = h.router.store_layout(layout.clone(), 200, |_| {});
+        assert_eq!(withheld_turn.turned_at, 14);
+        h.owner.send(OwnerMsg::CanvasGeometry { layout: withheld_turn });
+        assert_eq!(forward_owner_snaps(&mut h), 1, "turn below bound while withheld must force one snapshot");
+        assert!(h.owner.runtime().withhold_document_snapshot);
+        assert_eq!(h.owner.runtime().shown_snapshot.geometry_epoch, 14);
+
+        h.owner.app_mut().rt.withhold_document_snapshot = false;
+        layout.geometry_epoch = 15;
+        layout.rotation = Some(DisplayRotation::R0);
+        let turned = h.router.store_layout(layout, 250, |_| {});
+        assert_eq!(turned.turned_at, 15);
+        h.ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&turned, 15, false, 250))).unwrap();
+        h.owner.send(OwnerMsg::CanvasGeometry { layout: turned });
+        assert_eq!(forward_owner_snaps(&mut h), 1, "turn below bound must force an owner snapshot");
     }
 }

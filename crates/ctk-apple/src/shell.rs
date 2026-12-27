@@ -460,6 +460,7 @@ impl ShellState {
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
             geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
+            turned_at: 0,
             size: SurfaceSize::Physical(physical),
             scale,
             refresh_hz: self.vsync.timing.refresh_hz(),
@@ -476,15 +477,19 @@ impl ShellState {
             insets: window.insets,
             display_id: 0,
             rotation: window.rotation(),
+            placement: None,
             buffer_transform: DisplayRotation::R0,
             screen: None,
         };
+        let sink = self.content_sink.as_ref();
+        let layout = self.router.store_layout(layout, input_ns, |action| {
+            ctk_runtime::router::dispatch_content_action(sink, action);
+        });
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
-        self.shared.shell.layout.store(Arc::new(layout));
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout });
         }
     }
 

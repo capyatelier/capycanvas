@@ -35,6 +35,7 @@ pub struct HeldCanvas {
     pub(crate) papers: [crate::backdrop_blur::HeldPaperLayer; crate::backdrop_blur::MAX_HELD_PAPERS],
     pub(crate) paper_count: usize,
     pub(crate) quarter_turns: u32,
+    pub(crate) generation: u64,
     pub(crate) crossfade_distinct: bool,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) encoding: SdrSurfaceColor,
@@ -73,6 +74,7 @@ impl HeldCanvas {
             }; crate::backdrop_blur::MAX_HELD_PAPERS],
             paper_count: 1,
             quarter_turns: 0,
+            generation: 0,
             crossfade_distinct: false,
             format,
             encoding,
@@ -85,10 +87,12 @@ impl HeldCanvas {
         layers: [crate::backdrop_blur::HeldPaperLayer; crate::backdrop_blur::MAX_HELD_PAPERS],
         count: usize,
         quarter_turns: u32,
+        generation: u64,
     ) -> Self {
         self.papers = layers;
         self.paper_count = count.clamp(1, crate::backdrop_blur::MAX_HELD_PAPERS);
         self.quarter_turns = quarter_turns;
+        self.generation = generation;
         self
     }
     pub(crate) fn combine_papers(
@@ -161,8 +165,8 @@ impl HeldCanvas {
     pub(crate) fn covers(&self, document: Option<(u64, layer_core::PortableId)>, showing: bool) -> bool {
         !showing || self.crossfade_distinct || self.document.is_none_or(|held| document.is_some_and(|(_, current)| current == held))
     }
-    pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor,quarter_turns:u32)->bool {
-        self.device == **device && self.size == size && self.format == format && self.encoding == encoding && self.quarter_turns == quarter_turns
+    pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor,quarter_turns:u32,min_generation:u64)->bool {
+        self.device == **device && self.size == size && self.format == format && self.encoding == encoding && self.quarter_turns == quarter_turns && self.generation >= min_generation
     }
     pub(crate) fn retain_until_complete(&self, device:&PipelineDevice, encoder:&wgpu::CommandEncoder) {
         let retained = self.shown.0.clone();

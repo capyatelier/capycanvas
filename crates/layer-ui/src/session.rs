@@ -16,6 +16,15 @@ use layer_render::{CanvasRenderer, FrameDemand};
 use layer_core::authored::{OccurrenceHandle, OccurrenceContent, SourceTarget};
 
 pub fn occurrence_token(handle: OccurrenceHandle) -> u64 { u64::from(handle.index()) + 1 }
+
+fn rotate_surface_vector(turns: u32, v: [f32; 2]) -> [f32; 2] {
+    match turns % 4 {
+        1 => [v[1], -v[0]],
+        2 => [-v[0], -v[1]],
+        3 => [-v[1], v[0]],
+        _ => v,
+    }
+}
 pub fn occurrence_handle(token: u64) -> Result<OccurrenceHandle, String> {
     let index = token.checked_sub(1).and_then(|index| u32::try_from(index).ok()).ok_or("Invalid layer identity")?;
     Ok(OccurrenceHandle::from_index(index))
@@ -6913,10 +6922,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let before = self.phone_layout().map(|p| p.landscape);
         let after = self.state.phone_presentation(logical).map(|p| p.landscape);
         let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
-        let mut transition = if phone_transition { self.cancel_phone_presentation()? } else { 0 };
-        if rotated || phone_transition {
-            transition |= self.quick_menu_cancel_interaction();
-        }
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
         let resized = self.state.camera.viewport != physical;
@@ -6925,13 +6930,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .resize_surface(physical[0], physical[1])
                 .map_err(error)?;
         }
+        let mut transition = if phone_transition { self.cancel_phone_presentation()? } else { 0 };
+        if rotated || phone_transition {
+            transition |= self.quick_menu_cancel_interaction();
+        }
         if resized || rotated {
+            if rotated { self.finish_fill_reveal(); }
             let under_cursor = self.cursor.event.filter(|_| rotated)
                 .map(|event| self.state.camera.input_transform().map(event.surface_position));
             self.state.camera.resize_rotated(physical, turns);
             if let (Some(event), Some(point)) = (self.cursor.event.as_mut(), under_cursor) {
                 let [x, y] = self.state.camera.document_to_surface64([point.x.into(), point.y.into()]);
                 event.surface_position = layer_core::Point { x: x as f32, y: y as f32 };
+                event.tilt_radians = rotate_surface_vector(turns, event.tilt_radians);
+                event.twist_radians = (event.twist_radians - (turns as f32) * std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
             }
             self.touch.clear();
             self.interaction.gesture_camera = None;
@@ -6942,12 +6954,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_chrome();
             self.refresh_commands();
         }
-        if let Some(event) = self.cursor.event.as_mut() {
+        if !rotated && let Some(event) = self.cursor.event.as_mut() {
             event.surface_position.x *= new_scale / old_scale;
             event.surface_position.y *= new_scale / old_scale;
         }
-        let (bounds_changed, followed) = self.sync_work_area();
-        let followed = self.keep_canvas_in_view() || followed;
+        let (bounds_changed, followed) = self.sync_work_area_inner(!rotated);
+        let followed = (!rotated && self.keep_canvas_in_view()) || followed;
         let brush_resized = self.brush_settings.is_some();
         if brush_resized {
             self.refresh_brush_settings();
@@ -7005,6 +7017,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn sync_work_area(&mut self) -> (bool, bool) {
+        self.sync_work_area_inner(true)
+    }
+
+    fn sync_work_area_inner(&mut self, clamp_in_view: bool) -> (bool, bool) {
         let Some(logical) = self.logical_viewport else {
             return (false, false);
         };
@@ -7025,7 +7041,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.camera.work_area = bounds;
         self.state.camera.fit = fit;
         let followed = changed && self.follow_restored_view();
-        (changed, changed && self.keep_canvas_in_view() || followed)
+        (changed, (clamp_in_view && changed && self.keep_canvas_in_view()) || followed)
     }
 
     pub(super) fn follow_work_area(&mut self) -> UiChange {
@@ -23452,6 +23468,94 @@ mod tests {
         assert!((got_last - want_last).abs() < 1e-3, "later dab angle {got_last} vs {want_last}");
         assert!((req.dabs[0].radii[0] - req.style.diameter * 0.5).abs() < 1e-3, "size_tilt must stay inactive");
         assert!((req.dabs[0].radii[1] - req.dabs[0].radii[0]).abs() < 1e-3, "tilt roundness must stay inactive");
+    }
+
+    #[test]
+    fn pure_turn_preserves_asymmetric_points_rotates_cursor_tilt_and_recovers_after_resize_error() {
+        let mut s = session(Platform::Android);
+        let _ = s.set_device_class(crate::DeviceClass::Phone);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.state.camera.zoom = 2.4;
+        s.state.camera.flipped = [true, false];
+        s.state.camera.rotation = 0.37;
+        s.state.camera.translation = [740.0, 1520.0];
+        s.sync_camera();
+        let to_glass = |p: [f64; 2], q: u32, [w, h]: [u32; 2]| match q % 4 {
+            1 => [f64::from(w) - p[1], p[0]],
+            2 => [f64::from(w) - p[0], f64::from(h) - p[1]],
+            3 => [p[1], f64::from(h) - p[0]],
+            _ => p,
+        };
+        let doc_pts = [[12.0, 18.0], [180.0, 45.0], [310.0, 290.0], [65.0, 340.0]];
+        let nat = [780u32, 1688];
+        let baseline_glass: Vec<_> = doc_pts.iter().map(|&d| s.state.camera.document_to_surface64(d)).collect();
+
+        let cursor_start = [210.0f32, 430.0];
+        let tilt_start = [0.25f32, -0.4];
+        let cursor_doc = s.state.camera.input_transform().map(layer_core::Point { x: cursor_start[0], y: cursor_start[1] });
+        s.cursor.event = Some(layer_engine::PenEvent {
+            surface_position: layer_core::Point { x: cursor_start[0], y: cursor_start[1] },
+            tilt_radians: tilt_start,
+            twist_radians: 0.5,
+            ..event(&s, 1, PenPhase::Hover, 0.0)
+        });
+        let _ = s.quick_pinch_from(s.state.camera.clone(), false, 10);
+        assert!(s.navigation.pinch.is_some());
+
+        let mut total_q = 0u32;
+        for (delta, logical, phys) in [
+            (1, [844.0, 390.0], [1688, 780]),
+            (1, [390.0, 844.0], [780, 1688]),
+            (1, [844.0, 390.0], [1688, 780]),
+            (1, [390.0, 844.0], [780, 1688]),
+            (2, [390.0, 844.0], [780, 1688]),
+            (2, [390.0, 844.0], [780, 1688]),
+        ] {
+            if delta == 2 {
+                let _ = s.quick_pinch_from(s.state.camera.clone(), false, 20);
+                assert!(s.navigation.pinch.is_some());
+            }
+            total_q = (total_q + delta) % 4;
+            s.set_viewport_rotated(logical, phys, delta).unwrap();
+            assert!(s.navigation.pinch.is_none(), "pure turn (delta={delta}) clears direct pinch");
+            for (i, &d) in doc_pts.iter().enumerate() {
+                let got = to_glass(s.state.camera.document_to_surface64(d), total_q, nat);
+                assert!((got[0] - baseline_glass[i][0]).abs() < 1e-2 && (got[1] - baseline_glass[i][1]).abs() < 1e-2,
+                    "q={total_q} pt#{i}: glass drifted from {:?} to {:?}", baseline_glass[i], got);
+            }
+            let ev = s.cursor.event.unwrap();
+            let got_cursor = s.state.camera.input_transform().map(ev.surface_position);
+            assert!((got_cursor.x - cursor_doc.x).abs() < 1e-2 && (got_cursor.y - cursor_doc.y).abs() < 1e-2, "cursor point drifted at q={total_q}");
+            let want_tilt = rotate_surface_vector(total_q, tilt_start);
+            assert!((ev.tilt_radians[0] - want_tilt[0]).abs() < 1e-4 && (ev.tilt_radians[1] - want_tilt[1]).abs() < 1e-4, "cursor tilt vector drifted at q={total_q}");
+        }
+
+        let before_err_cam = s.state.camera.clone();
+        let before_err_turn_gen = s.state.phone.turn_generation;
+        assert!(s.set_viewport_rotated([844.0, 390.0], [0, 780], 1).is_err());
+        assert_eq!(s.state.camera, before_err_cam, "failed resize leaves prior camera intact");
+        assert_eq!(s.state.phone.turn_generation, before_err_turn_gen, "failed resize does not cancel phone presentation");
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 1).unwrap();
+        assert_eq!(s.state.phone.turn_generation, before_err_turn_gen + 1, "recovery succeeds after resize failure");
+    }
+
+    #[test]
+    fn turn_finishes_active_fill_reveal_at_same_extent() {
+        let mut s = session(Platform::Android);
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 0).unwrap();
+        s.state.reduced_motion = false;
+        s.dispatch_user_action(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        let center = s.state.camera.document_to_surface64([40.0, 60.0]);
+        let down = PenEvent {
+            surface_position: layer_core::Point { x: center[0] as f32, y: center[1] as f32 },
+            ..event(&s, 1, PenPhase::Down, 10.0)
+        };
+        s.admit_pen(down);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.renderer_mut().fill_reveal.is_some(), "fill press starts a fill reveal capture");
+        s.set_viewport_rotated([390.0, 844.0], [780, 1688], 2).unwrap();
+        s.frame(30_000_000, 30_000_000).unwrap();
+        assert!(s.renderer_mut().fill_reveal.is_none(), "180 turn at same extent must finish active fill reveal");
     }
     mod filter_drawer_tests {
         use super::*;

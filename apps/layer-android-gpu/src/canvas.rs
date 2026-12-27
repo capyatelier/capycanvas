@@ -91,8 +91,15 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.window.attached()
     }
 
-    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
-        self.window.present_attached(present)
+    fn present_if_permitted(
+        &mut self,
+        handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
+    ) -> Option<Result<bool, String>> {
+        let mut result = Ok(());
+        let ok = Arc::clone(&self.window).present_attached(&mut || {
+            result = handoff(self);
+        });
+        Some(result.map(|()| ok))
     }
 
     fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {

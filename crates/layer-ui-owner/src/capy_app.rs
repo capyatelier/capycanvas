@@ -698,13 +698,14 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                 hides_content: frame.hides_content,
                 texture: frame.texture.clone(),
                 geometry: frame.geometry,
+                turned_at: frame.turned_at,
                 physical: frame.physical,
                 scale: frame.scale,
                 corner_radius: frame.corner_radius,
                 revision: frame.revision,
                 feedback: frame.feedback,
                 #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Composed frame leases use Arc across native threads while Wasm textures are single-threaded"))]
-                lease: Some(Arc::new(frame)),
+                lease: Some(Arc::new(ChromeFrameLease(frame))),
             }
         })
     }
@@ -718,7 +719,11 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     }
 
     fn commit(&self, frame: &layer_canvas_host::composed::ComposedFrame, physical: [u32; 2]) {
-        self.chrome.mark_committed(frame.revision);
+        if self.chrome.mark_committed(frame.revision)
+            && let Some(lease) = &frame.lease
+        {
+            lease.commit();
+        }
         self.chrome.commit_configure(frame.geometry, physical);
         self.chrome.request_feedback(frame.feedback);
     }
@@ -740,6 +745,14 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     fn canvas_gpu_failed(&self, error: &str) { self.chrome.open_canvas_gpu(Err(error.to_owned())); }
 
     fn canvas_gpu_lost(&self) { self.chrome.canvas_gpu_lost(); }
+}
+
+struct ChromeFrameLease(ctk_render::ChromeFrame);
+
+impl layer_canvas_host::composed::FrameLease for ChromeFrameLease {
+    fn commit(&self) {
+        self.0.commit();
+    }
 }
 
 struct UiOverlay(ctk_render::ChromeOverlay);
@@ -1834,6 +1847,10 @@ impl CtkApp for CapyCtkApp {
 
     fn prepare_repaint(&mut self) { self.host.repaint_panel(layer_ui::Panel::Stats); }
 
+    fn geometry_ready(&self, turned_at: u64) -> bool {
+        turned_at == 0 || self.host.snapshot().is_none_or(|snap| snap.geometry_epoch >= turned_at)
+    }
+
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
         self.sync_pad_preset();
         let preview_context = self.host.snapshot().map_or(0, |snap| {
@@ -2703,7 +2720,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = presented_menu().unwrap();
         assert_ne!(before_resize.generation, menu_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(ctk_runtime::state::DisplayRotation::R0) })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(ctk_runtime::state::DisplayRotation::R0), placement: None })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
@@ -5895,7 +5912,7 @@ mod tests {
             },
         ];
         composed.publish(
-            &tex0, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), fallbacks, backdrop1, false, false,
+            &tex0, Vec::new(), 1, 0, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), fallbacks, backdrop1, false, false, None,
         );
 
         let mut last_backdrop = None;
@@ -5918,7 +5935,7 @@ mod tests {
         assert_eq!(held_state.backdrops.len(), 2, "frame 1 keeps both triangle bridge and rounded panel masks");
         assert_eq!(held.glass_fallbacks.len(), 2, "ComposedUi maps both rounded and triangle fallbacks");
 
-        composed.publish(&tex1, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), last_backdrop, false, false);
+        composed.publish(&tex1, Vec::new(), 1, 0, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), last_backdrop, false, false, None);
         let newest = adapter.latest().expect("latest frame after publishing rev 37");
         let newest_state = newest.chrome.as_ref().unwrap();
         assert_eq!(newest_state.revision, 37);
@@ -7825,5 +7842,145 @@ mod tests {
                 origin: Some([640.0, 400.0]),
             }))
         )), "pen button over canvas forwards logical position");
+    }
+
+    #[test]
+    fn ui_loop_lower_bound_allows_keyboard_and_resize_while_fencing_turns() {
+        use ctk_runtime::platform::ShellHandle;
+        use ctk_runtime::state::{CompMsg, CompSender, Delivery, DisplayRotation, SharedState, ShellCmd, ShellLayout, SurfaceConfigure, SurfaceSize, UiMsg};
+        use ctk_runtime::ui::start_ui_loop;
+        use layer_ui::{Platform, UiSnapshot, WorkspacePreset};
+        use std::time::Duration;
+
+        struct NoopShell;
+        impl ShellHandle for NoopShell { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let (mut session, mut snap, _) = measured_preset([400.0, 800.0], Platform::Android, WorkspacePreset::Painter, 1.0);
+        snap.geometry_epoch = 1;
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        let mut layout = ShellLayout { geometry_epoch: 1, turned_at: 0, display_id: 1, rotation: Some(DisplayRotation::R0), size: SurfaceSize::Logical([400, 800]), configured: true, ..ShellLayout::default() };
+        shared.shell.layout.store(Arc::new(layout.clone()));
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let (action_tx, _action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let handle = start_ui_loop(
+            ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
+            Box::new(|_, _, _| Box::new(TestNoopA11y)),
+            Arc::new(TestActionSink(action_tx)),
+            Arc::new(NoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+        ).unwrap();
+        let sync = || {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        };
+        let scene_gens = |rx: &mpsc::Receiver<CompMsg>| -> Vec<u64> {
+            rx.try_iter().filter_map(|m| match m { CompMsg::Scene { frame, .. } => Some(frame.configure_generation), _ => None }).collect()
+        };
+        let mut snap_for = |prev: &UiSnapshot, size: [u32; 2], epoch: u64| {
+            session.set_viewport(size.map(|v| v as f32), size).unwrap();
+            let mut next = prev.clone().publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::CAMERA, ..Default::default() }, epoch);
+            next.geometry_epoch = epoch;
+            next
+        };
+
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout, 1, false, 0))).unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx).last(), Some(&1));
+
+        for step in 1u64..=10 {
+            layout.geometry_epoch = 1 + step;
+            layout.insets.keyboard.bottom = (step * 24) as f32;
+            shared.shell.layout.store(Arc::new(layout.clone()));
+            ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout, (1 + step) as u32, false, step * 10))).unwrap();
+            sync();
+            assert_eq!(scene_gens(&comp_rx), [1 + step], "owner blocked at epoch 1: keyboard step {step} must build immediately");
+        }
+        layout.geometry_epoch = 12;
+        layout.size = SurfaceSize::Logical([460, 800]);
+        shared.shell.layout.store(Arc::new(layout.clone()));
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout, 12, false, 120))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [12], "owner blocked at epoch 1: plain resize must build immediately");
+
+        layout.geometry_epoch = 13;
+        layout.turned_at = 13;
+        layout.rotation = Some(DisplayRotation::R180);
+        shared.shell.layout.store(Arc::new(layout.clone()));
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout, 13, false, 130))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "180 turn at same extent with late owner must wait");
+        let mut epoch0_snap = snap.clone();
+        epoch0_snap.geometry_epoch = 0;
+        ui_tx.send(UiMsg::Snapshot(Arc::new(epoch0_snap))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "epoch-0 snapshot must never bypass turned_at after a turn");
+        let snap13 = snap_for(&snap, [460, 800], 13);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap13.clone()))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [13], "matching Snapshot(13) unblocks build");
+
+        layout.geometry_epoch = 14;
+        layout.turned_at = 14;
+        layout.rotation = Some(DisplayRotation::R90);
+        layout.size = SurfaceSize::Logical([600, 600]);
+        shared.shell.layout.store(Arc::new(layout.clone()));
+        let snap14 = snap_for(&snap13, [600, 600], 14);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap14.clone()))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "square turn with late viewport must not build on old viewport 13");
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout, 14, false, 140))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [14], "square turn builds once viewport reaches 14");
+
+        let mut layout15 = layout.clone();
+        layout15.geometry_epoch = 15;
+        layout15.turned_at = 15;
+        layout15.rotation = Some(DisplayRotation::R180);
+        let mut layout16 = layout15.clone();
+        layout16.geometry_epoch = 16;
+        layout16.turned_at = 16;
+        layout16.rotation = Some(DisplayRotation::R90);
+        shared.shell.layout.store(Arc::new(layout16.clone()));
+        let snap15 = snap_for(&snap14, [600, 600], 15);
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout15, 15, false, 150))).unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap15.clone()))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "A->B->A before acceptance must not build intermediate epoch 15 under live turned_at 16");
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout16, 16, false, 160))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "A->B->A Viewport(16) alone with Snapshot(15) must wait");
+        let snap16 = snap_for(&snap15, [600, 600], 16);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap16.clone()))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [16], "A->B->A builds once both sides reach 16");
+
+        let mut layout17 = layout16.clone();
+        layout17.geometry_epoch = 17;
+        layout17.insets.keyboard.bottom = 180.0;
+        shared.shell.layout.store(Arc::new(layout17.clone()));
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout17, 17, false, 170))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [17], "keyboard step after turn builds without owner");
+        let mut layout18 = layout17;
+        layout18.geometry_epoch = 18;
+        layout18.turned_at = 18;
+        layout18.rotation = Some(DisplayRotation::R0);
+        shared.shell.layout.store(Arc::new(layout18.clone()));
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&layout18, 18, false, 180))).unwrap();
+        sync();
+        assert!(scene_gens(&comp_rx).is_empty(), "keyboard slide running into turn waits for owner");
+        let snap18 = snap_for(&snap16, [600, 600], 18);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap18))).unwrap();
+        sync();
+        assert_eq!(scene_gens(&comp_rx), [18]);
+
+        let _ = ui_tx.send(UiMsg::Shutdown);
+        handle.join();
     }
 }

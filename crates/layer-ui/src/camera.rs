@@ -161,6 +161,13 @@ impl Camera {
         self.viewport = viewport;
     }
 
+    pub fn quarter_turns_between(prev_rotation: f32, next_rotation: f32) -> u32 {
+        let delta = (prev_rotation - next_rotation).rem_euclid(std::f32::consts::TAU);
+        let q = (delta / std::f32::consts::FRAC_PI_2).round() as u32 % 4;
+        let err = (delta - q as f32 * std::f32::consts::FRAC_PI_2).abs();
+        if q != 0 && (err < 1e-3 || (std::f32::consts::TAU - err).abs() < 1e-3) { q } else { 0 }
+    }
+
     /// Carries the document point at `from` to `to`, with anchored zoom/rotate.
     pub fn gesture(
         &mut self,

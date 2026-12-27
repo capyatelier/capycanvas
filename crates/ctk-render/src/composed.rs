@@ -100,6 +100,7 @@ pub struct ChromeFrame {
     pub texture: wgpu::Texture,
     pub elevated: Vec<ElevatedChromeLayer>,
     pub geometry: u64,
+    pub turned_at: u64,
     pub physical: [u32; 2],
     pub scale: f64,
     pub corner_radius: f32,
@@ -111,6 +112,15 @@ pub struct ChromeFrame {
     pub hides_content: bool,
     pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
+    on_commit: Option<AcceptanceSlot>,
+}
+
+impl ChromeFrame {
+    pub fn commit(&self) {
+        if let Some(slot) = &self.on_commit {
+            slot.commit();
+        }
+    }
 }
 
 struct ChromeLease {
@@ -226,6 +236,29 @@ impl<F: Fn(u32, [u32; 2]) + ctk_loop::MaybeSend + ctk_loop::MaybeSync> CommitCon
 pub trait RequestFeedback: Fn(u64) + ctk_loop::MaybeSend + ctk_loop::MaybeSync {}
 
 impl<F: Fn(u64) + ctk_loop::MaybeSend + ctk_loop::MaybeSync> RequestFeedback for F {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type ChromeAcceptance = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(target_arch = "wasm32")]
+pub type ChromeAcceptance = Box<dyn FnOnce() + 'static>;
+
+#[derive(Clone)]
+struct AcceptanceSlot(
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Wasm chrome is single-threaded"))]
+    Arc<Mutex<Option<ChromeAcceptance>>>,
+);
+
+impl AcceptanceSlot {
+    fn new(accept: ChromeAcceptance) -> Self {
+        Self(Arc::new(Mutex::new(Some(accept))))
+    }
+
+    fn commit(&self) {
+        if let Some(accept) = self.0.lock().unwrap().take() {
+            accept();
+        }
+    }
+}
 
 type Present = Arc<dyn PresentChrome>;
 type Committer = Arc<dyn CommitConfigure>;
@@ -398,7 +431,10 @@ impl ComposedChrome {
     pub fn wake_ui(&self) { if let Some(wake) = self.slots.lock().unwrap().ui_wake.clone() { wake(); } }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
     pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }
-    pub fn mark_committed(&self, revision: u64) { let mut s = self.slots.lock().unwrap(); s.committed = s.committed.max(revision); }
+    pub fn mark_committed(&self, revision: u64) -> bool {
+        let mut s = self.slots.lock().unwrap();
+        (revision > s.committed).then(|| s.committed = revision).is_some()
+    }
 
     pub fn time_next_publish(&self, seq: u64) -> bool {
         let timed = self.feedback_requester.lock().unwrap().is_some();
@@ -512,6 +548,7 @@ impl ComposedChrome {
         texture: &wgpu::Texture,
         elevated: Vec<ElevatedChromeLayer>,
         geometry: u64,
+        turned_at: u64,
         physical: [u32; 2],
         scale: f64,
         corner_radius: f32,
@@ -523,8 +560,9 @@ impl ComposedChrome {
         backdrop: Option<Arc<ChromeBackdrop>>,
         covers_canvas: bool,
         hides_content: bool,
+        on_commit: Option<ChromeAcceptance>,
     ) -> bool {
-        let previous_presented = {
+        let (previous_presented, revision, commit_slot) = {
             if let Some(next) = configure { self.queue_configure(next); }
             let mut slots = self.slots.lock().unwrap();
             let Some(newest) = slots.textures.iter().position(|slot| slot == texture) else { return false };
@@ -534,12 +572,15 @@ impl ComposedChrome {
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
             let feedback = self.next_feedback.swap(0, Ordering::AcqRel);
             let elevated_count = elevated.len();
+            let on_commit = on_commit.map(AcceptanceSlot::new);
+            let commit_slot = on_commit.clone();
             slots.frame = Some((
                 generation,
                 ChromeFrame {
                     texture: texture.clone(),
                     elevated,
                     geometry,
+                    turned_at,
                     physical,
                     scale,
                     corner_radius,
@@ -551,6 +592,7 @@ impl ComposedChrome {
                     hides_content,
                     feedback,
                     lease: None,
+                    on_commit,
                 },
             ));
             slots.newest = Some(newest);
@@ -562,11 +604,19 @@ impl ComposedChrome {
                 ChromeDamage { base: damage.to_vec(), elevated: elevated_damage.to_vec() }
             };
             slots.damage.push_back((revision, recorded));
-            previous_presented
+            (previous_presented, revision, commit_slot)
         };
-        let present = self.present.lock().unwrap().clone();
-        if let Some(present) = &present { present(); }
-        present.is_none() || previous_presented
+        if let Some(present) = self.present.lock().unwrap().clone() {
+            present();
+            previous_presented
+        } else {
+            if self.mark_committed(revision)
+                && let Some(slot) = commit_slot
+            {
+                slot.commit();
+            }
+            true
+        }
     }
 
     pub fn latest(&self) -> Option<ChromeFrame> {

@@ -2100,7 +2100,7 @@ impl ShellState {
     fn update_layout(&self, configured: bool, advance: bool) {
         let prev = self.shared.shell.layout.load();
         let geometry_epoch = if advance { prev.geometry_epoch.wrapping_add(1).max(1) } else { prev.geometry_epoch };
-        self.shared.shell.layout.store(Arc::new(ShellLayout {
+        let mut layout = ShellLayout {
             geometry_epoch,
             size: ctk_runtime::state::SurfaceSize::Logical(self.logical_size),
             scale: self.scale,
@@ -2114,7 +2114,9 @@ impl ShellState {
             configured,
             conventions: self.conventions,
             ..ShellLayout::default()
-        }));
+        };
+        layout.turned_at = layout.next_turned_at(&prev).1;
+        self.shared.shell.layout.store(Arc::new(layout));
         if let Some(shadow) = &self.frame_shadow {
             if let Some(shm) = &self.shm { shadow.prepare_scale(shm, self.scale); }
             let floating = !self.pending_maximized && !self.pending_fullscreen && !self.pending_tiled.any();

@@ -110,6 +110,12 @@ impl DisplayRotation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DisplayPlacement {
+    pub natural_extent: [u32; 2],
+    pub drawable_origin: [i32; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenMetrics {
     pub extent: [u32; 2],
@@ -130,6 +136,7 @@ impl ScreenMetrics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
+    pub turned_at: u64,
     pub size: SurfaceSize,
     pub scale: f64,
     pub refresh_hz: f64,
@@ -146,6 +153,7 @@ pub struct ShellLayout {
     pub insets: WindowInsets,
     pub display_id: u64,
     pub rotation: Option<DisplayRotation>,
+    pub placement: Option<DisplayPlacement>,
     pub buffer_transform: DisplayRotation,
     pub screen: Option<ScreenMetrics>,
 }
@@ -154,6 +162,58 @@ impl ShellLayout {
     pub fn logical_size(&self) -> [u32; 2] { self.size.logical_size(ctk::OutputScale::new(self.scale)) }
 
     pub fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(ctk::OutputScale::new(self.scale)) }
+
+    pub fn natural_footprint(&self) -> Option<[i32; 4]> {
+        let (Some(p), Some(q)) = (self.placement, self.rotation) else {
+            return None;
+        };
+        if p.natural_extent.contains(&0) {
+            return None;
+        }
+        let [ox, oy] = p.drawable_origin;
+        let [w, h] = self.physical_extent().map(|n| n as i32);
+        let [nw, nh] = p.natural_extent.map(|n| n as i32);
+        let map = |[x, y]: [i32; 2]| match q {
+            DisplayRotation::R0 => [x, y],
+            DisplayRotation::R90 => [nw.saturating_sub(y), x],
+            DisplayRotation::R180 => [nw.saturating_sub(x), nh.saturating_sub(y)],
+            DisplayRotation::R270 => [y, nh.saturating_sub(x)],
+        };
+        let a = map([ox, oy]);
+        let b = map([ox.saturating_add(w), oy.saturating_add(h)]);
+        Some([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])])
+    }
+
+    pub fn pure_turn_from(&self, prev: &Self) -> Option<u32> {
+        if self.display_id != prev.display_id || self.scale.to_bits() != prev.scale.to_bits() {
+            return None;
+        }
+        let delta = prev.rotation?.delta_to(self.rotation?);
+        let matches = delta != 0 && match (prev.placement, self.placement) {
+            (Some(p0), Some(p1)) => {
+                p0.natural_extent == p1.natural_extent
+                    && prev.natural_footprint().is_some_and(|a| Some(a) == self.natural_footprint())
+            }
+            (None, None) => {
+                let [w, h] = prev.physical_extent();
+                self.physical_extent() == if delta % 2 == 1 { [h, w] } else { [w, h] }
+            }
+            _ => false,
+        };
+        matches.then_some(delta)
+    }
+
+    pub fn next_turned_at(&self, prev: &Self) -> (bool, u64) {
+        let initial = !prev.configured && prev.geometry_epoch == 0;
+        let turned = !initial && (prev.display_id != self.display_id || prev.rotation != self.rotation);
+        let scale_changed = !initial && ctk::OutputScale::new(prev.scale) != ctk::OutputScale::new(self.scale);
+        let turned_at = if turned || scale_changed {
+            prev.turned_at.max(self.geometry_epoch)
+        } else {
+            prev.turned_at
+        };
+        (turned, turned_at)
+    }
 
     pub fn window_chrome(&self) -> WindowChromeState {
         WindowChromeState::from_flags(
@@ -184,6 +244,7 @@ impl Default for ShellLayout {
     fn default() -> Self {
         Self {
             geometry_epoch: 0,
+            turned_at: 0,
             size: SurfaceSize::Logical([1200, 900]),
             scale: 1.0,
             refresh_hz: 60.0,
@@ -200,6 +261,7 @@ impl Default for ShellLayout {
             insets: WindowInsets::default(),
             display_id: 0,
             rotation: Some(DisplayRotation::R0),
+            placement: None,
             buffer_transform: DisplayRotation::R0,
             screen: None,
         }
@@ -587,10 +649,12 @@ pub struct EditorEdgeBack {
 #[derive(Clone, Debug, Default)]
 pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
+    pub sample_seq: u64,
     pub regions: Arc<HitTestRegions>,
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
     pub editor_edge_back: Option<EditorEdgeBack>,
     pub viewport: Option<ctk_scene::Size>,
+    pub geometry_generation: u64,
     pub scroll_offsets: Arc<[ctk::PresentedScroll]>,
     pub scroll_hits: Arc<[(ScrollId, ctk_scene::Rect, [f32; 2])]>,
     pub transform_offsets: Arc<[(TransformId, [f32; 2])]>,
@@ -601,6 +665,11 @@ impl PresentedHitSnapshot {
     pub fn opaque_hit_at(&self, pos: [f32; 2], is_touch: bool) -> Option<&ctk_scene::HitRegion> {
         self.regions.opaque_hit_sampled(pos, is_touch, &self.scroll_hits, &self.transform_offsets)
     }
+}
+
+pub(crate) struct SampledPresentation {
+    pub(crate) snapshot: PresentedHitSnapshot,
+    pub(crate) direct_scroll_targets: Vec<DirectScrollTarget>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -616,6 +685,7 @@ pub struct UiOwned {
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
     menu_live: AtomicBool,
+    next_sample_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -686,16 +756,18 @@ impl UiOwned {
         scrolls: &ctk_scene::ScrollTree,
         transforms: &ctk_scene::TransformTree,
     ) -> bool {
-        self.present_frame_with_motion(frame, scrolls, transforms, |_| false)
+        self.present_frame_with_motion(frame, scrolls, transforms, |_| false, frame.configure_generation)
     }
 
-    pub(crate) fn present_frame_with_motion(
+    pub(crate) fn sample_frame_with_motion(
         &self,
         frame: &Frame,
         scrolls: &ctk_scene::ScrollTree,
         transforms: &ctk_scene::TransformTree,
         coasting: impl Fn(ScrollAreaKey) -> bool,
-    ) -> bool {
+        geometry_generation: u64,
+        prev: Option<&PresentedHitSnapshot>,
+    ) -> Option<SampledPresentation> {
         let sampled = || frame.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll {
             key: target.key,
             offset_y: scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())),
@@ -706,43 +778,86 @@ impl UiOwned {
             (id, vp, [built[0] - live[0], built[1] - live[1]])
         };
         let transform_offsets = frame.scene.hit_regions.sample_transforms(transforms);
-        let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
-            || (prev.scene_seq == frame.scene_seq
-                && sampled().eq(prev.scroll_offsets.iter().copied())
-                && frame.scene.hit_regions.6.iter().map(scroll_hit).eq(prev.scroll_hits.iter().copied())
-                && prev.transform_offsets == transform_offsets);
-        if unchanged(&self.presented_hits.load()) { return false; }
+        let same_scene = prev.is_some_and(|p| {
+            p.scene_seq == frame.scene_seq && p.geometry_generation == geometry_generation
+        });
+        if same_scene
+            && let Some(p) = prev
+            && p.sample_seq == self.next_sample_seq.load(Ordering::Acquire)
+            && sampled().eq(p.scroll_offsets.iter().copied())
+            && frame.scene.hit_regions.scroll_viewports().iter().map(scroll_hit).eq(p.scroll_hits.iter().copied())
+            && p.transform_offsets == transform_offsets
+        {
+            return None;
+        }
+        let scroll_offsets: Arc<[_]> = sampled().collect();
+        let scroll_hits: Arc<[_]> = frame.scene.hit_regions.scroll_viewports().iter().map(scroll_hit).collect();
+        let (regions, direct_scroll_targets) = if same_scene && let Some(p) = prev {
+            (Arc::clone(&p.regions), Vec::new())
+        } else {
+            let mut targets = frame.direct_scroll_targets.clone();
+            for (target, scroll) in targets.iter_mut().zip(scroll_offsets.iter()) {
+                target.offset_y = scroll.offset_y;
+            }
+            (Arc::new(frame.scene.hit_regions.clone()), targets)
+        };
+        Some(SampledPresentation {
+            snapshot: PresentedHitSnapshot {
+                scene_seq: frame.scene_seq,
+                sample_seq: self.next_sample_seq.fetch_add(1, Ordering::AcqRel) + 1,
+                regions,
+                content_gesture: frame.content_gesture.clone(),
+                editor_edge_back: frame.editor_edge_back.clone(),
+                viewport: Some(frame.scene.display_list.viewport),
+                geometry_generation,
+                scroll_offsets,
+                scroll_hits,
+                transform_offsets,
+                platform: Some(Arc::clone(&frame.platform)),
+            },
+            direct_scroll_targets,
+        })
+    }
+
+    pub(crate) fn install_presented(&self, sampled: SampledPresentation) -> bool {
+        let next = sampled.snapshot;
         let pins = self.input_pins.lock().unwrap();
         let prev = self.presented_hits.load_full();
-        if unchanged(&prev) { return false; }
-        let offsets = sampled().collect::<Arc<[_]>>();
-        let scroll_hits = frame.scene.hit_regions.6.iter().map(scroll_hit).collect::<Arc<[_]>>();
-        if prev.scene_seq == frame.scene_seq {
-            let mut next = (*prev).clone();
-            next.scroll_offsets = offsets;
-            next.scroll_hits = scroll_hits;
-            next.transform_offsets = transform_offsets;
-            self.presented_hits.store(Arc::new(next));
-            return true;
+        if (prev.scene_seq, prev.sample_seq) > (next.scene_seq, next.sample_seq) {
+            return false;
         }
-        let mut targets = frame.direct_scroll_targets.clone();
-        for (target, scroll) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = scroll.offset_y; }
-        self.direct_scrolls.lock().unwrap().update(frame.scene_seq, targets);
-        let regions = Arc::new(frame.scene.hit_regions.clone());
-        self.presented_hits.store(Arc::new(PresentedHitSnapshot {
-            scene_seq: frame.scene_seq,
-            regions: Arc::clone(&regions),
-            content_gesture: frame.content_gesture.clone(),
-            editor_edge_back: frame.editor_edge_back.clone(),
-            viewport: Some(frame.scene.display_list.viewport),
-            scroll_offsets: offsets,
-            scroll_hits,
-            transform_offsets,
-            platform: Some(Arc::clone(&frame.platform)),
-        }));
+        let same_scene = prev.scene_seq == next.scene_seq
+            && prev.geometry_generation == next.geometry_generation;
+        if !same_scene {
+            self.direct_scrolls.lock().unwrap().update(next.scene_seq, sampled.direct_scroll_targets);
+        }
+        let regions = (!same_scene).then(|| Arc::clone(&next.regions));
+        self.presented_hits.store(Arc::new(next));
         drop(pins);
-        self.notify_caption_band(&regions);
+        if let Some(regions) = regions {
+            self.notify_caption_band(&regions);
+        }
         true
+    }
+
+    pub(crate) fn present_frame_with_motion(
+        &self,
+        frame: &Frame,
+        scrolls: &ctk_scene::ScrollTree,
+        transforms: &ctk_scene::TransformTree,
+        coasting: impl Fn(ScrollAreaKey) -> bool,
+        geometry_generation: u64,
+    ) -> bool {
+        let prev = self.presented_hits.load();
+        self.sample_frame_with_motion(
+            frame,
+            scrolls,
+            transforms,
+            coasting,
+            geometry_generation,
+            Some(&prev),
+        )
+        .is_some_and(|sampled| self.install_presented(sampled))
     }
 
     pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<Arc<PresentedHitSnapshot>> {
@@ -917,6 +1032,7 @@ impl RuntimeCore {
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),
                 menu_live: AtomicBool::new(true),
+                next_sample_seq: AtomicU64::new(0),
             },
             compositor: CompositorOwned {
                 ui_clock,
@@ -1074,6 +1190,7 @@ pub struct SurfaceConfigure {
     pub chrome: WindowChromeState,
     pub display_id: u64,
     pub rotation: Option<DisplayRotation>,
+    pub placement: Option<DisplayPlacement>,
 }
 
 impl SurfaceConfigure {
@@ -1084,7 +1201,7 @@ impl SurfaceConfigure {
     pub fn from_layout(layout: &ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> Self {
         Self { generation: layout.geometry_epoch, serial, size: layout.size,
             scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome(),
-            display_id: layout.display_id, rotation: layout.rotation }
+            display_id: layout.display_id, rotation: layout.rotation, placement: layout.placement }
     }
 }
 
@@ -1748,5 +1865,79 @@ mod present_count_tests {
         presents.fail_startup("Later failure".into());
         assert!(!waiter.join().unwrap(), "a failed startup never presents");
         assert_eq!(presents.startup_failure().as_deref(), Some("No GPU"), "the first failure is kept");
+    }
+
+    #[test]
+    fn pure_turn_classifier_distinguishes_pure_turns_from_resizes_moves_and_unknown_states() {
+        use super::{DisplayPlacement, DisplayRotation::*, ShellLayout, SurfaceSize};
+        let android = |display_id, rotation, physical, scale, natural_extent, drawable_origin, insets| ShellLayout {
+            geometry_epoch: 1,
+            display_id,
+            rotation,
+            size: SurfaceSize::Physical(physical),
+            scale,
+            configured: true,
+            placement: Some(DisplayPlacement { natural_extent, drawable_origin }),
+            insets,
+            ..ShellLayout::default()
+        };
+        let host_t0 = |display_id, rotation, physical, scale| ShellLayout {
+            geometry_epoch: 1,
+            display_id,
+            rotation,
+            size: SurfaceSize::Physical(physical),
+            scale,
+            configured: true,
+            placement: None,
+            ..ShellLayout::default()
+        };
+        let base_insets = ctk::WindowInsets::default();
+        let diff_insets = ctk::WindowInsets { safe_area: ctk::EdgeInsets { top: 48.0, bottom: 24.0, left: 0.0, right: 0.0 }, ..Default::default() };
+
+        let p0 = android(1, Some(R0), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
+        let p90 = android(1, Some(R90), [2280, 1080], 2.5, [1080, 2280], [0, 0], diff_insets);
+        let p180 = android(1, Some(R180), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
+        let p270 = android(1, Some(R270), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(p90.pure_turn_from(&p0), Some(1), "90 deg pure turn with changed insets");
+        assert_eq!(p180.pure_turn_from(&p0), Some(2), "180 deg pure turn");
+        assert_eq!(p270.pure_turn_from(&p0), Some(3), "270 deg pure turn");
+        assert_eq!(p0.pure_turn_from(&p90), Some(3), "reverse 90->0 pure turn");
+
+        let q_first = android(1, Some(R90), [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(q_first.pure_turn_from(&p0), None, "q changed before bounds");
+        let bounds_first = android(1, Some(R0), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(bounds_first.pure_turn_from(&p0), None, "bounds changed before q");
+        let inset_only = android(1, Some(R0), [1080, 2280], 2.5, [1080, 2280], [0, 0], diff_insets);
+        assert_eq!(inset_only.pure_turn_from(&p0), None, "inset-only change");
+        let unknown = android(1, None, [1080, 2280], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(unknown.pure_turn_from(&p0), None, "known->unknown");
+        assert_eq!(p90.pure_turn_from(&unknown), None, "unknown->known");
+        let other_display = android(2, Some(R90), [2280, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(other_display.pure_turn_from(&p0), None, "another display");
+        let density_change = android(1, Some(R90), [2280, 1080], 3.0, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(density_change.pure_turn_from(&p0), None, "density change");
+
+        let nat_land0 = android(1, Some(R0), [2560, 1600], 2.0, [2560, 1600], [0, 0], base_insets);
+        let nat_land90 = android(1, Some(R90), [1600, 2560], 2.0, [2560, 1600], [0, 0], base_insets);
+        assert_eq!(nat_land90.pure_turn_from(&nat_land0), Some(1), "natural landscape tablet turn");
+        let sq0 = android(1, Some(R0), [1200, 1200], 2.0, [1200, 1200], [0, 0], base_insets);
+        let sq90 = android(1, Some(R90), [1200, 1200], 2.0, [1200, 1200], [0, 0], base_insets);
+        assert_eq!(sq90.pure_turn_from(&sq0), Some(1), "square display turn");
+
+        let split_top = android(1, Some(R0), [1080, 1100], 2.5, [1080, 2280], [0, 0], base_insets);
+        let split_same_phys_moved = android(1, Some(R180), [1080, 1100], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(split_same_phys_moved.pure_turn_from(&split_top), None, "split window at rotated (0,0) occupies opposite physical half");
+        let split_same_glass_180 = android(1, Some(R180), [1080, 1100], 2.5, [1080, 2280], [0, 1180], base_insets);
+        assert_eq!(split_same_glass_180.pure_turn_from(&split_top), Some(2), "split window occupying identical glass footprint under 180 flip");
+        let q_plus_resize = android(1, Some(R90), [2000, 1080], 2.5, [1080, 2280], [0, 0], base_insets);
+        assert_eq!(q_plus_resize.pure_turn_from(&p0), None, "q plus true resize");
+
+        let h0 = host_t0(1, Some(R0), [844, 390], 1.0);
+        let h90 = host_t0(1, Some(R90), [390, 844], 1.0);
+        let h180 = host_t0(1, Some(R180), [844, 390], 1.0);
+        let h90_bad = host_t0(1, Some(R90), [400, 844], 1.0);
+        assert_eq!(h90.pure_turn_from(&h0), Some(1), "t=0 host quarter turn");
+        assert_eq!(h180.pure_turn_from(&h0), Some(2), "t=0 host 180 flip");
+        assert_eq!(h90_bad.pure_turn_from(&h0), None, "t=0 host resize with turn");
     }
 }

@@ -205,9 +205,19 @@ impl ShellState {
     }
 
     fn route_input(&mut self, input: RouterInput) {
+        self.route_input_pinned(input, None);
+    }
+
+    fn route_input_pinned(
+        &mut self,
+        input: RouterInput,
+        pinned: Option<&Arc<ctk_runtime::state::PresentedHitSnapshot>>,
+    ) {
         self.content.sync(&self.shared);
         let sink = self.content.sink();
-        self.router.handle(input, |action| ctk_runtime::router::dispatch_content_action(sink, action));
+        self.router.handle_pinned(input, pinned, |action| {
+            ctk_runtime::router::dispatch_content_action(sink, action);
+        });
     }
 
     fn apply_view(&mut self, view: ViewState, input_ns: u64) {
@@ -271,8 +281,12 @@ impl ShellState {
             display_density: ctk::DisplayDensity::from_android_dpi(self.view.xdpi, self.view.ydpi, scale),
             ..ShellLayout::default()
         };
+        self.content.sync(&self.shared);
+        let sink = self.content.sink();
+        let layout = self.router.store_layout(layout, input_ns, |action| {
+            ctk_runtime::router::dispatch_content_action(sink, action);
+        });
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
-        self.shared.shell.layout.store(Arc::new(layout));
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.content.send_geometry(&self.shared);
@@ -345,8 +359,7 @@ impl ShellState {
     fn drain_events(&mut self) {
         for event in self.host.take_events() {
             match event {
-                ShellEvent::View => {
-                    let view = self.host.view();
+                ShellEvent::View(view) => {
                     self.apply_view(view, ctk_runtime::linux::monotonic_ns());
                 }
                 ShellEvent::Motion(event, pinned) => self.route_motion(&event, pinned),
@@ -406,6 +419,7 @@ impl ShellState {
             }
             return;
         }
+        let pinned_snap = pinned.as_ref().map(PinnedPresentation::snapshot);
         for pointer in 0..event.pointer_count() {
             let tool = motion::tool(event.tool_type(pointer));
             let contact = match tool {
@@ -420,11 +434,11 @@ impl ShellState {
             match tool {
                 Tool::Pen | Tool::Eraser => {
                     let device = self.pen_device(event.device_id(), event.prediction_available);
-                    self.route_pen(&device, tool, contact, &event.samples(pointer, contact), event.predicted, modifiers, event.receipt_ns);
+                    self.route_pen(&device, tool, contact, &event.samples(pointer, contact), event.predicted, modifiers, pinned_snap, event.receipt_ns);
                 }
                 Tool::Mouse => {
                     if let Some(sample) = event.samples(pointer, contact).last() {
-                        self.route_mouse(contact, motion::mouse_buttons(contact, event.button_state()), sample, modifiers);
+                        self.route_mouse(contact, motion::mouse_buttons(contact, event.button_state()), sample, modifiers, pinned_snap);
                     }
                 }
                 Tool::Finger | Tool::Palm => {}
@@ -433,8 +447,8 @@ impl ShellState {
         let pointers = (0..event.pointer_count()).map(|pointer| (event.pointer_id(pointer), event.tool_type(pointer)));
         let fingers = motion::finger_samples(action, flags, pointers, |pointer, contact| event.samples(pointer, contact));
         let contacts = fingers.iter().map(|&(id, phase, sample)| self.touch_input(id, phase, &sample, event.receipt_ns)).collect();
-        if let Some(frame) = RouterInput::touch_frame_with(self.scale() as f32, contacts, pinned) {
-            self.route_input(frame);
+        if let Some(frame) = RouterInput::touch_frame(self.scale() as f32, contacts) {
+            self.route_input_pinned(frame, pinned_snap);
         }
     }
 
@@ -459,6 +473,7 @@ impl ShellState {
         samples: &[Sample],
         predicted: bool,
         modifiers: KeyModifiers,
+        pinned: Option<&Arc<ctk_runtime::state::PresentedHitSnapshot>>,
         receipt_ns: u64,
     ) {
         if contact == Contact::Leave {
@@ -494,7 +509,7 @@ impl ShellState {
             self.pen_normalizer.normalize_real_into(meta, &content, |batch| batches.push(batch));
         }
         for batch in batches {
-            self.route_input(RouterInput::Contact(ContactInput { batch, scale, modifiers, press_grant: None }));
+            self.route_input_pinned(RouterInput::Contact(ContactInput { batch, scale, modifiers, press_grant: None }), pinned);
         }
     }
 
@@ -509,18 +524,26 @@ impl ShellState {
         self.route_input(RouterInput::Scroll { position_logical: Some(position_logical), scale, motion, modifiers, time_ns: sample.time_ns });
     }
 
-    fn route_mouse(&mut self, contact: Contact, buttons: i32, sample: &Sample, modifiers: KeyModifiers) {
-        let position_logical = self.logical(sample.position);
+    fn route_mouse(
+        &mut self,
+        contact: Contact,
+        buttons: i32,
+        sample: &Sample,
+        modifiers: KeyModifiers,
+        pinned: Option<&Arc<ctk_runtime::state::PresentedHitSnapshot>>,
+    ) {
+        let pos = self.logical(sample.position);
         let scale = self.scale() as f32;
-        let time = InputTimestamp::same(sample.time_ns);
-        if contact == Contact::Leave {
-            self.route_input(RouterInput::PointerLeave { scale, time_ns: sample.time_ns });
-            return;
-        }
-        self.route_input(RouterInput::PointerMove { buttons: None, position_logical, scale, modifiers, time });
-        for (button, pressed) in motion::button_changes(std::mem::replace(&mut self.mouse_buttons, buttons), buttons) {
-            self.route_input(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant: None, time });
-        }
+        motion::mouse_inputs(
+            &mut self.mouse_buttons,
+            contact,
+            buttons,
+            pos,
+            scale,
+            modifiers,
+            sample.time_ns,
+            |input| self.route_input_pinned(input, pinned),
+        );
     }
 }
 

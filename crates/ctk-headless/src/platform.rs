@@ -653,34 +653,41 @@ impl ShellBridge {
         });
     }
 
-    fn publish_layout(&self, advance: bool) {
+    fn publish_layout(&mut self, advance: bool, input_ns: u64) {
         let previous = self.shared.shell.layout.load();
         let geometry_epoch = if advance { previous.geometry_epoch.wrapping_add(1).max(1) } else { previous.geometry_epoch };
-        self.shared.shell.layout.store(Arc::new(ShellLayout {
-            geometry_epoch,
-            size: ctk_runtime::state::SurfaceSize::Logical(self.window.logical_size),
-            scale: self.window.scale,
-            refresh_hz: self.clock.refresh_hz(),
-            maximized: self.window.maximized,
-            fullscreen: self.window.fullscreen(),
-            browser_fullscreen: false,
-            tiled: TiledEdges::default(),
-            conventions: ctk::WindowConventions::default(),
-            capabilities: WindowCapabilities::default(),
-            double_click: ctk::DoubleClickPolicy::default(),
-            display_density: ctk::DisplayDensity::DEFAULT,
-            activated: self.window.activated,
-            configured: self.window.configured,
-            insets: self.window.insets,
-            display_id: 0,
-            rotation: Some(self.window.rotation),
-            buffer_transform: Default::default(),
-            screen: None,
-        }));
+        let sink = self.content_sink.as_ref();
+        self.router.store_layout(
+            ShellLayout {
+                geometry_epoch,
+                turned_at: 0,
+                size: ctk_runtime::state::SurfaceSize::Logical(self.window.logical_size),
+                scale: self.window.scale,
+                refresh_hz: self.clock.refresh_hz(),
+                maximized: self.window.maximized,
+                fullscreen: self.window.fullscreen(),
+                browser_fullscreen: false,
+                tiled: TiledEdges::default(),
+                conventions: ctk::WindowConventions::default(),
+                capabilities: WindowCapabilities::default(),
+                double_click: ctk::DoubleClickPolicy::default(),
+                display_density: ctk::DisplayDensity::DEFAULT,
+                activated: self.window.activated,
+                configured: self.window.configured,
+                insets: self.window.insets,
+                display_id: 0,
+                rotation: Some(self.window.rotation),
+                placement: None,
+                buffer_transform: Default::default(),
+                screen: None,
+            },
+            input_ns,
+            |action| dispatch_content_action(sink, action),
+        );
     }
 
     fn send_configure(&mut self, serial: u32, resizing: bool, focus_changed: bool, input_ns: u64) {
-        self.publish_layout(true);
+        self.publish_layout(true, input_ns);
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), serial, resizing, input_ns);
         if focus_changed {
             self.route_input(RouterInput::WindowFocus {
@@ -1046,7 +1053,7 @@ impl ShellBridge {
             HeadlessEvent::WindowFocus(focused) => {
                 if self.window.activated != focused {
                     self.window.activated = focused;
-                    self.publish_layout(false);
+                    self.publish_layout(false, now);
                     self.route_input(RouterInput::WindowFocus {
                         focused,
                         scale: self.window.scale as f32,

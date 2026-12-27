@@ -1261,7 +1261,7 @@ pub(crate) fn update_snapshot(
                 && let Some(hero_key) = state.screen_switch.hero_key().filter(|&k| k != 0) && state.snapshot.as_deref().is_some_and(|p| p.gallery.items != next.gallery.items) && let Some(a) = state.gallery_flight
             {
                 scroll_if_first(state, hero_key);
-                state.screen_switch.retarget(gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false), a.canvas_bounds.hero_rect(a.presented.is_some()), now_ns, motion);
+                state.screen_switch.retarget(gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false), a.canvas_bounds.hero_rect(a.presented.is_some()), now_ns, motion, |r| r);
                 state.pending_full_redraw = true;
             }
         };
@@ -1323,7 +1323,7 @@ pub(crate) fn update_snapshot(
                 scroll_if_first(state, hero_key);
                 let element = (!live_fade).then(|| (hero_key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false)));
                 if cont && same_close && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Secondary && state.screen_switch.hero_key() == (!live_fade).then_some(hero_key) {
-                    if let Some((_, tile_rect)) = element { state.screen_switch.retarget(tile_rect, hero_rect, now_ns, motion); }
+                    if let Some((_, tile_rect)) = element { state.screen_switch.retarget(tile_rect, hero_rect, now_ns, motion, |r| r); }
                 } else {
                     state.screen_switch.begin_close(element, hero_rect, reduced_motion || prev.is_some_and(|p| cont && p.reduced), now_ns, motion);
                     if capture_pending && presented.is_none() { state.screen_switch.await_close_hero(); }
@@ -1379,7 +1379,7 @@ pub(crate) fn update_snapshot(
                     let (mut redraw, mut hero_ready, mut resolve_empty) = (false, false, None);
                     if let Some(a) = state.gallery_flight.as_mut() {
                         a.paper_color = f.paper_color.or(a.paper_color);
-                        if a.capture_pending && let Some(tex) = f.whole && a.whole != Some(tex) {
+                        if (a.capture_pending || (a.presented.is_none() && a.whole.is_none())) && let Some(tex) = f.whole && a.whole != Some(tex) {
                             (a.whole, state.gallery_flight_thumb, redraw) = (Some(tex), None, true);
                             if a.presented.is_none() { a.retain_gen = next.gallery.texture_gen; }
                         }
@@ -1421,7 +1421,7 @@ pub(crate) fn build_scene_inner(
         && !state.pending_full_redraw && !state.is_animating(components) && !state.screen_switch.is_animating() && inventory.is_none()
         && state.layout.resolved.is_some()
         && (state.layout.header_geometry.is_some() || state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())));
-    let prev_viewport = state.last_viewport;
+    let (prev_viewport, prev_scale) = (state.last_viewport, state.last_scale);
     (state.last_viewport, state.last_scale) = (viewport, scale);
     let chrome = state.window_chrome.chrome();
     let mut assembly = SceneAssembly::new(
@@ -1431,16 +1431,60 @@ pub(crate) fn build_scene_inner(
 
     let mut snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
+    let edge_move = snapshot.as_deref().and_then(|_| state.workspace.advance_edge(now_ns, viewport, &state.layout.tabs));
+    let opt_layout = state.workspace.optimistic_layout().cloned();
+    let pre_resolved = repaint.is_none().then(|| snapshot.as_ref().map(|snap| {
+        state.workspace.divider_resolver().unwrap_or(&snap.layout_input)
+            .with_layout(opt_layout.as_ref().unwrap_or(&**snap.layout_input))
+            .with_phone_insets(crate::phone::window_insets(state), viewport).resolve(viewport)
+    })).flatten();
+    let flight_resolved = if repaint.is_some() { state.layout.resolved.as_deref() } else { pre_resolved.as_ref() };
+    let gallery_phone = flight_resolved.is_some_and(|r| r.phone.is_some());
     let motion_tokens = CAPY_METRICS.motion.shared_element();
-    if viewport != prev_viewport && state.screen_switch.has_layout_motion() {
+    let snap_pair = state.layout.snapshot.as_deref().zip(snapshot.as_deref());
+    let turn_changed = snap_pair.is_some_and(|(p, n)| {
+        p.geometry_epoch != n.geometry_epoch || p.phone_turn_generation != n.phone_turn_generation
+    });
+    let turn_quarters = snap_pair
+        .filter(|(p, n)| turn_changed && p.gallery.active_key() == n.gallery.active_key())
+        .map_or(0, |(p, n)| layer_ui::Camera::quarter_turns_between(p.camera.rotation, n.camera.rotation));
+    let layout_changed = state.layout.resolved.as_deref().zip(flight_resolved).is_some_and(|(p, n)| {
+        p.work_area != n.work_area || p.phone.as_ref().map(|x| x.landscape) != n.phone.as_ref().map(|x| x.landscape)
+    });
+    if (viewport != prev_viewport || scale != prev_scale || turn_changed || layout_changed)
+        && state.screen_switch.is_animating()
+    {
         let hero_key = state.screen_switch.hero_key().unwrap_or(0);
         let use_live = snapshot.as_deref().is_some_and(|s| state.pending_open().is_none_or(|o| s.gallery.active_key() == o.key()));
-        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, use_live);
+        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), flight_resolved, viewport, scale, use_live);
         let fallback_slot_zero = state.gallery_flight.is_some_and(|f| matches!(f.target, layer_ui::gallery::GalleryFlightTarget::FirstSlot(_)));
-        let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
+        let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), flight_resolved, viewport, hero_key, fallback_slot_zero, false);
+        if let Some(mut flight) = state.gallery_flight {
+            if (turn_quarters != 0 || viewport != prev_viewport) && flight.presented.is_some() {
+                if flight.whole.is_none()
+                    && let (Some(snap), Some(key)) = (snapshot.as_deref(), flight.key())
+                {
+                    let (tex, thumb) = resolve_close_fallback(state, &snap.gallery, key, flight.clean_fallback);
+                    if tex.is_some() {
+                        flight.whole = tex;
+                        if thumb.is_some() {
+                            state.gallery_flight_thumb = thumb;
+                        }
+                    }
+                }
+                flight.presented = None;
+            }
+            flight.canvas_bounds = bounds;
+            state.gallery_flight = Some(flight);
+        }
         let has_presented = state.gallery_flight.is_some_and(|f| f.presented.is_some());
-        if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
-        state.screen_switch.retarget(tile_rect, bounds.hero_rect(has_presented), now_ns, motion_tokens);
+        state.screen_switch.retarget(
+            tile_rect,
+            bounds.hero_rect(has_presented),
+            now_ns,
+            motion_tokens,
+            |rect| rotate_rect_quarters(rect, prev_viewport, turn_quarters),
+        );
     }
     let glass_prepared = !theme.uses_glass() || snapshot.as_deref().is_some_and(|s| s.glass_prepared);
     let switch_was_animating = state.screen_switch.is_animating();
@@ -1524,7 +1568,6 @@ pub(crate) fn build_scene_inner(
     let zen_hidden = zen_opacity == 0.0;
     let zen_fading = !state.zen_fade.is_empty();
     if zen_was_animating && !zen_fading { motion_settled = true; }
-    let gallery_phone = state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
     let gallery_has_sidebar = snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty());
     let gallery_sidebar_open = if gallery_phone {
         gallery_has_sidebar && state.gallery_phone_sidebar_open
@@ -1584,8 +1627,6 @@ pub(crate) fn build_scene_inner(
     }
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
-    let edge_move = snapshot.as_deref().and_then(|_| state.workspace.advance_edge(now_ns, viewport, &state.layout.tabs));
-    let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
     let was_phone = state.layout.resolved.as_ref().map(|r| r.phone.is_some());
 
@@ -1610,9 +1651,7 @@ pub(crate) fn build_scene_inner(
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
     } else if let Some(snap) = snapshot.as_ref() {
         let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
-        let live_insets = crate::phone::window_insets(state);
-        let resolver = state.workspace.divider_resolver().unwrap_or(&snap.layout_input);
-        let mut resolved = resolver.with_layout(effective).with_phone_insets(live_insets, viewport).resolve(viewport);
+        let mut resolved = pre_resolved.expect("resolved layout");
         if resolved.phone.is_none() {
             header_geom = Some(Arc::new(resolve_header_geometry_with_order(
                 snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
@@ -2257,6 +2296,15 @@ pub(crate) fn build_scene_inner(
         hides_live_canvas: switch_sample.hide_live_canvas || launch_opaque || startup_backdrop,
         glass_still, actions, effects, chrome: None,
         blurs_artwork,
+    }
+}
+
+fn rotate_rect_quarters(r: Rect, [w, h]: [f32; 2], turns: u32) -> Rect {
+    match turns % 4 {
+        1 => Rect::new(r.y, w - r.x - r.width, r.height, r.width),
+        2 => Rect::new(w - r.x - r.width, h - r.y - r.height, r.width, r.height),
+        3 => Rect::new(h - r.y - r.height, r.x, r.height, r.width),
+        _ => r,
     }
 }
 

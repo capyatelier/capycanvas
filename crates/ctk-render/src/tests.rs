@@ -3923,9 +3923,9 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     chrome.set_textures(&device, [chrome_texture.clone(), chrome_texture.clone()]);
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
-    chrome.publish(&chrome_texture, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false);
+    chrome.publish(&chrome_texture, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false, None);
     assert_eq!(chrome.damage_since(0, 1, [48, 32], 0).base, vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
-    chrome.publish(&chrome_texture, Vec::new(), 2, [48, 32], 1.0, 0.0, None, &[hover], &[], Vec::new(), Vec::new(), None, false, false);
+    chrome.publish(&chrome_texture, Vec::new(), 2, 0, [48, 32], 1.0, 0.0, None, &[hover], &[], Vec::new(), Vec::new(), None, false, false, None);
     assert_eq!(chrome.damage_since(1, 2, [48, 32], 0).base, vec![hover], "later UI frames damage only what they redrew");
     assert!(chrome.damage_since(2, 2, [48, 32], 0).base.is_empty());
     let frame = chrome.latest().unwrap();
@@ -4007,12 +4007,12 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
 
     let (first, age) = chrome.acquire().unwrap();
     assert_eq!(age, 0);
-    chrome.publish(&first, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], canvas_screen.clone(), Vec::new(), None, false, false);
+    chrome.publish(&first, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], canvas_screen.clone(), Vec::new(), None, false, false, None);
     let held = chrome.latest().unwrap();
     let (second, age) = chrome.acquire().unwrap();
     assert!(second != held.texture, "the UI renders its next frame beside the one the canvas is compositing");
     assert_eq!(age, 0);
-    chrome.publish(&second, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &flight, &[], flight.clone(), Vec::new(), None, false, true);
+    chrome.publish(&second, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &flight, &[], flight.clone(), Vec::new(), None, false, true, None);
     assert!(held.texture == first && held.coverage == canvas_screen && !held.hides_content, "the held frame keeps its own image and coverage");
     assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32], 0).base, flight);
 
@@ -4039,19 +4039,19 @@ fn composed_chrome_publish_reports_when_previous_frame_has_presented_and_release
     chrome.set_textures(&device, [image("slot 0"), image("slot 1")]);
 
     let (t0, _) = chrome.acquire().unwrap();
-    assert!(chrome.publish(&t0, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false), "first frame has no prior presenter backlog");
+    assert!(chrome.publish(&t0, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false, None), "first frame has no prior presenter backlog");
     let (t1, _) = chrome.acquire().unwrap();
-    assert!(!chrome.publish(&t1, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false), "uncommitted prior frame signals presenter backlog");
+    assert!(!chrome.publish(&t1, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false, None), "uncommitted prior frame signals presenter backlog");
     let held = chrome.latest().unwrap();
     chrome.mark_committed(held.revision);
     let (t2, _) = chrome.acquire().unwrap();
-    assert!(!chrome.publish(&t2, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false), "still-leased prior frame signals presenter backlog");
+    assert!(!chrome.publish(&t2, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false, None), "still-leased prior frame signals presenter backlog");
     drop(held);
     let current = chrome.latest().unwrap();
     chrome.mark_committed(current.revision);
     drop(current);
     let (t3, _) = chrome.acquire().unwrap();
-    assert!(chrome.publish(&t3, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false), "committed and released prior frame clears presenter backlog");
+    assert!(chrome.publish(&t3, Vec::new(), 1, 0, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false, false, None), "committed and released prior frame clears presenter backlog");
 }
 
 #[test]
@@ -4505,7 +4505,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
         elevated: Vec::new(),
         still: None, blurs_artwork: false,
     });
-    chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), false, false);
+    chrome.publish(&tex0, Vec::new(), 3, 0, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), false, false, None);
     let held = chrome.latest().expect("published chrome frame");
     assert_eq!(held.geometry, 3);
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17));
@@ -4517,7 +4517,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
             blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
             still: None, blurs_artwork: false,
         });
-        chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next), false, false);
+        chrome.publish(&tex1, Vec::new(), 3, 0, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next), false, false, None);
     }
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17), "held frame must retain its own strong backdrop after 35+ newer publishes");
     assert_eq!(held.backdrop.as_ref().unwrap().regions.len(), 1);
@@ -4793,7 +4793,7 @@ fn menu_over_floating_panel_close_never_triggers_spurious_base_full_redraw() {
         drop(ev);
         drop(bv);
         let elev_layers = elev.into_iter().map(|texture| crate::ElevatedChromeLayer { texture, coverage: Vec::new() }).collect();
-        chrome.publish(&base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false, false);
+        chrome.publish(&base, elev_layers, 1, 0, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false, false, None);
         out
     };
     let menu_a = Rect::new(24.0, 56.0, 180.0, 220.0);
@@ -5297,4 +5297,51 @@ fn rounded_clip_at_2_75_leaves_corner_clear_and_keeps_safe_interior_conservative
 
     assert_eq!(render_clipped(Rect::new(0.0, 0.0, 200.0, 200.0)), [0, 0, 0, 0], "200x200 quad under radius-60 n=2.75 clip must leave (12.5, 12.5) clear");
     assert_eq!(render_clipped(Rect::new(11.0, 11.0, 178.0, 178.0)), [0, 0, 0, 0], "178x178 quad inside n=4 safe interior must still be clipped at n=2.75");
+}
+
+#[test]
+fn per_lease_chrome_acceptance_installs_only_accepted_lease() {
+    use std::sync::Mutex;
+    let (device, _) = headless_device();
+    let (tex0, _) = create_target(&device, [64, 64]);
+    let (tex1, _) = create_target(&device, [64, 64]);
+    let chrome = crate::ComposedChrome::default();
+    chrome.present_with(Arc::new(|| {}));
+    chrome.set_textures(&device, [tex0.clone(), tex1.clone()]);
+    let installed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let cb = |tag: &'static str| -> crate::ChromeAcceptance {
+        let log = Arc::clone(&installed);
+        Box::new(move || log.lock().unwrap().push(tag))
+    };
+
+    let partial = [ctk_scene::PixelRect { x: 4, y: 4, width: 8, height: 8 }];
+    let _ = chrome.publish(&tex0, Vec::new(), 1, 0, [64, 64], 1.0, 0.0, None, &partial, &[], Vec::new(), Vec::new(), None, false, false, Some(cb("A")));
+    let lease_a = chrome.latest().expect("lease A");
+    let _ = chrome.publish(&tex1, Vec::new(), 2, 2, [64, 64], 1.0, 0.0, None, &partial, &[], Vec::new(), Vec::new(), None, false, false, Some(cb("B")));
+    let lease_b = chrome.latest().expect("lease B");
+    assert_eq!((lease_a.turned_at, lease_b.turned_at), (0, 2));
+
+    let rev_a = lease_a.revision;
+    assert!(chrome.mark_committed(rev_a));
+    lease_a.commit();
+    assert_eq!(*installed.lock().unwrap(), vec!["A"], "accepting leased A after B published must install A, not B");
+    assert!(!chrome.mark_committed(rev_a), "repeated commit of same revision is ignored");
+    drop(lease_a);
+    drop(lease_b);
+    assert_eq!(*installed.lock().unwrap(), vec!["A"], "dropping uncommitted B must not install B");
+
+    let _ = chrome.publish(&tex0, Vec::new(), 3, 2, [64, 64], 1.0, 0.0, None, &partial, &[], Vec::new(), Vec::new(), None, false, false, Some(cb("C")));
+    let lease_c = chrome.latest().expect("lease C");
+    let partial2 = [ctk_scene::PixelRect { x: 20, y: 20, width: 8, height: 8 }];
+    let _ = chrome.publish(&tex1, Vec::new(), 4, 2, [64, 64], 1.0, 0.0, None, &partial2, &[], Vec::new(), Vec::new(), None, false, false, Some(cb("D")));
+    let lease_d = chrome.latest().expect("lease D");
+    let combined = chrome.damage_since(rev_a, lease_d.revision, [64, 64], 0).base;
+    assert!(
+        combined.iter().all(|r| *r != ctk_scene::PixelRect::full([64, 64])),
+        "unaccepted inset-only partial publishes must stay partial in damage_since: {combined:?}"
+    );
+    assert!(combined.contains(&partial[0]) && combined.contains(&partial2[0]));
+    drop(lease_c);
+    drop(lease_d);
+    assert_eq!(*installed.lock().unwrap(), vec!["A"], "rejecting both leases installs neither");
 }

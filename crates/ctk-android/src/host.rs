@@ -81,7 +81,7 @@ pub(crate) struct ViewState {
 }
 
 pub(crate) enum ShellEvent {
-    View,
+    View(ViewState),
     Motion(MotionEvent, Option<PinnedPresentation>),
     Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
     Ime(ctk_runtime::ime::ImeEdit),
@@ -415,7 +415,9 @@ impl Host {
     fn update_view(&self, update: impl FnOnce(&mut ViewState)) {
         let mut inbox = self.inbox.lock().unwrap();
         update(&mut inbox.view);
-        if let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::View) {
+        let next = inbox.view;
+        let same_adjacent = matches!(inbox.queue.last(), Some(ShellEvent::View(prev)) if *prev == next);
+        if !same_adjacent && let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::View(next)) {
             drop(inbox);
             wake.wake();
         }
@@ -430,10 +432,10 @@ impl Host {
     }
 
     fn post_motion(&self, event: MotionEvent) {
-        let finger_down = !crate::motion::is_trackpad_gesture(event.classification) && event.has_finger_down();
+        let press_down = !crate::motion::is_trackpad_gesture(event.classification) && event.has_press_down();
         let mut inbox = self.inbox.lock().unwrap();
         if let Some(wake) = inbox.wake.clone()
-            && inbox.queue.push_motion(finger_down, |pinned| ShellEvent::Motion(event, pinned))
+            && inbox.queue.push_motion(press_down, |pinned| ShellEvent::Motion(event, pinned))
         {
             drop(inbox);
             wake.wake();

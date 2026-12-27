@@ -21,6 +21,7 @@ struct SeatServer {
     tablet_manager: Option<u32>,
     activation: Option<u32>,
     output: Option<[u32; 2]>,
+    output_id: u32,
     xdg_output_manager: u32,
     frame: bool,
     subcompositor: u32,
@@ -34,7 +35,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, activation: None, output: None, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, activation: None, output: None, output_id: 0, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -93,6 +94,7 @@ impl SeatServer {
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == ACTIVATION_GLOBAL {
             self.activation = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && OUTPUT_GLOBALS.iter().any(|global| global.0 == args[0]) {
+            if args[0] == OUTPUT_GLOBALS[0].0 { self.output_id = *args.last().unwrap(); }
             if args[0] == OUTPUT_GLOBALS[1].0 { self.xdg_output_manager = *args.last().unwrap(); }
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && FRAME_GLOBALS.iter().any(|global| global.0 == args[0]) {
             if args[0] == FRAME_GLOBALS[0].0 { self.subcompositor = *args.last().unwrap(); }
@@ -1216,4 +1218,53 @@ fn every_launch_is_finished_once_on_the_main_window_and_the_first_ones_just_befo
         ready.shell.send(ShellCmd::CloseWindow);
         shell.shell.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn wayland_scale_change_raises_bound_and_refresh_preserves_it() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.output = Some([1440, 900]);
+    let (contact_tx, content_rx) = mpsc::channel();
+    let (time_tx, _) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(contact_tx, time_tx)));
+    let xdg = loop {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+    };
+    let _ = server.wait_request(server.surface, wl_surface::REQ_COMMIT_OPCODE);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[10]);
+    server.roundtrip(11);
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(server.output_id != 0, "wl_output must be bound");
+
+    let initial_epoch = shell.shared.shell.layout.load().geometry_epoch;
+    let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(ctk_scene::Rect::new(0.0, 0.0, 200.0, 200.0), true, None);
+    shell.shared.ui.set_hit_regions(hits.build());
+
+    server.event(server.output_id, wl_output::EVT_SCALE_OPCODE, &[2]);
+    server.roundtrip(12);
+    let scaled = shell.shared.shell.layout.load();
+    assert_eq!(scaled.scale, 2.0);
+    assert!(scaled.geometry_epoch > initial_epoch);
+    assert_eq!(scaled.turned_at, scaled.geometry_epoch, "Wayland scale change must raise turned_at");
+
+    server.event(server.output_id, wl_output::EVT_MODE_OPCODE, &[wl_output::Mode::Current.bits(), 1440, 900, 120_000]);
+    server.roundtrip(13);
+    let refreshed = shell.shared.shell.layout.load();
+    assert_eq!(refreshed.refresh_hz, 120.0);
+    assert_eq!(refreshed.turned_at, scaled.geometry_epoch, "Wayland refresh update must preserve turned_at");
+
+    let _ = shell.ui_rx.try_iter().count();
+    server.pointer_down(14);
+    server.roundtrip(15);
+    assert!(content_rx.try_iter().next().is_none(), "Down before new-scale hits accept must not reach content");
+    assert!(
+        shell.ui_rx.try_iter().all(|m| !matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+        "Down before new-scale hits accept must be refused on Wayland"
+    );
+
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
 }

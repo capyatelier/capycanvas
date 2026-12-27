@@ -315,6 +315,7 @@ pub trait CtkApp: MaybeSend + 'static {
         event: AppEvent<Self::Snapshot, Self::Query>,
     ) -> NotifyOutcome<Self::Action>;
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<Self::Action>;
+    fn geometry_ready(&self, _turned_at: u64) -> bool { true }
     fn prepare_repaint(&mut self) {}
     fn on_scene_submitted(&mut self, _scene_seq: u64) {}
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate;
@@ -1247,7 +1248,13 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             dirty.a11y = true;
         }
         let repaint = std::mem::take(&mut self.repaint);
-        if dirty.rebuild || repaint {
+        let turned_at = self.shared.shell.layout.load().turned_at;
+        let ready = self.configure_generation >= turned_at && self.app.geometry_ready(turned_at);
+        if (dirty.rebuild || repaint) && !ready {
+            self.dirty.merge(dirty);
+            self.repaint |= repaint;
+            self.latest_input_ns = self.latest_input_ns.max(latest_input_ns);
+        } else if dirty.rebuild || repaint {
             self.sync_presented_scene(true);
             dirty.merge(std::mem::take(&mut self.dirty));
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
@@ -1524,7 +1531,7 @@ pub(crate) mod tests {
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
             UiMsg::Snapshot(Arc::new(2)),
-            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0) }),
+            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0), placement: None }),
             UiMsg::Snapshot(Arc::new(3)),
             touch_move(1, 1.0, 10),
             touch_move(2, 2.0, 11),
@@ -2223,10 +2230,10 @@ pub(crate) mod tests {
         assert!(shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
         assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
-        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5), 0));
+        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5), 0));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: true }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |_| false));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |_| false, 0));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -2665,6 +2672,7 @@ pub(crate) mod tests {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
                 size: SurfaceSize::Logical([640, 480]), scale: 1.0, resizing: false, input_ns: 0,
                 chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0),
+                placement: None,
             })).unwrap();
             let _ = sync_ui_barrier(&ui_tx);
             scenes.extend(comp_rx.try_iter().filter_map(|msg| match msg {
