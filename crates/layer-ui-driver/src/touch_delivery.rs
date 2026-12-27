@@ -48,6 +48,27 @@ impl Smoke {
         }
     }
 
+    fn trackpad_swipe(&mut self, step: [f64; 2], rest_ms: u64) -> (f32, usize) {
+        const FINISH: u32 = 1;
+        const FINGERS: u32 = 4;
+        let [x, y, width, height] = self.query().work_area_logical;
+        let mut events = vec![json!({ "point": [x + width * 0.5, y + height * 0.5] }), json!({ "wait_ms": 100 })];
+        events.extend((0..16).map(|_| json!({ "scroll": [step[0], step[1], FINGERS] })));
+        events.extend([json!({ "wait_ms": rest_ms }), json!({ "scroll": [0., 0., FINGERS | FINISH] })]);
+        let from = self.query().camera_translation;
+        self.input.perform(json!(events));
+        let mut path = vec![self.query().camera_translation];
+        let (lifted, mut moved) = (Instant::now(), Instant::now());
+        while moved.elapsed() < Duration::from_millis(300) {
+            assert!(lifted.elapsed() < Duration::from_secs(8), "the canvas never comes to rest: {path:?}");
+            let at = self.query().camera_translation;
+            if path.last() != Some(&at) { path.push(at); moved = Instant::now(); }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let to = path[path.len() - 1];
+        ((to[0] - from[0]).hypot(to[1] - from[1]), path.len() - 1)
+    }
+
     fn target(&self, target: TargetQuery) -> [f64; 2] {
         center(self.app.target_rect(target).unwrap_or_else(|| panic!("{target:?} is not on screen")))
     }
@@ -187,13 +208,13 @@ impl Smoke {
     }
 }
 
-pub fn run_native_touch_delivery(launch_app: AppLauncher) {
+fn open_drawing(launch_app: AppLauncher, app_id: &'static str) -> Smoke {
     let storage = std::env::var_os("CAPY_STORAGE_DIR").expect("a private storage folder");
     std::fs::create_dir_all(layer_ui_owner::StorageRoots::within(storage.as_ref()).workspaces()).unwrap();
-    let app = launch_app("art.capycanvas.TouchDelivery", [1400, 900]).unwrap();
+    let app = launch_app(app_id, [1400, 900]).unwrap();
     app.wait_configured(Duration::from_secs(30)).unwrap();
     app.maximize();
-    let mut smoke = Smoke { app, input: RemoteInput::new().settle_ms(0).timeout_secs(30) };
+    let smoke = Smoke { app, input: RemoteInput::new().settle_ms(0).timeout_secs(30) };
     let ready = Instant::now();
     while !smoke.app.query_owner().is_ok_and(|q| q.startup_complete && q.frames_rendered > 0 && q.workspace_ready && q.workspace_id.is_some() && !q.workspace_busy) {
         assert!(ready.elapsed() < Duration::from_secs(60), "startup");
@@ -202,6 +223,26 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     smoke.app.dispatch(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CreateQuick { preset: None } }).unwrap();
     crate::protocol::wait_owner_idle_stepping(&smoke.app, Duration::from_secs(30),
         |q| q.paint_ready && smoke.app.target_rect(TargetQuery::MainMenu).is_some(), "opening the canvas", &|| {}).unwrap();
+    smoke
+}
+
+pub fn run_native_trackpad_glide(launch_app: AppLauncher) {
+    let mut smoke = open_drawing(launch_app, "art.capycanvas.TrackpadGlide");
+    smoke.input.ready();
+    smoke.app.dispatch(UiAction::SetZoom { zoom: smoke.query().camera_zoom * 4. }).unwrap();
+    smoke.settle();
+    let (fingers, steps) = smoke.trackpad_swipe([6., 8.], 150);
+    eprintln!("trackpad-glide: fingers that rested before they lifted moved the canvas {fingers} px, and it took {steps} steps after that");
+    assert!(fingers > 0. && steps == 0, "the canvas stays under fingers that rest before they lift");
+    let (travel, steps) = smoke.trackpad_swipe([-6., -8.], 0);
+    eprintln!("trackpad-glide: the same swipe without the rest moved the canvas {travel} px, with {steps} steps after the fingers lifted");
+    assert!(travel > 1.5 * fingers && steps > 10, "the canvas glides on after the fingers lift");
+    smoke.input.finish();
+    smoke.app.close();
+}
+
+pub fn run_native_touch_delivery(launch_app: AppLauncher) {
+    let mut smoke = open_drawing(launch_app, "art.capycanvas.TouchDelivery");
     smoke.app.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(1) } }).unwrap();
     smoke.input.ready();
     smoke.settle();

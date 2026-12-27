@@ -2380,8 +2380,7 @@ struct ThumbDragState {
 }
 
 const SCROLL_REACH: f32 = 400.0;
-pub use crate::settle::SCROLL_GESTURE_GAP_NS;
-use crate::settle::{SCROLL_FLING_MAX, ScrollTracker};
+use crate::settle::SCROLL_FLING_MAX;
 
 pub fn scroll_settle_spec(max_scroll_y: f32, edge: crate::settle::Zone) -> crate::SettleSpec {
     crate::SettleSpec {
@@ -2409,7 +2408,7 @@ struct ScrollDragState {
     scroll_id: ScrollId,
     transform_id: TransformId,
     max_scroll_y: f32,
-    start_raw_y: f32,
+    raw_y: f32,
     edge: crate::settle::Zone,
     settle: crate::DragSettle,
 }
@@ -2422,40 +2421,6 @@ struct PreciseScrollOwner<T, K> {
 }
 
 #[derive(Clone, Debug)]
-struct PreciseScroll {
-    drag: ScrollDragState,
-    tracker: ScrollTracker,
-    spent: bool,
-}
-
-enum PreciseStep { Still, Follow(f32), Rebound(crate::ReleaseHandoff) }
-
-impl PreciseScroll {
-    fn scroll(&mut self, spec: &crate::SettleSpec, delta: f32, input: &crate::ScrollInput) -> PreciseStep {
-        if !self.tracker.observe([delta, 0.0], input.gesture, input.input_ns, input.now_ns) {
-            return PreciseStep::Still;
-        }
-        let raw = self.drag.start_raw_y + self.tracker.travel()[0] + delta;
-        if self.spent { return PreciseStep::Still; }
-        if self.tracker.is_system_glide() && spec.present(raw) != raw {
-            self.spent = true;
-            let (edge, crossed) = (raw.clamp(spec.free[0], spec.free[1]), spec.present(raw - delta) == raw - delta);
-            let (span, travel) = self.tracker.last_interval();
-            let (span, travel) = (span as f32, travel.copysign(delta));
-            let from = if crossed { edge } else { self.drag.settle.sample(input.now_ns) };
-            let lead = if crossed { (span * (raw - edge) / travel) as u64 } else { 0 };
-            let velocity = if span > 0.0 && delta * (raw - edge) > 0.0 { travel * 1e9 / span } else { 0.0 };
-            return PreciseStep::Rebound(crate::ReleaseHandoff { from: [from, 0.0], velocity: [velocity, 0.0], start_ns: input.now_ns.saturating_sub(lead) });
-        }
-        self.tracker.add_travel([delta, 0.0]);
-        let shown = spec.present(raw);
-        self.tracker.record_position([shown, 0.0], input.input_ns);
-        self.drag.settle.hold_at(shown, input.now_ns);
-        PreciseStep::Follow(shown)
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct ScrollView {
     key: ScrollAreaKey,
     offset_y: f32,
@@ -2463,7 +2428,8 @@ pub struct ScrollView {
     built_offset_y: f32,
     rebuild_threshold: f32,
     rebuild_at_zero: bool,
-    precise: Option<Box<PreciseScroll>>,
+    swipe: crate::ScrollSwipe,
+    held: Option<Box<ScrollDragState>>,
     thumb_drag: Option<ThumbDragState>,
     chain: Option<crate::settle::Zone>,
     revision: u64,
@@ -2476,7 +2442,7 @@ impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, overshoot: 0.0, built_offset_y: 0.0,
-            rebuild_threshold: 44.0, rebuild_at_zero: false, precise: None, thumb_drag: None, chain: None, revision: 0, bound: None,
+            rebuild_threshold: 44.0, rebuild_at_zero: false, swipe: crate::ScrollSwipe::default(), held: None, thumb_drag: None, chain: None, revision: 0, bound: None,
         }
     }
 
@@ -2514,7 +2480,7 @@ impl ScrollView {
     pub(crate) fn has_chain_drag(&self) -> bool { self.chain.is_some() }
 
     pub(crate) fn begin_chain_scroll<Msg>(&mut self, binding: ScrollBinding, presented_y: Option<f32>) -> Update<Msg> {
-        self.precise = None;
+        self.drop_swipe();
         self.refresh_binding(binding);
         let max = binding.max_scroll_y.max(0.0);
         if let Some(caught) = presented_y { self.hold_at(caught, max); }
@@ -2685,11 +2651,7 @@ impl ScrollView {
         self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
-        if let Some(precise) = self.precise.as_deref_mut() {
-            precise.drag.scroll_id = scroll_id;
-            precise.drag.transform_id = transform_id;
-            precise.drag.max_scroll_y = max_scroll_y;
-        }
+        if let Some(held) = self.held.as_deref_mut() { (held.scroll_id, held.transform_id, held.max_scroll_y) = (scroll_id, transform_id, max_scroll_y); }
     }
 
     pub fn apply_offset<Msg>(
@@ -2698,7 +2660,7 @@ impl ScrollView {
         max_scroll_y: f32,
         resp: &mut Update<Msg>,
     ) {
-        self.precise = None;
+        self.drop_swipe();
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
         let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
         resp.push_effect(Effect::ScrollTo(self.key, next));
@@ -2756,65 +2718,72 @@ impl ScrollView {
 
     pub fn handle_scroll<Msg>(&mut self, input: &crate::ScrollInput, binding: ScrollBinding) -> Update<Msg> {
         let delta = wheel_delta(binding.axis, input.delta);
-        match input.gesture {
-            crate::ScrollGesture::Detent => return self.handle_wheel(delta, binding.max_scroll_y),
-            crate::ScrollGesture::Lift if self.precise.is_none() && delta == 0.0 => return Update::consumed(),
-            _ => {}
-        }
-        if self.precise.as_ref().is_some_and(|precise| precise.spent && precise.tracker.is_new_fingers([delta, 0.0], input.gesture, input.input_ns)) { self.precise = None; }
+        if input.gesture == crate::ScrollGesture::Detent { return self.handle_wheel(delta, binding.max_scroll_y); }
         let mut resp = Update::consumed();
-        if self.precise.is_none() {
+        let step = self.swipe.receive(&crate::ScrollPacket { delta: [delta, 0.0], gesture: input.gesture, input_ns: input.input_ns, now_ns: input.now_ns });
+        if step == crate::ScrollStep::Ignore { return resp; }
+        if step == crate::ScrollStep::Begin || self.held.is_none() {
             resp.push_effect(Effect::CancelFling(self.key));
             let shown = self.shown_offset_y();
             self.hold_at(shown, binding.max_scroll_y);
             let mut settle = crate::DragSettle::at(shown);
             settle.hold_at(shown, input.now_ns);
             let edge = self.touchpad_edge();
-            let drag = ScrollDragState {
+            self.held = Some(Box::new(ScrollDragState {
                 scroll_id: binding.scroll_id, transform_id: binding.transform_id, max_scroll_y: binding.max_scroll_y,
-                start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(shown), edge, settle,
-            };
-            self.precise = Some(Box::new(PreciseScroll {
-                drag,
-                tracker: ScrollTracker::begin([shown, 0.0], input.input_ns, input.now_ns),
-                spent: false,
+                raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(shown), edge, settle,
             }));
         }
-        let step = self.precise.as_mut().map_or(PreciseStep::Still, |precise| {
-            let spec = scroll_settle_spec(binding.max_scroll_y, precise.drag.edge);
-            precise.scroll(&spec, delta, input)
-        });
-        match step {
-            PreciseStep::Follow(shown) => self.show_held(shown, binding.max_scroll_y, &mut resp),
-            PreciseStep::Rebound(handoff) => if let Some(precise) = self.precise.take() {
-                resp.merge(self.settle_scroll(precise.drag.clone(), handoff, input.now_ns));
-                self.precise = Some(precise);
-            },
-            PreciseStep::Still => {}
-        }
-        if input.gesture == crate::ScrollGesture::Lift { resp.merge(self.release_scroll(input.now_ns)); }
+        if delta != 0.0 { self.follow_swipe(delta, input.now_ns, binding.max_scroll_y, &mut resp); }
+        if self.swipe.has_lifted() { resp.merge(self.release_scroll(input.now_ns)); }
         resp
     }
 
-    pub fn has_scroll_gesture(&self) -> bool { self.precise.is_some() }
+    fn follow_swipe<Msg>(&mut self, delta: f32, now_ns: u64, max_scroll_y: f32, resp: &mut Update<Msg>) {
+        let Some(mut held) = self.held.take() else { return };
+        let spec = scroll_settle_spec(max_scroll_y, held.edge);
+        let (from, raw) = (held.settle.sample(now_ns), held.raw_y + delta);
+        let shown = spec.present(raw);
+        if self.swipe.is_platform_glide() && shown != raw {
+            self.swipe.stop();
+            let (edge, crossed) = (raw.clamp(spec.free[0], spec.free[1]), spec.present(held.raw_y) == held.raw_y);
+            let (span, travel) = self.swipe.last_interval();
+            let (span, travel) = (span as f32, travel.copysign(delta));
+            let lead = if crossed { (span * (raw - edge) / travel) as u64 } else { 0 };
+            let velocity = if span > 0.0 && delta * (raw - edge) > 0.0 { travel * 1e9 / span } else { 0.0 };
+            let handoff = crate::ReleaseHandoff { from: [if crossed { edge } else { from }, 0.0], velocity: [velocity, 0.0], start_ns: now_ns.saturating_sub(lead) };
+            resp.merge(self.settle_scroll(*held, handoff, now_ns));
+            return;
+        }
+        held.raw_y = raw;
+        held.settle.hold_at(shown, now_ns);
+        self.held = Some(held);
+        self.swipe.moved_by([shown - from, 0.0]);
+        self.show_held(shown, max_scroll_y, resp);
+    }
+
+    pub fn has_scroll_gesture(&self) -> bool { self.swipe.is_live() }
+
+    fn drop_swipe(&mut self) {
+        self.swipe.clear();
+        self.held = None;
+    }
 
     pub fn stop_motion<Msg>(&mut self) -> Update<Msg> {
-        self.precise = None;
+        self.drop_swipe();
         let had_drag = self.chain.take().is_some() || self.thumb_drag.take().is_some();
         let update = Update::ignored().with_effect(Effect::CancelFling(self.key));
         if had_drag { update.with_release() } else { update }
     }
 
-    fn follows_scroll(&self) -> bool { self.precise.as_ref().is_some_and(|precise| !precise.spent) }
+    fn follows_scroll(&self) -> bool { self.held.is_some() }
 
-    pub fn scroll_release_due(&self) -> Option<u64> {
-        self.precise.as_ref().and_then(|precise| precise.tracker.release_due_ns())
-    }
+    pub fn scroll_release_due(&self) -> Option<u64> { self.swipe.release_due_ns() }
 
     pub fn release_scroll<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
-        let Some(precise) = self.precise.take().filter(|precise| !precise.spent) else { return Update::ignored() };
-        let handoff = precise.tracker.release([precise.drag.settle.sample(now_ns), 0.0], now_ns);
-        self.settle_scroll(precise.drag, handoff, now_ns)
+        let shown = self.held.as_ref().map_or(0.0, |held| held.settle.sample(now_ns));
+        let Some((handoff, held)) = self.swipe.release([shown, 0.0], now_ns).zip(self.held.take()) else { return Update::ignored() };
+        self.settle_scroll(*held, handoff, now_ns)
     }
 
     fn settle_scroll<Msg>(&mut self, drag: ScrollDragState, handoff: crate::ReleaseHandoff, now_ns: u64) -> Update<Msg> {

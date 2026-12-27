@@ -79,7 +79,7 @@ if (nativeTest && !/^[a-z0-9_]+$/.test(nativeTest)) throw new Error('Use one exa
 if (!nativeTest) throw new Error('Pass --native-test=<name>');
 const motionCadence = [
     'native_window_resize_presentations', 'native_pen_contact_crosses_panel_without_stall',
-    'native_l1a_workspace_motion', 'native_l1b_widgets_motion',
+    'native_l1a_workspace_motion', 'native_l1b_widgets_motion', 'native_trackpad_glide',
 ].includes(nativeTest);
 const nativeTestTimeout = Number(GLib.getenv('LAYER_NATIVE_TEST_TIMEOUT_MS') ?? 180000);
 if (!Number.isFinite(nativeTestTimeout) || nativeTestTimeout <= 0) throw new Error('LAYER_NATIVE_TEST_TIMEOUT_MS must be positive and finite');
@@ -233,6 +233,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
                     [touchStream, ...event.point.map(v => v * touchScale)]);
             }
             if (event.wheel) send('NotifyPointerAxisDiscrete', '(ui)', event.wheel);
+            if (event.scroll) send('NotifyPointerAxis', '(ddu)', event.scroll);
             if ('down' in event) send('NotifyPointerButton', '(ib)', [event.button ?? 272, event.down]);
             if (recording.name) recording.events.push({ns: GLib.get_monotonic_time() * 1000, event});
         }

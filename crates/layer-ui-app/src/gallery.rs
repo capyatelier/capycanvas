@@ -5147,7 +5147,7 @@ mod tests {
         let flick = [3.0, 8.0, 12.0, 14.0, 14.0, 15.0].into_iter().chain([16.0; 16]);
         for (i, dy) in flick.enumerate() {
             last = start + i as u64 * 8_000_000;
-            let out = host.scroll_event_for_scene(ctk::ScrollInput::new(tile, [0.0, dy], last).with_gesture(ctk::ScrollGesture::Stream, last), 0, None);
+            let out = host.scroll_event_for_scene(ctk::ScrollInput::new(tile, [0.0, dy], last).with_gesture(ctk::ScrollGesture::Stream(ctk::GlideSource::App), last), 0, None);
             assert!(out.consumed && glide(&out.ops).is_none(), "the grid follows the fingers while they are down, even as other tiles pass under them");
             shown = out.ops.iter().fold(shown, |shown, op| match op { AppOutputOp::Effect(ctk::Effect::ScrollTo(_, y)) => *y, _ => shown });
             let _ = host.build_scene(viewport, 1.0, Some(false), last);

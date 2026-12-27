@@ -99,13 +99,14 @@ impl ScrollStream {
             (ScrollSource::Unknown, ScrollDelta::Pixels([x, y])) if fresh => x.abs().max(y.abs()) < Self::NOTCH_PX,
             (ScrollSource::Unknown, _) => self.precise,
         };
+        let glide = if motion.host_momentum { ctk::GlideSource::Platform } else { ctk::GlideSource::App };
         let gesture = match (self.precise, motion.phase) {
             (false, _) => ctk::ScrollGesture::Detent,
             (true, ScrollPhase::Update) => ctk::ScrollGesture::Held,
-            (true, ScrollPhase::Unknown) => ctk::ScrollGesture::Stream,
-            (true, ScrollPhase::End) if motion.host_momentum => ctk::ScrollGesture::Stream,
+            (true, ScrollPhase::Unknown) => ctk::ScrollGesture::Stream(glide),
             (true, ScrollPhase::Momentum) => ctk::ScrollGesture::Momentum,
-            (true, ScrollPhase::End | ScrollPhase::MomentumEnd | ScrollPhase::Cancel) => ctk::ScrollGesture::Lift,
+            (true, ScrollPhase::End) => ctk::ScrollGesture::Lift(glide),
+            (true, ScrollPhase::MomentumEnd | ScrollPhase::Cancel) => ctk::ScrollGesture::End,
         };
         (gesture, fresh)
     }
@@ -114,7 +115,7 @@ impl ScrollStream {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContentScroll {
     pub position_physical: [f32; 2],
-    pub motion: ScrollMotion,
+    pub delta: ScrollDelta,
     pub gesture: ctk::ScrollGesture,
     pub modifiers: KeyModifiers,
     pub time_ns: u64,
@@ -639,11 +640,9 @@ impl InputRouter {
     }
 
     fn emit_canvas_scroll(&mut self, content: ContentScroll, emit: &mut impl FnMut(RouterAction)) {
-        let phase = content.motion.phase;
-        let detent = content.gesture == ctk::ScrollGesture::Detent;
-        self.canvas_scroll_active = !detent && !matches!(phase, ScrollPhase::MomentumEnd | ScrollPhase::Cancel)
-            && !(phase == ScrollPhase::End && !content.motion.host_momentum);
-        self.canvas_may_coast = !detent && !matches!(phase, ScrollPhase::Cancel | ScrollPhase::MomentumEnd);
+        use ctk::{GlideSource, ScrollGesture};
+        self.canvas_may_coast = !matches!(content.gesture, ScrollGesture::Detent | ScrollGesture::End);
+        self.canvas_scroll_active = self.canvas_may_coast && content.gesture != ScrollGesture::Lift(GlideSource::App);
         emit(RouterAction::ContentScroll(content));
     }
 
@@ -2288,12 +2287,12 @@ impl InputRouter {
                 let to_content = !self.pointer_captured_by_ui();
                 let content = ContentScroll {
                     position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
-                    motion, gesture, modifiers, time_ns,
+                    delta: motion.delta, gesture, modifiers, time_ns,
                 };
                 let continues_canvas = self.canvas_scroll_active
                     && to_content
                     && gesture != ctk::ScrollGesture::Detent
-                    && (!fresh || matches!(motion.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd | ScrollPhase::End | ScrollPhase::Cancel));
+                    && (!fresh || matches!(gesture, ctk::ScrollGesture::Momentum | ctk::ScrollGesture::Lift(_) | ctk::ScrollGesture::End));
                 if continues_canvas {
                     self.emit_canvas_scroll(content, &mut emit);
                     return;
@@ -4210,8 +4209,8 @@ mod tests {
             f.send(RouterInput::Scroll { position_logical: Some([120.0, 200.0]), scale: 1.0, motion, modifiers: KeyModifiers::default(), time_ns: at * ms });
             gestures.extend(f.ui_rx.try_iter().filter_map(|msg| match msg { ShellUiMsg::Scroll { gesture, .. } => Some(gesture), _ => None }));
         }
-        use ctk::ScrollGesture::{Detent, Held, Lift, Momentum, Stream};
-        assert_eq!(gestures, [Stream, Stream, Lift, Detent, Detent, Stream, Detent, Held, Momentum, Lift],
+        use ctk::{GlideSource::App, ScrollGesture::{Detent, End, Held, Lift, Momentum, Stream}};
+        assert_eq!(gestures, [Stream(App), Stream(App), Lift(App), Detent, Detent, Stream(App), Detent, Held, Momentum, End],
             "small browser deltas are a touchpad, a large first delta is a notch for its whole stream, known platform momentum stays momentum until it ends, and a lift with no motion still reaches the UI");
 
         f.shared.ui.direct_scrolls.lock().unwrap().update(9, vec![DirectScrollTarget {
@@ -4224,7 +4223,7 @@ mod tests {
         f.send(RouterInput::Scroll { position_logical: Some([120.0, 200.0]), scale: 1.0,
             motion: ScrollMotion::pixels(ScrollSource::Touchpad, [0.0, 25.0]), modifiers: KeyModifiers::default(), time_ns: 700 * ms });
         assert!(f.comp_rx.try_recv().is_err(), "a touchpad scroll past the end is left to the scroll view's rubber band");
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { gesture: Stream, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { gesture: Stream(App), .. })));
     }
 
     #[test]

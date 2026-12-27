@@ -1294,6 +1294,8 @@ mod tests {
         }
     }
 
+    use crate::GlideSource::{App, Platform};
+
     struct TouchpadRig {
         scene: SceneTransaction,
         binding: crate::widget::scrollbar::ScrollBinding,
@@ -1363,7 +1365,7 @@ mod tests {
         let travels = [50usize, 100, 200, 400, 800];
         let pinned = |shown: &[f32]| -> Vec<f32> { travels.iter().map(|travel| -shown[travel / 10 - 1]).collect() };
         let close = |got: &[f32], want: [f32; 5]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.01);
-        for gesture in [crate::ScrollGesture::Held, crate::ScrollGesture::Stream] {
+        for gesture in [crate::ScrollGesture::Held, crate::ScrollGesture::Stream(App), crate::ScrollGesture::Stream(Platform)] {
             let mut rig = TouchpadRig::at(0.0);
             let stretch = pinned(&rig.stream(gesture, &[-10.0; 80], 0, 8));
             assert!(close(&stretch, [3.7152, 7.3620, 14.4578, 27.9070, 52.1739]), "{gesture:?}: 400 (1 - 1 / (1 + 0.075 x / 400)), not {stretch:?}");
@@ -1378,7 +1380,7 @@ mod tests {
         for frame in [16_666_667, 8_333_333] {
             let mut rig = TouchpadRig::at(0.0);
             rig.stream(crate::ScrollGesture::Held, &[-10.0; 80], 0, 8);
-            let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 732);
+            let effects = rig.send(crate::ScrollGesture::Lift(App), 0.0, 732);
             let (fling, path) = rig.glide(&effects, 732 * MS, frame);
             assert!(matches!(fling.edge, crate::settle::Zone::Elastic { .. }), "the touchpad's edge stays with its spring: {:?}", fling.edge);
             let seconds = |frames: usize| (frames as u64 * frame) as f32 * 1e-9;
@@ -1450,7 +1452,7 @@ mod tests {
                 let at: Vec<f32> = (0..=duration as u64 / every_ms).map(|i| path((i * every_ms) as f32)).collect();
                 let deltas: Vec<f32> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
                 rig.stream(crate::ScrollGesture::Held, &deltas, every_ms, every_ms);
-                let effects = rig.send(crate::ScrollGesture::Lift, 0.0, deltas.len() as u64 * every_ms + 4);
+                let effects = rig.send(crate::ScrollGesture::Lift(App), 0.0, deltas.len() as u64 * every_ms + 4);
                 let glide = effects.iter().find_map(|e| match e { Effect::StartFling(f) => Some(f.velocity_y), _ => None });
                 assert!(glide.is_none_or(|v| v > 0.0), "{name} every {every_ms} ms: fingers that moved one way glide that way or not at all, not {glide:?}");
             }
@@ -1461,15 +1463,15 @@ mod tests {
     fn a_touchpad_stream_that_ends_without_platform_momentum_glides_on_and_decays_to_rest() {
         for (lift, frame) in [(true, 16_666_667), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
             let mut rig = TouchpadRig::at(200.0);
-            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream };
+            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream(App) };
             let shown = rig.stream(gesture, &[3.0, 7.0, 10.0, 12.0, 12.5, 13.0, 12.5, 12.0, 11.5, 11.0], 0, 8);
             assert_eq!(*shown.last().unwrap(), 200.0 + 104.5, "the fingers move the grid one to one, easing off a little before they lift");
             let (lifted_ns, effects) = if lift {
                 assert_eq!(rig.scroll.scroll_release_due(), None, "resting fingers that will report their lift never time out");
-                (80 * MS, rig.send(crate::ScrollGesture::Lift, 0.0, 80))
+                (80 * MS, rig.send(crate::ScrollGesture::Lift(App), 0.0, 80))
             } else {
                 let released = rig.release_after_gap();
-                assert!(rig.send(crate::ScrollGesture::Lift, 0.0, 200).is_empty(), "a late lift leaves the glide alone");
+                assert!(rig.send(crate::ScrollGesture::Lift(App), 0.0, 200).is_empty(), "a late lift leaves the glide alone");
                 released
             };
             let (fling, path) = rig.glide(&effects, lifted_ns, frame);
@@ -1484,16 +1486,18 @@ mod tests {
 
     #[test]
     fn platform_momentum_is_applied_as_sent_and_never_boosted() {
-        let mut rig = TouchpadRig::at(200.0);
         let fingers = [4.0, 9.0, 12.0, 12.0];
         let momentum: Vec<f32> = (1..=40).map(|i| 12.0 * 0.92_f32.powi(i)).collect();
         let deltas: Vec<f32> = fingers.iter().copied().chain(momentum.iter().copied()).collect();
-        let shown = rig.stream(crate::ScrollGesture::Stream, &deltas, 0, 16);
         let sent: f32 = deltas.iter().sum();
-        assert!((shown.last().unwrap() - (200.0 + sent)).abs() < 1e-3, "every momentum event moves the grid by exactly its delta");
-        let (_, effects) = rig.release_after_gap();
-        assert!(!starts_glide(&effects), "the platform's own glide is not extended: {effects:?}");
-        assert!((rig.scroll.offset_y() - (200.0 + sent)).abs() < 1e-3, "the grid stays where the platform left it");
+        for source in [App, Platform] {
+            let mut rig = TouchpadRig::at(200.0);
+            let shown = rig.stream(crate::ScrollGesture::Stream(source), &deltas, 0, 16);
+            assert!((shown.last().unwrap() - (200.0 + sent)).abs() < 1e-3, "every momentum event moves the grid by exactly its delta");
+            let (_, effects) = rig.release_after_gap();
+            assert!(!starts_glide(&effects), "the platform's own glide is not extended: {effects:?}");
+            assert!((rig.scroll.offset_y() - (200.0 + sent)).abs() < 1e-3, "the grid stays where the platform left it");
+        }
     }
 
     fn at_rate(hz: f32, from: usize, count: usize) -> impl Iterator<Item = u64> {
@@ -1519,18 +1523,18 @@ mod tests {
 
     #[test]
     fn platform_momentum_into_the_end_springs_back_at_impact_and_its_tail_never_stretches_the_grid() {
-        use crate::ScrollGesture::{Held, Lift, Momentum, Stream};
+        use crate::ScrollGesture::{End, Held, Momentum, Stream};
         let (epsilon, _) = AnimProp::Translation.settle_tolerance();
         for (hz, ratio, coalesced, momentum) in [
-            (62.5, 0.92, false, Stream), (125.0, 0.95, false, Stream),
-            (60.0, 0.95, false, Stream), (120.0, 0.975, false, Stream), (60.0, 0.95, true, Stream), (120.0, 0.975, true, Stream),
+            (62.5, 0.92, false, Stream(App)), (62.5, 0.92, false, Stream(Platform)), (125.0, 0.95, false, Stream(App)), (125.0, 0.95, false, Stream(Platform)),
+            (60.0, 0.95, false, Stream(App)), (60.0, 0.95, false, Stream(Platform)), (120.0, 0.975, false, Stream(App)), (120.0, 0.975, false, Stream(Platform)), (60.0, 0.95, true, Stream(App)), (60.0, 0.95, true, Stream(Platform)), (120.0, 0.975, true, Stream(App)), (120.0, 0.975, true, Stream(Platform)),
             (60.0, 0.94, false, Momentum), (120.0, 0.975, false, Momentum),
         ] {
             let case = format!("{hz} Hz, each delta {ratio} of the last, coalesced pairs {coalesced}, {momentum:?}");
             let (fingers, glide) = flick(hz, ratio, coalesced);
             let lift = 1000.0 - 0.8 * 3000.0 / hz * ratio / (1.0 - ratio);
             let mut rig = TouchpadRig::at(lift - fingers.iter().map(|finger| finger.0).sum::<f32>());
-            for (delta, at) in &fingers { rig.send(if momentum == Momentum { Held } else { Stream }, *delta, *at); }
+            for (delta, at) in &fingers { rig.send(if momentum == Momentum { Held } else { momentum }, *delta, *at); }
             let impact = glide.iter().scan(lift, |y, event| { *y += event.0; Some(*y) }).position(|y| y > 1000.0).unwrap();
             let (impact_ms, tail_end_ms) = (glide[impact].1, glide.last().unwrap().1);
             let impact_speed = glide[impact].0 * 1000.0 / (impact_ms - glide[impact - 1].1) as f32;
@@ -1544,7 +1548,7 @@ mod tests {
                 }
             }
             let (end_ms, ended) = if momentum == Momentum {
-                (tail_end_ms + 16, rig.send(Lift, 0.0, tail_end_ms + 16))
+                (tail_end_ms + 16, rig.send(End, 0.0, tail_end_ms + 16))
             } else {
                 let (late, effects) = rig.release_after_gap();
                 (late / MS, effects)
@@ -1585,8 +1589,8 @@ mod tests {
         let eased: Vec<f32> = [8.0; 12].into_iter().chain([7.8, 7.6]).chain([7.4; 100]).collect();
         let decayed: Vec<f32> = (0..40).map(|i| 8.0 * 0.97_f32.powi(i)).collect();
         for (gesture, hz, deltas, case) in [
-            (Stream, 120.0, steady(120.0), "steady at 120 Hz"), (Stream, 60.0, steady(60.0), "steady at 60 Hz"), (Stream, 120.0, jittery, "jittery"),
-            (Stream, 120.0, eased, "easing off less than momentum decays, then steady"), (Held, 120.0, decayed.clone(), "held and slowing"),
+            (Stream(App), 120.0, steady(120.0), "steady at 120 Hz"), (Stream(Platform), 60.0, steady(60.0), "steady at 60 Hz"), (Stream(App), 120.0, jittery, "jittery"),
+            (Stream(App), 120.0, eased, "easing off less than momentum decays, then steady"), (Held, 120.0, decayed.clone(), "held and slowing"),
         ] {
             let (rig, effects) = pull(gesture, hz, &deltas);
             let shown: Vec<f32> = effects.iter().flatten().filter_map(|e| match e { Effect::ScrollTo(_, y) => Some(*y), _ => None }).collect();
@@ -1594,13 +1598,13 @@ mod tests {
                 "{case}: fingers past the end keep stretching it: {shown:?}");
             assert!(rig.scroll.shown_offset_y() > 1000.0);
         }
-        let (mut rig, effects) = pull(Stream, 120.0, &decayed);
+        let (mut rig, effects) = pull(Stream(App), 120.0, &decayed);
         let sprang = effects.iter().position(|step| starts_glide(step));
         assert!(sprang.is_some_and(|at| at < 20), "a stream that decays like momentum springs back: {sprang:?}");
-        assert!(effects[sprang.unwrap() + 1..].iter().all(Vec::is_empty) && rig.send(Stream, 1.0, 340).is_empty(), "its tail is ignored");
-        let rising: Vec<Vec<Effect>> = [10.0, 16.0, 22.0, 28.0].iter().zip((348..).step_by(8)).map(|(delta, at)| rig.send(Stream, *delta, at)).collect();
+        assert!(effects[sprang.unwrap() + 1..].iter().all(Vec::is_empty) && rig.send(Stream(App), 1.0, 340).is_empty(), "its tail is ignored");
+        let rising: Vec<Vec<Effect>> = [10.0, 16.0, 22.0, 28.0].iter().zip((348..).step_by(8)).map(|(delta, at)| rig.send(Stream(App), *delta, at)).collect();
         assert!(rising.iter().flatten().any(|e| *e == Effect::CancelFling(ScrollAreaKey(9))), "speeding up again is new fingers, which take over: {rising:?}");
-        let (mut rig, _) = pull(Stream, 120.0, &decayed);
+        let (mut rig, _) = pull(Stream(App), 120.0, &decayed);
         assert!(rig.send(Held, 0.0, 340).contains(&Effect::CancelFling(ScrollAreaKey(9))), "fingers that touch down take over the spring");
 
         let mut rig = TouchpadRig::at(990.0);
@@ -1610,6 +1614,25 @@ mod tests {
         let (fling, path) = rig.glide(&effects, 16 * MS, 8_333_333);
         assert!(path.iter().all(|y| *y >= 1000.0) && *path.last().unwrap() == 1000.0 && fling.settle.target() == 1000.0,
             "momentum from exactly the end springs back to it: {path:?}");
+    }
+
+    #[test]
+    fn a_stretched_list_springs_back_without_a_glide_when_the_platform_brings_no_momentum() {
+        use crate::ScrollGesture::{End, Held, Lift, Momentum, Stream};
+        for (fingers, last) in [(Held, Some(Lift(Platform))), (Stream(Platform), None), (Held, Some(End))] {
+            let mut rig = TouchpadRig::at(60.0);
+            rig.stream(fingers, &[-12.0; 10], 0, 8);
+            assert!(rig.scroll.shown_offset_y() < 0.0);
+            let ended = last.map(|gesture| rig.send(gesture, 0.0, 80));
+            let effects = if last == Some(End) { ended.unwrap() } else { rig.release_after_gap().1 };
+            let (fling, path) = rig.glide(&effects, 160 * MS, 8_333_333);
+            assert_eq!((fling.velocity_y, *path.last().unwrap()), (0.0, 0.0), "{fingers:?} then {last:?}: it springs back from rest");
+        }
+        let mut late = TouchpadRig::at(200.0);
+        late.stream(Held, &[12.0; 10], 0, 8);
+        late.send(Lift(Platform), 0.0, 80);
+        late.release_after_gap();
+        assert_eq!(late.stream(Momentum, &[12.0, 11.0], 160, 8), [332.0, 343.0], "momentum that comes late still moves the list");
     }
 
     #[test]
@@ -1636,7 +1659,7 @@ mod tests {
                 let at = (i as u64 * 8) * MS;
                 let _ = harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, delta], at).with_gesture(crate::ScrollGesture::Held, at));
             }
-            let lift = harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, 0.0], 40 * MS).with_gesture(crate::ScrollGesture::Lift, 40 * MS)).unwrap().effects_vec();
+            let lift = harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, 0.0], 40 * MS).with_gesture(crate::ScrollGesture::Lift(App), 40 * MS)).unwrap().effects_vec();
             let fling = lift.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the lift glides");
             let mut comp = CompositorMotionState::new();
             comp.start_scroll_fling(fling);
@@ -1666,7 +1689,7 @@ mod tests {
         for frame in [16_666_667, 8_333_333] {
             let mut rig = TouchpadRig::at(700.0);
             rig.stream(crate::ScrollGesture::Held, &[8.0, 16.0, 20.0, 20.0, 20.0, 20.0], 0, 8);
-            let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 48);
+            let effects = rig.send(crate::ScrollGesture::Lift(App), 0.0, 48);
             let (fling, path) = rig.glide(&effects, 48 * MS, frame);
             let peak = path.iter().copied().fold(f32::MIN, f32::max);
             let bound = appkit_overshoot_bound(fling.velocity_y);
@@ -1685,14 +1708,14 @@ mod tests {
         assert!(over.windows(2).all(|pair| pair[1] > pair[0]) && over[9] < 200.0, "the grid follows the fingers past the top, less than they move: {over:?}");
         let steps: Vec<f32> = over.windows(2).map(|pair| pair[1] - pair[0]).collect();
         assert!(steps.windows(2).all(|pair| pair[1] < pair[0]), "each further pixel gives less: {steps:?}");
-        let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 80);
+        let effects = rig.send(crate::ScrollGesture::Lift(App), 0.0, 80);
         let (fling, path) = rig.glide(&effects, 80 * MS, 8_333_333);
         assert_eq!((fling.settle.target(), *path.last().unwrap()), (0.0, 0.0), "it springs back exactly to the top");
         assert!(path.iter().all(|y| *y <= 0.25), "the spring never passes the top: {path:?}");
 
         let mut rig = TouchpadRig::at(0.0);
         rig.stream(crate::ScrollGesture::Held, &[-20.0; 10], 0, 8);
-        let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 80);
+        let effects = rig.send(crate::ScrollGesture::Lift(App), 0.0, 80);
         let fling = effects.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).unwrap();
         let mut comp = CompositorMotionState::new();
         comp.start_scroll_fling(fling);
@@ -1768,33 +1791,25 @@ mod tests {
     fn shared_scroll_coast_matches_scroll_view_along_1d_and_diagonal_rays() {
         let deltas = [3.0, 7.0, 10.0, 12.0, 12.5, 13.0, 12.5, 12.0, 11.5, 11.0];
         for (lift, frame) in [(true, 16_666_667u64), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
-            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream };
+            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream(App) };
             let mut rig = TouchpadRig::at(200.0);
             rig.stream(gesture, &deltas, 0, 8);
-            let (lifted_ns, effects) = if lift { (80 * MS, rig.send(crate::ScrollGesture::Lift, 0.0, 80)) } else { rig.release_after_gap() };
+            let (lifted_ns, effects) = if lift { (80 * MS, rig.send(crate::ScrollGesture::Lift(App), 0.0, 80)) } else { rig.release_after_gap() };
             let (fling, _) = rig.glide(&effects, lifted_ns, frame);
 
-            let mut tracker = crate::ScrollTracker::begin([0.0, 0.0], 0, 0);
+            let mut swipe = crate::ScrollSwipe::default();
             for (i, &d) in deltas.iter().enumerate() {
-                let t = i as u64 * 8 * MS;
-                let step = [d * 0.6, d * 0.8];
-                assert!(tracker.observe(step, gesture, t, t));
-                tracker.advance_delta(step, t);
+                let (delta, at_ns) = ([d * 0.6, d * 0.8], i as u64 * 8 * MS);
+                swipe.receive(&crate::ScrollPacket { delta, gesture, input_ns: at_ns, now_ns: at_ns });
+                swipe.moved_by(delta);
             }
-            let release_ns = if lift {
-                assert_eq!(tracker.release_due_ns(), None);
-                tracker.observe([0.0, 0.0], crate::ScrollGesture::Lift, 80 * MS, 80 * MS);
-                lifted_ns
-            } else {
-                let due = tracker.release_due_ns().unwrap();
-                assert_eq!(due, 72 * MS + crate::SCROLL_GESTURE_GAP_NS);
-                lifted_ns
-            };
-            let handoff = tracker.release(tracker.travel(), release_ns);
-            let mut coast = crate::ScrollCoast::start(handoff.velocity, handoff.start_ns, release_ns).expect("diagonal coast");
+            if lift { swipe.receive(&crate::ScrollPacket { delta: [0.0; 2], gesture: crate::ScrollGesture::Lift(App), input_ns: lifted_ns, now_ns: lifted_ns }); }
+            assert_eq!((swipe.has_lifted(), swipe.release_due_ns()), (lift, Some((if lift { 80 } else { 72 }) * MS + crate::SCROLL_GESTURE_GAP_NS)));
+            let handoff = swipe.release([0.0; 2], lifted_ns).unwrap();
+            let mut coast = crate::ScrollCoast::start(handoff.velocity, handoff.start_ns, lifted_ns).expect("diagonal coast");
             let mut total = [0.0f32; 2];
             for k in 0..=120 {
-                let at = release_ns + k * frame;
+                let at = lifted_ns + k * frame;
                 let (step, moving) = coast.step(at);
                 total[0] += step[0];
                 total[1] += step[1];
@@ -1813,14 +1828,12 @@ mod tests {
         let (_, moving_after) = thousand.step(560 * MS);
         assert!(!moving_after);
 
-        let mut stationary = crate::ScrollTracker::begin([0.0, 0.0], 0, 0);
-        for i in 0..6 {
-            let t = i * 8 * MS;
-            stationary.observe([0.0, 12.0], crate::ScrollGesture::Held, t, t);
-            stationary.advance_delta([0.0, 12.0], t);
+        let mut resting = crate::ScrollSwipe::default();
+        for (at, delta, gesture) in (0..6).map(|i| (i * 8, 12.0, crate::ScrollGesture::Held)).chain([(120, 0.0, crate::ScrollGesture::Lift(App))]) {
+            resting.receive(&crate::ScrollPacket { delta: [0.0, delta], gesture, input_ns: at * MS, now_ns: at * MS });
+            if delta != 0.0 { resting.moved_by([0.0, delta]); }
         }
-        stationary.observe([0.0, 0.0], crate::ScrollGesture::Lift, 120 * MS, 120 * MS);
-        let handoff = stationary.release(stationary.travel(), 120 * MS);
+        let handoff = resting.release([0.0; 2], 120 * MS).unwrap();
         assert!(crate::ScrollCoast::start(handoff.velocity, handoff.start_ns, 120 * MS).is_none());
     }
 }

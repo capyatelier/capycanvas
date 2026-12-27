@@ -3,6 +3,7 @@ use std::cell::Cell;
 use ctk_scene::CursorIcon;
 
 use crate::motion::ScrollFlingAnim;
+use crate::scroll_swipe::ScrollGesture;
 use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
@@ -434,16 +435,6 @@ impl DoubleClickPolicy {
             && viewport[0].max(viewport[1]) >= LARGE_WINDOW_LONG_SIDE
         { LARGE_CONTROL_DOUBLE_TAP_DIST } else { CONTROL_DOUBLE_TAP_DIST }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ScrollGesture {
-    #[default]
-    Detent,
-    Held,
-    Stream,
-    Momentum,
-    Lift,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

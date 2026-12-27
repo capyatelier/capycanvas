@@ -3014,10 +3014,7 @@ impl OwnerRuntime {
     pub(crate) fn has_live_content_touch(&self) -> bool {
         !self.touch_points.is_empty() || self.session.has_live_content_touch()
     }
-    pub(super) fn stop_pan_momentum(&mut self) {
-        let now_ns = self.now_ns();
-        self.pan_momentum.stop(now_ns);
-    }
+    pub(super) fn stop_pan_momentum(&mut self) { self.pan_momentum.stop(); }
 
     pub(super) fn routed_blur(&mut self) {
         debug_assert!(!self.has_live_content_touch());
@@ -13455,6 +13452,13 @@ mod tests {
         }
     }
 
+    use ctk::{GlideSource::App, ScrollGesture::{Detent, Held, Lift, Momentum}};
+    use ctk_runtime::router::ScrollDelta::{self, Pixels, Value120};
+
+    fn canvas_scroll(delta: ScrollDelta, gesture: ctk::ScrollGesture, time_ns: u64) -> OwnerMsg {
+        OwnerMsg::Scroll(ctk_runtime::router::ContentScroll { position_physical: [600., 400.], delta, gesture, modifiers: ctk::KeyModifiers::default(), time_ns })
+    }
+
     fn browser_pointer(phase: ContactPhase, x: f32, time_ns: u64) -> OwnerMsg {
         OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time_ns }
     }
@@ -13463,9 +13467,7 @@ mod tests {
     fn browser_frames_admit_every_early_and_late_callback_for_pan_wheel_and_ink() {
         let jitter = |step: u64| if step.is_multiple_of(2) { -400_000 } else { 400_000 };
         let pinch = |phase, delta_physical, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical, scale, rotation: 0., time_ns: 100, explicit_end: false };
-        let wheel = |time_ns| OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.], motion: ctk_runtime::router::ScrollMotion::wheel([0, 120]), gesture: ctk::ScrollGesture::Detent, modifiers: ctk::KeyModifiers::default(), time_ns,
-        });
+        let wheel = |time_ns| canvas_scroll(Value120([0, 120]), Detent, time_ns);
         for period_ns in [8_333_333u64, 16_666_667] {
             let mut h = BrowserOwner::start(period_ns, true);
             assert_eq!(h.owner.session().engine().backend().clock.refresh(), None);
@@ -13562,30 +13564,10 @@ mod tests {
             let start = h.now;
             for i in 0..8u64 {
                 let t = start + i * 8 * ms;
-                let motion = ctk_runtime::router::ScrollMotion {
-                    source: ctk_runtime::router::ScrollSource::Touchpad,
-                    delta: ctk_runtime::router::ScrollDelta::Pixels(delta),
-                    phase: ctk_runtime::router::ScrollPhase::Update,
-                    host_momentum: false,
-                };
-                h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                    position_physical: [600., 400.], motion, gesture: ctk::ScrollGesture::Held,
-                    modifiers: ctk::KeyModifiers::default(), time_ns: t,
-                }));
+                h.deliver_at(t, canvas_scroll(Pixels(delta), Held, t));
             }
             let lift = start + 64 * ms;
-            h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion {
-                    source: ctk_runtime::router::ScrollSource::Touchpad,
-                    delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
-                    phase: ctk_runtime::router::ScrollPhase::End,
-                    host_momentum: false,
-                },
-                gesture: ctk::ScrollGesture::Lift,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: lift,
-            }));
+            h.deliver_at(lift, canvas_scroll(Pixels([0., 0.]), Lift(App), lift));
             h.now = lift;
             let _ = h.next_frame(true);
             assert_eq!(h.owner.frame_demand(), Demand::Animate, "{tag}");
@@ -13603,18 +13585,7 @@ mod tests {
         };
         let down_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, down_ns);
         let down_batch = normalizer.normalize_real(down_meta, &[down_sample]).pop().unwrap();
-        let late_tail = OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.],
-            motion: ctk_runtime::router::ScrollMotion {
-                source: ctk_runtime::router::ScrollSource::Touchpad,
-                delta: ctk_runtime::router::ScrollDelta::Pixels([10., 10.]),
-                phase: ctk_runtime::router::ScrollPhase::Momentum,
-                host_momentum: true,
-            },
-            gesture: ctk::ScrollGesture::Momentum,
-            modifiers: ctk::KeyModifiers::default(),
-            time_ns: down_ns + ms,
-        });
+        let late_tail = canvas_scroll(Pixels([10., 10.]), Momentum, down_ns + ms);
         h.clock.set_now(down_ns + ms);
         h.owner.send(OwnerMsg::Contact { batch: down_batch, info: Arc::clone(&pen_info) });
         h.owner.send(late_tail);
@@ -13677,32 +13648,10 @@ mod tests {
             let t0 = h.now;
             for i in 0..6u64 {
                 let t = t0 + i * 8 * ms;
-                h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                    position_physical: [600., 400.],
-                    motion: ctk_runtime::router::ScrollMotion {
-                        source: ctk_runtime::router::ScrollSource::Touchpad,
-                        delta: ctk_runtime::router::ScrollDelta::Pixels([6., 8.]),
-                        phase: ctk_runtime::router::ScrollPhase::Update,
-                        host_momentum: false,
-                    },
-                    gesture: ctk::ScrollGesture::Held,
-                    modifiers: ctk::KeyModifiers::default(),
-                    time_ns: t,
-                }));
+                h.deliver_at(t, canvas_scroll(Pixels([6., 8.]), Held, t));
             }
             let lift = t0 + 48 * ms;
-            h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion {
-                    source: ctk_runtime::router::ScrollSource::Touchpad,
-                    delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
-                    phase: ctk_runtime::router::ScrollPhase::End,
-                    host_momentum: false,
-                },
-                gesture: ctk::ScrollGesture::Lift,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: lift,
-            }));
+            h.deliver_at(lift, canvas_scroll(Pixels([0., 0.]), Lift(App), lift));
             h.now = lift;
             let mut idle_wakes = 0;
             for step in 0..160 {
@@ -13732,45 +13681,17 @@ mod tests {
         for _ in 0..30 {
             let t = h.now + ms;
             h.now = t;
-            h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [200., 0.]),
-                gesture: ctk::ScrollGesture::Detent,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: t,
-            }));
+            h.deliver_at(t, canvas_scroll(Pixels([200., 0.]), Detent, t));
         }
         let edge_x = h.owner.session().camera().translation[0];
         let start_y = h.owner.session().camera().translation[1];
         let t0 = h.now + 50 * ms;
         for i in 0..8u64 {
             let t = t0 + i * 8 * ms;
-            h.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion {
-                    source: ctk_runtime::router::ScrollSource::Touchpad,
-                    delta: ctk_runtime::router::ScrollDelta::Pixels([12., 12.]),
-                    phase: ctk_runtime::router::ScrollPhase::Update,
-                    host_momentum: false,
-                },
-                gesture: ctk::ScrollGesture::Held,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: t,
-            }));
+            h.deliver_at(t, canvas_scroll(Pixels([12., 12.]), Held, t));
         }
         let lift = t0 + 64 * ms;
-        h.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.],
-            motion: ctk_runtime::router::ScrollMotion {
-                source: ctk_runtime::router::ScrollSource::Touchpad,
-                delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
-                phase: ctk_runtime::router::ScrollPhase::End,
-                host_momentum: false,
-            },
-            gesture: ctk::ScrollGesture::Lift,
-            modifiers: ctk::KeyModifiers::default(),
-            time_ns: lift,
-        }));
+        h.deliver_at(lift, canvas_scroll(Pixels([0., 0.]), Lift(App), lift));
         h.now = lift;
         let mut xs = Vec::new();
         for _ in 0..120 {
@@ -13781,13 +13702,7 @@ mod tests {
         assert!(xs.iter().all(|&x| (x - edge_x).abs() < 1e-2), "x must stay clamped at edge with no bounce: {xs:?}");
         assert!(h.owner.session().camera().translation[1] < start_y - 120.0, "y must keep gliding along the edge");
         let t_back = h.now + 50 * ms;
-        h.deliver_at(t_back, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.],
-            motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [-1., 0.]),
-            gesture: ctk::ScrollGesture::Detent,
-            modifiers: ctk::KeyModifiers::default(),
-            time_ns: t_back,
-        }));
+        h.deliver_at(t_back, canvas_scroll(Pixels([-1., 0.]), Detent, t_back));
         assert!(h.owner.session().camera().translation[0] > edge_x + 0.5, "reversing inward by 1 px must move immediately");
 
         let mut rotated = BrowserOwner::start(16_666_667, true);
@@ -13803,44 +13718,16 @@ mod tests {
         for _ in 0..30 {
             let t = rotated.now + ms;
             rotated.now = t;
-            rotated.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [200., 0.]),
-                gesture: ctk::ScrollGesture::Detent,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: t,
-            }));
+            rotated.deliver_at(t, canvas_scroll(Pixels([200., 0.]), Detent, t));
         }
         let rot_start = rotated.owner.session().camera().translation;
         let t0 = rotated.now + 50 * ms;
         for i in 0..8u64 {
             let t = t0 + i * 8 * ms;
-            rotated.deliver_at(t, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-                position_physical: [600., 400.],
-                motion: ctk_runtime::router::ScrollMotion {
-                    source: ctk_runtime::router::ScrollSource::Touchpad,
-                    delta: ctk_runtime::router::ScrollDelta::Pixels([12., 12.]),
-                    phase: ctk_runtime::router::ScrollPhase::Update,
-                    host_momentum: false,
-                },
-                gesture: ctk::ScrollGesture::Held,
-                modifiers: ctk::KeyModifiers::default(),
-                time_ns: t,
-            }));
+            rotated.deliver_at(t, canvas_scroll(Pixels([12., 12.]), Held, t));
         }
         let lift = t0 + 64 * ms;
-        rotated.deliver_at(lift, OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
-            position_physical: [600., 400.],
-            motion: ctk_runtime::router::ScrollMotion {
-                source: ctk_runtime::router::ScrollSource::Touchpad,
-                delta: ctk_runtime::router::ScrollDelta::Pixels([0., 0.]),
-                phase: ctk_runtime::router::ScrollPhase::End,
-                host_momentum: false,
-            },
-            gesture: ctk::ScrollGesture::Lift,
-            modifiers: ctk::KeyModifiers::default(),
-            time_ns: lift,
-        }));
+        rotated.deliver_at(lift, canvas_scroll(Pixels([0., 0.]), Lift(App), lift));
         rotated.now = lift;
         let mut settled = false;
         for _ in 0..140 {

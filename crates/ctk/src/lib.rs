@@ -24,6 +24,7 @@ pub mod placement;
 pub mod pointer;
 pub mod reorder;
 pub mod retained;
+pub mod scroll_swipe;
 pub mod settle;
 pub mod style;
 pub mod swipe;
@@ -42,14 +43,15 @@ pub use contact_gestures::{
 pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach, outward_edge_reach};
 pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
-pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SCROLL_FLING_MAX, ScrollCoast, ScrollTracker, SettleSpec, SnapPoints, SwipeStep};
+pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SCROLL_FLING_MAX, SettleSpec, SnapPoints, SwipeStep};
+pub use scroll_swipe::{GlideSource, SCROLL_GESTURE_GAP_NS, ScrollCoast, ScrollGesture, ScrollPacket, ScrollStep, ScrollSwipe};
 pub use drag::{
     DirectDrag, DirectGlides, DirectStep, DirectSwipe, PageSwipeTrack, PullDragStep,
     SheetMotionMode, SheetTrack, SheetTrackStep, SwipeClaimStart, SwipeDirection,
     directional_swipe_claim,
 };
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, LayoutPhase, LeafOffers, ScrollController, ScrollEdgeMode, ScrollParent, ScrollParentDecl, ScrollParentStep, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, LayoutPhase, LeafOffers, ScrollController, ScrollEdgeMode, ScrollParent, ScrollParentDecl, ScrollParentStep, ScrollView, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
@@ -62,7 +64,7 @@ pub use dispatch::{
     NOMINAL_PT_PER_MM, AckedSeq, OptimisticValue, ActivateOn, Activation, PALM_ZONE_RADIUS_MM,
     PALM_ZONE_SHORT_SIDE_FRACTION, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry, PalmPolicy,
     PalmTouch, PenTouchAction, ContainerDrag, ContainerHandle, PointerEvent, PointerPhase, PointerSource, RIGHT_HAND_ZONE_END_DEG,
-    RIGHT_HAND_ZONE_START_DEG, ScrollGesture, ScrollInput, TapBinding, TapRole, TouchDecision, TouchRisk,
+    RIGHT_HAND_ZONE_START_DEG, ScrollInput, TapBinding, TapRole, TouchDecision, TouchRisk,
     UNKNOWN_HAND_ZONE_END_DEG, UNKNOWN_HAND_ZONE_START_DEG, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{

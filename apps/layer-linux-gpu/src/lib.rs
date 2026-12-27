@@ -212,6 +212,13 @@ fn native_touch_delivery() {
 }
 
 #[cfg(test)]
+#[test]
+#[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_trackpad_glide"]
+fn native_trackpad_glide() {
+    layer_ui_driver::touch_delivery::run_native_trackpad_glide(launch_drawing);
+}
+
+#[cfg(test)]
 mod bench_chain_tests {
     use layer_ui_driver::bench_chain;
 

@@ -2387,7 +2387,7 @@ mod tests {
         let (up, _) = components.route_mounted_pointer(&mut (&mut state, binding), &hits, &[], crate::PointerEvent::touch(1, crate::PointerPhase::Up, [10.0, 20.0], [300.0, 200.0], 12_000_000), hit());
         assert!(!up.effects_iter().any(|e| matches!(e, crate::Effect::StartFling(_))), "lifting after reveal does not fling the list");
 
-        let _ = state.results_mut().handle_scroll::<()>(&crate::ScrollInput::new([10.0, 10.0], [0.0, 30.0], 10_000_000).with_gesture(crate::ScrollGesture::Stream, 10_000_000), binding);
+        let _ = state.results_mut().handle_scroll::<()>(&crate::ScrollInput::new([10.0, 10.0], [0.0, 30.0], 10_000_000).with_gesture(crate::ScrollGesture::Stream(crate::GlideSource::App), 10_000_000), binding);
         assert!(state.results_mut().scroll_release_due().is_some());
         state.reveal_selection();
         let _ = state.sync_reveal::<()>();
