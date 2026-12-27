@@ -698,4 +698,87 @@ mod tests {
         assert_eq!(second.queued, vec![SplitMsg::Move(8)]);
         assert!(!inbox.has_carried());
     }
+
+    #[test]
+    fn next_batch_keeps_geometry_in_input_order_and_splits_queued_commands() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum TraceMsg {
+            Move(u32),
+            Up(u32),
+            Geometry(u32),
+            Command(u32),
+        }
+        impl ModelMsg for TraceMsg {
+            type Key = u8;
+            fn route(&self) -> Route {
+                match self {
+                    Self::Move(_) | Self::Up(_) | Self::Geometry(_) => Route::Input,
+                    Self::Command(_) => Route::Queued,
+                }
+            }
+            fn coalesce(&self) -> Coalesce<u8> {
+                Coalesce::Ordered
+            }
+            fn merge(&mut self, later: Self) {
+                *self = later;
+            }
+            fn splits_input_boundary(&self) -> bool {
+                matches!(self, Self::Geometry(_))
+            }
+        }
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut inbox = Inbox::new(rx, Arc::new(NoopWaker));
+        for msg in [TraceMsg::Move(1), TraceMsg::Geometry(2), TraceMsg::Move(3), TraceMsg::Up(4)] {
+            tx.send(msg).unwrap();
+        }
+        let batch = inbox.next_batch(0).unwrap();
+        assert!(batch.before_input.is_empty());
+        assert_eq!(
+            batch.input,
+            vec![TraceMsg::Move(1), TraceMsg::Geometry(2), TraceMsg::Move(3), TraceMsg::Up(4)]
+        );
+        assert!(batch.queued.is_empty());
+        assert!(!inbox.has_carried());
+
+        for msg in [
+            TraceMsg::Command(10),
+            TraceMsg::Geometry(11),
+            TraceMsg::Move(12),
+            TraceMsg::Up(13),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let batch = inbox.next_batch(0).unwrap();
+        assert_eq!(batch.before_input, vec![TraceMsg::Command(10)]);
+        assert_eq!(batch.input, vec![TraceMsg::Geometry(11), TraceMsg::Move(12), TraceMsg::Up(13)]);
+        assert!(batch.queued.is_empty());
+        assert!(!inbox.has_carried());
+
+        for msg in [
+            TraceMsg::Move(20),
+            TraceMsg::Command(21),
+            TraceMsg::Geometry(22),
+            TraceMsg::Move(23),
+            TraceMsg::Up(24),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let first = inbox.next_batch(0).unwrap();
+        assert!(first.before_input.is_empty());
+        assert_eq!(first.input, vec![TraceMsg::Move(20)]);
+        assert_eq!(first.queued, vec![TraceMsg::Command(21)]);
+        assert!(inbox.has_carried());
+
+        let second = inbox.next_batch(0).unwrap();
+        assert!(second.before_input.is_empty());
+        assert_eq!(second.input, vec![TraceMsg::Geometry(22), TraceMsg::Move(23), TraceMsg::Up(24)]);
+        assert!(second.queued.is_empty());
+        assert!(!inbox.has_carried());
+    }
 }

@@ -294,7 +294,8 @@ impl ModelMsg for OwnerMsg {
             | OwnerMsg::Touch(_)
             | OwnerMsg::Pointer { .. }
             | OwnerMsg::PointerHover(_)
-            | OwnerMsg::StopScroll => Route::Input,
+            | OwnerMsg::StopScroll
+            | OwnerMsg::CanvasGeometry { .. } => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -307,7 +308,9 @@ impl ModelMsg for OwnerMsg {
                     && batch.samples().iter().any(|s| s.phase == layer_engine::PenPhase::Down)
             }
             OwnerMsg::Touch(touches) => touches.iter().any(|t| t.phase == ContactPhase::Down),
-            OwnerMsg::Pointer { phase: ContactPhase::Down, .. } | OwnerMsg::StopScroll => true,
+            OwnerMsg::Pointer { phase: ContactPhase::Down, .. }
+            | OwnerMsg::StopScroll
+            | OwnerMsg::CanvasGeometry { .. } => true,
             _ => false,
         }
     }
@@ -14188,6 +14191,160 @@ mod tests {
 
         send_layout(&mut owner, 99, false, 510_000_000);
         assert_eq!(owner.session().mouse_double_click_ns(), Some(510_000_000));
+    }
+
+    #[test]
+    fn canvas_geometry_keeps_its_place_among_pen_input_and_queued_commands_in_one_turn() {
+        let size_a = [390u32, 844];
+        let size_b = [844u32, 390];
+        let configure = |geometry_epoch, rotation, logical: [u32; 2]| OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch,
+                display_id: 1,
+                rotation: Some(rotation),
+                size: SurfaceSize::Logical(logical),
+                scale: 1.0,
+                configured: true,
+                ..Default::default()
+            }),
+        };
+        let pen_device = Arc::new(content_input::InputDevice {
+            id: 17,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity {
+                vendor: Some(1),
+                product: Some(2),
+                name: "Pen".into(),
+                serial: 0,
+                hardware_id: 0,
+                os_key: None,
+            },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let pen_info = Arc::new(crate::capy_app::headless_pen_device_info(&pen_device));
+        let make_batch = |norm: &mut content_input::ContactNormalizer, phase, position, pressure, time_ns| {
+            let sample = content_input::Sample {
+                position,
+                pressure,
+                tilt: [0.0; 2],
+                twist: 0.0,
+                distance: 0.0,
+                time_ns,
+                phase,
+                estimate: None,
+            };
+            let meta = content_input::BatchMeta::new(
+                Arc::clone(&pen_device),
+                17,
+                content_input::ToolKind::Pen,
+                content_input::SampleFlags::PRIMARY,
+                time_ns,
+            );
+            norm.normalize_real(meta, &[sample]).pop().unwrap()
+        };
+        let setup_owner = |with_vector_layer: bool| {
+            let mut owner = super::fixture::OwnerFixture::unconfigured(size_a);
+            owner.worker.publish_backing();
+            owner.send(configure(1, DisplayRotation::R0, size_a));
+            owner.turn();
+            owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+            if with_vector_layer {
+                owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
+            }
+            owner.settle(16);
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            owner
+        };
+
+        let mut control = setup_owner(true);
+        let cam_a = control.session().state().camera.clone();
+        let [doc_w, doc_h] = control.session().engine().document().composition().size.map(|v| v as f32);
+        let to_surface = |cam: &layer_ui::Camera, doc: [f32; 2]| {
+            let p = layer_core::Affine(cam.document_to_surface()).map(layer_core::Point { x: doc[0], y: doc[1] });
+            [p.x, p.y]
+        };
+        let d_down = [doc_w * 0.25, doc_h * 0.25];
+        let d_move_a = [doc_w * 0.35, doc_h * 0.30];
+        let d_move_b = [doc_w * 0.75, doc_h * 0.65];
+        let d_up_b = [doc_w * 0.82, doc_h * 0.78];
+        let s_down = to_surface(&cam_a, d_down);
+        let s_move_a = to_surface(&cam_a, d_move_a);
+
+        let mut norm = content_input::ContactNormalizer::new();
+        let t0 = control.clock.now_ns() + 10_000_000;
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t0), info: Arc::clone(&pen_info) });
+        control.turn();
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t0 + 8_000_000), info: Arc::clone(&pen_info) });
+        control.turn();
+        control.send(configure(2, DisplayRotation::R90, size_b));
+        control.turn();
+        let cam_b = control.session().state().camera.clone();
+        assert_eq!(cam_b.viewport, size_b);
+        let s_move_b_real = to_surface(&cam_b, d_move_b);
+        let s_up_b_real = to_surface(&cam_b, d_up_b);
+        let stale_up = cam_a.input_transform().map(layer_core::Point { x: s_up_b_real[0], y: s_up_b_real[1] });
+        assert!((stale_up.x - d_up_b[0]).hypot(stale_up.y - d_up_b[1]) > 50.0, "precondition: camera A and camera B must disagree at Up B");
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t0 + 16_000_000), info: Arc::clone(&pen_info) });
+        control.turn();
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t0 + 24_000_000), info: Arc::clone(&pen_info) });
+        control.settle(32);
+        let extract_anchors = |owner: &super::fixture::OwnerFixture| -> Vec<[f64; 2]> {
+            let layer = owner.session().engine().document().working.occurrence.expect("vector layer active");
+            let vlayer = owner.session().engine().document().scene().vector_layer(layer).expect("vector layer");
+            assert_eq!(vlayer.path_count(), 1, "expected one committed vector stroke");
+            let sub = &vlayer.paths().next().unwrap().1.geometry.subpaths()[0];
+            sub.anchors().map(|a| a.point()).collect()
+        };
+        let control_pts = extract_anchors(&control);
+        let control_last = *control_pts.last().expect("control stroke end");
+        assert!((control_last[0] as f32 - d_up_b[0]).hypot(control_last[1] as f32 - d_up_b[1]) < 2.0);
+
+        let mut batched = setup_owner(true);
+        let mut norm = content_input::ContactNormalizer::new();
+        let t1 = batched.clock.now_ns() + 10_000_000;
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t1), info: Arc::clone(&pen_info) });
+        batched.turn();
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t1 + 8_000_000), info: Arc::clone(&pen_info) });
+        batched.send(configure(2, DisplayRotation::R90, size_b));
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t1 + 16_000_000), info: Arc::clone(&pen_info) });
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t1 + 24_000_000), info: Arc::clone(&pen_info) });
+        batched.deliver();
+        batched.settle(32);
+        let batched_pts = extract_anchors(&batched);
+        let batched_last = *batched_pts.last().expect("batched stroke end");
+        assert!(
+            (batched_last[0] as f32 - d_up_b[0]).hypot(batched_last[1] as f32 - d_up_b[1]) < 2.0,
+            "Move B and Up B must use camera B after CanvasGeometry B in the same turn: got {batched_last:?}, expected {d_up_b:?}, control {control_last:?}"
+        );
+        assert_eq!(batched_pts.len(), control_pts.len());
+        for (a, b) in batched_pts.iter().zip(&control_pts) {
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1.0, "batched {a:?} diverged from control {b:?}");
+        }
+
+        let mut queued_before = setup_owner(true);
+        let first_vector = queued_before.session().engine().document().working.occurrence.expect("initial vector layer");
+        let mut norm = content_input::ContactNormalizer::new();
+        let t2 = queued_before.clock.now_ns() + 10_000_000;
+        queued_before.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
+        queued_before.send(configure(2, DisplayRotation::R90, size_b));
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_move_b_real, 0.7, t2), info: Arc::clone(&pen_info) });
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_up_b_real, 0.7, t2 + 8_000_000), info: Arc::clone(&pen_info) });
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t2 + 16_000_000), info: Arc::clone(&pen_info) });
+        queued_before.deliver();
+        queued_before.settle(32);
+        let second_vector = queued_before.session().engine().document().working.occurrence.expect("new vector layer active");
+        assert_ne!(second_vector, first_vector, "NewVectorLayer must create a distinct active layer");
+        assert_eq!(queued_before.session().engine().document().scene().vector_layer(first_vector).unwrap().path_count(), 0, "stroke must not land on the old layer");
+        let q_pts = extract_anchors(&queued_before);
+        let q_first = *q_pts.first().expect("stroke on newly created vector layer");
+        let q_last = *q_pts.last().expect("stroke end on newly created vector layer");
+        assert!((q_first[0] as f32 - d_move_b[0]).hypot(q_first[1] as f32 - d_move_b[1]) < 2.0, "queued NewVectorLayer must precede CanvasGeometry B and Down B: {q_first:?}");
+        assert!((q_last[0] as f32 - d_up_b[0]).hypot(q_last[1] as f32 - d_up_b[1]) < 2.0, "Up B must map under camera B: {q_last:?}");
     }
 
     #[test]

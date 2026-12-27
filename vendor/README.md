@@ -593,6 +593,15 @@ image on screen and one it has latched ahead. With three images, two frames in
 flight waited in `vkAcquireNextImageKHR` for the display to release one.
 Surfaces that keep one image are unchanged. The swapchain tests above cover it.
 
+`wgpu-vulkan-buffered-discard.patch` retains an unsubmitted buffered Vulkan
+swapchain acquisition on `discard_texture` (index, semaphore slot and
+suboptimal status, with no semaphore `Arc`s held across teardown) and reissues
+it on the next `acquire` without another driver acquire, slot advance or
+presentation credit. Discarding after submission latches `Outdated` while
+preserving any stronger error; unsubmitted shared-present acquires stay on
+their once-acquired path. The swapchain tests above cover both state
+transitions and a real headless buffered acquire/drop loop.
+
 Android uses shared presentation for retained SDR and HDR ink when the driver
 supports it; other drivers use FIFO ink with a frame latency of one. Camera
 navigation uses FIFO until a new paint contact. Other platform hosts retain

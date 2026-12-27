@@ -455,10 +455,18 @@ pub(crate) struct NativeSwapchain {
     next_present_time: Option<vk::PresentTimeGOOGLE>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetainedAcquire {
+    index: u32,
+    slot: usize,
+    suboptimal: bool,
+}
+
 #[derive(Default)]
 struct PresentState {
     initialized: bool,
     error: Option<crate::SurfaceError>,
+    retained_acquire: Option<RetainedAcquire>,
 }
 
 pub(crate) fn clamp_damage_rects(
@@ -489,6 +497,37 @@ impl PresentState {
         self.error.clone().map_or(Ok(()), Err)
     }
 
+    fn take_retained(&mut self) -> Result<Option<RetainedAcquire>, crate::SurfaceError> {
+        self.check()?;
+        Ok(self.retained_acquire.take())
+    }
+
+    fn latch_outdated(&mut self) {
+        self.retained_acquire = None;
+        if self.error.is_none() {
+            self.error = Some(crate::SurfaceError::Outdated);
+        }
+    }
+
+    fn discard(
+        &mut self,
+        shared: bool,
+        acquired: RetainedAcquire,
+        acquire_unused: bool,
+        present_unused: bool,
+    ) {
+        if shared {
+            if !present_unused || (!self.initialized && !acquire_unused) {
+                self.latch_outdated();
+            }
+        } else if acquire_unused && present_unused {
+            debug_assert!(self.retained_acquire.is_none());
+            self.retained_acquire = Some(acquired);
+        } else {
+            self.latch_outdated();
+        }
+    }
+
     fn complete(
         &mut self,
         result: Result<bool, vk::Result>,
@@ -512,6 +551,7 @@ impl PresentState {
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
                     other => map_host_device_oom_and_lost_err(other).into(),
                 };
+                self.retained_acquire = None;
                 self.error = Some(error.clone());
                 Err(error)
             }
@@ -530,6 +570,7 @@ impl Drop for NativeSwapchain {
 impl Swapchain for NativeSwapchain {
     unsafe fn release_resources(&mut self, device: &crate::vulkan::Device) {
         profiling::scope!("Swapchain::release_resources");
+        self.present_state.retained_acquire = None;
         {
             profiling::scope!("vkDeviceWaitIdle");
             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
@@ -583,7 +624,15 @@ impl Swapchain for NativeSwapchain {
         // Queue::present cannot return a recoverable status to the caller.
         // Shared images bypass vkAcquireNextImageKHR after their first acquire,
         // so surface errors must remain visible here until reconfiguration.
-        self.present_state.check()?;
+        if let Some(retained) = self.present_state.take_retained()? {
+            let acquire_semaphore_arc = self.acquire_semaphores[retained.slot].clone();
+            return Ok(self.finish_acquire(
+                retained.index,
+                retained.suboptimal,
+                retained.slot,
+                acquire_semaphore_arc,
+            ));
+        }
         let mut timeout_ns = match timeout {
             Some(duration) => duration.as_nanos() as u64,
             None => u64::MAX,
@@ -699,64 +748,35 @@ impl Swapchain for NativeSwapchain {
         // we should try to re-acquire using the same semaphores.
         self.advance_acquire_semaphore();
 
-        let present_semaphore_arc = self.get_present_semaphores(if self.shared { slot as u32 } else { index });
-
         // special case for Intel Vulkan returning bizarre values (ugh)
         if self.device.vendor_id == crate::auxil::db::intel::VENDOR && index > 0x100 {
             return Err(crate::SurfaceError::Outdated);
         }
 
-        let identity = self.device.texture_identity_factory.next();
-        let last_presented = self
-            .image_last_presented
-            .get(index as usize)
-            .copied()
-            .unwrap_or(0);
-        let buffer_age = if last_presented == 0 {
-            0
-        } else {
-            self.frame_generation
-                .saturating_sub(last_presented)
-                .saturating_add(1)
-                .min(u32::MAX as u64) as u32
-        };
-        let retained_initialized = self.retain_contents && !self.shared && last_presented != 0;
-
-        let texture = crate::vulkan::SurfaceTexture {
-            index,
-            buffer_age,
-            texture: crate::vulkan::Texture {
-                shared_present: self.shared,
-                shared_initialized: self.present_state.initialized,
-                retained_initialized,
-                raw: self.images[index as usize],
-                drop_guard: None,
-                memory: crate::vulkan::TextureMemory::External,
-                format: self.config.format,
-                copy_size: crate::CopyExtent {
-                    width: self.config.extent.width,
-                    height: self.config.extent.height,
-                    depth: 1,
-                },
-                identity,
-            },
-            metadata: Box::new(NativeSurfaceTextureMetadata {
-                slot,
-                acquire_semaphores: acquire_semaphore_arc,
-                present_semaphores: present_semaphore_arc,
-            }),
-        };
-        Ok(crate::AcquiredSurfaceTexture {
-            texture,
-            suboptimal,
-        })
+        Ok(self.finish_acquire(index, suboptimal, slot, acquire_semaphore_arc))
     }
 
     unsafe fn discard_texture(
         &mut self,
-        _texture: crate::vulkan::SurfaceTexture,
+        texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
-        // TODO: Current implementation no-ops
+        let metadata = texture
+            .metadata
+            .as_any()
+            .downcast_ref::<NativeSurfaceTextureMetadata>()
+            .unwrap();
+        let acquire_unused = metadata.acquire_semaphores.lock().should_wait_for_acquire;
+        let present_unused = metadata.present_semaphores.lock().present_index == 0;
+        self.present_state.discard(
+            self.shared,
+            RetainedAcquire {
+                index: texture.index,
+                slot: metadata.slot,
+                suboptimal: metadata.suboptimal,
+            },
+            acquire_unused,
+            present_unused,
+        );
         Ok(())
     }
 
@@ -917,6 +937,60 @@ impl NativeSwapchain {
     /// Get the set of present semaphores that should be used with the given image index.
     fn get_present_semaphores(&self, index: u32) -> Arc<Mutex<SwapchainPresentSemaphores>> {
         self.present_semaphores[index as usize].clone()
+    }
+
+    fn finish_acquire(
+        &self,
+        index: u32,
+        suboptimal: bool,
+        slot: usize,
+        acquire_semaphore_arc: Arc<Mutex<SwapchainAcquireSemaphore>>,
+    ) -> crate::AcquiredSurfaceTexture<crate::api::Vulkan> {
+        let present_semaphore_arc = self.get_present_semaphores(if self.shared { slot as u32 } else { index });
+        let identity = self.device.texture_identity_factory.next();
+        let last_presented = self
+            .image_last_presented
+            .get(index as usize)
+            .copied()
+            .unwrap_or(0);
+        let buffer_age = if last_presented == 0 {
+            0
+        } else {
+            self.frame_generation
+                .saturating_sub(last_presented)
+                .saturating_add(1)
+                .min(u32::MAX as u64) as u32
+        };
+        let retained_initialized = self.retain_contents && !self.shared && last_presented != 0;
+        let texture = crate::vulkan::SurfaceTexture {
+            index,
+            buffer_age,
+            texture: crate::vulkan::Texture {
+                shared_present: self.shared,
+                shared_initialized: self.present_state.initialized,
+                retained_initialized,
+                raw: self.images[index as usize],
+                drop_guard: None,
+                memory: crate::vulkan::TextureMemory::External,
+                format: self.config.format,
+                copy_size: crate::CopyExtent {
+                    width: self.config.extent.width,
+                    height: self.config.extent.height,
+                    depth: 1,
+                },
+                identity,
+            },
+            metadata: Box::new(NativeSurfaceTextureMetadata {
+                slot,
+                suboptimal,
+                acquire_semaphores: acquire_semaphore_arc,
+                present_semaphores: present_semaphore_arc,
+            }),
+        };
+        crate::AcquiredSurfaceTexture {
+            texture,
+            suboptimal,
+        }
     }
 }
 
@@ -1128,6 +1202,7 @@ impl SwapchainPresentSemaphores {
 #[derive(Debug)]
 struct NativeSurfaceTextureMetadata {
     slot: usize,
+    suboptimal: bool,
     acquire_semaphores: Arc<Mutex<SwapchainAcquireSemaphore>>,
     present_semaphores: Arc<Mutex<SwapchainPresentSemaphores>>,
 }
