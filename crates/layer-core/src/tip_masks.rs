@@ -264,6 +264,8 @@ image_tips! {
     TORN_PIGMENT_TIP_ASSET = "torn-pigment";
     INK_CRUMBS_TIP_ASSET = "ink-crumbs";
     DUSTY_CORE_TIP_ASSET = "dusty-core";
+    FLYING_INK_TIP_ASSET = "flying-ink";
+    SPLIT_SUMI_TIP_ASSET = "split-sumi";
 }
 
 macro_rules! stroke_textures {
