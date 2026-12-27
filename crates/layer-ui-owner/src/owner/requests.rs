@@ -3371,6 +3371,33 @@ mod tests {
     }
 
     #[test]
+    fn a_playing_filter_rests_behind_the_save_dialog_and_plays_on_after_it() {
+        use layer_render::FrameDemand;
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        picker_empties_file(&chooser, true);
+        let play_ready = |owner: &mut Fixture| {
+            owner.worker.show_drawing();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            for _ in 0..8 { owner.turn(); }
+        };
+        play_ready(&mut owner);
+        owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "vhs".into() } });
+        play_ready(&mut owner);
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate);
+        save_as_while_held(&mut owner);
+        play_ready(&mut owner);
+        assert!(progress(&owner).is_some());
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Wait, "nothing moves behind the dialog");
+        let rested = owner.session().engine().animation_time();
+        owner.hold_lane(FILE_REQUESTS, false);
+        turn_until(&mut owner, "the save settles", |owner| !owner.state().document_file.busy);
+        for _ in 0..8 { owner.turn(); }
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate);
+        assert!(owner.session().engine().animation_time() > rested, "the filter plays on");
+    }
+
+    #[test]
     fn a_save_as_cancelled_while_it_builds_opens_no_picker_and_leaves_the_file() {
         let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
         let (mut owner, chooser) = opened(&file);

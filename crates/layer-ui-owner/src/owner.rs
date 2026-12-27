@@ -2741,7 +2741,6 @@ impl OwnerRuntime {
 
     fn lifecycle(&mut self, state: Lifecycle) {
         self.session.renderer_mut().set_hidden(!state.presents());
-        self.session.set_window_hidden(!state.presents());
         self.needs_present |= state.presents();
         if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {
             self.on_gallery_watched();
@@ -4994,6 +4993,7 @@ impl ModelApp for OwnerLoopState {
 
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand {
         self.rt.receive_canvas_replies();
+        self.rt.session.pause_effects(self.rt.backgrounded || self.rt.snapshot.progress.is_some());
         if self.rt.pan_momentum.poll_release(now_ns) { self.rt.navigation_input_ns = now_ns; }
         let expedite = self.urgency.down && !self.down_expedited;
         if self.rt.waiting_for_worker && self.rt.worker_admits(now_ns, expedite) {
