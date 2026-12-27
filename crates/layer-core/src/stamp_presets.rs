@@ -320,6 +320,25 @@ fn at_random(target: BrushTarget, low: f64, high: f64) -> BrushMapping {
     BrushMapping { sensor: BrushSensor::Random, ..between(target, low, high) }
 }
 
+fn loose_grains(count: u8, continuous_rate_hz: f32, [jitter_along, jitter_across]: [f32; 2], more: &[BrushMapping]) -> BrushSnapshot {
+    let rules = [
+        pressure(BrushTarget::Diameter, 0.5, 1., 0.7),
+        pressure(BrushTarget::Count, 0.27, 1., 1.05),
+        flow(0.45, 1., 1.),
+        tilt(BrushTarget::Aspect, 1., 1.45),
+        speed(BrushTarget::Flow, 1., 0.58, [110., 600.]),
+    ];
+    BrushSnapshot {
+        hardness: 0.95,
+        shape: BrushShape { count, count_jitter: 0.45, rotation_jitter: 1., size_jitter: 0.6, ..Default::default() },
+        path: BrushPath {
+            continuous_rate_hz, jitter_across, jitter_along, particle_bias: 0.35, scatter_radial: true, spacing_jitter: 0.6, ..Default::default()
+        },
+        mappings: rules.iter().chain(more).cloned().collect(),
+        ..Default::default()
+    }
+}
+
 fn dust_bed(tips: &[&str], spacing: f32, [jitter_along, jitter_across]: [f32; 2], [size, flow, aspect]: [[f64; 2]; 3]) -> BrushSnapshot {
     BrushSnapshot {
         tip: images(tips),
@@ -1539,37 +1558,23 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.62, 1., 0.7), flow(0.85, 1., 1.), tilt(BrushTarget::Aspect, 1., 0.78)]),
             ..Default::default()
         }),
-        P::CharcoalDust => in_own_frame(|| BrushSnapshot {
-            tip: images(&[
-                C5_NATURAL_GRAIN_01_TIP_ASSET, C5_NATURAL_GRAIN_02_TIP_ASSET, C5_NATURAL_GRAIN_03_TIP_ASSET,
-                C5_NATURAL_GRAIN_04_TIP_ASSET, C5_NATURAL_GRAIN_05_TIP_ASSET,
-            ]),
-            diameter: 8.5,
-            hardness: 0.95,
-            flow: 0.97,
-            spacing: 2.,
-            grain: surface("ingres", GrainBlendMode::Multiply, 0.18, 0., 0., 1.),
-            shape: BrushShape { count: 6, count_jitter: 0.45, rotation_jitter: 1., size_jitter: 0.6, ..Default::default() },
-            path: BrushPath {
-                continuous_rate_hz: 12.,
-                jitter_across: 4.5,
-                jitter_along: 3.51,
-                particle_bias: 0.35,
-                scatter_radial: true,
-                spacing_jitter: 0.6,
-                ..Default::default()
-            },
-            mappings: Arc::from([
-                pressure(BrushTarget::Diameter, 0.5, 1., 0.7),
-                pressure(BrushTarget::Count, 0.27, 1., 1.05),
-                flow(0.45, 1., 1.),
-                tilt(BrushTarget::Aspect, 1., 1.45),
-                speed(BrushTarget::Flow, 1., 0.58, [110., 600.]),
-            ]),
-            ..Default::default()
+        P::CharcoalDust => in_own_frame(|| {
+            let grains = BrushSnapshot {
+                tip: images(&[
+                    C5_NATURAL_GRAIN_01_TIP_ASSET, C5_NATURAL_GRAIN_02_TIP_ASSET, C5_NATURAL_GRAIN_03_TIP_ASSET,
+                    C5_NATURAL_GRAIN_04_TIP_ASSET, C5_NATURAL_GRAIN_05_TIP_ASSET,
+                ]),
+                diameter: 8.5,
+                flow: 0.97,
+                spacing: 2.,
+                grain: surface("ingres", GrainBlendMode::Multiply, 0.18, 0., 0., 1.),
+                ..loose_grains(10, 12., [3.51, 4.5], &[at_random(BrushTarget::Diameter, 0.3, 0.95)])
+            };
+            let powder = [TOOTHBRUSH_MIST_01_TIP_ASSET, TOOTHBRUSH_MIST_03_TIP_ASSET, TOOTHBRUSH_MIST_05_TIP_ASSET, TOOTHBRUSH_MIST_DROPS_01_TIP_ASSET];
+            let crumbs = dust_bed(&powder, 0.2, [0.3, 0.35], [[0.5, 1.1], [0.35, 1.], [0.65, 1.]]);
+            paired(grains, SecondBrushJoin::Normal, 1., 7., crumbs)
         }),
         P::PastelStipple => in_own_frame(|| {
-            let grains = stamp_brush(P::CharcoalDust);
             let chips = BrushSnapshot {
                 tip: images(&[
                     PA5_NATURAL_GRAIN_01_TIP_ASSET, PA5_NATURAL_GRAIN_02_TIP_ASSET, PA5_NATURAL_GRAIN_03_TIP_ASSET,
@@ -1580,9 +1585,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 flow: 0.98,
                 spacing: 1.8,
                 grain: surface("pastel_paper", GrainBlendMode::Multiply, 0.1, 0., 0., 1.),
-                shape: BrushShape { count: 5, ..grains.shape },
-                path: BrushPath { continuous_rate_hz: 9., jitter_across: 2.2, jitter_along: 1.72, ..grains.path },
-                ..grains
+                ..loose_grains(5, 9., [1.72, 2.2], &[])
             };
             let dust = dust_bed(&[SPATTER_01_TIP_ASSET, SEA_SPONGE_NATURAL_01_TIP_ASSET], 0.9, [0.4, 0.5], [[0.35, 1.1], [0.3, 0.9], [0.6, 1.]]);
             paired(chips, SecondBrushJoin::Normal, 1., 3.6, dust)

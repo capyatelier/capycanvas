@@ -230,6 +230,10 @@ measured on low and mid tiers:
   66.4 → 73.3, Thick Oil Paint 51.5 → 52.3, Brightling 49.3 → 51.5 and Granulating
   Wash 51.8 → 54.8; the last three stay shared misses. 1024 px Sea Sponge 48.1 → 53.8,
   Toothbrush Spray 38.1 → 39.7 and Dragged Charcoal 23.8 → 28.3 miss as before.
+- Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
+  `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
+  each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at
+  256 px, so it misses the target at large sizes. The owner accepted that.
 - Sharper squashed tips (2026-12-27, before → after on `9ca2d30bdc`; SM-T878U,
   photo at Fit, updates/s): Chisel Marker 512 px 74.4 → 75.6, 768 px 39.2 → 40.7,
   1024 px 25.5 → 25.8; Paint Marker Chisel 1024 px 92.4 → 93.3; Slaidburn 512 px
