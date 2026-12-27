@@ -4995,6 +4995,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.brush_pad.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.poll_brush_swatches();
+        if let Some(change) = self.rt.session.queued_request_change() { self.rt.publish_snapshot(change, SnapshotSource::Change); }
         self.rt.poll_layer_thumbnails();
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);

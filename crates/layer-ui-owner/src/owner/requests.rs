@@ -3257,6 +3257,16 @@ mod tests {
         }
         assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan).is_err(), "the cleanup ran");
         assert!(layer_host::papers::read_tip_png(&roots.papers(), &imported).is_ok(), "the imported tip survives the cleanup queued before it");
+
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        settle(&mut owner, "no canvas frame is due", |owner| owner.frame_demand() == ctk_runtime::model::Demand::Wait);
+        owner.hold_lane(FILE_REQUESTS, true);
+        owner.send(OwnerMsg::RequestBrushSwatches(vec![(layer_ui::OWN_BRUSH_FIRST, None)]));
+        owner.turn();
+        assert_eq!(owner.pending_requests(), 1, "the library picture asks for its tip");
+        assert!(owner.host_requests_busy(), "the tip is being read before the owner sleeps");
+        owner.hold_lane(FILE_REQUESTS, false);
+        settle(&mut owner, "the tip is read", |_| true);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

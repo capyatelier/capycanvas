@@ -9158,6 +9158,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.phone_layout().is_some() { dirty } else { 0 }
     }
+    pub fn queued_request_change(&mut self) -> Option<UiChange> {
+        self.host_requests_changed.then(|| self.changed(0, false))
+    }
     fn changed(&mut self, regions: u32, canvas_wake: bool) -> UiChange {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)
     }
