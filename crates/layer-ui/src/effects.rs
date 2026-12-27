@@ -1764,7 +1764,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         mask: Option<crate::paper_library::TextureMask>,
     ) -> Result<UiChange, String> {
         let image = self.cache_paper(id, image, mask).ok_or("Invalid paper")?;
-        self.papers.requested_textures.remove(id);
         let selected_uses = self.selected_brush_uses_texture(id);
         if let Some(pending) = self.papers.pending.as_mut().filter(|pending| pending.id == id) {
             pending.image = Some(image);
@@ -1800,7 +1799,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         self.papers.set_entries(entries);
         let image = self.cache_paper(id, image, mask).ok_or("Invalid paper")?;
-        self.papers.requested_textures.remove(id);
         self.brush_stamps.invalidate();
         match layer {
             Some(layer) => {

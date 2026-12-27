@@ -1166,24 +1166,24 @@ fn poll_brush_swatches_for<R: CanvasRenderer>(
         return;
     }
     let requests = std::mem::take(pending);
-    let mut still_pending = Vec::new();
+    let (mut still_pending, mut drawing) = (Vec::new(), false);
     for (id, known) in requests {
         if id < layer_ui::OWN_BRUSH_FIRST {
             uploads.queue_bundled_swatch(id, known);
             continue;
         }
-        if uploads.swatch_pending(id) {
+        if drawing || uploads.swatch_pending(id) {
             still_pending.push((id, known));
             continue;
         }
         match session.brush_swatch(id, known) {
-            Ok(Some(stamp)) if stamp.pending => {
+            Ok(stamp) if stamp.as_ref().is_none_or(|stamp| stamp.pending) => {
                 still_pending.push((id, known));
+                drawing = true;
             }
             Ok(Some(stamp)) if !stamp.alpha.is_empty() && stamp.width > 0 && stamp.height > 0 => {
                 uploads.queue_swatch(id, stamp);
             }
-            Ok(None) => still_pending.push((id, known)),
             _ => {}
         }
     }

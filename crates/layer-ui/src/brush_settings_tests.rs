@@ -2386,8 +2386,9 @@ fn tip_import_succeeds_after_brush_type_changes_to_stamp() {
     assert!(s.engine.configured_brush().tip.assets().iter().any(|a| a.0.as_ref() == asset));
 }
 
-#[test]
-fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
+struct OwnPictures { tip: String, tip_pixels: std::sync::Arc<[u8]>, texture: String, source: layer_core::color::source::SourceImage, mask: Option<crate::paper_library::TextureMask> }
+
+fn restored_brush_with_own_pictures<R: CanvasRenderer>(renderer: R) -> (UiSession<R>, OwnPictures) {
     use crate::paper_library::{PaperEntry, PaperRequest};
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
@@ -2399,7 +2400,7 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
     let tip_req = s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id))
         .unwrap();
-    let tip_pixels = vec![210u8; 32 * 32];
+    let tip_pixels: std::sync::Arc<[u8]> = vec![210u8; 32 * 32].into();
     let tip_id = layer_core::tip_masks::tip_identity(32, 32, &tip_pixels);
     let tip_entry = PaperEntry {
         id: tip_id.clone(),
@@ -2407,7 +2408,7 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
         bytes: 512,
         preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &tip_pixels).into(),
     };
-    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone().into()).unwrap();
+    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone()).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }).unwrap();
@@ -2426,11 +2427,54 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
     s.paper_imported(Some(tex_req), None, vec![tex_entry.clone()], &tex_id, tex_source.clone(), tex_mask.clone()).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tex_req, error: None }).unwrap();
 
-    let mut cold = session(Platform::Gtk);
+    let mut cold = session_with(renderer, Platform::Gtk);
     cold.set_tip_library(vec![tip_entry]).unwrap();
     cold.set_paper_library(vec![tex_entry]).unwrap();
     cold.restore_editing(s.editing_state()).unwrap();
-    cold.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    (cold, OwnPictures { tip: tip_id, tip_pixels, texture: tex_id, source: tex_source, mask: tex_mask })
+}
+
+#[test]
+fn a_library_picture_is_drawn_once_the_brushs_own_tip_and_texture_are_read() {
+    use crate::paper_library::PaperRequest;
+    let brush = DefaultBrushPreset::Paintbrush as u32;
+    let loads = |s: &UiSession<StampRecorder>| s.state.requests.iter().filter_map(|request| match &request.kind {
+        HostRequestKind::Paper { request: PaperRequest::LoadTip { id } | PaperRequest::Load { id } } => Some((request.id, id.clone())),
+        _ => None,
+    }).collect::<Vec<_>>();
+    for readable in [true, false] {
+        let (mut s, own) = restored_brush_with_own_pictures(StampRecorder::default());
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        let error = || (!readable).then(|| "unreadable".to_string());
+        assert!(s.brush_swatch(brush, None).unwrap().is_none() && s.brush_swatch(brush, None).unwrap().is_none());
+        let [(tip_load, tip), (texture_load, texture)] = <[_; 2]>::try_from(loads(&s)).expect("each picture is read once");
+        assert_eq!((tip, texture), (own.tip.clone(), own.texture.clone()));
+
+        if readable { s.tip_loaded(&own.tip, 32, 32, own.tip_pixels).unwrap(); }
+        s.dispatch(UiAction::CompleteRequest { id: tip_load, error: error() }).unwrap();
+        assert!(s.brush_swatch(brush, None).unwrap().is_none());
+        assert!(s.renderer_mut().requests.is_empty(), "the texture is still being read");
+        let side = 4096;
+        for other in 0..=(crate::paper_library::RESIDENT_MASK_BYTES / (side * side)) as u8 {
+            let pixels = vec![other + 1; side * side];
+            let id = layer_core::tip_masks::tip_identity(side as u32, side as u32, &pixels);
+            s.tip_loaded(&id, side as u32, side as u32, pixels.into()).unwrap();
+        }
+
+        if readable { s.paper_loaded(&own.texture, own.source, own.mask).unwrap(); }
+        s.dispatch(UiAction::CompleteRequest { id: texture_load, error: error() }).unwrap();
+        s.brush_swatch(brush, None).unwrap();
+        let [(_, drawn)] = &s.renderer_mut().requests[..] else { panic!("the picture is drawn once") };
+        let assets = format!("{:?}", drawn.style);
+        assert_eq!([&own.tip, &own.texture].map(|id| assets.contains(id.as_str())), [readable; 2]);
+        assert!(loads(&s).is_empty(), "a picture that can't be read is not asked for again");
+    }
+}
+
+#[test]
+fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
+    let (mut cold, own) = restored_brush_with_own_pictures(Recorder::default());
+    cold.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     cold.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Select } }).unwrap();
     assert_eq!(cold.layer_interaction.tool, LayerCanvasTool::Select);
 
@@ -2453,8 +2497,8 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
     cold.pen(pen(2, PenPhase::Move, 460., 300.));
     cold.pen(pen(3, PenPhase::Move, 460., 460.));
 
-    cold.tip_loaded(&tip_id, 32, 32, tip_pixels.into()).unwrap();
-    cold.paper_loaded(&tex_id, tex_source, tex_mask).unwrap();
+    cold.tip_loaded(&own.tip, 32, 32, own.tip_pixels).unwrap();
+    cold.paper_loaded(&own.texture, own.source, own.mask).unwrap();
     assert_eq!(cold.layer_interaction.tool, LayerCanvasTool::Select);
     assert_eq!(cold.state.layer_tools.tool, LayerCanvasTool::Select);
 

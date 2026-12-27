@@ -377,9 +377,9 @@ pub(crate) struct PaperLibrary {
     mask_lru: VecDeque<(BrushAssetKind, String)>,
     resident_mask_bytes: usize,
     pub uploaded_tips: BTreeSet<String>,
-    pub requested_tips: BTreeSet<String>,
     pub uploaded_textures: BTreeSet<String>,
-    pub requested_textures: BTreeSet<String>,
+    pub requested_masks: BTreeSet<(BrushAssetKind, String)>,
+    pub swatch_brush: Option<u32>,
     pub active_missing_tips: BTreeSet<String>,
     pub active_missing_second_tips: BTreeSet<String>,
     pub active_missing_textures: BTreeSet<String>,
@@ -448,9 +448,8 @@ impl PaperLibrary {
         self.mask_lru.clone_from(&previous.mask_lru);
         self.resident_mask_bytes = previous.resident_mask_bytes;
         self.uploaded_tips.clear();
-        self.requested_tips.clear();
         self.uploaded_textures.clear();
-        self.requested_textures.clear();
+        self.requested_masks.clear();
         self.clear_active_assets();
         self.held_asset_wait = None;
         self.stroke_pinned_tips.clear();
@@ -557,15 +556,12 @@ impl PaperLibrary {
     }
     fn keep_mask(&mut self, kind: BrushAssetKind, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
         if !valid_paper_id(id) || width == 0 || height == 0 || pixels.len() != (width as usize).saturating_mul(height as usize) { return None; }
-        let (map, req) = match kind {
-            BrushAssetKind::Tip => (&mut self.tips, &mut self.requested_tips),
-            BrushAssetKind::Texture => (&mut self.textures, &mut self.requested_textures),
-        };
+        let map = match kind { BrushAssetKind::Tip => &mut self.tips, BrushAssetKind::Texture => &mut self.textures };
         if let Some((_, _, old)) = map.insert(id.to_string(), (width, height, pixels.clone())) {
             self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.len());
         }
         self.resident_mask_bytes = self.resident_mask_bytes.saturating_add(pixels.len());
-        req.remove(id);
+        self.requested_masks.remove(&(kind, id.to_string()));
         self.touch_mask(kind, id);
         Some((width, height, pixels))
     }
