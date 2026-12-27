@@ -792,7 +792,8 @@ pub(crate) fn submit_settled_with(
     r: &mut WgpuRasterizer, frame: FramePacket<'_>,
     mut before: impl FnMut(&mut WgpuRasterizer), mut observe: impl FnMut(&mut WgpuRasterizer),
 ) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let idle_limit = std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + 4 * idle_limit;
     let idle = FramePacket { dabs: &[], dab_batches: &[], restore_rasters: &[],
         reset_layers: false, composite_all: false, ..frame };
     let installed = r.preparation_wake.clone();
@@ -819,7 +820,7 @@ pub(crate) fn submit_settled_with(
         if first { std::thread::sleep(std::time::Duration::from_millis(1)); continue; }
         if r.next_frame() == layer_render::FrameDemand::Work { continue; }
         if r.settled() { break; }
-        assert!(woken.recv_timeout(remaining).is_ok(), "an idle renderer waits on inputs whose completion never woke it: {:?}", r.outstanding_terms());
+        assert!(woken.recv_timeout(remaining.min(idle_limit)).is_ok(), "an idle renderer waits on inputs whose completion never woke it: {:?}", r.outstanding_terms());
     }
     match installed { Some(wake) => r.set_preparation_wake(wake), None => r.preparation_wake = None }
 }

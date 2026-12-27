@@ -1777,6 +1777,37 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
 }
 
 #[test]
+fn a_stroke_over_more_native_output_than_one_publication_commits_in_bounded_windows() {
+    let extent = [8192, 8448];
+    let mut doc = paint_document(extent, "Wide stroke");
+    set_color(&mut doc, DocumentColor { depth: SampleDepth::F32, ..Default::default() });
+    let id = target(&doc);
+    let mut dab = crate::layer_tests::dab([0.2, 0.4, 0.6, 1.]);
+    dab.center = layer_core::Point { x: 4096., y: 4224. };
+    dab.radii = [8192.; 2];
+    let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
+    let batch = crate::test_support::dab_batch(id, style, layer_core::Rect::from_extent(extent));
+    let window = |r: &WgpuRasterizer| r.settling.as_ref().and_then(|pending| pending.capture.as_ref()?.frame.capture.as_ref())
+        .map_or(0, |capture| capture.outputs.iter().map(|output| tile_output_bytes(&output.tile)).sum::<u64>());
+    let memory = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(32 << 30), ..Default::default() });
+    let device = layer_core::DeviceMemoryFacts { budget_bytes: Some(32 << 30), ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, device, memory).unwrap();
+    crate::test_support::submit_ready(&mut r, FramePacket { view: view([256; 2]), reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+    let mut stroke = doc.clone();
+    paint_mut(&mut stroke).raster = RasterRevision::pending();
+    let revision = paint(&stroke).raster.clone();
+    let mut widest = 0;
+    crate::test_support::submit_settled_with(&mut r, FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: view([256; 2]),
+        ..crate::test_support::packet(stroke.scene(), extent) }, |r| widest = widest.max(window(r)), |_| {});
+    let data = revision.try_data().expect("the stroke's revision is published").unwrap();
+    let tiles = data.tiles.iter().filter(|(key, _)| key.plane == RasterPlane::Color).collect::<Vec<_>>();
+    assert_eq!(tiles.len(), 32 * 33);
+    assert!(tiles.iter().map(|(_, tile)| tile_output_bytes(tile)).sum::<u64>() > layer_core::raster::MAX_PUBLICATION_BYTES);
+    for (key, tile) in tiles { tile.wait_backing().unwrap_or_else(|error| panic!("{key:?}: {error}")); }
+    assert!((1..=layer_core::raster::MAX_PUBLICATION_BYTES).contains(&widest), "one capture window held {widest} bytes of native output");
+}
+
+#[test]
 fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names() {
     use layer_core::raster::ContentName;
     for in_place in [false,true] {

@@ -453,12 +453,11 @@ impl WgpuRasterizer {
             if runtime.worker.as_ref().is_some_and(|worker|!worker.ready()) {return Err(GpuRasterError::NotReady);}
         }
         let (capacity,bytes,largest)=self.native_commit_keys(scene,outputs,private_publication)?;
-        if bytes>layer_core::raster::MAX_PUBLICATION_BYTES {return Err(GpuRasterError::SourceWorkingSetExceeded);}
         let readback=if capacity==0 {0}else {capture_readback(bytes,largest,u64::MAX)};
         let status=if capacity==0 {0}else {crate::native_tiles::comparison::CanonicalComparisons::bytes(capacity)?};
-        let total=bytes.checked_add(readback).and_then(|n|n.checked_add(status)).ok_or(GpuRasterError::SizeOverflow)?;
+        let window=bytes.min(layer_core::raster::MAX_PUBLICATION_BYTES).checked_add(readback).and_then(|n|n.checked_add(status)).ok_or(GpuRasterError::SizeOverflow)?;
         let allowance=self.restore_allowance();
-        let admitted=self.admit_capture_window(Self::capture_minimum(capacity,largest)?,total,self.projected_restore_bytes(),allowance);
+        let admitted=self.admit_capture_window(Self::capture_minimum(capacity,largest)?,window,self.projected_restore_bytes(),allowance);
         self.note_restore_admission(&admitted);
         let mut allocation=admitted.map_err(crate::frame_demand::Waiting::error)?;
         let comparisons=if capacity==0 {None}else {Some(crate::native_tiles::comparison::CanonicalComparisons::reserved(self,capacity,&mut allocation)?)};
@@ -575,13 +574,13 @@ impl WgpuRasterizer {
             .iter()
             .map(|(_, tile)| tile.descriptor().byte_len([PAGE_SIZE; 2]).unwrap() as u64)
             .sum();
-        if output_bytes > layer_core::raster::MAX_PUBLICATION_BYTES {
+        let live=!frame.publications.is_empty();
+        if !live && output_bytes > layer_core::raster::MAX_PUBLICATION_BYTES {
             return Err(GpuRasterError::Effect(
                 "Raster frame exceeds the 1 GiB native output budget".into(),
             ));
         }
         validate_working_inputs(&inputs)?;
-        let live=!frame.publications.is_empty();
         let (mut allocation,comparisons,readback)=if live {
             let admission=held_admission.or_else(|| self.restore_preflight.as_mut().and_then(|restore|restore.native.take()));
             let Some(admission)=admission else {frame.publications.clear();return Err(GpuRasterError::Invariant("prepared native capture job state is inconsistent"));};

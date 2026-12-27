@@ -22,8 +22,8 @@ pub(crate) const MAX_COMPRESSED_TILE_BYTES: usize =
 mod compression;
 pub mod chunk;
 pub const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
-/// Immutable native output one frame may publish: a full 60 MP 16-bit edit
-/// with its linked mask.
+/// Immutable native output one capture window may hold: a full 60 MP 16-bit
+/// edit with its linked mask. Larger edits publish through several windows.
 pub const MAX_PUBLICATION_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Raster pages of a target `extent` pixels large that `bounds` touches.
