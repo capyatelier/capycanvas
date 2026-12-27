@@ -3581,7 +3581,8 @@ impl WgpuRasterizer {
         self.moving_decode.as_ref().is_none_or(|(_,queue)|!queue.ready()) && (parked || self.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()))
     }
     pub(crate) fn drain_image_decode(&mut self, encoder: &mut submission::CommandEncoder) -> Result<Option<object_image_mips::PreparedMipTile>, GpuRasterError> {
-        if self.source_tiles.borrow().uploads_full(residency::Class::Visible) { return Ok(None); }
+        let full=self.source_tiles.borrow().upload_blocked(residency::Class::Visible,scene::sources::NORMALIZED_PAGE_BYTES);
+        if let Some(blocked)=full {self.wake_on_room(&blocked);return Ok(None);}
         let receipt=self.source_receipt.as_ref().and_then(std::sync::Weak::upgrade);
         let space=self.device.working_space();
         self.source_results.retain(|(context,..)|*context==space);
@@ -3947,14 +3948,16 @@ impl WgpuRasterizer {
     fn upload_window_open(&self,class:residency::Class)->bool {
         #[cfg(not(target_arch="wasm32"))]
         if let Some(blocked)=self.source_tiles.borrow().upload_blocked(class,scene::sources::NORMALIZED_PAGE_BYTES) {
-            if let Some(wake)=&self.preparation_wake {self.device.on_release(&blocked,wake);}
-            return false;
+            self.wake_on_room(&blocked);return false;
         }
         true
     }
+    fn wake_on_room(&self,blocked:&residency::Blocked) {
+        if let Some(wake)=&self.preparation_wake && self.device.on_release(blocked,wake) && blocked.room()==Some(residency::Room::Free) {wake();}
+    }
     fn reserve_upload(&self,class:residency::Class,bytes:u64)->Option<residency::Reservation> {
         let admitted=self.source_tiles.borrow().admit_upload(class,bytes);
-        admitted.inspect_err(|blocked|if let Some(wake)=&self.preparation_wake {self.device.on_release(blocked,wake);}).ok()
+        admitted.inspect_err(|blocked|self.wake_on_room(blocked)).ok()
     }
     fn charge_upload(&mut self,encoder:&submission::CommandEncoder,reservation:residency::Reservation,bytes:u64)->Result<(),GpuRasterError> {
         let in_flight=self.source_tiles.borrow().charge_upload(encoder,reservation,bytes)?;

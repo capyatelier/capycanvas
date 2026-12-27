@@ -149,10 +149,8 @@ fn photo_thumbnail_batches_survive_interleaved_layers_edits_and_discarded_comman
     assert_eq!(after, thumbnail(&mut r, ThumbnailTarget::Source(targets[0])), "discarded work cannot contaminate the completed image");
 }
 
-#[test]
-fn a_photo_thumbnail_keeps_only_its_last_batch_of_original_tiles_decoded() {
+fn shown_photo(extent: [u32; 2]) -> (WgpuRasterizer, SourceTarget) {
     use layer_core::raster::{RasterData, RasterRevision};
-    let extent = [2048, 1024];
     let color = layer_core::color::DocumentColor { space: RgbSpace::ProPhoto, depth: SampleDepth::U16 };
     let mut artwork = Artwork::new(extent).unwrap();
     artwork.compositions.get_mut(artwork.root).unwrap().color = color;
@@ -164,6 +162,33 @@ fn a_photo_thumbnail_keeps_only_its_last_batch_of_original_tiles_decoded() {
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { view: crate::test_support::view([64, 32]), ..crate::test_support::packet(document.scene(), extent) });
     pollster::block_on(crate::thumbnails::prepare_pipelines(&mut r));
+    (r, target)
+}
+
+#[test]
+fn a_photo_thumbnail_waiting_for_upload_room_is_woken_when_the_room_frees() {
+    let (mut r, target) = shown_photo([2048, 1024]);
+    let target = ThumbnailTarget::Source(target);
+    crate::test_support::complete(&r);
+    let (signal, woken) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+    let room = r.source_tiles.borrow().upload_limit();
+    let uploads = r.source_tiles.borrow().admit_upload(crate::residency::Class::Authored, room).unwrap();
+    while !r.has_ready_decodes() {
+        assert_eq!(r.prepare_thumbnail_batch(target).unwrap(), crate::ThumbnailBatch::Waiting, "no tile fits the upload room");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::test_support::complete(&r);
+    while woken.try_recv().is_ok() {}
+    assert_eq!(r.prepare_thumbnail_batch(target).unwrap(), crate::ThumbnailBatch::Waiting, "a decoded tile still waits for upload room");
+    drop(uploads);
+    woken.recv_timeout(std::time::Duration::from_secs(10)).expect("freed upload room wakes the waiting thumbnail");
+    assert_eq!(r.prepare_thumbnail_batch(target).unwrap(), crate::ThumbnailBatch::Progressed, "the woken thumbnail uploads its tile");
+}
+
+#[test]
+fn a_photo_thumbnail_keeps_only_its_last_batch_of_original_tiles_decoded() {
+    let (mut r, target) = shown_photo([2048, 1024]);
     let shown = r.source_tiles.borrow().gpu_bytes();
     let (batch, page) = (4, crate::scene::sources::NORMALIZED_PAGE_BYTES);
     let (mut most, mut batches) = (shown, 0);
