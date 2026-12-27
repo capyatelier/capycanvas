@@ -117,7 +117,7 @@ fn an_opened_file_is_the_active_drawing_before_the_next_request_runs() {
 }
 
 #[test]
-fn an_imported_brush_with_its_own_tip_paints() {
+fn a_brush_file_dropped_on_the_canvas_paints_with_its_own_tip() {
     let folder = std::env::temp_dir().join(format!("capy-film-brushes-{}", std::process::id()));
     let pack = concat!(env!("CARGO_MANIFEST_DIR"), "/../layer-host/tests/compat/1.2.0-beta/version-2.capybrushes");
     let mut film = Film::launch_with(&["--storage", folder.join("storage").to_str().unwrap()]);
@@ -127,8 +127,8 @@ fn an_imported_brush_with_its_own_tip_paints() {
         assert!(asked.elapsed().as_secs() < 30, "the imported brush never painted: {}", film.ask(json!({"do": "tree"})));
         film.ask(json!({"do": "play", "cues": [], "until_s": 0.1, "fps": 30}));
     };
-    assert_eq!(film.ask(json!({"do": "choose", "files": [pack]})), json!({"ok": true}));
-    assert_eq!(film.ask(json!({"do": "act", "action": {"type": "invoke", "command": "import_brushes"}})), json!({"ok": true}));
+    let carried = [(0.0, "down"), (0.1, "move"), (0.2, "up")].map(|(time, phase)| json!({"at": time, "files": {"phase": phase, "at": [600.0, 400.0], "files": [pack]}}));
+    film.ask(json!({"do": "play", "cues": carried, "until_s": 0.3, "fps": 30}));
     until(&mut film, &mut |film| {
         film.ask(json!({"do": "act", "action": {"type": "select_brush", "id": imported}}));
         film.ask(json!({"do": "state"}))["brush"]["preset"] == imported

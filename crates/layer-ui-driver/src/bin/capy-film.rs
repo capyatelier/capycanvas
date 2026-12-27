@@ -1,5 +1,5 @@
 use ctk_headless::{HeadlessEvent, InputPhase, KeyEvent, KeyModifiers, MouseButton, PenPhase, PenTool};
-use ctk_runtime::services::{FileChoice, FileHandle};
+use ctk_runtime::services::{DataKinds, DragSession, DropPhase, FileChoice, FileHandle};
 use layer_core::{Document, DocumentNames, PortableId};
 use layer_ui::{ControlSurface, Settings, UiAction};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessCanvasHandle};
@@ -62,6 +62,7 @@ enum Input {
     Touch { phase: Phase, at: [f32; 2], slot: i32 },
     Mouse { at: [f32; 2], down: Option<bool> },
     MouseLeave {},
+    Files { phase: Phase, at: [f32; 2], files: Vec<PathBuf> },
     Key { keysym: u32, text: String, modifiers: Vec<String> },
 }
 
@@ -229,6 +230,11 @@ impl Film {
                 HeadlessEvent::PointerButton { button: MouseButton::Primary, pressed }
             }
             Input::MouseLeave {} => HeadlessEvent::PointerLeave,
+            Input::Files { phase, at, files } => {
+                let phase = match phase { Phase::Down => DropPhase::Enter, Phase::Hover | Phase::Move => DropPhase::Move, Phase::Up => DropPhase::Drop };
+                let files = files.into_iter().map(FileHandle::local).collect();
+                HeadlessEvent::Drop(DragSession::new(DataKinds::FILES).input(phase, at, Some(files), self.app.clock().now_ns()))
+            }
             Input::Key { keysym, text, modifiers } => {
                 let held = |name: &str| modifiers.iter().any(|modifier| modifier == name);
                 HeadlessEvent::Key { key: KeyEvent { keysym, utf8: text, modifiers: KeyModifiers { ctrl: held("ctrl"), shift: held("shift"), alt: held("alt"), logo: held("logo") } } }

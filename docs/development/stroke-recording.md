@@ -202,7 +202,9 @@ an `error` when the app refuses it:
 | `play` | Play `cues` until `until_s` and write `frames` at `fps` |
 
 A cue has a time `at` and one input: `act`, `press`, `pen`, `pen_leave`,
-`touch`, `mouse`, `mouse_leave` or `key`. Positions are logical window points.
+`touch`, `mouse`, `mouse_leave`, `files` or `key`. Positions are logical window
+points. `files` carries `files` over the window: phase `down` brings them in,
+`move` carries them and `up` drops them.
 `hold` makes `play` wait for each frame to finish drawing before it moves on; use
 it for heavy filters.
 
