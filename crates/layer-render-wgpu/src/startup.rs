@@ -188,7 +188,7 @@ impl Needs {
         let mut reach = None;
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
-            let brush_reach = if mask || style.is_stamp() {
+            let brush_reach = if mask {
                 dry_material::Reach::NONE
             } else {
                 *reach.get_or_insert_with(|| dry_material::Reach::of(brush))
@@ -324,15 +324,20 @@ impl Needs {
                 }
                 return;
             }
-            self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
-            if let Some(second) = crate::stamp::second_field(style, mask) {
-                let st = crate::stamp::second_accum_style(style, second);
-                let route = crate::stamp::style_resolve_route(style, mask);
-                let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
-                self.compute.extend(r.pipelines.stamp.second_pipelines(
-                    mode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
-                ).cloned());
+            let varied = (!mask && style.mode == DabMode::Paint && reach.varies_color() && mode == crate::stamp::pool::StorageMode::Scalar)
+                .then_some(crate::stamp::pool::StorageMode::ColorSdr);
+            for mode in [Some(mode), varied].into_iter().flatten() {
+                self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
+                if let Some(second) = crate::stamp::second_field(style, mask) {
+                    let st = crate::stamp::second_accum_style(style, second);
+                    let route = crate::stamp::style_resolve_route(style, mask);
+                    let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+                    self.compute.extend(r.pipelines.stamp.second_pipelines(
+                        mode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
+                    ).cloned());
+                }
             }
+            if varied.is_some() { self.compute.push(r.pipelines.stamp.promote.clone()); }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
                 self.compute.push(r.pipelines.stamp.promote_reduced.clone());
@@ -487,7 +492,7 @@ impl ShaderBrushKey {
             dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 }
                 | if dry_material::dry_flow(&style) { dry_material::COMPLETION } else { 0 },
             blender: destination_material::transported(&style).then(|| destination_material::blender(&style)),
-            reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
+            reach: dry_material::Reach::of(brush),
             copies: style.symmetry.is_some(),
             second: (
                 style.second_brush.as_deref().map_or(0, |second| second.join as u8)
@@ -838,7 +843,7 @@ impl WgpuRasterizer {
             selection: document.working.selection.clone().map(Arc::new),
             ..brush_style(document, brush, tool)
         });
-        let reach = if mask || styles.iter().all(|s| s.is_stamp()) {
+        let reach = if mask {
             dry_material::Reach::NONE
         } else {
             dry_material::Reach::of(brush)
@@ -2660,6 +2665,37 @@ mod gpu_tests {
                 assert!(renderer.brush_batches_wait(packet).is_none(), "{preset:?} {kind:?} waits for shaders at pen down");
             }
         }
+    }
+
+    #[test]
+    fn a_brush_with_varied_stamp_colors_has_nothing_left_to_prepare_when_the_color_first_changes() {
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let varied = layer_core::default_brush(layer_core::DefaultBrushPreset::ScatteredGouache);
+        assert!(varied.dab_color_varies());
+        let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+        renderer.prepare_startup(&document, &varied, false).unwrap();
+        crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(60),
+            |progress| progress.brush_ready, format_args!("varied brush preparation timed out"));
+        assert!(renderer.pipelines.stamp.promote.ready(), "paint laid in one color can take a second one");
+        let dabs = [[40., 0.2], [80., 0.3]].map(|[x, red]| crate::tests::test_dab([x, 64.], [red, 0.4, 0.6, 1.], 1.));
+        let mut batch = DabBatch { dab_count: 2, ..crate::test_support::dab_batch(document.drawing_target().unwrap(),
+            brush_style(&document, &varied, StrokeTool::Brush), layer_core::Rect::from_extent([128; 2])) };
+        for kind in [DabBatchKind::Persistent, DabBatchKind::Preview] {
+            batch.kind = kind;
+            let packet = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch),
+                ..crate::test_support::packet(document.scene(), [128; 2]) };
+            assert!(renderer.brush_batches_wait(packet).is_none(), "{kind:?} waits for shaders in the middle of the stroke");
+        }
+
+        let steady = layer_core::BrushSnapshot { color_dynamics: Default::default(), ..varied.clone() };
+        assert!(!steady.dab_color_varies());
+        assert!(ShaderBrushKey::new(&document, &steady) != ShaderBrushKey::new(&document, &varied));
+        let mut needs = Needs::default();
+        needs.brush(&renderer, &document, &steady, None);
+        assert!(needs.compute.iter().all(|pipeline| pipeline.identity() != renderer.pipelines.stamp.promote.identity()),
+            "a brush of one color prepares nothing for a second one");
     }
 
     #[test]

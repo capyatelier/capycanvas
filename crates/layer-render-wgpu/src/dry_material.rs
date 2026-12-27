@@ -710,8 +710,8 @@ impl Reach {
 
     pub fn of(brush: &layer_core::BrushSnapshot) -> Self {
         Self {
-            coarse_tip: brush.contact.and_then(|c| c.dry).is_none_or(|d| d.corner > 0.)
-                || brush.conservative_minor_radius() >= FINE_TIP_RADIUS,
+            coarse_tip: !brush.is_stamp() && (brush.contact.and_then(|c| c.dry).is_none_or(|d| d.corner > 0.)
+                || brush.conservative_minor_radius() >= FINE_TIP_RADIUS),
             varying_color: brush.dab_color_varies(),
         }
     }
@@ -722,6 +722,8 @@ impl Reach {
             varying_color: dabs.iter().any(|dab| dab.color_rgba_linear[..3] != dabs[0].color_rgba_linear[..3]),
         }
     }
+
+    pub fn varies_color(self) -> bool { self.varying_color }
 
     pub fn any_size(self) -> Self {
         Self { coarse_tip: true, ..self }
