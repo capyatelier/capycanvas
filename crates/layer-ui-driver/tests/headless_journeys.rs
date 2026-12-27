@@ -4808,8 +4808,9 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
     use layer_core::DefaultBrushPreset;
     use layer_ui::{BrushSettingsAction, BrushSettingsSection, TipTarget, ToolOption};
 
-    const JOINS: [&str; 13] = [
+    const JOINS: [&str; 15] = [
         "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn", "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide",
+        "Linear Height", "Linear Light",
     ];
     let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("second-tip"));
     if let Some(dir) = &shots {
