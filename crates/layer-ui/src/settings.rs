@@ -1259,11 +1259,14 @@ fn number(id: PreferenceId, title: &str, description: &str, settings: &Settings)
     row(id, title, description, PreferenceKind::Number { value, control })
 }
 impl Settings {
+    fn scroll_speed_control() -> NumericControl {
+        NumericControl { mapping: crate::NumericMapping::Log, ..NumericControl::number(0.25, 4., 0.05, 2).unit("×") }
+    }
     fn numeric_field(&self, id: PreferenceId) -> Option<(NumericControl, f32, MessageId)> {
         use PreferenceId::*;
         Some(match id {
-            PanSpeed => (NumericControl::number(0.25, 4., 0.05, 2).unit("×"), self.pan_speed, MessageId::SETTINGS_SCROLL_PAN_SPEED),
-            ZoomSpeed => (NumericControl::number(0.25, 4., 0.05, 2).unit("×"), self.zoom_speed, MessageId::SETTINGS_SCROLL_ZOOM_SPEED),
+            PanSpeed => (Self::scroll_speed_control(), self.pan_speed, MessageId::SETTINGS_SCROLL_PAN_SPEED),
+            ZoomSpeed => (Self::scroll_speed_control(), self.zoom_speed, MessageId::SETTINGS_SCROLL_ZOOM_SPEED),
             PredictionHorizon => (NumericControl { kind: NumericKind::Slider, ..NumericControl::number(0., 64., 1., 0).unit("ms") }, self.prediction_ms, MessageId::SETTINGS_PREDICTION_AMOUNT),
             _ => return None,
         })

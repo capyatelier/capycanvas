@@ -118,7 +118,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
         let corners = [MessageId::RESOURCES_PATH_CORNERS_SHARP, MessageId::RESOURCES_PATH_CORNERS_ROUND, MessageId::RESOURCES_PATH_CORNERS_BEVELED].map(|id| l.text(id)).into();
         controls.push(unchanged(CORNERS, MessageId::RESOURCES_PATH_CORNERS, PropertyKind::Choice { options: corners }, EffectValue::Choice(JOINS.iter().position(|join| *join == stroke.join).unwrap_or(0) as u32)));
         if stroke.join == Join::Miter {
-            controls.push(unchanged(MITER, MessageId::RESOURCES_PATH_MITER_LIMIT, PropertyKind::Number { numeric: crate::NumericControl::number(1., 20., 0.5, 1) }, EffectValue::Number(stroke.miter_limit as f32)));
+            controls.push(unchanged(MITER, MessageId::RESOURCES_PATH_MITER_LIMIT, PropertyKind::Number { numeric: crate::NumericControl { mapping: crate::NumericMapping::Log, ..crate::NumericControl::number(1., 20., 0.5, 1) } }, EffectValue::Number(stroke.miter_limit as f32)));
         }
     }
     match shape {
@@ -126,7 +126,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
             controls.push(unchanged(
                 SHAPE_CORNER_RADIUS,
                 MessageId::TOOL_CONTROL_CORNER_RADIUS,
-                PropertyKind::Number { numeric: crate::NumericControl::number(0., 4096., 1., 0).unit("px") },
+                PropertyKind::Number { numeric: crate::session::figures::FigureOptions::corner_radius_control() },
                 EffectValue::Number(radii[0] as f32),
             ));
         }
@@ -134,7 +134,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
             controls.push(unchanged(
                 SHAPE_CORNERS,
                 MessageId::TOOL_CONTROL_CORNERS,
-                PropertyKind::Number { numeric: crate::NumericControl::number(3., 100., 1., 0) },
+                PropertyKind::Number { numeric: crate::session::figures::FigureOptions::corner_count_control() },
                 EffectValue::Number(*corners as f32),
             ));
         }
@@ -142,7 +142,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
             controls.push(unchanged(
                 SHAPE_POINTS,
                 MessageId::TOOL_CONTROL_POINTS,
-                PropertyKind::Number { numeric: crate::NumericControl::number(3., 100., 1., 0) },
+                PropertyKind::Number { numeric: crate::session::figures::FigureOptions::corner_count_control() },
                 EffectValue::Number(*points as f32),
             ));
             controls.push(unchanged(

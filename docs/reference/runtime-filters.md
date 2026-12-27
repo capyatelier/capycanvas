@@ -296,9 +296,11 @@ in rendering. Pages with no visible controls are omitted from Properties; their
 parameters and stored values remain intact.
 
 Numeric parameters may provide `soft_bounds: [minimum, maximum]` within their
-hard bounds and `mapping: {"type":"linear"}`, `{"type":"log"}` or
-`{"type":"power","exponent":2}`. Power exponents range from 0.125 to 8;
-logarithmic ranges must be positive. These fields control the shared slider;
+hard bounds and `mapping: {"type":"linear"}`, `{"type":"log"}`,
+`{"type":"log_middle","middle":10}` or `{"type":"power","exponent":2}`. Power
+exponents range from 0.125 to 8; logarithmic ranges must be positive.
+`log_middle` puts `middle` at half the slider's travel and must lie above the
+slider's minimum and below the midpoint of its range. These fields control the shared slider;
 text entry retains the hard range. Pages and presentation metadata do not change
 the shader parameter layout or ABI.
 

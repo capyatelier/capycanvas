@@ -92,24 +92,24 @@
         "parameters": [
           {"default":{"kind":"number","value":0},"key":"black","page":"rgb","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-black"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"white","page":"rgb","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-white"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
-          {"default":{"kind":"number","value":1},"key":"gamma","page":"rgb","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"}},
+          {"default":{"kind":"number","value":1},"key":"gamma","page":"rgb","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"},"mapping":{"type":"log"}},
           {"default":{"kind":"number","value":0},"key":"output_black","page":"rgb","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-black"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"output_white","page":"rgb","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-white"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"toggle","value":false},"key":"clamp_input","kind":{"kind":"toggle"},"label":{"message":"resources-parameter-levels-clamp-input"},"section":{"message":"resources-section-levels-clipping"}},
           {"default":{"kind":"toggle","value":false},"key":"clamp_output","kind":{"kind":"toggle"},"label":{"message":"resources-parameter-levels-clamp-output"},"section":{"message":"resources-section-levels-clipping"}},
           {"default":{"kind":"number","value":0},"key":"red_black","page":"red","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-black"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"red_white","page":"red","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-white"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
-          {"default":{"kind":"number","value":1},"key":"red_gamma","page":"red","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"}},
+          {"default":{"kind":"number","value":1},"key":"red_gamma","page":"red","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"},"mapping":{"type":"log"}},
           {"default":{"kind":"number","value":0},"key":"red_output_black","page":"red","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-black"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"red_output_white","page":"red","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-white"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":0},"key":"green_black","page":"green","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-black"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"green_white","page":"green","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-white"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
-          {"default":{"kind":"number","value":1},"key":"green_gamma","page":"green","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"}},
+          {"default":{"kind":"number","value":1},"key":"green_gamma","page":"green","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"},"mapping":{"type":"log"}},
           {"default":{"kind":"number","value":0},"key":"green_output_black","page":"green","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-black"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"green_output_white","page":"green","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-white"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":0},"key":"blue_black","page":"blue","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-black"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"blue_white","page":"blue","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-white"},"section":{"message":"resources-section-levels-input"},"soft_bounds":[0,1]},
-          {"default":{"kind":"number","value":1},"key":"blue_gamma","page":"blue","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"}},
+          {"default":{"kind":"number","value":1},"key":"blue_gamma","page":"blue","kind":{"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},"label":{"message":"resources-parameter-levels-gamma"},"section":{"message":"resources-section-levels-input"},"mapping":{"type":"log"}},
           {"default":{"kind":"number","value":0},"key":"blue_output_black","page":"blue","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-black"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]},
           {"default":{"kind":"number","value":1},"key":"blue_output_white","page":"blue","kind":{"decimals":3,"kind":"number","max":65504,"min":-65504,"step":0.01,"unit":""},"label":{"message":"resources-parameter-levels-output-white"},"section":{"message":"resources-section-levels-output"},"soft_bounds":[0,1]}
         ],
@@ -492,7 +492,8 @@
             "default": {"kind":"number","value":1},
             "key": "gamma",
             "kind": {"decimals":2,"kind":"number","max":10,"min":0.1,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-exposure-gamma"}
+            "label": {"message":"resources-parameter-exposure-gamma"},
+            "mapping": {"type":"log"}
           }
         ],
         "wgsl": ["color.wgsl","effects.wgsl"]
@@ -642,7 +643,8 @@
             "default": {"kind":"number","value":6},
             "key": "levels",
             "kind": {"decimals":0,"kind":"number","max":256,"min":2,"step":1,"unit":""},
-            "label": {"message":"resources-parameter-posterize-levels"}
+            "label": {"message":"resources-parameter-posterize-levels"},
+            "mapping": {"type":"log_middle","middle":10}
           }
         ],
         "wgsl": ["color.wgsl","effects.wgsl"]
@@ -817,7 +819,8 @@
             "default": {"kind":"number","value":12},
             "key": "distance",
             "kind": {"decimals":1,"kind":"number","max":64,"min":0,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-motion-blur-distance"}
+            "label": {"message":"resources-parameter-motion-blur-distance"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "dimension": "angle",
@@ -879,7 +882,8 @@
             "default": {"kind":"number","value":1},
             "key": "radius",
             "kind": {"decimals":1,"kind":"number","max":8,"min":0.5,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-edge-detect-radius"}
+            "label": {"message":"resources-parameter-edge-detect-radius"},
+            "mapping": {"type":"log"}
           },
           {
             "default": {"kind":"number","value":100},
@@ -1048,7 +1052,8 @@
             "default": {"kind":"number","value":1},
             "key": "size",
             "kind": {"decimals":1,"kind":"number","max":8,"min":0.5,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-film-grain-size"}
+            "label": {"message":"resources-parameter-film-grain-size"},
+            "mapping": {"type":"log"}
           },
           {
             "default": {"kind":"toggle","value":false},
@@ -1060,7 +1065,8 @@
             "default": {"kind":"number","value":1},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-film-grain-speed"}
+            "label": {"message":"resources-parameter-film-grain-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"toggle","value":false},
@@ -1201,7 +1207,8 @@
             "default": {"kind":"number","value":9},
             "key": "size",
             "kind": {"decimals":1,"kind":"number","max":48,"min":3,"step":0.5,"unit":"px"},
-            "label": {"message":"resources-parameter-halftone-size"}
+            "label": {"message":"resources-parameter-halftone-size"},
+            "mapping": {"type":"log"}
           },
           {
             "dimension": "angle",
@@ -1268,7 +1275,8 @@
             "soft_bounds": [3,48],
             "key": "size",
             "kind": {"decimals":1,"kind":"number","max":256,"min":2,"step":0.5,"unit":"px"},
-            "label": {"message":"resources-parameter-screentone-size"}
+            "label": {"message":"resources-parameter-screentone-size"},
+            "mapping": {"type":"log"}
           },
           {
             "dimension": "angle",
@@ -1322,14 +1330,16 @@
             "default": {"kind":"number","value":8},
             "key": "spacing",
             "kind": {"decimals":1,"kind":"number","max":32,"min":3,"step":0.5,"unit":"px"},
-            "label": {"message":"resources-parameter-crosshatch-spacing"}
+            "label": {"message":"resources-parameter-crosshatch-spacing"},
+            "mapping": {"type":"log"}
           },
           {
             "dimension": "composition_pixels",
             "default": {"kind":"number","value":1},
             "key": "width",
             "kind": {"decimals":1,"kind":"number","max":4,"min":0.25,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-crosshatch-width"}
+            "label": {"message":"resources-parameter-crosshatch-width"},
+            "mapping": {"type":"log"}
           },
           {
             "dimension": "angle",
@@ -1371,7 +1381,8 @@
             "default": {"kind":"number","value":1.5},
             "key": "radius",
             "kind": {"decimals":1,"kind":"number","max":8,"min":0.5,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-emboss-radius"}
+            "label": {"message":"resources-parameter-emboss-radius"},
+            "mapping": {"type":"log"}
           },
           {
             "dimension": "angle",
@@ -1412,7 +1423,8 @@
             "default": {"kind":"number","value":12},
             "key": "size",
             "kind": {"decimals":0,"kind":"number","max":96,"min":1,"step":1,"unit":"px"},
-            "label": {"message":"resources-parameter-pixel-mosaic-size"}
+            "label": {"message":"resources-parameter-pixel-mosaic-size"},
+            "mapping": {"type":"log"}
           }
         ],
         "passes": [
@@ -1440,7 +1452,8 @@
             "default": {"kind":"number","value":3},
             "key": "distance",
             "kind": {"decimals":1,"kind":"number","max":32,"min":0,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-chromatic-aberration-distance"}
+            "label": {"message":"resources-parameter-chromatic-aberration-distance"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "dimension": "angle",
@@ -1698,7 +1711,8 @@
             "default": {"kind":"number","value":0.5},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-ripple-speed"}
+            "label": {"message":"resources-parameter-ripple-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"number","value":50},
@@ -1762,7 +1776,8 @@
             "default": {"kind":"number","value":24},
             "key": "scale",
             "kind": {"decimals":0,"kind":"number","max":160,"min":4,"step":1,"unit":"px"},
-            "label": {"message":"resources-parameter-glass-scale"}
+            "label": {"message":"resources-parameter-glass-scale"},
+            "mapping": {"type":"log"}
           },
           {
             "default": {"kind":"number","value":35},
@@ -1817,7 +1832,8 @@
             "default": {"kind":"number","value":0.5},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-rainy-glass-speed"}
+            "label": {"message":"resources-parameter-rainy-glass-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"toggle","value":true},
@@ -1863,7 +1879,8 @@
             "default": {"kind":"number","value":5},
             "key": "distance",
             "kind": {"decimals":1,"kind":"number","max":32,"min":0,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-vhs-distance"}
+            "label": {"message":"resources-parameter-vhs-distance"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"number","value":12},
@@ -1881,7 +1898,8 @@
             "default": {"kind":"number","value":1},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-vhs-speed"}
+            "label": {"message":"resources-parameter-vhs-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"toggle","value":true},
@@ -1986,7 +2004,8 @@
             "default": {"kind":"number","value":8},
             "key": "distance",
             "kind": {"decimals":1,"kind":"number","max":48,"min":0,"step":0.1,"unit":"px"},
-            "label": {"message":"resources-parameter-heat-haze-distance"}
+            "label": {"message":"resources-parameter-heat-haze-distance"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "dimension": "composition_pixels",
@@ -1999,7 +2018,8 @@
             "default": {"kind":"number","value":0.6},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-heat-haze-speed"}
+            "label": {"message":"resources-parameter-heat-haze-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"number","value":50},
@@ -2062,7 +2082,8 @@
             "default": {"kind":"number","value":0.3},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-iridescence-speed"}
+            "label": {"message":"resources-parameter-iridescence-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"toggle","value":true},
@@ -2115,7 +2136,8 @@
             "default": {"kind":"number","value":0.25},
             "key": "speed",
             "kind": {"decimals":2,"kind":"number","max":4,"min":0,"step":0.05,"unit":""},
-            "label": {"message":"resources-parameter-domain-warp-speed"}
+            "label": {"message":"resources-parameter-domain-warp-speed"},
+            "mapping": {"type":"power","exponent":0.5}
           },
           {
             "default": {"kind":"toggle","value":true},
@@ -2250,7 +2272,8 @@
             "default": {"kind":"number","value":100},
             "key": "scale",
             "kind": {"decimals":0,"kind":"number","max":400,"min":10,"step":1,"unit":"%"},
-            "label": {"message":"resources-parameter-gradient-fill-scale"}
+            "label": {"message":"resources-parameter-gradient-fill-scale"},
+            "mapping": {"type":"log_middle","middle":100}
           },
           {
             "default": {"kind":"number","value":50},

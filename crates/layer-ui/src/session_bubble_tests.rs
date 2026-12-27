@@ -2792,8 +2792,7 @@ fn dither_and_scatter_cell_size_is_a_localized_whole_pixel_log_slider() {
         let spread = &controls[spread_index];
         assert_eq!(cell_index.abs_diff(spread_index), 1);
         assert_eq!(cell.group_id, spread.group_id);
-        assert_eq!(spread.numeric.mapping, NumericMapping::Log);
-        assert_eq!(spread.numeric.log_offset, tool_settings::LOG_SLIDER_OFFSET);
+        assert_eq!(spread.numeric.mapping, NumericMapping::LogMiddle { middle: 0.09 });
         let other = tool_settings::controls(DefaultBrushPreset::CrystalBlender as u32, &layer_core::default_brush(DefaultBrushPreset::CrystalBlender), &english);
         assert_eq!(other.iter().find(|c| c.id == "spread").unwrap().numeric.mapping, NumericMapping::Linear);
         for (position, expected) in [(0., 0.), (0.5, 0.09), (1., 1.)] {
@@ -2803,11 +2802,10 @@ fn dither_and_scatter_cell_size_is_a_localized_whole_pixel_log_slider() {
         assert_eq!(spread.value, default_spread);
         assert_eq!(cell.value, default_cell);
         assert_eq!(cell.numeric.kind, NumericKind::Slider);
-        assert_eq!(cell.numeric.mapping, NumericMapping::Log);
+        assert_eq!(cell.numeric.mapping, NumericMapping::LogMiddle { middle: 5. });
         assert_eq!((cell.numeric.min, cell.numeric.max), (1., 50.));
         assert_eq!((cell.numeric.resolution, cell.numeric.step, cell.numeric.digits), (1., 1., 0));
         assert_eq!(cell.numeric.unit, "px");
-        assert!((cell.numeric.log_offset - (49. * tool_settings::LOG_SLIDER_OFFSET - 1.)).abs() < 1e-12);
         for position in [0., 0.1, 0.25, 0.5, 0.75, 0.9, 1.] {
             let value = cell.numeric.resolve(1., NumericOperation::Position { position }).unwrap().value;
             assert_eq!(value.fract(), 0.);

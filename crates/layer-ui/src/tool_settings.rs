@@ -340,8 +340,7 @@ impl Definition {
             numeric = texture_strength_control();
         }
         if self.id == "spread" && brush.execution == BrushExecution::Smudge && matches!(brush.blender.kind, BlenderKind::Dither | BlenderKind::Scatter) {
-            numeric.mapping = crate::NumericMapping::Log;
-            numeric.log_offset = LOG_SLIDER_OFFSET;
+            numeric.mapping = crate::NumericMapping::LogMiddle { middle: 0.09 };
         }
         numeric
     }
@@ -358,9 +357,6 @@ pub(super) fn texture_strength_control() -> NumericControl {
     NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }
 }
 
-pub(crate) const LOG_SLIDER_OFFSET: f64 = 0.00886269125382811;
-const SMOOTHING_LOG_OFFSET: f64 = 0.03721178355562826;
-
 fn relative_edge(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> {
     brush.contact.as_mut().filter(|c| c.edge_relative > 0.0)
 }
@@ -369,8 +365,7 @@ fn blender_cell_size() -> NumericControl {
     let max = f64::from(layer_core::BLENDER_CELL_SIZE_LIMIT);
     NumericControl {
         kind: crate::NumericKind::Slider,
-        mapping: crate::NumericMapping::Log,
-        log_offset: (max - 1.) * LOG_SLIDER_OFFSET - 1.,
+        mapping: crate::NumericMapping::LogMiddle { middle: 5. },
         ..NumericControl::whole_pixels(1., max)
     }
 }
@@ -2169,7 +2164,7 @@ const DEFINITIONS: &[Definition] = &[
         "spacing",
         MessageId::TOOL_SETTING_SPACING,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, ..NumericControl::percent() },
+        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, mapping: crate::NumericMapping::LogMiddle { middle: 0.1 }, ..NumericControl::percent() },
         |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.spacing),
     ),
     Definition::field(
@@ -2185,6 +2180,7 @@ const DEFINITIONS: &[Definition] = &[
         Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
         || NumericControl {
             soft_max: 16.0,
+            mapping: crate::NumericMapping::Log,
             resolution: 1.0,
             slider_snap: crate::NumericSliderSnap::Resolution,
             ..NumericControl::number(1.0, f64::from(layer_core::MAX_BRUSH_STAMP_COUNT), 1.0, 0)
@@ -2203,14 +2199,14 @@ const DEFINITIONS: &[Definition] = &[
         "scatter_along",
         MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
         Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
         |b| b.is_stamp().then_some(&mut b.path.jitter_along),
     ).editor().neutral(0.0),
     Definition::field(
         "scatter_across",
         MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
         Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
         |b| b.is_stamp().then_some(&mut b.path.jitter_across),
     ).editor().neutral(0.0),
     Definition::field(
@@ -2283,7 +2279,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("grain_fill_gaps", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_GAPS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { max: 4.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_fill)).editor().neutral(1.0),
     Definition::field("grain_interior_streaks", MessageId::BRUSH_SETTINGS_TEXTURE_INTERIOR_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.interior_streaks)).editor().neutral(0.0),
     Definition::field("grain_edge_softness", MessageId::BRUSH_SETTINGS_TEXTURE_EDGE_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.005, soft_min: 0.005, max: 1.0, soft_max: 0.5, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.edge_softness)).editor().neutral(layer_core::DEFAULT_EDGE_SOFTNESS),
-    Definition::field("grain_texture_width", MessageId::BRUSH_SETTINGS_TEXTURE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.2, max: 16.0, soft_max: 4.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.texture_width)).editor().neutral(1.0),
+    Definition::field("grain_texture_width", MessageId::BRUSH_SETTINGS_TEXTURE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.2, max: 16.0, soft_max: 4.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.texture_width)).editor().neutral(1.0),
     Definition::field("grain_spread_with_pressure", MessageId::BRUSH_SETTINGS_TEXTURE_SPREAD_WITH_PRESSURE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1.0, soft_min: -1.0, max: 2.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.spread_with_pressure)).editor().neutral(0.0),
     Definition::field("grain_repeat_length", MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_LENGTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { soft_min: 1.0, soft_max: 24.0, ..NumericControl::number(0.25, 64.0, 0.5, 1).unit("×") }, |b| grain(b, |g| &mut g.repeat_length)).editor().neutral(layer_core::DEFAULT_REPEAT_LENGTH),
     Definition::field("grain_paper_tooth", MessageId::BRUSH_SETTINGS_TEXTURE_PAPER_TOOTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.paper_tooth)).editor().neutral(0.0),
@@ -2293,6 +2289,7 @@ const DEFINITIONS: &[Definition] = &[
         "grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
         || NumericControl {
             min: f64::from(layer_core::MIN_GRAIN_SCALE), soft_min: 0.05, max: 16., soft_max: 4.,
+            mapping: crate::NumericMapping::LogMiddle { middle: 1. },
             ..NumericControl::percent()
         },
         |b| grain(b, |g| &mut g.scale),
@@ -2364,8 +2361,7 @@ const DEFINITIONS: &[Definition] = &[
         MessageId::TOOL_SETTING_SMOOTHING,
         None,
         || NumericControl {
-            mapping: crate::NumericMapping::Log,
-            log_offset: SMOOTHING_LOG_OFFSET,
+            mapping: crate::NumericMapping::LogMiddle { middle: 0.16 },
             step: 0.01, resolution: 0.01, digits: 0,
             slider_snap: crate::NumericSliderSnap::Resolution,
             ..NumericControl::percent().unit("")
@@ -2407,21 +2403,21 @@ const DEFINITIONS: &[Definition] = &[
         "second_spacing",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SPACING,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, ..NumericControl::percent() },
+        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, mapping: crate::NumericMapping::LogMiddle { middle: 0.1 }, ..NumericControl::percent() },
         |b| second_brush(b).map(|second| &mut second.brush.spacing),
     ).editor(),
     Definition::field(
         "second_scatter_across",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SCATTER_ACROSS,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
         |b| second_brush(b).map(|second| &mut second.brush.path.jitter_across),
     ).editor().neutral(0.0),
     Definition::field(
         "second_scatter_along",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SCATTER_ALONG,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
         |b| second_brush(b).map(|second| &mut second.brush.path.jitter_along),
     ).editor().neutral(0.0),
     Definition::field(
@@ -2478,8 +2474,7 @@ fn four_times() -> NumericControl {
 fn taper_widths() -> NumericControl {
     NumericControl {
         soft_max: 50.,
-        mapping: crate::NumericMapping::Log,
-        log_offset: 50. * LOG_SLIDER_OFFSET,
+        mapping: crate::NumericMapping::LogMiddle { middle: 4. },
         ..NumericControl::number(0., f64::from(BrushTaper::MAX_FIXED_WIDTHS), 0.1, 1)
     }
 }

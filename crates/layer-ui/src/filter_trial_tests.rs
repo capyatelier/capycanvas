@@ -1772,3 +1772,23 @@ fn paint_and_photo_filters_panel_tries_on_drawing_on_desktop_and_phone() {
         }
     }
 }
+
+#[test]
+fn posterize_slider_puts_ten_levels_at_the_middle_of_its_track() {
+    let mut s = sketch_session();
+    try_filter(&mut s, "posterize");
+    let numeric = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
+        ToolOption::Property { control, .. } if control.key == "levels" => match &control.kind {
+            crate::PropertyKind::Number { numeric } => Some(numeric.clone()),
+            _ => None,
+        },
+        _ => None,
+    }).unwrap();
+    assert_eq!(numeric.kind, crate::NumericKind::Slider);
+    let at = |position: f64| numeric.resolve(6., crate::NumericOperation::Position { position }).unwrap().value;
+    let fill = |levels: f64| numeric.resolve(levels, crate::NumericOperation::Format).unwrap().fill;
+    assert_eq!([0., 0.5, 1.].map(at), [2., 10., 256.]);
+    assert!((fill(10.) - 0.5).abs() < 1e-9);
+    assert!(fill(3.) > 0.2 && fill(6.) > 0.35, "small counts get room: 3 at {}, 6 at {}", fill(3.), fill(6.));
+    let _ = s.discard_trial();
+}

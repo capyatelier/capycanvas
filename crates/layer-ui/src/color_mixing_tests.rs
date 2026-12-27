@@ -444,21 +444,18 @@ fn taper_rows_keep_their_identity_when_the_taper_type_changes() {
 }
 
 #[test]
-fn fixed_taper_sliders_follow_the_shared_log_curve_to_fifty_widths() {
+fn fixed_taper_sliders_put_four_widths_at_the_middle_of_a_log_track_to_fifty() {
     use crate::{NumericMapping, NumericOperation};
     let mut s = session(Platform::Gtk);
     s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
     let numeric = |s: &UiSession<Recorder>, id: &str| s.state.tool_settings.iter().find(|c| c.id == id).unwrap().numeric.clone();
     let at = |control: &crate::NumericControl, position: f64| control.resolve(0., NumericOperation::Position { position }).unwrap().value;
-    let offset = crate::tool_settings::LOG_SLIDER_OFFSET;
-    let curve = |position: f64| offset * ((1. + offset) / offset).powf(position) - offset;
     s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
     for id in ["taper_start", "taper_end"] {
         let widths = numeric(&s, id);
-        assert_eq!((widths.mapping, widths.soft_max, widths.max), (NumericMapping::Log, 50., 200.), "{id}");
-        for position in [0., 0.1, 0.25, 0.5, 0.75, 0.9, 1.] {
-            assert!((at(&widths, position) - 50. * curve(position)).abs() <= 0.05, "{id} at {position}: {}", at(&widths, position));
-        }
+        assert_eq!((widths.mapping, widths.soft_max, widths.max), (NumericMapping::LogMiddle { middle: 4. }, 50., 200.), "{id}");
+        assert_eq!([0., 0.5, 1.].map(|position| at(&widths, position)), [0., 4., 50.], "{id}");
+        assert!(at(&widths, 0.25) < 1.5 && at(&widths, 0.75) > 12., "{id} gives short tapers most of the track");
         assert_eq!(widths.resolve(0., NumericOperation::Expression { text: "120".into() }).unwrap().value, 120.);
     }
     s.dispatch(UiAction::SetToolSetting { id: "taper_start".into(), value: 120. }).unwrap();

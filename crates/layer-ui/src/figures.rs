@@ -59,10 +59,16 @@ const FIGURE_SETTINGS: [(&str, crate::localization::MessageId); 4] = [
 impl FigureOptions {
     fn numeric(id: &str) -> NumericControl {
         match id {
-            "figure_corner_radius" => NumericControl::number(0., 4096., 1., 0).unit("px"),
+            "figure_corner_radius" => Self::corner_radius_control(),
             "figure_inner_radius" => NumericControl { min: 0.05, soft_min: 0.05, ..NumericControl::percent() },
-            _ => NumericControl::number(3., 100., 1., 0),
+            _ => Self::corner_count_control(),
         }
+    }
+    pub(crate) fn corner_radius_control() -> NumericControl {
+        NumericControl { mapping: crate::NumericMapping::LogMiddle { middle: 64. }, ..NumericControl::number(0., 4096., 1., 0).unit("px") }
+    }
+    pub(crate) fn corner_count_control() -> NumericControl {
+        NumericControl { mapping: crate::NumericMapping::LogMiddle { middle: 10. }, ..NumericControl::number(3., 100., 1., 0) }
     }
     fn value(&self, id: &str) -> f32 {
         match id { "figure_corner_radius" => self.corner_radius, "figure_corners" => self.corners, "figure_points" => self.points, _ => self.inner }

@@ -58,10 +58,10 @@ impl RefineKind {
     }
     fn numeric(self) -> NumericControl {
         match self {
-            Self::Feather => NumericControl::number(0.1, SelectionRefinement::MAX_FEATHER.into(), 1., 1).unit("px"),
+            Self::Feather => NumericControl { mapping: crate::NumericMapping::LogMiddle { middle: 10. }, ..NumericControl::number(0.1, SelectionRefinement::MAX_FEATHER.into(), 1., 1).unit("px") },
             Self::Smooth => NumericControl::whole_pixels(1., Self::MAX_SMOOTH.into()),
             Self::Grow | Self::Shrink | Self::Border => {
-                NumericControl::whole_pixels(1., SelectionRefinement::MAX_RESIZE.into())
+                NumericControl { mapping: crate::NumericMapping::Log, ..NumericControl::whole_pixels(1., SelectionRefinement::MAX_RESIZE.into()) }
             }
         }
     }

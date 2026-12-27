@@ -359,6 +359,9 @@ impl NumericControl {
             NumericMapping::Log if self.soft_min + self.log_offset <= 0.0 => {
                 return Err(NumericError::PositiveLogarithmicBounds);
             }
+            NumericMapping::LogMiddle { middle } if NumericMapping::log_middle_offset(self.soft_min, self.soft_max, middle).is_none() => {
+                return Err(NumericError::PositiveLogarithmicBounds);
+            }
             NumericMapping::Power { exponent }
                 if !exponent.is_finite() || !(0.125..=8.0).contains(&exponent) =>
             {
@@ -373,17 +376,23 @@ impl NumericControl {
         }
         Ok(())
     }
+    fn track_log_offset(&self) -> f64 {
+        match self.mapping {
+            NumericMapping::LogMiddle { middle } => NumericMapping::log_middle_offset(self.soft_min, self.soft_max, middle).unwrap_or(f64::NAN),
+            _ => self.log_offset,
+        }
+    }
     fn mapped(&self, value: f64) -> f64 {
         match self.mapping {
             NumericMapping::Linear => value,
-            NumericMapping::Log => (value + self.log_offset).ln(),
+            NumericMapping::Log | NumericMapping::LogMiddle { .. } => (value + self.track_log_offset()).ln(),
             NumericMapping::Power { exponent } => value.signum() * value.abs().powf(exponent),
         }
     }
     fn unmapped(&self, value: f64) -> f64 {
         match self.mapping {
             NumericMapping::Linear => value,
-            NumericMapping::Log => value.exp() - self.log_offset,
+            NumericMapping::Log | NumericMapping::LogMiddle { .. } => value.exp() - self.track_log_offset(),
             NumericMapping::Power { exponent } => value.signum() * value.abs().powf(1.0 / exponent),
         }
     }
@@ -870,6 +879,25 @@ mod tests {
         let midpoint = |spec: &NumericControl| spec.resolve(0., NumericOperation::Position { position: 0.5 }).unwrap().value;
         assert_ne!(midpoint(&first), midpoint(&second));
         assert!(!first.same_rules(&second));
+    }
+    #[test]
+    fn log_middle_puts_its_middle_value_halfway_along_the_track() {
+        for (min, max, middle) in [(0., 1., 0.16), (2., 256., 10.), (1., 50., 5.), (0., 100., 10.)] {
+            let spec = NumericControl {
+                mapping: NumericMapping::LogMiddle { middle },
+                kind: NumericKind::Slider,
+                ..NumericControl::number(min, max, 0.01, 6)
+            };
+            let at = |position: f64| spec.resolve(min, NumericOperation::Position { position }).unwrap().value;
+            for (position, expected) in [(0., min), (0.5, middle), (1., max)] {
+                assert!((at(position) - expected).abs() < 1e-6, "{min}..{max} at {position}: {}", at(position));
+            }
+            assert!(at(0.25) < (min + middle) / 2., "{min}..{max} spreads values below {middle}");
+        }
+        for (middle, log_offset) in [(0., 0.), (0.5, 0.), (0.6, 0.), (f64::NAN, 0.), (0.16, 0.1)] {
+            let spec = NumericControl { mapping: NumericMapping::LogMiddle { middle }, log_offset, ..NumericControl::number(0., 1., 0.01, 2) };
+            assert!(spec.resolve(0., NumericOperation::Format).is_err(), "middle {middle}, offset {log_offset}");
+        }
     }
     #[test]
     fn logarithmic_offsets_reject_invalid_domains() {

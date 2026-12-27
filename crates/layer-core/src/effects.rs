@@ -14,9 +14,17 @@ pub enum NumericMapping {
     #[default]
     Linear,
     Log,
+    LogMiddle {
+        middle: f64,
+    },
     Power {
         exponent: f64,
     },
+}
+impl NumericMapping {
+    pub fn log_middle_offset(low: f64, high: f64, middle: f64) -> Option<f64> {
+        (low < middle && 2. * middle < low + high).then_some((low * high - middle * middle) / (2. * middle - low - high))
+    }
 }
 
 pub const EFFECT_ABI: u32 = 5;
@@ -893,7 +901,11 @@ impl EffectParameter {
         if let EffectParameterKind::Number{min,max,..}=self.kind {
             if self.soft_bounds.is_some_and(|[low,high]|!low.is_finite() || !high.is_finite() || low>high || low<f64::from(min) || high>f64::from(max))
                 || matches!(self.mapping,NumericMapping::Power{exponent} if !exponent.is_finite() || !(0.125..=8.).contains(&exponent))
-                || matches!(self.mapping,NumericMapping::Log) && min<=0. {
+                || matches!(self.mapping,NumericMapping::Log) && min<=0.
+                || matches!(self.mapping,NumericMapping::LogMiddle{middle} if {
+                    let [low,high]=self.soft_bounds.unwrap_or([f64::from(min),f64::from(max)]);
+                    NumericMapping::log_middle_offset(low,high,middle).is_none()
+                }) {
                 return Err("Invalid numeric effect presentation");
             }
         } else if self.soft_bounds.is_some() || self.mapping!=NumericMapping::Linear {
@@ -1462,6 +1474,10 @@ mod tests {
         for exponent in [f64::NAN,0.124,8.001] {
             Arc::make_mut(&mut Arc::make_mut(&mut effect.program).parameters)[2].mapping=NumericMapping::Power{exponent};assert!(effect.validate().is_err());
         }
+        for middle in [f64::NAN,0.,1.,f64::INFINITY] {
+            Arc::make_mut(&mut Arc::make_mut(&mut effect.program).parameters)[2].mapping=NumericMapping::LogMiddle{middle};assert!(effect.validate().is_err(),"{middle}");
+        }
+        Arc::make_mut(&mut Arc::make_mut(&mut effect.program).parameters)[2].mapping=NumericMapping::LogMiddle{middle:0.5};assert!(effect.validate().is_ok());
     }
 }
 

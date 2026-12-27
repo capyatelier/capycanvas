@@ -100,13 +100,13 @@ impl Default for SelectionOptions {
     }
 }
 fn feather_control() -> NumericControl {
-    NumericControl::number(0., layer_render::SelectionRefinement::MAX_FEATHER as f64, 1., 1).unit("px")
+    NumericControl { mapping: crate::NumericMapping::LogMiddle { middle: 10. }, ..NumericControl::number(0., layer_render::SelectionRefinement::MAX_FEATHER as f64, 1., 1).unit("px") }
 }
 fn ratio_control() -> NumericControl {
-    NumericControl::number(0.01, 10000., 0.1, 2)
+    NumericControl { mapping: crate::NumericMapping::Log, ..NumericControl::number(0.01, 10000., 0.1, 2) }
 }
 fn size_control() -> NumericControl {
-    NumericControl::whole_pixels(1., 131072.)
+    NumericControl { mapping: crate::NumericMapping::Log, ..NumericControl::whole_pixels(1., 131072.) }
 }
 impl SelectionOptions {
     pub(crate) fn mode_command(mode: SelectionMode) -> crate::CommandId {
