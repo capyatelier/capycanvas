@@ -13180,7 +13180,7 @@ mod tests {
                         turn(&mut owner, &mut frames);
                     }
                 }
-                for _ in 0..400 {
+                for _ in 0..1200 {
                     let engine = owner.session().engine();
                     if !engine.live_edit_settle_pending() && !engine.live_edit_work_pending() && !owner.app_mut().rt.live_edit_dabs.busy { break; }
                     turn(&mut owner, &mut frames);

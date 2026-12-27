@@ -10359,6 +10359,7 @@ fn a_loaded_oil_stamp_carries_a_wet_colour_it_crosses_onto_the_paper_past_it() {
         }
         let tid = target(&doc);
         let mut brush = default_brush(preset);
+        brush.second_brush = None;
         brush.diameter = DIAMETER;
         brush.color_rgba_linear = [ochre[0], ochre[1], ochre[2], 1.0];
         let dabs = wet_stroke_dabs(&brush, tid, 16.0, 300.0, 32.0);

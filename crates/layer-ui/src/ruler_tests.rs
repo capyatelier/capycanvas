@@ -5308,7 +5308,7 @@ fn brush_guides_menu_switches_guides_none_perspective_directions_and_returns_to_
     assert!(s.rulers.snapping && s.command(CommandId::SnapRulers).selected, "picking a guide in magnet menu turns Snap on");
     assert!(s.guide_works(&parallel));
     let snapped = paint_straight_stroke(&mut s, &mut seq, Point { x: 200., y: 200. }, Point { x: 300., y: 280. }, 100_000_000);
-    assert!(snapped.iter().all(|d| (d.center.y - 200.).abs() < 1.0), "stroke catches newly chosen guide immediately");
+    assert!(snapped.iter().filter(|d| !d.is_second_tip()).all(|d| (d.center.y - 200.).abs() < 1.0), "stroke catches newly chosen guide immediately");
 
     invoke(&mut s, CommandId::SnapRulers);
     assert!(!s.rulers.snapping);

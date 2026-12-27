@@ -10,6 +10,7 @@ fn whole_page(origin: [u32; 2]) -> StampMerge {
 
 fn wet_style(change: impl FnOnce(&mut DabStyle)) -> DabStyle {
     let mut brush = default_brush(DefaultBrushPreset::HogFlat);
+    brush.second_brush = None;
     brush.diameter = 24.0;
     let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     change(&mut style);

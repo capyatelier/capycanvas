@@ -212,6 +212,13 @@ measured on low and mid tiers:
   1024 px 42.4 → 42.5, Airbrush 1024 px 56.6 → 55.5 (55.2–57.1 and 54.1–58.1),
   512 px 60.0 → 60.3. Gap p99, first ink and lift hold. Soft Eraser and Airbrush
   1024 px stay shared misses.
+- New and improved stamp brushes (2026-12-27, before → after on `9ca2d30bdc`; TB336FU
+  standing in for the TCL, 512 px at Fit, updates/s): 23 of the 25 new brushes
+  reach 67–111; Granulating Wash 54.2 and Flaky Spray 55.0 miss. Oil Paint
+  55.5 → 58.0, Gouache 48.4 → 50.3, Oil Stick 45.0 → 56.4 and Soft Layered
+  Gouache 54.5 → 71.8 gain. Second tips take Painting Knife 100.2 → 56.7, Pastel
+  Stipple 92.4 → 57.7 and Paper Towel 76.9 → 59.9 below the rate, and Acrylic Fan
+  105.8 → 66.3 stays above it.
 - Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
   TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
   G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the

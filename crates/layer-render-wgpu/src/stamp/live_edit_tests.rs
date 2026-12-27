@@ -2213,7 +2213,7 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
     let tiny_pressures: Vec<f32> = (0..=16).map(|i| if i <= 9 { 1.0 } else { 0.1 }).collect();
     let tiny_events = common_events(&tiny_pressures);
     let mut tiny_a = default_brush(DefaultBrushPreset::HogFlat);
-    tiny_a.grain = None;
+    (tiny_a.grain, tiny_a.second_brush) = (None, None);
     tiny_a.shape = BrushShape { follow_direction: 1.0, ..BrushShape::default() };
     tiny_a.path = Default::default();
     tiny_a.tip = BrushTip::AnalyticEllipse;
@@ -2296,7 +2296,7 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
         sub_eps.angle_radians = 0.0;
         sub_eps.hardness = 1.0;
         sub_eps.opacity = 1.0;
-        sub_eps.grain = None;
+        (sub_eps.grain, sub_eps.second_brush) = (None, None);
         sub_eps.diameter = 48.0;
         sub_eps.spacing = 0.005;
         sub_eps.flow = 0.0000024;

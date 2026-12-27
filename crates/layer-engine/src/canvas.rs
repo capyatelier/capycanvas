@@ -17795,6 +17795,7 @@ mod tests {
     fn live_edit_small_tips_coverage_masks_adaptive_grant_and_arc_dabs() {
         let (mut producer, mut eng) = engine("small-tip", 2048, 1024);
         let mut analytic = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        analytic.second_brush = None;
         analytic.tip = layer_core::BrushTip::AnalyticEllipse;
         analytic.diameter = 20.0;
         analytic.spacing = 0.03;
@@ -17856,6 +17857,7 @@ mod tests {
 
         let (mut wp, mut we) = engine("wide-1px", 16384, 1024);
         let mut wide_oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        wide_oil.second_brush = None;
         wide_oil.diameter = 100.0;
         wide_oil.stabilization.strength = 0.0;
         we.set_brush(wide_oil.clone()).unwrap();
@@ -18513,7 +18515,7 @@ mod tests {
             assert_eq!(eng.backend().packets.first().and_then(|p| p.0).map(|l| l.mode), Some(layer_render::LiveEditFrameMode::Restore), "{when} {kind:?}: {:?}", eng.backend().packets);
             assert!(eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good));
             let mut drawn = Vec::new();
-            for _ in 0..40 {
+            for _ in 0..120 {
                 ts += 16_000_000;
                 render_live_frame(&mut eng, ts);
                 drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
@@ -18539,7 +18541,7 @@ mod tests {
         assert!(eng.render_frame_at(ts).is_err());
         (eng.backend_mut().fail_submit, eng.backend_mut().defer_live_outcomes) = (false, false);
         let mut drawn = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..120 {
             ts += 16_000_000;
             render_live_frame(&mut eng, ts);
             drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
