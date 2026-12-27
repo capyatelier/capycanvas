@@ -401,6 +401,28 @@ mod navigation_controls {
     }
 
     #[test]
+    fn a_turned_screen_keeps_the_cursor_over_the_same_artwork_and_ends_a_trackpad_pinch() {
+        for platform in Platform::ALL {
+            for (turns, size) in [(1, [600, 1000]), (2, [1000, 600]), (3, [600, 1000])] {
+                let mut s = session(platform);
+                s.set_viewport([1000., 600.], [1000, 600]).unwrap();
+                let mut hover = event(&s, 5, PenPhase::Hover, 0.);
+                hover.surface_position = Point { x: 620., y: 260. };
+                s.cursor_input(Some(hover));
+                s.begin_indirect_pinch(5, true);
+                s.update_indirect_pinch([500., 300.], [500., 300.], 0.9, 0.9, 0., 6).unwrap();
+                let under = |s: &UiSession<Recorder>| s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+                let before = under(&s);
+                s.set_viewport_rotated(size.map(|v| v as f32), size, turns).unwrap();
+                let after = under(&s);
+                assert!((before.x - after.x).hypot(before.y - after.y) < 0.1, "{platform:?} {turns}: {before:?} became {after:?}");
+                assert!(s.finish_indirect_pinch(7, 7, false).is_none(), "{platform:?} {turns}");
+                assert!(!s.animating_view(), "{platform:?} {turns}");
+            }
+        }
+    }
+
+    #[test]
     fn a_pinch_far_past_the_smallest_zoom_leaves_a_usable_view() {
         for platform in Platform::ALL {
             let mut s = session(platform);

@@ -302,7 +302,7 @@ impl Camera {
         ]
     }
 
-    fn document_to_surface64(&self, point: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn document_to_surface64(&self, point: [f64; 2]) -> [f64; 2] {
         layer_core::Affine64(self.document_to_surface().map(f64::from)).map(point)
     }
 

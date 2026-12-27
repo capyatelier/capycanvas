@@ -6621,7 +6621,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map_err(error)?;
         }
         if resized || rotated {
+            let under_cursor = self.cursor.event.filter(|_| rotated)
+                .map(|event| self.state.camera.input_transform().map(event.surface_position));
             self.state.camera.resize_rotated(physical, turns);
+            if let (Some(event), Some(point)) = (self.cursor.event.as_mut(), under_cursor) {
+                let [x, y] = self.state.camera.document_to_surface64([point.x.into(), point.y.into()]);
+                event.surface_position = layer_core::Point { x: x as f32, y: y as f32 };
+            }
             self.touch.clear();
             self.interaction.gesture_camera = None;
             self.restored_view = None;
