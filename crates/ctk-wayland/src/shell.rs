@@ -1,5 +1,6 @@
 use crate::a11y::AccessibilityBridge;
 use crate::clock::WaylandEventClock;
+use crate::launch::{Activate, Launches};
 use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
@@ -87,6 +88,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::{self, ZxdgOutputV1}};
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
@@ -1560,6 +1562,8 @@ struct WaylandCompositorPlatform {
     tooltip_viewport: Option<WpViewport>,
     popup_cleared: calloop::channel::Sender<(PopupSlot, u64)>,
     frame_shadow: Option<Arc<FrameShadow<ShellState>>>,
+    launches: Launches,
+    activation: Option<XdgActivationV1>,
 }
 
 impl CompositorPlatform for WaylandCompositorPlatform {
@@ -1572,12 +1576,21 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         let xdg_surface = self.xdg_surface.clone();
         let conn = self.conn.clone();
         let frame_shadow = self.frame_shadow.clone();
+        let launches = self.launches.clone();
+        let activate = self.activation.clone().map(|activation| {
+            let (surface, conn) = (self.surface.clone(), conn.clone());
+            Arc::new(move |token| {
+                activation.activate(token, &surface);
+                let _ = conn.flush();
+            }) as Activate
+        });
         Some(Arc::new(move |serial, logical| {
             if let Some(shadow) = &frame_shadow { shadow.apply(logical); }
             xdg_surface.set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
             if serial != 0 {
                 xdg_surface.ack_configure(serial);
             }
+            launches.window_maps(&activate);
             let _ = conn.flush();
         }))
     }
@@ -1677,7 +1690,9 @@ pub struct WaylandEmbeddedSurface {
     pub screen_ppi: Option<u32>,
 }
 
-pub struct WaylandRuntimePlatform;
+pub struct WaylandRuntimePlatform {
+    pub launches: Launches,
+}
 
 impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
     fn thread_cpu_ms(&self) -> f64 {
@@ -1701,7 +1716,7 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
     ) -> Result<SpawnedShell<WaylandEmbeddedSurface>, String> {
-        spawn_shell_thread(config, shared, comp_tx, ui_tx)
+        spawn_shell_thread(config, self.launches, shared, comp_tx, ui_tx)
     }
 }
 
@@ -2339,6 +2354,7 @@ impl ShellState {
 
 fn spawn_shell_thread(
     config: ShellLaunchConfig,
+    launches: Launches,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2350,7 +2366,7 @@ fn spawn_shell_thread(
         .name("ctk-shell".into())
         .spawn(move || {
             let result = Connection::connect_to_env().map_err(|err| err.to_string()).and_then(|conn| {
-                run_shell(conn, config, shared, comp_tx, ui_tx, ready_tx, content_bind_rx)
+                run_shell(conn, config, launches, shared, comp_tx, ui_tx, ready_tx, content_bind_rx)
             });
             if let Err(err) = result {
                 eprintln!("ctk-shell error: {err}");
@@ -2364,9 +2380,11 @@ fn spawn_shell_thread(
     Ok((ready, content_bind_tx, Box::new(thread)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shell(
     conn: Connection,
     config: ShellLaunchConfig,
+    launches: Launches,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2391,6 +2409,7 @@ fn run_shell(
     let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
+    let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
     let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
     let pointer_gestures: Option<ZwpPointerGesturesV1> = globals.bind(&qh, 1..=3, ()).ok();
     let text_input_manager: Option<ZwpTextInputManagerV3> = globals.bind(&qh, 1..=1, ()).ok();
@@ -2499,6 +2518,8 @@ fn run_shell(
         tooltip_viewport: tooltip_viewport.clone(),
         popup_cleared,
         frame_shadow: frame_shadow.clone(),
+        launches,
+        activation,
     });
 
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
@@ -2690,6 +2711,7 @@ delegate_noop!(ShellState: ignore WlBuffer);
 delegate_noop!(ShellState: ignore WlSubcompositor);
 delegate_noop!(ShellState: ignore WlSubsurface);
 delegate_noop!(ShellState: ignore WpViewporter);
+delegate_noop!(ShellState: ignore XdgActivationV1);
 delegate_noop!(ShellState: ignore ZxdgExporterV2);
 delegate_noop!(ShellState: ignore ZxdgOutputManagerV1);
 

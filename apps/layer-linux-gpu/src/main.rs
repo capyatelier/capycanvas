@@ -1,15 +1,17 @@
 use std::time::Duration;
 
-use ctk_wayland::{Claim, SingleInstance};
+use ctk_wayland::{Claim, Launches, SingleInstance, launch_token};
 
 fn main() {
+    let token = launch_token();
+    let launches = Launches::new(token.clone());
     layer_linux_common::storage::open_installed_app_folders();
     let Some(launch) = layer_ui_owner::launch_args(std::env::args().skip(1)) else { std::process::exit(1) };
     let files = launch.files;
     let opens = layer_ui_owner::ForwardedOpens::default();
     let forward = opens.clone();
     let bus_name = format!("{}.Gpu", layer_linux_common::storage::APP_ID);
-    let instance = match SingleInstance::claim(&bus_name, &files, Box::new(move |files| forward.open(files))) {
+    let instance = match SingleInstance::claim(&bus_name, &files, token.as_deref(), launches.clone(), Box::new(move |files| forward.open(files))) {
         Ok(Claim::Forwarded) => {
             #[cfg(feature = "bench")]
             if let Some(bench) = &launch.bench {
@@ -23,7 +25,7 @@ fn main() {
             None
         }
     };
-    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, launch.window_size.unwrap_or([1200, 900])) {
+    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, launch.window_size.unwrap_or([1200, 900]), launches) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("Failed to launch Capy Canvas GPU UI: {err}");

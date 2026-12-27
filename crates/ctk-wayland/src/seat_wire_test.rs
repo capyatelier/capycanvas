@@ -2,6 +2,7 @@ use super::*;
 use ctk_runtime::linux::EventFdLoopWaker;
 use std::{io::Read, os::unix::net::UnixStream, time::Duration};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_display, wl_subcompositor};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;
 
 const GLOBALS: [&str; 3] = ["wl_compositor", "xdg_wm_base", "wl_seat"];
@@ -9,6 +10,7 @@ const VERSIONS: [u32; 3] = [6, 6, 9];
 const TABLET_GLOBAL: u32 = 9;
 const OUTPUT_GLOBALS: [(u32, &str, u32); 2] = [(10, "wl_output", 4), (11, "zxdg_output_manager_v1", 3)];
 const FRAME_GLOBALS: [(u32, &str, u32); 3] = [(12, "wl_subcompositor", 1), (13, "wp_viewporter", 1), (14, "wl_shm", 1)];
+const ACTIVATION_GLOBAL: u32 = 15;
 
 struct SeatServer {
     socket: UnixStream,
@@ -17,6 +19,7 @@ struct SeatServer {
     globals: [u32; 4],
     color_version: Option<u32>,
     tablet_manager: Option<u32>,
+    activation: Option<u32>,
     output: Option<[u32; 2]>,
     xdg_output_manager: u32,
     frame: bool,
@@ -31,7 +34,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, activation: None, output: None, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -49,9 +52,10 @@ impl SeatServer {
     fn announce_globals(&mut self) {
         let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
         let tablet = self.tablet_manager.map(|_| (TABLET_GLOBAL, "zwp_tablet_manager_v2", 1));
+        let activation = self.activation.map(|_| (ACTIVATION_GLOBAL, "xdg_activation_v1", 1));
         let outputs = self.output.map(|_| OUTPUT_GLOBALS).into_iter().flatten();
         let frame = self.frame.then_some(FRAME_GLOBALS).into_iter().flatten();
-        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(outputs).chain(frame) {
+        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(activation).chain(outputs).chain(frame) {
             let mut args = vec![name];
             args.extend(Self::string(interface));
             args.push(version);
@@ -86,6 +90,8 @@ impl SeatServer {
             }
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == TABLET_GLOBAL {
             self.tablet_manager = args.last().copied();
+        } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == ACTIVATION_GLOBAL {
+            self.activation = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && OUTPUT_GLOBALS.iter().any(|global| global.0 == args[0]) {
             if args[0] == OUTPUT_GLOBALS[1].0 { self.xdg_output_manager = *args.last().unwrap(); }
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && FRAME_GLOBALS.iter().any(|global| global.0 == args[0]) {
@@ -164,7 +170,9 @@ struct WireShell {
     shell: std::thread::JoinHandle<Result<(), String>>,
 }
 
-fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell {
+fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell { launched_wire_shell(conn, sink, Launches::new(None)) }
+
+fn launched_wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>, launches: Launches) -> WireShell {
     let (ui_tx, ui_rx) = mpsc::channel();
     let (comp_tx, comp_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -174,7 +182,7 @@ fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell {
     let shell_shared = Arc::clone(&shared);
     let shell = std::thread::spawn(move || run_shell(conn, ShellLaunchConfig {
         app_id: "ctk.wire-test".into(), title: String::new(), initial_size: [600, 500], min_size: [200, 200],
-    }, shell_shared, CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
+    }, launches, shell_shared, CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
        ShellUiSender::from_channel(ui_tx), ready_tx, bind_rx));
 
     WireShell { shared, comp_rx, ui_rx, ready_rx, shell }
@@ -1155,4 +1163,57 @@ fn maximize_and_unmaximize_keep_window_geometry_and_ack_atomic_with_commits() {
 
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
+}
+
+#[test]
+fn every_launch_is_finished_once_on_the_main_window_and_the_first_ones_just_before_its_first_frame() {
+    use ctk_runtime::platform::ChromeConfigure;
+    #[derive(Debug, PartialEq)]
+    enum Sent { Ack(u32), Activate(Vec<u32>), Commit }
+    for supported in [true, false] {
+        let (client, socket) = UnixStream::pair().unwrap();
+        let mut server = SeatServer::new(socket);
+        server.activation = supported.then_some(0);
+        let conn = Connection::from_socket(client).unwrap();
+        let launches = Launches::new(Some("own".into()));
+        let shell = launched_wire_shell(conn.clone(), Arc::new(Contacts(mpsc::channel().0, mpsc::channel().0)), launches.clone());
+        let xdg = loop {
+            let (object, opcode, args) = server.request();
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+        };
+        let next = |server: &mut SeatServer| loop {
+            let (object, opcode, args) = server.request();
+            if object == xdg && opcode == xdg_surface::REQ_ACK_CONFIGURE_OPCODE { return Some(Sent::Ack(args[0])); }
+            if Some(object) == server.activation && opcode == xdg_activation_v1::REQ_ACTIVATE_OPCODE { return Some(Sent::Activate(args)); }
+            if object == server.surface && opcode == wl_surface::REQ_COMMIT_OPCODE { return Some(Sent::Commit); }
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE { return None; }
+        };
+        let sent_until_pong = |server: &mut SeatServer, serial: u32| {
+            server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
+            std::iter::from_fn(|| next(server)).collect::<Vec<_>>()
+        };
+        let activated = |server: &SeatServer, id: &str| supported.then(|| Sent::Activate([SeatServer::string(id), vec![server.surface]].concat()));
+        launches.finish("second".into());
+        assert_eq!(next(&mut server), Some(Sent::Commit), "a launch waits for the first frame");
+        let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        shell.shared.composed_chrome.set_configure_committer(ready.compositor.composed_configure_committer().unwrap());
+        let surface = ready.embedded.surface_lease.downcast_ref::<WlSurface>().unwrap();
+        let present = |server: &mut SeatServer, serial: u32, generation: u64| {
+            shell.shared.composed_chrome.queue_configure(ChromeConfigure { generation, serial, logical: [600, 500], physical: [600, 500] });
+            shell.shared.composed_chrome.commit_configure(generation, [600, 500]);
+            surface.commit();
+            conn.flush().unwrap();
+            server.flush();
+        };
+        present(&mut server, 10, 1);
+        let expected: Vec<_> = [Some(Sent::Ack(10)), activated(&server, "own"), activated(&server, "second"), Some(Sent::Commit)].into_iter().flatten().collect();
+        assert_eq!(sent_until_pong(&mut server, 2), expected);
+        present(&mut server, 11, 2);
+        assert_eq!(sent_until_pong(&mut server, 3), [Sent::Ack(11), Sent::Commit], "a later configure finishes nothing again");
+        launches.finish("while idle".into());
+        if supported { assert_eq!(next(&mut server), activated(&server, "while idle"), "an idle window finishes a launch at once"); }
+        assert_eq!(sent_until_pong(&mut server, 4), []);
+        ready.shell.send(ShellCmd::CloseWindow);
+        shell.shell.join().unwrap().unwrap();
+    }
 }
