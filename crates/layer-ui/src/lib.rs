@@ -394,6 +394,10 @@ pub enum ToolbarControl {
     ToolOptions { #[serde(default, deserialize_with = "crate::lenient::fields")] style: ToolOptionsStyle },
     Panel { panel: Panel },
     Divider,
+    AlphaLock,
+    ClipToLayerBelow,
+    SwapColors,
+    PreviousTool,
 }
 pub const TOOLBAR_CONTROLS: &[ToolbarControl] = &[
     ToolbarControl::Command {
@@ -1841,8 +1845,17 @@ impl DocumentTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActionTileState {
+    pub alpha_lock_enabled: bool,
+    pub clip_enabled: bool,
+    pub previous_tool_enabled: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct UiState {
+    #[serde(skip)]
+    pub(crate) tile_actions: ActionTileState,
     pub fill_gesture:Option<FillGestureView>,
     pub pressure_calibration: Option<PressureCalibrationView>,
     pub tilt_calibration: Option<Box<TiltCalibrationView>>,

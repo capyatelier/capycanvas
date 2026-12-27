@@ -817,6 +817,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             tool_origin: None,
             files: document_files::DocumentFiles::default(),
             state: Box::new(UiState {
+                tile_actions: ActionTileState::default(),
                 fill_gesture:None,
                 pressure_calibration: None,
                 tilt_calibration: None,
@@ -5594,7 +5595,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
             UiAction::StepToolSetting { id, steps } => {
-                let setting = self.step_tool_setting_target(&id).or_else(|| self.bound_setting(&id))
+                let setting = self.step_tool_setting_target(&id)
+                    .or_else(|| (id != "strength").then(|| self.bound_setting(&id)).flatten())
                     .ok_or("This setting is not used by the selected tool")?;
                 let value = if setting.numeric == NumericControl::brush_size() {
                     step_brush_size(setting.value, steps).ok_or(NumericError::InvalidStep)
@@ -8350,6 +8352,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn step_tool_setting_target(&self, id: &str) -> Option<ToolSetting> {
+        if id == "strength" {
+            return self.resolve_slider_field(ToolbarNumericBinding::BrushStrength);
+        }
         let target = if id == "hardness"
             && matches!(self.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Brush })
         {
@@ -9270,7 +9275,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_shader_idle();
         regions |= self.update_toolbar_context();
         self.sync_phone_bound_sliders();
-        self.note_tool();
+        if self.note_tool() && self.refresh_commands() {
+            regions |= regions::COMMANDS;
+        }
         if regions & regions::CAMERA != 0 {
             self.storage_activity.touch();self.canvas_bar_camera_moved();
         }
@@ -9514,6 +9521,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.commands.push(self.command(id));
                 changed = true;
             }
+        }
+        let next_tiles = ActionTileState {
+            alpha_lock_enabled: if canvas_idle { self.active_alpha_lock_layer().is_some() } else { self.state.tile_actions.alpha_lock_enabled && !self.state.document_file.close_ready },
+            clip_enabled: if canvas_idle { self.active_clip_action().is_some() } else { self.state.tile_actions.clip_enabled && !self.state.document_file.close_ready },
+            previous_tool_enabled: if canvas_idle { self.previous_tool_restore().is_some() } else { self.state.tile_actions.previous_tool_enabled && !self.state.document_file.close_ready },
+        };
+        if self.state.tile_actions != next_tiles {
+            self.state.tile_actions = next_tiles;
+            changed = true;
         }
         if changed {
             self.state.layer_tools.footer = self.layer_footer();

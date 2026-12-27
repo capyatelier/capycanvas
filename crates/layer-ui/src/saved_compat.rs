@@ -590,10 +590,10 @@ fn saved_names(english:&Localizer)->Value {
     use ToolbarControl as C;
     let brush=brush_ids().next().unwrap();
     let controls=[C::ToolSlot{slot:ToolSlotId::Fill},C::Command{command:CommandId::Undo},C::Brush{id:brush},C::BrushSet{set:crate::brush_library::SetKey::Builtin(ToolGroup::Pen)},C::Size{tenths:120},C::Color,C::ColorPicker,
-        C::BrushSizeSlider,C::BrushStrengthSlider,C::ToolOptions{style:Default::default()},C::Panel{panel:Panel::Layers},C::Divider];
+        C::BrushSizeSlider,C::BrushStrengthSlider,C::ToolOptions{style:Default::default()},C::Panel{panel:Panel::Layers},C::Divider,C::AlphaLock,C::ClipToLayerBelow,C::SwapColors,C::PreviousTool];
     let control_kind=|control:&ToolbarControl|match control {C::ToolSlot{..}=>0,C::Command{..}=>1,C::Brush{..}=>2,C::BrushSet{..}=>3,C::Size{..}=>4,C::Color=>5,C::ColorPicker=>6,
-        C::BrushSizeSlider=>7,C::BrushStrengthSlider=>8,C::ToolOptions{..}=>9,C::Panel{..}=>10,C::Divider=>11};
-    assert_eq!(controls.iter().map(control_kind).collect::<std::collections::BTreeSet<_>>(),(0..=11).collect());
+        C::BrushSizeSlider=>7,C::BrushStrengthSlider=>8,C::ToolOptions{..}=>9,C::Panel{..}=>10,C::Divider=>11,C::AlphaLock=>12,C::ClipToLayerBelow=>13,C::SwapColors=>14,C::PreviousTool=>15};
+    assert_eq!(controls.iter().map(control_kind).collect::<std::collections::BTreeSet<_>>(),(0..=15).collect());
     let mut items=HeaderItem::COMPONENTS.to_vec();items.push(HeaderItem::Tool{control:controls[1]});
     let item_kind=|item:&HeaderItem|match item {HeaderItem::Capy=>0,HeaderItem::Menu=>1,HeaderItem::MenuLabels=>2,HeaderItem::Settings=>3,HeaderItem::Fullscreen=>4,
         HeaderItem::Workspaces=>5,HeaderItem::DocumentTitle=>6,HeaderItem::Clock=>7,HeaderItem::Battery=>8,HeaderItem::Space=>9,HeaderItem::Tool{..}=>10};

@@ -1980,3 +1980,125 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
     let width = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
     assert!(width.details.inputs.is_empty());
 }
+
+#[test]
+fn alpha_lock_clip_swap_colors_and_previous_tool_tiles_track_state_and_run() {
+    use crate::{KeyChord, Modifiers, ToolbarControl as C};
+    let mut s = session(Platform::Gtk);
+    let controls = [C::AlphaLock, C::ClipToLayerBelow, C::SwapColors, C::PreviousTool];
+    let catalog = crate::customization::tool_catalog(Platform::Gtk);
+    for control in controls {
+        assert!(catalog.iter().any(|choice| choice.control == control), "{control:?} in toolbar catalog");
+        let encoded = serde_json::to_string(&control).unwrap();
+        assert_eq!(serde_json::from_str::<C>(&encoded).unwrap(), control);
+    }
+
+    let panel = s.try_mutate_session(|m| m.workspace.layout.add_toolbar(None, "Quick", &controls)).unwrap();
+    let tile_id = |s: &UiSession<Recorder>, control: C| {
+        s.state.workspace.layout.panel(panel).unwrap().tiles().iter().find(|t| t.control == control).unwrap().id
+    };
+    let tile_view = |s: &UiSession<Recorder>, control: C| {
+        let snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+        snap.toolbar_tile(panel, tile_id(s, control), control).unwrap().clone()
+    };
+
+    assert_eq!((tile_view(&s, C::AlphaLock).enabled, tile_view(&s, C::AlphaLock).choice.selected), (true, false));
+    assert_eq!((tile_view(&s, C::ClipToLayerBelow).enabled, tile_view(&s, C::ClipToLayerBelow).choice.selected), (false, false));
+    assert_eq!((tile_view(&s, C::SwapColors).enabled, tile_view(&s, C::SwapColors).choice.selected), (true, false));
+    assert!(!tile_view(&s, C::PreviousTool).enabled);
+
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::AlphaLock) }).unwrap();
+    assert!(tile_view(&s, C::AlphaLock).choice.selected);
+    assert!(s.state.layer_tools.editing_layer.as_ref().unwrap().alpha_locked);
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::AlphaLock) }).unwrap();
+    assert!(!tile_view(&s, C::AlphaLock).choice.selected);
+
+    s.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    assert_eq!((tile_view(&s, C::ClipToLayerBelow).enabled, tile_view(&s, C::ClipToLayerBelow).choice.selected), (true, false));
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::ClipToLayerBelow) }).unwrap();
+    assert!(tile_view(&s, C::ClipToLayerBelow).choice.selected);
+    assert!(s.state.layer_tools.attachment.checked);
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::ClipToLayerBelow) }).unwrap();
+    assert!(!tile_view(&s, C::ClipToLayerBelow).choice.selected);
+
+    let fg_before = s.state.colors.foreground;
+    let bg_before = s.state.colors.background;
+    assert_ne!(fg_before, bg_before);
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::SwapColors) }).unwrap();
+    assert_eq!(s.state.colors.foreground, bg_before);
+    assert_eq!(s.state.colors.background, fg_before);
+    assert!(tile_view(&s, C::SwapColors).tooltip.contains('X'), "default shortcut shown in tooltip");
+
+    let start_preset = s.state.brush.preset;
+    s.dispatch(UiAction::Invoke { command: CommandId::Eraser }).unwrap();
+    assert!(tile_view(&s, C::PreviousTool).enabled);
+    assert_eq!(s.state.brush.tool, Tool::Eraser);
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::PreviousTool) }).unwrap();
+    assert_eq!(s.state.brush.preset, start_preset);
+    s.dispatch(UiAction::ActivateTile { panel, tile: tile_id(&s, C::PreviousTool) }).unwrap();
+    assert_eq!(s.state.brush.tool, Tool::Eraser);
+
+    let mut settings = s.state.settings.clone();
+    settings.shortcuts.insert(
+        "layer.alpha_lock".into(),
+        vec![KeyChord::new("k", Modifiers { command: false, shift: true, alt: true })],
+    );
+    s.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    assert!(tile_view(&s, C::AlphaLock).tooltip.contains("Shift+Alt+K"));
+}
+
+#[test]
+fn strength_step_keys_follow_the_strength_slider_across_brush_engines() {
+    use crate::{KeyChord, Modifiers, ToolbarNumericBinding};
+    let mut s = session(Platform::Gtk);
+    let defs: Vec<_> = crate::shortcut_definitions(Platform::Gtk).collect();
+    let dec = defs.iter().find(|d| d.id == "tool_setting.strength.decrease").expect("decrease strength shortcut");
+    let inc = defs.iter().find(|d| d.id == "tool_setting.strength.increase").expect("increase strength shortcut");
+    assert!(dec.repeat && inc.repeat);
+
+    let cases = [
+        (DefaultBrushPreset::Pencil, "flow"),
+        (DefaultBrushPreset::WatercolorWash, "watercolor_strength"),
+        (DefaultBrushPreset::LiquifyPush, "strength"),
+    ];
+    for (preset, expected_id) in cases {
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        let slider = ToolbarNumericBinding::BrushStrength.field(&s.state).expect("strength slider active");
+        assert_eq!(slider.id, expected_id, "{preset:?}");
+        s.dispatch(UiAction::SetBrushStrength { value: 0.50 }).unwrap();
+        let before = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+        assert!((before - 0.50).abs() < 1e-4, "{preset:?}");
+
+        s.dispatch(UiAction::StepToolSetting { id: "strength".into(), steps: -10. }).unwrap();
+        let lower = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+        assert!((lower - 0.40).abs() < 1e-4, "{preset:?}: expected 0.40, got {lower}");
+
+        s.dispatch(UiAction::StepToolSetting { id: "strength".into(), steps: 10. }).unwrap();
+        let raised = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+        assert!((raised - 0.50).abs() < 1e-4, "{preset:?}: expected 0.50, got {raised}");
+    }
+
+    let mut settings = s.state.settings.clone();
+    let dec_key = KeyChord::new("j", Modifiers { command: false, shift: true, alt: true });
+    let inc_key = KeyChord::new("k", Modifiers { command: false, shift: true, alt: true });
+    settings.shortcuts.insert("tool_setting.strength.decrease".into(), vec![dec_key.clone()]);
+    settings.shortcuts.insert("tool_setting.strength.increase".into(), vec![inc_key.clone()]);
+    s.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    s.dispatch(UiAction::SetBrushStrength { value: 0.60 }).unwrap();
+    let press = |s: &mut UiSession<Recorder>, chord: &KeyChord| {
+        let modifiers = Modifiers { command: chord.command, shift: chord.shift, alt: chord.alt };
+        s.input(crate::UiInput::Key { key: chord.key.clone(), latin: None, pressed: true, repeat: false, modifiers, editing: false, divider: None }).unwrap();
+        s.input(crate::UiInput::Key { key: chord.key.clone(), latin: None, pressed: false, repeat: false, modifiers, editing: false, divider: None }).unwrap();
+    };
+    press(&mut s, &dec_key);
+    assert!((ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value - 0.50).abs() < 1e-4);
+    press(&mut s, &inc_key);
+    assert!((ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value - 0.60).abs() < 1e-4);
+
+    s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+    assert!(ToolbarNumericBinding::BrushStrength.field(&s.state).is_none());
+    assert!(s.step_tool_setting_target("strength").is_none());
+    assert!(s.dispatch(UiAction::StepToolSetting { id: "strength".into(), steps: 10. }).is_err());
+    assert!(!s.command_catalog().iter().find(|e| e.id == "tool_setting.strength.increase").unwrap().enabled);
+}

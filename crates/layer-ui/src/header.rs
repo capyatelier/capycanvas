@@ -1345,6 +1345,17 @@ pub fn tool_state(state: &UiState, control: ToolbarControl) -> (bool, bool) {
         ToolbarControl::Size { tenths } => {
             (true, (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01)
         }
+        ToolbarControl::AlphaLock => (
+            state.tile_actions.alpha_lock_enabled,
+            state.layer_tools.mask_editing.is_none()
+                && state.layer_tools.editing_layer.as_ref().is_some_and(|l| l.alpha_locked),
+        ),
+        ToolbarControl::ClipToLayerBelow => (
+            state.tile_actions.clip_enabled,
+            state.layer_tools.mask_editing.is_none() && state.layer_tools.attachment.checked,
+        ),
+        ToolbarControl::SwapColors => (!state.document_file.close_ready, false),
+        ToolbarControl::PreviousTool => (state.tile_actions.previous_tool_enabled, false),
         _ => (true, false),
     }
 }

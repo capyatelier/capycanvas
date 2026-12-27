@@ -904,9 +904,10 @@ pub(crate) fn definitions(platform: Platform) -> &'static [(ShortcutDefinition, 
         [const { std::sync::OnceLock::new() }; Platform::ALL.len()];
     TABLES[platform as usize].get_or_init(|| build_definitions(platform))
 }
-const STEP_SETTINGS: [(&str, f32, MessageId, MessageId); 3] = [
+const STEP_SETTINGS: [(&str, f32, MessageId, MessageId); 4] = [
     ("size", 1., MessageId::SHORTCUT_DECREASE_BRUSH_SIZE, MessageId::SHORTCUT_INCREASE_BRUSH_SIZE),
     ("opacity", 10., MessageId::SHORTCUT_DECREASE_BRUSH_OPACITY, MessageId::SHORTCUT_INCREASE_BRUSH_OPACITY),
+    ("strength", 10., MessageId::SHORTCUT_DECREASE_BRUSH_STRENGTH, MessageId::SHORTCUT_INCREASE_BRUSH_STRENGTH),
     ("hardness", 10., MessageId::SHORTCUT_DECREASE_BRUSH_HARDNESS, MessageId::SHORTCUT_INCREASE_BRUSH_HARDNESS),
 ];
 

@@ -31,6 +31,8 @@ shortcut-increase-brush-size = Perbesar ukuran kuas
 shortcut-decrease-brush-opacity = Kurangi opasitas kuas
 
 shortcut-increase-brush-opacity = Tambah opasitas kuas
+shortcut-decrease-brush-strength = Kurangi kekuatan kuas
+shortcut-increase-brush-strength = Tambah kekuatan kuas
 
 shortcut-decrease-brush-hardness = Kurangi kekerasan kuas
 

@@ -493,6 +493,10 @@ impl ToolbarControl {
             Self::Color => "colors", Self::ColorPicker => "color-picker",
             Self::BrushStrengthSlider => "paint-flow",
             Self::ToolOptions { .. } => Panel::ToolSettings.icon(), Self::Panel { panel } => panel.icon(), Self::Divider => "minus",
+            Self::AlphaLock => "alpha-lock",
+            Self::ClipToLayerBelow => "clip",
+            Self::SwapColors => "color-swap",
+            Self::PreviousTool => "swap",
         }
     }
     pub fn action(self) -> Option<UiAction> {
@@ -505,6 +509,10 @@ impl ToolbarControl {
             Self::Size { tenths } => UiAction::SetBrushSize {
                 value: tenths as f32 / 10.,
             },
+            Self::AlphaLock => UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock },
+            Self::ClipToLayerBelow => UiAction::Layer { action: LayerAction::ToggleActiveClip },
+            Self::SwapColors => UiAction::Color { action: ColorAction::Swap },
+            Self::PreviousTool => UiAction::PreviousTool,
             Self::Color | Self::Panel { .. } | Self::Divider
             | Self::BrushSizeSlider | Self::BrushStrengthSlider | Self::ToolOptions { .. } => return None,
         })
@@ -1692,6 +1700,26 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
             localization.text(MessageId::WORKSPACE_TOOL_DIVIDER_DESCRIPTION).to_string(),
             control.icon(),
         ),
+        ToolbarControl::AlphaLock => (
+            localization.text(MessageId::RESOURCES_LAYER_MENU_ALPHA_LOCK).to_string(),
+            localization.text(MessageId::WORKSPACE_TOOL_ALPHA_LOCK_DESCRIPTION).to_string(),
+            control.icon(),
+        ),
+        ToolbarControl::ClipToLayerBelow => (
+            localization.text(MessageId::RESOURCES_LAYER_MENU_CLIP_TO_LAYER_BELOW).to_string(),
+            localization.text(MessageId::WORKSPACE_TOOL_CLIP_TO_LAYER_BELOW_DESCRIPTION).to_string(),
+            control.icon(),
+        ),
+        ToolbarControl::SwapColors => (
+            localization.text(MessageId::SHORTCUT_SWAP_COLORS).to_string(),
+            localization.text(MessageId::WORKSPACE_TOOL_SWAP_COLORS_DESCRIPTION).to_string(),
+            control.icon(),
+        ),
+        ToolbarControl::PreviousTool => (
+            localization.text(MessageId::SHORTCUT_PREVIOUS_TOOL).to_string(),
+            localization.text(MessageId::WORKSPACE_TOOL_PREVIOUS_TOOL_DESCRIPTION).to_string(),
+            control.icon(),
+        ),
     };
     ToolChoice {
         control,
@@ -1721,7 +1749,13 @@ pub(crate) fn tool_catalog_localized(platform: Platform, localization: &Localize
         .filter(|id| id.available_on(platform))
         .map(|command| ToolbarControl::Command { command })
         .chain(ToolSlotId::ALL.into_iter().map(|slot|ToolbarControl::ToolSlot {slot}))
-        .chain([ToolbarControl::Color])
+        .chain([
+            ToolbarControl::AlphaLock,
+            ToolbarControl::ClipToLayerBelow,
+            ToolbarControl::SwapColors,
+            ToolbarControl::PreviousTool,
+            ToolbarControl::Color,
+        ])
         .chain([ToolbarControl::ColorPicker, ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider, ToolbarControl::TOOL_OPTIONS])
         .chain([ToolbarControl::Divider])
         .chain(
@@ -1970,7 +2004,11 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
             tooltip = format!("{tooltip} · {reason}");
         }
         choice.selected = match control {
-            ToolbarControl::ColorPicker => {
+            ToolbarControl::ColorPicker
+            | ToolbarControl::AlphaLock
+            | ToolbarControl::ClipToLayerBelow
+            | ToolbarControl::SwapColors
+            | ToolbarControl::PreviousTool => {
                 let state = crate::tool_state(state, control);
                 enabled = state.0;
                 state.1

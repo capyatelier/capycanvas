@@ -387,7 +387,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn note_tool(&mut self) {
+    pub(super) fn note_tool(&mut self) -> bool {
         let tool = Some(self.current_tool_choice());
         if self.interaction.hold_base.is_none() && !self.operation.active() && self.interaction.tools[0] != tool {
             if matches!(
@@ -398,7 +398,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 self.interaction.tools = [tool, self.interaction.tools[0]];
             }
+            return true;
         }
+        false
     }
 
     pub(super) fn previous_tool_restore(&self) -> Option<Restore> {

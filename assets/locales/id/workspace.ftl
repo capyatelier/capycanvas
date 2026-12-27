@@ -820,6 +820,10 @@ workspace-tool-panel-description = Buka panel ini dalam laci
 workspace-tool-divider = Pemisah
 
 workspace-tool-divider-description = Pisahkan kelompok item bilah alat
+workspace-tool-alpha-lock-description = Biarkan area transparan lapisan aktif tidak berubah
+workspace-tool-clip-to-layer-below-description = Tampilkan lapisan aktif hanya pada bagian lapisan di bawah yang dilukis
+workspace-tool-swap-colors-description = Tukar warna latar depan dan latar belakang
+workspace-tool-previous-tool-description = Kembali ke alat atau kuas sebelumnya
 
 workspace-configure-menu = Atur { $name }…
 
