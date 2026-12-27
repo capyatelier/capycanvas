@@ -138,6 +138,21 @@ fn only_stamps_read_second_tip_settings() {
 }
 
 #[test]
+fn second_tip_roundness_keeps_the_side_the_tip_is_squashed_on() {
+    let mut brush = crate::tools::defaults(crate::tools::preset(dry_stamp()).unwrap());
+    for (aspect, shown, squashed) in [(0.3, 0.3, 0.5), (4., 0.25, 2.)] {
+        let second = Box::new(layer_core::BrushSnapshot { aspect, ..layer_core::BrushSnapshot::default() });
+        brush.second_brush = Some(layer_core::BrushSecond { brush: second, ..Default::default() });
+        let row = |brush: &layer_core::BrushSnapshot| crate::tool_settings::value(brush, "second_roundness");
+        assert_eq!(row(&brush), Some(shown));
+        for (value, expected) in [(shown, aspect), (0.5, squashed)] {
+            brush = crate::tool_settings::edit(&brush, "second_roundness", value, &english()).unwrap();
+            assert_eq!((row(&brush), brush.second_brush.as_ref().unwrap().brush.aspect), (Some(value), expected));
+        }
+    }
+}
+
+#[test]
 fn second_tip_changes_follow_reset_defaults_copies_type_changes_and_undo() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();

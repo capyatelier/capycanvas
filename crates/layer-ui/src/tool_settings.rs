@@ -917,16 +917,17 @@ fn set_second_count(brush: &mut BrushSnapshot, value: f32) -> bool {
 }
 
 fn get_second_roundness(brush: &BrushSnapshot) -> Option<f32> {
-    brush.is_stamp().then(|| {
-        brush.second_brush.as_ref().map_or(1.0, |second| (1.0 / second.brush.aspect).clamp(0.02, 1.0))
-    })
+    if !brush.is_stamp() {
+        return None;
+    }
+    brush.second_brush.as_ref().map_or(Some(1.0), |second| get_proportion(&second.brush))
 }
 
 fn set_second_roundness(brush: &mut BrushSnapshot, value: f32) -> bool {
     if !(0.02..=1.0).contains(&value) {
         return false;
     }
-    second_brush(brush).map(|second| second.brush.aspect = 1.0 / value).is_some()
+    second_brush(brush).is_some_and(|second| set_proportion(&mut second.brush, value))
 }
 
 fn get_second_rotation_jitter(brush: &BrushSnapshot) -> Option<f32> {
