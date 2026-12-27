@@ -1346,7 +1346,8 @@ impl Store {
         let submissions=page.coverage.submissions.capacity();
         page.coverage.commit(area,accuracy,&encoder.submission());
         self.submission_slots+=(page.coverage.submissions.capacity()-submissions) as u64;
-        page.value=rebuild_value(work,page.image.bytes());page.priority=self.victims.inflation.saturating_add(page.value);self.victims.touch(page);
+        if key.source.is_none() {page.value=rebuild_value(work,page.image.bytes());}
+        page.priority=self.victims.inflation.saturating_add(page.value);self.victims.touch(page);
         let pin=page.pin(&self.pinned);encoder.hold(pin);
         let coordinate=coordinates(area,page.coverage.written.level).next().expect("nonempty committed unit");
         self.changes.push(Change::Page(key.clone()));
@@ -5359,6 +5360,52 @@ mod fit_return_tests {
         }
         let missing=fit_keys.iter().filter(|key|!store.pages.contains_key(key)).count();
         assert_eq!(missing,0,"returning to Fit rebuilds {missing} of {} pages the pan pushed out",fit_keys.len());
+    }
+    #[test]
+    fn streamed_source_commits_keep_their_estimated_rebuild_cost() {
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let side=8;let extent=[side*PAGE_SIZE;2];
+        let document=super::super::tests::document_at(extent);
+        let id=document.scene().order().iter().find_map(|owner|document.scene().source_target(*owner).filter(|id|matches!(id,SourceTarget::Paint(_)))).unwrap();
+        let mut store=fixture_store(crate::test_support::packet(document.scene(),extent));
+        let window=WindowId::new();
+        let reduction=Key {source:Some(id),expression:Arc::new(graph::Expression::Source {id,frame:SourceFrame::at([0;2],[0;2]),extent,outside:0,pigment_only:false,tone:0}),
+            extent,color:r.document_color(),blend_space:layer_core::BlendSpace::Linear,level:3,coordinate:[0,0],format:wgpu::TextureFormat::Rgba8Unorm};
+        let disposable=Key {source:None,expression:Arc::new(graph::Expression::Color([1;4])),..reduction.clone()};
+        let cheaper=Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),level:0,..reduction.clone()};
+        let held=store.claim(&r,reduction.clone(),u64::MAX,window,Class::Visible).unwrap();
+        let bytes=held.bytes();
+        let original=store.pages[&reduction].value;
+        assert_eq!(original,rebuild_value(estimated_work(&reduction),bytes));
+        assert!(original>0);
+        let commit_region=|r:&mut WgpuRasterizer,store:&mut Store,coordinate:[u32;2]| {
+            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+            let write=store.prepare_write(reduction.clone(),page_rect(coordinate),Accuracy::Display,3).unwrap();
+            store.commit(write,0,&mut encoder);
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);
+            crate::test_support::complete(r);
+        };
+        commit_region(&mut r,&mut store,[0,0]);
+        assert_eq!(store.pages[&reduction].value,original);
+        drop(store.claim(&r,disposable.clone(),u64::MAX,window,Class::Visible).unwrap());
+        store.trim(bytes,Class::Visible);
+        assert!(!store.pages.contains_key(&disposable));
+        assert_eq!(store.victims.inflation,original);
+        commit_region(&mut r,&mut store,[1,0]);
+        assert_eq!(store.pages[&reduction].value,original);
+        assert_eq!(store.pages[&reduction].priority,original.saturating_add(original));
+        drop(held);
+        let peer_bytes=store.claim(&r,cheaper.clone(),u64::MAX,window,Class::Visible).unwrap().bytes();
+        assert_eq!(peer_bytes,bytes);
+        assert!(store.pages[&cheaper].value<original);
+        assert_eq!(store.pinned_bytes(),0);
+        assert!(!store.pages[&reduction].demand.protects(store.victims.epoch,Class::Visible));
+        assert!(!store.pages[&cheaper].demand.protects(store.victims.epoch,Class::Visible));
+        store.trim(bytes,Class::Visible);
+        assert!(store.pages.contains_key(&reduction),"the L3 source reduction must survive trimming against a cheaper equal-size peer");
+        assert!(!store.pages.contains_key(&cheaper));
+        store.trim(0,Class::Visible);
+        assert_eq!(store.bytes(),0);
     }
 }
 
