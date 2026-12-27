@@ -2,7 +2,7 @@ use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, Opened, Pixels,
 use crate::OwnerMsg;
 use ctk_runtime::platform::Outcome;
 use layer_core::{Document, authored::EvaluationContext};
-use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
+use layer_render_wgpu::snapshot::CaptureControl;
 use layer_ui::{ColorChangeChoice, ColorChangeDecision, ColorWorkflow, UiChange};
 use std::sync::mpsc;
 
@@ -20,7 +20,7 @@ enum Adoption {
 
 pub(super) struct ColorEdit {
     workflow: Box<ColorWorkflow>,
-    gpu: SnapshotGpu,
+    device: layer_core::MemoryDevice,
     job: Option<(u64, CaptureControl)>,
     adoption: Option<Adoption>,
 }
@@ -36,8 +36,8 @@ impl HostRequests {
         let Some(edit) = self.colors.get_mut(&id) else {
             let workflow = ColorWorkflow::begin(session, id.request)?;
             let context = session.engine().backend().capture_context()?;
-            let gpu = session.engine().backend().snapshot_gpu()?;
-            self.colors.insert(id, ColorEdit { workflow: Box::new(workflow), gpu, job: None, adoption: None });
+            let device = session.engine().backend().snapshot_gpu()?.memory_device();
+            self.colors.insert(id, ColorEdit { workflow: Box::new(workflow), device, job: None, adoption: None });
             self.running.insert(id, CaptureControl::default());
             self.submit_async(id, move || async move { ResultKind::Color(ColorResult::Context(context.resolve().await)) });
             return Ok(0);
@@ -47,13 +47,15 @@ impl HostRequests {
                 edit.cancel_job();
                 edit.workflow.candidate = None;
                 let Some(ColorChangeChoice { change, flattened }) = choice else { return Ok(0) };
-                let plan = match edit.workflow.select(Some(change), flattened) {
-                    Ok(plan) => plan,
+                let (plan, gpu) = match edit.workflow.select(Some(change), flattened)
+                    .and_then(|plan| Ok((plan, session.engine().backend().snapshot_gpu()?))) {
+                    Ok(prepared) => prepared,
                     Err(error) => return Ok(session.color_change_prepared(id.request, revision, Err(error))?.regions),
                 };
+                edit.device = gpu.memory_device();
                 let control = CaptureControl::default();
                 edit.job = Some((revision, control.clone()));
-                let (gpu, job) = (edit.gpu.clone(), (edit.workflow.original.clone(), edit.workflow.context.clone(), plan));
+                let job = (edit.workflow.original.clone(), edit.workflow.context.clone(), plan);
                 let owner = self.owner.clone();
                 let ((original, context, plan), cancel) = (job, control.clone());
                 self.previews.request_async(move || cancel.is_cancelled(), move || async move {
@@ -123,7 +125,7 @@ impl HostRequests {
             return Ok(0);
         }
         let workflow = &edit.workflow;
-        workflow.identity.validate(session, false, edit.gpu.same_device(&session.engine().backend().snapshot_gpu()?))?;
+        workflow.identity.validate(session, false, edit.device == session.engine().backend().snapshot_gpu()?.memory_device())?;
         let project = workflow.candidate.clone().ok_or("Color candidate is missing")?;
         let mut brush = session.engine().configured_brush().clone();
         layer_render::remap_document_colors(workflow.original.composition().color.space, project.composition().color.space, &mut brush);
@@ -156,7 +158,7 @@ impl HostRequests {
                         return Ok(None);
                     }
                     Some(Ok(())) if !cancelled => {
-                        let current = edit.gpu.same_device(&session.engine().backend().snapshot_gpu()?);
+                        let current = edit.device == session.engine().backend().snapshot_gpu()?.memory_device();
                         edit.workflow.prepare_commit(session, false, current)
                             .and_then(|prepared| session.commit_document_color_candidate(prepared, |_| {})).map(Some)
                     }

@@ -536,6 +536,12 @@ impl SharedHostTextures {
         }
     }
 
+    pub fn clear_extras(&self) {
+        if let Ok(mut extras) = self.extras.lock() {
+            extras.clear();
+        }
+    }
+
     pub fn remove_extra(&self, id: u64) {
         if let Ok(mut extras) = self.extras.lock() {
             extras.remove(&id);
@@ -732,6 +738,8 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     }
 
     fn canvas_gpu_failed(&self, error: &str) { self.chrome.open_canvas_gpu(Err(error.to_owned())); }
+
+    fn canvas_gpu_lost(&self) { self.chrome.canvas_gpu_lost(); }
 }
 
 struct UiOverlay(ctk_render::ChromeOverlay);

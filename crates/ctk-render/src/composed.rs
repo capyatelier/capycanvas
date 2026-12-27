@@ -431,6 +431,7 @@ impl ComposedChrome {
         let wakes = {
             let mut opening = self.canvas_gpu.lock().unwrap();
             match (&mut *opening, opened) {
+                (CanvasGpuOpening::Waiting(_), Err(_)) if self.composes() => return,
                 (CanvasGpuOpening::Waiting(waiting), opened) => {
                     let waiting = std::mem::take(waiting);
                     *opening = match opened {
@@ -441,12 +442,7 @@ impl ComposedChrome {
                 }
                 (CanvasGpuOpening::Opened(current), Ok(gpu)) if current.device != gpu.device => {
                     *current = gpu;
-                    *self.overlay_pipelines.lock().unwrap() = None;
-                    let mut slots = self.slots.lock().unwrap();
-                    slots.replace(Vec::new());
-                    (slots.frame, slots.committed) = (None, 0);
-                    slots.damage.clear();
-                    slots.ui_wake.clone().into_iter().collect()
+                    self.clear_frames().into_iter().collect()
                 }
                 _ => return,
             }
@@ -454,6 +450,26 @@ impl ComposedChrome {
         for wake in wakes {
             wake();
         }
+    }
+
+    pub fn canvas_gpu_lost(&self) {
+        let wake = {
+            let mut opening = self.canvas_gpu.lock().unwrap();
+            if !matches!(*opening, CanvasGpuOpening::Opened(_)) { return; }
+            let wake = self.clear_frames();
+            *opening = CanvasGpuOpening::Waiting(wake.clone().into_iter().collect());
+            wake
+        };
+        if let Some(wake) = wake { wake(); }
+    }
+
+    fn clear_frames(&self) -> Option<Present> {
+        *self.overlay_pipelines.lock().unwrap() = None;
+        let mut slots = self.slots.lock().unwrap();
+        slots.replace(Vec::new());
+        (slots.frame, slots.committed) = (None, 0);
+        slots.damage.clear();
+        slots.ui_wake.clone()
     }
 
     pub fn gpu(&self) -> Option<CanvasGpu> {

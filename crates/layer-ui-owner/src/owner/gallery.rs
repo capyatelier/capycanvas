@@ -1068,11 +1068,15 @@ impl OwnerGallery {
     fn retire_unused_texture(&mut self, id: u64) { if !self.texture_in_use(id) { self.slots.retire(id); } }
     fn set_flight(&mut self, next: Option<GalleryFlight>) {
         (self.close_borrow, self.private_open, self.opening_target, self.held_open) = (None, None, None, None);
-        if let Some(prev) = std::mem::replace(&mut self.flight, next) {
-            let p = prev.presented.map(|(id, _)| id);
-            if let Some(id) = p { self.retire_unused_texture(id); }
-            if let Some(id) = prev.whole && Some(id) != p { self.retire_unused_texture(id); }
-        }
+        self.release_flight_pictures();
+        self.flight = next;
+    }
+    fn release_flight_pictures(&mut self) -> bool {
+        let Some(flight) = &mut self.flight else { return false };
+        let (p, w) = (flight.presented.take().map(|(id, _)| id), flight.whole.take());
+        if let Some(id) = p { self.retire_unused_texture(id); }
+        if let Some(id) = w && Some(id) != p { self.retire_unused_texture(id); }
+        p.is_some() || w.is_some()
     }
     fn detached_borrow_matches(&self, key: DrawingKey) -> bool {
         self.tabs.values().any(|t| t.key == key) || self.in_flight_writes.values().any(|w| w.key == key)
@@ -2586,13 +2590,16 @@ impl OwnerRuntime {
         if self.gallery.detached_borrow_matches(key) { return; }
         self.gallery.close_borrow = None;
         self.gallery.paper_colors.remove(&key);
-        let (p, w) = self.gallery.flight.as_mut().map_or((None, None), |f| {
-            f.paper_color = None;
-            (f.presented.take().map(|(id, _)| id), f.whole.take())
-        });
-        if let Some(id) = p { self.gallery.retire_unused_texture(id); }
-        if let Some(id) = w && Some(id) != p { self.gallery.retire_unused_texture(id); }
-        if p.is_some() || w.is_some() { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
+        if let Some(flight) = &mut self.gallery.flight { flight.paper_color = None; }
+        if self.gallery.release_flight_pictures() { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
+    }
+
+    pub(super) fn release_canvas_gpu(&mut self) {
+        self.gallery.snapshot_gpu = None;
+        self.host_textures.clear_extras();
+        self.gallery.release_flight_pictures();
+        let live: Vec<u64> = self.gallery.tabs.values_mut().filter_map(|tab| tab.live_texture.take()).map(|(id, _)| id).collect();
+        for id in live { self.gallery.retire_unused_texture(id); }
     }
 
     fn return_to_drawing_folder(&mut self) {
@@ -2910,10 +2917,7 @@ impl OwnerRuntime {
         let context = is_active
             .then(|| session.engine().backend().capture_context())
             .transpose()?;
-        let gpu = is_active
-            .then(|| session.engine().backend().snapshot_gpu().ok())
-            .flatten()
-            .or_else(|| self.gallery.snapshot_gpu.clone());
+        let gpu = self.session.engine().backend().snapshot_gpu().ok().or_else(|| self.gallery.snapshot_gpu.clone());
         let expected_fp = session.destination_fingerprint().cloned();
         let existing_ref = self
             .gallery
@@ -22316,6 +22320,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_canvas_leaves_no_gallery_picture_on_its_device() {
+        use ctk_runtime::platform::HostTextureSource;
+        let (dir, roots) = temp_roots("stopped-canvas-pictures");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).expect("GPU");
+        owner.set_artwork_capture_texture(Some(rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("closed drawing"),
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })));
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery && !o.runtime().snapshot.gallery.live_textures.is_empty()));
+        assert!(!owner.runtime().host_textures.latest().is_empty());
+
+        owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+        assert!(owner.runtime().host_textures.latest().is_empty());
+        let gallery = &owner.runtime().snapshot.gallery;
+        assert!(gallery.live_textures.is_empty() && gallery.flight.as_ref().is_none_or(|f| f.presented.is_none() && f.whole.is_none()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn retired_gallery_host_texture_stays_alive_until_presented_generation_passes() {
         let (dir, roots) = temp_roots("retired-tex-gen");
         let primary = dir.join("documents");
@@ -25883,7 +25920,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drawing_shown_after_the_canvas_stopped_twice_is_painted_again() {
+    fn a_canvas_restarts_each_time_after_it_painted_and_waits_for_the_next_drawing_when_it_never_painted() {
         let (dir, roots) = temp_roots("shown-after-canvas-stopped");
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
@@ -25901,12 +25938,17 @@ mod tests {
                 && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)
         };
 
-        owner.disconnect_next_spawn_before_startup();
-        owner.send(OwnerMsg::SelectDrawingTab(first.to_string()));
-        assert!(settle_until(&mut owner, |o| o.runtime().canvas_respawned && painted(o, first)), "the first failure restarts the canvas");
-        owner.disconnect_next_spawn_before_startup();
-        owner.send(OwnerMsg::SelectDrawingTab(second.to_string()));
-        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == second && o.canvas_stopped()), "the second failure stops it");
+        assert!(settle_until(&mut owner, |o| painted(o, second)));
+        for _ in 0..3 {
+            owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+            assert!(settle_until(&mut owner, |o| painted(o, second)), "a canvas that painted restarts when it stops");
+        }
+        owner.set_hold_presented(true);
+        owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+        assert!(!owner.canvas_stopped());
+        owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+        assert!(owner.canvas_stopped(), "a restarted canvas that never painted stays stopped");
+        owner.set_hold_presented(false);
         owner.send(OwnerMsg::SelectDrawingTab(first.to_string()));
         assert!(settle_until(&mut owner, |o| painted(o, first)), "a new canvas paints the next drawing");
         assert_eq!(owner.host_error(), None);

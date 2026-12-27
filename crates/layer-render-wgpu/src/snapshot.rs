@@ -152,11 +152,7 @@ impl SnapshotGpu {
     pub fn budget_snapshot(&self) -> Option<std::sync::Arc<layer_render::MemoryBudgetSummary>> { self.factory.budget_snapshot() }
     #[cfg(feature = "test-support")]
     pub fn on_gpu_done(&self, callback: impl FnOnce() + Send + 'static) { self.device.on_queue_done(&self.queue, callback); }
-    /// A host observation for stale asynchronous candidates; policy lives in
-    /// the shared workflow, while surface/device lifetime remains host-owned.
-    pub fn same_device(&self, other: &Self) -> bool {
-        *self.device == *other.device
-    }
+    pub fn memory_device(&self) -> layer_core::MemoryDevice { self.factory.memory_device() }
 
     pub fn memory_headroom(&self) -> Option<u64> {
         Some(self.factory.memory_budget().import_headroom_bytes())

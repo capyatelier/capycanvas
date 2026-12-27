@@ -1,8 +1,8 @@
 use layer_ui::{CommandId, CustomizationAction, Panel, UiAction};
 use layer_ui_app::TargetQuery;
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -27,6 +27,20 @@ fn rect_box(headless: &HeadlessApp, rect: [f32; 4]) -> Vec<u8> {
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
     a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 2)).count()
+}
+
+fn watch_replacement(chrome: &Arc<ctk_render::ComposedChrome>, lost: layer_host::DeviceWatch) -> std::thread::JoinHandle<Option<bool>> {
+    let chrome = Arc::clone(chrome);
+    std::thread::spawn(move || {
+        let (report, released) = std::sync::mpsc::channel();
+        let opened: Arc<dyn ctk_render::PresentChrome> = Arc::new(move || { let _ = report.send(lost.wait_released()); });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !matches!(chrome.canvas_gpu(&opened), Ok(None)) {
+            if Instant::now() > deadline { return None; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        released.recv_timeout(Duration::from_secs(20)).ok()
+    })
 }
 
 fn verify_device_loss(open_drawer: bool) {
@@ -68,15 +82,19 @@ fn verify_device_loss(open_drawer: bool) {
     });
 
     let lost = app.shared.composed_chrome.gpu().expect("the canvas GPU is open").device;
+    let released = watch_replacement(&app.shared.composed_chrome, layer_host::DeviceWatch::for_device(&lost));
     let presents = headless.canvas().presents();
+    headless.canvas().take_last_frame();
     lost.destroy();
     lost.poll(wgpu::PollType::Poll).ok();
+    drop(lost);
     assert!(headless.wait_until(Duration::from_secs(30), || {
         headless.advance_frame();
-        app.shared.composed_chrome.gpu().is_some_and(|gpu| gpu.device != lost)
+        released.is_finished()
             && headless.canvas().presents() > presents
             && app.query_owner().is_ok_and(|q| q.host_error.is_none() && q.frames_idle)
     }), "the canvas and its UI reopen on a new device: {:?}", app.query_owner().map(|q| q.host_error));
+    assert_eq!(released.join().unwrap(), Some(true), "nothing holds the lost device when its replacement opens");
     headless.wait_settled(Duration::from_secs(15)).expect("settled after the loss");
     assert_eq!(differing(&drawn, &stroke_box(&headless, center)), 0, "the replacement canvas shows the drawing");
     if let Some((tab_before, pixels_before)) = drawer_before {
@@ -96,6 +114,36 @@ fn verify_device_loss(open_drawer: bool) {
     headless.wait_settled(Duration::from_secs(15)).expect("settled after Undo");
     assert_eq!(differing(&blank, &stroke_box(&headless, center)), 0, "Undo removes the stroke drawn before the loss");
     headless.close();
+}
+
+#[test]
+fn a_device_lost_with_a_second_drawing_open_is_let_go_before_the_next_one_opens() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let directory = std::env::temp_dir().join(format!("capy-device-loss-{}", std::process::id()));
+    let roots = layer_ui_owner::StorageRoots::within(&directory);
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]).with_storage_roots(roots)).expect("launch headless app");
+    let app = headless.app();
+    headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("a drawing opened from the gallery");
+    app.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Navigator, visible: true } }).unwrap();
+    headless.wait_settled(Duration::from_secs(15)).expect("the first drawing shows its navigator");
+    let second = layer_ui::new_drawing(900, 700, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    app.open_project(second).expect("a second drawing opens beside the first");
+    let area = headless.wait_settled(Duration::from_secs(15)).expect("settled").work_area_logical.map(|v| v as f32);
+    app.dispatch(UiAction::SetBrushSize { value: 600.0 }).unwrap();
+    headless.wait_settled(Duration::from_secs(15)).expect("settled before the stroke");
+    headless.pen_stroke(&(0..=16).map(|i| ([area[0] + area[2] * (0.2 + i as f32 * 0.03), area[1] + area[3] * 0.5], 1.0)).collect::<Vec<_>>(), 1);
+    let lost = app.shared.composed_chrome.gpu().expect("the canvas GPU is open").device;
+    let released = watch_replacement(&app.shared.composed_chrome, layer_host::DeviceWatch::for_device(&lost));
+    lost.destroy();
+    drop(lost);
+    assert!(headless.wait_until(Duration::from_secs(30), || {
+        headless.canvas().take_last_frame();
+        headless.advance_frame();
+        released.is_finished() && app.query_owner().is_ok_and(|q| q.host_error.is_none() && q.frames_idle)
+    }), "the canvas reopens on a new device: {:?}", app.query_owner().map(|q| q.host_error));
+    assert_eq!(released.join().unwrap(), Some(true), "nothing holds the lost device when its replacement opens");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

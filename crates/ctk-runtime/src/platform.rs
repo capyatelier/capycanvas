@@ -131,12 +131,6 @@ pub trait HostTextureSource: MaybeSend + MaybeSync + 'static {
     }
 }
 
-pub struct GpuContext {
-    pub adapter: wgpu::Adapter,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-}
-
 pub trait GpuBackendFactory: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static {
     fn create_instance(&self) -> wgpu::Instance;
     fn on_shutdown(&self) {}

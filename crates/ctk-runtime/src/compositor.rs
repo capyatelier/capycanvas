@@ -1,7 +1,7 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::LatchSlot;
 use crate::platform::{
-    CompositorPlatform, GpuBackendFactory, GpuContext, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
+    CompositorPlatform, GpuBackendFactory, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
     PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
@@ -477,11 +477,17 @@ impl SurfaceOutput {
     }
 }
 
+fn popup_surface(instance: &wgpu::Instance, platform: &dyn CompositorPlatform, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
+    let surface = platform.create_popup_surface(instance, slot)?;
+    configure_hal_ui_surface(&surface);
+    Ok(surface)
+}
+
 struct PooledPopupState {
     composition: ctk_render::SurfaceComposition,
     slot: PopupSlot,
     output: SurfaceOutput,
-    target: PopupTarget,
+    target: Option<PopupTarget>,
     format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
     present_mode: wgpu::PresentMode,
@@ -521,8 +527,7 @@ impl PooledPopupState {
                     SurfaceOutput::default(),
                 )
             } else {
-                let wgpu_surface = platform.create_popup_surface(instance, slot)?;
-                configure_hal_ui_surface(&wgpu_surface);
+                let wgpu_surface = popup_surface(instance, platform, slot)?;
                 let caps = wgpu_surface.get_capabilities(adapter);
                 let format = pick_surface_format(&caps, platform.prefers_first_surface_format());
                 let alpha_mode = pick_alpha_mode(&caps);
@@ -538,13 +543,27 @@ impl PooledPopupState {
         Ok(Self {
             slot,
             output,
-            target,
+            target: Some(target),
             format,
             alpha_mode,
             present_mode,
             tracker: PopupSlotTracker::new(),
             composition: ctk_render::SurfaceComposition::new(format),
         })
+    }
+
+    fn release_gpu(&mut self) {
+        self.target = None;
+        self.composition.reopen();
+        self.tracker.reopen();
+    }
+
+    fn open_gpu(&mut self, instance: &wgpu::Instance, platform: &dyn CompositorPlatform) -> Result<(), String> {
+        self.target = Some(match platform.offscreen_format() {
+            Some(format) => PopupTarget::Offscreen { format, texture: None },
+            None => PopupTarget::Surface(popup_surface(instance, platform, self.slot)?),
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -556,6 +575,7 @@ impl PooledPopupState {
         platform: &dyn CompositorPlatform,
         shared: &SharedState<S>,
     ) {
+        let Some(target) = &mut self.target else { return };
         let Some(prepared) = self.tracker.prepare_render(platform.crops_swapchain()) else {
             return;
         };
@@ -573,9 +593,9 @@ impl PooledPopupState {
             view_formats: vec![self.format],
         };
         if prepared.needs_reconfig {
-            self.target.configure(device, &make_config());
+            target.configure(device, &make_config());
         }
-        let Some(frame) = self.target.acquire(device, make_config) else {
+        let Some(frame) = target.acquire(device, make_config) else {
             self.tracker.retry(prepared);
             return;
         };
@@ -859,11 +879,48 @@ fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode
         .unwrap_or(caps.alpha_modes[0])
 }
 
-struct CompositorLoop<App: CtkApp> {
+struct OpenGpu {
+    driver: CompositorDriver,
     texture_pools: TexturePoolManager,
     _app_textures: Vec<wgpu::Texture>,
+    host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
+    last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
+    current_extent: Option<BucketedExtent>,
+    font_epoch: u64,
+    work: GpuWorkTracker,
+    _adapter: wgpu::Adapter,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+}
+
+impl OpenGpu {
+    fn new<App: CtkApp>(
+        ctk_render::CanvasGpu { adapter, device, queue }: ctk_render::CanvasGpu,
+        pipelines: PipelineHost,
+        prewarm: Option<&JobLane>,
+        ui_tx: &UiSender<App::Snapshot, App::Query>,
+    ) -> Self {
+        let (renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&device, &queue, pipelines, prewarm, ui_tx);
+        Self {
+            driver: CompositorDriver::new(&device, &queue, renderer),
+            texture_pools: TexturePoolManager::default(),
+            _app_textures: app_textures,
+            host_texture_revisions: HashMap::new(),
+            last_published_backdrop: None,
+            current_extent: None,
+            font_epoch,
+            work: GpuWorkTracker::default(),
+            _adapter: adapter,
+            queue,
+            device,
+        }
+    }
+}
+
+struct CompositorLoop<App: CtkApp> {
+    gpu: Option<OpenGpu>,
+    composition: Option<SurfaceComposition>,
     tooltip_popup: PooledPopupState,
-    driver: CompositorDriver,
     pipelines: PipelineHost,
     prewarm: Option<JobLane>,
     awaiting_pipelines: bool,
@@ -874,16 +931,12 @@ struct CompositorLoop<App: CtkApp> {
     cross_fade: CrossFadeState,
     glass_classification: ctk_render::GlassClassification,
     latest_frame: Option<Arc<crate::state::Frame>>,
-    last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     active_elevated: usize,
     elevated_idle_deadline_ns: Option<u64>,
-    host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     motion: CompositorMotionState,
     scroll_order: ScrollInputOrder,
     configure: MainConfigureTracker,
     pending_damage: PendingSceneDamage,
-    current_extent: Option<BucketedExtent>,
-    font_epoch: u64,
     resident_fonts: &'static Arc<ctk::style::text_measure::ResidentFontStore>,
     current_scene_seq: u64,
     last_presented_scene_seq: u64,
@@ -895,7 +948,6 @@ struct CompositorLoop<App: CtkApp> {
     dirty_input_ns: u64,
     latest_ui_build_ns: u64,
     tick_gate: AnimationTickGate,
-    gpu_work: GpuWorkTracker,
     has_presented_once: bool,
     last_submitted_present_ns: u64,
     presents: bool,
@@ -905,10 +957,7 @@ struct CompositorLoop<App: CtkApp> {
     backlog: VecDeque<CompMsg>,
     rx: mpsc::Receiver<CompMsg>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
-    queue: wgpu::Queue,
-    device: wgpu::Device,
-    _adapter: wgpu::Adapter,
-    _instance: wgpu::Instance,
+    instance: wgpu::Instance,
     platform: Box<dyn CompositorPlatform>,
 }
 
@@ -935,19 +984,23 @@ struct AwaitingCanvasGpu<App: CtkApp> {
     body: Option<CompositorLoop<App>>,
 }
 
+fn hold_messages(rx: &mpsc::Receiver<CompMsg>, backlog: &mut VecDeque<CompMsg>) -> Handled {
+    loop {
+        match rx.try_recv() {
+            Ok(CompMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return Handled::Stop,
+            Ok(msg) => backlog.push_back(msg),
+            Err(mpsc::TryRecvError::Empty) => return Handled::Idle,
+        }
+    }
+}
+
 impl<App: CtkApp> LoopBody for AwaitingCanvasGpu<App> {
     fn handle(&mut self) -> Handled {
         if let Some(body) = &mut self.body {
             return body.handle();
         }
         let Some(start) = self.start.as_mut() else { return Handled::Stop };
-        loop {
-            match start.rx.try_recv() {
-                Ok(CompMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return Handled::Stop,
-                Ok(msg) => self.backlog.push_back(msg),
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
-        }
+        if hold_messages(&start.rx, &mut self.backlog) == Handled::Stop { return Handled::Stop; }
         let gpu = match start.shared.composed_chrome.canvas_gpu(&self.wake) {
             Ok(Some(gpu)) => gpu,
             Ok(None) => return Handled::Idle,
@@ -959,8 +1012,7 @@ impl<App: CtkApp> LoopBody for AwaitingCanvasGpu<App> {
         let start = self.start.take().expect("the compositor start is held until the canvas GPU opens");
         let shared = Arc::clone(&start.shared);
         shared.composed_chrome.compose(self.wake.clone());
-        let canvas_gpu = GpuContext { adapter: gpu.adapter, device: gpu.device, queue: gpu.queue };
-        match CompositorLoop::new(start, canvas_gpu, std::mem::take(&mut self.backlog)) {
+        match CompositorLoop::new(start, gpu, std::mem::take(&mut self.backlog)) {
             Ok(mut body) => {
                 let handled = body.handle();
                 self.body = Some(body);
@@ -1074,7 +1126,7 @@ fn sync_host_texture_entries<T: Clone + PartialEq>(
 impl<App: CtkApp> CompositorLoop<App> {
     fn new(
         CompositorStart { prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx }: CompositorStart<App>,
-        gpu: GpuContext,
+        gpu: ctk_render::CanvasGpu,
         backlog: VecDeque<CompMsg>,
     ) -> Result<Self, String> {
         let instance = gpu_factory.create_instance();
@@ -1085,23 +1137,16 @@ impl<App: CtkApp> CompositorLoop<App> {
             shared.composed_chrome.set_feedback_requester(request_until_presented(&shared.telemetry, request));
         }
         let output = SurfaceOutput::default();
-        let device = gpu.device;
-        let queue = gpu.queue;
-        let adapter = gpu.adapter;
-
-        let (ui_renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&device, &queue, pipelines.clone(), prewarm.as_ref(), &ui_tx);
-        let driver = CompositorDriver::new(&device, &queue, ui_renderer);
-
         let tooltip_popup =
-            PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Tooltip)?;
+            PooledPopupState::new(&instance, &gpu.adapter, platform.as_ref(), PopupSlot::Tooltip)?;
+        let gpu = OpenGpu::new::<App>(gpu, pipelines.clone(), prewarm.as_ref(), &ui_tx);
 
         let presents = shared.shell.lifecycle().presents();
         shared.telemetry.ui_parked.store(!presents, Ordering::Release);
         Ok(Self {
-            texture_pools: TexturePoolManager::default(),
-            _app_textures: app_textures,
+            gpu: Some(gpu),
+            composition: None,
             tooltip_popup,
-            driver,
             pipelines,
             prewarm,
             awaiting_pipelines: false,
@@ -1112,16 +1157,12 @@ impl<App: CtkApp> CompositorLoop<App> {
             cross_fade: CrossFadeState::default(),
             glass_classification: ctk_render::GlassClassification::default(),
             latest_frame: None,
-            last_published_backdrop: None,
             active_elevated: 0,
             elevated_idle_deadline_ns: None,
-            host_texture_revisions: HashMap::new(),
             motion: CompositorMotionState::new(),
             scroll_order: ScrollInputOrder::default(),
             configure: MainConfigureTracker::default(),
             pending_damage: PendingSceneDamage::default(),
-            current_extent: None,
-            font_epoch,
             resident_fonts: ctk::style::text_measure::shared_resident_fonts(),
             current_scene_seq: 0,
             last_presented_scene_seq: 0,
@@ -1133,7 +1174,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             dirty_input_ns: 0,
             latest_ui_build_ns: 0,
             tick_gate: AnimationTickGate::default(),
-            gpu_work: GpuWorkTracker::default(),
             has_presented_once: false,
             last_submitted_present_ns: 0,
             presents,
@@ -1143,48 +1183,52 @@ impl<App: CtkApp> CompositorLoop<App> {
             backlog,
             rx,
             thread_cpu_ms,
-            queue,
-            device,
-            _adapter: adapter,
-            _instance: instance,
+            instance,
             platform,
         })
     }
 
-    fn reopen(&mut self, gpu: ctk_render::CanvasGpu) {
-        let (renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&gpu.device, &gpu.queue, self.pipelines.clone(), self.prewarm.as_ref(), &self.ui_tx);
-        self.driver.reopen(&gpu.device, &gpu.queue, renderer);
-        (self._app_textures, self.font_epoch) = (app_textures, font_epoch);
-        for texture_id in std::mem::take(&mut self.texture_pools).bound_texture_ids() {
+    fn release_gpu(&mut self) {
+        let Some(gpu) = self.gpu.take() else { return };
+        for texture_id in gpu.texture_pools.bound_texture_ids() {
             let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
         }
-        self.tooltip_popup.composition.reopen();
-        self.tooltip_popup.tracker.reopen();
-        (self.device, self.queue, self._adapter) = (gpu.device, gpu.queue, gpu.adapter);
-        (self.awaiting_pipelines, self.gpu_work) = (false, GpuWorkTracker::default());
-        self.tick_gate.on_resume();
-        self.current_extent = None;
-        self.last_published_backdrop = None;
+        let mut composition = gpu.driver.composition;
+        composition.reopen();
+        self.composition = Some(composition);
+        self.tooltip_popup.release_gpu();
+        self.awaiting_pipelines = false;
         self.active_elevated = 0;
         self.elevated_idle_deadline_ns = None;
+    }
+
+    fn open_gpu(&mut self, gpu: ctk_render::CanvasGpu) {
+        let mut gpu = OpenGpu::new::<App>(gpu, self.pipelines.clone(), self.prewarm.as_ref(), &self.ui_tx);
+        if let Some(composition) = self.composition.take() { gpu.driver.composition = composition; }
+        self.gpu = Some(gpu);
+        if let Err(error) = self.tooltip_popup.open_gpu(&self.instance, self.platform.as_ref()) {
+            ctk_loop::report_error(format_args!("ctk-comp: tooltips have no surface on the new GPU: {error}"));
+        }
+        self.tick_gate.on_resume();
         self.pending_damage.mark_full();
         self.dirty = true;
     }
 
     fn sync_host_textures(&mut self) {
         let Some(source) = self.shared.telemetry.host_textures.lock().unwrap().clone() else { return };
+        let Some(gpu) = &mut self.gpu else { return };
         let changed = sync_host_texture_entries(
             source.latest().into_iter().map(|t| (t.id, t.revision, t.texture)),
-            &mut self.host_texture_revisions,
+            &mut gpu.host_texture_revisions,
             &self.shared.telemetry.synced_host_textures,
             &self.shared.telemetry.settled_scene_seq,
             |id, texture| match texture {
                 Some(texture) => {
                     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    self.driver.renderer.register_texture(&self.device, id, &view);
+                    gpu.driver.renderer.register_texture(&gpu.device, id, &view);
                     true
                 }
-                None => self.driver.renderer.unregister_texture(id),
+                None => gpu.driver.renderer.unregister_texture(id),
             },
         );
         if !changed.is_empty() { self.damage_textures(&changed); }
@@ -1212,8 +1256,9 @@ impl<App: CtkApp> CompositorLoop<App> {
             }
             CompMsg::SurfaceWorkingSpace { surface, space, output: preferred } => match surface {
                 None => {
-                    if self.output.update(&mut self.driver.composition, space, preferred) {
-                        self.driver.damage.clear();
+                    let Some(gpu) = &mut self.gpu else { return };
+                    if self.output.update(&mut gpu.driver.composition, space, preferred) {
+                        gpu.driver.damage.clear();
                         self.pending_damage.mark_full();
                         self.dirty = true;
                     }
@@ -1262,8 +1307,9 @@ impl<App: CtkApp> CompositorLoop<App> {
                 }
             }
             CompMsg::ReleaseTexture { texture_id } => {
-                if self.texture_pools.direct.remove(&texture_id).is_some() {
-                    self.driver.renderer.unregister_texture(texture_id);
+                let Some(gpu) = &mut self.gpu else { return };
+                if gpu.texture_pools.direct.remove(&texture_id).is_some() {
+                    gpu.driver.renderer.unregister_texture(texture_id);
                     let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
                 }
             }
@@ -1275,10 +1321,11 @@ impl<App: CtkApp> CompositorLoop<App> {
                 rgba,
             } => {
                 let painted = self.painted_textures();
-                if let Some(placed) = self.texture_pools.upload(
-                    &self.device,
-                    &self.queue,
-                    &mut self.driver.renderer,
+                let Some(gpu) = &mut self.gpu else { return };
+                if let Some(placed) = gpu.texture_pools.upload(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut gpu.driver.renderer,
                     key,
                     pool,
                     width,
@@ -1361,11 +1408,14 @@ impl<App: CtkApp> CompositorLoop<App> {
 impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     fn handle(&mut self) -> Handled {
         let mut handled = Handled::Idle;
-        if let Some(gpu) = self.shared.composed_chrome.gpu().filter(|gpu| gpu.device != self.device) {
-            self.reopen(gpu);
+        let canvas_gpu = self.shared.composed_chrome.gpu();
+        if canvas_gpu.as_ref().map(|gpu| &gpu.device) != self.gpu.as_ref().map(|gpu| &gpu.device) {
+            self.release_gpu();
+            if let Some(gpu) = canvas_gpu { self.open_gpu(gpu); }
             handled = Handled::Changed;
         }
-        if self.awaiting_pipelines && !self.driver.renderer.pipelines_pending() {
+        let Some(gpu) = &self.gpu else { return hold_messages(&self.rx, &mut self.backlog) };
+        if self.awaiting_pipelines && !gpu.driver.renderer.pipelines_pending() {
             self.awaiting_pipelines = false;
             handled = Handled::Changed;
         }
@@ -1519,7 +1569,8 @@ impl ContentYield {
 
 impl<App: CtkApp> CompositorLoop<App> {
     fn render_frame(&mut self) -> Option<u64> {
-        if self.presents && composition_awaits_pipelines(&mut self.driver.renderer, &mut self.driver.composition, &self.device, self.prewarm.as_ref()) {
+        let gpu = self.gpu.as_mut()?;
+        if self.presents && composition_awaits_pipelines(&mut gpu.driver.renderer, &mut gpu.driver.composition, &gpu.device, self.prewarm.as_ref()) {
             self.awaiting_pipelines = true;
             return None;
         }
@@ -1529,24 +1580,24 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         if resumed {
             self.tick_gate.on_resume();
-            self.driver.damage.clear();
+            gpu.driver.damage.clear();
             self.pending_damage.mark_full();
             self.dirty = true;
         }
 
         let cur_font_epoch = self.resident_fonts.epoch();
-        if cur_font_epoch != self.font_epoch && self.resident_fonts.is_ready() {
+        if cur_font_epoch != gpu.font_epoch && self.resident_fonts.is_ready() {
             let (font_cx, ep, _) = self.resident_fonts.snapshot_font_context();
-            self.driver.renderer.set_font_context(font_cx);
-            self.driver.renderer.set_text_locale(self.resident_fonts.locale());
-            self.font_epoch = ep;
+            gpu.driver.renderer.set_font_context(font_cx);
+            gpu.driver.renderer.set_text_locale(self.resident_fonts.locale());
+            gpu.font_epoch = ep;
             self.pending_damage.mark_full();
             self.dirty = true;
         }
-        if self.tooltip_popup.awaits_pipelines(&mut self.driver.renderer, &self.device, self.prewarm.as_ref()) {
+        if self.tooltip_popup.awaits_pipelines(&mut gpu.driver.renderer, &gpu.device, self.prewarm.as_ref()) {
             self.awaiting_pipelines = true;
         } else {
-            self.tooltip_popup.render_if_ready(&self.device, &self.queue, &mut self.driver.renderer, self.platform.as_ref(), &self.shared);
+            self.tooltip_popup.render_if_ready(&gpu.device, &gpu.queue, &mut gpu.driver.renderer, self.platform.as_ref(), &self.shared);
         }
 
         let now_ns = self.shared.now_ns();
@@ -1613,22 +1664,22 @@ impl<App: CtkApp> CompositorLoop<App> {
         if self.configure.pending.is_some() { self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns); }
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
-            .fitted(self.platform.crops_swapchain(), self.current_extent, !is_resizing && configure_serial == Some(0));
+            .fitted(self.platform.crops_swapchain(), gpu.current_extent, !is_resizing && configure_serial == Some(0));
         let shell_layout = self.shared.shell.layout.load();
         let corner_radius = shell_layout.outer_corner_radius();
-        let needs_reconfig = extent.needs_reconfigure(self.current_extent);
+        let needs_reconfig = extent.needs_reconfigure(gpu.current_extent);
         if needs_reconfig {
-            self.shared.composed_chrome.set_textures(&self.device, [(); 2].map(|_| {
+            self.shared.composed_chrome.set_textures(&gpu.device, [(); 2].map(|_| {
                 retained_target(
-                    &self.device,
+                    &gpu.device,
                     extent.swapchain,
                     "ui composed into canvas",
                     ctk_render::CHROME_FORMAT,
                     ctk_render::CHROME_USAGE,
                 )
             }));
-            self.current_extent = Some(extent);
-            self.driver.damage.clear();
+            gpu.current_extent = Some(extent);
+            gpu.driver.damage.clear();
             self.pending_damage.mark_full();
             self.shared
                 .telemetry
@@ -1689,8 +1740,8 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         ctk_render::classify_glass_into(active_scene, extent.physical, &mut self.glass_classification);
         let chrome_backdrop_style = render_frame.and_then(|f| f.chrome_backdrop.as_ref());
-        let still = self.driver.glass_still(&self.device, &self.queue, render_frame.and_then(|f| f.glass_still.as_ref()), extent.swapchain);
-        let backdrop_changed = match (chrome_backdrop_style, self.last_published_backdrop.as_deref()) {
+        let still = gpu.driver.glass_still(&gpu.device, &gpu.queue, render_frame.and_then(|f| f.glass_still.as_ref()), extent.swapchain);
+        let backdrop_changed = match (chrome_backdrop_style, gpu.last_published_backdrop.as_deref()) {
             (None, None) => false,
             (Some(s), Some(p)) => p.revision != s.revision
                 || p.regions != self.glass_classification.masks
@@ -1708,7 +1759,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             motion_active_before,
             self.animating,
             active_scene,
-            &self.driver.damage,
+            &gpu.driver.damage,
         ) {
             self.dirty = false;
             self.scene_replaced = false;
@@ -1737,7 +1788,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         let elevated_count = self.glass_classification.elevated.len();
         let (slot_idx, target_texture, elevated_textures, acquired_age, elevated_fresh) =
-            self.shared.composed_chrome.acquire_layers(&self.device, elevated_count)?;
+            self.shared.composed_chrome.acquire_layers(&gpu.device, elevated_count)?;
 
         let buffer_age = if needs_reconfig || self.pending_damage.full_redraw {
             0
@@ -1758,17 +1809,17 @@ impl<App: CtkApp> CompositorLoop<App> {
             period_ns,
             |outgoing| {
                 let out_cls = ctk_render::classify_glass(outgoing, extent.physical);
-                self.driver.capture_outgoing(&self.device, &self.queue, outgoing, extent.swapchain);
+                gpu.driver.capture_outgoing(&gpu.device, &gpu.queue, outgoing, extent.swapchain);
                 out_cls.masks.into_iter()
                     .chain(out_cls.elevated.into_iter().flat_map(|e| e.masks))
                     .map(tag_outgoing_mask)
                     .collect()
             },
         );
-        self.driver.composition.fade_outgoing(cross_fade);
-        let rendered = self.driver.render_layers(
-            &self.device,
-            &self.queue,
+        gpu.driver.composition.fade_outgoing(cross_fade);
+        let rendered = gpu.driver.render_layers(
+            &gpu.device,
+            &gpu.queue,
             slot_idx,
             &target_view,
             &elevated_views,
@@ -1778,9 +1829,9 @@ impl<App: CtkApp> CompositorLoop<App> {
             Some(active_scene),
         );
         let profile = rendered.profile;
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let earlier_gpu_done = self.gpu_work.caught_up();
-        self.queue.on_submitted_work_done(self.gpu_work.record());
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let earlier_gpu_done = gpu.work.caught_up();
+        gpu.queue.on_submitted_work_done(gpu.work.record());
 
         let total_cmds = active_scene.display_list.commands.len();
         let splits: Vec<usize> = self.glass_classification.elevated.iter().map(|e| e.split_idx).collect();
@@ -1807,17 +1858,17 @@ impl<App: CtkApp> CompositorLoop<App> {
                 blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions, elevated, still,
                 blurs_artwork: style.blurs_artwork,
             };
-            match self.last_published_backdrop.as_ref() {
+            match gpu.last_published_backdrop.as_ref() {
                 Some(prev) if **prev == next => Arc::clone(prev),
                 _ => {
                     #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "ChromeBackdrop uses Arc across native threads while Wasm textures are single-threaded"))]
                     let next = Arc::new(next);
-                    self.last_published_backdrop = Some(Arc::clone(&next));
+                    gpu.last_published_backdrop = Some(Arc::clone(&next));
                     next
                 }
             }
         });
-        if published_backdrop.is_none() { self.last_published_backdrop = None; }
+        if published_backdrop.is_none() { gpu.last_published_backdrop = None; }
         let ui_damage = rendered.base_damage;
         let elevated_damage = rendered.elevated_damage;
         let composed_configure = configure_serial.map(|serial| ctk_render::ChromeConfigure {
@@ -1892,7 +1943,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         if submitted_slot_ns != 0 {
             self.last_submitted_present_ns = submitted_slot_ns;
         }
-        self.current_extent = Some(extent);
+        gpu.current_extent = Some(extent);
         self.has_presented_once = true;
         self.configure.presented(cfg);
         if let Some(frame) = render_frame
@@ -1925,7 +1976,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.pending_damage.clear();
         self.dirty_input_ns = 0;
         self.latest_ui_build_ns = 0;
-        if self.driver.renderer.pipelines_pending() {
+        if gpu.driver.renderer.pipelines_pending() {
             self.awaiting_pipelines = true;
             self.dirty = true;
             self.pending_damage.mark_full();

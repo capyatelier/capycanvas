@@ -3852,16 +3852,6 @@ impl CompositorDriver {
         }
     }
 
-    pub fn reopen(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: UiRenderer) {
-        self.timestamps = TimestampRing::new(device, queue);
-        self.renderer = renderer;
-        self.damage.clear();
-        self.composition.reopen();
-        self.still = None;
-        self.prev_punches.clear();
-        self.clear_layer_state();
-    }
-
     fn clear_layer_state(&mut self) {
         self.prev_elevated_count = 0;
         self.last_layer_extent = [0; 2];

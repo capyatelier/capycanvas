@@ -73,6 +73,11 @@ struct NavigatorSurface {
     slot: NavigatorSlot,
     revision: u64,
 }
+impl Drop for NavigatorSurface {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() { *slot = None; }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceProbeInfo {
@@ -3861,6 +3866,9 @@ impl Worker {
                     None,
                 ),
             };
+        layer_host::gpu::release_failed_process_gpu(|| {
+            if let Some(chrome) = &chrome { chrome.canvas_gpu_lost(); }
+        })?;
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
         let instance = platform.create_instance();

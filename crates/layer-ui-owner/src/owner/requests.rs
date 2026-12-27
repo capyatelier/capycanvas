@@ -163,7 +163,7 @@ pub(super) struct SourcePrepared {
 
 struct SourceEdit {
     workflow: Box<layer_ui::SourceWorkflow>,
-    gpu: SnapshotGpu,
+    device: layer_core::MemoryDevice,
     rasterize: bool,
 }
 
@@ -986,7 +986,7 @@ impl HostRequests {
             let workflow = layer_ui::SourceWorkflow::begin(session, id.request)?;
             let context = session.engine().backend().capture_context()?;
             let rasterize = workflow.rasterize();
-            self.sources.insert(id, SourceEdit { workflow: Box::new(workflow.clone()), gpu: session.engine().backend().snapshot_gpu()?, rasterize });
+            self.sources.insert(id, SourceEdit { workflow: Box::new(workflow.clone()), device: session.engine().backend().snapshot_gpu()?.memory_device(), rasterize });
             let job = CaptureControl::default();
             self.running.insert(id, job.clone());
             self.submit_async(id, move || async move { ResultKind::SourcePrepared(prepare_source(workflow, Some(context), None, job.cancellation_flag()).await) });
@@ -1001,8 +1001,8 @@ impl HostRequests {
                 Ok(0)
             }
             Some(layer_ui::SourceDecision::Apply) => {
-                let SourceEdit { mut workflow, gpu, .. } = self.sources.remove(&id).ok_or("No source edit is open")?;
-                let current = gpu.same_device(&session.engine().backend().snapshot_gpu()?);
+                let SourceEdit { mut workflow, device, .. } = self.sources.remove(&id).ok_or("No source edit is open")?;
+                let current = device == session.engine().backend().snapshot_gpu()?.memory_device();
                 workflow.commit(session, false, current)?;
                 Ok(session.complete_document_request(id.request, Ok(true))?.regions)
             }
@@ -1021,9 +1021,9 @@ impl HostRequests {
             Some(_) => UiChange::default(),
             None => session.begin_source_dialog(id.request, workflow.adds_layer(), &workflow.original.interpretation, description)?,
         };
-        let current = edit.gpu.same_device(&session.engine().backend().snapshot_gpu()?);
-        let candidate = workflow.preview(session, image, job.is_cancelled(), current)?;
-        let (gpu, project, context) = (edit.gpu.clone(), workflow.project.clone(), workflow.context.clone());
+        let gpu = session.engine().backend().snapshot_gpu()?;
+        let candidate = workflow.preview(session, image, job.is_cancelled(), edit.device == gpu.memory_device())?;
+        let (project, context) = (workflow.project.clone(), workflow.context.clone());
         edit.workflow = workflow;
         self.running.insert(id, job.clone());
         self.submit_async(id, move || async move {

@@ -150,6 +150,10 @@ impl HeadlessCanvasHandle {
         self.shared.last_frame.lock().unwrap().clone()
     }
 
+    pub fn take_last_frame(&self) -> Option<ctk_headless::OffscreenFrameSnapshot> {
+        self.shared.last_frame.lock().unwrap().take()
+    }
+
     pub fn readback_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
         let frame = self.last_frame()?;
         Some((frame.extent, frame.readback_bgra8()))

@@ -97,6 +97,21 @@ fn healthy_cached<T: Clone>(cache: &std::sync::Mutex<Option<T>>, healthy: impl F
     Ok(None)
 }
 
+fn cached_process_gpu(lost: impl FnOnce(DeviceWatch)) -> Result<Option<ProcessGpu>, String> {
+    with_process_gpu(|cache| healthy_cached(cache, |gpu| gpu.watch.failure().is_none(), |ProcessGpu { factory, watch }| {
+        factory.retire_device_services().map_err(|error| error.to_string())?;
+        lost(watch);
+        Ok(())
+    }))
+}
+
+pub fn release_failed_process_gpu(release: impl FnOnce()) -> Result<(), String> {
+    cached_process_gpu(|watch| {
+        release();
+        if !watch.wait_released() { eprintln!("Canvas GPU: the lost device is still in use"); }
+    }).map(drop)
+}
+
 pub fn finish_process_gpu() -> Result<(), String> { with_process_gpu(finish_cached_gpu) }
 
 fn finish_cached_gpu(cache: &ProcessGpuCache) -> Result<(), String> {
@@ -111,21 +126,20 @@ fn finish_cached_gpu(cache: &ProcessGpuCache) -> Result<(), String> {
 }
 
 
-fn preferred_candidate<T>(candidates: impl IntoIterator<Item = T>, admitted: impl Fn(&T) -> bool, prefer: impl Fn(&T) -> bool, required: bool) -> Option<T> {
+fn preferred_candidate<T>(candidates: impl IntoIterator<Item = T>, admitted: impl Fn(&T) -> bool, prefer: impl Fn(&T) -> bool) -> Option<T> {
     let mut first = None;
     for candidate in candidates {
         if !admitted(&candidate) { continue; }
         if prefer(&candidate) { return Some(candidate); }
         if first.is_none() { first = Some(candidate); }
     }
-    if required { None } else { first }
+    first
 }
 
 #[derive(Clone, Copy)]
 pub enum AdapterChoice<'a> {
     Request(wgpu::PowerPreference),
     Prefer(&'a dyn Fn(&wgpu::Adapter) -> bool),
-    Require(&'a dyn Fn(&wgpu::Adapter) -> bool),
 }
 
 impl From<wgpu::PowerPreference> for AdapterChoice<'_> {
@@ -149,8 +163,7 @@ async fn select_adapter(
 ) -> Result<wgpu::Adapter, String> {
     let power_preference = match choice {
         AdapterChoice::Request(preference) => preference,
-        AdapterChoice::Prefer(preferred) | AdapterChoice::Require(preferred) => {
-            let required = matches!(choice, AdapterChoice::Require(_));
+        AdapterChoice::Prefer(preferred) => {
             if let Some(adapter) = preferred_candidate(
                 instance.enumerate_adapters(wgpu::Backends::all()).await,
                 |adapter| {
@@ -161,12 +174,8 @@ async fn select_adapter(
                             .is_none()
                 },
                 preferred,
-                required,
             ) {
                 return Ok(adapter);
-            }
-            if required {
-                return Err("The canvas GPU is still releasing its removed device".into());
             }
             wgpu::PowerPreference::None
         }
@@ -210,7 +219,7 @@ async fn process_gpu_optional_surface<'a>(
             .and_then(|s| surface_refusal(adapter, s, refusal))
             .map_or(Ok(()), |cause| Err(layer_ui::gpu_unsupported(localization, &cause)))
     };
-    if let Some(gpu) = with_process_gpu(|cache| healthy_cached(cache, |gpu| gpu.watch.failure().is_none(), |gpu| gpu.factory.retire_device_services().map_err(|error| error.to_string())))? {
+    if let Some(gpu) = cached_process_gpu(|_| ())? {
         return refused(gpu.factory.adapter()).map(|()| gpu);
     }
     let adapter = select_adapter(instance, surface, choice, refusal).await
@@ -294,6 +303,7 @@ struct Watched {
     lost: OnceLock<String>,
     error: OnceLock<String>,
     owners: std::sync::Mutex<Vec<std::sync::Weak<OwnerWake>>>,
+    released: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 #[must_use]
@@ -310,17 +320,27 @@ impl DeviceWatch {
         Self::observe(device)
     }
     pub fn observe(device: &wgpu::Device) -> Self {
-        let watch = Self::default();
+        let (held, released) = std::sync::mpsc::channel::<()>();
+        let watch = Self(Arc::new(Watched { released: Some(std::sync::Mutex::new(released)), ..Default::default() }));
         let lost = watch.clone();
         device.set_device_lost_callback(move |reason, message| {
             lost.latch(&lost.0.lost, || format!("Canvas GPU stopped ({reason:?}): {message}"));
         });
         let error = watch.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let _held = &held;
             error.latch(&error.0.error, || e.to_string());
         }));
         watch
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_released(&self) -> bool {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+        self.0.released.as_ref().is_none_or(|released| released.lock().unwrap().recv_timeout(LIMIT)
+            == Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn wait_released(&self) -> bool { true }
     pub fn lost(&self) -> Option<&str> {
         self.0.lost.get().map(String::as_str)
     }
@@ -361,12 +381,9 @@ mod tests {
 
     #[test]
     fn adapter_order_prefers_only_admitted_candidates() {
-        assert_eq!(preferred_candidate([1, 2, 3], |_| true, |candidate| *candidate > 1, false), Some(2));
-        assert_eq!(preferred_candidate([1, 2, 3], |candidate| *candidate != 1, |candidate| *candidate == 1, false), Some(2));
-        assert_eq!(preferred_candidate([1, 2, 3], |_| false, |_| true, false), None);
-        assert_eq!(preferred_candidate([1, 2, 3], |_| true, |candidate| *candidate > 1, true), Some(2));
-        assert_eq!(preferred_candidate([1, 2, 3], |candidate| *candidate != 1, |candidate| *candidate == 1, true), None);
-        assert_eq!(preferred_candidate([1, 2, 3], |_| true, |_| false, true), None);
+        assert_eq!(preferred_candidate([1, 2, 3], |_| true, |candidate| *candidate > 1), Some(2));
+        assert_eq!(preferred_candidate([1, 2, 3], |candidate| *candidate != 1, |candidate| *candidate == 1), Some(2));
+        assert_eq!(preferred_candidate([1, 2, 3], |_| false, |_| true), None);
     }
 
     #[test]
@@ -380,7 +397,7 @@ mod tests {
         let choose = |listed: &[&wgpu::AdapterInfo], refused: &[&str], compositor: Option<&str>, launcher: bool| {
             preferred_candidate(listed.iter().copied(),
                 |info| info.device_type != wgpu::DeviceType::Cpu && !refused.contains(&info.name.as_str()),
-                |info| prefers_compositor_adapter(info, compositor, launcher), false).map(|info| info.name.clone())
+                |info| prefers_compositor_adapter(info, compositor, launcher)).map(|info| info.name.clone())
         };
         let compositor = Some("0000:00:02.0");
         assert_eq!(choose(&[&intel, &nvidia, &llvmpipe], &[], compositor, false).as_deref(), Some("Intel"));

@@ -1926,6 +1926,7 @@ impl OwnerRuntime {
     }
 
     fn maybe_complete_document_frame(&mut self) {
+        self.canvas_respawned &= !self.matching_presented_receipt().is_some_and(|receipt| receipt.complete);
         let Some(baseline) = self.awaiting_document_frame else {
             return;
         };
@@ -2867,6 +2868,7 @@ impl OwnerRuntime {
         if self.session.rendering_suspended() {
             return Ok(());
         }
+        self.release_canvas_gpu();
         self.reset_navigator_host(true);
         ctk_runtime::platform::report_error(format_args!("capy-owner canvas stopped: {error}"));
         let change = self.session.suspend_renderer()?;
