@@ -1571,7 +1571,7 @@
     }
 
     #[test]
-    fn unreadable_stored_resource_rewrites_for_live_and_gone_owners_while_conflict_and_cancel_fail() {
+    fn unreadable_or_different_stored_resource_rewrites_for_live_and_gone_owners_while_cancel_fails() {
         use std::{future::Future,task::{Context,Poll,Waker}};
         let cancel=AtomicBool::new(false);
         let descriptor=RasterPlane::Color.descriptor(Default::default());
@@ -1641,7 +1641,11 @@
             location.read_source().evict();
             let _keep=if live_old_owner {Some(res_a)}else {drop(res_a);None};
             let (_res_b,input_b)=make_input(&b_bytes);
-            let error=store.store_inputs(vec![input_b],&cancel).wait().err().expect("readable differing bytes must conflict");
+            store.store_inputs(vec![input_b],&cancel).wait().unwrap().commit().unwrap();
+            assert_eq!(&*store.index[&shared_id].location.read_all().wait().unwrap(),&*b_bytes);
+            assert_eq!(&*location.read_all().wait().unwrap(),&*a_bytes);
+            let ((_a,a),(_b,b))=(make_input(&a_bytes),make_input(&b_bytes));
+            let error=store.store_inputs(vec![b,a],&cancel).wait().err().expect("one checkpoint holds one content per ID");
             assert!(error.contains("Conflicting immutable recovery resource bytes"),"{error}");
             store.index.clear();store.by_owner.clear();
         }

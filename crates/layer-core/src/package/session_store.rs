@@ -134,8 +134,10 @@ mod compaction;
 pub use compaction::{CompactionActivity,CompactionStep};
 use record::StoredRecord;
 struct IndexedResource {record:StoredRecord,location:Arc<StoreLocation>,owners:Vec<Weak<dyn Send+Sync>>}
+impl IndexedResource {
+    fn owned_by(&self,input:&StoreInput)->bool {self.owners.iter().any(|owner|owner.strong_count()!=0 && Weak::ptr_eq(owner,&input.owner))}
+}
 enum Existing {Match(Arc<StoreLocation>),Verify(Arc<StoreLocation>),Missing}
-enum VerifyOutcome {Equal,Unreadable}
 #[derive(Clone)]
 struct StoreInput {
     id:PortableId,record:StoredRecord,payload:Payload,length:u64,crc:u32,descriptor:[u8;32],owner:Weak<dyn Send+Sync>,
@@ -480,21 +482,18 @@ impl SessionStore {
         self.seal_compaction_output();
         self.validate_layout().await?;
         if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
-        let mut verified=BTreeMap::new();let mut unreadable=BTreeMap::new();
+        let mut verified=BTreeMap::new();let mut stale=BTreeMap::new();
         let mut owners=BTreeSet::new();let mut ids=BTreeSet::new();let mut bytes=0u64;
         for input in &inputs {
             check_cancelled(cancelled)?;
-            let missing=if let std::collections::btree_map::Entry::Vacant(slot)=unreadable.entry(input.id) {match self.existing(input)? {
+            let missing=stale.contains_key(&input.id) || match self.existing(input)? {
                 Existing::Match(_)=>false,
-                Existing::Verify(location)=>match verify_stored(&location,input,cancelled).await? {
-                    VerifyOutcome::Equal=>{verified.insert((input.id,input.owner_key()),location);false}
-                    VerifyOutcome::Unreadable=>{
-                        if self.append.is_some_and(|(pack,_)|pack==location.range().pack.id) {self.append=None;}
-                        slot.insert(input.owner_key());true
-                    }
+                Existing::Verify(location)=>match self.reusable(&location,input,cancelled).await? {
+                    Some(location)=>{verified.insert((input.id,input.owner_key()),location);false}
+                    None=>{stale.insert(input.id,input.owner_key());true}
                 },
                 Existing::Missing=>true,
-            }}else {true};
+            };
             if missing && owners.insert(input.owner_key()) && ids.insert(input.id) {
                 bytes=bytes.checked_add(input.length.max(1)).ok_or("Drawing storage size overflow")?;
             }
@@ -511,49 +510,43 @@ impl SessionStore {
             }
             let id=input.id;
             let key=(id,input.owner_key());
-            if let Some(location)=verified.get(&key).cloned() {
-                self.remember(input,location,&mut stored)?;
-            } else if unreadable.get(&id).is_some_and(|owner|*owner==key.1) {
-                unreadable.remove(&id);
-                bytes=bytes.saturating_add(input.length);pending_ids.insert(id);pending.push(input);
-            } else {
-                match self.existing(&input)? {
-                    Existing::Match(location)=>self.remember(input,location,&mut stored)?,
-                    Existing::Verify(location)=>match verify_stored(&location,&input,cancelled).await? {
-                        VerifyOutcome::Equal=>self.remember(input,location,&mut stored)?,
-                        VerifyOutcome::Unreadable=>{
-                            if self.append.is_some_and(|(pack,_)|pack==location.range().pack.id) {self.append=None;}
-                            bytes=bytes.saturating_add(input.length);pending_ids.insert(id);pending.push(input);
-                        },
-                    },
-                    Existing::Missing=>{bytes=bytes.saturating_add(input.length);pending_ids.insert(id);pending.push(input);},
-                }
+            let location=if let Some(location)=verified.get(&key) {Some(location.clone())}
+                else if stale.get(&id)==Some(&key.1) {stale.remove(&id);None}
+                else {match self.existing(&input)? {
+                    Existing::Match(location)=>Some(location),
+                    Existing::Verify(location)=>self.reusable(&location,&input,cancelled).await?,
+                    Existing::Missing=>None,
+                }};
+            match location {
+                Some(location)=>self.remember(input,location,&mut stored)?,
+                None if seen_ids.contains(&id)=>return Err("Conflicting immutable recovery resource bytes".into()),
+                None=>{bytes=bytes.saturating_add(input.length);pending_ids.insert(id);pending.push(input);},
             }
             if seen_ids.insert(id) {stored.ids.push(id);}
         }
         if !pending.is_empty() {self.append_inputs(pending,cancelled,&mut stored).await?;}
         Ok(stored)
     }
+    fn own_location(&self,input:&StoreInput)->Result<Option<Arc<StoreLocation>>,String> {
+        let Payload::Tile(tile)=&input.payload else {return Ok(None);};
+        tile.compressed.healthy()?;Ok(tile.compressed.location()?.filter(|location|Arc::ptr_eq(&location.range().pack.owner,&self._owner)))
+    }
+    async fn reusable(&mut self,location:&Arc<StoreLocation>,input:&StoreInput,cancelled:&AtomicBool)->Result<Option<Arc<StoreLocation>>,String> {
+        if let Some(own)=self.own_location(input)? {return Ok(Some(if own.verify().await.is_ok() {own}else {location.clone()}));}
+        if same_bytes(location,input,cancelled).await? {return Ok(Some(location.clone()));}
+        if self.append.is_some_and(|(pack,_)|pack==location.range().pack.id) {self.append=None;}
+        Ok(None)
+    }
     fn existing(&self,input:&StoreInput)->Result<Existing,String> {
-        if let Payload::Tile(tile)=&input.payload {tile.compressed.healthy()?;}
-        if let Payload::Tile(tile)=&input.payload && let Some(location)=tile.compressed.location()? && Arc::ptr_eq(&location.range().pack.owner,&self._owner) {
-            if location.length!=input.length || location.crc!=input.crc || location.descriptor!=input.descriptor {return Err("Conflicting immutable recovery resource descriptor".into());}
-            if let Some(entry)=self.index.get(&input.id) {
-                if entry.location.descriptor!=input.descriptor {return Err("Conflicting immutable recovery resource descriptor".into());}
-                return Ok(Existing::Match(entry.location.clone()));
-            }
-            return Ok(Existing::Match(location));
+        let own=self.own_location(input)?;
+        if let Some(entry)=self.index.get(&input.id).filter(|entry|entry.location.descriptor==input.descriptor) {
+            let same=own.is_some_and(|own|Arc::ptr_eq(&own,&entry.location)) || entry.owned_by(input);
+            return Ok(if same {Existing::Match(entry.location.clone())}else {Existing::Verify(entry.location.clone())});
         }
-        if let Some(entry)=self.index.get(&input.id) {
-            if entry.location.descriptor!=input.descriptor {return Err("Conflicting immutable recovery resource descriptor".into());}
-            if entry.owners.is_empty() || entry.owners.iter().any(|owner|owner.strong_count()!=0 && std::sync::Weak::ptr_eq(owner,&input.owner)) {
-                return Ok(Existing::Match(entry.location.clone()));
-            }
-            return Ok(Existing::Verify(entry.location.clone()));
-        }
+        if let Some(own)=own {return Ok(Existing::Match(own));}
         let key=input.owner_key();
         if let Some(entry)=self.by_owner.get(&key).and_then(|id|self.index.get(id))
-            && entry.owners.iter().any(|owner|owner.strong_count()!=0 && std::sync::Weak::ptr_eq(owner,&input.owner)) {
+            && entry.owned_by(input) {
             if entry.location.descriptor!=input.descriptor {return Err("Conflicting aliased resource descriptors".into());}
             return Ok(Existing::Match(entry.location.clone()));
         }
@@ -779,7 +772,8 @@ impl SessionStore {
             check_cancelled(cancelled)?;
             let range=stored.locations.as_ref().unwrap().get(&record.id).ok_or("Missing recovery pack location")?;
             let pack=packs[&range.pack].clone();
-            let location=self.index.get(&record.id).filter(|entry|entry.location.descriptor==record.descriptor).map(|entry|entry.location.clone())
+            let location=self.index.get(&record.id).map(|entry|entry.location.clone())
+                .filter(|location|{let at=location.range();(at.pack.id,at.offset,location.descriptor)==(range.pack,range.offset,record.descriptor)})
                 .unwrap_or_else(||Arc::new(StoreLocation::new(pack.clone(),pack.source(&self.reads),range.offset,record.length,record.crc,record.descriptor)));
             let stored_record=StoredRecord::parse(value.clone())?;
             self.index.entry(record.id).or_insert_with(||IndexedResource {record:stored_record,location:location.clone(),owners:Vec::new()});
@@ -990,24 +984,27 @@ impl StoreLocation {
         Self {range:Mutex::new(Arc::new(StoreRange {pack,source,offset})),length,crc,descriptor}
     }
     fn range(&self)->Arc<StoreRange> {self.range.lock().unwrap().clone()}
+    fn part(&self,offset:u64,length:usize)->Result<(Arc<StoreRange>,u64,Option<u32>),String> {
+        if offset.checked_add(length as u64).is_none_or(|end|end>self.length) {return Err("Stored resource range exceeds extent".into());}
+        let range=self.range();let start=range.offset+offset;Ok((range,start,(length as u64==self.length).then_some(self.crc)))
+    }
     pub(crate) fn read_source(&self)->ReadSource {self.range().source.clone()}
     async fn read_all(&self)->Result<Arc<[u8]>,String> {
-        let range=self.range();
         let length=usize::try_from(self.length).map_err(|_|"Stored resource exceeds address space")?;
         let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|"Stored resource allocation failed")?;
         let mut checksum=crc32fast::Hasher::new();
         while bytes.len()<length {
             let count=(length-bytes.len()).min(MAX_RANGE_BYTES);
-            let chunk=range.source.wait(range.offset+bytes.len() as u64,count)?.await?;
+            let chunk=self.wait(bytes.len() as u64,count).await?;
             checksum.update(&chunk);bytes.extend_from_slice(&chunk);
         }
         if checksum.finalize()!=self.crc {return Err("Recovery resource checksum failed".into());}Ok(bytes.into())
     }
     async fn verify(&self)->Result<(),String> {
-        let range=self.range();let mut offset=0;let mut checksum=crc32fast::Hasher::new();
+        let mut offset=0;let mut checksum=crc32fast::Hasher::new();
         while offset<self.length {
             let count=(self.length-offset).min(MAX_RANGE_BYTES as u64) as usize;
-            let bytes=range.source.wait(range.offset+offset,count)?.await?;checksum.update(&bytes);offset+=count as u64;
+            let bytes=self.wait(offset,count).await?;checksum.update(&bytes);offset+=count as u64;
         }
         if checksum.finalize()!=self.crc {return Err("Recovery resource checksum failed".into());}Ok(())
     }
@@ -1022,19 +1019,14 @@ impl ByteSource for StoreLocation {
     fn byte_len(&self)->u64 {self.length}
     fn resident_bytes(&self)->usize {0}
     fn poll(&self,offset:u64,length:usize)->Result<RangeState,String> {
-        if offset.checked_add(length as u64).is_none_or(|end|end>self.length) {return Err("Stored resource range exceeds extent".into());}
-        let range=self.range();range.source.poll(range.offset+offset,length)
+        let (range,start,crc)=self.part(offset,length)?;range.source.poll_range(start,length,crc)
     }
     fn wait(&self,offset:u64,length:usize)->super::store_io::FileFuture<'_,ByteRange> {
-        Box::pin(async move {
-            if offset.checked_add(length as u64).is_none_or(|end|end>self.length) {return Err("Stored resource range exceeds extent".into());}
-            let range=self.range();range.source.wait(range.offset+offset,length)?.await
-        })
+        Box::pin(async move {let (range,start,crc)=self.part(offset,length)?;range.source.wait_range(start,length,crc)?.await})
     }
     #[cfg(not(target_arch="wasm32"))]
     fn poll_on_worker(&self,offset:u64,length:usize)->Result<RangeState,String> {
-        if offset.checked_add(length as u64).is_none_or(|end|end>self.length) {return Err("Stored resource range exceeds extent".into());}
-        let range=self.range();range.source.wait_on_worker(range.offset+offset,length).map(RangeState::Ready)
+        let (range,start,crc)=self.part(offset,length)?;range.source.read_range_on_worker(start,length,crc).map(RangeState::Ready)
     }
 }
 #[derive(Default)]
@@ -1083,50 +1075,24 @@ impl StoreResources {
         }).collect(),length:self.extents.values().copied().sum()}
     }
 }
-async fn verify_stored(location:&StoreLocation,input:&StoreInput,cancelled:&AtomicBool)->Result<VerifyOutcome,String> {
+async fn same_bytes(location:&StoreLocation,input:&StoreInput,cancelled:&AtomicBool)->Result<bool,String> {
     use super::resources::{LeasedResources,ResourceInput};
     check_cancelled(cancelled)?;
-    if location.length!=input.length || location.crc!=input.crc || location.descriptor!=input.descriptor {
-        return Err("Conflicting immutable recovery resource descriptor".into());
+    let encoded=match &input.payload {Payload::Opaque(_)=>None,payload=>Some(LeasedResources::encoded(payload).await?)};
+    if location.length!=input.length || encoded.as_ref().is_some_and(|bytes|bytes.len() as u64!=input.length) {return Ok(false);}
+    let mut offset=0;
+    while offset<input.length {
+        let count=(input.length-offset).min(MAX_RANGE_BYTES as u64) as usize;
+        let chunk=match &input.payload {
+            Payload::Opaque(resource)=>LeasedResources::opaque(resource,offset,count,cancelled).await?,
+            _=>encoded.as_ref().unwrap().slice(offset as usize..offset as usize+count)?,
+        };
+        let stored=location.wait(offset,count).await;
+        check_cancelled(cancelled)?;
+        if !stored.is_ok_and(|stored|*stored==*chunk) {return Ok(false);}
+        offset+=count as u64;
     }
-    match &input.payload {
-        Payload::Opaque(resource)=>{
-            let mut offset=0;
-            while offset<input.length {
-                check_cancelled(cancelled)?;
-                let count=(input.length-offset).min(MAX_RANGE_BYTES as u64) as usize;
-                let incoming=resource.read_chunk_async(offset,count,cancelled).await.map_err(|error|error.to_string())?;
-                check_cancelled(cancelled)?;
-                let Ok(stored)=location.wait(offset,count).await else {
-                    check_cancelled(cancelled)?;
-                    return Ok(VerifyOutcome::Unreadable);
-                };
-                check_cancelled(cancelled)?;
-                if *stored!=*incoming {return Err("Conflicting immutable recovery resource bytes".into());}
-                offset+=count as u64;
-            }
-        }
-        payload=>{
-            let incoming=LeasedResources::encoded(payload).await?;
-            check_cancelled(cancelled)?;
-            if incoming.len() as u64!=input.length {return Err("Conflicting immutable recovery resource descriptor".into());}
-            let mut offset=0;
-            while offset<input.length {
-                check_cancelled(cancelled)?;
-                let count=(input.length-offset).min(MAX_RANGE_BYTES as u64) as usize;
-                let Ok(stored)=location.wait(offset,count).await else {
-                    check_cancelled(cancelled)?;
-                    return Ok(VerifyOutcome::Unreadable);
-                };
-                check_cancelled(cancelled)?;
-                if *stored!=incoming[offset as usize..offset as usize+count] {
-                    return Err("Conflicting immutable recovery resource bytes".into());
-                }
-                offset+=count as u64;
-            }
-        }
-    }
-    Ok(VerifyOutcome::Equal)
+    Ok(true)
 }
 async fn write_payload(file:&dyn super::store_io::StoreFile,offset:u64,input:&StoreInput,cancelled:&AtomicBool)->Result<(),String> {
     check_cancelled(cancelled)?;

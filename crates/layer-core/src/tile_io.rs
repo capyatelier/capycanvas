@@ -398,7 +398,7 @@ impl ReadSource {
     pub(crate) fn downgrade(&self)->WeakReadSource {WeakReadSource(Arc::downgrade(&self.0))}
     pub fn poll(&self,offset:u64,length:usize)->Result<RangeState,String> {self.poll_range(offset,length,None)}
     pub fn poll_checked(&self,offset:u64,length:usize,crc:u32)->Result<RangeState,String> {self.poll_range(offset,length,Some(crc))}
-    fn poll_range(&self,offset:u64,length:usize,crc:Option<u32>)->Result<RangeState,String> {
+    pub(crate) fn poll_range(&self,offset:u64,length:usize,crc:Option<u32>)->Result<RangeState,String> {
         if length==0 {self.key(offset,length)?;return Ok(RangeState::Ready(ByteRange::new(Arc::from([]),0..0)?));}
         let key=self.key(offset,length)?;self.0.released.store(false,Ordering::Release);
         let mut state=self.0.cache.0.state.lock().unwrap();let queued=state.queued.len();
@@ -419,7 +419,7 @@ impl ReadSource {
     }
     pub fn wait(&self,offset:u64,length:usize)->Result<ReadWait,String> {self.wait_range(offset,length,None)}
     pub(crate) fn wait_checked(&self,offset:u64,length:usize,crc:u32)->Result<ReadWait,String> {self.wait_range(offset,length,Some(crc))}
-    fn wait_range(&self,offset:u64,length:usize,crc:Option<u32>)->Result<ReadWait,String> {
+    pub(crate) fn wait_range(&self,offset:u64,length:usize,crc:Option<u32>)->Result<ReadWait,String> {
         let key=self.key(offset,length)?;self.0.released.store(false,Ordering::Release);
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_add(1,Ordering::Relaxed);
@@ -439,7 +439,7 @@ impl ReadSource {
     #[cfg(not(target_arch="wasm32"))]
     pub fn read_checked_on_worker(&self,offset:u64,length:usize,crc:u32)->Result<ByteRange,String> {self.read_range_on_worker(offset,length,Some(crc))}
     #[cfg(not(target_arch="wasm32"))]
-    fn read_range_on_worker(&self,offset:u64,length:usize,crc:Option<u32>)->Result<ByteRange,String> {
+    pub(crate) fn read_range_on_worker(&self,offset:u64,length:usize,crc:Option<u32>)->Result<ByteRange,String> {
         let wait=self.wait_range(offset,length,crc)?;
         wait.read_on_worker()
     }

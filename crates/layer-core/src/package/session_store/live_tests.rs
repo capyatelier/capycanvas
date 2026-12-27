@@ -29,6 +29,31 @@ fn document_editor(blob: Arc<TileBlob>) -> Editor {
 fn captured_editor(editor: &Editor) -> super::super::session::EditorCapture {
     editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap()
 }
+fn marked_tile(id: PortableId, mark: &[u8; 8]) -> Arc<TileBlob> {
+    let descriptor = RasterPlane::Color.descriptor(Default::default());
+    let mut pixels = vec![0; 256 * 256 * 4]; pixels[..8].copy_from_slice(mark);
+    let encoded = TileBlob::encode(descriptor, &pixels).unwrap().compressed_on_worker().unwrap().into_arc();
+    Arc::new(TileBlob::from_verified_resource(id, descriptor, encoded).unwrap())
+}
+fn paste(tile: Arc<TileBlob>, target: &mut Editor) {
+    let source = document_editor(tile);
+    let layer = source.document().working.occurrence.unwrap();
+    let (edit, _) = target.document().import_layers_edit(&source.document().snapshot(), &[layer], None, 0, [0; 2]).unwrap();
+    target.perform(edit).unwrap();
+}
+fn undo_and_paint(editor: &mut Editor) {
+    editor.undo().unwrap();
+    editor.perform(Edit::SetRaster {target: editor.document().working.target.unwrap(), revision: revision(blob(9))}).unwrap();
+}
+fn save(editor: &Editor) -> Vec<u8> {
+    let cancel = AtomicBool::new(false); let mut bytes = Vec::new();
+    super::super::codec::PreparedPackage::prepare(&editor.capture(1, Default::default()).unwrap(), None, &cancel).unwrap()
+        .write(&mut bytes, &cancel).unwrap();
+    bytes
+}
+fn marks(editor: &Editor) -> BTreeSet<[u8; 8]> {
+    editor.retained_tiles().blobs().unwrap().iter().map(|tile| tile.decode_on_worker().unwrap()[..8].try_into().unwrap()).collect()
+}
 fn tiles(blob: Arc<TileBlob>) -> RetainedTiles { RetainedTiles {sources: vec![blob], ..Default::default()} }
 fn pack_lengths(store: &SessionStore) -> BTreeMap<PathBuf, u64> {
     fs::read_dir(store.path.join("packs")).unwrap().map(|entry| {
@@ -399,7 +424,7 @@ fn stored_tile_identity_checks_worker_payload_without_reading_the_cold_owner() {
 }
 
 #[test]
-fn recovery_store_shares_pack_locations_across_equal_live_owners_and_rejects_crc_collisions() {
+fn recovery_store_shares_pack_locations_across_equal_live_owners() {
     let directory=Directory::new();let cancel=AtomicBool::new(false);
     let mut store=SessionStore::open(&directory.0).wait().unwrap();
     let first=blob(91);
@@ -441,16 +466,72 @@ fn recovery_store_shares_pack_locations_across_equal_live_owners_and_rejects_crc
     assert_eq!(restored.document().scene().order().len(),editor.document().scene().order().len());
     assert!(restored.redo().unwrap());
     assert_eq!(restored.document().scene().order().len(),pasted_capture.document.scene().order().len());
+}
 
-    let shared_id=PortableId::random();
-    let a=crate::authored::Resource::<[u8]>::with_id(shared_id,Arc::from([78,56,72,77,180,220,248,124]));
-    let b=crate::authored::Resource::<[u8]>::with_id(shared_id,Arc::from([65,11,137,195,3,223,87,218]));
-    assert_eq!(crc32fast::hash(&a),crc32fast::hash(&b));
-    let entry=|r:crate::authored::Resource<[u8]>|StoreInput::entry(&super::super::resources::ResourceEntry {kind:"capy.test/1",data:serde_json::json!({}),raw_encoding:"capy.test/1",payload:Payload::Encoded(r)},&cancel).unwrap();
-    store.store_inputs(vec![entry(a)],&cancel).wait().unwrap().commit().unwrap();
-    match store.store_inputs(vec![entry(b)],&cancel).wait() {
-        Err(error)=>assert!(error.contains("Conflicting immutable recovery resource bytes"),"{error}"),
-        Ok(_)=>panic!("CRC32 collision with differing bytes must be refused"),
+#[test]
+fn a_drawing_saves_after_equal_layers_are_pasted_again() {
+    let directory = Directory::new(); let cancel = AtomicBool::new(false);
+    let mut store = SessionStore::open(&directory.0).wait().unwrap();
+    let mut editor = document_editor(blob(7)); let id = PortableId::random();
+    for round in 1..=2 {
+        paste(marked_tile(id, b"plumless"), &mut editor);
+        store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
+        if round == 1 { undo_and_paint(&mut editor); }
+    }
+    save(&editor);
+}
+
+#[test]
+fn recovery_keeps_pasted_pixels_whose_id_an_earlier_session_stored() { paste_over_a_stored_id(true); }
+#[test]
+fn checkpoints_continue_after_pasting_pixels_whose_id_this_session_stored() { paste_over_a_stored_id(false); }
+fn paste_over_a_stored_id(restart: bool) {
+    let cancel = AtomicBool::new(false);
+    assert_eq!(crc32fast::hash(b"plumless"), crc32fast::hash(b"buckeroo"));
+    for mark in [b"buckeroo", b"capybara"] {
+        let directory = Directory::new(); let id = PortableId::random();
+        let mut store = SessionStore::open(&directory.0).wait().unwrap();
+        let mut editor = document_editor(blob(7)); let first = marked_tile(id, b"plumless");
+        paste(first.clone(), &mut editor);
+        store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
+        if restart {
+            drop(store); store = SessionStore::open(&directory.0).wait().unwrap();
+            editor = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor;
+        }
+        undo_and_paint(&mut editor); paste(marked_tile(id, mark), &mut editor);
+        store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
+        assert!(marks(&editor).contains(mark));
+        let current = store.generation_path(store.generation().unwrap());
+        drop(store); store = SessionStore::open(&directory.0).wait().unwrap();
+        assert!(marks(&store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor).contains(mark));
+        fs::write(current, b"damaged").unwrap();
+        assert!(marks(&store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor).contains(b"plumless"));
+
+        undo_and_paint(&mut editor); paste(first, &mut editor);
+        store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
+        assert!(marks(&store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor).contains(b"plumless"));
+    }
+}
+
+#[test]
+fn checkpoints_of_stored_content_write_no_resources_after_recovery() {
+    let cancel = AtomicBool::new(false);
+    for bytes in [&include_bytes!("../codec/fixtures/authored-filters.capy")[..], include_bytes!("../codec/fixtures/deflate-resources.capy"),
+        include_bytes!("../codec/fixtures/vector-objects.capy"), include_bytes!("../codec/fixtures/vector-future.capy")] {
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let super::super::codec::OpenOutcome::Candidate {artwork, ..} = super::super::codec::open(backing, ProjectLimits::default(), &cancel).unwrap() else { panic!("editable fixture") };
+        let directory = Directory::new(); let mut editor = Editor::new(Document::from_artwork(artwork).unwrap());
+        let mut written = None;
+        for _ in 0..2 {
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            if written.is_some() { editor = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor; }
+            for _ in 0..2 {
+                store.published_capture = None;
+                store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
+                let packs = pack_lengths(&store); assert!(!packs.is_empty());
+                assert_eq!(written.get_or_insert_with(|| packs.clone()), &packs);
+            }
+        }
     }
 }
 
