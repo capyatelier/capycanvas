@@ -759,7 +759,6 @@ pub(crate) fn stroke_grain_transform(
 
 pub(crate) struct BinnedBatch {
     pub tile_size: u32,
-    pub jobs: Vec<TileJob>,
     pub dabs: Vec<CompactDab>,
     pub encoded: Vec<CompactDab>,
     pub sources: Vec<u32>,
@@ -1363,7 +1362,6 @@ pub(crate) fn bin_dabs_shifted(
 
     BinnedBatch {
         tile_size,
-        jobs: Vec::with_capacity(sub_tiles.len()),
         dabs: compact_stream,
         encoded,
         sources,

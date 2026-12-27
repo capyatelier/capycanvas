@@ -3742,6 +3742,10 @@ impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
     }
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     pub(crate) fn forget(&mut self, matches: impl Fn(&K) -> bool) {
         self.entries.retain(|key, _| !matches(key));
     }

@@ -65,11 +65,26 @@ impl SlotPoolTestExt for SlotPool {
         self.max_slots = max_slots;
     }
     fn active_slots(&self) -> u32 {
-        let retired: u32 = self.retired.iter().map(|(_, s)| s.len() as u32).sum();
+        let retired: u32 = self.retired.iter().map(|(_, s, _)| s.len() as u32).sum();
         self.next_fresh.saturating_sub(self.free.len() as u32 + retired)
     }
     fn storage_bytes(&self) -> u64 {
         self.buffer._charge.bytes()
+    }
+}
+
+impl SlotPoolTestExt for BlockPool {
+    fn max_slots(&self) -> u32 {
+        self.block_max_slots()
+    }
+    fn set_max_slots(&mut self, max_slots: u32) {
+        self.set_block_max_slots(max_slots);
+    }
+    fn active_slots(&self) -> u32 {
+        BlockPool::active_slots(self)
+    }
+    fn storage_bytes(&self) -> u64 {
+        BlockPool::storage_bytes(self)
     }
 }
 
@@ -1401,6 +1416,7 @@ mod second_brush;
 mod wet_edge;
 mod wet_merge;
 mod pull;
+mod blocks;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
@@ -1556,11 +1572,11 @@ fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
     let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-    r.stamp.pools[StorageMode::Scalar.index()] = Some(SlotPool::with_max_slots(
+    r.stamp.pools[StorageMode::Scalar.index()] = Some(BlockPool::with_max_slots(
         &r.device,
         &r.raster_tiers.paint,
         StorageMode::Scalar,
-        66,
+        64,
     ));
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     let mut fill64 = Vec::new();
@@ -1588,6 +1604,10 @@ fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
     let before = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
     assert!((before[0] - 0.9).abs() < 1e-2 && (before[3] - 1.0).abs() < 1e-2);
 
+    let saved_limit = r.raster_tiers.raster.limit();
+    let used = r.raster_tiers.raster.used();
+    r.raster_tiers.raster.set_limit(used, 0);
+
     let overflow = [
         make_dab([32.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
         make_dab([96.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
@@ -1604,6 +1624,7 @@ fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
     );
     assert!(matches!(err, Err(GpuRasterError::StrokeMemory)));
     let _ = r.take_refused_stroke();
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
     submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
     let after_refusal = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
     assert_eq!(after_refusal, before);
@@ -1622,6 +1643,7 @@ fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
     submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
     let after_discard = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
     assert_eq!(after_discard, before);
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().block_count(), 1);
 }
 
 #[test]
@@ -1951,11 +1973,11 @@ fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
     let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-    r.stamp.pools[StorageMode::ColorSdr.index()] = Some(SlotPool::with_max_slots(
+    r.stamp.pools[StorageMode::ColorSdr.index()] = Some(BlockPool::with_max_slots(
         &r.device,
         &r.raster_tiers.paint,
         StorageMode::ColorSdr,
-        4,
+        16,
     ));
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     let red = [
@@ -1975,6 +1997,10 @@ fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
     assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
     let before = canonical_pixels(&mut r);
     assert!((pixel_at(&before, extent[0], 32, 32)[0] - 0.9).abs() < 1e-2);
+
+    let saved_limit = r.raster_tiers.raster.limit();
+    let used = r.raster_tiers.raster.used();
+    r.raster_tiers.raster.set_limit(used, 0);
 
     let frame2_dabs = [
         make_dab([160.0, 32.0], 8.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
@@ -1996,6 +2022,7 @@ fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
     );
     assert!(matches!(err, Err(GpuRasterError::StrokeMemory)));
     let _ = r.take_refused_stroke();
+    r.raster_tiers.raster.set_limit(saved_limit, 0);
     r.stamp.reclaim_completed();
     let active = r.stamp.active.as_ref().unwrap();
     assert_eq!(active.storage, StorageMode::Scalar);
@@ -2079,7 +2106,7 @@ fn discarded_preview_frame_does_not_double_free_or_alias_slots() {
     )
     .unwrap();
     let slots = &r.stamp.active.as_ref().unwrap().committed_slots;
-    let unique: std::collections::BTreeSet<u32> = slots.values().copied().collect();
+    let unique: std::collections::BTreeSet<SlotRef> = slots.values().copied().collect();
     assert_eq!(slots.len(), 6);
     assert_eq!(unique.len(), 6);
     assert_eq!(r.stamp.active_slots(), 6);
@@ -3134,20 +3161,27 @@ fn randomized_stamp_sequence_matches_from_scratch_replay() {
             })
             .unwrap();
         let mut saved_caps: Vec<(usize, u32)> = Vec::new();
+        let mut saved_paint_limit: Option<u64> = None;
         for (idx, &ev) in stroke.events.iter().enumerate() {
+            let refusals_before = engine.metrics().stroke_memory_refusals;
             if stroke.refuse_after_event == Some(idx) {
                 engine.backend_mut().stamp.reclaim_completed();
                 for m in 0..StorageMode::COUNT {
                     if let Some(pool) = engine.backend_mut().stamp.pools[m].as_mut() {
                         saved_caps.push((m, pool.max_slots()));
-                        let active = pool.active_slots().max(1);
-                        pool.set_max_slots(active);
+                        let reserved = pool.reserved_slots().max(pool.active_slots()).max(1);
+                        pool.set_max_slots(reserved);
                     }
                 }
+                let tier = &engine.backend().raster_tiers.raster;
+                saved_paint_limit = Some(tier.limit());
+                tier.set_limit(0, 0);
             }
             input.push(ev).unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
-            while engine.has_pending_input() {
+            while engine.has_pending_input()
+                || (stroke.refuse_after_event == Some(idx) && engine.metrics().stroke_memory_refusals == refusals_before)
+            {
                 engine.render_frame_at(ev.timestamp_ns).unwrap();
                 engine.backend_mut().wait_idle().unwrap();
                 assert!(Instant::now() < deadline);
@@ -3159,11 +3193,21 @@ fn randomized_stamp_sequence_matches_from_scratch_replay() {
             }
             if idx == 0 {
                 for &rt in &stroke.rest_ticks {
-                    engine.render_frame_at(rt).unwrap();
-                    engine.backend_mut().wait_idle().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    loop {
+                        engine.render_frame_at(rt).unwrap();
+                        engine.backend_mut().wait_idle().unwrap();
+                        if !engine.has_pending_document_edits() {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline);
+                    }
                 }
             }
             if stroke.refuse_after_event == Some(idx) {
+                if let Some(limit) = saved_paint_limit.take() {
+                    engine.backend().raster_tiers.raster.set_limit(limit, 0);
+                }
                 for (m, cap) in saved_caps.drain(..) {
                     if let Some(pool) = engine.backend_mut().stamp.pools[m].as_mut() {
                         pool.set_max_slots(cap);
@@ -3278,7 +3322,7 @@ fn randomized_stamp_sequence_matches_from_scratch_replay() {
                             rest_ticks.push(clock);
                         }
                     }
-                    let do_refusal = op > 2 && rng.usize(5) == 0 && kind != 2;
+                    let do_refusal = op > 2 && rng.usize(5) == 0 && kind < 2;
                     let refuse_after_event = do_refusal.then_some(4);
                     let discard_mid_stroke = (!do_refusal && rng.usize(4) == 0).then_some(3);
                     let discard_merge_chunk = !do_refusal && rng.usize(3) == 0;
@@ -6991,7 +7035,7 @@ fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
         dab_batches: &combined_batches,
         ..packet(doc.scene(), extent)
     };
-    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, color.depth, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &combined_packet, color.space, color.depth, false, |s, m| r.dispatched_accum_variants(s, m));
     assert!(reqs.modes[StorageMode::ColorSdr.index()]);
     assert!(!reqs.modes[StorageMode::ColorF32.index()]);
     assert!(reqs.promote);
@@ -7936,10 +7980,14 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
             complete(&r);
             let occupied = r.stamp.active.as_ref().unwrap().committed_slots.len() as u32;
             assert!(occupied > 0);
+            let reserved = r.stamp.pools[StorageMode::Scalar.index()]
+                .as_ref()
+                .unwrap()
+                .reserved_slots();
             r.stamp.pools[StorageMode::Scalar.index()]
                 .as_mut()
                 .unwrap()
-                .set_max_slots(occupied + 1);
+                .set_max_slots(reserved + 16);
 
             let frame_a_dabs = [
                 make_dab([200.0, 200.0], 20.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0),
@@ -8565,7 +8613,7 @@ fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
     r.stamp.reconcile_pools();
 
     assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().active_slots(), 64);
-    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().first_capacity(), 64);
     assert_eq!(r.stamp.preview_tier.used(), 64 * slot_bytes);
     assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_some());
 
@@ -8599,7 +8647,7 @@ fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
     r.device.wait_queue().unwrap();
     r.device.retirement_handle().flush().unwrap();
     r.stamp.reconcile_pools();
-    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 128);
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().first_capacity(), 128);
     assert_eq!(r.raster_tiers.paint.used() - paint_base, 128 * slot_bytes);
 
     submit_settled(
@@ -10988,8 +11036,8 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
-    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-    let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| Some(0), |_| 0).unwrap();
+    let binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let (pickup, _, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
     let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
     let ay = f32::from_bits(binned.dabs[0].ay_packed[1]);
@@ -11220,7 +11268,7 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, plain, extent),
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
-    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(used_wet_deposits(&reqs), [0, 2], "both the one-colour and the two-colour wet pipelines are required");
 }
 
@@ -11241,7 +11289,7 @@ fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, style(ColorMixSpace::Paint), extent),
         make_batch(tid, 3, DabBatchKind::Persistent, true, false, 2, 1, textured_style.clone(), extent),
     ];
-    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(used_wet_deposits(&reqs), [0, 4, super::WET_DEPOSIT_PLAIN_PAINT], "Oklab, textured pigment, and plain pigment wet strokes use separate wet pipelines");
     let plain_paint = style(ColorMixSpace::Paint);
     assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(0)), super::WET_DEPOSIT_PLAIN_PAINT);
@@ -11355,8 +11403,8 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
-        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-        let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| Some(0), |_| 0).unwrap();
+        let binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+        let (pickup, _, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
         pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
     let skipped = last_exchange(&[at(0.0, 1.0), at(0.4, 0.0), at(0.8, 1.0)]);

@@ -1,7 +1,14 @@
-use crate::{GpuRasterError, PipelineDevice, residency, submission};
+use crate::{GpuRasterError, IdMap, PipelineDevice, residency, submission};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const SLOT_SIDE: u32 = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub(crate) struct SlotRef {
+    pub block: u32,
+    pub slot: u32,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(usize)]
@@ -75,33 +82,26 @@ pub(crate) struct SlotPool {
     pub(super) max_slots: u32,
     pub(super) next_fresh: u32,
     pub(super) free: Vec<u32>,
-    pub(super) retired: Vec<(submission::Submission, Vec<u32>)>,
+    pub(super) reserved: u32,
+    pub(super) retired: Vec<(submission::Submission, Vec<u32>, u32)>,
     pending_allocs: Vec<PendingAlloc>,
-    pending_retire: Vec<(submission::Submission, Vec<u32>)>,
+    pending_reserves: Vec<(submission::Submission, u32)>,
+    pending_retire: Vec<(submission::Submission, Vec<u32>, u32)>,
+    speculative_retire: Vec<(submission::Submission, Vec<u32>)>,
 }
 
 impl SlotPool {
     pub(super) const INITIAL_SLOTS: u32 = 64;
+    const MAX_BLOCK_SLOTS: u32 = 65_520;
 
     pub fn max_slots_for(device: &PipelineDevice, mode: StorageMode) -> u32 {
         let limits = device.limits();
         let max_bytes = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        ((max_bytes / mode.slot_bytes()).min(u64::from(u32::MAX)) as u32).max(1)
-    }
-
-    pub fn new(device: &PipelineDevice, tier: &Arc<residency::Tier>, mode: StorageMode) -> Self {
-        Self::with_max_slots(device, tier, mode, Self::max_slots_for(device, mode))
-    }
-
-    pub fn with_max_slots(
-        device: &PipelineDevice,
-        tier: &Arc<residency::Tier>,
-        mode: StorageMode,
-        max_slots: u32,
-    ) -> Self {
-        Self::with_initial_capacity(device, tier, mode, Self::INITIAL_SLOTS, max_slots)
+        let max_wg_slots = ((limits.max_compute_workgroups_per_dimension / 16) * 16)
+            .clamp(1, Self::MAX_BLOCK_SLOTS);
+        ((max_bytes / mode.slot_bytes()).min(u64::from(max_wg_slots)) as u32).max(1)
     }
 
     pub fn with_initial_capacity(
@@ -126,9 +126,12 @@ impl SlotPool {
             max_slots,
             next_fresh: 0,
             free: Vec::new(),
+            reserved: 0,
             retired: Vec::new(),
             pending_allocs: Vec::new(),
+            pending_reserves: Vec::new(),
             pending_retire: Vec::new(),
+            speculative_retire: Vec::new(),
         }
     }
 
@@ -147,8 +150,8 @@ impl SlotPool {
         &self.buffer.buffer
     }
 
-    pub fn slot_bytes(&self) -> u64 {
-        self.mode.slot_bytes()
+    pub fn in_use_slots(&self) -> u32 {
+        self.next_fresh.saturating_sub(self.free.len() as u32)
     }
 
     pub fn reconcile(&mut self) {
@@ -171,12 +174,54 @@ impl SlotPool {
                 .retain(|entry| !entry.submission.submitted());
         }
         let mut i = 0;
+        while i < self.speculative_retire.len() {
+            if self.speculative_retire[i].0.discarded() {
+                let (_, slots) = self.speculative_retire.swap_remove(i);
+                let mut remove: IdMap<u32, usize> = IdMap::default();
+                for s in slots {
+                    *remove.entry(s).or_insert(0) += 1;
+                }
+                self.free.retain(|s| match remove.get_mut(s) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        false
+                    }
+                    _ => true,
+                });
+                for (_, retired_slots, _) in &mut self.retired {
+                    retired_slots.retain(|s| match remove.get_mut(s) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            false
+                        }
+                        _ => true,
+                    });
+                }
+                self.retired.retain(|(_, s, res)| !s.is_empty() || *res != 0);
+            } else if self.speculative_retire[i].0.submitted() {
+                self.speculative_retire.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < self.pending_reserves.len() {
+            if self.pending_reserves[i].0.discarded() {
+                let (_, slots) = self.pending_reserves.swap_remove(i);
+                self.reserved = self.reserved.saturating_sub(slots);
+            } else if self.pending_reserves[i].0.submitted() {
+                self.pending_reserves.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
         while i < self.pending_retire.len() {
             if self.pending_retire[i].0.discarded() {
                 self.pending_retire.swap_remove(i);
             } else if self.pending_retire[i].0.submitted() {
-                let (sub, slots) = self.pending_retire.swap_remove(i);
-                self.retire(Some(sub), slots);
+                let (sub, slots, res) = self.pending_retire.swap_remove(i);
+                self.retire_reserved(Some(sub), slots, res);
             } else {
                 i += 1;
             }
@@ -188,8 +233,9 @@ impl SlotPool {
         let mut i = 0;
         while i < self.retired.len() {
             if self.retired[i].0.complete() || self.retired[i].0.discarded() {
-                let (_, slots) = self.retired.swap_remove(i);
+                let (_, slots, res) = self.retired.swap_remove(i);
                 self.free.extend(slots);
+                self.reserved = self.reserved.saturating_sub(res);
             } else {
                 i += 1;
             }
@@ -198,20 +244,23 @@ impl SlotPool {
 
     pub fn force_reclaim_all(&mut self) {
         self.pending_allocs.clear();
-        for (_, slots) in self.pending_retire.drain(..) {
+        self.pending_reserves.clear();
+        self.speculative_retire.clear();
+        for (_, slots, res) in self.pending_retire.drain(..).chain(self.retired.drain(..)) {
             self.free.extend(slots);
-        }
-        for (_, slots) in self.retired.drain(..) {
-            self.free.extend(slots);
+            self.reserved = self.reserved.saturating_sub(res);
         }
     }
 
     pub fn is_idle(&mut self) -> bool {
         self.reclaim_completed();
         self.pending_allocs.is_empty()
+            && self.pending_reserves.is_empty()
             && self.pending_retire.is_empty()
+            && self.speculative_retire.is_empty()
             && self.retired.is_empty()
             && self.free.len() as u32 == self.next_fresh
+            && self.reserved == 0
     }
 
     pub fn growth_bytes(&mut self, count: usize) -> u64 {
@@ -229,8 +278,7 @@ impl SlotPool {
 
     pub fn can_allocate(&mut self, count: usize) -> bool {
         self.reclaim_completed();
-        let in_use = self.next_fresh.saturating_sub(self.free.len() as u32);
-        u64::from(self.max_slots.saturating_sub(in_use)) >= count as u64
+        u64::from(self.max_slots.saturating_sub(self.in_use_slots())) >= count as u64
     }
 
     pub fn can_allocate_within(&mut self, count: usize, tier: &residency::Tier) -> bool {
@@ -241,27 +289,65 @@ impl SlotPool {
         growth == 0 || tier.headroom(residency::Class::Visible) >= growth
     }
 
+    pub fn reserve_room(&mut self, slots: u32, submission: submission::Submission) -> bool {
+        if slots == 0 {
+            return true;
+        }
+        self.reclaim_completed();
+        if self.reserved.saturating_add(slots) > self.max_slots {
+            return false;
+        }
+        self.reserved += slots;
+        self.pending_reserves.push((submission, slots));
+        true
+    }
+
     pub fn retire(&mut self, submission: Option<submission::Submission>, slots: Vec<u32>) {
-        if slots.is_empty() {
+        self.retire_reserved(submission, slots, 0);
+    }
+
+    pub fn retire_reserved(&mut self, submission: Option<submission::Submission>, slots: Vec<u32>, res: u32) {
+        if slots.is_empty() && res == 0 {
             return;
         }
         match submission {
-            Some(sub) if !sub.complete() && !sub.discarded() => self.retired.push((sub, slots)),
-            _ => self.free.extend(slots),
+            Some(sub) if !sub.complete() && !sub.discarded() => self.retired.push((sub, slots, res)),
+            _ => {
+                self.free.extend(slots);
+                self.reserved = self.reserved.saturating_sub(res);
+            }
         }
     }
 
     pub fn retire_on_submit(&mut self, submission: submission::Submission, slots: Vec<u32>) {
-        if slots.is_empty() {
+        self.retire_on_submit_reserved(submission, slots, 0);
+    }
+
+    pub fn retire_reusable(
+        &mut self,
+        frame: submission::Submission,
+        prev_sub: Option<submission::Submission>,
+        slots: Vec<u32>,
+    ) {
+        if slots.is_empty() || frame.discarded() {
             return;
         }
-        if submission.discarded() {
+        if frame.submitted() {
+            self.retire(prev_sub, slots);
+            return;
+        }
+        self.speculative_retire.push((frame, slots.clone()));
+        self.retire(prev_sub, slots);
+    }
+
+    pub fn retire_on_submit_reserved(&mut self, submission: submission::Submission, slots: Vec<u32>, res: u32) {
+        if (slots.is_empty() && res == 0) || submission.discarded() {
             return;
         }
         if submission.submitted() {
-            self.retire(Some(submission), slots);
+            self.retire_reserved(Some(submission), slots, res);
         } else {
-            self.pending_retire.push((submission, slots));
+            self.pending_retire.push((submission, slots, res));
         }
     }
 
@@ -323,5 +409,249 @@ impl SlotPool {
             previous_buffer,
         });
         Ok(slots)
+    }
+}
+
+pub(crate) struct BlockPool {
+    mode: StorageMode,
+    tier: Arc<residency::Tier>,
+    pub(super) block_max_slots: u32,
+    blocks: Vec<Option<SlotPool>>,
+    pending_blocks: Vec<(submission::Submission, u32)>,
+}
+
+impl BlockPool {
+    pub fn new(device: &PipelineDevice, tier: &Arc<residency::Tier>, mode: StorageMode) -> Self {
+        Self {
+            mode,
+            tier: tier.clone(),
+            block_max_slots: SlotPool::max_slots_for(device, mode).max(1),
+            blocks: Vec::new(),
+            pending_blocks: Vec::new(),
+        }
+    }
+
+    pub fn slot_bytes(&self) -> u64 { self.mode.slot_bytes() }
+    pub fn block_max_slots(&self) -> u32 { self.block_max_slots }
+    pub fn block_count(&self) -> usize { self.blocks.iter().flatten().count() }
+    pub fn reserved_slots(&self) -> u32 { self.blocks.iter().flatten().map(|b| b.reserved).sum() }
+    pub fn buffer(&self, block: u32) -> &wgpu::Buffer { self.blocks[block as usize].as_ref().expect("stamp block exists").buffer() }
+    pub fn try_buffer(&self, block: u32) -> Option<&wgpu::Buffer> { self.blocks.get(block as usize).and_then(Option::as_ref).map(SlotPool::buffer) }
+    pub fn any_buffer(&self) -> Option<&wgpu::Buffer> { self.blocks.iter().flatten().next().map(SlotPool::buffer) }
+
+    fn trim_trailing_none(&mut self) {
+        while self.blocks.last().is_some_and(Option::is_none) { self.blocks.pop(); }
+    }
+
+    pub fn reconcile(&mut self) -> bool {
+        for b in self.blocks.iter_mut().flatten() { b.reconcile(); }
+        let mut released = false;
+        let mut i = 0;
+        while i < self.pending_blocks.len() {
+            if self.pending_blocks[i].0.discarded() {
+                let (_, block) = self.pending_blocks.swap_remove(i);
+                if let Some(slot) = self.blocks.get_mut(block as usize)
+                    && slot.take().is_some()
+                {
+                    released = true;
+                }
+            } else if self.pending_blocks[i].0.submitted() {
+                self.pending_blocks.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.trim_trailing_none();
+        released
+    }
+
+    pub fn reclaim_completed(&mut self) -> bool {
+        let mut released = self.reconcile();
+        for b in self.blocks.iter_mut().flatten() { b.reclaim_completed(); }
+        released |= self.release_idle_extra_blocks();
+        released
+    }
+
+    fn release_idle_from(&mut self, start: usize) -> bool {
+        let mut released = false;
+        for slot in self.blocks.iter_mut().skip(start) {
+            if slot.as_mut().is_some_and(SlotPool::is_idle) { *slot = None; released = true; }
+        }
+        self.trim_trailing_none();
+        released
+    }
+
+    pub fn release_idle_extra_blocks(&mut self) -> bool { self.release_idle_from(1) }
+    pub fn release_all_idle_blocks(&mut self) -> bool { self.release_idle_from(0) }
+
+    pub fn force_reclaim_all(&mut self) -> bool {
+        self.pending_blocks.clear();
+        for b in self.blocks.iter_mut().flatten() { b.force_reclaim_all(); }
+        self.release_idle_extra_blocks()
+    }
+
+    fn group_retired(slots: &[SlotRef], reserved_by_block: &[(u32, u32)]) -> BTreeMap<u32, (Vec<u32>, u32)> {
+        let mut grouped: BTreeMap<u32, (Vec<u32>, u32)> = BTreeMap::new();
+        for &r in slots { grouped.entry(r.block).or_default().0.push(r.slot); }
+        for &(block, res) in reserved_by_block { grouped.entry(block).or_default().1 += res; }
+        grouped
+    }
+
+    pub fn retire(&mut self, submission: Option<submission::Submission>, slots: &[SlotRef], reserved: &[(u32, u32)]) -> bool {
+        for (idx, (block_slots, res)) in Self::group_retired(slots, reserved) {
+            if let Some(b) = self.blocks.get_mut(idx as usize).and_then(Option::as_mut) {
+                b.retire_reserved(submission.clone(), block_slots, res);
+            }
+        }
+        self.release_idle_extra_blocks()
+    }
+
+    pub fn retire_on_submit(&mut self, submission: submission::Submission, slots: &[SlotRef], reserved: &[(u32, u32)]) {
+        for (idx, (block_slots, res)) in Self::group_retired(slots, reserved) {
+            if let Some(b) = self.blocks.get_mut(idx as usize).and_then(Option::as_mut) {
+                b.retire_on_submit_reserved(submission.clone(), block_slots, res);
+            }
+        }
+    }
+
+    pub fn first_reserved(&self) -> u32 { self.blocks.first().and_then(Option::as_ref).map_or(0, |b| b.reserved) }
+
+    pub fn extra_rooms(&mut self) -> Vec<u32> {
+        self.reclaim_completed();
+        let mut rooms = Vec::with_capacity(self.blocks.len().max(1));
+        if self.blocks.first().is_none_or(Option::is_none) { rooms.push(self.block_max_slots); }
+        for b in self.blocks.iter().flatten() { rooms.push(self.block_max_slots.saturating_sub(b.reserved)); }
+        rooms
+    }
+
+    pub fn alloc(
+        &mut self, device: &PipelineDevice, encoder: &mut submission::CommandEncoder,
+        coords: &[[u32; 2]], page_reserve: u32, page_blocks: &mut IdMap<[u32; 2], (u32, u32)>,
+        mut release_preview: impl FnMut(),
+    ) -> Result<Vec<SlotRef>, GpuRasterError> {
+        if coords.is_empty() { return Ok(Vec::new()); }
+        self.reclaim_completed();
+        let mut by_page = BTreeMap::new();
+        for &c in coords { *by_page.entry([c[0] / 4, c[1] / 4]).or_insert(0) += 1; }
+        let max = self.block_max_slots;
+        let (mut block_counts, mut new_pages, mut new_blocks) = (BTreeMap::new(), Vec::new(), Vec::new());
+        let mut block_reserved: Vec<Option<u32>> = self.blocks.iter().map(|b| b.as_ref().map(|p| p.reserved)).collect();
+        for (&page, &count) in &by_page {
+            if let Some(&(b, _)) = page_blocks.get(&page) { *block_counts.entry(b).or_insert(0) += count; continue; }
+            if page_reserve > max || count as u32 > max { return Err(GpuRasterError::StrokeMemory); }
+            let b = block_reserved.iter().enumerate().find_map(|(i, res)| {
+                let (r, b) = ((*res)?, i as u32);
+                let total = block_counts.get(&b).copied().unwrap_or(0) + count;
+                let fits = self.blocks.get(i).and_then(Option::as_ref)
+                    .map_or(total as u32 <= max, |p| u64::from(max.saturating_sub(p.in_use_slots())) >= total as u64);
+                (r.saturating_add(page_reserve) <= max && fits).then_some(b)
+            }).unwrap_or_else(|| {
+                let idx = block_reserved.iter().position(Option::is_none).unwrap_or_else(|| { block_reserved.push(None); block_reserved.len() - 1 });
+                block_reserved[idx] = Some(0);
+                new_blocks.push(idx as u32);
+                idx as u32
+            });
+            *block_reserved[b as usize].as_mut().unwrap() += page_reserve;
+            *block_counts.entry(b).or_insert(0) += count;
+            new_pages.push((page, b));
+        }
+        let sub = encoder.submission();
+        for b in new_blocks {
+            release_preview();
+            let cap = if b == 0 { (block_counts[&b] as u32).max(SlotPool::INITIAL_SLOTS).next_power_of_two().min(max) } else { max };
+            let idx = b as usize;
+            if idx >= self.blocks.len() { self.blocks.resize_with(idx + 1, || None); }
+            self.blocks[idx] = Some(SlotPool::with_initial_capacity(device, &self.tier, self.mode, cap, max));
+            self.pending_blocks.push((sub.clone(), b));
+        }
+        let mut reserves: BTreeMap<u32, u32> = BTreeMap::new();
+        for &(page, b) in &new_pages { *reserves.entry(b).or_insert(0) += page_reserve; page_blocks.insert(page, (b, page_reserve)); }
+        for (b, res) in reserves {
+            if !self.blocks[b as usize].as_mut().unwrap().reserve_room(res, sub.clone()) { return Err(GpuRasterError::StrokeMemory); }
+        }
+        let mut allocated = BTreeMap::new();
+        for (b, count) in block_counts {
+            let block = self.blocks.get_mut(b as usize).and_then(Option::as_mut).ok_or(GpuRasterError::StrokeMemory)?;
+            if block.growth_bytes(count) > 0 { release_preview(); }
+            allocated.insert(b, block.alloc_many(device, encoder, count)?);
+        }
+        let mut cursors: BTreeMap<u32, usize> = BTreeMap::new();
+        Ok(coords.iter().map(|&c| {
+            let b = page_blocks[&[c[0] / 4, c[1] / 4]].0;
+            let cur = cursors.entry(b).or_insert(0);
+            let slot = allocated[&b][*cur];
+            *cur += 1;
+            SlotRef { block: b, slot }
+        }).collect())
+    }
+}
+
+#[cfg(test)]
+impl SlotPool {
+    pub fn with_max_slots(
+        device: &PipelineDevice,
+        tier: &Arc<residency::Tier>,
+        mode: StorageMode,
+        max_slots: u32,
+    ) -> Self {
+        Self::with_initial_capacity(device, tier, mode, Self::INITIAL_SLOTS, max_slots)
+    }
+
+    pub fn has_duplicate_free_slots(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.free.len());
+        self.free.iter().any(|&slot| !seen.insert(slot))
+    }
+}
+
+#[cfg(test)]
+impl BlockPool {
+    pub fn with_max_slots(
+        _device: &PipelineDevice,
+        tier: &Arc<residency::Tier>,
+        mode: StorageMode,
+        max_slots: u32,
+    ) -> Self {
+        Self {
+            mode,
+            tier: tier.clone(),
+            block_max_slots: max_slots.max(1),
+            blocks: Vec::new(),
+            pending_blocks: Vec::new(),
+        }
+    }
+
+    pub fn set_block_max_slots(&mut self, max_slots: u32) {
+        self.block_max_slots = max_slots.max(1);
+        for b in self.blocks.iter_mut().flatten() {
+            b.max_slots = self.block_max_slots;
+        }
+    }
+
+    pub fn active_slots(&self) -> u32 {
+        self.blocks
+            .iter()
+            .flatten()
+            .map(|b| {
+                let retired: u32 = b.retired.iter().map(|(_, s, _)| s.len() as u32).sum();
+                b.next_fresh.saturating_sub(b.free.len() as u32 + retired)
+            })
+            .sum()
+    }
+
+    pub fn storage_bytes(&self) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.buffer._charge.bytes()).sum()
+    }
+
+    pub fn first_capacity(&self) -> u32 {
+        self.blocks.first().and_then(Option::as_ref).map_or(0, |b| b.capacity)
+    }
+
+    pub fn is_idle(&mut self) -> bool {
+        self.reclaim_completed();
+        self.pending_blocks.is_empty() && self.blocks.iter_mut().flatten().all(SlotPool::is_idle)
+    }
+
+    pub fn has_duplicate_free_slots(&self) -> bool {
+        self.blocks.iter().flatten().any(SlotPool::has_duplicate_free_slots)
     }
 }

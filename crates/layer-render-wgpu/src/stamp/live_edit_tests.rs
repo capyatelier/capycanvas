@@ -2602,10 +2602,18 @@ fn live_edit_pan_during_split_and_cancelled_burst_matches_never_edited_control()
 
     ed.backend_mut().wait_idle().unwrap();
     let stamp = &mut ed.backend_mut().stamp;
-    for pool in stamp.pools.iter_mut().chain(stamp.preview_pools.iter_mut()).flatten() {
+    for pool in stamp.pools.iter_mut().flatten() {
         assert!(
             pool.is_idle(),
-            "retired stamp pool leaked live slots: next_fresh={} free={} retired={}",
+            "retired stamp block pool leaked live slots: active={} blocks={}",
+            pool.active_slots(),
+            pool.block_count(),
+        );
+    }
+    for pool in stamp.preview_pools.iter_mut().flatten() {
+        assert!(
+            pool.is_idle(),
+            "retired stamp preview pool leaked live slots: next_fresh={} free={} retired={}",
             pool.next_fresh,
             pool.free.len(),
             pool.retired.len()
@@ -3418,6 +3426,79 @@ fn live_edit_ordered_wet_split_keeps_each_wet_group_on_its_own_grid_and_slots_th
     let (settle, _) = r5_live_pairs(&mut engine, now, sized(1024.0), true);
     assert!(settle.len() > 1 && settle.iter().all(|&p| p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION), "1024 px clips {settle:?}");
     assert_tiles_eq(&settled_tiles(&engine, target), &settled_tiles(&fresh, target), "1,024 px ordered wet settle matches a fresh stroke");
+}
+
+#[test]
+fn live_edit_split_over_multiple_blocks_matches_single_block() {
+    let (doc, target) = r5_doc([2048, 1024]);
+    let mut oil = default_brush(DefaultBrushPreset::HogFlat);
+    (oil.diameter, oil.flow, oil.hardness, oil.aspect) = (260.0, 0.55, 0.5, 1.0);
+    oil.stabilization.strength = 0.0;
+    oil.stabilization.filter = layer_core::InputFilter::Ordered;
+    oil.tip = BrushTip::AnalyticEllipse;
+    oil.wet_mix.blur = 0.3;
+    oil.mappings = Arc::from([]);
+    let sized = |diameter: f32| BrushSnapshot { diameter, ..oil.clone() };
+    let events = r5_events(17, |i| ([700.0 + 30.0 * i as f32, 512.0], 0.85, [0.0; 2]));
+    let (_fresh_input, fresh, _) = r5_stroke(&doc, &sized(1024.0), &events, None, false);
+    let (_input, mut engine, now) = r5_stroke(&doc, &oil, &events, None, true);
+    for mode in [
+        super::pool::StorageMode::ColorHdr16,
+        super::pool::StorageMode::ColorF32,
+        super::pool::StorageMode::Scalar,
+    ] {
+        let b = engine.backend_mut();
+        b.stamp.pools[mode.index()] = Some(super::pool::BlockPool::with_max_slots(
+            &b.device,
+            &b.raster_tiers.paint,
+            mode,
+            128,
+        ));
+    }
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(
+        engine.settle_last_stroke(LiveBrushEdit::replace(sized(1024.0))),
+        LiveEditSubmitResult::Accepted
+    );
+    let mut now = now;
+    let mut max_blocks = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        render_live_frame(&mut engine, now);
+        let blocks = engine
+            .backend()
+            .stamp
+            .pools
+            .iter()
+            .flatten()
+            .map(super::pool::BlockPool::block_count)
+            .max()
+            .unwrap_or(0);
+        max_blocks = max_blocks.max(blocks);
+        let _ = engine.poll_stamp_publication().unwrap();
+        pump_live_dabs(&mut engine);
+        now += 16_000_000;
+        let idle = !engine.has_active_stroke()
+            && !engine.has_pending_input()
+            && !engine.has_pending_document_edits()
+            && !engine.raster_backing_pending()
+            && !engine.live_edit_settle_pending()
+            && !engine.backend().has_pending_submission()
+            && layer_render::CanvasRenderer::next_frame(engine.backend()) != layer_render::FrameDemand::Work
+            && !matches!(engine.live_edit_status(), LiveEditStatus::PendingPublication);
+        if idle {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let settle = crate::test_support::take_stamp_submission_pairs();
+    assert!(settle.len() > 1, "expected split live edit settle, got {settle:?}");
+    assert!(max_blocks >= 2, "expected split live edit across >= 2 blocks, got {max_blocks}");
+    assert_tiles_eq(
+        &settled_tiles(&engine, target),
+        &settled_tiles(&fresh, target),
+        "split live edit over multiple blocks matches single-block fresh stroke",
+    );
 }
 
 #[test]

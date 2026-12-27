@@ -1239,6 +1239,7 @@ pub struct WgpuRasterizer {
     wet_plan: watercolor::Plan,
     wet_reservation: Option<residency::Reservation>,
     wet_growth_reservation: Option<residency::Reservation>,
+    stamp_reservation: Option<(layer_core::StrokeId, residency::Reservation)>,
     wet_legacy: Vec<watercolor::Legacy>,
     preview_requires_base: bool,
     preview_contribution: bool,
@@ -1666,6 +1667,7 @@ impl WgpuRasterizer {
             wet_plan: Default::default(),
             wet_reservation: None,
             wet_growth_reservation: None,
+            stamp_reservation: None,
             wet_legacy: Vec::new(),
             preview_requires_base: false,
             preview_contribution: false,
@@ -2553,6 +2555,7 @@ impl WgpuRasterizer {
             }
         }
         let stamp_reqs = self.stamp.packet_requirements(
+            &self.device,
             &packet,
             self.device.working_space(),
             self.document_color.depth,
@@ -2653,6 +2656,15 @@ impl WgpuRasterizer {
                 );
                 self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
             }
+        }
+        for (base, _) in stamp_reqs.wet_gather.iter().enumerate().filter(|(_, used)| **used) {
+            self.require_brush(
+                [
+                    &self.pipelines.stamp.wet_pickup_gather[base & 1],
+                    &self.pipelines.stamp.wet_pickup_gathered[base >> 1],
+                ],
+                &mut compiling.compute,
+            );
         }
         for (m_idx, mode) in stamp::pipelines::WET_MODES.into_iter().enumerate() {
             for edged in [false, true] {
@@ -3781,6 +3793,7 @@ impl WgpuRasterizer {
         self.stamp.fail_pending_publications(&loss.to_string());
         self.stamp.cancel_all();
         self.stamp.force_reclaim_all();
+        self.stamp_reservation = None;
         self.device.post_completion();
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
@@ -4175,6 +4188,9 @@ impl CanvasRenderer for WgpuRasterizer {
             self.live_edit_frame.map_or(layer_core::StrokeId(0), |frame| frame.attempt)
         };
         self.report_lane_end(Some(operation));
+        if self.stamp_reservation.as_ref().is_some_and(|(op, _)| *op != operation || packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty()) {
+            self.release_stamp_reservation();
+        }
         if self.lane_waits() && !self.close_steps_past_own_reclaim(packet) { self.held_frame = self.lane_hold(); return layer_render::SubmissionTurn::Held; }
         let claimant = self.memory.claim(Some(operation));
         let ready = self.lane_exhausted() || self.raster_dependencies_ready(packet, preview);
@@ -4219,6 +4235,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: StrokeId) {
         self.stamp.cancel_active_target(target, stroke_id);
+        self.release_stamp_reservation();
     }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
@@ -4852,7 +4869,7 @@ impl WgpuRasterizer {
             Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(required))))
         } else if prepared {self.brush_batches_wait(packet).or_else(|| self.watercolor_wait(packet))} else {None};
         let ready=prepared && held.is_none()
-            && self.reserve_wet() && self.prepare_raster_restores(packet) && self.bake_analyses_ready(packet) && self.retouch_analyses_ready(packet) && self.retouch_references_ready(packet)
+            && self.reserve_wet() && self.reserve_stamp(packet) && self.prepare_raster_restores(packet) && self.bake_analyses_ready(packet) && self.retouch_analyses_ready(packet) && self.retouch_references_ready(packet)
             && self.bake_vectors_ready(packet) && self.prepare_bakes(packet) && self.prepare_fill_edges(packet) && self.prepare_operation_masks(packet) && self.prepare_transform_cancel(packet) && self.prepare_transform_preview(packet,preview);
         let ready=ready || self.lane_exhausted();
         self.held_frame=held.filter(|_|!ready);
@@ -4902,7 +4919,10 @@ impl WgpuRasterizer {
         let packet = resident.packet(packet);
         self.frame_pace.start(&self.device, &self.queue);
         self.activate_presentation(packet.scene);
-        self.prepare_moving_projection(packet)?;
+        if let Err(error) = self.prepare_moving_projection(packet) {
+            self.release_stamp_reservation();
+            return Err(error);
+        }
         let revision = self.composite_revision;
         let submitted = self.metrics.submissions;
         let navigator_revision = self.navigator.revision;
@@ -4912,6 +4932,7 @@ impl WgpuRasterizer {
         self.wet_plan = Default::default();
         self.wet_growth_reservation = None;
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
+        self.release_stamp_reservation();
         if (result.is_err() || self.metrics.submissions == submitted) && !had_settling && self.wash_work.is_none()
             && let Some(pending) = self.settling.take() {
                 pending.disarm();
@@ -5557,7 +5578,7 @@ impl WgpuRasterizer {
                 stamp_extra_damage.push((target, old_bounds));
                 dirty = dirty.union(brush_tiles::document_damage(packet.scene, target, old_bounds, packet.document_extent));
             }
-            self.stamp.clear_preview();
+            self.stamp.clear_preview_for_frame(encoder.submission());
         }
         if let Some(live) = self.live_edit_frame
             && live.mode == layer_render::LiveEditFrameMode::IntentionalEmpty
@@ -5696,6 +5717,7 @@ impl WgpuRasterizer {
                 }
             }
         }
+        self.release_stamp_reservation();
         self.run_wet(usize::MAX, painting, frame_start, &mut encoder)?;
         self.finish_wet(painting, frame_start, &mut encoder)?;
         artwork_damage |= self.wet.writes() != washes;

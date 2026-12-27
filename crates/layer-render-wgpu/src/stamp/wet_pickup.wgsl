@@ -78,7 +78,7 @@ fn tip_contact(dab: WetPickupDab, offset: vec2<f32>, no_aa: bool) -> f32 {
     return eval_tip(tip_local(dab, offset), dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
 }
 
-fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool) -> Donor {
+fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base: u32) -> Donor {
     let f = pos - vec2<f32>(0.5);
     let p0 = vec2<i32>(floor(f));
     let t = f - vec2<f32>(p0);
@@ -91,7 +91,13 @@ fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool) -> Donor 
         let bilinear = select(1.0 - t.x, t.x, o.x == 1) * select(1.0 - t.y, t.y, o.y == 1);
         let touched = tip_contact(dab, centre - dab.center_radii.xy, no_aa) > 0.0;
         let w = select(0.0, bilinear * brush_selection_at(centre), touched);
-        sum += sample_work_px(p.x, p.y) * w;
+        var tap = vec4<f32>(0.0);
+        if GATHERED_TAPS {
+            tap = load_work_state(tap_base + u32(i));
+        } else {
+            tap = sample_work_px(p.x, p.y);
+        }
+        sum += tap * w;
         weight += w;
     }
     return Donor(select(vec4<f32>(0.0), sum / weight, weight > 1e-6), weight > 1e-6);
@@ -126,7 +132,8 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         let contact = tip_contact(dab, offset, no_aa) * brush_selection_at(world);
         var donor = Donor(vec4<f32>(0.0), false);
-        if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa); }
+        let tap_base = (d * 4096u + id.y * 64u + id.x) * 4u;
+        if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa, tap_base); }
         let under = donor.paint;
         let supply = dab.rot_fresh_kept.z;
         let kept = dab.rot_fresh_kept.w;

@@ -461,7 +461,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn take_lane_failure(&mut self,claimant:StrokeId)->Option<GpuRasterError> {
         let failure={let lane=self.memory.lane.borrow();lane.wait.ended().filter(|_|lane.owner.is_none_or(|(owner,_)|owner.is_none_or(|owner|owner==claimant)))}?;
-        self.retire_restore();self.wet_reservation=None;self.wet_growth_reservation=None;self.end_lane_wait();
+        self.retire_restore();self.wet_reservation=None;self.wet_growth_reservation=None;self.stamp_reservation=None;self.end_lane_wait();
         Some(failure)
     }
     pub(crate) fn report_lane_end(&mut self,claimant:Option<StrokeId>) {
