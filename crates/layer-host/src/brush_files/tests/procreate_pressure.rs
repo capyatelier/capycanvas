@@ -189,6 +189,21 @@ fn edge_zero_glazed_flow_with_minimum() {
 }
 
 #[test]
+fn equal_opacity_limits_import_at_full_strength() {
+    for limit in [0.4_f32, 1.] {
+        for recursive in [0., 1.] {
+            for flow in [0., 0.24, 1.] {
+                let b = import(&[("minOpacity", limit.into()), ("maxOpacity", limit.into()), ("dynamicsGlazedFlow", flow),
+                    ("renderingRecursiveMixing", recursive), ("dynamicsPressureOpacity", 0.5)], &[]);
+                near(b.flow, 1.);
+                for pressure in [0.2, 1.] { near(mark(&b, pressure).0, limit.powf(2.5)); }
+            }
+        }
+    }
+    near(import(&[("minOpacity", 0.4), ("maxOpacity", 0.8), ("dynamicsGlazedFlow", 0.5)], &[]).flow, 0.5_f32.powf(2.5));
+}
+
+#[test]
 fn edge_recursive_zero_range_endpoint() {
     let b = import(&[("minOpacity", 0.8), ("maxOpacity", 0.), ("paintOpacity", 1.),
         ("renderingRecursiveMixing", 1.), ("dynamicsGlazedFlow", 0.5)], &[]);

@@ -901,9 +901,11 @@ fn read_brush<R: Read + Seek>(
     if switched_on("shapeRandomise") { settings.insert("angle@stroke_random".into(), 1.0); }
 
     settings.insert("opacity".into(), paint_pair.opacity);
-    settings.insert("min_opacity".into(), number("minOpacity").map_or(0.0, sat_f32));
-    settings.insert("max_opacity".into(), number("maxOpacity").map_or(1.0, sat_f32));
-    settings.insert("flow".into(), number("dynamicsGlazedFlow").map_or(1.0, sat_f32).powf(2.5));
+    let (min_opacity, max_opacity) = (number("minOpacity").map_or(0.0, sat_f32), number("maxOpacity").map_or(1.0, sat_f32));
+    settings.insert("min_opacity".into(), min_opacity);
+    settings.insert("max_opacity".into(), max_opacity);
+    let changes_opacity = min_opacity != max_opacity;
+    settings.insert("flow".into(), number("dynamicsGlazedFlow").filter(|_| changes_opacity).map_or(1.0, sat_f32).powf(2.5));
 
     let (overlap, recursive_mixing, clear_dilution) = decode_transfer(&number);
     settings.insert("overlap".into(), overlap as u8 as f32);
