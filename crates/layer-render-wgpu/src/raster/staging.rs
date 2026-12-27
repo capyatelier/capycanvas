@@ -887,15 +887,19 @@ impl WgpuRasterizer {
             scene::reads_coverage_pages(&operation.kind).then(||(batch.target,index,operation,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)),None))
         }).chain(settlements.iter().map(|settlement|(settlement.target,layer_masks::SETTLE_COMMAND,settlement.operation(),PixelRect::full(packet.scene.target_extent(settlement.target)),Some(settlement)))).collect();
         if self.snapshot_worker || operations.is_empty() {return true;}
-        let Some(mut scene)=self.scene.take() else {return true;};
+        let mut held=self.scene.take();
+        if held.is_none() {return true;}
         let result=self.record_restore_uploads(|r,encoder| {
             r.drain_image_decodes(encoder)?;
             let mut ready=true;
             for (target,index,operation,damage,settlement) in operations {
                 let allowance=r.restore_allowance();
-                let declared=scene.declare_operation_masks(r,packet,target,index,operation,damage)?;
+                let declared=held.as_mut().unwrap().declare_operation_masks(r,packet,target,index,operation,damage)?;
                 r.extend_close(packet,Some(target),declared.additional_bytes(&r.source_tiles.borrow()));
-                let accepted=declared.accept_lane(r,allowance)?;
+                r.scene=held.take();
+                let accepted=declared.accept_lane(r,allowance);
+                held=r.scene.take();
+                let (accepted,scene)=(accepted?,held.as_mut().unwrap());
                 ready&=accepted.prepare(r)?;
                 accepted.track(encoder);
                 if let Some(settlement)=settlement {scene.hold_settlement(r,settlement)?;continue;}
@@ -905,7 +909,7 @@ impl WgpuRasterizer {
             }
             Ok(ready)
         });
-        self.scene=Some(scene);
+        self.scene=held;
         result.unwrap_or_else(|error|!error.is_preparation_pending())
     }
     pub(crate) fn prepare_transform_preview(&mut self,packet:FramePacket<'_>,preview:Option<&layer_render::TransformPreview>)->bool {

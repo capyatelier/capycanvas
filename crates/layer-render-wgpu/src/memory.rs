@@ -620,7 +620,9 @@ impl WgpuRasterizer {
         let (_, _, [upload_limit, restore_limit]) = self.staging_limits(uploads);
         self.uploads.trim_unused(upload_limit);self.restore_uploads.trim_unused(restore_limit);
         self.memory.sync_report(Kind::Staging,self.staging_memory_report());
-        self.evict_raster(self.raster_excess(),&[],&[],encoder);
+        let (pages,leases)=self.evict_color(self.raster_excess(),&[],&[]);
+        if let Some(scene)=scene.as_deref() {scene.drop_work_reading(&pages);}
+        self.retire_native_color(pages,leases,encoder);
         let trimmed=self.trim_display_to_grant(scene.as_deref());
         self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);
         if self.scene_tiers.display.used()>self.memory.retention_grant() {self.retire_scratch(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}

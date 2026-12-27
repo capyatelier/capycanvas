@@ -1262,6 +1262,9 @@ impl Store {
             if inputs.is_empty() {self.inputs.remove(accepted.key());}
         }
     }
+    pub(in crate::scene) fn drop_work_reading(&mut self,evicted:&[&wgpu::TextureView]) {
+        self.inputs.retain(|_,inputs|{inputs.retain(|input|!input.sources.reads_any(evicted) && !input.stream.reads_any(evicted));!inputs.is_empty()});
+    }
     pub(super) fn keep_outputs(&mut self,interest:&Interest,kept:&[Key]) {
         let Some(input)=self.inputs.get_mut(&interest.key).and_then(|inputs|inputs.iter_mut().find(|input|input.at(interest.region,interest.input_level))) else {return;};
         input.sources=Default::default();input.pin=None;input.stream=Default::default();
@@ -3252,6 +3255,22 @@ pub(super) mod query_tests {
             assert!(std::time::Instant::now()<deadline,"deferred composition must publish");
             r.wait_idle().unwrap();
         }
+    }
+
+    #[test]
+    fn evicting_stored_pages_drops_the_display_work_queued_to_read_them() {
+        let (document,mut r,_)=crate::memory::memory_tests::durable_color_renderer();
+        let frame=display_frame(&document,1);
+        let queued=|r:&WgpuRasterizer|r.scale_display.as_ref().unwrap().pages.lock().unwrap().inputs.values().flatten().filter(|input|input.stream.pending()).count();
+        crate::test_support::with_pace([crate::scene::PASS_TAPS;2],||crate::test_support::submit_ready(&mut r,frame)).unwrap();
+        assert_ne!(queued(&r),0,"one frame reads only a part of the resident pages");
+        let (evicted,_leases)=r.evict_color(u64::MAX,&[],&[]);
+        assert_eq!(evicted.len(),64,"every stored page can go");
+        assert_eq!(queued(&r),0,"queued display work keeps evicted pages in memory");
+        drop(evicted);
+        crate::test_support::submit_settled(&mut r,frame);
+        super::super::tests::assert_presentation_mip(&r);
+        assert_eq!(super::super::tests::display_pixels(&r)[0],[1.,0.,0.,1.],"the picture is read again from the stored copy");
     }
 
     #[test]

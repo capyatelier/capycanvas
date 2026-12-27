@@ -113,6 +113,9 @@ fn resident_witnesses(choices:impl Iterator<Item=(bool,[Option<Selected>;2])>)->
     choices.flat_map(|(_,choices)|choices).filter_map(|choice|match choice {Some(Selected::Resident(_,witness))=>Some(witness),_=>None}).collect()
 }
 impl Decisions {
+    fn reads_any(&self,views:&[&wgpu::TextureView])->bool {
+        self.0.values().flat_map(|(_,choices)|choices.iter().flatten()).any(|choice|matches!(choice,Selected::Resident(tile,_) if views.binary_search(&&tile.view).is_ok()))
+    }
     fn insert(&mut self,address:Address,raw:bool,selected:[Option<Selected>;2])->Result<(),GpuRasterError> {
         if let Some((kind,held))=self.0.get(&address) {
             let compatible=*kind==raw && held.iter().zip(&selected).all(|(a,b)|match (a,b) {(None,None)=>true,(Some(a),Some(b))=>a.matches(b),_=>false});
@@ -260,6 +263,7 @@ pub(crate) struct Inputs {
     objects:Vec<super::objects::CollectionJob>,
 }
 impl Inputs {
+    pub(in crate::scene) fn reads_any(&self,views:&[&wgpu::TextureView])->bool {self.decisions.reads_any(views)}
     pub(crate) fn for_unit(mut self,unit:InputUnit)->Result<Self,GpuRasterError> {merge_unit(&mut self.unit,Some(unit))?;Ok(self)}
     pub(crate) fn unit(&self)->Option<InputUnit> {self.unit}
     pub(crate) fn extend(&mut self,other:Self)->Result<(),GpuRasterError> {
@@ -803,6 +807,7 @@ impl AcceptedInputs {
             .ok_or(GpuRasterError::Invariant("accepted source input is missing"))?;
         Ok(choices.each_ref().map(|choice|choice.as_ref().map(|_|Self::placeholder(r,address.1))))
     }
+    pub(in crate::scene) fn reads_any(&self,views:&[&wgpu::TextureView])->bool {self.decisions().reads_any(views)}
     fn decisions(&self)->&Decisions {self.declaring.as_ref().map_or(&self.decisions,|declaring|&declaring.0.decisions)}
     pub(in crate::scene) fn declare_watercolor_stencils(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget)->Result<(),GpuRasterError> {
         let tiles=self.decisions().0.keys().filter(|(id,plane,_)|*id==target && *plane==RasterPlane::Color).map(|(_,_,coordinate)|*coordinate).collect::<Vec<_>>();

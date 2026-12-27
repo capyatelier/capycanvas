@@ -713,6 +713,7 @@ pub(super) struct Selection {roots:Vec<graph::Node>,target:Root,detail:cell_plan
 pub(super) struct Stream {steps:std::collections::VecDeque<Step>,workspace:Option<crate::residency::Reservation>,cohort:crate::scene::sources::Cohort,class:Option<Class>,selection:Option<Selection>}
 impl Stream {
     pub(super) fn pending(&self)->bool {!self.steps.is_empty()}
+    pub(super) fn reads_any(&self,views:&[&wgpu::TextureView])->bool {self.steps.iter().any(|step|step.native.reads_any(views))}
     pub(super) fn selects(&self,selection:&Selection)->bool {self.selection.as_ref()==Some(selection)}
     fn push(&mut self,page:[u32;2],mut write:SourceWrite)->Result<(),GpuRasterError> {
         let native=std::mem::take(&mut write.native);

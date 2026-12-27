@@ -216,6 +216,7 @@ impl WgpuRasterizer {
         self.raster_buffers.release_evicted();
         let evicted = self.take_evicted_color(leases);
         if !evicted.0.is_empty() { self.memory.forget_evictable_paint(); }
+        if let Some(scene) = &self.scene { scene.drop_work_reading(&evicted.0); }
         evicted
     }
     fn offer_native_color(&self, batches: &[DabBatch], tiles: &[Vec<BrushTile>]) -> std::collections::HashMap<(SourceTarget, [u32; 2], Offered), Arc<crate::residency::Lease>> {
