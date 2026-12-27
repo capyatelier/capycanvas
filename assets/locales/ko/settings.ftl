@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = 버튼과 패널에서 손가락 입력 �
 settings-drawing-hand = 그리는 손
 settings-hand-left = 왼손
 settings-hand-right = 오른손
+
+settings-credits = 크레딧
+settings-credits-fonts = 글꼴
+settings-credits-open-source = 오픈 소스
+settings-credits-search = 크레딧 검색
+settings-credits-loading = 크레딧을 불러오는 중…
+settings-credits-unavailable = 이 개발 빌드에는 크레딧이 포함되어 있지 않습니다.
+settings-credits-empty = 크레딧을 찾을 수 없습니다.
+settings-credits-author = 작성자
+settings-credits-license = 라이선스

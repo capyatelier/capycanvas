@@ -1,6 +1,7 @@
 import init, {configure_store_transport, start} from "./pkg/layer_web_gpu.js";
 import {createStoreWorker} from "./store-worker-client.js";
 import {createWorkspaceClient} from "./workspace-store.js";
+import {createPackagedFilesClient} from "./packaged-files.js";
 import {gpuEnvironment} from "./gpu.js";
 import {COMPILE_MS_PER_MB, countedWasm, createLaunchProgress, launchSegments, wasmTotal} from "./launch-progress.js";
 
@@ -15,6 +16,9 @@ function unsupportedNotice() {
 
 const launch = document.getElementById("launch");
 const workspaces = createWorkspaceClient(new URL("./workspace-worker.js", import.meta.url), {preload: true});
+const packagedFiles = createPackagedFilesClient({
+  manifestUrl: new URL("./packaged-files.json", import.meta.url).href,
+});
 const sessions = createStoreWorker(() => {});
 const wasm = await fetch(new URL("./pkg/layer_web_gpu_bg.wasm", import.meta.url));
 if (!wasm.ok) throw new Error(`failed to fetch Wasm: ${wasm.status} ${wasm.statusText}`);
@@ -27,10 +31,11 @@ const progress = createLaunchProgress({
 await init({module_or_path: countedWasm(wasm, (bytes) => progress.received(bytes, total), () => progress.compiling())});
 configure_store_transport(sessions, () => {});
 try {
-  await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
+  await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces, packagedFiles);
   await new Promise(requestAnimationFrame);
   progress.finish();
   launch.remove();
+  packagedFiles.startBackground();
 } catch (error) {
   console.warn(error);
   launch.dataset.failed = "";

@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = Düğme ve panellerde parmakları yoksay
 settings-drawing-hand = Çizim eli
 settings-hand-left = Sol
 settings-hand-right = Sağ
+
+settings-credits = Emeği geçenler
+settings-credits-fonts = Yazı tipleri
+settings-credits-open-source = Açık kaynak
+settings-credits-search = Lisanslarda ara
+settings-credits-loading = Yükleniyor…
+settings-credits-unavailable = Bu geliştirme sürümünde lisans bilgileri yer almıyor.
+settings-credits-empty = Sonuç bulunamadı.
+settings-credits-author = Yazar
+settings-credits-license = Lisans

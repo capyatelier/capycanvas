@@ -5821,6 +5821,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .preferences
                         .edit(&mut settings, action, self.state.platform, &self.state.localization);
                 }
+                let mut regions = SETTINGS;
+                if self.state.settings_open
+                    && self.state.preferences.credits_open
+                    && matches!(self.state.preferences.credits, crate::CreditsStatus::Loading)
+                    && !self.state.requests.iter().any(|req| matches!(req.kind, HostRequestKind::LoadCredits))
+                {
+                    self.request(HostRequestKind::LoadCredits)?;
+                    regions |= HOST;
+                }
                 if reveal && accepted {
                     self.state.settings_open = true;
                 }
@@ -5830,7 +5839,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     settings.validate_localized(self.localization())?;
                     self.apply_settings(settings)?;
                 }
-                (SETTINGS, save_settings && !palette_only)
+                (regions, save_settings && !palette_only)
             }
             UiAction::RestoreSettings { settings } => {
                 settings.validate_localized(self.localization())?;
@@ -8050,6 +8059,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_host_request(id, kind);
         Ok(())
     }
+    pub fn complete_credits_load(
+        &mut self,
+        request_id: u32,
+        document: Option<std::sync::Arc<crate::CreditsDocument>>,
+    ) -> Result<UiChange, String> {
+        self.retire_host_request(request_id)?;
+        if self.state.settings_open && self.state.preferences.credits_open {
+            self.state.preferences.credits = match document {
+                Some(doc) => crate::CreditsStatus::Loaded(doc),
+                None => crate::CreditsStatus::Unavailable,
+            };
+        }
+        Ok(self.changed(crate::regions::SETTINGS | crate::regions::HOST, false))
+    }
+
     fn open_settings(&mut self, page: Option<SettingsPage>) {
         self.state.settings_open = true;
         self.state.preferences.edit(

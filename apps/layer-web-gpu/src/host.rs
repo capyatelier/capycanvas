@@ -19,6 +19,7 @@ const ROOT_ID: &str = "capy";
 
 struct WebHostServices {
     workspaces: JsValue,
+    packaged_files: Option<layer_ui_owner::PackagedFiles>,
     platform: layer_ui::Platform,
 }
 
@@ -126,6 +127,10 @@ impl HostServices for WebHostServices {
         Ok(Some(layer_host::PaperStore::browser()))
     }
 
+    fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
+        self.packaged_files.clone()
+    }
+
     fn remember_theme(&self, theme: layer_ui::Theme) {
         let storage = web_sys::window().and_then(|window| window.local_storage().ok().flatten());
         if let Some(storage) = storage {
@@ -192,7 +197,7 @@ fn seed_memory_budget() {
 }
 
 #[wasm_bindgen]
-pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
+pub async fn start(glue: String, workspaces: JsValue, packaged_files: JsValue) -> Result<(), JsValue> {
     ctk_web::report_panics();
     ctk_web::set_glue_url(&glue);
     if let Some(transport) = layer_host::browser_store_transport() {
@@ -202,7 +207,11 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
         KeyboardPlatform::Apple => layer_ui::Platform::WebApple,
         KeyboardPlatform::Other => layer_ui::Platform::Web,
     };
-    let services = WebHostServices { workspaces, platform: ui_platform };
+    let services = WebHostServices {
+        workspaces,
+        packaged_files: layer_ui_owner::PackagedFiles::browser(packaged_files),
+        platform: ui_platform,
+    };
     watch_battery();
     if let Some(initialize) = services.client_method("initialize") {
         initialize.call1(&services.workspaces, &wasm_bindgen::module())?;

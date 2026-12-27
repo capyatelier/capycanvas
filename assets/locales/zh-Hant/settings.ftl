@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = 忽略按鈕與面板上的手指觸控
 settings-drawing-hand = 繪畫慣用手
 settings-hand-left = 左手
 settings-hand-right = 右手
+
+settings-credits = 致謝
+settings-credits-fonts = 字型
+settings-credits-open-source = 開源軟體
+settings-credits-search = 搜尋致謝
+settings-credits-loading = 正在載入致謝…
+settings-credits-unavailable = 此開發版本未包含致謝資訊。
+settings-credits-empty = 找不到致謝資訊。
+settings-credits-author = 作者
+settings-credits-license = 授權

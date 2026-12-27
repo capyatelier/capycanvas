@@ -6,6 +6,7 @@ import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { dependencyNotices } from "../../tools/build/dependency-notices.mjs";
+import { parseRustToolchainNotices, writeTargetPackagedFiles } from "../../tools/build/packaged-files.mjs";
 export { dependencyNotices };
 
 const web = dirname(fileURLToPath(import.meta.url));
@@ -77,9 +78,11 @@ export function fingerprintAssets(directory) {
 }
 
 export function writeWorker(directory, template = read(join(web, "sw.js"))) {
-  const files = filesIn(directory).filter((path) => !["sw.js", ".capy-package"].includes(path)).map((path) => ({
-    path, integrity: `sha256-${digest(readFileSync(join(directory, path))).digest("base64")}`,
-  }));
+  const files = filesIn(directory)
+    .filter((path) => !["sw.js", ".capy-package"].includes(path) && !path.startsWith("packaged/"))
+    .map((path) => ({
+      path, integrity: `sha256-${digest(readFileSync(join(directory, path))).digest("base64")}`,
+    }));
   const version = digest(template + "\0" + JSON.stringify(files)).digest("hex");
   writeFileSync(join(directory, "sw.js"), template
     .replace('"__CAPY_VERSION__"', JSON.stringify(version))
@@ -112,7 +115,8 @@ export function packageWeb() {
   mkdirSync(runtime, { recursive: true });
   try {
     const sysroot = run("rustc", ["--print", "sysroot"], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
-    if (!existsSync(join(sysroot, "share/doc/rust/COPYRIGHT.html")))
+    const rustNotices = join(sysroot, "share/doc/rust/COPYRIGHT-library.html");
+    if (!existsSync(rustNotices))
       throw new Error("Missing toolchain notices; run rustup component add rust-docs");
     if (process.env.RUSTFLAGS && !process.env.CARGO_ENCODED_RUSTFLAGS)
       throw new Error("Use CARGO_ENCODED_RUSTFLAGS for extra package flags so paths with spaces remain intact");
@@ -142,6 +146,25 @@ export function packageWeb() {
       writeFileSync(source, svg);
       run(resvg, ["--width", String(size), "--height", String(size), source, join(runtime, `icon-${size}.png`)]);
     }
+    const notices = ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md"];
+    for (const path of notices) cpSync(join(root, path), join(site, path));
+    const licensing = JSON.parse(run(about, ["generate", "--locked", "--fail", "--manifest-path", join(web, "Cargo.toml"),
+      "--config", join(root, "tools/build/about.toml"), "--target", "wasm32-unknown-unknown", "--format", "json"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] }));
+    writeFileSync(join(site, "dependency-licenses.html"), page("Dependency licenses",
+      '<p>Wasm dependencies, including build-time crates. <a href="./licenses.html">Application and toolchain notices</a></p>' + dependencyNotices(licensing.licenses)));
+    const rustVersion = run("rustc", ["-vV"], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).match(/^release: (.+)$/m)?.[1] || null;
+    const rustEntry = parseRustToolchainNotices(read(rustNotices), rustVersion);
+    writeFileSync(join(site, "rust-toolchain-notices.html"), page(rustEntry.name,
+      '<p><a href="./licenses.html">Application and dependency notices</a></p><pre>' + escape(rustEntry.texts[0]) + "</pre>"));
+    writeTargetPackagedFiles({
+      root,
+      outputDir: site,
+      manifestDir: runtime,
+      contentHashedPaths: true,
+      licensing,
+      rustNoticesPath: rustNotices,
+      rustVersion,
+    });
     const names = fingerprintAssets(runtime);
     const asset = (path) => {
       if (!names[path]) throw new Error(`Missing package asset: ${path}`);
@@ -149,14 +172,6 @@ export function packageWeb() {
     };
     cpSync(join(runtime, names["icon-180.png"]), join(site, "apple-touch-icon.png"));
     const appleIcon = `./apple-touch-icon.png?v=${names["icon-180.png"].split(".")[1]}`;
-
-    const notices = ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md"];
-    for (const path of notices) cpSync(join(root, path), join(site, path));
-    const licensing = JSON.parse(run(about, ["generate", "--locked", "--fail", "--manifest-path", join(web, "Cargo.toml"),
-      "--config", join(root, "tools/build/about.toml"), "--target", "wasm32-unknown-unknown", "--format", "json"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] }));
-    writeFileSync(join(site, "dependency-licenses.html"), page("Dependency licenses",
-      '<p>Wasm dependencies, including build-time crates. <a href="./licenses.html">Application and toolchain notices</a></p>' + dependencyNotices(licensing.licenses)));
-    cpSync(join(sysroot, "share/doc/rust/COPYRIGHT.html"), join(site, "rust-toolchain-notices.html"));
     writeFileSync(join(site, "licenses.html"), page("Capy Canvas licenses",
       '<p><a href="./">Back to drawing</a> · <a href="dependency-licenses.html">Rust dependency notices</a> · <a href="rust-toolchain-notices.html">Rust toolchain notices</a></p>' +
       notices.map((path) => `<h2>${path}</h2><pre>${escape(read(join(root, path)))}</pre>`).join("\n")));

@@ -16501,7 +16501,7 @@ fn preference_value(kind: &layer_ui::PreferenceKind) -> String {
         K::Choice { selected, .. } => selected.to_string(),
         K::Swatches { value, .. } => value.clone(),
         K::Number { value, .. } => value.to_string(),
-        K::Info { .. } | K::Link { .. } | K::Action { .. } => String::new(),
+        K::Info { .. } | K::Link { .. } | K::Action { .. } | K::Next { .. } => String::new(),
     }
 }
 
@@ -16517,7 +16517,7 @@ fn every_preferences_control_edits_its_shared_setting_and_saves_it() {
         dialog.click(dialog_node(D::Pages, T::Option(tab)));
         assert_eq!(dialog.view().page, page);
         let rows: Vec<_> = dialog.view().pages.iter().filter(|p| p.id == page).flat_map(|p| &p.groups).flat_map(|g| &g.rows)
-            .filter(|r| r.visible && r.enabled && !matches!(r.kind, K::Info { .. } | K::Link { .. } | K::Action { .. })).map(|r| r.id).collect();
+            .filter(|r| r.visible && r.enabled && !matches!(r.kind, K::Info { .. } | K::Link { .. } | K::Action { .. } | K::Next { .. })).map(|r| r.id).collect();
         for id in rows {
             let row = dialog.row(id);
             let before = preference_value(&row.kind);
@@ -16544,7 +16544,7 @@ fn every_preferences_control_edits_its_shared_setting_and_saves_it() {
                     dialog.publish(crate::UiEventOutcome::default());
                 }
                 K::Number { .. } => dialog.click(dialog_node(item, T::Step(1))),
-                K::Info { .. } | K::Link { .. } | K::Action { .. } => unreachable!(),
+                K::Info { .. } | K::Link { .. } | K::Action { .. } | K::Next { .. } => unreachable!(),
             }
             let after = preference_value(&dialog.row(id).kind);
             assert_ne!(before, after, "{id:?} changes through its control");
@@ -28275,4 +28275,189 @@ fn brush_settings_texture_paper_group_renders_in_light_and_dark_themes() {
         assert!(!texts.iter().any(|t| t.contains("Contact mode")), "{name}: active Paper tooth clears reason note");
         assert!(slider.is_some_and(|r| r.width > 0.0 && r.height > 0.0), "{name}: active Paper tooth slider has hit rect");
     }
+}
+
+#[test]
+fn credits_page_loads_lists_filters_copies_and_navigates_on_wide_and_phone() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{
+        CreditEntry, CreditsDocument, DialogHeaderAction, HostRequestKind, PreferenceId, SettingsPage,
+    };
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let doc = Arc::new(CreditsDocument {
+        schema: layer_ui::CREDITS_SCHEMA,
+        fonts: vec![CreditEntry {
+            name: "Adwaita Sans".into(),
+            version: Some("50.0".into()),
+            author: "GNOME".into(),
+            license: "SIL Open Font License 1.1".into(),
+            texts: vec![0],
+        }],
+        open_source: vec![CreditEntry {
+            name: "tiny-crate".into(),
+            version: Some("1.2.3".into()),
+            author: String::new(),
+            license: "MIT".into(),
+            texts: vec![1],
+        }],
+        texts: vec![
+            "SIL OPEN FONT LICENSE Version 1.1\nFull verbatim font text.".into(),
+            "MIT License\nPermission is hereby granted, free of charge.".into(),
+        ],
+    });
+
+    let click_at_vp = |host: &mut WorkspaceHost,
+                       session: &mut UiSession<DummyRenderer>,
+                       snap: &mut Arc<UiSnapshot>,
+                       vp: [f32; 2],
+                       t: &mut u64,
+                       node: accesskit::NodeId|
+     -> Vec<ctk::Effect> {
+        *t += 400_000_000;
+        host.build_scene(vp, 1.0, Some(true), *t);
+        let bounds = host
+            .build_accessibility_tree()
+            .nodes
+            .into_iter()
+            .find(|(id, _)| *id == node)
+            .and_then(|(_, n)| n.bounds())
+            .expect("mounted node in dialog");
+        let at = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+        *t += 1_000_000;
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, vp, *t);
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, vp, *t + 1);
+        let effects = down.ops.iter().chain(&up.ops).filter_map(|op| match op {
+            ctk::OutcomeOp::Effect(effect) => Some(effect.clone()),
+            _ => None,
+        }).collect();
+        for action in down.into_ui_actions().chain(up.into_ui_actions()) {
+            session.dispatch(action).unwrap();
+        }
+        *t += 1_000_000;
+        *snap = snap_from(session, Some(snap), *t);
+        host.update_snapshot(snap.clone(), *t);
+        host.build_scene(vp, 1.0, Some(true), *t);
+        effects
+    };
+
+    let wide = [1200.0, 900.0];
+    let mut dialog = PrefsDialog::open(SettingsPage::About);
+    let about_ids: Vec<_> = dialog.view().pages.iter().find(|p| p.id == SettingsPage::About).unwrap()
+        .groups.iter().flat_map(|g| &g.rows).map(|r| r.id).collect();
+    assert_eq!(about_ids.last().copied(), Some(PreferenceId::Credits));
+    assert_eq!(about_ids.get(about_ids.len().saturating_sub(2)).copied(), Some(PreferenceId::Dedication));
+    click_at_vp(&mut dialog.host, &mut dialog.session, &mut dialog.snap, wide, &mut dialog.t, dialog_node(D::Preference(PreferenceId::Credits), T::Activate));
+    let req_id = dialog
+        .session
+        .state()
+        .requests
+        .iter()
+        .find_map(|r| matches!(r.kind, HostRequestKind::LoadCredits).then_some(r.id))
+        .expect("opening Credits must emit LoadCredits host request");
+    assert!(dialog.view().credits.as_ref().is_some_and(|c| c.loading));
+
+    dialog.session.complete_credits_load(req_id, Some(Arc::clone(&doc))).unwrap();
+    dialog.t += 400_000_000;
+    dialog.publish(crate::UiEventOutcome::default());
+    let credits = dialog.view().credits.as_ref().expect("credits view");
+    assert!(!credits.loading && !credits.unavailable);
+    assert_eq!(credits.fonts.len(), 1);
+    assert_eq!(credits.open_source.len(), 1);
+    assert_eq!(credits.open_source[0].subtitle, "MIT");
+    assert!(Arc::strong_count(&doc) >= 2);
+
+    dialog.session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::SearchCredits { query: "tiny".into() },
+    }).unwrap();
+    dialog.publish(crate::UiEventOutcome::default());
+    let filtered = dialog.view().credits.as_ref().unwrap();
+    assert_eq!(filtered.fonts.len(), 0);
+    assert_eq!(filtered.open_source.len(), 1);
+
+    dialog.session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::SearchCredits { query: String::new() },
+    }).unwrap();
+    dialog.publish(crate::UiEventOutcome::default());
+
+    click_at_vp(&mut dialog.host, &mut dialog.session, &mut dialog.snap, wide, &mut dialog.t, dialog_node(D::CreditsFonts, T::Option(0)));
+    let detail = dialog.view().credits.as_ref().and_then(|c| c.detail.as_ref()).expect("detail open");
+    assert_eq!(detail.title, "Adwaita Sans 50.0");
+
+    dialog.t += 400_000_000;
+    dialog.host.build_scene(wide, 1.0, Some(true), dialog.t);
+    let copy_label = dialog.host.build_accessibility_tree().nodes.into_iter()
+        .find(|(id, _)| *id == dialog_node(D::CreditCopy, T::Activate))
+        .and_then(|(_, n)| n.label().map(str::to_owned));
+    assert_eq!(copy_label.as_deref(), Some("Copy"));
+
+    let effects = click_at_vp(&mut dialog.host, &mut dialog.session, &mut dialog.snap, wide, &mut dialog.t, dialog_node(D::CreditCopy, T::Activate));
+    let copied_text = effects.into_iter().find_map(|effect| match effect {
+        ctk::Effect::WriteClipboardText(text) => Some(text),
+        _ => None,
+    });
+    assert_eq!(
+        copied_text.as_deref(),
+        Some("SIL OPEN FONT LICENSE Version 1.1\nFull verbatim font text."),
+    );
+    let copied_label = dialog.host.build_accessibility_tree().nodes.into_iter()
+        .find(|(id, _)| *id == dialog_node(D::CreditCopy, T::Activate))
+        .and_then(|(_, n)| n.label().map(str::to_owned));
+    assert_eq!(copied_label.as_deref(), Some("Copied"));
+
+    click_at_vp(&mut dialog.host, &mut dialog.session, &mut dialog.snap, wide, &mut dialog.t, dialog_node(D::Header(DialogHeaderAction::Back), T::Activate));
+    assert!(dialog.view().credits.as_ref().is_some_and(|c| c.detail.is_none()));
+    click_at_vp(&mut dialog.host, &mut dialog.session, &mut dialog.snap, wide, &mut dialog.t, dialog_node(D::Header(DialogHeaderAction::Back), T::Activate));
+    assert!(dialog.view().credits.is_none());
+    assert_eq!(Arc::strong_count(&doc), 1, "leaving Credits must drop cached document Arc");
+
+    let mut phone_session = test_session();
+    phone_session.dispatch(UiAction::OpenSettings { page: SettingsPage::About }).unwrap();
+    let mut phone_host = WorkspaceHost::new();
+    phone_host.set_accessibility_active(true);
+    let phone_vp = [390.0, 844.0];
+    let mut phone_snap = snap_from(&mut phone_session, None, 1);
+    phone_host.update_snapshot(phone_snap.clone(), 0);
+    phone_host.build_scene(phone_vp, 1.0, Some(true), 0);
+    let mut pt = dialog_spring_ns(true);
+    phone_host.build_scene(phone_vp, 1.0, Some(true), pt);
+
+    click_at_vp(&mut phone_host, &mut phone_session, &mut phone_snap, phone_vp, &mut pt, dialog_node(D::Preference(PreferenceId::Credits), T::Activate));
+    let req_id = phone_session.state().requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadCredits).then_some(r.id)).unwrap();
+    phone_session.complete_credits_load(req_id, Some(Arc::clone(&doc))).unwrap();
+    pt += 400_000_000;
+    phone_snap = snap_from(&mut phone_session, Some(&phone_snap), pt);
+    phone_host.update_snapshot(phone_snap.clone(), pt);
+    phone_host.build_scene(phone_vp, 1.0, Some(true), pt);
+    click_at_vp(&mut phone_host, &mut phone_session, &mut phone_snap, phone_vp, &mut pt, dialog_node(D::CreditsFonts, T::Option(0)));
+    pt += 400_000_000;
+    phone_host.build_scene(phone_vp, 1.0, Some(true), pt);
+    assert!(phone_snap.preferences.as_ref().as_ref().unwrap().credits.as_ref().and_then(|c| c.detail.as_ref()).is_some());
+    assert!(phone_host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == dialog_node(D::CreditCopy, T::Activate)));
+    assert!(phone_host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == dialog_node(D::Header(DialogHeaderAction::Back), T::Activate)));
+}
+
+#[test]
+fn credits_page_shows_plain_unavailable_line_in_development_build() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{HostRequestKind, PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let mut dialog = PrefsDialog::open(SettingsPage::About);
+    dialog.click(dialog_node(D::Preference(PreferenceId::Credits), T::Activate));
+    let req_id = dialog
+        .session
+        .state()
+        .requests
+        .iter()
+        .find_map(|r| matches!(r.kind, HostRequestKind::LoadCredits).then_some(r.id))
+        .unwrap();
+    dialog.session.complete_credits_load(req_id, None).unwrap();
+    dialog.publish(crate::UiEventOutcome::default());
+    let built = dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), dialog.t + 10_000_000);
+    let texts: Vec<String> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) => Some(run.text.to_string()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|t| t == "Credits aren't included in this development build."), "{texts:?}");
 }

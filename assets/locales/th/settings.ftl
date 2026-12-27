@@ -176,3 +176,13 @@ settings-ignore-fingers-on-controls = ไม่รับการแตะด้
 settings-drawing-hand = มือที่ใช้ในการวาด
 settings-hand-left = ซ้าย
 settings-hand-right = ขวา
+
+settings-credits = เครดิต
+settings-credits-fonts = แบบอักษร
+settings-credits-open-source = โอเพนซอร์ส
+settings-credits-search = ค้นหาเครดิต
+settings-credits-loading = กำลังโหลดเครดิต…
+settings-credits-unavailable = รุ่นสำหรับพัฒนานี้ไม่ได้รวมข้อมูลเครดิตไว้
+settings-credits-empty = ไม่พบข้อมูลเครดิต
+settings-credits-author = ผู้สร้าง
+settings-credits-license = สัญญาอนุญาต

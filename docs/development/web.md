@@ -104,7 +104,7 @@ days without a visit unless the app is installed.
 Pure unit tests need no browser or GPU:
 
 ```bash
-node --test apps/layer-web-gpu/{package,gpu,file-handles,store-sources,store-worker-client,workspace-client}.test.mjs
+node --test apps/layer-web-gpu/{package,packaged-files,gpu,file-handles,store-sources,store-worker-client,workspace-client}.test.mjs
 ```
 
 These run headless Chrome without WebGPU, each with its own disposable profile:

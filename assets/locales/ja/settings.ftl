@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = ボタンやパネルでの指操作を無
 settings-drawing-hand = 利き手
 settings-hand-left = 左手
 settings-hand-right = 右手
+
+settings-credits = クレジット
+settings-credits-fonts = フォント
+settings-credits-open-source = オープンソース
+settings-credits-search = クレジットを検索
+settings-credits-loading = クレジットを読み込み中…
+settings-credits-unavailable = この開発版にはクレジットが含まれていません。
+settings-credits-empty = クレジットが見つかりません。
+settings-credits-author = 作者
+settings-credits-license = ライセンス

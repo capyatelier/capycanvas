@@ -4,6 +4,8 @@ const FILES = __CAPY_FILES__;
 const BASE = self.registration.scope;
 const PREFIX = `capycanvas:${BASE}:`;
 const CACHE = PREFIX + VERSION;
+const PACKAGED_CACHE = `capycanvas-packaged:${BASE}`;
+const PACKAGED_PREFIX = new URL("packaged/", BASE).href;
 const INDEX = new URL("index.html", BASE).href;
 const ASSETS = new URL("assets/", BASE).href;
 const urls = new Set(FILES.map((file) => new URL(file.path, BASE).href));
@@ -43,6 +45,50 @@ async function pruneUnusedReleases(resultingClientId) {
   // A cold navigation with no previous clients is the safe cleanup boundary.
   // Ordinary refreshes may keep the outgoing client alive; defer in that case.
   await Promise.all(older.map(key => caches.delete(key)));
+  await pruneUnusedPackagedFiles();
+}
+
+async function pruneUnusedPackagedFiles() {
+  const keys = await caches.keys();
+  if (!keys.includes(PACKAGED_CACHE)) return;
+  const releaseKeys = keys.filter(key => key.startsWith(PREFIX));
+  const referenced = new Set();
+  for (const key of releaseKeys) {
+    const cache = await caches.open(key);
+    const manifestRequest = (await cache.keys()).find((request) =>
+      request.url.startsWith(ASSETS) && /\/packaged-files\.[0-9a-f]{20}\.json$/.test(new URL(request.url).pathname)
+    );
+    if (!manifestRequest) continue;
+    const manifestResponse = await caches.match(manifestRequest.url, { cacheName: key });
+    if (!manifestResponse) continue;
+    let manifest;
+    try {
+      manifest = await manifestResponse.json();
+    } catch {
+      return;
+    }
+    if (!manifest || manifest.schema !== 1 || typeof manifest.files !== "object" || manifest.files === null) {
+      return;
+    }
+    for (const entry of Object.values(manifest.files)) {
+      if (entry && typeof entry.path === "string" && entry.path.length > 0) {
+        referenced.add(new URL(entry.path, BASE).href);
+      }
+    }
+  }
+  const packagedCache = await caches.open(PACKAGED_CACHE);
+  const cachedRequests = await packagedCache.keys();
+  await Promise.all(
+    cachedRequests
+      .filter((request) => !referenced.has(request.url))
+      .map((request) => packagedCache.delete(request)),
+  );
+}
+
+async function packagedAsset(url) {
+  const cached = await caches.match(url, { cacheName: PACKAGED_CACHE });
+  if (cached) return cached;
+  return fetch(url);
 }
 
 async function page(request) {
@@ -88,6 +134,10 @@ self.addEventListener("fetch", (event) => {
   }
   if (url.href.startsWith(ASSETS) && /\.[0-9a-f]{20}\.[a-z0-9]+$/.test(url.pathname)) {
     event.respondWith(asset(url.href));
+    return;
+  }
+  if (url.href.startsWith(PACKAGED_PREFIX) && /\/[0-9a-f]{64}(?:\.[a-z0-9]+)?$/.test(url.pathname)) {
+    event.respondWith(packagedAsset(url.href));
     return;
   }
   if (!urls.has(url.href)) return; // Never cache user data, APIs or neighboring apps.

@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 . (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 . (Join-Path $PSScriptRoot 'PortablePackage.ps1')
+if(!(Get-Command node -CommandType Application -ErrorAction SilentlyContinue)){throw 'Packaging needs Node.js on PATH.'}
 $buildArchitecture=Resolve-WindowsArchitecture $Architecture
 $Architecture=$buildArchitecture.architecture
 if(!$OutputRoot){$OutputRoot=Join-Path $repo 'artifacts/windows/distribution'}
@@ -51,6 +52,11 @@ try {
         if($LASTEXITCODE -ne 0){throw 'Signing the application executables failed.'}
     }
     & (Join-Path $PSScriptRoot 'collect-package-notices.ps1') -Architecture $Architecture -Destination (Join-Path $payload 'Notices') -PackagesDirectory $packages -VisualStudio $installation.installationPath
+    $rustSemver=([regex]'rustc\s+([^\s]+)').Match((& rustc --version).Trim()).Groups[1].Value
+    $nodeArgs=@((Join-Path $repo 'tools/build/packaged-files.mjs'),'--from-windows-notices',(Join-Path $payload 'Notices'),'--out',(Join-Path $payload 'packaged'))
+    if($rustSemver){$nodeArgs+=@('--rust-version',$rustSemver)}
+    & node @nodeArgs
+    if($LASTEXITCODE -ne 0){throw 'Generating packaged credits and manifest failed.'}
     $utf8=[Text.UTF8Encoding]::new($false);$lf=[string][char]10
     $beta=$env:CAPY_BETA_VERSION
     $readme=@'
@@ -93,7 +99,8 @@ all file sizes and SHA-256 hashes.
             [string[]]$entries=@(Get-ChildItem -LiteralPath $payload -File -Recurse|ForEach-Object {$_.FullName.Substring($payload.Length+1).Replace('\','/')})
             [Array]::Sort($entries,[StringComparer]::Ordinal)
             foreach($relative in $entries){
-                $entry=$zip.CreateEntry('CapyCanvas/'+$relative,[IO.Compression.CompressionLevel]::Optimal)
+                $compression=if($relative.EndsWith('.woff2',[StringComparison]::OrdinalIgnoreCase)){[IO.Compression.CompressionLevel]::NoCompression}else{[IO.Compression.CompressionLevel]::Optimal}
+                $entry=$zip.CreateEntry('CapyCanvas/'+$relative,$compression)
                 $entry.LastWriteTime=[DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
                 $entry.ExternalAttributes=0
                 $source=[IO.File]::OpenRead((Join-Path $payload $relative));$target=$entry.Open()

@@ -67,6 +67,9 @@ android {
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/res").get().asFile)
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/appNames").get().asFile)
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/capy/assets").get().asFile)
+    androidResources {
+        noCompress += listOf("woff2")
+    }
     buildFeatures {
         buildConfig = true
     }
@@ -162,28 +165,31 @@ tasks.named("preBuild") { dependsOn(generateLaunchers) }
 
 val generateRustNotices by tasks.registering(Exec::class) {
     val script = rootDir.resolve("../layer-android-gpu/package-notices.mjs")
-    val out = layout.buildDirectory.dir("generated/capy/rustNotices").get().asFile
+    val packagedOut = layout.buildDirectory.dir("generated/capy/packaged").get().asFile
     workingDir = rootDir.resolve("../..")
-    commandLine(listOf("node", script.absolutePath, rootDir.resolve("../layer-android-gpu/Cargo.toml").absolutePath, out.absolutePath) + capyAbis)
+    commandLine(listOf("node", script.absolutePath, rootDir.resolve("../layer-android-gpu/Cargo.toml").absolutePath, packagedOut.absolutePath) + capyAbis)
     inputs.file(script)
-    inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("../layer-android-gpu/Cargo.toml"))
+    inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("../../THIRD_PARTY_NOTICES.md"), rootDir.resolve("../layer-android-gpu/Cargo.toml"))
     inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/Cargo.toml") })
     inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/Cargo.toml", "**/LICENSE*", "**/COPYING*") })
-    inputs.files(fileTree(rootDir.resolve("../../tools/build")) { include("dependency-notices.mjs", "about.toml", "licenses/**") })
+    inputs.files(fileTree(rootDir.resolve("../../tools/build")) { include("dependency-notices.mjs", "packaged-files.mjs", "about.toml", "licenses/**") })
     inputs.property("abi", capyAbis)
     inputs.property("rustVersion", providers.exec { commandLine("rustc", "--version") }.standardOutput.asText)
-    outputs.dir(out)
+    outputs.dir(packagedOut)
 }
 
 val copyNotices by tasks.registering(Sync::class) {
-    dependsOn(generateRustNotices)
-    from(layout.buildDirectory.dir("generated/capy/rustNotices"))
     from(rootDir.resolve("../..")) {
         include("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md")
     }
     into(layout.buildDirectory.dir("generated/capy/assets/licenses"))
 }
-tasks.named("preBuild") { dependsOn(copyNotices) }
+val copyPackagedFiles by tasks.registering(Sync::class) {
+    dependsOn(generateRustNotices)
+    from(layout.buildDirectory.dir("generated/capy/packaged"))
+    into(layout.buildDirectory.dir("generated/capy/assets/packaged"))
+}
+tasks.named("preBuild") { dependsOn(copyNotices, copyPackagedFiles) }
 
 dependencies {
     testImplementation("junit:junit:4.13.2")

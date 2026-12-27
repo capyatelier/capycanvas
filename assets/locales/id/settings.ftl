@@ -340,3 +340,13 @@ settings-ignore-fingers-on-controls = Abaikan jari pada tombol dan panel
 settings-drawing-hand = Tangan menggambar
 settings-hand-left = Kiri
 settings-hand-right = Kanan
+
+settings-credits = Kredit
+settings-credits-fonts = Font
+settings-credits-open-source = Sumber terbuka
+settings-credits-search = Cari kredit
+settings-credits-loading = Memuat kredit…
+settings-credits-unavailable = Kredit tidak disertakan dalam versi pengembangan ini.
+settings-credits-empty = Kredit tidak ditemukan.
+settings-credits-author = Penulis
+settings-credits-license = Lisensi

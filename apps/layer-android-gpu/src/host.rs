@@ -2,9 +2,10 @@ use crate::canvas::{AndroidCanvasParent, platform};
 use ctk_android::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
 use ctk_runtime::router::InputDevice;
 use jni::{JNIEnv, JavaVM};
-use jni::objects::{GlobalRef, JClass, JObject, JString};
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString};
 use layer_canvas_host::platform::CanvasPlatform;
 use layer_host::StorageRoots;
+use layer_host::packaged_files::{MAX_MANIFEST_BYTES, PACKAGED_MANIFEST_NAME, PackagedFileError, PackagedFiles, PackagedSource, validate_name};
 use layer_host::gallery::{
     AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply,
     GalleryBackendError, android_shared_folder_name,
@@ -189,11 +190,105 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
     }
 }
 
+struct AndroidAssetPackagedSource {
+    vm: JavaVM,
+    assets: GlobalRef,
+}
+
+impl AndroidAssetPackagedSource {
+    fn read_asset(
+        &self,
+        rel_path: &str,
+        max_bytes: u64,
+        missing_error: PackagedFileError,
+    ) -> Result<Vec<u8>, PackagedFileError> {
+        validate_name(rel_path)?;
+        let asset_path = format!("packaged/{rel_path}");
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|_| PackagedFileError::Unavailable)?;
+        let jpath = env
+            .new_string(&asset_path)
+            .map_err(|_| PackagedFileError::Unavailable)?;
+        let opened = env.call_method(
+            &self.assets,
+            "open",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            &[(&jpath).into()],
+        );
+        let stream = match opened {
+            Ok(value) => value.l().map_err(|_| PackagedFileError::Unavailable)?,
+            Err(_) => {
+                let not_found = env
+                    .exception_occurred()
+                    .ok()
+                    .and_then(|ex| {
+                        let _ = env.exception_clear();
+                        env.is_instance_of(&ex, "java/io/FileNotFoundException").ok()
+                    })
+                    .unwrap_or(false);
+                let _ = env.exception_clear();
+                return Err(if not_found {
+                    missing_error
+                } else {
+                    PackagedFileError::Unavailable
+                });
+            }
+        };
+        if stream.is_null() {
+            return Err(missing_error);
+        }
+        let read_result = (|| -> Result<Vec<u8>, PackagedFileError> {
+            const CHUNK: usize = 32 * 1024;
+            let buffer: JByteArray = env
+                .new_byte_array(CHUNK as i32)
+                .map_err(|_| PackagedFileError::Unavailable)?;
+            let mut scratch = vec![0i8; CHUNK];
+            let mut out = Vec::new();
+            loop {
+                let n = env
+                    .call_method(&stream, "read", "([B)I", &[(&buffer).into()])
+                    .and_then(|v| v.i())
+                    .map_err(|_| {
+                        let _ = env.exception_clear();
+                        PackagedFileError::Unavailable
+                    })?;
+                if n < 0 {
+                    break;
+                }
+                let count = n as usize;
+                if (out.len() as u64).saturating_add(count as u64) > max_bytes {
+                    return Err(PackagedFileError::Corrupt);
+                }
+                env.get_byte_array_region(&buffer, 0, &mut scratch[..count])
+                    .map_err(|_| PackagedFileError::Unavailable)?;
+                out.extend(scratch[..count].iter().map(|&b| b as u8));
+            }
+            Ok(out)
+        })();
+        let _ = env.call_method(&stream, "close", "()V", &[]);
+        let _ = env.exception_clear();
+        read_result
+    }
+}
+
+impl PackagedSource for AndroidAssetPackagedSource {
+    fn read_manifest(&self) -> Result<Vec<u8>, PackagedFileError> {
+        self.read_asset(PACKAGED_MANIFEST_NAME, MAX_MANIFEST_BYTES, PackagedFileError::Unavailable)
+    }
+
+    fn read_path(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, PackagedFileError> {
+        self.read_asset(path, max_bytes, PackagedFileError::Missing)
+    }
+}
+
 struct AndroidHostServices {
     roots: StorageRoots,
     earlier_settings: Option<String>,
     private_gallery_override: Option<PathBuf>,
     shared_gallery_folder: String,
+    packaged_files: PackagedFiles,
 }
 
 impl HostServices for AndroidHostServices {
@@ -222,6 +317,10 @@ impl HostServices for AndroidHostServices {
 
     fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
         Ok(Some(layer_ui_owner::SettingsStore::file_or_earlier(self.roots.settings(), self.earlier_settings.clone())))
+    }
+
+    fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
+        Some(self.packaged_files.clone())
     }
 
     fn remember_theme(&self, theme: layer_ui::Theme) {
@@ -305,10 +404,15 @@ fn run(
     roots: StorageRoots,
     vm: JavaVM,
     preferences: GlobalRef,
+    assets: GlobalRef,
     private_gallery_override: Option<PathBuf>,
     shared_gallery_folder: String,
 ) {
     let earlier_settings = saved_preference(&vm, &preferences, "settings");
+    let packaged_files = PackagedFiles::from_source(Arc::new(AndroidAssetPackagedSource {
+        vm,
+        assets,
+    }));
     let launched = GpuApp::launch_with_platform(
         APP_ID,
         INITIAL_LOGICAL_SIZE,
@@ -317,6 +421,7 @@ fn run(
             earlier_settings,
             private_gallery_override,
             shared_gallery_folder,
+            packaged_files,
         }),
         Box::new(AndroidRuntimePlatform),
         |embedded: AndroidEmbeddedSurface| {
@@ -404,6 +509,7 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
     no_backup: JString<'local>,
     cache: JString<'local>,
     preferences: JObject<'local>,
+    assets: JObject<'local>,
     package_name: JString<'local>,
     storage_override: JString<'local>,
     gallery_folder: JString<'local>,
@@ -424,9 +530,10 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
             );
             let vm = env.get_java_vm().map_err(|error| error.to_string())?;
             let preferences = env.new_global_ref(&preferences).map_err(|error| error.to_string())?;
+            let assets = env.new_global_ref(&assets).map_err(|error| error.to_string())?;
             std::thread::Builder::new()
                 .name("capy-gpu-app".into())
-                .spawn(move || run(roots, vm, preferences, private_gallery_override, shared_gallery_folder))
+                .spawn(move || run(roots, vm, preferences, assets, private_gallery_override, shared_gallery_folder))
                 .map(drop)
                 .map_err(|error| error.to_string())
         });

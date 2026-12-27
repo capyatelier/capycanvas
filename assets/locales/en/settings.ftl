@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = Ignore fingers on buttons and panels
 settings-drawing-hand = Drawing hand
 settings-hand-left = Left
 settings-hand-right = Right
+
+settings-credits = Credits
+settings-credits-fonts = Fonts
+settings-credits-open-source = Open source
+settings-credits-search = Search credits
+settings-credits-loading = Loading credits…
+settings-credits-unavailable = Credits aren't included in this development build.
+settings-credits-empty = No credits found.
+settings-credits-author = Author
+settings-credits-license = License

@@ -4,11 +4,13 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { preparePackageOutput } from "../../tools/build/package-files.mjs";
-import { dependencyNotices } from "../../tools/build/dependency-notices.mjs";
+import { writeTargetPackagedFiles } from "../../tools/build/packaged-files.mjs";
 
 const app = dirname(fileURLToPath(import.meta.url)), root = resolve(app, "../..");
 if (process.argv.length > 2) throw new Error("Usage: node apps/layer-linux-gpu/package.mjs");
-const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1];
+const rustcInfo = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
+const host = rustcInfo.match(/^host: (.+)$/m)?.[1];
+const rustVersion = rustcInfo.match(/^release: (.+)$/m)?.[1] || null;
 const target = process.env.CARGO_BUILD_TARGET || host;
 if (!target) throw new Error("Cannot determine the Rust package target");
 const about = process.env.LAYER_CARGO_ABOUT || "cargo-about";
@@ -38,14 +40,16 @@ const files = [
   ...["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md"].map(name => [join(root, name), `share/doc/capycanvas/${name}`]),
 ];
 for (const [source, relative] of files) { const path = join(output, relative); mkdirSync(dirname(path), { recursive: true }); cpSync(source, path); }
-const docs = join(output, "share/doc/capycanvas");
-writeFileSync(join(docs, "dependency-licenses.html"), '<!doctype html><meta charset="utf-8"><title>Rust dependency licenses</title>'
-  + '<style>body{max-width:70rem;margin:2rem auto;font:16px system-ui}pre{white-space:pre-wrap}</style>'
-  + '<h1>Rust dependency licenses</h1>' + dependencyNotices(licensing.licenses));
 const sysroot = execFileSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).trim();
-const rustNotices = [join(sysroot, "share/doc/rust/COPYRIGHT.html"), join(sysroot, "share/licenses/rust/COPYRIGHT.html.rustc")].find(existsSync);
+const rustNotices = [join(sysroot, "share/doc/rust/COPYRIGHT-library.html"), join(sysroot, "share/licenses/rust/COPYRIGHT.html.rustc")].find(existsSync);
 if (!rustNotices) throw new Error(`Rust toolchain copyright notice not found under ${sysroot}`);
-cpSync(rustNotices, join(docs, "rust-toolchain-notices.html"));
+writeTargetPackagedFiles({
+  root,
+  outputDir: join(output, "share/capycanvas"),
+  licensing,
+  rustNoticesPath: rustNotices,
+  rustVersion,
+});
 for (const name of ["capycanvas", "capy-photo-reader"]) execFileSync("strip", ["--strip-debug", join(output, "bin", name)]);
 execFileSync("desktop-file-validate", [join(output, "share/applications/art.capycanvas.CapyCanvas.desktop")]);
 writeFileSync(marker, "Generated Capy Canvas native package\n");

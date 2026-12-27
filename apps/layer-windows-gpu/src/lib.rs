@@ -91,6 +91,12 @@ mod host {
             storage::roots().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
         }
 
+        fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
+            let exe = std::env::current_exe().ok()?;
+            let root = exe.parent()?.join("packaged");
+            Some(layer_ui_owner::PackagedFiles::from_directory(root))
+        }
+
         fn wants_launch_probe(&self) -> bool {
             self.latency_trace
         }

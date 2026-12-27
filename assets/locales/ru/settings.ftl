@@ -200,3 +200,13 @@ settings-ignore-fingers-on-controls = Игнорировать пальцы на
 settings-drawing-hand = Рисующая рука
 settings-hand-left = Левая
 settings-hand-right = Правая
+
+settings-credits = Авторы и лицензии
+settings-credits-fonts = Шрифты
+settings-credits-open-source = Открытый код
+settings-credits-search = Поиск по лицензиям
+settings-credits-loading = Загрузка сведений…
+settings-credits-unavailable = Сведения об авторах и лицензиях не включены в эту сборку для разработки.
+settings-credits-empty = Ничего не найдено.
+settings-credits-author = Автор
+settings-credits-license = Лицензия

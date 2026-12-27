@@ -20,7 +20,7 @@ pub use app::BenchArgs;
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;
-pub use layer_host::{StorageRoots, photo_reader::{Decoder as PhotoDecoder, LayeredDecoder as PhotoLayeredDecoder, PreviewDecoder as PhotoPreviewDecoder}};
+pub use layer_host::{PackagedFileError, PackagedFiles, StorageRoots, photo_reader::{Decoder as PhotoDecoder, LayeredDecoder as PhotoLayeredDecoder, PreviewDecoder as PhotoPreviewDecoder}};
 pub use layer_host::SettingsStore;
 pub use layer_host::gallery::GalleryBackend;
 #[cfg(not(target_arch = "wasm32"))]

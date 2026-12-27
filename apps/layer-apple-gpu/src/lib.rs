@@ -180,6 +180,11 @@ mod host {
             storage().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
         }
 
+        fn packaged_files(&self) -> Option<layer_ui_owner::PackagedFiles> {
+            let root = ctk_apple::bundle_resource_dir()?.join("packaged");
+            Some(layer_ui_owner::PackagedFiles::from_directory(root))
+        }
+
         fn gallery_backend(
             &self,
             roots: Option<&StorageRoots>,

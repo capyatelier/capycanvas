@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = Ignorer les doigts sur les boutons et pann
 settings-drawing-hand = Main de dessin
 settings-hand-left = Gauche
 settings-hand-right = Droite
+
+settings-credits = Crédits
+settings-credits-fonts = Polices
+settings-credits-open-source = Logiciels libres
+settings-credits-search = Rechercher dans les crédits
+settings-credits-loading = Chargement des crédits…
+settings-credits-unavailable = Les crédits ne sont pas inclus dans cette version de développement.
+settings-credits-empty = Aucun crédit trouvé.
+settings-credits-author = Auteur
+settings-credits-license = Licence

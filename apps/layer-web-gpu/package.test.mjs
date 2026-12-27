@@ -66,11 +66,12 @@ function assertResolved(dir, names) {
 test("production module imports and worker URLs resolve to packaged files", (t) => {
   const modules = readdirSync(new URL("./", import.meta.url)).filter(path => path.endsWith(".js") && path !== "sw.js");
   const dir = runtimeFixture(t, Object.fromEntries([...modules.map(path => [path, readFileSync(new URL(path, import.meta.url), "utf8")]),
+    ["packaged-files.json", '{"schema":1,"files":{}}\n'],
     ["pkg/layer_web_gpu.js", "export default new URL('layer_web_gpu_bg.wasm', import.meta.url);"],
     ["pkg/layer_web_gpu_bg.wasm", Buffer.from([0, 97, 115, 109])]]));
   const names = fingerprintAssets(dir);
   assertResolved(dir, names);
-  assert.ok(["start.js", "workspace-worker.js", "workspace-store.js", "gpu.js"].every(path => names[path]));
+  assert.ok(["start.js", "workspace-worker.js", "workspace-store.js", "gpu.js", "packaged-files.json"].every(path => names[path]));
 });
 
 test("new modules and imports package without changing the packager", (t) => {
@@ -183,11 +184,16 @@ function workerFixture(t) {
       },
       open: async key => {
         if (!stores.has(key)) stores.set(key, new Map());
-        return {addAll: async requests => {
-          installed.push(...requests);
-          if (state.failInstall) throw Error("incomplete deployment");
-          for (const request of requests) put(key, request.url, "complete package");
-        }};
+        const map = stores.get(key);
+        return {
+          keys: async () => [...map.keys()].map(url => ({url})),
+          delete: async req => map.delete(typeof req === "string" ? req : req.url),
+          addAll: async requests => {
+            installed.push(...requests);
+            if (state.failInstall) throw Error("incomplete deployment");
+            for (const request of requests) put(key, request.url, "complete package");
+          },
+        };
       },
     },
   });
@@ -293,4 +299,71 @@ test("failed installation neither activates nor deletes a previously usable cach
   w.put(w.current, "index.html", "retained rollback");
   await assert.rejects(w.lifetime("install"), /incomplete deployment/);
   assert.equal(w.stores.get(w.current).get(w.scope + "index.html"), "retained rollback");
+});
+
+test("packaged payloads stay outside the worker startup precache list while the fingerprinted manifest stays included", (t) => {
+  const dir = fixture(t);
+  mkdirSync(join(dir, "packaged"), { recursive: true });
+  mkdirSync(join(dir, "assets"), { recursive: true });
+  const hash = "a".repeat(64);
+  writeFileSync(join(dir, "packaged", `${hash}.woff2`), Buffer.from("wOF2"));
+  const manifestPath = "assets/packaged-files.0123456789abcdef0123.json";
+  writeFileSync(join(dir, manifestPath), JSON.stringify({
+    schema: 1,
+    files: { "fonts/Test.woff2": { path: `packaged/${hash}.woff2`, size: 4, sha256: hash } },
+  }));
+  const { files } = writeWorker(dir);
+  const paths = files.map((file) => file.path);
+  assert.ok(paths.includes(manifestPath));
+  assert.ok(!paths.some((path) => path.startsWith("packaged/")));
+});
+
+test("shared packaged cache serves offline across two releases and drops a hash only when no installed release lists it", async (t) => {
+  const w = workerFixture(t);
+  const oldRelease = w.prefix + "old";
+  const packagedCache = `capycanvas-packaged:${w.scope}`;
+  const oldManifest = "assets/packaged-files.11111111111111111111.json";
+  const newManifest = "assets/packaged-files.22222222222222222222.json";
+  const sharedPath = `packaged/${"1".repeat(64)}.woff2`;
+  const oldOnlyPath = `packaged/${"2".repeat(64)}.json`;
+  const newOnlyPath = `packaged/${"3".repeat(64)}.json`;
+
+  w.put(oldRelease, "index.html", "old HTML");
+  w.put(oldRelease, oldManifest, JSON.stringify({
+    schema: 1,
+    files: {
+      "fonts/Shared.woff2": { path: sharedPath, size: 6, sha256: "1".repeat(64) },
+      "credits.json": { path: oldOnlyPath, size: 5, sha256: "2".repeat(64) },
+    },
+  }));
+  w.put(w.current, "index.html", "new HTML");
+  w.put(w.current, newManifest, JSON.stringify({
+    schema: 1,
+    files: {
+      "fonts/Shared.woff2": { path: sharedPath, size: 6, sha256: "1".repeat(64) },
+      "credits.json": { path: newOnlyPath, size: 5, sha256: "3".repeat(64) },
+    },
+  }));
+  w.put(packagedCache, sharedPath, "shared");
+  w.put(packagedCache, oldOnlyPath, "oldv1");
+  w.put(packagedCache, newOnlyPath, "newv2");
+
+  w.state.network = async () => { throw Error("offline"); };
+  assert.equal(JSON.parse(await (await w.request(oldManifest)).text()).files["credits.json"].path, oldOnlyPath);
+  assert.equal(JSON.parse(await (await w.request(newManifest)).text()).files["credits.json"].path, newOnlyPath);
+  assert.equal(await (await w.request(sharedPath)).text(), "shared");
+  assert.equal(await (await w.request(oldOnlyPath)).text(), "oldv1");
+  assert.equal(await (await w.request(newOnlyPath)).text(), "newv2");
+
+  w.state.clients = [{ id: "old-tab", url: w.scope }];
+  await w.request("./", { mode: "navigate" });
+  assert.ok(w.stores.get(packagedCache).has(w.scope + oldOnlyPath));
+  assert.ok(w.stores.get(packagedCache).has(w.scope + sharedPath));
+
+  w.state.clients = [{ id: "arriving", url: w.scope }];
+  await w.request("./", { mode: "navigate" });
+  assert.deepEqual(w.deleted, [oldRelease]);
+  assert.ok(!w.stores.get(packagedCache).has(w.scope + oldOnlyPath));
+  assert.ok(w.stores.get(packagedCache).has(w.scope + sharedPath));
+  assert.ok(w.stores.get(packagedCache).has(w.scope + newOnlyPath));
 });

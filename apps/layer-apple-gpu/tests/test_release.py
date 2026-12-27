@@ -182,7 +182,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((app / "PrivacyInfo.xcprivacy").read_bytes(), (ROOT / "apps/layer-apple-gpu/PrivacyInfo.xcprivacy").read_bytes())
         self.assertIn('CFBundleDisplayName = "カピカン";', (app / "ja.lproj/InfoPlist.strings").read_text())
         self.assertEqual((app / "licenses/THIRD_PARTY_NOTICES.md").read_bytes(), (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes())
-        self.assertEqual(self.log("node")[1:], [str(self.root / "apps/layer-apple-gpu/Cargo.toml"), str(app / "licenses"), "aarch64-apple-ios"])
+        self.assertEqual(self.log("node")[1:], [str(self.root / "apps/layer-apple-gpu/Cargo.toml"), str(app / "packaged"), "aarch64-apple-ios"])
         archive = plistlib.loads((self.archive("ipad") / "Info.plist").read_bytes())
         self.assertEqual(archive["ApplicationProperties"], {"ApplicationPath": "Applications/Capy Canvas.app", "Architectures": ["arm64"],
                                                             "CFBundleIdentifier": "art.capycanvas.CapyCanvas",
@@ -249,7 +249,7 @@ class ReleaseTests(unittest.TestCase):
                                   "art.capycanvas.CapyCanvas", "15.0"))
                 resources = app / "Contents/Resources"
                 self.assertTrue(all((resources / name).is_file() for name in ("Assets.car", "PrivacyInfo.xcprivacy", "en.lproj/InfoPlist.strings")))
-                self.assertEqual(self.log("node")[2], str(resources / "licenses"))
+                self.assertEqual(self.log("node")[2], str(resources / "packaged"))
                 self.assertFalse((self.archive('mac-store').parent / 'export.plist').exists())
                 self.assertFalse(self.logs["dmg"].exists())
                 self.assertFalse((self.root / 'dist/apple-mac').exists())

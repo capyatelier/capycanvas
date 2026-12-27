@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
@@ -8,7 +10,7 @@ use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
 use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SegmentedOptions, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
-use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextTruncate, TransformId};
+use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TextWrap, TransformId};
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
@@ -413,6 +415,7 @@ pub enum FormBlock<'a, I> {
     Panes { lead: Form<'a, I>, main: Form<'a, I>, minimum: [f32; 2] },
     Faded(Form<'a, I>),
     Preview { id: I, entry: FormEntry<'a>, note: &'a str, sizes: [PreviewSize; 2] },
+    Document { id: I, text: Option<&'a DocumentText> },
 }
 
 impl<I: Hash> FormBlock<'_, I> {
@@ -427,7 +430,7 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::Number(row) => hash_key((kind, &row.id)),
             Self::More { id, .. }
             | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
-            | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
+            | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } | Self::Document { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Faded(_) | Self::Break => hash_key((kind, index)),
         }
@@ -637,16 +640,30 @@ impl Metrics {
         let text = label + if entry.detail.is_empty() { 0.0 } else { self.f.subtitle_gap + detail };
         (text + self.f.row_pad[1] * 2.0).max(self.f.row_height)
     }
-    fn entry_text(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, entry: &FormEntry<'_>, detail: TypeStyle, width: f32) -> [f32; 2] {
-        if !self.wrap { return [self.label.line_height, detail.line_height]; }
-        let measure = |text: &str, style: TypeStyle| ctx.measure_text(text, style, Some(width)).height.max(style.line_height);
-        [measure(entry.label, self.label), measure(entry.detail, detail)]
+    fn entry_text(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, entry: &FormEntry<'_>, detail: TypeStyle, width: f32, trailing: Trailing) -> [f32; 2] {
+        if self.wrap {
+            let measure = |text: &str, style: TypeStyle| ctx.measure_text(text, style, Some(width)).height.max(style.line_height);
+            return [measure(entry.label, self.label), measure(entry.detail, detail)];
+        }
+        if trailing == Trailing::Open {
+            let req = TextMeasureRequest::new(entry.label, self.label.into()).with_max_width(Some(width)).with_max_lines(Some(2));
+            let label_h = ctx.measure_styled_text(req).height.max(self.label.line_height);
+            return [label_h, detail.line_height];
+        }
+        [self.label.line_height, detail.line_height]
     }
     fn entry_lines(&self) -> Option<u32> { (!self.wrap).then_some(1) }
+    fn entry_label_lines(&self, trailing: Trailing) -> Option<u32> {
+        if self.wrap { None } else if trailing == Trailing::Open { Some(2) } else { Some(1) }
+    }
     fn listed_entry_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entry: &FormEntry<'_>, width: f32, trailing: Trailing) -> f32 {
         let shown = if trailing == Trailing::Next { FormEntry { detail: "", ..*entry } } else { *entry };
-        let width = if self.wrap { entry_boxes(ctx, theme, self, entry, Rect::new(0.0, 0.0, width, 0.0), trailing, self.boxed).text.width } else { width };
-        self.boxed_entry_height(&shown, self.entry_text(ctx, &shown, self.subtitle, width))
+        let width = if self.wrap || trailing == Trailing::Open {
+            entry_boxes(ctx, theme, self, entry, Rect::new(0.0, 0.0, width, 0.0), trailing, self.boxed).text.width
+        } else {
+            width
+        };
+        self.boxed_entry_height(&shown, self.entry_text(ctx, &shown, self.subtitle, width, trailing))
     }
     fn entry_rows_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entries: &[FormEntry<'_>], width: f32, trailing: Trailing) -> f32 {
         entries.iter().map(|entry| self.listed_entry_height(ctx, theme, entry, width, trailing)).sum()
@@ -994,6 +1011,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Faded(form) => form.layout_in(ctx, theme, w, &m).height,
                 FormBlock::Preview { sizes, note, .. } => m.preview_height(sizes, note),
+                FormBlock::Document { text, .. } => {
+                    let [pad_x, pad_y] = m.f.row_pad;
+                    text.map_or(pad_y * 2.0 + m.detail.line_height, |doc| doc.height_for_width(w, pad_x, pad_y, m.detail))
+                }
             };
             out.slots.push(FormSlot { area: Rect::new(x, y, w, height), card: open, separator, edges: [first, false], suffix: false });
             y += height;
@@ -1666,6 +1687,18 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         |r| labeled_node(Role::ColorWell, "", stage.label, Some(r)));
                 }
                 FormBlock::Image { texture, aspect } => paint_stage(ctx, theme, area, *texture, *aspect),
+                FormBlock::Document { text, .. } => {
+                    if let Some((card_rect, card_radii)) = clip_card_to_viewport(area, visible, m.f.list_radius) {
+                        ctx.declare(card_rect)
+                            .radii(card_radii)
+                            .fill(c.card)
+                            .border(Border::new(c.card_shade, theme.metrics.border.thin))
+                            .finish();
+                    }
+                    if let Some(doc) = text {
+                        doc.paint(ctx, area, visible, m.f.row_pad, m.detail, m.fg);
+                    }
+                }
             };
             if fade_alpha < 0.999 { ctx.with_opacity(fade_alpha, paint_block); } else { paint_block(ctx); }
             if let Some(row) = row { row.end(ctx); }
@@ -2802,11 +2835,11 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
     let (detail, gap) = if boxed.is_some() { (m.subtitle, m.f.subtitle_gap) } else { (m.detail, 0.0) };
     let entry = &if trailing == Trailing::Next { FormEntry { detail: "", ..*entry } } else { *entry };
-    let [label_h, detail_h] = m.entry_text(ctx, entry, detail, boxes.text.width);
+    let [label_h, detail_h] = m.entry_text(ctx, entry, detail, boxes.text.width, trailing);
     let lines = label_h + if entry.detail.is_empty() { 0.0 } else { gap + detail_h };
     let top = cell.y + (cell.height - lines) * 0.5;
     let (x, width) = (boxes.text.x, boxes.text.width);
-    ctx.declare(Rect::new(x, top, width, label_h)).text(entry.label, m.label, ink, TextAlign::Start).max_lines(m.entry_lines()).finish();
+    ctx.declare(Rect::new(x, top, width, label_h)).text(entry.label, m.label, ink, TextAlign::Start).max_lines(m.entry_label_lines(trailing)).finish();
     if !entry.detail.is_empty() {
         ctx.declare(Rect::new(x, top + label_h + gap, width, detail_h)).text(entry.detail, detail, m.muted, TextAlign::Start).max_lines(m.entry_lines()).finish();
     }
@@ -3011,6 +3044,158 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParagraphSpan {
+    start: usize,
+    end: usize,
+    y: f32,
+    height: f32,
+    measured: bool,
+}
+
+struct DocumentLayout {
+    paragraphs: Vec<ParagraphSpan>,
+    width: f32,
+    text_style: TypeStyle,
+    total_height: f32,
+}
+
+impl DocumentLayout {
+    fn index_paragraphs(text: &str) -> Vec<ParagraphSpan> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for (idx, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                let end = if idx > start && text.as_bytes()[idx - 1] == b'\r' { idx - 1 } else { idx };
+                out.push(ParagraphSpan { start, end, y: 0.0, height: 0.0, measured: false });
+                start = idx + 1;
+            }
+        }
+        out.push(ParagraphSpan { start, end: text.len(), y: 0.0, height: 0.0, measured: false });
+        out
+    }
+
+    fn prepare(&mut self, text: &str, content_w: f32, style: TypeStyle) {
+        let width_same = (self.width - content_w).abs() < 0.5;
+        let style_same = (self.text_style.size - style.size).abs() < 0.01
+            && (self.text_style.line_height - style.line_height).abs() < 0.01
+            && (self.text_style.weight - style.weight).abs() < 0.01;
+        if width_same && style_same && self.total_height > 0.0 {
+            return;
+        }
+        self.width = content_w;
+        self.text_style = style;
+        let min_h = style.line_height.max(style.size * 1.2);
+        let chars_per_line = (content_w / (style.size * 0.52).max(1.0)).max(1.0);
+        let mut y = 0.0_f32;
+        for span in &mut self.paragraphs {
+            let slice = &text[span.start..span.end];
+            let lines = if slice.is_empty() {
+                1.0
+            } else {
+                (slice.chars().count() as f32 / chars_per_line).ceil().max(1.0)
+            };
+            span.y = y;
+            span.height = lines * min_h;
+            span.measured = false;
+            y += span.height;
+        }
+        self.total_height = y.max(min_h);
+    }
+}
+
+pub struct DocumentText {
+    text: Arc<str>,
+    layout: RefCell<DocumentLayout>,
+}
+
+impl DocumentText {
+    pub fn new(text: Arc<str>) -> Self {
+        let paragraphs = DocumentLayout::index_paragraphs(&text);
+        Self {
+            text,
+            layout: RefCell::new(DocumentLayout {
+                paragraphs,
+                width: 0.0,
+                text_style: TypeStyle { size: 0.0, line_height: 0.0, weight: 0.0 },
+                total_height: 0.0,
+            }),
+        }
+    }
+
+    pub fn set_text(&mut self, text: Arc<str>) {
+        if Arc::ptr_eq(&self.text, &text) {
+            return;
+        }
+        let paragraphs = DocumentLayout::index_paragraphs(&text);
+        self.text = text;
+        let mut layout = self.layout.borrow_mut();
+        layout.paragraphs = paragraphs;
+        layout.width = 0.0;
+        layout.total_height = 0.0;
+    }
+
+    pub fn height_for_width(&self, width: f32, pad_x: f32, pad_y: f32, style: TypeStyle) -> f32 {
+        let content_w = (width - pad_x * 2.0).max(16.0);
+        let mut layout = self.layout.borrow_mut();
+        layout.prepare(&self.text, content_w, style);
+        layout.total_height + pad_y * 2.0
+    }
+
+    fn paint<O>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, area: Rect, visible: Rect, pad: [f32; 2], style: TypeStyle, color: Color) {
+        let content_w = (area.width - pad[0] * 2.0).max(16.0);
+        let content_x = area.x + pad[0];
+        let content_y = area.y + pad[1];
+        let local_top = if visible.is_empty() { 0.0 } else { (visible.y - content_y).max(0.0) };
+        let local_bottom = if visible.is_empty() { area.height } else { (visible.max_y() - content_y).max(local_top) };
+
+        let mut layout = self.layout.borrow_mut();
+        layout.prepare(&self.text, content_w, style);
+        let min_h = style.line_height.max(style.size * 1.2);
+        let mut idx = layout.paragraphs.partition_point(|span| span.y + span.height < local_top);
+        let mut pending_delta = 0.0_f32;
+        while idx < layout.paragraphs.len() && layout.paragraphs[idx].y + pending_delta <= local_bottom {
+            layout.paragraphs[idx].y += pending_delta;
+            if !layout.paragraphs[idx].measured {
+                let span = layout.paragraphs[idx];
+                let slice = &self.text[span.start..span.end];
+                let actual_h = if slice.is_empty() {
+                    min_h
+                } else {
+                    let req = TextMeasureRequest::new(slice, TextStyle::from(style).with_wrap(TextWrap::WordChar))
+                        .with_max_width(Some(content_w));
+                    ctx.measure_styled_text(req).height.max(min_h)
+                };
+                let delta = actual_h - layout.paragraphs[idx].height;
+                layout.paragraphs[idx].height = actual_h;
+                layout.paragraphs[idx].measured = true;
+                if delta.abs() > 0.5 {
+                    pending_delta += delta;
+                }
+            }
+            let span = layout.paragraphs[idx];
+            if span.y + span.height >= local_top && span.y <= local_bottom {
+                let slice = &self.text[span.start..span.end];
+                if !slice.is_empty() {
+                    let para_rect = Rect::new(content_x, content_y + span.y, content_w, span.height);
+                    ctx.declare(para_rect)
+                        .text(slice, style, color, TextAlign::Start)
+                        .text_wrap(TextWrap::WordChar)
+                        .max_lines(None)
+                        .finish();
+                }
+            }
+            idx += 1;
+        }
+        if pending_delta.abs() > 0.5 {
+            for later in &mut layout.paragraphs[idx..] {
+                later.y += pending_delta;
+            }
+            layout.total_height = (layout.total_height + pending_delta).max(min_h);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum FormValue<'a> {
     Text(&'a str),
@@ -3021,6 +3206,7 @@ pub enum FormValue<'a> {
     KeySearch(&'a str),
     Scrub(&'a str),
     Number(&'a NumericControl, f64),
+    Document(&'a Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3070,6 +3256,7 @@ pub struct FormPress<'a, I> {
 /// ```
 pub struct FormHost<I: Eq + Hash> {
     fields: HashMap<I, TextField>,
+    documents: HashMap<I, DocumentText>,
     numbers: Numbers<I>,
     sliders: SliderGroup<I, NumericControl>,
     scroll: ScrollView,
@@ -3096,7 +3283,7 @@ struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SettleSpec, vert
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None,
+            fields: HashMap::new(), documents: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None,
             layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: ctk::AsyncResults::default(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
         }
     }
@@ -3149,8 +3336,15 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.key_searches.clear();
         self.committed.clear();
         let mut live = Vec::new();
+        let mut live_documents = Vec::new();
         let mut drafted = None;
         for (id, value) in values {
+            if let FormValue::Document(text) = value {
+                live_documents.push(id);
+                let doc = self.documents.entry(id).or_insert_with(|| DocumentText::new(Arc::clone(text)));
+                doc.set_text(Arc::clone(text));
+                continue;
+            }
             live.push(id);
             let draft = matches!(value, FormValue::Draft(_));
             let search = matches!(value, FormValue::FocusedSearch(_));
@@ -3174,6 +3368,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                     self.numbers.insert(id, (control.clone(), value));
                     (TextFieldKind::Number, control.resolve(value, NumericOperation::Format).map(|v| v.edit).unwrap_or_default())
                 }
+                FormValue::Document(_) => unreachable!(),
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
             if (draft || search) && !field.is_open() { drafted.get_or_insert(id); }
@@ -3185,10 +3380,12 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             }
         }
         self.fields.retain(|id, _| live.contains(id));
+        self.documents.retain(|id, _| live_documents.contains(id));
         drafted
     }
 
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
+    pub fn document(&self, id: I) -> Option<&DocumentText> { self.documents.get(&id) }
     pub fn is_scrub(&self, id: &I) -> bool { self.scrubs.contains(id) }
     pub fn slider_value(&self, id: I, value: f32) -> f32 { self.sliders.optimistic_value(&id).unwrap_or(value) }
     pub fn set_slider_value(&mut self, id: I, value: f32, release_seq: Option<u64>) { self.sliders.set_optimistic_value(id, value, release_seq); }
@@ -4557,5 +4754,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn document_text_measures_only_visible_paragraphs() {
+        let mut big = String::new();
+        for i in 0..5000 {
+            big.push_str(&format!("Paragraph {i}: Permission is hereby granted, free of charge, to any person obtaining a copy.\n"));
+        }
+        let doc = DocumentText::new(Arc::from(big));
+        let measured = |d: &DocumentText| d.layout.borrow().paragraphs.iter().filter(|span| span.measured).count();
+        let theme = CapyTheme::dark_default();
+        let style = theme.metrics.typography.caption;
+        let pad = theme.metrics.form.row_pad;
+        let total_h = doc.height_for_width(500.0, pad[0], pad[1], style);
+        assert!(total_h > 50_000.0);
+        assert_eq!(measured(&doc), 0);
+
+        struct DocProbe<'a> {
+            doc: &'a DocumentText,
+            theme: &'a CapyTheme,
+            total_h: f32,
+        }
+        impl Component for DocProbe<'_> {
+            type Key = u8;
+            type Target = LocalHit;
+            type Msg = ();
+            type BuildCtx<'a> = Rect;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let visible = *inputs.current_frame();
+                let area = Rect::new(0.0, 0.0, 500.0, self.total_h);
+                self.doc.paint(out, area, visible, self.theme.metrics.form.row_pad, self.theme.metrics.typography.caption, self.theme.palette.text);
+            }
+        }
+
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(DocProbe { doc: &doc, theme: &theme, total_h });
+
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [600.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&Rect::new(0.0, 0.0, 500.0, 360.0), [600.0, 400.0], 1.0, &mut assembly.splice_target());
+        let first = measured(&doc);
+        assert!(first > 0 && first < 40, "expected <40 measured paragraphs for 360px viewport, got {first}");
+
+        let mut assembly2 = SceneAssembly::new(TransformTree::new(), [600.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&Rect::new(0.0, 40_000.0, 500.0, 360.0), [600.0, 400.0], 1.0, &mut assembly2.splice_target());
+        let after_jump = measured(&doc);
+        assert!(after_jump < 80, "scrolling to middle must not measure intervening paragraphs: {after_jump}");
+
+        let checksum = "8381c33b9a44f066f2b99dba3d416a2342891e28c956a35dfd8d16ee2987e6d4";
+        let narrow = DocumentText::new(Arc::from(checksum));
+        let narrow_h = narrow.height_for_width(220.0, pad[0], pad[1], style);
+        let mut narrow_comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        narrow_comps.push(DocProbe { doc: &narrow, theme: &theme, total_h: narrow_h });
+        let mut narrow_asm = SceneAssembly::new(TransformTree::new(), [300.0, 300.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        narrow_comps.build_scene(&Rect::new(0.0, 0.0, 220.0, 260.0), [300.0, 300.0], 1.0, &mut narrow_asm.splice_target());
+        let runs: Vec<_> = narrow_asm.list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == checksum => Some(run),
+            _ => None,
+        }).collect();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].wrap, TextWrap::WordChar);
+        assert!(runs[0].rect.height > style.line_height * 1.5, "checksum must wrap across lines at phone width: {:?}", runs[0].rect);
+    }
+
+    #[test]
+    fn destination_row_wraps_long_title_to_two_lines_on_narrow_width() {
+        let theme = CapyTheme::dark_default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let long_title = "Noto Sans CJK, Noto Sans Thai and Noto Sans Math";
+        struct DestProbe<'a> { theme: &'a CapyTheme, loc: &'a layer_ui::Localizer, title: &'a str }
+        impl Component for DestProbe<'_> {
+            type Key = u8;
+            type Target = LocalHit;
+            type Msg = ();
+            type BuildCtx<'a> = f32;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let width = *inputs.current_frame();
+                let mount = out.mount_id(&1).unwrap();
+                let form = Form {
+                    blocks: vec![FormBlock::Destinations {
+                        id: 1u8,
+                        entries: vec![FormEntry {
+                            label: self.title,
+                            detail: "SIL Open Font License 1.1",
+                            icon: None, swatch: None, image: None, image_key: None,
+                            mask: false, selected: false, enabled: true, marked: false, warning: false, action: false,
+                        }],
+                    }],
+                };
+                let layout = form.layout(out, self.theme, width, FormStyle::Preferences);
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let area = Rect::new(0.0, 0.0, width, layout.height);
+                form.paint(out, self.theme, area, FormStyle::Preferences, &mut FormBinding {
+                    owner: 1u8,
+                    parent: NodeId(1),
+                    clip: area,
+                    bind: &mut bind,
+                    thumb: &mut thumb,
+                    rows: None,
+                    strip: None,
+                    loc: self.loc,
+                    missing_images: None,
+                    top_fade: false,
+                });
+            }
+        }
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(DestProbe { theme: &theme, loc: &loc, title: long_title });
+        let mut asm = SceneAssembly::new(TransformTree::new(), [360.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&320.0, [360.0, 400.0], 1.0, &mut asm.splice_target());
+        let title_run = asm.list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == long_title => Some(run),
+            _ => None,
+        }).expect("destination title run");
+        assert_eq!(title_run.max_lines, Some(2));
+        assert!(title_run.rect.height > theme.metrics.typography.body.line_height * 1.5, "long title should wrap onto two lines: {:?}", title_run.rect);
     }
 }

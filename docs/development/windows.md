@@ -104,7 +104,10 @@ storage never hand launches to each other.
 ### Portable ZIP
 
 Build a Windows 11 ZIP for the PC's native architecture from a committed
-checkout, then check it on an unlocked desktop:
+checkout, then check it on an unlocked desktop. `package.ps1` requires Node.js on
+`PATH` to generate `packaged/credits.json` and `packaged/packaged-files.json`
+through `tools/build/packaged-files.mjs`; normal development builds do not need
+Node.js.
 
 ```powershell
 ./apps/layer-windows-gpu/packaging/package.ps1

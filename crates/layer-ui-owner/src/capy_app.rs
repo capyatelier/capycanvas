@@ -285,6 +285,9 @@ pub trait HostServices: Send + Sync + 'static {
     fn paper_store(&self) -> Result<Option<layer_host::PaperStore>, String> {
         self.storage_roots().map(layer_host::PaperStore::in_roots)
     }
+    fn packaged_files(&self) -> Option<layer_host::PackagedFiles> {
+        None
+    }
     fn wants_launch_probe(&self) -> bool {
         false
     }

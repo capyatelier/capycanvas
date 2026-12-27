@@ -32,6 +32,8 @@ pub use model_update::{ModelLayout, ModelUpdates};
 pub mod open;
 pub mod papers;
 pub use papers::PaperStore;
+pub mod packaged_files;
+pub use packaged_files::{PackagedFileError, PackagedFiles};
 pub mod photo_reader;
 pub mod preparation;
 pub mod profiles;

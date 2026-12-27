@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
+import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.os.Bundle
 import art.capycanvas.ctk.CtkShell
@@ -30,6 +31,7 @@ class GpuActivity : Activity() {
                 noBackupFilesDir.path,
                 cacheDir.path,
                 getSharedPreferences("capy-canvas", MODE_PRIVATE),
+                assets,
                 packageName,
                 storageOverride,
                 galleryFolder
@@ -99,6 +101,7 @@ class GpuActivity : Activity() {
             noBackup: String,
             cache: String,
             preferences: SharedPreferences,
+            assets: AssetManager,
             packageName: String,
             storageOverride: String?,
             galleryFolder: String?

@@ -188,3 +188,13 @@ settings-ignore-fingers-on-controls = Bỏ qua ngón tay trên nút và bảng
 settings-drawing-hand = Tay vẽ
 settings-hand-left = Trái
 settings-hand-right = Phải
+
+settings-credits = Ghi nhận
+settings-credits-fonts = Phông chữ
+settings-credits-open-source = Mã nguồn mở
+settings-credits-search = Tìm kiếm ghi nhận
+settings-credits-loading = Đang tải ghi nhận…
+settings-credits-unavailable = Bản dựng phát triển này không đi kèm thông tin ghi nhận.
+settings-credits-empty = Không tìm thấy kết quả.
+settings-credits-author = Tác giả
+settings-credits-license = Giấy phép

@@ -35,6 +35,7 @@ pub enum DialogItem {
     PresetSearch, PresetTabs, PresetTiles, SavePreset, DeletePreset, PresetName, PresetGroup,
     PaperTiles, Relief, Transparent, PaperColors,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
+    CreditsSearch, CreditsFonts, CreditsOpenSource, CreditCopy, CreditMeta(u8), CreditLicenseText,
     ToolName, ToolSearch, ToolChoices, ToolPreview, Toolbars, DeleteToolbar,
     Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
@@ -62,6 +63,7 @@ pub enum DialogItem {
 }
 
 mod color_form;
+mod credits;
 mod shortcuts;
 mod workspace;
 
@@ -226,7 +228,14 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => 2,
                 Some(_) => 1,
             },
-            Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
+            Self::Preferences(view) => {
+                let about_depth = view.navigation.about.len().saturating_sub(1) as u8;
+                if about_depth > 0 {
+                    about_depth + u8::from(single_pane && view.page_requested)
+                } else {
+                    u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage)
+                }
+            }
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_)
                 | Self::BrushLibrarySheet(_) | Self::ImportReport(_) | Self::ImportSummary(_) | Self::ImportFile(_) => 0,
@@ -242,7 +251,8 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view, _) => ctk::hash_key((1u8, view.id, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key(("preferences", (!view.showing_results).then_some(view.page), self.subpage(single_pane), view.showing_results,
-                shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
+                shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some(),
+                view.credits.is_some(), view.credits.as_ref().and_then(|c| c.detail.as_ref()).map(|d| (d.section, d.index)))),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.id, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
             Self::CanvasSize(view) => ctk::hash_key(("canvas-size", view.id)),
@@ -286,7 +296,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::PaperColor(_)) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
             },
             Self::Preferences(view) => self.search_shown(single_pane).then_some((DialogItem::Search, FormValue::FocusedSearch(&view.query)))
-                .into_iter().chain(shortcuts::field_values(view))
+                .into_iter().chain(shortcuts::field_values(view)).chain(credits::field_values(view))
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible =>
@@ -360,7 +370,7 @@ impl<'a> OpenDialog<'a> {
         }
         let search_item = match self {
             Self::NewDrawing(..) => Some(DialogItem::PresetSearch),
-            Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
+            Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch | DialogItem::CreditsSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) | Self::ImportFile(_) => None,
@@ -378,6 +388,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(match search_item {
                 Some(DialogItem::ShortcutSearch) => PreferenceAction::SearchShortcuts { query: String::new() },
                 Some(DialogItem::PickerSearch) => PreferenceAction::SearchActionPicker { query: String::new() },
+                Some(DialogItem::CreditsSearch) => PreferenceAction::SearchCredits { query: String::new() },
                 _ => PreferenceAction::Search { query: String::new() },
             })),
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
@@ -567,6 +578,7 @@ impl<'a> OpenDialog<'a> {
                 }
             }
             (Self::Preferences(view), item, target) if let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
+            (Self::Preferences(view), item, target) if let Some(activation) = credits::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), D::Search, T::Activate) => Some(Activation::Action(preference(PreferenceAction::ToggleSearch { open: !view.searching }))),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
@@ -582,7 +594,7 @@ impl<'a> OpenDialog<'a> {
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) if swatches.get(index)?.custom =>
                         Some(Activation::Action(preference(PreferenceAction::EditCustom { id }))),
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) => edit(PreferenceValue::Text(swatches.get(index)?.value.clone())),
-                    (PreferenceKind::Action { action, .. }, _) => Some(Activation::Action((**action).clone())),
+                    (PreferenceKind::Action { action, .. } | PreferenceKind::Next { action }, _) => Some(Activation::Action((**action).clone())),
                     (PreferenceKind::Link { link, .. }, _) => Some(Activation::Action(UiAction::Invoke { command: link.command() })),
                     (PreferenceKind::Info { value }, T::Activate) => Some(Activation::Copy { text: value.clone(), target: CopyTarget::Preference(id) }),
                     _ => None,
@@ -707,7 +719,7 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn types_to_search(&self, key: &ctk::KeyPress) -> bool {
-        matches!(self, Self::Preferences(view) if view.capture.is_none() && view.shortcut_editor.is_none())
+        matches!(self, Self::Preferences(view) if view.capture.is_none() && view.shortcut_editor.is_none() && view.credits.is_none())
             && layer_ui::settings_search_key(&key.utf8, crate::command_modifiers(key.modifiers), false, false)
     }
 
@@ -747,6 +759,7 @@ impl<'a> OpenDialog<'a> {
             _ => {}
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
+        if let Some(action) = credits::commit(item, event) { return Some(action); }
         if let (Self::ColorEditor(view, _), DialogItem::ColorSearch, TextFieldEvent::Edited(text)) = (self, item, event) {
             return Some(color(view.id, ColorEditorAction::Search { text: text.clone() }));
         }
@@ -958,6 +971,14 @@ impl<'a> OpenDialog<'a> {
             Self::Properties(_) if single_pane => (None, Some(button(DialogHeaderAction::Close))),
             Self::Properties(properties) => (Some(button(DialogHeaderAction::Close)), Some(proof(properties))),
             Self::Preferences(view) if single_pane && !self.subpage(single_pane) => (Some(search_toggle(view)), header.end.map(button)),
+            Self::Preferences(view) if view.credits.as_ref().and_then(|c| c.detail.as_ref()).is_some() => {
+                let copy = PageButton {
+                    item: FormPart { item: DialogItem::CreditCopy, target: FormTarget::Activate },
+                    label: if copied == Some(CopyTarget::CreditLicense) { &view.copied_label } else { &view.copy_label },
+                    icon: None, kind: PageButtonKind::Text, class: CapyButton::Standard, enabled: true,
+                };
+                (header.start.map(button), Some(copy))
+            }
             _ => (header.start.map(button), header.end.map(button)),
         };
         let (start, end, footer) = match self {
@@ -1837,6 +1858,7 @@ fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, 
 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     if let Some(form) = shortcuts::form(view, fields) { return form; }
+    if let Some(form) = credits::form(view, fields) { return form; }
     if view.showing_results {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Lead(&view.no_results)] }; }
         return Form { blocks: vec![FormBlock::Destinations { id: DialogItem::Results, entries: view.search_results.iter()
@@ -1892,6 +1914,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 }
                 PreferenceKind::Link { label, .. } => FormControl::Link(label),
                 PreferenceKind::Action { label, .. } => FormControl::Action(label),
+                PreferenceKind::Next { .. } => FormControl::Next,
             };
             blocks.push(FormBlock::Row(FormRow { id, label: &pref.title, description: &pref.description, control, enabled: pref.enabled }));
             if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Icon }); }

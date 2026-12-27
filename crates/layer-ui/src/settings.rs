@@ -582,6 +582,7 @@ pub enum PreferenceId {
     Renderer,
     Website,
     SourceCode,
+    Credits,
     Dedication,
 }
 impl PreferenceId {
@@ -624,6 +625,7 @@ impl PreferenceId {
             Self::Renderer => "renderer",
             Self::Website => "website",
             Self::SourceCode => "source-code",
+            Self::Credits => "credits",
             Self::Dedication => "dedication",
         }
     }
@@ -701,6 +703,9 @@ pub enum PreferenceKind {
         label: String,
         action: Box<UiAction>,
     },
+    Next {
+        action: Box<UiAction>,
+    },
 }
 
 impl PreferenceKind {
@@ -710,7 +715,7 @@ impl PreferenceKind {
             Self::Choice { selected, .. } => PreferenceValue::Choice(*selected),
             Self::Swatches { value, .. } => PreferenceValue::Text(value.clone()),
             Self::Switch { active } => PreferenceValue::Bool(*active),
-            Self::Info { .. } | Self::Link { .. } | Self::Action { .. } => return None,
+            Self::Info { .. } | Self::Link { .. } | Self::Action { .. } | Self::Next { .. } => return None,
         })
     }
 
@@ -735,7 +740,7 @@ impl PreferenceKind {
                 swatch => swatch.label.clone(),
             },
             Self::Switch { active } => localizer.text(if *active { MessageId::SETTINGS_ON } else { MessageId::SETTINGS_OFF }).to_string(),
-            Self::Info { .. } | Self::Link { .. } | Self::Action { .. } => String::new(),
+            Self::Info { .. } | Self::Link { .. } | Self::Action { .. } | Self::Next { .. } => String::new(),
         }
     }
 }
@@ -823,6 +828,14 @@ pub struct PreferencesState {
     /// The open pen button and whether it lists every kind of tool.
     #[serde(skip)]
     pub(crate) pen_editor: Option<(String, bool)>,
+    #[serde(skip)]
+    pub(crate) credits_open: bool,
+    #[serde(skip)]
+    pub(crate) credits_query: String,
+    #[serde(skip)]
+    pub(crate) credits_selected: Option<(crate::CreditSection, usize, std::sync::Arc<str>)>,
+    #[serde(skip)]
+    pub(crate) credits: crate::CreditsStatus,
 }
 #[derive(Clone, Debug)]
 enum PreferenceErrorSource {
@@ -906,17 +919,19 @@ pub struct PreferencesView {
     pub error: Option<String>,
     pub empty: bool,
     pub profile_library: Option<[String; 3]>,
+    pub credits: Option<crate::CreditsPageView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PreferencesRoute { Root, Category, Modifier, Pen }
+pub enum PreferencesRoute { Root, Category, Modifier, Pen, Credits, CreditDetail }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PreferencesNavigation {
     pub subpage: bool,
     pub shortcuts: Vec<PreferencesRoute>,
     pub input: Vec<PreferencesRoute>,
+    pub about: Vec<PreferencesRoute>,
     pub title: Option<String>,
     pub back: Option<PreferenceAction>,
 }
@@ -949,10 +964,17 @@ impl crate::UiState {
 
 impl PreferencesState {
     fn has_query(&self) -> bool { self.searching && !self.query.trim().is_empty() }
+    fn clear_credits(&mut self) {
+        self.credits_open = false;
+        self.credits_selected = None;
+        self.credits_query.clear();
+        self.credits = crate::CreditsStatus::Idle;
+    }
     fn subpage(&self) -> bool {
         self.page_requested && self.has_query() || match self.page {
             SettingsPage::Shortcuts => self.modifier_editor.is_some() || self.shortcut_page.category.is_some(),
             SettingsPage::Input => self.pen_editor.is_some(),
+            SettingsPage::About => self.credits_open,
             _ => false,
         }
     }
@@ -1122,6 +1144,16 @@ pub enum PreferenceAction {
         trigger: String,
     },
     CloseActionPicker,
+    OpenCredits,
+    CloseCredits,
+    SearchCredits {
+        query: String,
+    },
+    OpenCredit {
+        section: crate::CreditSection,
+        index: usize,
+    },
+    CloseCredit,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1152,6 +1184,7 @@ pub enum HostRequestKind {
     SaveSettings { settings: Box<Settings> },
     ExportKeymap { name: String, text: String },
     ImportKeymap,
+    LoadCredits,
     Paper { request: crate::paper_library::PaperRequest },
     BrushLibrary { request: crate::brush_pack::BrushLibraryHostRequest },
 }
@@ -1594,6 +1627,16 @@ impl Settings {
                             value: "Nagu".into(),
                         },
                     ),
+                    row(
+                        Credits,
+                        &localizer.text(MessageId::SETTINGS_CREDITS),
+                        "",
+                        PreferenceKind::Next {
+                            action: Box::new(UiAction::Preferences {
+                                action: PreferenceAction::OpenCredits,
+                            }),
+                        },
+                    ),
                 ],
             }],
         ];
@@ -1813,7 +1856,7 @@ impl Settings {
                 }
             }
             EraserErase => self.eraser_end.erase = matches!(value, PreferenceValue::Bool(true)),
-            PenPressure | PenTilt | Version | License | Renderer | Website | SourceCode | Dedication => {
+            PenPressure | PenTilt | Version | License | Renderer | Website | SourceCode | Dedication | Credits => {
                 return Err(localizer.text(MessageId::SETTINGS_THIS_INFORMATION_IS_READ_ONLY).to_string());
             }
         }
@@ -2030,11 +2073,16 @@ impl PreferencesState {
             crate::shortcut_page::modifier_editor_localized(settings, platform, key, *per_tool, localizer));
         let pen_button_editor = self.pen_editor.as_ref().and_then(|(trigger, per_tool)|
             crate::shortcut_page::pen_editor_localized(settings, platform, trigger, *per_tool, localizer));
+        let credits = (self.page == SettingsPage::About && self.credits_open && !(self.has_query() && !self.page_requested))
+            .then(|| crate::CreditsPageView::build(&self.credits, &self.credits_query, self.credits_selected.as_ref(), localizer));
         let mut navigation = PreferencesNavigation { subpage: self.subpage(), shortcuts: vec![PreferencesRoute::Root], input: vec![PreferencesRoute::Root],
+            about: vec![PreferencesRoute::Root],
             title: None, back: self.page_requested.then_some(PreferenceAction::PageList) };
         if shortcut_page.category.is_some() { navigation.shortcuts.push(PreferencesRoute::Category); }
         if modifier_editor.is_some() { navigation.shortcuts.push(PreferencesRoute::Modifier); }
         if pen_button_editor.is_some() { navigation.input.push(PreferencesRoute::Pen); }
+        if self.credits_open { navigation.about.push(PreferencesRoute::Credits); }
+        if credits.as_ref().is_some_and(|c| c.detail.is_some()) { navigation.about.push(PreferencesRoute::CreditDetail); }
         match self.page {
             SettingsPage::Shortcuts => {
                 if let Some(editor) = &modifier_editor { navigation.title = Some(editor.label.clone()); navigation.back = Some(PreferenceAction::CloseModifierKey); }
@@ -2044,6 +2092,15 @@ impl PreferencesState {
                 }
             }
             SettingsPage::Input => if let Some(editor) = &pen_button_editor { navigation.title = Some(editor.label.clone()); navigation.back = Some(PreferenceAction::ClosePenButton); },
+            SettingsPage::About => if let Some(credits_view) = &credits {
+                if let Some(detail) = &credits_view.detail {
+                    navigation.title = Some(detail.title.clone());
+                    navigation.back = Some(PreferenceAction::CloseCredit);
+                } else {
+                    navigation.title = Some(credits_view.title.clone());
+                    navigation.back = Some(PreferenceAction::CloseCredits);
+                }
+            },
             _ => {}
         }
         let capture = self.capture.clone().map(|mut c| {
@@ -2101,6 +2158,7 @@ impl PreferencesState {
                 let copy = crate::color_feature_copy::ProfileCopy::new(localizer);
                 [copy.library_title.to_string(), copy.menu_help.to_string(), copy.manage.to_string()]
             }),
+            credits,
         }
     }
     pub(crate) fn edit(
@@ -2149,7 +2207,10 @@ impl PreferencesState {
         localizer: &Localizer,
     ) -> Result<(), PreferenceEditError> {
         match action {
-            PreferenceAction::PageList => self.page_requested = false,
+            PreferenceAction::PageList => {
+                self.page_requested = false;
+                self.clear_credits();
+            }
             PreferenceAction::OpenResult { index, action } => {
                 let query = self.query.clone();
                 self.try_edit(settings, *action, platform, localizer)?;
@@ -2181,6 +2242,7 @@ impl PreferencesState {
                 self.search_choice = None;
                 self.editing_shortcut = None;
                 self.capture = None;
+                self.clear_credits();
             }
             PreferenceAction::Search { query } => {
                 if query.len() > 256 {
@@ -2190,6 +2252,7 @@ impl PreferencesState {
                 self.searching = true;
                 self.search_choice = None;
                 self.page_requested = false;
+                self.clear_credits();
             }
             PreferenceAction::ToggleSearch { open } => {
                 self.searching = open;
@@ -2509,6 +2572,42 @@ impl PreferencesState {
             }
             PreferenceAction::ExportKeymap | PreferenceAction::ChooseKeymapFile => {
                 return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_KEYMAP_FILES_NEED_THE_APP_S_FILE_CHOOSER).to_string()));
+            }
+            PreferenceAction::OpenCredits => {
+                self.page = SettingsPage::About;
+                self.page_requested = true;
+                self.query.clear();
+                self.searching = false;
+                self.search_choice = None;
+                self.credits_open = true;
+                self.credits_selected = None;
+                self.credits_query.clear();
+                if matches!(self.credits, crate::CreditsStatus::Idle) {
+                    self.credits = crate::CreditsStatus::Loading;
+                }
+            }
+            PreferenceAction::CloseCredits => {
+                self.clear_credits();
+            }
+            PreferenceAction::SearchCredits { query } => {
+                if query.len() > 256 {
+                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_SEARCH_IS_TOO_LONG).to_string()));
+                }
+                self.credits_query = query;
+            }
+            PreferenceAction::OpenCredit { section, index } => {
+                if let crate::CreditsStatus::Loaded(doc) = &self.credits
+                    && let Some(entry) = doc.entry(section, index)
+                {
+                    let full_text = doc.assemble_full_text(entry);
+                    self.page = SettingsPage::About;
+                    self.page_requested = true;
+                    self.credits_open = true;
+                    self.credits_selected = Some((section, index, full_text));
+                }
+            }
+            PreferenceAction::CloseCredit => {
+                self.credits_selected = None;
             }
         }
         Ok(())
@@ -3008,7 +3107,7 @@ mod copy_tests {
                     }
                     PreferenceKind::Number { control, .. } => PreferenceValue::Number(control.max as f32),
                     PreferenceKind::Swatches { .. } => PreferenceValue::Text("#123456".into()),
-                    PreferenceKind::Info { .. } | PreferenceKind::Link { .. } | PreferenceKind::Action { .. } => unreachable!(),
+                    PreferenceKind::Info { .. } | PreferenceKind::Link { .. } | PreferenceKind::Action { .. } | PreferenceKind::Next { .. } => unreachable!(),
                 };
                 settings.edit(row.id, value, platform).unwrap();
                 let edited = settings.field(row.id, platform).unwrap().reset.unwrap();

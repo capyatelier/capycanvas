@@ -226,6 +226,9 @@ jobs:
         with:
           ref: ${{ inputs.windows-packages-only && inputs.source_ref || github.sha }}
       - run: git rev-parse HEAD
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
       - run: |
           rustup toolchain install $env:RUST_VERSION --profile minimal --component rust-docs --target ${{ matrix.target }}
           rustup default $env:RUST_VERSION

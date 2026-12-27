@@ -47,7 +47,7 @@ sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" "$CAPY
 mkdir "$CAPY_ARCHIVE/dSYMs"
 cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/$CAPY_NAME.app.dSYM"
 python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_LABEL" 2>&1 | tee "$CAPY_OUT/bundle.log"
-node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/licenses" "$CAPY_RUST_TARGET"
+node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/packaged" "$CAPY_RUST_TARGET"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then
   CAPY_SIGNING=(--sign -)
 elif [[ $1 == mac ]]; then

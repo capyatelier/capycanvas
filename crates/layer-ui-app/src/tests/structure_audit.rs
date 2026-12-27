@@ -833,6 +833,7 @@ fn gtk_control(kind: &layer_ui::PreferenceKind) -> (String, String) {
         K::Info { .. } => ("ActionRow selectable value".into(), "activate".into()),
         K::Link { .. } => ("ActionRow LinkButton".into(), "activate".into()),
         K::Action { .. } => ("ActionRow Button".into(), "activate".into()),
+        K::Next { .. } => ("ActionRow Next".into(), "activate".into()),
     }
 }
 

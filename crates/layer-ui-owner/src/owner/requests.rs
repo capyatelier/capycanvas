@@ -59,6 +59,7 @@ enum ResultKind {
     Preview(u64, Result<Comparison, ColorFeatureError>),
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
     Keymap(Result<Option<String>, String>),
+    Credits(Option<Arc<layer_ui::CreditsDocument>>),
     Palette(Result<Option<ColorLibraryAction>, String>),
     Then(Result<FileChoice, ServiceError>, FileJob),
     Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
@@ -1554,6 +1555,20 @@ impl HostRequests {
                     let localization = session.localization().clone();
                     self.choose_then(id, keymap_chooser(session, None), move |file| ResultKind::Keymap(file.map_or(Ok(None), |file| keymap_file(&file, None, &localization))));
                 }
+                HostRequestKind::LoadCredits => {
+                    let packaged = services.packaged_files();
+                    self.submit_async(id, move || async move {
+                        let document = match packaged {
+                            Some(files) => files
+                                .read(layer_ui::CREDITS_FILE_NAME)
+                                .await
+                                .ok()
+                                .and_then(|bytes| layer_ui::parse_credits(&bytes)),
+                            None => None,
+                        };
+                        ResultKind::Credits(document)
+                    });
+                }
                 HostRequestKind::Document { request: DocumentRequest::RasterizeSource { .. } | DocumentRequest::RepairSourceProfile { .. } } => {
                     sources.push(id);
                     continue;
@@ -2058,6 +2073,7 @@ impl HostRequests {
                 Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             },
             ResultKind::Keymap(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
+            ResultKind::Credits(document) => session.complete_credits_load(id.request, document),
             ResultKind::Cancelled => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
             ResultKind::Failed(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),

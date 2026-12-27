@@ -192,3 +192,13 @@ settings-ignore-fingers-on-controls = Finger auf Schaltflächen und Bedienfelder
 settings-drawing-hand = Zeichenhand
 settings-hand-left = Links
 settings-hand-right = Rechts
+
+settings-credits = Nachweise
+settings-credits-fonts = Schriftarten
+settings-credits-open-source = Open Source
+settings-credits-search = Nachweise durchsuchen
+settings-credits-loading = Nachweise werden geladen…
+settings-credits-unavailable = Nachweise sind in dieser Entwicklerversion nicht enthalten.
+settings-credits-empty = Keine Nachweise gefunden.
+settings-credits-author = Autor
+settings-credits-license = Lizenz

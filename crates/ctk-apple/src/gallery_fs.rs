@@ -78,7 +78,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(target_vendor = "apple")]
 pub use apple::{
-    bundle_identifier, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
+    bundle_identifier, bundle_resource_dir, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
     resolve_folder_bookmark, start_cloud_download, watch_gallery_dirs,
 };
 
@@ -103,6 +103,15 @@ mod apple {
         let bundle: Retained<AnyObject> = unsafe { msg_send![class, mainBundle] };
         let id: Option<Retained<NSString>> = unsafe { msg_send![&*bundle, bundleIdentifier] };
         id.map(|s| s.to_string())
+    }
+
+    pub fn bundle_resource_dir() -> Option<PathBuf> {
+        let class = AnyClass::get(c"NSBundle")?;
+        let bundle: Retained<AnyObject> = unsafe { msg_send![class, mainBundle] };
+        let url: Option<Retained<NSURL>> = unsafe { msg_send![&*bundle, resourceURL] };
+        let path: Option<Retained<NSString>> =
+            url.as_ref().and_then(|u| unsafe { msg_send![&**u, path] });
+        path.map(|p| PathBuf::from(p.to_string()))
     }
 
     pub fn icloud_documents_dir(release_identity: bool, expected_bundle_id: &str) -> Option<PathBuf> {

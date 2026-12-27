@@ -70,7 +70,7 @@ pub use gallery_fs::{
 };
 #[cfg(target_vendor = "apple")]
 pub use gallery_fs::{
-    bundle_identifier, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
+    bundle_identifier, bundle_resource_dir, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
     resolve_folder_bookmark, start_cloud_download, watch_gallery_dirs,
 };
 pub use services::on_opened_files;
