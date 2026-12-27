@@ -93,6 +93,20 @@ fn disclosure_width(phone: bool) -> f32 {
     if phone { gm::PHONE_TOUCH_TARGET } else { DISCLOSURE_SLOT }
 }
 
+pub(super) fn touch_edge<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    viewport: Rect,
+    margin: f32,
+    trailing: bool,
+    max_scroll_y: f32,
+) {
+    if ctx.interactive {
+        let x = if trailing { viewport.max_x() - margin } else { viewport.x };
+        ctx.hit_touch_only(Rect::new(x, viewport.y, margin, viewport.height + max_scroll_y), controls.hit(GalleryPart::SidebarDivider));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
@@ -171,6 +185,9 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
                     .filter(|(_, rect)| !rect.is_empty()),
             );
             y = row.max_y() + ROW_GAP;
+        }
+        if scrim.is_none() {
+            touch_edge(ctx, controls, list, SIDEBAR_PAD_X, !content.rtl, guard.scope.max_scroll_y);
         }
         let scrollbar_hit = controls.hit(GalleryPart::SidebarScrollbar);
         let scrollbar_state = ctx.interaction_for_owned(&controls.owner, &scrollbar_hit, None);

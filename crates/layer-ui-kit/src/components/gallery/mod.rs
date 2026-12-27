@@ -770,6 +770,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         }
     }
 
+    if spec.sidebar_body().is_some() && spec.sidebar_scrim.is_none() {
+        sidebar::touch_edge(ctx, &mut controls, spec.scroll_viewport, pad, content.rtl, scroll_scope.max_scroll_y);
+    }
     let scrollbar_hit = controls.hit(GalleryPart::Scrollbar);
     let scrollbar_state = ctx.interaction_for_owned(&owner, &scrollbar_hit, None);
     let scrollbar_track = if let Some(presentation) = content.scrollbar_presentation

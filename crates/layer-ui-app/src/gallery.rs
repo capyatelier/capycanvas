@@ -191,7 +191,10 @@ pub(crate) fn gesture_offers(
     }
     match part {
         GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => (GestureOffers::TAP | GestureOffers::HOLD).into(),
-        GalleryPart::SidebarDivider => layer_ui_kit::drag_roles::sheet_grip().into(),
+        GalleryPart::SidebarDivider => ctk::LeafOffers {
+            gestures: GestureOffers::drag_control(source, layer_ui_kit::drag_roles::swipe_handle(ctk::GestureAxis::Horizontal)),
+            ..ctk::LeafOffers::NONE
+        },
         GalleryPart::Background => GestureOffers::TAP.into(),
         GalleryPart::SidebarPanel | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar => ctk::LeafOffers::NONE,
         GalleryPart::DragRegion => ctk::LeafOffers::tap(ctk::TapBinding::TITLE),
@@ -6019,6 +6022,39 @@ mod tests {
         Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_width = Some(320.0);
         host.update_snapshot(Arc::new(snap), 0);
         assert_eq!(edge(&mut host), 320.0, "the finished drag no longer overrides the saved width");
+    }
+
+    #[test]
+    fn a_finger_resizes_the_sidebar_from_the_empty_margins_beside_its_edge() {
+        use layer_ui::gallery::SIDEBAR_WIDTH;
+        let viewport = [1440.0_f32, 900.0_f32];
+        let key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        for (offset, y, presented, travel, saved, scrolls) in [
+            (22.0, 400.0, 0.0, [0.0, -80.0], vec![], true),
+            (-9.0, 400.0, 0.0, [40.0, 0.0], vec![SIDEBAR_WIDTH + 40.0], false),
+            (0.0, 400.0, 0.0, [40.0, 0.0], vec![SIDEBAR_WIDTH + 40.0], false),
+            (22.0, 400.0, 0.0, [40.0, 0.0], vec![SIDEBAR_WIDTH + 40.0], false),
+            (22.0, 880.0, 80.0, [40.0, 0.0], vec![SIDEBAR_WIDTH + 40.0], false),
+            (-14.0, 400.0, 0.0, [40.0, 0.0], vec![], false),
+        ] {
+            let (mut host, base, mut view) = sidebar_gallery(viewport);
+            view.items = (0..60).map(|i| sample_drawing(&format!("Drawing {i}"), false, false)).collect();
+            host.update_snapshot(gallery_snapshot(&base, view), 0);
+            for now in [1_000_000_000, 2_000_000_000] {
+                let _ = host.build_scene(viewport, 1.0, Some(false), now);
+            }
+            host.record_submitted_scene(1);
+            host.ack_scene_presented(1);
+            host.ack_presented_scrolls(1, Arc::from([ctk::PresentedScroll { key, offset_y: presented, coasting: false }]));
+            let from = [SIDEBAR_WIDTH + offset, y];
+            let mut widths = Vec::new();
+            for (step, phase) in [(0.0, ctk::PointerPhase::Down), (0.5, ctk::PointerPhase::Move), (1.0, ctk::PointerPhase::Move), (1.0, ctk::PointerPhase::Up)] {
+                let at = [from[0] + travel[0] * step, from[1] + travel[1] * step];
+                let out = host.dispatch_pointer(ctk::PointerEvent::touch(1, phase, at, viewport, 3_000_000_000 + (step * 1e8) as u64));
+                widths.extend(saved_sidebar_widths(&out.ops));
+            }
+            assert_eq!((widths, host.scroll_offset(key) > presented), (saved, scrolls), "a finger at {from:?} moving {travel:?}, scrolled {presented}");
+        }
     }
 
     #[test]
