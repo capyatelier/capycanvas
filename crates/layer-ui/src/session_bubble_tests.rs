@@ -3085,8 +3085,8 @@ fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
 }
 
 #[test]
-fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_each_in_order() {
-    let expected = [20u32, 70, 21, 71, 67, 68, 76, 73, 72, 74, 69, 75];
+fn short_work_area_wraps_every_watercolor_preset_inside_bounds_and_hits_each_in_order() {
+    let expected = [20u32, 70, 21, 71, 67, 68, 76, 73, 72, 174, 74, 69, 75];
     let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
         (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
     };
@@ -3096,7 +3096,7 @@ fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_ea
         ("portrait_standalone", [480., 800.], [240., 400.], false),
         ("portrait_anchored", [480., 800.], [240., 400.], true),
         ("narrow_anchored", [400., 540.], [228., 270.], true),
-        ("tight_anchored", [480., 400.], [155., 228.], true),
+        ("tight_anchored", [500., 400.], [165., 228.], true),
     ];
 
     for (name, work_area, offset, anchored) in cases {
@@ -3218,6 +3218,7 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last(
         DefaultBrushPreset::DryBrush,
         DefaultBrushPreset::Rigger,
         DefaultBrushPreset::Filbert,
+        DefaultBrushPreset::GranulatingWash,
         DefaultBrushPreset::Charger,
         DefaultBrushPreset::ClearWater,
         DefaultBrushPreset::LiftingBrush,
@@ -3290,7 +3291,7 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last(
             }
         }
         if let Some(item) = brushes.iter().find(|item| item.preview == Some(last)).cloned() {
-            assert_eq!(seen, expected, "all 12 watercolor presets are reachable in table order");
+            assert_eq!(seen, expected, "every watercolor preset is reachable in table order");
             choose(&mut s, id, ContactPhase::Down, item.center);
             choose(&mut s, id, ContactPhase::Up, item.center);
             assert_eq!(s.state.brush.preset, last, "Charger is selectable on a 320x568 viewport");

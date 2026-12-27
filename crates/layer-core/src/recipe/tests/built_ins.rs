@@ -52,6 +52,7 @@ fn without_what_the_engine_ignores(mut b: BrushSnapshot, recipe: &Recipe) -> Bru
     if let Some(second) = &mut b.second_brush {
         one_picture(&mut second.brush.tip);
         second.brush.stabilization = still.stabilization;
+        rules_as_compiled(&mut second.brush, |_| true);
     }
     if b.color_dynamics.secondary_color_source == SecondColorSource::ColorPanel {
         b.color_dynamics.secondary_color_rgba_linear = still.color_dynamics.secondary_color_rgba_linear;

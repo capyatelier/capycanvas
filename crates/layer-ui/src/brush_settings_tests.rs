@@ -1540,13 +1540,13 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
         if view.tip_well.is_some() {
             assert!(base_brush.is_stamp(), "{preset:?} shows tip_well without stamp execution");
             let mut multi = base_brush.clone();
-            multi.tip = layer_core::BrushTip::Masks {
+            tool_settings::set_tip_image(&mut multi, layer_core::BrushTip::Masks {
                 assets: std::sync::Arc::from([
                     layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET),
                     layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET),
                 ]),
                 order: layer_core::BrushTipOrder::Repeat,
-            };
+            });
             let style_before = layer_render::DabStyle::for_brush(&base_brush, stroke_tool);
             let style_after = layer_render::DabStyle::for_brush(&multi, stroke_tool);
             assert_ne!(style_before.tip, style_after.tip);

@@ -197,12 +197,20 @@ pub enum DefaultBrushPreset {
     FlakySpray = 166,
     PavementChalk = 167,
     ParallelLines = 168,
+    Worstead = 169,
+    Leafield = 170,
+    Rake = 171,
+    BroadCharcoal = 172,
+    PorousGouache = 173,
+    GranulatingWash = 174,
+    DraggedCharcoal = 175,
+    CurlingSmoke = 176,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 169] = [
+    pub const ALL: [Self; 177] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -235,6 +243,8 @@ impl DefaultBrushPreset {
         Self::SplayedSumi, Self::FadingWash, Self::SplitLiner, Self::BandedInk,
         Self::Halftone, Self::Flint, Self::CrumblingCharcoal, Self::Crosshatch, Self::Hatching, Self::PaintRoller, Self::Mistley,
         Self::Inkpen, Self::BlackboardChalk, Self::FlakySpray, Self::PavementChalk, Self::ParallelLines,
+        Self::Worstead, Self::Leafield, Self::Rake, Self::BroadCharcoal, Self::PorousGouache,
+        Self::GranulatingWash, Self::DraggedCharcoal, Self::CurlingSmoke,
     ];
 }
 
@@ -292,6 +302,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::Crosshatch | DefaultBrushPreset::Hatching | DefaultBrushPreset::PaintRoller
         | DefaultBrushPreset::Mistley | DefaultBrushPreset::Inkpen | DefaultBrushPreset::BlackboardChalk
         | DefaultBrushPreset::FlakySpray | DefaultBrushPreset::PavementChalk | DefaultBrushPreset::ParallelLines
+        | DefaultBrushPreset::Worstead | DefaultBrushPreset::Leafield | DefaultBrushPreset::Rake | DefaultBrushPreset::BroadCharcoal
+        | DefaultBrushPreset::PorousGouache | DefaultBrushPreset::GranulatingWash | DefaultBrushPreset::DraggedCharcoal | DefaultBrushPreset::CurlingSmoke
         | DefaultBrushPreset::BristlePaintbrush => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
@@ -1307,9 +1319,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 169);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 177);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 169);
+        assert_eq!(unique.len(), 177);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1499,6 +1511,14 @@ mod tests {
             P::FlakySpray,
             P::PavementChalk,
             P::ParallelLines,
+            P::Worstead,
+            P::Leafield,
+            P::Rake,
+            P::BroadCharcoal,
+            P::PorousGouache,
+            P::GranulatingWash,
+            P::DraggedCharcoal,
+            P::CurlingSmoke,
         ];
         let oklab = [
             P::Blur,

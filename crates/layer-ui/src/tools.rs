@@ -257,6 +257,8 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::LightCharcoal, MessageId::BRUSH_PRESET_LIGHT_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::Smoky, MessageId::BRUSH_PRESET_SMOKY, ToolGroup::Charcoal),
     (DefaultBrushPreset::CrumblingCharcoal, MessageId::BRUSH_PRESET_CRUMBLING_CHARCOAL, ToolGroup::Charcoal),
+    (DefaultBrushPreset::BroadCharcoal, MessageId::BRUSH_PRESET_BROAD_CHARCOAL, ToolGroup::Charcoal),
+    (DefaultBrushPreset::DraggedCharcoal, MessageId::BRUSH_PRESET_DRAGGED_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalDust, MessageId::BRUSH_PRESET_CHARCOAL_DUST, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalPalmRub, MessageId::BRUSH_PRESET_CHARCOAL_PALM_RUB, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalPencil, MessageId::BRUSH_PRESET_CHARCOAL_PENCIL, ToolGroup::Charcoal),
@@ -290,6 +292,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
     (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
+    (DefaultBrushPreset::GranulatingWash, MessageId::BRUSH_PRESET_GRANULATING_WASH, ToolGroup::Watercolor),
     (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
     (DefaultBrushPreset::LiftingBrush, MessageId::BRUSH_PRESET_LIFTING_BRUSH, ToolGroup::Watercolor),
@@ -337,9 +340,11 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::TeaGouacheWash, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH, ToolGroup::Paint),
     (DefaultBrushPreset::CoffeeGouacheWash, MessageId::BRUSH_PRESET_COFFEE_GOUACHE_WASH, ToolGroup::Paint),
     (DefaultBrushPreset::SoftLayeredGouache, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE, ToolGroup::Paint),
+    (DefaultBrushPreset::PorousGouache, MessageId::BRUSH_PRESET_POROUS_GOUACHE, ToolGroup::Paint),
     (DefaultBrushPreset::DoubleLoadedAcrylicFlat, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT, ToolGroup::Paint),
     (DefaultBrushPreset::ScatteredGouache, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE, ToolGroup::Paint),
     (DefaultBrushPreset::AcrylicFan, MessageId::BRUSH_PRESET_ACRYLIC_FAN, ToolGroup::Paint),
+    (DefaultBrushPreset::Rake, MessageId::BRUSH_PRESET_RAKE, ToolGroup::Paint),
     (DefaultBrushPreset::HogFlat, MessageId::BRUSH_PRESET_HOG_FLAT, ToolGroup::Oil),
     (DefaultBrushPreset::Mongoose, MessageId::BRUSH_PRESET_MONGOOSE, ToolGroup::Oil),
     (DefaultBrushPreset::AllaPrima, MessageId::BRUSH_PRESET_ALLA_PRIMA, ToolGroup::Oil),
@@ -384,8 +389,11 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::Halftone, MessageId::BRUSH_PRESET_HALFTONE, ToolGroup::Texture),
     (DefaultBrushPreset::Crosshatch, MessageId::BRUSH_PRESET_CROSSHATCH, ToolGroup::Texture),
     (DefaultBrushPreset::PaintRoller, MessageId::BRUSH_PRESET_PAINT_ROLLER, ToolGroup::Texture),
+    (DefaultBrushPreset::Worstead, MessageId::BRUSH_PRESET_WORSTEAD, ToolGroup::Texture),
     (DefaultBrushPreset::Mistley, MessageId::BRUSH_PRESET_MISTLEY, ToolGroup::Texture),
+    (DefaultBrushPreset::Leafield, MessageId::BRUSH_PRESET_LEAFIELD, ToolGroup::Texture),
     (DefaultBrushPreset::Flint, MessageId::BRUSH_PRESET_FLINT, ToolGroup::Texture),
+    (DefaultBrushPreset::CurlingSmoke, MessageId::BRUSH_PRESET_CURLING_SMOKE, ToolGroup::Texture),
     (DefaultBrushPreset::Smudge, MessageId::BRUSH_PRESET_SMUDGE, ToolGroup::Blend),
     (DefaultBrushPreset::SoftBlender, MessageId::BRUSH_PRESET_SOFT_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::Blur, MessageId::BRUSH_PRESET_BLUR, ToolGroup::Blend),
@@ -557,15 +565,21 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             SeaSponge => p!(&["spacing", "size_jitter"], &["scatter_across", "grain_depth", "rotation_jitter"]),
             MistyGrain => p!(&["grain_depth"], &["timed_emission", "opacity", "grain_scale", T, "spacing"]),
             FineDaggerAirbrush => p!(&["hardness"], &["opacity", T]),
-            Halftone | BlackboardChalk | PavementChalk => p!(&["grain_fill_gaps", "grain_scale"], &["opacity"]),
+            Halftone | BlackboardChalk | PavementChalk | BroadCharcoal => p!(&["grain_fill_gaps", "grain_scale"], &["opacity"]),
             Crosshatch => p!(&["grain_fill_gaps"], &["opacity"]),
             ParallelLines => p!(&["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
-            CrumblingCharcoal | PaintRoller => p!(&["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
+            CrumblingCharcoal | PaintRoller | Worstead => p!(&["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
             Flint => p!(&["spacing", "grain_fill_gaps"], &["size_jitter", "opacity"]),
             Hatching => p!(&["spacing", "angle"], &["size_jitter", "opacity", T]),
             Mistley => p!(&["second_strength", "second_size"], &["opacity"]),
             FlakySpray => p!(&["second_strength", "second_size"], &["grain_scale", "timed_emission", "opacity"]),
             Inkpen => p!(&["second_spacing", "second_strength"], &["opacity", T]),
+            Leafield => p!(&["spacing", "size_jitter"], &["opacity"]),
+            Rake => p!(&["grain_fill_gaps", "second_strength"], &["opacity", T]),
+            PorousGouache => p!(&["grain_fill_gaps", "second_strength"], &["opacity"]),
+            GranulatingWash => p!(&["grain_fill_gaps", "second_strength"], &["wet_edge", "opacity"]),
+            DraggedCharcoal => p!(&["grain_fill_gaps", "second_strength"], &["grain_texture_width", "opacity"]),
+            CurlingSmoke => p!(&["spacing", "size_jitter"], &["rotation_jitter", "opacity"]),
             TexturedSmear => p!(&["pull", "grain_depth"], &["grain_scale", "spacing"]),
             CanvasSmear => p!(&["grain_depth", "pull"], &["grain_scale", "hardness"]),
             StreakySmear => p!(&["pull"], &["roundness", "spacing", "angle"]),
@@ -660,7 +674,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 48] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 55] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::BlockEraser,
@@ -695,6 +709,13 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 48] = [
     DefaultBrushPreset::FlakySpray,
     DefaultBrushPreset::PavementChalk,
     DefaultBrushPreset::ParallelLines,
+    DefaultBrushPreset::Worstead,
+    DefaultBrushPreset::Leafield,
+    DefaultBrushPreset::BroadCharcoal,
+    DefaultBrushPreset::PorousGouache,
+    DefaultBrushPreset::GranulatingWash,
+    DefaultBrushPreset::DraggedCharcoal,
+    DefaultBrushPreset::CurlingSmoke,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::PaintMarkerChisel,
@@ -2718,7 +2739,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 169);
+        assert_eq!(PRESETS.len(), 177);
         assert_eq!(ToolGroup::ALL.len(), 17);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2733,7 +2754,7 @@ mod tests {
         for tool in Tool::ALL {
             assert_eq!(self::tool(tool.default_preset()), tool);
         }
-        let expected_ids = [20, 70, 21, 71, 67, 68, 76, 73, 72, 74, 69, 75];
+        let expected_ids = [20, 70, 21, 71, 67, 68, 76, 73, 72, 174, 74, 69, 75];
         let actual_ids: Vec<u32> = group_presets(ToolGroup::Watercolor).collect();
         assert_eq!(actual_ids, expected_ids);
         let english = Localizer::shared(UiLanguage::English);
@@ -2750,6 +2771,7 @@ mod tests {
                 "Dry Brush",
                 "Rigger",
                 "Filbert",
+                "Granulating Wash",
                 "Charger",
                 "Clear Water",
                 "Lifting Brush",
@@ -2869,6 +2891,8 @@ mod tests {
                 DefaultBrushPreset::LightCharcoal,
                 DefaultBrushPreset::Smoky,
                 DefaultBrushPreset::CrumblingCharcoal,
+                DefaultBrushPreset::BroadCharcoal,
+                DefaultBrushPreset::DraggedCharcoal,
                 DefaultBrushPreset::CharcoalDust,
                 DefaultBrushPreset::CharcoalPalmRub,
                 DefaultBrushPreset::CharcoalPencil,
@@ -2909,9 +2933,11 @@ mod tests {
                 DefaultBrushPreset::TeaGouacheWash,
                 DefaultBrushPreset::CoffeeGouacheWash,
                 DefaultBrushPreset::SoftLayeredGouache,
+                DefaultBrushPreset::PorousGouache,
                 DefaultBrushPreset::DoubleLoadedAcrylicFlat,
                 DefaultBrushPreset::ScatteredGouache,
                 DefaultBrushPreset::AcrylicFan,
+                DefaultBrushPreset::Rake,
             ]),
             (ToolGroup::Oil, &[
                 DefaultBrushPreset::HogFlat,
@@ -2940,8 +2966,11 @@ mod tests {
                 DefaultBrushPreset::Halftone,
                 DefaultBrushPreset::Crosshatch,
                 DefaultBrushPreset::PaintRoller,
+                DefaultBrushPreset::Worstead,
                 DefaultBrushPreset::Mistley,
+                DefaultBrushPreset::Leafield,
                 DefaultBrushPreset::Flint,
+                DefaultBrushPreset::CurlingSmoke,
             ]),
             (ToolGroup::WetPaint, &[
                 DefaultBrushPreset::NaturalBlender,

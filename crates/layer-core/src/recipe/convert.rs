@@ -352,7 +352,8 @@ fn curve(curve: &BrushCurve) -> Option<Option<Curve>> {
 pub fn draw_curves<'a>(recipe: &mut Recipe, drawn: impl IntoIterator<Item = &'a [[f32; 2]]>) {
     let places = BrushCurve::LINEAR.samples;
     let drawn: Vec<_> = drawn.into_iter().map(|points| (places.map(|x| curve_value(points, x).clamp(0.0, 1.0)), points)).collect();
-    for rule in &mut recipe.main.rules {
+    let second = recipe.second.iter_mut().flat_map(|second| &mut second.part.rules);
+    for rule in recipe.main.rules.iter_mut().chain(second) {
         let Effect::Driven(Response { curve: Some(curve), .. }, _) = &mut rule.effect else { continue };
         if !curve.straight { continue; }
         let line = RuleCurve::new(&in_32_bits(&curve.points), true);
@@ -362,7 +363,8 @@ pub fn draw_curves<'a>(recipe: &mut Recipe, drawn: impl IntoIterator<Item = &'a 
 }
 
 pub fn smooth_curves(brush: &BrushSnapshot) -> Vec<Vec<[f32; 2]>> {
-    brush.mappings.iter().filter_map(own_curve).filter_map(RuleCurve::smooth_points).collect()
+    let second = brush.second_brush.iter().flat_map(|second| second.brush.mappings.iter());
+    brush.mappings.iter().chain(second).filter_map(own_curve).filter_map(RuleCurve::smooth_points).collect()
 }
 
 pub struct RuleShape {

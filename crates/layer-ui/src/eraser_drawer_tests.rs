@@ -408,7 +408,7 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     assert_eq!(lib.family, Some(crate::BrushSetFamily::Eraser));
     assert_eq!(lib.eyebrow.as_ref(), "Erasers");
     assert_eq!(lib.sets[0].key, SetKey::Builtin(ToolGroup::Eraser));
-    assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Watercolor)));
+    assert_eq!(lib.sets.iter().find(|r| r.key == SetKey::Builtin(ToolGroup::Watercolor)).unwrap().count, 1);
     assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Blend)));
     assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Liquify)));
     assert!(lib.sets.len() >= 3);

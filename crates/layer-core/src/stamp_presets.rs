@@ -55,6 +55,10 @@ fn pressed_picture(texture: &str, scale: f32) -> BrushGrain {
     BrushGrain { texture: Some(AssetId::from(texture)), mode: GrainBlendMode::Contact, scale, ..Default::default() }
 }
 
+fn printed_picture(texture: &str, scale: f32) -> BrushGrain {
+    BrushGrain { texture: Some(AssetId::from(texture)), placement: GrainPlacement::PerStroke, scale, ..Default::default() }
+}
+
 fn contact_paper(texture: &str, scale: f32) -> BrushGrain {
     BrushGrain { rotation_radians: 0.23, contact_gain: 4., contact_rim_fade: 1., ..pressed_paper(texture, scale) }
 }
@@ -133,6 +137,10 @@ fn between(target: BrushTarget, light: f64, heavy: f64) -> BrushMapping {
     BrushMapping { output_scale: (heavy - light) as f32, ..pressure(target, light as f32, heavy as f32, 1.) }
 }
 
+fn always(target: BrushTarget, value: f32) -> BrushMapping {
+    BrushMapping { sensor: BrushSensor::StrokeDistance, combine: BrushCombine::Replace, ..pressure(target, value, value, 1.) }
+}
+
 fn leaning(target: BrushTarget, lean: f64) -> BrushMapping {
     within(BrushMapping { sensor: BrushSensor::TiltMagnitude, ..between(target, 1., lean) }, 25_f32.to_radians(), 60_f32.to_radians())
 }
@@ -151,8 +159,21 @@ fn drawn(mapping: BrushMapping, points: &[[f32; 2]]) -> BrushMapping {
     BrushMapping { curve: BrushCurve { samples }, rule: Some(Arc::new(BrushRule { key: 0, curve: Some(curve), when: Vec::new(), scale: None })), ..mapping }
 }
 
+fn wandering(target: BrushTarget, low: f64, high: f64, heights: [f32; 49]) -> BrushMapping {
+    let points: Vec<_> = heights.iter().enumerate().map(|(i, height)| [(i as f32 * 10_000. / 48.).round() / 10_000., *height]).collect();
+    drawn(over_length(between(target, low, high), 40.), &points)
+}
+
+fn picked_by<const N: usize>(weights: [f32; N]) -> Arc<[BrushTipImage]> {
+    weights.map(|weight| BrushTipImage { when: Vec::new(), weight, rules: Arc::from([]) }).into()
+}
+
+fn over_length(mapping: BrushMapping, diameters: f32) -> BrushMapping {
+    BrushMapping { sensor: BrushSensor::StrokeDiameters, ..within(mapping, 0., diameters) }
+}
+
 fn along_length(target: BrushTarget, start: f32, end: f32, diameters: f32) -> BrushMapping {
-    BrushMapping { sensor: BrushSensor::StrokeDiameters, ..within(pressure(target, start, end, 1.), 0., diameters) }
+    over_length(pressure(target, start, end, 1.), diameters)
 }
 
 fn turned_per_stroke(degrees: f32) -> BrushMapping {
@@ -221,10 +242,10 @@ fn strongest_stamp() -> BrushRendering {
     BrushRendering { accumulation: BrushAccumulation::Max, ..Default::default() }
 }
 
-fn paired(main: BrushSnapshot, join: SecondBrushJoin, size_ratio: f64, second: BrushSnapshot) -> BrushSnapshot {
+fn paired(main: BrushSnapshot, join: SecondBrushJoin, strength: f32, size_ratio: f64, second: BrushSnapshot) -> BrushSnapshot {
     let diameter = BrushSecond::diameter_for(main.diameter.into(), size_ratio, 0.);
     let brush = Box::new(BrushSnapshot { diameter, seed: recipe::part_seed("second"), ..second });
-    BrushSnapshot { second_brush: Some(BrushSecond { brush, join, size_ratio, ..Default::default() }), ..main }
+    BrushSnapshot { second_brush: Some(BrushSecond { brush, join, strength, size_ratio, ..Default::default() }), ..main }
 }
 
 fn landing_tuft(touch: &str, face: &str, diameter: f32, degrees: f32, opening_width: f32, more: &[BrushMapping]) -> BrushSnapshot {
@@ -1585,7 +1606,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 mappings: Arc::from([leaning(BrushTarget::Diameter, 1.6), fill(0.2, 1.1), leaning(BrushTarget::GrainFillGaps, 0.6)]),
                 ..full_flow()
             };
-            paired(stick, SecondBrushJoin::Normal, 1.35, BrushSnapshot {
+            paired(stick, SecondBrushJoin::Normal, 1., 1.35, BrushSnapshot {
                 tip: image(CHARCOAL_FLAKES_TIP_ASSET),
                 spacing: 0.3,
                 path: BrushPath { jitter_across: 0.08, ..Default::default() },
@@ -1607,11 +1628,11 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 mappings: Arc::from([weight]),
                 ..full_flow()
             };
-            paired(lines(35., fill(0.1, 0.8)), SecondBrushJoin::Normal, 0.95, lines(-48., within(fill(0., 0.75), 0.81, 0.98)))
+            paired(lines(35., fill(0.1, 0.8)), SecondBrushJoin::Normal, 1., 0.95, lines(-48., within(fill(0., 0.75), 0.81, 0.98)))
         }),
         P::Hatching => in_own_frame(|| BrushSnapshot {
             tip: images(&[PEN_STROKE_01_TIP_ASSET, PEN_STROKE_02_TIP_ASSET]),
-            tip_images: [0.5, 1.5].map(|weight| BrushTipImage { when: Vec::new(), weight, rules: Arc::from([]) }).into(),
+            tip_images: picked_by([0.5, 1.5]),
             diameter: 50.,
             spacing: 0.15,
             angle_radians: 30_f32.to_radians(),
@@ -1647,7 +1668,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(roller, SecondBrushJoin::LinearBurn, 1., BrushSnapshot {
+            paired(roller, SecondBrushJoin::LinearBurn, 1., 1., BrushSnapshot {
                 tip: image(POROUS_GOUACHE_TIP_ASSET),
                 spacing: 0.3,
                 path: BrushPath { jitter_across: 0.2, ..Default::default() },
@@ -1670,7 +1691,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(veil, SecondBrushJoin::Normal, 1.1, BrushSnapshot {
+            paired(veil, SecondBrushJoin::Normal, 1., 1.1, BrushSnapshot {
                 tip: image(TORN_BLOOM_TIP_ASSET),
                 flow: 0.2,
                 spacing: 0.25,
@@ -1694,7 +1715,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 mappings: Arc::from([between(BrushTarget::Diameter, 0.2, 1.)]),
                 ..full_flow()
             };
-            paired(nib, SecondBrushJoin::Normal, 2., BrushSnapshot {
+            paired(nib, SecondBrushJoin::Normal, 1., 2., BrushSnapshot {
                 tip: images(&[INK_SPIT_01_TIP_ASSET, INK_SPIT_02_TIP_ASSET, INK_SPIT_03_TIP_ASSET]),
                 spacing: 0.8,
                 angle_radians: 30_f32.to_radians(),
@@ -1722,7 +1743,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(stick, SecondBrushJoin::LinearLight, 1.2, BrushSnapshot {
+            paired(stick, SecondBrushJoin::LinearLight, 1., 1.2, BrushSnapshot {
                 hardness: 1.,
                 spacing: 0.1717,
                 rendering: strongest_stamp(),
@@ -1732,9 +1753,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             })
         }),
         P::FlakySpray => in_own_frame(|| {
-            let grit = |mode, scale| Some(BrushGrain {
-                texture: Some(AssetId::from(PASTEL_GRIT_STROKE_TEXTURE)), placement: GrainPlacement::PerStroke, mode, scale, ..Default::default()
-            });
+            let grit = |mode, scale| Some(BrushGrain { mode, ..printed_picture(PASTEL_GRIT_STROKE_TEXTURE, scale) });
             let core = BrushSnapshot {
                 tip: image(DUSTY_CORE_TIP_ASSET),
                 diameter: 90.,
@@ -1749,7 +1768,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(core, SecondBrushJoin::Normal, 1.9, BrushSnapshot {
+            paired(core, SecondBrushJoin::Normal, 1., 1.9, BrushSnapshot {
                 hardness: 0.,
                 flow: 0.9,
                 spacing: 0.36,
@@ -1776,7 +1795,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ]),
                 ..full_flow()
             };
-            paired(stick, SecondBrushJoin::LinearLight, 1.2, BrushSnapshot {
+            paired(stick, SecondBrushJoin::LinearLight, 1., 1.2, BrushSnapshot {
                 hardness: 1.,
                 spacing: 0.18,
                 rendering: strongest_stamp(),
@@ -1798,6 +1817,183 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             mappings: Arc::from([drawn(fill(0., 0.78), &[
                 [0., 0.], [0.267, 0.], [0.3, 0.0667], [0.35, 0.1571], [0.4, 0.2385], [0.5, 0.3846], [0.6, 0.5179], [0.7, 0.644], [0.8, 0.7654], [0.9, 0.8838], [1., 1.],
             ])]),
+            ..full_flow()
+        }),
+        P::Worstead => in_own_frame(|| {
+            let cloth = BrushSnapshot {
+                tip: image(CRUMBLED_DISC_TIP_ASSET),
+                diameter: 90.,
+                spacing: 0.1,
+                shape: tufts(0.03, 0.08),
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain {
+                    edge_softness: 0.45, contact_rim_relief: 1.2, contact_rim_fade: 1., ..pressed_picture(WORN_THREADS_STROKE_TEXTURE, 1.1)
+                }),
+                mappings: Arc::from([fill(0.15, 1.35), leaning(BrushTarget::GrainFillGaps, 0.35)]),
+                ..full_flow()
+            };
+            paired(cloth, SecondBrushJoin::LinearLight, 0.7, 1.25, BrushSnapshot {
+                hardness: 1.,
+                spacing: 0.136,
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain { contrast: 0.1, ..printed_picture(DIAGONAL_WEAVE_STROKE_TEXTURE, 0.65) }),
+                mappings: Arc::from([]),
+                ..full_flow()
+            })
+        }),
+        P::Leafield => in_own_frame(|| BrushSnapshot {
+            tip: images(&[
+                LEAF_01_TIP_ASSET, LEAF_02_TIP_ASSET, LEAF_03_TIP_ASSET,
+                GOUACHE_R3_UNEQUAL_TUFT_1_01_TIP_ASSET, GOUACHE_R3_UNEQUAL_TUFT_2_01_TIP_ASSET, GOUACHE_R3_UNEQUAL_TUFT_3_01_TIP_ASSET,
+            ]),
+            tip_images: picked_by([0.2, 0.7, 2., 0.6, 0.6, 0.6]),
+            diameter: 70.,
+            spacing: 0.12,
+            path: BrushPath { jitter_along: 0.12, spacing_jitter: 0.6, ..Default::default() },
+            shape: BrushShape { flip_x_probability: 0.5, size_jitter: 0.5, ..tumbling() },
+            color_dynamics: BrushColorDynamics { stamp_lightness_jitter: 0.16, stamp_hue_jitter: 0.025, ..Default::default() },
+            grain: Some(BrushGrain {
+                contact_fill: 1.2, edge_softness: 0.15, contact_contrast: 0.8, contact_rim_relief: 0.3, contact_rim_fade: 0.6,
+                ..pressed_paper("cold_press", 0.5)
+            }),
+            mappings: Arc::from([
+                between(BrushTarget::Diameter, 0.3, 0.75), always(BrushTarget::ScatterAcross, 0.3), between(BrushTarget::ScatterAcross, 0.4, 1.),
+                leaning(BrushTarget::ScatterAcross, 2.), fill(0.75, 1.),
+            ]),
+            ..full_flow()
+        }),
+        P::Rake => in_own_frame(|| {
+            let strands = |brush: BrushSnapshot, grain: BrushGrain, mappings: Vec<BrushMapping>| BrushSnapshot {
+                angle_radians: FRAC_PI_2,
+                shape: along_stroke(0.),
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain { placement: GrainPlacement::FollowsStroke, brightness: 0.06, edge_softness: 0.15, contact_rim_relief: 0.4, ..grain }),
+                mappings: mappings.into(),
+                ..brush
+            };
+            let hairs = pressed_picture(HAIR_RUN_STROKE_TEXTURE, 1.);
+            let lock = BrushSnapshot { tip: image(RAKE_LOCK_TIP_ASSET), diameter: 60., aspect: 0.6, spacing: 0.055, ..full_flow() };
+            let lock = strands(lock, BrushGrain { texture_width: 1.3, repeat_length: 24., contact_rim_fade: 0.3, ..hairs.clone() }, vec![
+                wandering(BrushTarget::Diameter, 0.55, 1., [
+                    0.729, 0.494, 0.33, 0.343, 0.464, 0.526, 0.436, 0.256, 0.124, 0.106, 0.152, 0.198, 0.263, 0.426, 0.697, 0.947, 1., 0.8, 0.477, 0.23, 0.157,
+                    0.191, 0.218, 0.208, 0.225, 0.316, 0.427, 0.455, 0.384, 0.328, 0.42, 0.656, 0.876, 0.905, 0.716, 0.438, 0.222, 0.109, 0.044, 0., 0.033, 0.212,
+                    0.497, 0.728, 0.763, 0.619, 0.462, 0.437, 0.538,
+                ]),
+                between(BrushTarget::Diameter, 0.12, 1.), leaning(BrushTarget::Diameter, 1.55), fill(0.5, 1.2), leaning(BrushTarget::GrainFillGaps, 0.35),
+            ]);
+            let taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
+            let marks = BrushSnapshot { tip: image(RAKE_MARKS_TIP_ASSET), spacing: 0.07, taper, ..full_flow() };
+            paired(lock, SecondBrushJoin::Normal, 1., 0.85, strands(marks, BrushGrain { texture_width: 1.1, repeat_length: 20., contact_fill: 0.8, ..hairs }, vec![
+                wandering(BrushTarget::Diameter, 0.5, 1., [
+                    0., 0.052, 0.228, 0.378, 0.437, 0.461, 0.519, 0.599, 0.625, 0.571, 0.512, 0.549, 0.676, 0.764, 0.678, 0.422, 0.144, 0.008, 0.048, 0.179, 0.31,
+                    0.437, 0.602, 0.786, 0.885, 0.807, 0.59, 0.39, 0.342, 0.43, 0.516, 0.482, 0.347, 0.227, 0.199, 0.237, 0.276, 0.314, 0.424, 0.645, 0.893, 1.,
+                    0.873, 0.586, 0.322, 0.205, 0.213, 0.245, 0.249,
+                ]),
+                between(BrushTarget::Diameter, 0.12, 1.), leaning(BrushTarget::Diameter, 1.55), leaning(BrushTarget::GrainFillGaps, 0.35),
+                leaning(BrushTarget::ShiftAcross, 1.5),
+                added(wandering(BrushTarget::ShiftAcross, -0.28, 0.28, [
+                    0.846, 1., 0.956, 0.78, 0.594, 0.446, 0.296, 0.128, 0.024, 0.1, 0.365, 0.671, 0.831, 0.785, 0.65, 0.585, 0.637, 0.718, 0.722, 0.648, 0.576,
+                    0.546, 0.496, 0.347, 0.13, 0., 0.102, 0.414, 0.757, 0.946, 0.946, 0.857, 0.775, 0.699, 0.571, 0.397, 0.278, 0.306, 0.444, 0.539, 0.476, 0.307,
+                    0.202, 0.288, 0.524, 0.758, 0.882, 0.909, 0.905,
+                ])),
+            ]))
+        }),
+        P::BroadCharcoal => in_own_frame(|| BrushSnapshot {
+            tip: image(CHARCOAL_SIDE_TIP_ASSET),
+            diameter: 90.,
+            spacing: 0.045,
+            angle_radians: -FRAC_PI_2,
+            shape: tufts(0.02, 0.03),
+            rendering: strongest_stamp(),
+            grain: Some(BrushGrain {
+                edge_softness: 0.25, contact_gain: 1.6, contact_rim_relief: 1.1, contact_rim_fade: 0.3, ..pressed_picture(CHARCOAL_TOOTH_STROKE_TEXTURE, 0.35)
+            }),
+            mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), fill(0.45, 1.3), leaning(BrushTarget::GrainFillGaps, 0.75)]),
+            ..full_flow()
+        }),
+        P::PorousGouache => in_own_frame(|| {
+            let dabs = BrushSnapshot {
+                tip: images(&[GOUACHE_DAB_TIP_ASSET, TORN_PIGMENT_TIP_ASSET]),
+                diameter: 70.,
+                spacing: 0.08,
+                shape: BrushShape { follow_direction: 1., ..flipped(0.08, 0.1) },
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain { edge_softness: 0.6, contact_rim_relief: 0.6, contact_rim_fade: 0.3, ..pressed_paper("cold_press", 0.7) }),
+                mappings: Arc::from([between(BrushTarget::Diameter, 0.7, 1.), fill(0.5, 1.7), leaning(BrushTarget::GrainFillGaps, 0.35)]),
+                ..full_flow()
+            };
+            paired(dabs, SecondBrushJoin::LinearLight, 1., 1.3, BrushSnapshot {
+                tip: image(POROUS_GOUACHE_TIP_ASSET),
+                flow: 0.72,
+                spacing: 0.12,
+                path: BrushPath { jitter_across: 0.04, jitter_along: 0.04, ..Default::default() },
+                shape: BrushShape { flip_x_probability: 0.5, size_jitter: 0.3, ..tumbling() },
+                mappings: Arc::from([between(BrushTarget::Flow, 0.6, 1.)]),
+                ..full_flow()
+            })
+        }),
+        P::GranulatingWash => in_own_frame(|| {
+            let wash = BrushSnapshot {
+                tip: image(BULLET_FELT_NATURAL_TIP_ASSET),
+                diameter: 90.,
+                opacity: 0.65,
+                spacing: 0.09,
+                shape: BrushShape { flip_x_probability: 0.5, ..tumbling() },
+                rendering: BrushRendering { wet_edge: 0.3, ..strongest_stamp() },
+                grain: Some(BrushGrain {
+                    contact_fill: 0.7, brightness: 0.1, edge_softness: 0.6, contact_contrast: 1.1, contact_rim_relief: 0.9, contact_rim_fade: 0.6,
+                    ..pressed_picture(PIGMENT_POOLS_STROKE_TEXTURE, 1.3)
+                }),
+                mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), fill(0.55, 1.15)]),
+                ..full_flow()
+            };
+            paired(wash, SecondBrushJoin::Multiply, 1., 1.25, BrushSnapshot {
+                hardness: 1.,
+                spacing: 0.14,
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain { depth: 0.6, brightness: 0.45, contrast: 0.2, ..printed_picture(PASTEL_GRIT_STROKE_TEXTURE, 0.45) }),
+                mappings: Arc::from([leaning(BrushTarget::Diameter, 1.35), between(BrushTarget::Flow, 0.6, 1.)]),
+                ..full_flow()
+            })
+        }),
+        P::DraggedCharcoal => in_own_frame(|| {
+            let drag = BrushSnapshot {
+                tip: image(WAX_STICK_NATURAL_TIP_ASSET),
+                diameter: 90.,
+                spacing: 0.05,
+                angle_radians: FRAC_PI_2,
+                shape: BrushShape { flip_y_probability: 0.5, ..along_stroke(0.012) },
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain {
+                    placement: GrainPlacement::FollowsStroke, contact_fill: 0.76, texture_width: 1.25, repeat_length: 9., edge_softness: 0.3, contact_contrast: 1.1,
+                    contact_rim_relief: 1.2, contact_rim_fade: 0.5, ..pressed_picture(CHARCOAL_DRAG_STROKE_TEXTURE, 1.)
+                }),
+                mappings: Arc::from([
+                    leaning(BrushTarget::Diameter, 1.4), BrushMapping { sensor: BrushSensor::Speed, ..within(fill(1., 0.6), 800., 4000.) }, fill(0.5, 1.6),
+                    over_length(fill(1.35, 0.65), 7.), leaning(BrushTarget::GrainFillGaps, 0.7),
+                ]),
+                ..full_flow()
+            };
+            paired(drag, SecondBrushJoin::Multiply, 1., 1.25, BrushSnapshot {
+                hardness: 1.,
+                spacing: 0.112,
+                rendering: strongest_stamp(),
+                grain: Some(BrushGrain { edge_softness: 0.4, contact_rim_relief: 0., ..pressed_picture(CHARCOAL_TOOTH_STROKE_TEXTURE, 0.28) }),
+                mappings: Arc::from([
+                    leaning(BrushTarget::Diameter, 1.4), fill(0.3, 0.95), over_length(fill(1.4, 0.6), 7.84),
+                    leaning(BrushTarget::GrainFillGaps, 0.7),
+                ]),
+                ..full_flow()
+            })
+        }),
+        P::CurlingSmoke => in_own_frame(|| BrushSnapshot {
+            tip: images(&[SMOKE_CURL_01_TIP_ASSET, SMOKE_CURL_02_TIP_ASSET, SMOKE_CURL_03_TIP_ASSET]),
+            diameter: 160.,
+            flow: 0.35,
+            spacing: 0.22,
+            path: BrushPath { jitter_across: 0.12, spacing_jitter: 0.4, ..Default::default() },
+            shape: BrushShape { flip_y_probability: 0.5, ..tufts(0.1, 0.35) },
+            mappings: Arc::from([between(BrushTarget::Diameter, 0.55, 1.), between(BrushTarget::Flow, 0.15, 1.)]),
             ..full_flow()
         }),
         _ => unreachable!("not an image-tip brush"),
