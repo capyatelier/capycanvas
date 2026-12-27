@@ -623,6 +623,13 @@ fn rect_slot_mask(page: [u32; 2], rect: PixelRect) -> u16 {
     mask
 }
 
+pub(crate) fn slot_mask_bounds(mask: u16) -> PixelRect {
+    (0..16u32).filter(|bit| mask & (1 << bit) != 0).fold(PixelRect::EMPTY, |bounds, bit| {
+        let [x, y] = [bit % 4, bit / 4].map(|at| at * SLOT_SIDE);
+        bounds.union(PixelRect::new(x, y, x + SLOT_SIDE, y + SLOT_SIDE))
+    })
+}
+
 fn record_rect_page_slots(map: &mut IdMap<[u32; 2], u16>, rect: PixelRect) {
     if rect.is_empty() {
         return;
@@ -816,6 +823,15 @@ impl StampResolveJob {
     pub fn write_rect(&self) -> PixelRect {
         let [x, y] = [self.params.out_origin_reduce[0], self.params.out_origin_reduce[1]];
         PixelRect::new(x, y, x + self.params.dirty_origin_size[2], y + self.params.dirty_origin_size[3])
+    }
+
+    pub fn crop(&mut self, [x, y, width, height]: [u32; 4]) {
+        let [from_x, from_y, ..] = self.params.dirty_origin_size;
+        self.params.dirty_origin_size = [from_x + x, from_y + y, width, height];
+        self.params.out_origin_reduce[0] += x;
+        self.params.out_origin_reduce[1] += y;
+        self.dispatch = [width.div_ceil(8), height.div_ceil(8)];
+        self.work_pixels = width.saturating_mul(height);
     }
 
     #[cfg(test)]
@@ -1625,18 +1641,17 @@ impl StrokeResources {
         self.wet_mix.as_ref().filter(|wet| !wet.preview)?;
         let normal_second = second_field(&self.style, self.is_mask)
             .is_some_and(|s| s.join.paints_outside_main());
-        let (mut slot_mask, mut bounds) = (0u16, PixelRect::EMPTY);
+        let mut slot_mask = 0u16;
         for bit in 0..16 {
             let local = [bit % 4, bit / 4];
             let slot = [page[0] * 4 + local[0], page[1] * 4 + local[1]];
             let main_hit = self.committed_slots.contains_key(&slot) && self.fields[WET_AMOUNT].contains_key(&slot);
             let second_hit = normal_second && self.fields[SECOND_HITS].contains_key(&slot);
             if main_hit || second_hit {
-                let [x, y] = local.map(|at| at * SLOT_SIDE);
                 slot_mask |= 1 << bit;
-                bounds = bounds.union(PixelRect::new(x, y, x + SLOT_SIDE, y + SLOT_SIDE));
             }
         }
+        let bounds = slot_mask_bounds(slot_mask);
         let origin = [bounds.min_x(), bounds.min_y()];
         (slot_mask != 0).then(|| ResolveRegion {
             src_origin: origin,
@@ -3900,12 +3915,17 @@ impl WgpuRasterizer {
             Some((committed_mode, old_slots, old_reserves)),
         )?;
         let generation = self.stamp.bump_generation();
-        if let Some(active) = self.stamp.active.as_mut() {
-            active.committed_slots = moved.into_iter().collect();
-            active.storage = dst_mode;
-            active.reduced = None;
-            active.generation = generation;
-        }
+        let receipt = encoder.submission();
+        let active = self.stamp.active.as_mut().unwrap();
+        active.committed_slots = moved.into_iter().collect();
+        active.storage = dst_mode;
+        active.reduced = None;
+        let (target, pages, bounds) = (active.target, active.committed_pages.clone(), active.committed_bounds);
+        let rects = pages.iter().map(|&page| (page, page_rect(page))).collect();
+        let slots = pages.iter().map(|&page| (page, 0xffff)).collect();
+        active.record_batch_pages(false, &pages, &rects, &slots, bounds, generation, receipt);
+        self.stamp.note_frame_page_damage(target, &rects);
+        self.stamp.note_frame_page_slots(target, &slots);
         Ok(())
     }
 

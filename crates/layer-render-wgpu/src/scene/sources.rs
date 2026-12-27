@@ -105,6 +105,8 @@ impl Selected {
         matches!(self,Self::Resident(tile,witness) if tile.view==*read.value().view() && read.witnessed_by(witness))
     }
 }
+#[derive(PartialEq)]
+pub(crate) struct Ground(Option<Key>);
 #[derive(Clone,Default)]
 struct Decisions(std::collections::BTreeMap<Address,(bool,[Option<Selected>;2])>);
 fn resident_witnesses(choices:impl Iterator<Item=(bool,[Option<Selected>;2])>)->Vec<crate::resident::Input> {
@@ -812,6 +814,11 @@ impl AcceptedInputs {
     }
     pub(crate) fn sole_color(&self,target:SourceTarget,coordinate:[u32;2])->Option<&crate::resident::Input> {
         match self.decisions().0.get(&(target,RasterPlane::Color,coordinate)) {Some((_,[Some(Selected::Resident(_,witness)),None]))=>Some(witness),_=>None}
+    }
+    pub(crate) fn ground(&self,target:SourceTarget,coordinate:[u32;2])->Option<Ground> {
+        match self.decisions().0.get(&(target,RasterPlane::Color,coordinate))? {
+            (_,[None,None])=>Some(Ground(None)),(_,[Some(Selected::Decoded(key)),None])=>Some(Ground(Some(key.clone()))),_=>None,
+        }
     }
     pub(crate) fn witnesses(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Vec<crate::resident::Input> {
         self.decisions().0.get(&(target,plane,coordinate)).into_iter().flat_map(|(_,choices)|choices)

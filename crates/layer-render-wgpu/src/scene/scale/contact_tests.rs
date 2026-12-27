@@ -2212,6 +2212,10 @@ fn batched_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget
     crate::test_support::PassCounts::snapshot().delta(counts)
 }
 fn clone_stamp()->layer_render::DabStyle {retouching(DefaultBrushPreset::CloneStamp)}
+fn second_tip_brush()->layer_render::DabStyle {
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    layer_render::DabStyle {second_brush:Some(Box::new(layer_render::SecondBrushStyle {style:style.clone(),join:layer_core::SecondBrushJoin::Normal,strength:0.8})),..style}
+}
 fn wet_edged_brush()->layer_render::DabStyle {
     let mut style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);style.rendering.wet_edge=0.6;style
 }
@@ -2240,7 +2244,11 @@ impl<'a> Stroked<'a> {
         assert_eq!(r.scale_display.as_ref().unwrap().pixels.root().unwrap().texture.format(),self.display,"{}: the window's format",self.label);
         (r,frame,target)
     }
-    fn dabs(&self,(ink,tip):(f32,f32))->[layer_render::Dab;3] {[ink,tip,tip+9.].map(|x|sized_dab([x+self.shift[0],300.+self.shift[1]],self.radius,&self.style))}
+    fn dabs(&self,(ink,tip):(f32,f32))->[layer_render::Dab;3] {
+        let mut dabs=[ink,tip,tip+9.].map(|x|sized_dab([x+self.shift[0],300.+self.shift[1]],self.radius,&self.style));
+        if self.style.second_brush.is_some() {dabs[2]=layer_render::Dab::second_tip(dabs[2].center,[self.radius;2],[1.,0.],0,0.);}
+        dabs
+    }
     fn patched_and_whole_texels(&self,mut before:impl FnMut(usize,&mut WgpuRasterizer))->Vec<[u64;3]> {
         let Self {label,style,tips,frames,..}=self;
         let (mut r,frame,target)=self.started();
@@ -2453,6 +2461,39 @@ fn every_patched_frame_equals_a_whole_frame_bit_for_bit_for_each_kind_of_page_re
 #[test]
 fn every_patched_frame_over_paper_equals_a_whole_frame_bit_for_bit_for_each_kind_of_page_record() {
     patches_bit_for_bit_for_each_kind_of_page_record(true);
+}
+
+#[test]
+fn every_patched_frame_of_a_stamp_stroke_equals_a_whole_frame_bit_for_bit() {
+    use DefaultBrushPreset::*;
+    let [painted,blank]=[true,false].map(|painted|stroked_over_a_layer([768,512],painted));
+    let presets=[SoftEraser,Paintbrush,DualTexture,MultiplyGlaze,Spray,PaintMarker,WetRound,OpaqueGouache,MixingBrush].map(|preset|(format!("{preset:?}"),crate::layer_tests::preset_style(preset)));
+    let edged=[("a wet-edged brush".to_string(),wet_edged_brush()),("a brush with a second tip".to_string(),second_tip_brush())];
+    for (brush,style) in presets.into_iter().chain(edged) {
+        assert!(style.is_stamp(),"{brush} is a stamp brush");
+        patches_bit_for_bit([("paint",&painted),("a blank layer",&blank)].map(|(place,doc)|Stroked {style:style.clone(),radius:15.,frames:6,
+            ..Stroked::new(format!("{brush} on {place}"),doc,Paintbrush,2)}));
+    }
+}
+
+#[test]
+fn a_second_color_in_a_stamp_stroke_shows_every_page_as_a_stroke_drawn_at_once_does() {
+    let doc=stroked_over_a_layer([1024,512],false);let target=doc.active_target().unwrap();let extent=doc.composition().size;
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    for (zoom,blue_at) in [(1.,[416.5,288.5]),(1.,[900.5,288.5]),(0.5,[416.5,288.5]),(0.5,[900.5,288.5])] {
+        let mut frame=packet(doc.scene(),extent);frame.composite_all=false;
+        frame.view=crate::test_support::view(extent.map(|side|(side as f32*zoom) as u32));frame.view.document_to_surface=[zoom,0.,0.,zoom,0.,0.];
+        let dabs=[([288.5,288.5],[0.000453,0.,0.,1.]),(blue_at,[0.,0.,1.,1.])]
+            .map(|(at,color)|layer_render::Dab {color_rgba_linear:color,flow:1.,hardness:1.,..sized_dab(at,12.,&style)});
+        let [apart,at_once]=[true,false].map(|apart| {
+            let mut r=renderer(&doc);
+            crate::test_support::submit_settled(&mut r,frame);
+            if apart {for (step,dab) in dabs.iter().enumerate() {batched_frame(&mut r,frame,target,&style,std::slice::from_ref(dab),1,step);}}
+            else {batched_frame(&mut r,frame,target,&style,&dabs,2,0);}
+            bits(&r)
+        });
+        assert!(apart==at_once,"at {zoom} with the second color at {blue_at:?}: {} pixels differ",apart.iter().zip(&at_once).filter(|(a,b)|a!=b).count());
+    }
 }
 
 #[test]

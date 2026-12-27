@@ -52,12 +52,14 @@ pub(super) struct Contact {
 pub(super) struct Witness {contact:u64,reads:Arc<[PixelRect]>,versions:crate::raster::contents::Versions,stamp:IdMap<[u32;2],u64>,predicted:bool,tip:Option<PixelRect>}
 
 type Description=(crate::resident::Input,PixelRect);
-enum Stroked {Tile(Vec<Description>),Level(PixelRect)}
+enum Stroked {Tile(Vec<Description>),Over(crate::scene::sources::Ground),Level(PixelRect)}
 struct Baseline {submission:submission::Submission,stroked:Stroked,reads:Vec<(usize,u64)>}
 impl Baseline {
-    fn changed(&self,now:&Stroked,region:PixelRect)->Option<PixelRect> {
+    fn changed(&self,now:&Stroked,region:PixelRect,stamped:PixelRect)->Option<PixelRect> {
+        let within=|changed:PixelRect|changed.union(stamped).translated([region.min_x(),region.min_y()]);
         match (&self.stroked,now) {
-            (Stroked::Tile(before),Stroked::Tile(now))=>changed_since(now,before).map(|changed|changed.translated([region.min_x(),region.min_y()])),
+            (Stroked::Tile(before),Stroked::Tile(now))=>changed_since(now,before).map(within),
+            (Stroked::Over(before),Stroked::Over(now))=>(before==now).then(||within(PixelRect::EMPTY)),
             (Stroked::Level(rewritten),Stroked::Level(_))=>Some(*rewritten),
             _=>None,
         }
@@ -69,14 +71,15 @@ impl Patch {
     fn of(contact:&Contact,tiled:bool,frame:SourceFrame)->Option<Self> {
         if !tiled || contact.guard.watercolor.is_some() || !contact.drawn_directly {return None;}
         match contact.level {
-            None=>(contact.plan.level==0 && contact.stamp_stroke.is_none()).then_some(Self::Tile),
+            None=>(contact.plan.level==0 && (contact.stamp_stroke.is_none() || frame.origin()==[0;2])).then_some(Self::Tile),
             Some(level)=>(level as i32==contact.plan.level && frame.origin()==[0;2]).then_some(Self::Level),
         }
     }
     fn stroked(self,unit:&Unit,jobs:&[crate::scene::Job],target:SourceTarget,cell:[u32;2],texels:[u32;2])->Option<Stroked> {
-        if !unit.pages.is_empty() || !whole_cell_composes(jobs,texels) {return None;}
+        if !unit.pages.is_empty() || !whole_cell_composes(jobs,texels,target) {return None;}
         match self {
-            Self::Tile=>unit.sources.sole_color(target,cell).filter(|witness|witness.live()).map(|witness|Stroked::Tile(descriptions(witness))),
+            Self::Tile=>unit.sources.ground(target,cell).map(Stroked::Over)
+                .or_else(||unit.sources.sole_color(target,cell).filter(|witness|witness.live()).map(|witness|Stroked::Tile(descriptions(witness)))),
             Self::Level=>Some(Stroked::Level(PixelRect::EMPTY)),
         }
     }
@@ -102,17 +105,20 @@ fn descriptions(witness:&crate::resident::Input)->Vec<Description> {
 fn changed_since(now:&[Description],before:&[Description])->Option<PixelRect> {
     now.iter().find_map(|(page,rect)|before.iter().find_map(|(earlier,outside)|Some(page.changed_since(earlier)?.union(*rect).union(*outside))))
 }
-fn whole_cell_composes(jobs:&[crate::scene::Job],texels:[u32;2])->bool {
+fn whole_cell_composes(jobs:&[crate::scene::Job],texels:[u32;2],target:SourceTarget)->bool {
     jobs.iter().all(|job|match job {
+        crate::scene::Job::StampResolve(job)=>job.target==target,
         crate::scene::Job::Compose {values,..}=>[values[2],values[3]]==texels,
         crate::scene::Job::DecodedTile(_)=>true,
         _=>false,
     })
 }
 fn crop(jobs:&mut [crate::scene::Job],[x,y,width,height]:[u32;4]) {
-    for job in jobs {
-        if let crate::scene::Job::Compose {values,..}=job {values[0]+=x;values[1]+=y;values[2]=width;values[3]=height;}
-    }
+    for job in jobs {match job {
+        crate::scene::Job::Compose {values,..}=>{values[0]+=x;values[1]+=y;values[2]=width;values[3]=height;},
+        crate::scene::Job::StampResolve(job)=>job.crop([x,y,width,height]),
+        _=>{},
+    }}
 }
 
 #[derive(Default)]
@@ -728,6 +734,7 @@ impl Cache {
         let (tiled,target)=(contact.tiled,contact.target);
         let (plan,frame)=(contact.plan,contact.source);
         let patch=Patch::of(contact,tiled,frame);
+        let stamping=contact.stamp_stroke.is_some();
         let span=display_mips::cell_span(plan.level);
         let kept_phased:BTreeSet<_>=contact.next.as_ref().map_or_default(|(_,changed,predicted,_)| {
             let changed_phased:BTreeSet<_>=contact.phased(changed).collect();
@@ -831,7 +838,7 @@ impl Cache {
                             .map(|stroked|(stroked,unit.reads.iter().map(pages::Held::stamp).collect::<Vec<_>>()));
                         let texels=now.as_ref().zip(before)
                             .filter(|((_,reads),before)|drawn.as_ref().is_some_and(|shown|shown.same(&before.submission)) && *reads==before.reads)
-                            .and_then(|((now,_),before)|before.changed(now,region))
+                            .and_then(|((now,_),before)|before.changed(now,region,slot_masks.get(&cell).filter(|_|stamping).map_or(PixelRect::EMPTY,|mask|crate::stamp::slot_mask_bounds(*mask))))
                             .map(|changed|display_mips::texel_rect(changed.window_local(region),plan.level));
                         if let Some(texels)=texels {crop(&mut scene.jobs[start..],texels);}
                         if let Some((stroked,reads))=now {fresh.push((cell,stroked,reads));}
@@ -854,7 +861,10 @@ impl Cache {
         contact.inputs=inputs;contact.cells=cells;contact.stale=stale;contact.stamp_stale_slots=stamp_stale_slots;contact.baselines=baselines;contact.cell_reads=cell_reads;
         let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start.min(scene.jobs.len()));return Err(error);}};
         let submission=encoder.submission();
-        contact.baselines.extend(fresh.into_iter().map(|(cell,stroked,reads)|(cell,Baseline {submission:submission.clone(),stroked,reads})));
+        for (cell,stroked,reads) in fresh {
+            if !matches!(stroked,Stroked::Level(_)) {contact.stale.remove(&cell);contact.stamp_stale_slots.remove(&cell);}
+            contact.baselines.insert(cell,Baseline {submission:submission.clone(),stroked,reads});
+        }
         for (tile,now) in witnessed {match now {Some(now)=>{contact.reduced_from.insert(tile,now);},None=>{contact.reduced_from.remove(&tile);}}}
         if let Some((versions,_,predicted,previewed))=contact.next.take() {contact.composed=versions;contact.predicted=predicted;contact.previewed=previewed;}
         if let Some((committed,preview,sig))=contact.stamp_next.take() {contact.stamp_committed=committed;contact.stamp_preview=preview;contact.stamp_signature=sig;}
