@@ -145,8 +145,7 @@ pub struct CanvasOverlayView<'a> {
     pub theme: &'a CapyTheme,
     pub loc: &'a Localizer,
     pub notice: Option<&'a layer_ui::Notice>,
-    pub error: Option<&'a str>,
-    pub error_copied: bool,
+    pub error: Option<ErrorBanner<'a>>,
     pub workspace: Option<&'a layer_ui::ManagerStatus>,
     pub file_drop: Option<&'a str>,
     pub placement: NoticePlacement,
@@ -213,6 +212,39 @@ impl ColorStrip<'_> {
         }
         (rect, placement.corner)
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct ErrorBanner<'a> {
+    pub message: &'a str,
+    pub copied: bool,
+}
+
+fn paint_error_banner<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    theme: &CapyTheme,
+    loc: &Localizer,
+    error: ErrorBanner<'_>,
+    placement: NoticePlacement,
+) -> Rect {
+    let owner = controls.owner;
+    let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
+    let copy_label = loc.text(if error.copied { MessageId::NATIVE_COLOR_COPIED } else { MessageId::COMMAND_COPY });
+    let actions = [NoticeActionSpec { label: copy_label.as_ref(), accent: false, enabled: true }, NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
+    let painted = paint_status_banner(out, theme, StatusBanner { message: error.message, actions: &actions, error: true }, placement, |out, idx, rect| {
+        let (part, node, label) = if idx == 0 { (OverlayPart::CopyError, "copy-error", copy_label.as_ref()) } else { (OverlayPart::RestartCanvas, "restart-canvas", restart_label.as_ref()) };
+        controls.button(part, true)
+            .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+                || labeled_button(node, label, rect))
+    });
+    out.a11y_owned(
+        Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+        a11y::CANVAS_STATUS_NODE_ID,
+        owner,
+        || ctk::a11y::label_node("canvas-status", error.message, painted),
+    );
+    painted
 }
 
 pub struct NoticeToast<'a> {
@@ -284,23 +316,8 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 
     let mut stacked = notice_rect;
     if let Some(err) = view.error {
-        let err_placement = base_notice.above_notice(stacked.map(rect_to_bounds));
-        let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
-        let copy_label = loc.text(if view.error_copied { MessageId::NATIVE_COLOR_COPIED } else { MessageId::COMMAND_COPY });
-        let actions = [NoticeActionSpec { label: copy_label.as_ref(), accent: false, enabled: true }, NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
-        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &actions, error: true }, err_placement, |out, idx, rect| {
-            let (part, node, label) = if idx == 0 { (OverlayPart::CopyError, "copy-error", copy_label.as_ref()) } else { (OverlayPart::RestartCanvas, "restart-canvas", restart_label.as_ref()) };
-            controls.button(part, true)
-                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-                    || labeled_button(node, label, rect))
-        });
+        let err_rect = paint_error_banner(out, &mut controls, theme, loc, err, base_notice.above_notice(stacked.map(rect_to_bounds)));
         bounds = bounds.union(err_rect);
-        out.a11y_owned(
-            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-            a11y::CANVAS_STATUS_NODE_ID,
-            owner,
-            || ctk::a11y::label_node("canvas-status", err, err_rect),
-        );
         stacked = Some(err_rect);
     }
 
@@ -767,6 +784,7 @@ pub struct DialogView<'a, I = (), K = ()> {
     pub viewport: [f32; 2],
     pub presentation: DialogPresentation,
     pub notice: Option<NoticeToast<'a>>,
+    pub error: Option<(ErrorBanner<'a>, NoticePlacement)>,
     pub search: Option<CommandSearchPaint<'a, K>>,
     pub alert: Option<AlertPrompt>,
     pub pages: Vec<PageDialog<'a, I, K>>,
@@ -793,6 +811,9 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let notice_rect = view.notice.take().map(|toast| {
         paint_notice_toast(out, &mut controls, theme, toast, a11y::DRAWING_WORKSPACE_ROOT_NODE_ID)
     });
+    let error_rect = view.error.map(|(error, placement)| {
+        paint_error_banner(out, &mut controls, theme, loc, error, placement.above_notice(notice_rect.map(rect_to_bounds)))
+    });
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
     for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
     if let Some(search) = &view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
@@ -800,8 +821,8 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
     if view.search.is_some() || view.alert.is_some() || !view.pages.is_empty() || view.progress.is_some() {
         out.set_base_rect(Rect::new(0.0, 0.0, view.viewport[0], view.viewport[1]), false);
-    } else if let Some(nr) = notice_rect {
-        out.set_base_rect(nr, false);
+    } else if let Some(shown) = notice_rect.into_iter().chain(error_rect).reduce(Rect::union) {
+        out.set_base_rect(shown, false);
     }
     controls.parts
 }
@@ -3256,6 +3277,7 @@ mod tests {
                         viewport: vp,
                         presentation: layer_ui::DialogPresentation::Floating,
                         notice: None,
+                        error: None,
                         search: None,
                         alert: None,
                         pages: vec![page],

@@ -9,7 +9,7 @@ use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, Comman
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, NoticeToast, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, ErrorBanner, NoticeToast, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::{bounds_to_rect, components::form::FormSwatch};
 use crate::{
     a11y, hit::ComponentKey,
@@ -107,6 +107,14 @@ fn resolved_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
     base.above_bars(&presented_bar_bounds(ctx))
 }
 
+fn error_in_popups(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().canvas_chrome == ctk::Presence::Hidden && ctx.frame().snapshot.is_some_and(|s| s.host.host_error.is_some())
+}
+
+fn error_copied(ctx: &CapyCtx<'_>) -> bool {
+    ctx.state().copied == Some(crate::panels::CopyTarget::HostError)
+}
+
 fn notice_in_popups(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| s.host.notice.is_some())
         && (ctx.frame().canvas_chrome == ctk::Presence::Hidden || resolved_notice_placement(ctx).window)
@@ -131,7 +139,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let base_notice = inputs.read(resolved_notice_placement);
     let notice = inputs.read_ref(move |ctx| (!base_notice.window).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
-    let error_copied = inputs.read(|ctx| ctx.state().copied == Some(crate::panels::CopyTarget::HostError));
+    let copied = inputs.read(error_copied);
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
     let import_compare = inputs.read_ref(|ctx| ctx.frame().snapshot?.import_compare.as_deref());
@@ -170,7 +178,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         0.0
     };
     let bar = bar.filter(|_| sheet_progress < 1.0 - f32::EPSILON);
-    let view = CanvasOverlayView { theme, loc, notice: notice.as_ref(), error: error.as_deref(), error_copied, workspace: workspace.as_ref(),
+    let view = CanvasOverlayView { theme, loc, notice: notice.as_ref(), error: error.as_ref().map(|message| ErrorBanner { message, copied }), workspace: workspace.as_ref(),
         file_drop: file_drop.as_deref(), placement: base_notice,
         bar, presentation, has_more, open_menu, notice_transform,
         strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {
@@ -285,7 +293,7 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
-    }) || notice_in_popups(ctx)
+    }) || notice_in_popups(ctx) || error_in_popups(ctx)
         || ctx.state().phone.sheet.retiring_kind().is_some_and(|kind| {
             matches!(kind, layer_ui::PhoneSheetKind::CommandSearch | layer_ui::PhoneSheetKind::CanvasPanel(_))
         })
@@ -347,7 +355,7 @@ pub(crate) fn build_phone_scrim(inputs: &mut crate::scene::BuildInputs<'_, '_>, 
                 mount_dialogs(out, ComponentKey::PhoneScrim, mount, loc.as_ref(), &theme, DialogView::<DialogItem, PropertyTarget> {
                     area, viewport, presentation: DialogPresentation::Floating,
                     notice: Some(NoticeToast { notice, placement: *placement, transform: *transform }),
-                    search: None, alert: None, pages: Vec::new(), progress: None, transforms: &transforms,
+                    error: None, search: None, alert: None, pages: Vec::new(), progress: None, transforms: &transforms,
                 }, &mut missing)
             } else {
                 out.set_base_rect(Rect::ZERO, false);
@@ -536,6 +544,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             .flatten()
     });
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
+    let screen_error = inputs.read_ref(|ctx| error_in_popups(ctx).then(|| ctx.frame().snapshot?.host.host_error.as_ref()).flatten());
+    let copied = inputs.read(error_copied);
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .filter(|_| inputs.current_frame().state().command_search.field().is_open())
         .map(|search| command_search_paint(inputs.current_frame().state(), search, &scrollbars));
@@ -552,9 +562,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
     let notice = screen_notice.as_ref().map(|notice| NoticeToast { notice, placement: notice_placement, transform: notice_transform });
+    let error = screen_error.as_ref().map(|message| (ErrorBanner { message, copied }, notice_placement));
     let mut missing = Vec::new();
     let parts = if let Some(phone) = phone {
-        let mut view = DialogView { area: wa, viewport, presentation: alert, notice, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
+        let mut view = DialogView { area: wa, viewport, presentation: alert, notice, error, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
         if let Some(parts) = build_phone_popup(out, mount, phone, frame, state.phone.tool_preview.as_ref(), loc, theme, &mut view, &mut missing) {
             parts
         } else {
@@ -564,7 +575,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             parts
         }
     } else {
-        let view = DialogView { area: wa, viewport, presentation: alert, notice, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
+        let view = DialogView { area: wa, viewport, presentation: alert, notice, error, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
         let overlay = out.begin_overlay();
         let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view, &mut missing);
         out.end_overlay(overlay);
@@ -1221,9 +1232,9 @@ fn build_phone_popup(
         paint_progress_sheet,
     };
     let base = |out: &mut CapyPaintCtx<'_>, notice: Option<NoticeToast<'_>>, pages: Vec<PageDialog<'_, DialogItem, PropertyTarget>>, missing: &mut Vec<u64>| {
-        if notice.is_none() && pages.is_empty() { return ctk::PartTable::new(); }
+        if notice.is_none() && view.error.is_none() && pages.is_empty() { return ctk::PartTable::new(); }
         mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, DialogView {
-            area: view.area, viewport: view.viewport, presentation: view.presentation, notice, search: None, alert: None, pages, progress: None, transforms: view.transforms,
+            area: view.area, viewport: view.viewport, presentation: view.presentation, notice, error: view.error, search: None, alert: None, pages, progress: None, transforms: view.transforms,
         }, missing)
     };
 
@@ -1941,6 +1952,8 @@ mod tests {
             ref_keys: Arc::new([(drawing_id.clone(), layer_ui::gallery::DrawingKey::new(1).unwrap())].into()),
             ..GalleryView::default()
         });
+        let error_text = "Decoded source exceeds the memory budget";
+        Arc::make_mut(&mut snap.host).host_error = Some(error_text.into());
         Arc::make_mut(&mut snap.host).notice = Some(Notice {
             id: 42,
             name: "Notice".into(),
@@ -1984,6 +1997,13 @@ mod tests {
             let (_, text_node) = tree.nodes.iter().find(|(id, _)| *id == a11y::CANVAS_NOTICE_TEXT_NODE_ID)
                 .expect("canvas-notice-text node");
             assert_eq!(text_node.label(), Some(notice_text));
+            assert!(
+                built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == error_text)),
+                "the gallery paints the error (dark={dark})"
+            );
+            let (_, error) = tree.nodes.iter().find(|(id, _)| *id == a11y::CANVAS_STATUS_NODE_ID).expect("canvas-status node");
+            assert_eq!(error.label(), Some(error_text));
+            assert!(error.bounds().unwrap().y1 <= bounds.y0, "the error sits above the notice");
         }
 
         let tree = host.build_accessibility_tree();
@@ -2005,6 +2025,19 @@ mod tests {
         let act_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, act_pt, viewport, 6_100));
         assert!(act_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::Undo) })));
         assert!(host.tick_timers(NOTICE_TIMEOUT_NS).ui_actions().next().is_none());
+
+        let mut error_only = (**host.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut error_only.host).notice = None;
+        host.update_snapshot(Arc::new(error_only), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 8_000);
+        let copy = host.build_accessibility_tree().nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("copy-error"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the error keeps its buttons without a notice");
+        let copy_pt = [(copy.x0 + copy.x1) as f32 * 0.5, (copy.y0 + copy.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, copy_pt, viewport, 9_000));
+        let copied = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, copy_pt, viewport, 9_100));
+        assert!(copied.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if text == error_text)), "{:?}", copied.ops);
     }
 
     #[test]
