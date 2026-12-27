@@ -692,6 +692,10 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ("vector_eraser", &[("vector-eraser-mode", true)]),
     ("select/lasso", &[
         ("selection-mode", true),
+        ("selection_snap", true),
+        ("selection_snap_distance", false),
+        ("selection-source", false),
+        ("reference-layers", false),
         ("selection_feather", false),
         ("selection_antialias", false),
     ]),
@@ -723,6 +727,10 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ]),
     ("select/polygon", &[
         ("selection-mode", true),
+        ("selection_snap", true),
+        ("selection_snap_distance", false),
+        ("selection-source", false),
+        ("reference-layers", false),
         ("selection_feather", false),
         ("selection_antialias", false),
         ("selection_constrain_angles", false),

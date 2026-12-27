@@ -118,6 +118,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let pointer = self.interaction.pointer.filter(|pointer| pointer.kind == PointerKind::Touch);
         let raw = self.finger.raw.take();
         if contact.is_none() && pointer.is_none() && raw.is_none() { return Ok(()); }
+        let line = contact.as_ref().and_then(|contact| contact.draft.as_ref()).filter(|draft| !draft.path.is_empty())
+            .and_then(|_| self.region_tools.lines.take_open());
         self.vector_taps.clear_sequence();
         self.cancel_provisional_vector_anchor()?;
         self.release_finger_cursor();
@@ -135,13 +137,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(contact) = contact {
             if let Some(draft) = contact.draft {
-                self.engine.preview_edit(layer_core::Edit::Working(draft.working)).map_err(error)?;
+                let current = &self.engine.document().working;
+                let mut working = draft.working;
+                working.selection.clone_from(&current.selection);
+                if working != *current { self.engine.preview_edit(layer_core::Edit::Working(working)).map_err(error)?; }
                 self.layer_interaction.tool = draft.tool;
                 self.state.layer_tools.tool = draft.tool;
                 self.layer_interaction.path = draft.path;
                 self.vector_paths.restore_contact(draft.paths);
                 self.vector_points = draft.points;
                 self.selection_tools.restore_contact(draft.selection);
+                self.resume_snapped_line(line);
                 self.show_vector_path_preview()?;
             }
             if self.state.camera.viewport == contact.camera.viewport

@@ -88,6 +88,7 @@ tool-control-selection-height = Height
 tool-control-selection-ratio-height = Ratio height
 tool-control-selection-ratio-width = Ratio width
 tool-control-selection-tools-feather-radius = Feather radius
+tool-control-selection-snap-distance = Snap distance
 tool-control-selection-width = Width
 tool-control-tolerance = Tolerance
 tool-control-tonal-lower = From

@@ -88,6 +88,7 @@ tool-control-selection-height = 높이
 tool-control-selection-ratio-height = 비율 높이
 tool-control-selection-ratio-width = 비율 너비
 tool-control-selection-tools-feather-radius = 페더 반경
+tool-control-selection-snap-distance = 스냅 거리
 tool-control-selection-width = 너비
 tool-control-tolerance = 허용치
 tool-control-tonal-lower = 하한

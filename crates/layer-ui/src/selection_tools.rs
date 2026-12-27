@@ -80,6 +80,10 @@ pub struct SelectionOptions {
     pub constrain_angles: bool,
     pub ratio: [f32; 2],
     pub size: [f32; 2],
+    #[serde(skip_serializing_if = "EdgeSnapOptions::is_default")]
+    pub lasso: EdgeSnapOptions,
+    #[serde(skip_serializing_if = "EdgeSnapOptions::is_default")]
+    pub polygon: EdgeSnapOptions,
 }
 impl Default for SelectionOptions {
     fn default() -> Self {
@@ -96,6 +100,8 @@ impl Default for SelectionOptions {
             constrain_angles: false,
             ratio: [1., 1.],
             size: [256., 256.],
+            lasso: Default::default(),
+            polygon: Default::default(),
         }
     }
 }
@@ -117,6 +123,16 @@ impl SelectionOptions {
             SelectionMode::Intersect => crate::CommandId::SelectionIntersect,
         }
     }
+    pub(super) fn edge_snap(&self, tool: SelectionTool) -> Option<&EdgeSnapOptions> {
+        match tool { SelectionTool::Lasso => Some(&self.lasso), SelectionTool::Polygon => Some(&self.polygon), _ => None }
+    }
+    pub(super) fn snap_mut(&mut self, tool: Option<SelectionTool>) -> &mut bool {
+        match tool {
+            Some(SelectionTool::Lasso) => &mut self.lasso.snap,
+            Some(SelectionTool::Polygon) => &mut self.polygon.snap,
+            _ => &mut self.brush.snap,
+        }
+    }
     fn field_mut(&mut self, id: &str) -> Option<&mut f32> {
         Some(match id {
             "selection_ratio_width" => &mut self.ratio[0],
@@ -124,6 +140,8 @@ impl SelectionOptions {
             "selection_feather" => &mut self.feather,
             "selection_width" => &mut self.size[0],
             "selection_height" => &mut self.size[1],
+            "selection_snap_distance" if self.tool == SelectionTool::Polygon => &mut self.polygon.distance,
+            "selection_snap_distance" => &mut self.lasso.distance,
             _ => return None,
         })
     }
@@ -137,6 +155,9 @@ impl SelectionOptions {
         self.brush.validate()?;
         self.display.validate()?;
         feather_control().validate(self.feather, MessageId::TOOL_CONTROL_SELECTION_TOOLS_FEATHER_RADIUS)?;
+        for snap in [self.lasso, self.polygon] {
+            EdgeSnapOptions::distance_control().validate(snap.distance, MessageId::TOOL_CONTROL_SELECTION_SNAP_DISTANCE)?;
+        }
         for (value, label) in self.ratio.into_iter().zip([MessageId::TOOL_CONTROL_SELECTION_RATIO_WIDTH, MessageId::TOOL_CONTROL_SELECTION_RATIO_HEIGHT]) {
             ratio_control().validate(value, label)?;
         }
@@ -148,8 +169,19 @@ impl SelectionOptions {
         }
         Ok(())
     }
-    pub fn edge_controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
-        vec![ToolSetting { preview: false,
+    pub fn edge_controls(&self, localizer: &Localizer, snapping: bool) -> Vec<ToolSetting> {
+        let distance = self.edge_snap(self.tool).map(|snap| ToolSetting {
+            preview: false,
+            id: "selection_snap_distance",
+            label: localizer.text(MessageId::TOOL_CONTROL_SELECTION_SNAP_DISTANCE),
+            label_id: MessageId::TOOL_CONTROL_SELECTION_SNAP_DISTANCE,
+            group_id: MessageId::TOOL_CONTROL_GROUP_EDGES.key(),
+            group: localizer.text(MessageId::TOOL_CONTROL_GROUP_EDGES),
+            value: snap.distance,
+            numeric: EdgeSnapOptions::distance_control(),
+            details: crate::ToolSettingDetails { disabled: !snapping, ..Default::default() },
+        });
+        distance.into_iter().chain([ToolSetting { preview: false,
             id: "selection_feather",
             label: localizer.text(MessageId::TOOL_CONTROL_SELECTION_TOOLS_FEATHER_RADIUS),
             label_id: MessageId::TOOL_CONTROL_SELECTION_TOOLS_FEATHER_RADIUS,
@@ -158,7 +190,7 @@ impl SelectionOptions {
             value: self.feather,
             numeric: feather_control(),
             details: Default::default(),
-        }]
+        }]).collect()
     }
     pub fn controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
         let (ids, labels, values, numeric) = match self.constraint {
@@ -251,7 +283,7 @@ pub(super) fn constrained_corners(
 #[derive(Clone, Default)]
 pub(super) struct SelectionTools {
     pub options: SelectionOptions,
-    hover: Option<Point>,
+    pub(super) hover: Option<Point>,
     pub(super) contact: bool,
     pub gesture_mode: Option<SelectionMode>,
     pub start_modifiers: Modifiers,
@@ -271,6 +303,13 @@ impl SelectionTools {
     }
 }
 
+
+pub(super) fn at_fixed_angle(from: Point, to: Point) -> Point {
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = ((to.y - from.y).atan2(to.x - from.x) / step).round() * step;
+    let length = (to.x - from.x).hypot(to.y - from.y);
+    Point { x: from.x + angle.cos() * length, y: from.y + angle.sin() * length }
+}
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn refresh_selection_modifiers(&mut self, previous: Modifiers) -> UiChange {
@@ -319,6 +358,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let points = &self.layer_interaction.path;
         if kind == SelectionTool::Polygon {
+            if let Some(path) = self.snapped_polygon_outline() { return path; }
             let mut path = points.clone();
             if let Some(hover) = self.selection_tools.hover {
                 path.push(hover);
@@ -358,12 +398,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err("Choose at least three corners first".into());
         }
         let points = std::mem::take(&mut self.layer_interaction.path);
-        self.commit_selection_points(points)?;
+        if !self.region_tools.lines.end(&points, self.snapped_line_end(), self.lasso_snap_distance()) {
+            self.commit_selection_points(points)?;
+        }
         self.selection_tools.cancel();
         self.refresh_tools();
         Ok(())
     }
-    fn commit_selection_points(&mut self, points: Vec<Point>) -> Result<(), String> {
+    pub(super) fn commit_selection_points(&mut self, points: Vec<Point>) -> Result<(), String> {
         // Reject empty/collinear gestures while allowing self-crossing outlines.
         let Some(a) = points.first() else {
             return Ok(());
@@ -443,27 +485,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         // Closing at the first vertex takes precedence over angle snapping.
         let closing = kind == SelectionTool::Polygon
             && self.layer_interaction.path.len() >= 3
-            && self.layer_interaction.path.first().is_some_and(|first| {
-                (p.x - first.x).hypot(p.y - first.y) * self.state.camera.zoom <= 6.
-            });
-        let p = if kind == SelectionTool::Polygon
-            && !closing
-            && (self.selection_tools.options.constrain_angles
-                || self.selection_geometry_modifiers().shift)
-            && let Some(last) = self.layer_interaction.path.last()
-        {
-            let dx = p.x - last.x;
-            let dy = p.y - last.y;
-            let step = std::f32::consts::FRAC_PI_4;
-            let angle = (dy.atan2(dx) / step).round() * step;
-            let length = dx.hypot(dy);
-            Point {
-                x: last.x + angle.cos() * length,
-                y: last.y + angle.sin() * length,
-            }
-        } else {
-            p
-        };
+            && self.near_polygon_point(0, p);
+        let aimed = (kind == SelectionTool::Polygon && !closing && self.constrains_angles()).then_some(p);
+        let p = self.layer_interaction.path.last().filter(|_| aimed.is_some()).map_or(p, |&last| at_fixed_angle(last, p));
         match event.phase {
             PenPhase::Cancel => {
                 self.cancel_layer_gesture()?;
@@ -480,7 +504,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             PenPhase::Move | PenPhase::Hover => {
                 if kind == SelectionTool::Polygon && !self.layer_interaction.path.is_empty() {
-                    self.selection_tools.hover = Some(p);
+                    self.selection_tools.hover = Some(if closing && self.region_tools.lines.open().is_some() { self.layer_interaction.path[0] } else { p });
+                    self.region_tools.lines.stir();
                 } else if self.selection_tools.contact && self.layer_interaction.path.len() == 2 {
                     self.layer_interaction.path[1] = p;
                     self.update_shape_drag(p, self.selection_geometry_modifiers().shift, false);
@@ -490,13 +515,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Up if self.selection_tools.contact => {
                 self.selection_tools.contact = false;
                 if kind == SelectionTool::Polygon {
-                    let points = &mut self.layer_interaction.path;
-                    let near =
-                        |a: Point| (p.x - a.x).hypot(p.y - a.y) * self.state.camera.zoom <= 6.;
-                    if points.len() >= 3 && near(points[0]) {
+                    let placed = self.layer_interaction.path.len();
+                    if placed >= 3 && self.near_polygon_point(0, p) {
                         self.finish_polygon_selection()?;
-                    } else if points.last().is_none_or(|last| !near(*last)) {
-                        points.push(p);
+                    } else if placed == 0 || !self.near_polygon_point(placed - 1, p) {
+                        let distance = self.lasso_snap_distance();
+                        self.region_tools.lines.add_point(&self.layer_interaction.path, p, distance, aimed);
+                        self.layer_interaction.path.push(p);
                         self.selection_tools.hover = Some(p);
                     }
                 } else if self.layer_interaction.path.len() == 2 {
@@ -519,8 +544,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.selection_tools.contact && !self.layer_interaction.path.is_empty()
             && let Err(cause) = self.layer_pen(event) { self.notify(cause); }
     }
+    pub(super) fn constrains_angles(&self) -> bool {
+        self.selection_tools.options.constrain_angles || self.selection_geometry_modifiers().shift
+    }
+    fn near_polygon_point(&self, index: usize, p: Point) -> bool {
+        [self.layer_interaction.path.get(index).copied(), self.region_tools.lines.tapped(index)].into_iter().flatten()
+            .any(|point| (p.x - point.x).hypot(p.y - point.y) * self.state.camera.zoom <= 6.)
+    }
     pub(super) fn remove_polygon_point(&mut self) {
+        self.region_tools.lines.remove_point();
         self.layer_interaction.path.pop();
+        if self.cursor.event.is_none() { self.selection_tools.hover = None; }
         if self.layer_interaction.path.is_empty() {
             self.selection_tools.cancel();
         }
@@ -528,22 +562,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_tools();
     }
     pub(super) fn selection_key(&mut self, key: &str) -> Result<bool, String> {
-        if self.layer_interaction.tool
-            != (LayerCanvasTool::Selection {
-                kind: SelectionTool::Polygon,
-            })
-            || self.layer_interaction.path.is_empty()
-        {
-            return Ok(false);
-        }
-        match key {
-            "enter" => {
-                if self.layer_interaction.path.len() >= 3 {
-                    self.finish_polygon_selection()?;
-                }
-            }
-            "backspace" | "delete" => self.remove_polygon_point(),
+        let command = match key {
+            "enter" => CommandId::CompleteSelection,
+            "backspace" | "delete" => CommandId::RemoveSelectionPoint,
             _ => return Ok(false),
+        };
+        let corners = self.open_polygon_corners();
+        if corners == 0 { return Ok(false); }
+        match command {
+            CommandId::CompleteSelection if corners < 3 => (),
+            command if self.has_deferred_edits() => { let _ = self.dispatch(UiAction::Invoke { command })?; }
+            CommandId::CompleteSelection => self.finish_polygon_selection()?,
+            _ => self.remove_polygon_point(),
         }
         self.refresh_tools();
         Ok(true)

@@ -88,6 +88,7 @@ tool-control-selection-height = Altura
 tool-control-selection-ratio-height = Altura da proporção
 tool-control-selection-ratio-width = Largura da proporção
 tool-control-selection-tools-feather-radius = Raio de difusão
+tool-control-selection-snap-distance = Distância de encaixe
 tool-control-selection-width = Largura
 tool-control-tolerance = Tolerância
 tool-control-tonal-lower = De

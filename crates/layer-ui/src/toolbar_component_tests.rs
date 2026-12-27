@@ -1074,7 +1074,7 @@ fn toolbar_field_icons_cover_published_settings_and_exist_in_the_bank() {
             ..Default::default()
         };
         fields.extend(options.controls(&localizer));
-        fields.extend(options.edge_controls(&localizer));
+        fields.extend(options.edge_controls(&localizer, true));
     }
     for id in fields.iter().map(|f| f.id).chain([
         "transform_x",

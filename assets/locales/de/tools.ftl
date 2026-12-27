@@ -88,6 +88,7 @@ tool-control-selection-height = Höhe
 tool-control-selection-ratio-height = Verhältnishöhe
 tool-control-selection-ratio-width = Verhältnisbreite
 tool-control-selection-tools-feather-radius = Radius der weichen Kante
+tool-control-selection-snap-distance = Ausrichtungsabstand
 tool-control-selection-width = Breite
 tool-control-tolerance = Toleranz
 tool-control-tonal-lower = Von

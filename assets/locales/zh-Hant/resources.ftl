@@ -636,6 +636,7 @@ resources-coverage-from-layer-mask = 從圖層遮罩
 resources-reference-empty-unmarked = 此圖層為空，且其下方沒有標記為參考的圖層
 resources-reference-tool-unmarked = 此工具從參考圖層取樣，但沒有標記為參考的圖層
 resources-reference-tool-mark-first = 此工具從參考圖層取樣。請先在圖層面板中將一個圖層標記為參考。
+resources-reference-tool-all-hidden = 此工具從參考圖層取樣，但參考圖層全部隱藏。請在圖層面板中顯示其中一個。
 resources-reference-use-layer = 將 { $name } 用作參考
 
 resources-analysis-updating = 正在更新…

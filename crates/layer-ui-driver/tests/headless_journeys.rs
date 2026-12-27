@@ -1693,6 +1693,98 @@ fn copy_publishes_to_the_platform_clipboard_and_paste_reads_own_and_external_ima
 }
 
 #[test]
+fn both_lassos_with_snap_select_a_painted_disc_by_its_edge() {
+    use ctk_headless::MouseButton;
+    const LONG: Duration = Duration::from_secs(30);
+    const RADIUS: f32 = 160.;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000])).unwrap();
+    headless.wait_ready(LONG).unwrap();
+    let [x, y] = rect_center(headless.wait_idle(LONG).unwrap().work_area_logical.map(|v| v as f32));
+    let on_disc = |degrees: f32, away: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        [x + (RADIUS + away) * cos, y + (RADIUS + away) * sin]
+    };
+    let enabled = |command: CommandId| snapshot(&headless).commands.iter().any(|state| state.id == command && state.enabled);
+    let selected = |expected: bool| {
+        assert!(headless.wait_until(LONG, || { headless.advance_frame(); enabled(CommandId::Deselect) == expected }), "selected: {expected}");
+        headless.wait_idle(LONG).unwrap();
+    };
+    let invoke = |command: CommandId| {
+        assert!(enabled(command), "{command:?}");
+        headless.app().dispatch(UiAction::Invoke { command }).unwrap();
+        headless.wait_idle(LONG).unwrap();
+    };
+    let ring = |away: f32| -> Vec<u8> {
+        headless.inject(HeadlessEvent::PointerLeave);
+        headless.wait_idle(LONG).unwrap();
+        let ([width, _], pixels) = headless.readback_canvas_bgra8().unwrap();
+        (0..72).map(|step| {
+            let [x, y] = on_disc(step as f32 * 5., away).map(|v| v.round() as usize);
+            pixels[(y * width as usize + x) * 4 + 1]
+        }).collect()
+    };
+
+    invoke(CommandId::EllipseSelect);
+    headless.pointer_press(MouseButton::Primary, [x - RADIUS, y - RADIUS]);
+    headless.advance_ms(16);
+    headless.pointer_move([x + RADIUS, y + RADIUS]);
+    headless.advance_ms(16);
+    headless.pointer_release(MouseButton::Primary, [x + RADIUS, y + RADIUS]);
+    selected(true);
+    invoke(CommandId::FillSelection);
+    invoke(CommandId::Deselect);
+    let (dark, light) = (ring(-5.), ring(5.));
+    let paper = *light.iter().min().unwrap() / 2;
+    let is_paper = |ring: Vec<u8>| ring.iter().all(|&level| level > paper);
+    assert!(paper > *dark.iter().max().unwrap(), "{dark:?} {light:?}");
+
+    for tool in [CommandId::PolygonSelect, CommandId::Lasso] {
+        invoke(tool);
+        invoke(CommandId::SelectionSnap);
+        if tool == CommandId::PolygonSelect {
+            for step in 0..10 {
+                headless.pointer_move(on_disc(step as f32 * 36. - 18., 30.));
+                headless.advance_ms(16);
+                headless.pointer_click(on_disc(step as f32 * 36., 7.));
+                headless.advance_ms(16);
+                if step == 4 {
+                    headless.wait_idle(LONG).unwrap();
+                    let (_, before) = headless.readback_canvas_bgra8().unwrap();
+                    headless.pointer_move(on_disc(189., 7.));
+                    headless.wait_idle(LONG).unwrap();
+                    let ([width, _], after) = headless.readback_canvas_bgra8().unwrap();
+                    let drawn = |away: std::ops::Range<i32>| (150..180).flat_map(|degrees| away.clone().map(move |away| (degrees, away))).filter(|&(degrees, away)| {
+                        let [x, y] = on_disc(degrees as f32, away as f32).map(|v| v.round() as usize);
+                        let at = (y * width as usize + x) * 4 + 1;
+                        before[at].abs_diff(after[at]) > 60
+                    }).count();
+                    assert!(drawn(-2..3) > 15, "the line to the pointer follows the edge");
+                    assert_eq!(drawn(-14..-4), 0, "it does not cut across the disc");
+                }
+            }
+            headless.press_enter();
+        } else {
+            let hand: Vec<_> = (0..=175).map(|step| (on_disc(step as f32 * 2., 7. * (step as f32 / 8.).sin()), 0.6)).collect();
+            headless.pen_stroke(&hand, 8);
+        }
+        selected(true);
+        invoke(CommandId::ClearSelected);
+        invoke(CommandId::Deselect);
+        assert!(is_paper(ring(-5.)), "{tool:?} takes in the whole disc");
+        invoke(CommandId::Undo);
+        invoke(CommandId::Undo);
+        invoke(CommandId::FillSelection);
+        invoke(CommandId::Deselect);
+        assert!(is_paper(ring(5.)), "{tool:?} takes in nothing beside the disc");
+        invoke(CommandId::Undo);
+        invoke(CommandId::Undo);
+        invoke(CommandId::Deselect);
+    }
+    assert_eq!(headless.wait_idle(LONG).unwrap().host_error, None);
+    headless.close();
+}
+
+#[test]
 fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
     use ctk_runtime::services::{DataKinds, DataPayload, DropInput, DropPhase};
     use layer_ui_owner::FileHandle;

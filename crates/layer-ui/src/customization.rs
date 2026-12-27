@@ -2147,7 +2147,11 @@ impl ToolPicker {
                 }
                 choice.selected = self.selected.contains(&choice.control);
                 let english = canonical_tool_choice(choice.control);
-                let text = crate::search::normalize(&format!("{} {} {} {}", choice.label, choice.description, english.label, english.description));
+                let aliases = if choice.control == (ToolbarControl::Command { command: CommandId::SelectionSnap }) {
+                    [MessageId::COMMANDS_ALIAS_QUICK_SELECTION, MessageId::COMMANDS_ALIAS_MAGNETIC_LASSO]
+                        .map(|id| format!("{} {}", localization.text(id), Localizer::shared(UiLanguage::English).text(id))).join(" ")
+                } else { String::new() };
+                let text = crate::search::normalize(&format!("{} {} {} {} {aliases}", choice.label, choice.description, english.label, english.description));
                 words
                     .split_whitespace()
                     .all(|w| text.contains(w))
@@ -3059,6 +3063,19 @@ mod tests {
             assert_eq!(view.query, "ＷＡＴＥＲＣＯＬＯＲ");
             assert_eq!(view.selected_count, 0);
             assert_eq!(layout, original);
+        }
+    }
+
+    #[test]
+    fn the_picker_finds_snap_to_edges_by_the_names_other_apps_use() {
+        let mut layout = DockLayout::default();
+        let mut state = CustomizationState::default();
+        state.edit(&mut layout, CustomizationAction::NewToolbar { group: None }, Platform::Gtk, VIEWPORT).unwrap();
+        let id = state.picker.as_ref().unwrap().id;
+        for (language, query) in [(UiLanguage::English, "magnetic lasso"), (UiLanguage::English, "object selection"), (UiLanguage::German, "magnetisches lasso"), (UiLanguage::German, "magnetic lasso")] {
+            state.edit(&mut layout, CustomizationAction::PickerSearch { id, query: query.into() }, Platform::Gtk, VIEWPORT).unwrap();
+            let view = state.picker.as_ref().unwrap().view_localized(&layout, Platform::Gtk, &Localizer::shared(language));
+            assert!(view.choices.iter().any(|choice| choice.control == ToolbarControl::Command { command: CommandId::SelectionSnap }), "{query}");
         }
     }
 

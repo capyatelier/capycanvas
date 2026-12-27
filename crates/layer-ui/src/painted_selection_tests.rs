@@ -808,6 +808,30 @@ mod painted_selection_checks {
     }
 
     #[test]
+    fn a_pinch_keeps_the_snap_stroke_before_it() {
+        for landed in [true, false] {
+            let mut s = snapping_session();
+            edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(1));
+            lift_snap_stroke(&mut s, 100., 2);
+            snap_footprint_reply(&mut s, 96, 96);
+            s.frame(3, 3).unwrap();
+            let land = |s: &mut UiSession<Recorder>| {
+                snap_reply(s, 255);
+                for tick in 4..8 { s.frame(tick, tick).unwrap(); }
+            };
+            finger_sample(&mut s, 1, ContactPhase::Down, [400., 300.], 100);
+            if landed { land(&mut s); }
+            finger_sample(&mut s, 2, ContactPhase::Down, [550., 300.], 130);
+            for step in 1..5 { finger_sample(&mut s, 2, ContactPhase::Move, [550. + 20. * step as f32, 300.], 130 + step * 10); }
+            for (id, x) in [(1, 400.), (2, 630.)] { finger_sample(&mut s, id, ContactPhase::Up, [x, 300.], 190 + id); }
+            finger_frames(&mut s, 200);
+            if !landed { land(&mut s); }
+            assert!(s.engine.document().working.selection.is_some(), "landed {landed}");
+            assert_eq!(s.engine.undo_len(), 1, "landed {landed}");
+        }
+    }
+
+    #[test]
     fn commands_after_a_lifted_snap_stroke_wait_for_it_or_leave_it_alone() {
         for solving in [false, true] {
             for command in [CommandId::SelectionSubtract, CommandId::SelectionSnap, CommandId::Undo, CommandId::Brush, CommandId::Deselect] {

@@ -869,6 +869,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "transform_x" => "position-x",
         "transform_y" => "position-y",
         "selection_feather" | "tonal_softness" => "feather",
+        "selection_snap_distance" => "ruler-snap",
         "tonal_lower" | "tonal_upper" => "tonal-select",
         "edge_offset" => "expand",
         "strength" | "watercolor_strength" | "second_strength" => "strength",

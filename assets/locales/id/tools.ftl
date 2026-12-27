@@ -158,6 +158,7 @@ tool-control-selection-ratio-height = Tinggi rasio
 tool-control-selection-ratio-width = Lebar rasio
 
 tool-control-selection-tools-feather-radius = Radius perhalusan tepi
+tool-control-selection-snap-distance = Jarak pelekatan
 
 tool-control-selection-width = Lebar
 

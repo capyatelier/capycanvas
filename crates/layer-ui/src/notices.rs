@@ -905,6 +905,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn notify_missing_reference(&mut self) {
         let doc = self.engine.document();
         let scene = doc.scene();
+        if !scene.references().is_empty() { return self.raise_message_notice(MessageId::RESOURCES_REFERENCE_TOOL_ALL_HIDDEN); }
         let candidate = doc.working.occurrence.and_then(|target| scene.position(target)).and_then(|index|
             scene.order()[..index].iter().rev().chain(&scene.order()[index + 1..]).find_map(|id| {
                 let layer = scene.occurrence(*id)?;

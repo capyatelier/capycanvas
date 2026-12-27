@@ -88,6 +88,7 @@ tool-control-selection-height = Altura
 tool-control-selection-ratio-height = Altura de la proporción
 tool-control-selection-ratio-width = Anchura de la proporción
 tool-control-selection-tools-feather-radius = Radio de suavizado de bordes
+tool-control-selection-snap-distance = Distancia de ajuste
 tool-control-selection-width = Anchura
 tool-control-tolerance = Tolerancia
 tool-control-tonal-lower = Desde

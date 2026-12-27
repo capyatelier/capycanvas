@@ -88,6 +88,7 @@ tool-control-selection-height = Yükseklik
 tool-control-selection-ratio-height = Oran yüksekliği
 tool-control-selection-ratio-width = Oran genişliği
 tool-control-selection-tools-feather-radius = Kenar yumuşatma yarıçapı
+tool-control-selection-snap-distance = Hizalama mesafesi
 tool-control-selection-width = Genişlik
 tool-control-tolerance = Tolerans
 tool-control-tonal-lower = Başlangıç

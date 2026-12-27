@@ -948,6 +948,7 @@ resources-coverage-from-layer-mask = Dari Mask Lapisan
 resources-reference-empty-unmarked = Lapisan ini kosong dan tidak ada lapisan di bawahnya yang ditandai sebagai acuan
 resources-reference-tool-unmarked = Alat ini mengambil sampel dari lapisan acuan dan belum ada yang ditandai
 resources-reference-tool-mark-first = Alat ini mengambil sampel dari lapisan acuan. Tandai satu lapisan di panel Lapisan terlebih dahulu.
+resources-reference-tool-all-hidden = Alat ini mengambil sampel dari lapisan acuan dan semuanya tersembunyi. Tampilkan satu di panel Lapisan.
 resources-reference-use-layer = Gunakan { $name } sebagai acuan
 
 resources-analysis-updating = Memperbarui…

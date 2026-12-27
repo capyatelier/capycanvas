@@ -9,17 +9,11 @@ pub(super) struct AreasJob {
     cores:Vec<[u32;4]>,
     capture:Option<raster::NativeCapture>,
     data:RasterData,
-    submission:Option<crate::submission::Submission>,
-    wait:UnitWait,
+    steps:Steps,
 }
-enum Phase {Cache,Label(usize),Join,Replay {at:usize,next:usize},Pages {at:usize,next:u32},Finish}
-impl AreasJob {
-    pub fn new(request:RegionRequest)->Self {
-        Self {request,areas:None,phase:Phase::Cache,cores:Vec::new(),capture:None,data:RasterData::default(),submission:None,wait:UnitWait::default()}
-    }
-    pub fn storage_bytes(&self)->u64 {
-        self.data.tiles.values().map(|tile|tile.descriptor().byte_len([PAGE_SIZE;2]).unwrap_or(0) as u64).sum()
-    }
+#[derive(Default)]
+pub(super) struct Steps {submission:Option<crate::submission::Submission>,wait:UnitWait}
+impl Steps {
     pub fn demand(&self,r:&WgpuRasterizer)->Option<Outstanding> {
         match self.submission.clone().and_then(|piece|UnitWait::input(Producer::Gpu(piece)).demand(r)) {
             Some(Outstanding::Blocked(input))=>Some(Outstanding::Blocked(input)),
@@ -30,14 +24,15 @@ impl AreasJob {
         let in_flight=|piece:&crate::submission::Submission|piece.submitted() && piece.pending();
         self.submission.as_ref().is_some_and(in_flight) || matches!(&self.wait,UnitWait::Input(Producer::Gpu(piece),_) if in_flight(piece))
     }
-    pub fn advance(&mut self,r:&mut WgpuRasterizer,regions:&mut RegionRequests)->Result<Option<RegionOutput>,GpuRasterError> {
+    pub fn advance(&mut self,r:&mut WgpuRasterizer,regions:&mut RegionRequests,label:&'static str,
+        encode:impl FnOnce(&mut WgpuRasterizer,&mut RegionRequests,&mut crate::submission::CommandEncoder,Allowance)->Result<Option<RegionOutput>,GpuRasterError>)->Result<Option<RegionOutput>,GpuRasterError> {
         if self.submission.as_ref().is_some_and(|owner|owner.discarded()) {return Err(GpuRasterError::Invariant("prepared advance state is inconsistent"));}
         if let Some(error)=self.wait.ended() {return Err(error);}
         if self.submission.as_ref().is_some_and(crate::submission::Submission::pending) {return Ok(None);}
         let Some(allowance)=self.wait.eligible(r) else {return Ok(None);};
-        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&wgpu::CommandEncoderDescriptor {label:Some("flat areas")});
+        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&wgpu::CommandEncoderDescriptor {label:Some(label)});
         regions.awaiting=None;
-        let result=self.encode(r,regions,&mut encoder,allowance);
+        let result=encode(r,regions,&mut encoder,allowance);
         r.uploads.finish(&encoder);
         r.metrics.command_passes+=encoder.pass_count();
         let worked=encoder.has_work();
@@ -59,6 +54,23 @@ impl AreasJob {
             (_,Some(needs))=>UnitWait::Input(Producer::Compile(Arc::new(needs)),allowance),
             _=>awaiting.map_or(UnitWait::Ready(allowance),|producer|UnitWait::Input(producer,allowance)),
         }
+    }
+}
+enum Phase {Cache,Label(usize),Join,Replay {at:usize,next:usize},Pages {at:usize,next:u32},Finish}
+impl AreasJob {
+    pub fn new(request:RegionRequest)->Self {
+        Self {request,areas:None,phase:Phase::Cache,cores:Vec::new(),capture:None,data:RasterData::default(),steps:Steps::default()}
+    }
+    pub fn storage_bytes(&self)->u64 {
+        self.data.tiles.values().map(|tile|tile.descriptor().byte_len([PAGE_SIZE;2]).unwrap_or(0) as u64).sum()
+    }
+    pub fn demand(&self,r:&WgpuRasterizer)->Option<Outstanding> {self.steps.demand(r)}
+    pub fn awaits_result(&self)->bool {self.steps.awaits_result()}
+    pub fn advance(&mut self,r:&mut WgpuRasterizer,regions:&mut RegionRequests)->Result<Option<RegionOutput>,GpuRasterError> {
+        let mut steps=std::mem::take(&mut self.steps);
+        let result=steps.advance(r,regions,"flat areas",|r,regions,encoder,allowance|self.encode(r,regions,encoder,allowance));
+        self.steps=steps;
+        result
     }
     fn encode(&mut self,r:&mut WgpuRasterizer,regions:&mut RegionRequests,encoder:&mut crate::submission::CommandEncoder,allowance:Allowance)->Result<Option<RegionOutput>,GpuRasterError> {
         r.compilation.check()?;

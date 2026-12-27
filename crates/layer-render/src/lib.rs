@@ -2273,13 +2273,28 @@ pub struct SnapSelectionRequest {
     pub previous: Option<std::sync::Arc<layer_core::Selection>>,
     pub antialias: bool,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeStrip {
+    pub rows: std::sync::Arc<[[f32; 4]]>,
+    pub spacing: f32,
+    pub side: u32,
+}
+impl EdgeStrip {
+    pub fn columns(&self) -> u32 { 2 * self.side + 1 }
+}
+#[derive(Clone, Debug)]
+pub struct EdgeStripRequest {
+    pub request_id: u64,
+    pub source: RegionSource,
+    pub strip: EdgeStrip,
+}
 #[derive(Clone,Debug)]
-pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>)}
+pub enum RegionTask {Mask(RegionRequest),Fill {request:RegionRequest,target:SourceTarget,position:layer_core::Point},FlatAreas(RegionRequest),Snap(Box<SnapSelectionRequest>),EdgeStrip(EdgeStripRequest)}
 impl From<RegionRequest> for RegionTask {fn from(request:RegionRequest)->Self {Self::Mask(request)}}
 #[derive(Clone,Debug)]
-pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision}}
+pub enum RegionOutput {Mask(RegionResult),FlatAreas {request_id:u64,raster:layer_core::raster::RasterRevision},EdgeStrip {request_id:u64,colors:Vec<[f32;4]>}}
 impl RegionOutput {
-    pub fn request_id(&self)->u64 {match self {Self::Mask(result)=>result.request_id,Self::FlatAreas {request_id,..}=>*request_id}}
+    pub fn request_id(&self)->u64 {match self {Self::Mask(result)=>result.request_id,Self::FlatAreas {request_id,..}|Self::EdgeStrip {request_id,..}=>*request_id}}
 }
 
 #[derive(Clone, Debug, PartialEq)]

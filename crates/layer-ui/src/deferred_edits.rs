@@ -127,13 +127,15 @@ pub(super) fn configures_brush(action: &UiAction) -> bool {
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }
             | UiAction::ResetToolSetting { .. }
-            | UiAction::Invoke { command: CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionSnap | CommandId::SelectionBrushPressure }
+            | UiAction::Invoke { command: CommandId::SelectionNew | CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionIntersect
+                | CommandId::SelectionSnap | CommandId::SelectionBrushPressure }
     )
 }
 
 fn configures_selection(action: &UiAction) -> bool {
     configures_brush(action) || held_actions::selects_tool(action)
-        || matches!(mode_command(action), Some(CommandId::SelectionVisible | CommandId::SelectionEditing | CommandId::SelectionReference))
+        || matches!(mode_command(action), Some(CommandId::SelectionVisible | CommandId::SelectionEditing | CommandId::SelectionReference
+            | CommandId::SelectionAntialias | CommandId::SelectionConstrainAngles))
 }
 
 fn edits_layers(action: &UiAction) -> bool {
@@ -198,7 +200,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             SelectionAction::BeginRefine { .. } | SelectionAction::LoadLayer { .. } | SelectionAction::LoadThumbnail { .. } => Some(Reads),
             SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. } | SelectionAction::NewLayer { .. }
                 | SelectionAction::LoadCoverage { .. } | SelectionAction::ReplaceLayer { .. } | SelectionAction::InvertLayer { .. }
-                | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } | SelectionAction::QuickSelection => None,
+                | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } | SelectionAction::QuickSelection | SelectionAction::MagneticLasso => None,
         },
         UiAction::CanvasSize { action, .. } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
         UiAction::ImageSize { action, .. } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
@@ -241,6 +243,16 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
     let scene = document.scene();
     Some(document.layer_subtrees(&layers).into_iter().filter_map(|layer| scene.source_target(layer)).filter(|target| matches!(target, SourceTarget::Paint(_))).collect())
 }
+
+fn picks_polygon(action: &UiAction) -> Option<bool> {
+    let action = action.unscoped();
+    if let UiAction::ChooseToolVariant { variant, .. } = action { return Some(variant.command() == CommandId::PolygonSelect); }
+    let polygon = matches!(action, UiAction::Invoke { command: CommandId::PolygonSelect } | UiAction::Selection { action: SelectionAction::MagneticLasso }
+        | UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Polygon } } });
+    (polygon || held_actions::selects_tool(action) || matches!(action, UiAction::Selection { action: SelectionAction::QuickSelection })).then_some(polygon)
+}
+
+struct WaitingOutline { start: Option<usize>, live: bool, corners: usize }
 
 fn mode_command(action: &UiAction) -> Option<CommandId> {
     match action.unscoped() {
@@ -880,16 +892,59 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn withdraw_waiting_contact(&mut self) -> bool {
-        let Some(start) = self.deferred_edits.iter().rposition(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event))) else { return false; };
-        let mut contact = self.deferred_edits.split_off(start);
-        if let Some(DeferredEdit { input: EditInput::Pen { event, .. }, .. }) = contact.front() {
-            let event = *event;
-            if !drop_contact(&mut contact, &event) { self.discarded_contacts.push(event.device_id); }
+        let WaitingOutline { start: Some(start), live, .. } = self.waiting_outline() else { return false; };
+        let mut outline = self.deferred_edits.split_off(start);
+        outline.retain(|edit| !matches!(self.deferred_command(edit), Some(CommandId::CompleteSelection | CommandId::RemoveSelectionPoint)));
+        while let Some(event) = outline.iter().find_map(|edit| match &edit.input {
+            EditInput::Pen { event, .. } if starts_contact(event) => Some(*event),
+            _ => None,
+        }) {
+            if !drop_contact(&mut outline, &event) { self.discarded_contacts.push(event.device_id); }
         }
-        self.deferred_edits.append(&mut contact);
+        self.deferred_edits.append(&mut outline);
         self.spend_undo_from(start, 0);
         self.sync_stamp_display();
-        true
+        !live
+    }
+    fn waiting_outline(&self) -> WaitingOutline {
+        let mut polygon = self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Polygon);
+        let mut corners = if polygon { self.layer_interaction.path.clone() } else { Vec::new() };
+        let mut live = !corners.is_empty();
+        let mut start = None;
+        for (index, edit) in self.deferred_edits.iter().enumerate() {
+            match &edit.input {
+                EditInput::Action(action) => match self.deferred_command(edit) {
+                    Some(CommandId::CompleteSelection) if corners.len() >= 3 => {
+                        start = start.or(Some(index));
+                        corners.clear();
+                    }
+                    Some(CommandId::RemoveSelectionPoint) if !corners.is_empty() => {
+                        start = start.or(Some(index));
+                        corners.pop();
+                    }
+                    _ => if let Some(tool) = self.deferred_action_preview(action).and_then(picks_polygon) {
+                        polygon = tool;
+                        corners.clear();
+                    },
+                },
+                EditInput::Pen { event, .. } if starts_contact(event) && corners.is_empty() => (start, live) = (Some(index), false),
+                EditInput::Pen { event, .. } if starts_contact(event) => start = start.or(Some(index)),
+                EditInput::Pen { event, camera, .. } if polygon && real(event) && event.phase == PenPhase::Up => {
+                    let [x, y] = camera.surface_to_document64([event.surface_position.x.into(), event.surface_position.y.into()]).map(|v| v as f32);
+                    let near = |corner: &layer_core::Point| (x - corner.x).hypot(y - corner.y) * camera.zoom <= 6.;
+                    if corners.len() >= 3 && near(&corners[0]) { corners.clear(); }
+                    else if !corners.last().is_some_and(near) { corners.push(layer_core::Point { x, y }); }
+                }
+                _ => (),
+            }
+        }
+        WaitingOutline { start, live, corners: corners.len() }
+    }
+    pub(super) fn open_polygon_corners(&self) -> usize { self.waiting_outline().corners }
+    pub(super) fn has_deferred_edits(&self) -> bool { !self.deferred_edits.is_empty() }
+    fn deferred_command(&self, edit: &DeferredEdit) -> Option<CommandId> {
+        let EditInput::Action(action) = &edit.input else { return None; };
+        self.deferred_action_preview(action).and_then(mode_command)
     }
     fn deferred_edit_retired(&self, edit: &DeferredEdit) -> bool {
         self.state.document_file.close_ready || self.rendering_suspended

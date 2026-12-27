@@ -520,6 +520,7 @@ resources-coverage-from-layer-mask = A partir da máscara da camada
 resources-reference-empty-unmarked = Esta camada está vazia e nenhuma camada abaixo dela está marcada como referência
 resources-reference-tool-unmarked = Esta ferramenta coleta amostras de camadas de referência e nenhuma está marcada
 resources-reference-tool-mark-first = Esta ferramenta coleta amostras de camadas de referência. Primeiro marque uma no painel Camadas.
+resources-reference-tool-all-hidden = Esta ferramenta coleta amostras de camadas de referência e todas estão ocultas. Mostre uma no painel Camadas.
 resources-reference-use-layer = Usar { $name } como referência
 
 resources-analysis-updating = Atualizando…

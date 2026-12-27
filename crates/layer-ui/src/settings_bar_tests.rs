@@ -1922,10 +1922,10 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
     };
 
     for (cmd, expected_vis, expected_hid) in [
-        (CommandId::Lasso, vec!["selection-mode"], vec!["selection_feather", "selection_antialias"]),
+        (CommandId::Lasso, vec!["selection-mode", "selection_snap"], vec!["selection_snap_distance", "selection_feather", "selection_antialias"]),
         (CommandId::RectangleSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_fixed_ratio", "selection_fixed_size", "selection_from_center"]),
         (CommandId::EllipseSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_fixed_ratio", "selection_fixed_size", "selection_from_center"]),
-        (CommandId::PolygonSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_constrain_angles"]),
+        (CommandId::PolygonSelect, vec!["selection-mode", "selection_snap"], vec!["selection_snap_distance", "selection_feather", "selection_antialias", "selection_constrain_angles"]),
         (CommandId::AutoSelect, vec!["selection-mode", "tolerance", "close-gaps"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
         (CommandId::ColorSelect, vec!["selection-mode", "tolerance"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
         (CommandId::TonalSelect, vec!["selection-mode", "tonal-tones", "tonal_softness"], vec!["selection_feather"]),

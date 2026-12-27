@@ -520,6 +520,7 @@ resources-coverage-from-layer-mask = จากมาสก์เลเยอร�
 resources-reference-empty-unmarked = เลเยอร์นี้ว่างและไม่มีเลเยอร์ด้านล่างที่ทำเครื่องหมายเป็นอ้างอิง
 resources-reference-tool-unmarked = เครื่องมือนี้เก็บตัวอย่างจากเลเยอร์อ้างอิง แต่ยังไม่มีเลเยอร์ที่ทำเครื่องหมายไว้
 resources-reference-tool-mark-first = เครื่องมือนี้เก็บตัวอย่างจากเลเยอร์อ้างอิง ทำเครื่องหมายเลเยอร์หนึ่งในแผงเลเยอร์ก่อน
+resources-reference-tool-all-hidden = เครื่องมือนี้เก็บตัวอย่างจากเลเยอร์อ้างอิง แต่เลเยอร์เหล่านั้นถูกซ่อนทั้งหมด แสดงเลเยอร์หนึ่งในแผงเลเยอร์
 resources-reference-use-layer = ใช้ { $name } เป็นอ้างอิง
 
 resources-analysis-updating = กำลังอัปเดต…

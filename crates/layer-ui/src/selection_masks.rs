@@ -93,6 +93,7 @@ pub enum SelectionAction {
         id: u64,
     },
     QuickSelection,
+    MagneticLasso,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -853,12 +854,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             SelectionAction::FillLayer { id } => {
                 self.queue_mask_fill(SelectionTarget::Saved(occurrence_handle(id)?), Selection::full())?
             }
-            SelectionAction::QuickSelection => {
-                refused(self.snap_refusal().map(|reason| self.localization().text(reason)))?;
-                self.selection_tools.options.brush.snap = true;
-                self.layer_action(LayerAction::Tool {
-                    tool: LayerCanvasTool::Selection { kind: SelectionTool::Brush },
-                })?;
+            SelectionAction::QuickSelection | SelectionAction::MagneticLasso => {
+                let kind = if matches!(action, SelectionAction::QuickSelection) { SelectionTool::Brush } else { SelectionTool::Polygon };
+                refused(self.snap_refusal_with(Some(kind)).map(|reason| self.localization().text(reason)))?;
+                *self.selection_tools.options.snap_mut(Some(kind)) = true;
+                self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Selection { kind } })?;
                 self.refresh_tools();
             }
         }

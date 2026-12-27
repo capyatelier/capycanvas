@@ -520,6 +520,7 @@ resources-coverage-from-layer-mask = Из маски слоя
 resources-reference-empty-unmarked = Этот слой пуст, и ни один слой под ним не отмечен как опорный
 resources-reference-tool-unmarked = Этот инструмент берёт образцы из опорных слоёв, но ни один слой не отмечен
 resources-reference-tool-mark-first = Этот инструмент берёт образцы из опорных слоёв. Сначала отметьте один из них в панели «Слои».
+resources-reference-tool-all-hidden = Этот инструмент берёт образцы из опорных слоёв, но все они скрыты. Покажите один из них в панели «Слои».
 resources-reference-use-layer = Использовать { $name } как опорный слой
 
 resources-analysis-updating = Обновление…

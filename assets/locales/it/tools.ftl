@@ -88,6 +88,7 @@ tool-control-selection-height = Altezza
 tool-control-selection-ratio-height = Proporzione altezza
 tool-control-selection-ratio-width = Proporzione larghezza
 tool-control-selection-tools-feather-radius = Raggio di sfumatura
+tool-control-selection-snap-distance = Distanza di aggancio
 tool-control-selection-width = Larghezza
 tool-control-tolerance = Tolleranza
 tool-control-tonal-lower = Da

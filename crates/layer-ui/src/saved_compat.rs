@@ -490,6 +490,7 @@ fn complete_editing(english:&Localizer)->EditingState {
         "display":{"outline":false,"overlay":false,"color":[0.2,0.3,0.8,0.4]},
         "constraint":"ratio","from_center":true,"mode":"add","antialias":false,
         "feather":2.,"constrain_angles":true,"ratio":[2.,3.],"size":[123.,234.],
+        "lasso":{"snap":true,"distance":24.},"polygon":{"snap":true,"distance":8.},
     });
     value["region_values"]=json!({"edge_offset":2.,"grain_depth":0.5,"tolerance":0.4,"unfilled_size":19.});
     value["fill_areas"]="any_colour".into();

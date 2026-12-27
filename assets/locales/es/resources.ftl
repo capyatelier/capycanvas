@@ -519,6 +519,7 @@ resources-coverage-from-layer-mask = Desde la máscara de la capa
 resources-reference-empty-unmarked = Esta capa está vacía y ninguna capa inferior está marcada como referencia
 resources-reference-tool-unmarked = Esta herramienta toma muestras de capas de referencia y ninguna está marcada
 resources-reference-tool-mark-first = Esta herramienta toma muestras de capas de referencia. Primero marca una en el panel Capas.
+resources-reference-tool-all-hidden = Esta herramienta toma muestras de capas de referencia y todas están ocultas. Muestra una en el panel Capas.
 resources-reference-use-layer = Usar { $name } como referencia
 
 resources-analysis-updating = Actualizando…

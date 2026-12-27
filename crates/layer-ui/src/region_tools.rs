@@ -42,6 +42,7 @@ pub(super) struct RegionTools {
     pending: bool,
     target: Option<Target>,
     trace: Option<TraceJob>,
+    pub(super) lines: snapped_lines::SnappedLines,
     pub(super) selection_model_failed: bool,
 }
 pub(super) struct EnclosurePaint {
@@ -75,6 +76,7 @@ impl Target {
     fn current(&self,doc:&layer_core::Document)->bool {
         doc.owner==self.owner && doc.revision==self.revision && doc.working.occurrence==self.layer && doc.working.target==self.source
     }
+    fn reads_edges(&self) -> bool { matches!(self.purpose, Purpose::EdgeStrip(_)) }
 }
 #[derive(Clone, Copy)]
 enum Lines { Tap, Enclosure, Flats }
@@ -98,6 +100,7 @@ enum Purpose {
     Transform,
     Refine,
     Snap { marks: painted_selections::SnapMarks },
+    EdgeStrip(snapped_lines::EdgeAsk),
 }
 impl Default for RegionTools {
     fn default() -> Self {
@@ -127,6 +130,7 @@ impl Default for RegionTools {
             pending: false,
             target: None,
             trace: None,
+            lines: Default::default(),
             selection_model_failed: false,
         }
     }
@@ -229,6 +233,7 @@ impl RegionTools {
         self.queued = None;
         self.target = None;
         self.trace = None;
+        self.lines.ask_again();
     }
     /// Cancel, and report whether the renderer was working on a request.
     pub fn abandon(&mut self) -> bool {
@@ -237,17 +242,19 @@ impl RegionTools {
     }
     pub fn renderer_replaced(&mut self) {
         self.cancel();
+        self.lines = Default::default();
         self.pending = false;
         self.selection_model_failed = false;
     }
     pub fn busy(&self) -> bool { self.pending || self.runnable() }
     pub fn runnable(&self) -> bool {
-        self.trace.is_some() || self.queued.is_some() && !self.pending || self.reveal.is_some() || self.rollback.is_some() || self.preview_active && self.gesture.is_none()
+        self.trace.is_some() || self.queued.is_some() && !self.pending || self.lines.stirred() && self.idle() || self.reveal.is_some() || self.rollback.is_some() || self.preview_active && self.gesture.is_none()
             || self.gesture.as_ref().is_some_and(|gesture|!gesture.released && !gesture.holding() && gesture.tool!=layer_engine::ToolKind::Finger)
     }
+    pub(super) fn idle(&self) -> bool { !self.requesting() && self.target.is_none() && self.trace.is_none() && self.gesture.is_none() }
     pub fn requesting(&self) -> bool { self.pending || self.queued.is_some() }
     pub fn publishing_edit(&self) -> bool {
-        self.trace.is_some() || self.gesture.is_some() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas|Purpose::Snap {..}))
+        self.trace.is_some() || self.gesture.is_some() || self.lines.waiting() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas|Purpose::Snap {..}))
     }
     pub fn snapping(&self) -> bool {
         self.target.as_ref().is_some_and(Target::snaps)
@@ -259,7 +266,7 @@ impl RegionTools {
         self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Refine))
     }
     pub fn cancellable(&self) -> bool {
-        self.trace.is_some() || self.gesture.is_some() || self.contact.is_some() || self.target.is_some()
+        self.trace.is_some() || self.gesture.is_some() || self.contact.is_some() || self.target.is_some() || self.lines.open().is_some()
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
@@ -491,11 +498,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.request_region_at(Point {x:x as f32,y:y as f32}, None, Some(VectorTrace {source,points,filled}), None);
         Ok(())
     }
-    pub(super) fn snap_selection_active(&self) -> bool {
-        self.selection_brush_active()
-            && self.selection_tools.options.brush.snap
-            && self.snap_refusal().is_none()
-    }
+    pub(super) fn snap_selection_active(&self) -> bool { self.selection_brush_active() && self.snap_selected() }
     pub(super) fn snap_refusal(&self) -> Option<MessageId> {
         if self.selection_masks.target().is_some() { return Some(MessageId::COMMANDS_SELECTION_SNAP_MASK_UNAVAILABLE); }
         (!self.engine.backend().snap_selection_available(self.engine.document().composition().size))
@@ -600,7 +603,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let region = self.layer_interaction.tool.region();
         let source = match region {
             Some((_, source, _)) => source,
-            None if self.snap_selection_active() => self.region_tools.source[0],
+            None if self.snap_active() => self.region_tools.source[0],
             None => return Vec::new(),
         };
         let def = RegionTools::default();
@@ -939,6 +942,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 request.request_id = self.region_tools.generation;
                 (request.request_id, None)
             }
+            RegionTask::EdgeStrip(request) => {
+                request.request_id = self.region_tools.generation;
+                (request.request_id, None)
+            }
         };
         let doc = self.engine.document();
         self.region_tools.target = Some(Target {
@@ -977,6 +984,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn queue_refine_region(&mut self, request: RegionRequest) {
         self.queue_region(request, Purpose::Refine);
     }
+    pub(super) fn queue_edge_ask(&mut self, source: layer_render::RegionSource, ask: snapped_lines::EdgeAsk) {
+        let request = layer_render::EdgeStripRequest { request_id: 0, source, strip: ask.strip.clone() };
+        self.queue_region_task(RegionTask::EdgeStrip(request), Purpose::EdgeStrip(ask));
+    }
     pub(super) fn poll_region_tool(&mut self) -> Result<u32, String> {
         if self.engine.backend_mut().take_object_weights_failure() {
             return Ok(self.fail_selection_model_load());
@@ -994,8 +1005,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(result) => result,
                 Err(cause) => {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform)) { self.discard_mode_actions(); }
+                    let dropped = self.region_tools.lines.refused(target.as_ref().is_some_and(Target::reads_edges));
                     if target.is_some() {self.abandon_region();}
-                    if target.is_some_and(|t| t.snaps()) { self.selection_stroke_left_nothing(); }
+                    if dropped || target.is_some_and(|t| t.snaps()) { self.selection_stroke_left_nothing(); }
                     if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
                     self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
                     return Ok(regions::COMMANDS);
@@ -1008,6 +1020,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if !matches!(target.purpose,Purpose::FlatAreas) {return Err("Unexpected region result".into());}
                         self.insert_flat_areas(raster)?;self.notify_flats_added();return Ok(regions::DOCUMENT|regions::COMMANDS);
                     }
+                    RegionOutput::EdgeStrip { colors, .. } => {
+                        let Purpose::EdgeStrip(ask) = &target.purpose else { return Err("Unexpected region result".into()); };
+                        self.answer_edge_ask(ask, &colors);
+                        return self.poll_region_tool();
+                    }
                     RegionOutput::Mask(result)=>result,
                 };
                 if self.region_tools.gesture.is_none() && let Some(next)=result.next && let Some(mut request)=target.repeats {
@@ -1015,7 +1032,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(0);
                 }
                 match target.purpose {
-                    Purpose::FlatAreas=>return Err("Unexpected region result".into()),
+                    Purpose::FlatAreas | Purpose::EdgeStrip(_)=>return Err("Unexpected region result".into()),
                     Purpose::Trace {..}=> {
                         self.region_tools.trace=Some(TraceJob {target,marching:Some(ContourTrace::new((*result.pixels).clone())),contours:Default::default(),fitting:None,areas:Default::default()});
                         return Ok(0);
@@ -1065,6 +1082,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.abandon_region();
             }
         }
+        let changed = self.advance_snapped_lines()?;
         if !self.region_tools.pending
             && let Some(request) = self.region_tools.queued.as_ref()
         {
@@ -1076,13 +1094,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(false) => {}
                 Err(cause) => {
                     if self.region_tools.applying_transform() { self.discard_mode_actions(); }
+                    let dropped = self.region_tools.lines.refused(self.region_tools.target.as_ref().is_some_and(Target::reads_edges));
                     self.abandon_region();
+                    if dropped { self.selection_stroke_left_nothing(); }
                     if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
                     self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
-                    return Ok(regions::COMMANDS);
+                    return Ok(changed | regions::COMMANDS);
                 }
             }
         }
-        Ok(0)
+        Ok(changed)
     }
 }

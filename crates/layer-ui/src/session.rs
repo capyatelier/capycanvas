@@ -132,6 +132,9 @@ pub use deferred_edits::DocumentSwitch;
 #[path = "finger_input.rs"]
 mod finger_input;
 pub use painted_selections::SelectionBrushOptions;
+#[path = "snapped_lines.rs"]
+mod snapped_lines;
+pub use snapped_lines::EdgeSnapOptions;
 #[path = "selection_masks.rs"]
 mod selection_masks;
 #[path = "canvas_size.rs"]
@@ -1308,7 +1311,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let icon = if self.layer_interaction.tool == LayerCanvasTool::Paint && erasing { "eraser" }
             else if self.layer_interaction.tool == LayerCanvasTool::Paint { tools::icon(self.state.brush.base) }
             else { ToolVariant::active(&self.state).map_or("eyedropper", |tool| tool.icon_in(&self.state)) };
-        let dabs = if !outline { Vec::new() }
+        let snap_circle = !resizing && self.lasso_snap_distance().is_some() && self.state.settings.brush_outline != BrushOutline::Never;
+        let dabs = if snap_circle { self.selection_brush_cursor(event) }
+        else if !outline { Vec::new() }
         else if selection_brush || self.selection_masks.target().is_some() { self.selection_brush_cursor(event) }
         else if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.engine
@@ -1326,8 +1331,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         cursor::Cursor::view(
             self.engine.backend(),
-            if selection_brush { &layer_core::BrushTip::AnalyticEllipse } else { &self.engine.brush().tip },
-            if selection_brush { None } else { self.engine.brush().contact.and_then(|contact| contact.corner()) },
+            if selection_brush || snap_circle { &layer_core::BrushTip::AnalyticEllipse } else { &self.engine.brush().tip },
+            if selection_brush || snap_circle { None } else { self.engine.brush().contact.and_then(|contact| contact.corner()) },
             &dabs,
             &self.state.camera,
             scale,
@@ -3471,7 +3476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FillAreasTransparent | CommandId::FillAreasTransparentOrWhite | CommandId::FillAreasAnyColour => idle && self.layer_interaction.tool.encloses(),
             CommandId::StopAtColors => idle && !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference),
             CommandId::SmoothRegionEdges => idle && self.layer_interaction.tool.region().is_some_and(|(fill, _, _)| fill),
-            CommandId::SelectionSnap => idle && self.selection_brush_active() && self.snap_refusal().is_none(),
+            CommandId::SelectionSnap => idle && self.snap_offered() && self.snap_refusal_with(self.layer_interaction.tool.selection_tool()).is_none(),
             CommandId::SelectionVisible => idle && (self.layer_interaction.tool.selection_tool().is_some() || self.layer_interaction.tool.region().is_some()),
             CommandId::SelectionEditing | CommandId::SelectionReference => {
                 idle && (self.layer_interaction.tool.selection_tool().is_some() || self.layer_interaction.tool.region().is_some() || self.retouching())
@@ -3636,7 +3641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::MaskOverlay && self.selection_tools.options.display.overlay)
             || (id == CommandId::MaskOverlayProtected && self.grayscale_masks())
             || (id == CommandId::SelectionBrushPressure && self.selection_tools.options.brush.pressure_size)
-            || (id == CommandId::SelectionSnap && self.selection_tools.options.brush.snap && self.selection_masks.target().is_none() && self.engine.backend().snap_selection_available(document.composition().size))
+            || (id == CommandId::SelectionSnap && self.snap_selected())
             || (id == CommandId::Select && selection.is_some())
             || selection.is_some_and(|tool| tool.command() == id)
             || id == SelectionOptions::mode_command(selection_mode)
@@ -3666,7 +3671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (CommandId::SelectionVisible, Some((_, RegionSource::Visible, _)))
                 | (CommandId::SelectionEditing, Some((_, RegionSource::Editing, _)))
                 | (CommandId::SelectionReference, Some((_, RegionSource::Reference, _))))
-            || (self.snap_selection_active()
+            || (self.snap_active()
                 && matches!((id, self.lines_from(self.region_tools.source[0])),
                     (CommandId::SelectionVisible, RegionSource::Visible)
                     | (CommandId::SelectionEditing, RegionSource::Editing)
@@ -7392,7 +7397,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((BRUSH | COMMANDS, false))
             }
             CommandId::SelectionSnap => {
-                self.selection_tools.options.brush.snap = !self.selection_tools.options.brush.snap;
+                let snap = self.selection_tools.options.snap_mut(self.layer_interaction.tool.selection_tool());
+                *snap = !*snap;
                 if self.snap_selection_active() {
                     self.region_tools.selection_model_failed = false;
                 }
@@ -7559,7 +7565,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     CommandId::SelectionEditing => RegionSource::Editing,
                     _ => RegionSource::Reference,
                 };
-                if self.snap_selection_active() {
+                if self.snap_active() {
                     self.region_tools.source[0] = source;
                     if source == RegionSource::Reference && self.engine.document().scene().references().is_empty() { self.notify_missing_reference(); }
                     self.refresh_tools();
@@ -8919,8 +8925,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else if tool.geometric() {
                 &[CommandId::SelectionFixedRatio, CommandId::SelectionFixedSize, CommandId::SelectionFromCenter]
             } else if tool == SelectionTool::Polygon {
-                &[CommandId::SelectionConstrainAngles, CommandId::RemoveSelectionPoint, CommandId::CompleteSelection, CommandId::CancelSelection]
-            } else { &[] };
+                &[CommandId::SelectionSnap, CommandId::SelectionConstrainAngles, CommandId::RemoveSelectionPoint, CommandId::CompleteSelection, CommandId::CancelSelection]
+            } else if tool == SelectionTool::Lasso { &[CommandId::SelectionSnap] } else { &[] };
             let def_mode = if tool == SelectionTool::Brush {
                 painted_selections::SelectionBrushOptions::mode_command(painted_selections::SelectionBrushOptions::default().subtract)
             } else {
@@ -9027,7 +9033,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.brush_changed = self.state.key_settings.is_some() && self.tools.has_changes(self.state.brush.preset);
         if self.layer_interaction.tool.selection_tool().is_some() && !self.selection_brush_active() {
-            let mut edges=self.selection_tools.options.edge_controls(&self.state.localization)
+            let mut edges=self.selection_tools.options.edge_controls(&self.state.localization, self.snap_selected() && self.snap_refusal_with(self.layer_interaction.tool.selection_tool()).is_none())
                 .into_iter().map(ToolSetting::ungrouped).collect::<Vec<_>>();
             for field in &mut edges {
                 if self.tonal_active() {field.label=self.state.localization.text(MessageId::TOOL_CONTROL_FEATHER);}
@@ -10694,6 +10700,7 @@ mod tests {
     include!("selection_refine_tests.rs");
     include!("tonal_tests.rs");
     include!("painted_selection_tests.rs");
+    include!("snapped_line_tests.rs");
     include!("vector_line_tests.rs");
     include!("vector_edge_tests.rs");
     include!("toolbar_component_tests.rs");

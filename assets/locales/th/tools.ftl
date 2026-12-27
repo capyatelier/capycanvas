@@ -88,6 +88,7 @@ tool-control-selection-height = ความสูง
 tool-control-selection-ratio-height = ความสูงอัตราส่วน
 tool-control-selection-ratio-width = ความกว้างอัตราส่วน
 tool-control-selection-tools-feather-radius = รัศมีฟุ้งขอบ
+tool-control-selection-snap-distance = ระยะยึดติด
 tool-control-selection-width = ความกว้าง
 tool-control-tolerance = ค่าความคลาดเคลื่อน
 tool-control-tonal-lower = จาก

@@ -88,6 +88,7 @@ tool-control-selection-height = Hauteur
 tool-control-selection-ratio-height = Hauteur du rapport
 tool-control-selection-ratio-width = Largeur du rapport
 tool-control-selection-tools-feather-radius = Rayon du contour progressif
+tool-control-selection-snap-distance = Distance d’alignement
 tool-control-selection-width = Largeur
 tool-control-tolerance = Tolérance
 tool-control-tonal-lower = De

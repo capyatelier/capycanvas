@@ -519,6 +519,7 @@ resources-coverage-from-layer-mask = À partir du masque du calque
 resources-reference-empty-unmarked = Ce calque est vide et aucun calque en dessous n’est marqué comme référence
 resources-reference-tool-unmarked = Cet outil échantillonne les calques de référence et aucun n’est marqué
 resources-reference-tool-mark-first = Cet outil échantillonne les calques de référence. Marquez-en un dans le panneau Calques d’abord.
+resources-reference-tool-all-hidden = Cet outil échantillonne les calques de référence et ils sont tous masqués. Affichez-en un dans le panneau Calques.
 resources-reference-use-layer = Utiliser { $name } comme référence
 
 resources-analysis-updating = Mise à jour…

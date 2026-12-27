@@ -10,7 +10,7 @@ pub(crate) struct Pipelines {
 
 }
 impl Pipelines {
-    pub(crate) fn new(device: &PipelineDevice, label: &'static str, source: &'static str, names: &'static [&'static str]) -> Self {
+    pub(crate) fn new(device: &PipelineDevice, label: &'static str, source: impl Into<std::borrow::Cow<'static, str>>, names: &'static [&'static str]) -> Self {
         let mut entries = vec![crate::bindings::buffer(
             0,
             wgpu::ShaderStages::COMPUTE,

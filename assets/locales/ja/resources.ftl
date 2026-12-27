@@ -636,6 +636,7 @@ resources-coverage-from-layer-mask = レイヤーマスクから
 resources-reference-empty-unmarked = このレイヤーは空で、下に参照レイヤーが指定されていません
 resources-reference-tool-unmarked = このツールは参照レイヤーから色を取得しますが、参照レイヤーが指定されていません
 resources-reference-tool-mark-first = このツールは参照レイヤーから色を取得します。先にレイヤーパネルで参照レイヤーを指定してください。
+resources-reference-tool-all-hidden = このツールは参照レイヤーから色を取得しますが、すべて非表示です。レイヤーパネルで1つ表示してください。
 resources-reference-use-layer = 「{ $name }」を参照にする
 
 resources-analysis-updating = 更新中…

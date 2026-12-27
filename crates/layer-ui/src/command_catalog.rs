@@ -374,6 +374,9 @@ fn entry(
         UiAction::Selection {
             action: SelectionAction::QuickSelection,
         } => Some(MessageId::COMMANDS_ALIAS_QUICK_SELECTION),
+        UiAction::Selection {
+            action: SelectionAction::MagneticLasso,
+        } => Some(MessageId::COMMANDS_ALIAS_MAGNETIC_LASSO),
         _ => None,
     };
     let english = Localizer::shared(UiLanguage::English);
@@ -526,6 +529,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
         UiAction::Selection { action: SelectionAction::QuickSelection } => {
             l.text(MessageId::COMMANDS_HELP_SELECTION_SNAP).to_string()
         }
+        UiAction::Selection { action: SelectionAction::MagneticLasso } => l.text(MessageId::COMMANDS_HELP_LASSO_SNAP).to_string(),
         _ => String::new(),
     }
 }
@@ -668,23 +672,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 state.checkable.then_some(state.selected),
                 (settings, platform, l),
             ));
+            if command == CommandId::SelectionSnap && self.layer_interaction.tool.selection_tool().is_some_and(|tool| self.selection_tools.options.edge_snap(tool).is_some()) {
+                entries.last_mut().unwrap().descriptor.description = l.text(MessageId::COMMANDS_HELP_LASSO_SNAP).to_string();
+            }
         }
-        let quick_label = command_text(
-            l,
-            MessageId::COMMANDS_PATH,
-            &[
-                ("path", l.text(MessageId::COMMAND_SELECTION_BRUSH).to_string()),
+        for (tool, action) in [(SelectionTool::Brush, SelectionAction::QuickSelection), (SelectionTool::Polygon, SelectionAction::MagneticLasso)] {
+            let label = command_text(l, MessageId::COMMANDS_PATH, &[
+                ("path", tool.command().localized_label(l).to_string()),
                 ("label", l.text(MessageId::COMMAND_SELECTION_SNAP).to_string()),
-            ],
-        );
-        entries.push(entry(
-            &quick_label,
-            l.text(MessageId::COMMANDS_TOOLS),
-            UiAction::Selection { action: SelectionAction::QuickSelection },
-            idle && self.snap_refusal().is_none(),
-            Some(self.snap_selection_active()),
-            (settings, platform, l),
-        ));
+            ]);
+            entries.push(entry(
+                &label,
+                l.text(MessageId::COMMANDS_TOOLS),
+                UiAction::Selection { action },
+                idle && self.snap_refusal_with(Some(tool)).is_none(),
+                Some(self.layer_interaction.tool.selection_tool() == Some(tool) && self.snap_selected()),
+                (settings, platform, l),
+            ));
+        }
         for family in ToolFamily::ALL {
             entries.push(entry(
                 family.localized_label(l),
@@ -1353,7 +1358,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::MaskSelection => l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER),
             C::SelectionVisible => l.text(MessageId::COMMANDS_CHOOSE_A_SELECTION_TOOL_FIRST),
             C::SelectionEditing | C::SelectionReference => l.text(MessageId::COMMANDS_CHOOSE_A_SELECTION_OR_RETOUCHING_TOOL_FIRST),
-            C::SelectionSnap => l.text(self.snap_refusal().unwrap_or(MessageId::COMMANDS_CHOOSE_A_SELECTION_TOOL_FIRST)),
+            C::SelectionSnap => l.text(self.snap_refusal_with(self.layer_interaction.tool.selection_tool()).unwrap_or(MessageId::COMMANDS_CHOOSE_A_SELECTION_TOOL_FIRST)),
             C::CloneSourceArm | C::CloneAligned | C::CloneFlipHorizontal | C::CloneFlipVertical | C::CloneResetOffset
                 if self.state.brush.tool == Tool::SpotHeal && self.retouching() =>
             {
@@ -1422,9 +1427,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             .scene().occurrence(document.working.occurrence.unwrap_or_default())
             .and_then(|l| art_layers::apply_mask_refusal(l.kind(), self.localization()));
         let reason = match action {
-            UiAction::Selection { action: SelectionAction::QuickSelection } => {
-                self.snap_refusal().map(|reason| l.text(reason).to_string())
-            }
+            UiAction::Selection { action: SelectionAction::QuickSelection } => self.snap_refusal_with(Some(SelectionTool::Brush)).map(|reason| l.text(reason).to_string()),
+            UiAction::Selection { action: SelectionAction::MagneticLasso } => self.snap_refusal_with(Some(SelectionTool::Polygon)).map(|reason| l.text(reason).to_string()),
             UiAction::Layer { action: LayerAction::GroupSelected } => {
                 document.group_layers_edit(&roots, layer_core::LayerBlend::Normal, "").err().map(|e| layer_error(e, l).to_string())
             }

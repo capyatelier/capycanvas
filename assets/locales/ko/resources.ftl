@@ -636,6 +636,7 @@ resources-coverage-from-layer-mask = 레이어 마스크에서
 resources-reference-empty-unmarked = 이 레이어는 비어 있고 아래에 참조로 지정된 레이어가 없습니다
 resources-reference-tool-unmarked = 이 도구는 참조 레이어에서 샘플링하지만 참조로 지정된 레이어가 없습니다
 resources-reference-tool-mark-first = 이 도구는 참조 레이어에서 샘플링합니다. 먼저 레이어 패널에서 하나를 참조로 지정하세요.
+resources-reference-tool-all-hidden = 이 도구는 참조 레이어에서 샘플링하지만 모두 숨겨져 있습니다. 레이어 패널에서 하나를 표시하세요.
 resources-reference-use-layer = { $name } 레이어를 참조로 사용
 
 resources-analysis-updating = 업데이트 중…

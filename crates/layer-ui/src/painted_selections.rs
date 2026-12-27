@@ -245,6 +245,7 @@ impl PaintedSelections {
 }
 impl<R: CanvasRenderer> UiSession<R> {
     fn selection_paint_brush(&self) -> BrushSnapshot {
+        if let Some(distance) = self.lasso_snap_distance() { return SelectionBrushOptions { size: 2. * distance, ..Default::default() }.brush(); }
         if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) {return SelectionBrushOptions {size:self.region_tools.unfilled_size,..Default::default()}.brush();}
         if self.selection_masks.target().is_some() {
             let mut brush = self.engine.configured_brush().clone();
@@ -413,7 +414,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn withdraw_selection_stroke(&mut self) -> bool {
-        if !self.region_tools.snapping() && self.painted_selections.gestures.iter().all(|g| g.snap.is_none()) { return false; }
+        let lassos = self.region_tools.lines.waiting();
+        if !lassos && !self.region_tools.snapping() && self.painted_selections.gestures.iter().all(|g| g.snap.is_none()) { return false; }
         if !self.withdraw_waiting_contact() {
             match self.painted_selections.gestures.back() {
                 Some(g) if g.ended => {
@@ -421,13 +423,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.spend_stroke_undo(0);
                 }
                 Some(_) => return false,
+                None if lassos => {
+                    if !self.withdraw_snapped_line() { return false; }
+                    self.spend_stroke_undo(0);
+                }
                 None => self.abandon_region(),
             }
         }
         true
     }
     pub(super) fn selection_stroke_left_nothing(&mut self) {
-        let pending = self.painted_selections.gestures.len() + usize::from(self.region_tools.snapping());
+        let pending = self.painted_selections.gestures.len() + usize::from(self.region_tools.snapping()) + self.region_tools.lines.closed();
         self.spend_stroke_undo(pending);
     }
     fn drop_last_selection_stroke(&mut self) {
@@ -437,7 +443,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn painting_selection(&self) -> bool {
-        self.painted_selections.busy() || self.region_tools.snapping()
+        self.painted_selections.busy() || self.region_tools.snapping() || self.region_tools.lines.waiting()
     }
     pub(super) fn selection_brush_pen(&mut self, event: PenEvent) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED)

@@ -519,6 +519,7 @@ resources-coverage-from-layer-mask = Aus Ebenenmaske
 resources-reference-empty-unmarked = Diese Ebene ist leer und keine Ebene darunter ist als Referenz markiert
 resources-reference-tool-unmarked = Dieses Werkzeug tastet Referenzebenen ab, aber keine ist markiert
 resources-reference-tool-mark-first = Dieses Werkzeug tastet Referenzebenen ab. Markiere zuerst eine im Ebenen-Bedienfeld.
+resources-reference-tool-all-hidden = Dieses Werkzeug tastet Referenzebenen ab, aber alle sind ausgeblendet. Blende eine im Ebenen-Bedienfeld ein.
 resources-reference-use-layer = { $name } als Referenz verwenden
 
 resources-analysis-updating = Wird aktualisiert…

@@ -31,6 +31,7 @@ impl ColorSampler {
             lease: None,
         }
     }
+    pub(super) fn awaiting(&self) -> Option<crate::frame_demand::Producer> { self.capture.awaiting() }
     pub fn take(&mut self) -> Option<Result<ColorSample, GpuRasterError>> {
         let result = self.rx.as_ref()?.take()?;
         (self.rx, self.lease) = (None, None);
@@ -83,6 +84,15 @@ impl WgpuRasterizer {
         self.color_sampler.take()
     }
 
+    pub(super) fn sampled_region(&mut self, packet: FramePacket<'_>, region: PixelRect, size: [u32; 2],
+        encoder: &mut crate::submission::CommandEncoder) -> Result<source_access::RawTile, GpuRasterError> {
+        let mut capture = mem::take(&mut self.color_sampler.capture);
+        let result = capture.region(self, packet, region, size, encoder);
+        self.color_sampler.capture = capture;
+        self.color_sampler.account();
+        result
+    }
+
     fn has_content_at(&self, view: layer_core::SceneView<'_>, handle: OccurrenceHandle, [x, y]: [u32; 2]) -> bool {
         if let Some(target) = view.source_target(handle) {
             let offset = view.target_offset(target);
@@ -133,10 +143,7 @@ impl WgpuRasterizer {
         for (index, &(handle, _)) in candidates.iter().enumerate() {
             let scope = SceneScope::Reference(handle);
             let packet = FramePacket { scene: frame.scene.view().with_scope(&scope), ..frame.packet(extent) };
-            let mut capture = mem::take(&mut self.color_sampler.capture);
-            let result = capture.region(self, packet, region, [1, 1], &mut encoder);
-            self.color_sampler.capture = capture;
-            self.color_sampler.account();
+            let result = self.sampled_region(packet, region, [1, 1], &mut encoder);
             if matches!(result, Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished)) {
                 self.uploads.finish(&encoder);
                 encoder.submit(&self.queue);
@@ -213,17 +220,8 @@ impl WgpuRasterizer {
         encoder.clear_buffer(&buffer, 0, None);
         let composite = if request.source == ColorSampleSource::Composite {
             let frame = frame.clone().ok_or(GpuRasterError::InvalidExtent)?;
-            let mut capture = mem::take(&mut self.color_sampler.capture);
             let region = PixelRect::new(left, top, right, bottom);
-            let result = capture.region(
-                self,
-                frame.packet(extent),
-                region,
-                [width, bottom - top],
-                &mut encoder,
-            );
-            self.color_sampler.capture = capture;
-                        self.color_sampler.account();
+            let result = self.sampled_region(frame.packet(extent), region, [width, bottom - top], &mut encoder);
             if matches!(result, Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)) {
                 self.uploads.finish(&encoder);
                 encoder.submit(&self.queue);

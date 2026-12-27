@@ -88,6 +88,7 @@ tool-control-selection-height = Высота
 tool-control-selection-ratio-height = Высота пропорции
 tool-control-selection-ratio-width = Ширина пропорции
 tool-control-selection-tools-feather-radius = Радиус растушёвки
+tool-control-selection-snap-distance = Расстояние привязки
 tool-control-selection-width = Ширина
 tool-control-tolerance = Допуск
 tool-control-tonal-lower = От

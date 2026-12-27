@@ -730,4 +730,4 @@ workspace-tool-description-export-brush-set = Экспортирует теку�
 workspace-tool-brush-set-description = Переключает прямо на этот набор кистей
 workspace-refusal-brushes-changed-in-another-window = Кисти изменены в другом окне. Повторите попытку.
 workspace-tool-description-import-report = Просмотреть изменения и неимпортированные элементы исходного файла
-workspace-tool-description-selection-snap = Закрасьте объект изнутри, чтобы выделить его до краёв
+workspace-tool-description-selection-snap = Закрасьте объект изнутри или обведите его лассо, чтобы выделить его до краёв

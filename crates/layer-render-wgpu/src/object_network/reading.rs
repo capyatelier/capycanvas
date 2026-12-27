@@ -885,7 +885,7 @@ impl WgpuRasterizer {
         Ok(ReadingStatus::Running)
     }
 
-    pub(super) fn resolve_snap_frame(
+    pub(crate) fn resolve_snap_frame(
         &self,
         source: &layer_render::RegionSource,
     ) -> Option<(layer_render::RegionSource, Arc<artwork::Frame>, Option<SceneScope>)> {

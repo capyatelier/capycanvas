@@ -1798,7 +1798,7 @@ mod tests {
                                 model.sections.iter().flatten().any(|m| m.label == item.label && m.action == want)
                             }))), "{command:?}: Select menu");
                     }
-                    R::Number(n) => assert!(number(n.setting.id), "{command:?}: {}", n.setting.id),
+                    R::Number(n) => assert_eq!(number(n.setting.id), !n.setting.details.disabled, "{command:?}: {}", n.setting.id),
                     R::Range { bounds, .. } => assert!(bounds.iter().all(|n| number(n.setting.id)), "{command:?}: range"),
                     R::Grid { numbers, .. } => assert!(numbers.iter().all(|n| number(n.setting.id)), "{command:?}: grid"),
                     R::Option(ToolOption::Choice { items, segmented, .. }, _) => assert!(items.iter().filter(|i| i.enabled).all(|i|
@@ -3611,6 +3611,7 @@ mod tests {
                     | layer_render::RegionTask::Fill { request: r, .. }
                     | layer_render::RegionTask::FlatAreas(r) => r.request_id,
                     layer_render::RegionTask::Snap(r) => r.request_id,
+                    layer_render::RegionTask::EdgeStrip(r) => r.request_id,
                 };
                 let pixels = std::sync::Arc::new(
                     layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff804020]).unwrap(),

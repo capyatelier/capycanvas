@@ -724,4 +724,4 @@ workspace-tool-description-export-brush-set = Esporta il set di pennelli attivo
 workspace-tool-brush-set-description = Passa direttamente a questo set di pennelli
 workspace-refusal-brushes-changed-in-another-window = I pennelli sono stati modificati in un'altra finestra. Riprova.
 workspace-tool-description-import-report = Controlla cosa è cambiato o non è stato importato dal file originale
-workspace-tool-description-selection-snap = Dipingi all’interno del soggetto per selezionarlo fino ai bordi
+workspace-tool-description-selection-snap = Dipingi all’interno del soggetto, o disegna attorno con un lazo, per selezionarlo fino ai bordi

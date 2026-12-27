@@ -2345,6 +2345,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     p
                 };
                 self.layer_interaction.path.push(start);
+                if self.layer_interaction.tool == LayerCanvasTool::Select && let Some(distance) = self.lasso_snap_distance() {
+                    self.region_tools.lines.begin_hand(start, distance);
+                }
             }
             PenPhase::Move | PenPhase::Up => {
                 if self.layer_interaction.path.is_empty() {
@@ -2423,7 +2426,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         points.dedup();
                         // A click (including repeated stationary samples) does
                         // not enclose an area or replace the current selection.
-                        if points.len() >= 3 {
+                        if points.len() < 3 {
+                            self.region_tools.lines.drop_open();
+                        } else if !self.end_snapped_hand(&points) {
                             let selection = Selection::polygon(points).map_err(error)?;
                             if self.layer_interaction.tool == LayerCanvasTool::Select {
                                 self.commit_tool_selection(selection)?;
@@ -2477,9 +2482,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let prompt = self.cancel_perspective_prompt();
         let shape_drag = self.rulers.shape_drag.take().is_some();
         let selection = self.selection_tools.cancel();
-        let snapping = self.region_tools.snapping();
-        let region = !snapping && self.region_tools.cancellable();
-        if !snapping { self.abandon_region(); }
+        let answering = self.region_tools.snapping() || self.region_tools.lines.waiting();
+        let region = !answering && self.region_tools.cancellable();
+        self.region_tools.lines.drop_open();
+        if !answering { self.abandon_region(); }
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
@@ -2674,11 +2680,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 path(contour, true, selection.affine);
             }
         }
+        for (outline, symmetry) in self.region_tools.lines.waiting_outlines() {
+            for copy in layer_core::SymmetryCopy::all(symmetry) { path(&outline, true, copy.affine()); }
+        }
         if matches!(
             self.layer_interaction.tool,
             LayerCanvasTool::Select | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. }
         ) {
-            for copy in layer_core::SymmetryCopy::all(self.layer_interaction.symmetry) { path(&self.layer_interaction.path, false, copy.affine()); }
+            let hand = self.snapped_hand_outline();
+            for copy in layer_core::SymmetryCopy::all(self.layer_interaction.symmetry) { path(&hand, false, copy.affine()); }
         }
         let outline = self.selection_outline();
         if !outline.is_empty() {

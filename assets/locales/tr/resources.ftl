@@ -519,6 +519,7 @@ resources-coverage-from-layer-mask = Katman Maskesinden
 resources-reference-empty-unmarked = Bu katman boş ve altındaki hiçbir katman referans olarak işaretlenmemiş
 resources-reference-tool-unmarked = Bu araç referans katmanlardan örnek alır ve hiçbiri işaretlenmemiş
 resources-reference-tool-mark-first = Bu araç referans katmanlardan örnek alır. Önce Katmanlar panelinde birini işaretleyin.
+resources-reference-tool-all-hidden = Bu araç referans katmanlardan örnek alır ve hepsi gizli. Katmanlar panelinde birini gösterin.
 resources-reference-use-layer = { $name } katmanını referans olarak kullan
 
 resources-analysis-updating = Güncelleniyor…

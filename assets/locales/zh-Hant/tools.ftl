@@ -88,6 +88,7 @@ tool-control-selection-height = 高度
 tool-control-selection-ratio-height = 比例高度
 tool-control-selection-ratio-width = 比例寬度
 tool-control-selection-tools-feather-radius = 羽化半徑
+tool-control-selection-snap-distance = 吸附距離
 tool-control-selection-width = 寬度
 tool-control-tolerance = 容差
 tool-control-tonal-lower = 起始

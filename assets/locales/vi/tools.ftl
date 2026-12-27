@@ -88,6 +88,7 @@ tool-control-selection-height = Chiều cao
 tool-control-selection-ratio-height = Tỷ lệ chiều cao
 tool-control-selection-ratio-width = Tỷ lệ chiều rộng
 tool-control-selection-tools-feather-radius = Bán kính làm mềm biên
+tool-control-selection-snap-distance = Khoảng cách bắt dính
 tool-control-selection-width = Chiều rộng
 tool-control-tolerance = Dung sai
 tool-control-tonal-lower = Từ

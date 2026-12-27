@@ -636,6 +636,7 @@ resources-coverage-from-layer-mask = 从图层蒙版
 resources-reference-empty-unmarked = 此图层为空，且其下方没有标记为参考的图层
 resources-reference-tool-unmarked = 此工具从参考图层取样，但没有标记为参考的图层
 resources-reference-tool-mark-first = 此工具从参考图层取样。请先在图层面板中将一个图层标记为参考。
+resources-reference-tool-all-hidden = 此工具从参考图层取样，但参考图层均已隐藏。请在图层面板中显示其中一个。
 resources-reference-use-layer = 将 { $name } 用作参考
 
 resources-analysis-updating = 正在更新…

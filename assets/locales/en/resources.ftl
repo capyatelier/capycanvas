@@ -520,6 +520,7 @@ resources-coverage-from-layer-mask = From Layer Mask
 resources-reference-empty-unmarked = This layer is empty, and no reference layer below it is marked
 resources-reference-tool-unmarked = This tool samples reference layers, and none is marked
 resources-reference-tool-mark-first = This tool samples reference layers. Mark one in the Layers panel first.
+resources-reference-tool-all-hidden = This tool samples reference layers, and they are all hidden. Show one in the Layers panel.
 resources-reference-use-layer = Use { $name } as Reference
 
 resources-analysis-updating = Updating…

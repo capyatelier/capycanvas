@@ -88,6 +88,7 @@ tool-control-selection-height = 高さ
 tool-control-selection-ratio-height = 比率の高さ
 tool-control-selection-ratio-width = 比率の幅
 tool-control-selection-tools-feather-radius = ぼかし半径
+tool-control-selection-snap-distance = スナップ距離
 tool-control-selection-width = 幅
 tool-control-tolerance = 許容差
 tool-control-tonal-lower = 下限

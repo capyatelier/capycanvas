@@ -2742,7 +2742,7 @@ mod tests {
         let project = |localizer: &Localizer| {
             let mut selection = crate::SelectionOptions { constraint: crate::SelectionConstraint::Ratio, ..Default::default() };
             let mut controls = selection.controls(localizer);
-            controls.extend(selection.edge_controls(localizer));
+            controls.extend(selection.edge_controls(localizer, true));
             selection.constraint = crate::SelectionConstraint::Size;
             controls.extend(selection.controls(localizer));
             controls.extend(crate::SelectionBrushOptions::default().controls(localizer, false));

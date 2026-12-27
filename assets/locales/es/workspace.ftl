@@ -727,4 +727,4 @@ workspace-tool-description-export-brush-set = Exporta el conjunto de pinceles ac
 workspace-tool-brush-set-description = Cambia directamente a este conjunto de pinceles
 workspace-refusal-brushes-changed-in-another-window = Los pinceles cambiaron en otra ventana. Inténtalo de nuevo.
 workspace-tool-description-import-report = Revisar qué cambió o no se importó del archivo original
-workspace-tool-description-selection-snap = Pinta dentro del motivo para seleccionarlo hasta sus bordes
+workspace-tool-description-selection-snap = Pinta dentro del motivo, o dibuja a su alrededor con un lazo, para seleccionarlo hasta sus bordes
