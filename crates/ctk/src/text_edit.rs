@@ -722,14 +722,18 @@ impl InlineTextEditor {
         let text = self.raw_text();
         let inv_scale = 1.0 / self.scale.max(0.5);
         let scroll_x = self.scroll_x.get();
-        let x_at = |index: usize| {
-            let affinity = if index == text.len() { parley::layout::Affinity::Upstream } else { parley::layout::Affinity::Downstream };
-            parley::Cursor::from_byte_index(layout, index, affinity).geometry(layout, 0.0).x0 as f32 * inv_scale - scroll_x
-        };
-        text.char_indices().map(|(start, c)| {
-            let (a, b) = (x_at(start), x_at(start + c.len_utf8()));
-            (a.min(b), (b - a).abs())
-        }).collect()
+        let mut spans = vec![(0.0, 0.0); text.len()];
+        for line in layout.lines() {
+            let mut left = line.metrics().offset + line.metrics().inline_min_coord;
+            for cluster in line.runs().flat_map(|run| run.visual_clusters()) {
+                let (range, advance) = (cluster.text_range(), cluster.advance());
+                let x = left * inv_scale - scroll_x;
+                spans[floor_char_boundary(text, range.end - 1)].1 = advance * inv_scale;
+                spans[range].iter_mut().for_each(|span| span.0 = x);
+                left += advance;
+            }
+        }
+        text.char_indices().map(|(start, _)| spans[start]).collect()
     }
 
     pub fn selection_characters(&self) -> (usize, usize) {
@@ -878,5 +882,32 @@ mod context_menu_keys {
         assert!(context_menu_key(&key(KEYSYM_F10, KeyModifiers { shift: true, ..Default::default() })));
         assert!(!context_menu_key(&key(KEYSYM_F10, KeyModifiers::default())));
         assert!(!context_menu_key(&key(KEYSYM_MENU, KeyModifiers { ctrl: true, ..Default::default() })));
+    }
+
+    #[test]
+    fn character_spans_follow_the_caret_and_stay_quick_in_a_long_text() {
+        crate::style::text_measure::shared_resident_fonts().wait_until_ready();
+        for text in ["", "Iñk mé fi", "e\u{301}a \u{1f469}\u{200d}\u{1f3a8}", "שלום"] {
+            let editor = InlineTextEditor::new(text, 13.0, 2.0);
+            let layout = editor.editor.try_layout().unwrap();
+            let x_at = |index: usize| {
+                let affinity = if index == text.len() { parley::layout::Affinity::Upstream } else { parley::layout::Affinity::Downstream };
+                parley::Cursor::from_byte_index(layout, index, affinity).geometry(layout, 0.0).x0 as f32 / 2.0
+            };
+            let spans = editor.character_spans();
+            assert_eq!(spans.len(), text.chars().count(), "{text}");
+            for ((start, c), (x, width)) in text.char_indices().zip(spans) {
+                let (a, b) = (x_at(start), x_at(start + c.len_utf8()));
+                assert!((x - a.min(b)).abs() < 0.01 && (width - (b - a).abs()).abs() < 0.01, "{text} at {start}: {x} {width}, caret {a} {b}");
+            }
+        }
+        let mixed = InlineTextEditor::new("abc שלום 12 مرحبا", 13.0, 2.0);
+        let mut spans = mixed.character_spans();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(spans.windows(2).all(|pair| (pair[0].0 + pair[0].1 - pair[1].0).abs() < 0.01), "{spans:?}");
+        let editor = InlineTextEditor::new(&"Copyright ".repeat(6_000), 13.0, 1.0);
+        let started = std::time::Instant::now();
+        assert_eq!(editor.character_spans().len(), 60_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 }
