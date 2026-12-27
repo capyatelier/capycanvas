@@ -20,7 +20,7 @@ from build_number import build_number, parse as parse_version
 API_ORIGIN = "https://api.appstoreconnect.apple.com"
 API_BASE = f"{API_ORIGIN}/v1"
 BUNDLE_ID = "art.capycanvas.CapyCanvas"
-ASC_PLATFORMS = {"ipad": "IOS", "mac-store": "MAC_OS"}
+ASC_PLATFORMS = {"ipad": "IOS"}
 TOKEN_LIFETIME_SECONDS = 900
 TOKEN_REFRESH_MARGIN_SECONDS = 120
 

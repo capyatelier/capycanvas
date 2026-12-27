@@ -4,10 +4,11 @@ import { basename, extname, join } from "node:path";
 import { allowDownloads, deleteObject, listKeys, prunePrefix, putObject } from "./cloudflare_r2.mjs";
 
 export const DOWNLOADS_ORIGIN = "https://downloads.capycanvas.art";
-const PLATFORMS = { android: { name: "Android", latest: false }, windows: { name: "Windows", latest: true } };
+const PLATFORMS = { android: { name: "Android", latest: false }, windows: { name: "Windows", latest: true }, mac: { name: "Mac", latest: true } };
 const CONTENT_TYPES = {
   ".apk": "application/vnd.android.package-archive",
   ".exe": "application/octet-stream",
+  ".dmg": "application/x-apple-diskimage",
 };
 const BETA_LABEL = /^\d+\.\d+\.\d+-beta\.[1-9]\d*$/;
 const SAFE_NAME = /^[\w.-]+$/;
@@ -98,7 +99,7 @@ export async function publishBetaDownloads(platform, label, filePaths, webDir, o
 if (import.meta.main) {
   const [platform, label, ...files] = process.argv.slice(2);
   if (!platform || !label || !files.length) {
-    console.error("Usage: publish_beta_downloads.mjs <android|windows> <label> <file>...");
+    console.error("Usage: publish_beta_downloads.mjs <android|windows|mac> <label> <file>...");
     process.exit(2);
   }
   const result = await publishBetaDownloads(platform, label, files, process.env.CAPYCANVAS_WEB);

@@ -515,9 +515,16 @@ Play open-testing option, and dispatches `release.yml` on that tag with
   `downloads.capycanvas.art/beta-downloads/android/index.html`. A Play upload
   fails while Google is still reviewing an earlier change, because commits use
   `ERROR_IF_IN_REVIEW`, so wait for the review and push the beta again.
-- iPad and Mac upload to TestFlight and run `apps/layer-apple-gpu/testflight.py`
+- iPad uploads to TestFlight and runs `apps/layer-apple-gpu/testflight.py`
   to wait for processing, set `en-US` What's New notes, attach beta groups, and
   submit for external beta review when needed.
+- Mac builds the Developer ID signed, notarized DMG named with the beta label
+  (no Mac App Store build) and publishes it under
+  `downloads.capycanvas.art/beta-downloads/mac/index.html`, plus a
+  `capycanvas-beta-macos-arm64.dmg` copy of the newest one for the website to
+  link. The beta is **Capy Canvas Beta** (`art.capycanvas.CapyCanvas.Beta`), so
+  it keeps its own sandbox container and only adds itself to **Open With** for
+  drawings.
 - Linux exports the `beta` branch (`art.capycanvas.CapyCanvas//beta`) into an
   empty single-build repository and publishes it to
   `https://flatpak-beta.capycanvas.art` (`capycanvas-beta.flatpakref`, remote

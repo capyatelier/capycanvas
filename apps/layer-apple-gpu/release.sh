@@ -13,9 +13,11 @@ CAPY_ACTION=${2:-build}
 [[ $CAPY_ACTION == build || $CAPY_ACTION == export || $CAPY_ACTION == publish ]] || { echo 'Expected build, export or publish' >&2; exit 1; }
 CAPY_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$CAPY_ROOT/Cargo.toml")
 CAPY_LABEL=${CAPY_BETA_VERSION:-$CAPY_VERSION}
+CAPY_NAME=$(python3 "$CAPY_APP/release_bundle.py" name "$1" "$CAPY_LABEL")
+CAPY_IDENTIFIER=$(python3 "$CAPY_APP/release_bundle.py" identifier "$1" "$CAPY_LABEL")
 CAPY_OUT="$CAPY_ROOT/dist/apple-$1"
 CAPY_ARCHIVE="$CAPY_OUT/CapyCanvas.xcarchive"
-CAPY_APP_BUNDLE="$CAPY_ARCHIVE/Products/Applications/Capy Canvas.app"
+CAPY_APP_BUNDLE="$CAPY_ARCHIVE/Products/Applications/$CAPY_NAME.app"
 CAPY_RESOURCES="$CAPY_APP_BUNDLE"
 [[ $CAPY_BUNDLE == ios ]] || CAPY_RESOURCES+=/Contents/Resources
 if [[ $CAPY_ACTION != build ]]; then
@@ -41,9 +43,9 @@ if [[ $CAPY_BUNDLE == ios ]]; then export IPHONEOS_DEPLOYMENT_TARGET=$CAPY_MINIM
 CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release \
   --features release-identity --target "$CAPY_RUST_TARGET" -p layer-apple-gpu --bin layer-apple-gpu 2>&1 | tee "$CAPY_OUT/cargo.log"
 CAPY_BINARY="${CARGO_TARGET_DIR:-$CAPY_ROOT/target}/$CAPY_RUST_TARGET/release/layer-apple-gpu"
-sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" art.capycanvas.CapyCanvas
+sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" "$CAPY_IDENTIFIER"
 mkdir "$CAPY_ARCHIVE/dSYMs"
-cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/Capy Canvas.app.dSYM"
+cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/$CAPY_NAME.app.dSYM"
 python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_LABEL" 2>&1 | tee "$CAPY_OUT/bundle.log"
 node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/licenses" "$CAPY_RUST_TARGET"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then
@@ -58,9 +60,9 @@ codesign --force "${CAPY_SIGNING[@]}" "$CAPY_APP_BUNDLE"
 codesign --verify --strict --verbose=2 "$CAPY_APP_BUNDLE"
 [[ $1 != mac ]] && exit 0
 mkdir "$CAPY_OUT/dmg"
-ditto "$CAPY_APP_BUNDLE" "$CAPY_OUT/dmg/Capy Canvas.app"
+ditto "$CAPY_APP_BUNDLE" "$CAPY_OUT/dmg/$CAPY_NAME.app"
 ln -s /Applications "$CAPY_OUT/dmg/Applications"
-CAPY_DMG="$CAPY_ROOT/dist/capycanvas-$CAPY_VERSION-macos-arm64.dmg"
+CAPY_DMG="$CAPY_ROOT/dist/capycanvas-$CAPY_LABEL-macos-arm64.dmg"
 CAPY_DMG_SIZE=$(python3 - "$CAPY_OUT/dmg" <<'PY'
 import os, sys
 def fail(error):
@@ -72,7 +74,7 @@ print(f'{max(128, (2 * size + 1048575) // 1048576 + 64)}m')
 PY
 )
 { printf 'DMG capacity: %s (HFS+)\n' "$CAPY_DMG_SIZE"; df -h "$CAPY_OUT"; du -sh "$CAPY_OUT/dmg"; hdiutil info; } > "$CAPY_OUT/dmg.log" 2>&1
-hdiutil create -verbose -fs HFS+ -size "$CAPY_DMG_SIZE" -volname 'Capy Canvas' -srcfolder "$CAPY_OUT/dmg" -format UDZO -ov "$CAPY_DMG" 2>&1 | tee -a "$CAPY_OUT/dmg.log"
+hdiutil create -verbose -fs HFS+ -size "$CAPY_DMG_SIZE" -volname "$CAPY_NAME" -srcfolder "$CAPY_OUT/dmg" -format UDZO -ov "$CAPY_DMG" 2>&1 | tee -a "$CAPY_OUT/dmg.log"
 hdiutil verify -verbose "$CAPY_DMG" 2>&1 | tee -a "$CAPY_OUT/dmg.log"
 [[ -n "${CAPY_APPLE_TEAM:-}" ]] || exit 0
 codesign --sign 'Developer ID Application' --timestamp "$CAPY_DMG"

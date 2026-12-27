@@ -137,10 +137,10 @@ def resolve(
         apple_platforms.append("ipad")
         apple_store_platforms.append("ipad")
     if "mac" in platforms:
+        apple_platforms.append("mac")
         if not beta:
-            apple_platforms.append("mac")
-        apple_platforms.append("mac-store")
-        apple_store_platforms.append("mac-store")
+            apple_platforms.append("mac-store")
+            apple_store_platforms.append("mac-store")
 
     return {
         "version": cargo_version,
@@ -153,6 +153,7 @@ def resolve(
         "has_android": "true" if has_android else "false",
         "has_linux": "true" if has_linux else "false",
         "has_windows": "true" if has_windows else "false",
+        "has_mac": "true" if "mac" in apple_platforms else "false",
         "has_apple": "true" if apple_platforms else "false",
         "has_apple_store": "true" if apple_store_platforms else "false",
         "apple_platforms": json.dumps(apple_platforms or ["ipad"], separators=(",", ":")),

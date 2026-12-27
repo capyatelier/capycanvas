@@ -18,11 +18,12 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(out["has_web"], "true")
         self.assertEqual(out["has_apple"], "true")
         self.assertEqual(out["has_apple_store"], "true")
+        self.assertEqual(out["has_mac"], "true")
         self.assertEqual(json.loads(out["apple_platforms"]), ["ipad", "mac", "mac-store"])
         self.assertEqual(json.loads(out["apple_store_platforms"]), ["ipad", "mac-store"])
         self.assertTrue(out["notes"])
 
-    def test_beta_tag_reads_tag_message_and_drops_mac_dmg_and_web(self):
+    def test_beta_tag_reads_tag_message_and_builds_the_mac_dmg_without_the_mac_store_or_web(self):
         message = "Beta 1.2.0-beta.7\n\nPlatforms: android ipad mac\nPlay-Open-Testing: true\n\nTablet fix."
         out = release_version.resolve("1.2.0", "tag", "v1.2.0-beta.7", signed=True, tag_message=message)
         self.assertEqual(out["label"], "1.2.0-beta.7")
@@ -34,8 +35,9 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(out["has_android"], "true")
         self.assertEqual(out["has_linux"], "false")
         self.assertEqual(out["has_windows"], "false")
-        self.assertEqual(json.loads(out["apple_platforms"]), ["ipad", "mac-store"])
-        self.assertEqual(json.loads(out["apple_store_platforms"]), ["ipad", "mac-store"])
+        self.assertEqual(out["has_mac"], "true")
+        self.assertEqual(json.loads(out["apple_platforms"]), ["ipad", "mac"])
+        self.assertEqual(json.loads(out["apple_store_platforms"]), ["ipad"])
         self.assertEqual(out["play_open_testing"], "true")
         self.assertEqual(out["notes"], "Tablet fix.")
 

@@ -264,6 +264,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(plistlib.loads((staged / "Info.plist").read_bytes())["CFBundleVersion"], "10203990")
         self.assertEqual(self.log("codesign")[-2][:3], ["--force", "--sign", "-"])
 
+    def test_mac_beta_disk_image_installs_beside_the_regular_app_and_leaves_drawings_to_it(self):
+        self.environment["CAPY_BETA_VERSION"] = "1.2.3-beta.4"
+        result = self.run_release("mac")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "dist/capycanvas-1.2.3-beta.4-macos-arm64.dmg").is_file())
+        create = self.log("dmg")[1]
+        self.assertEqual(create[create.index("-volname") + 1], "Capy Canvas Beta")
+        self.assertEqual(sorted(path.name for path in (self.root / "dist/apple-mac/dmg").iterdir()), ["Applications", "Capy Canvas Beta.app"])
+        app = self.archive("mac") / "Products/Applications/Capy Canvas Beta.app"
+        self.assertTrue((self.archive("mac") / "dSYMs/Capy Canvas Beta.app.dSYM").is_dir())
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        self.assertEqual((info["CFBundleIdentifier"], info["CFBundleName"], info["CFBundleDisplayName"], info["CFBundleVersion"]),
+                         ("art.capycanvas.CapyCanvas.Beta", "Capy Canvas Beta", "Capy Canvas Beta", "10203004"))
+        self.assertEqual({document["LSHandlerRank"] for document in info["CFBundleDocumentTypes"]}, {"Alternate"})
+        self.assertNotIn("UTExportedTypeDeclarations", info)
+        self.assertIn("art.capycanvas.project", [kind["UTTypeIdentifier"] for kind in info["UTImportedTypeDeclarations"]])
+        for strings in (app / "Contents/Resources").glob("*.lproj/InfoPlist.strings"):
+            self.assertEqual(strings.read_text(), 'CFBundleName = "Capy Canvas Beta";\nCFBundleDisplayName = "Capy Canvas Beta";\n', strings)
+        self.assertEqual(self.log("codesign")[-2][-1], str(app))
+
     def test_beta_archive_uses_beta_build_number_with_base_short_version(self):
         self.environment["CAPY_BETA_VERSION"] = "1.2.3-beta.4"
         result = self.run_release("ipad")

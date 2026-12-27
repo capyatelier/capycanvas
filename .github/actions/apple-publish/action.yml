@@ -1,5 +1,5 @@
 name: Apple publish
-description: Upload an iPad or Mac Store archive to App Store Connect and distribute betas on TestFlight
+description: Upload an iPad or Mac Store archive to App Store Connect and distribute iPad betas on TestFlight
 inputs:
   platform:
     description: Apple Store platform (ipad or mac-store)

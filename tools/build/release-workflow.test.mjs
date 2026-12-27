@@ -76,7 +76,7 @@ test("releases gate stores on every selected build while betas approve release o
   const appleGate = job(release, "apple-publish").match(/^    if: (.+)$/m)[1];
   const downloads = job(release, "beta-downloads");
   const downloadsGate = downloads.match(/^    if: (.+)$/m)[1];
-  assert.deepEqual(jobNeeds(downloads), ["version", "android", "windows"]);
+  assert.deepEqual(jobNeeds(downloads), ["version", "android", "windows", "apple"]);
   assert.doesNotMatch(downloads, /needs\.android-publish\b/);
   const baseNeeds = (overrides = {}) => ({
     version: {
@@ -87,6 +87,7 @@ test("releases gate stores on every selected build while betas approve release o
         has_linux: "true",
         has_android: "true",
         has_windows: "true",
+        has_mac: "true",
         has_apple: "true",
         has_apple_store: "true",
         ...overrides.outputs,
@@ -155,17 +156,22 @@ test("releases gate stores on every selected build while betas approve release o
 
   const appleBetaStep = job(release, "apple").match(/- if: (.+)\n        uses: \.\/\.github\/actions\/apple-publish/)?.[1];
   assert.ok(appleBetaStep, "apple job calls apple-publish action on betas");
-  for (const platform of ["ipad", "mac-store"]) {
-    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform } }), true, platform);
-    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "false" } }), matrix: { platform } }), false, `${platform} release`);
-    assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "false", beta: "true" } }), matrix: { platform } }), false, `${platform} dry run`);
-  }
-  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform: "mac" } }), false, "mac DMG never publishes in apple beta step");
+  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform: "ipad" } }), true, "ipad");
+  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "false" } }), matrix: { platform: "ipad" } }), false, "ipad release");
+  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "false", beta: "true" } }), matrix: { platform: "ipad" } }), false, "ipad dry run");
+  assert.equal(evalExpr(appleBetaStep, { needs: baseNeeds({ outputs: { publish: "true", beta: "true" } }), matrix: { platform: "mac" } }), false, "the Mac beta is a download, not TestFlight");
 
-  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_windows: "false" }, jobs: { windows: { result: "skipped" } } }) }), true, "android beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_windows: "false", has_mac: "false" }, jobs: { windows: { result: "skipped" } } }) }), true, "android beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "false" }, jobs: { android: { result: "skipped" }, windows: { result: "skipped" }, apple: { result: "success" } } }) }), true, "mac beta publishes downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "false" }, jobs: { android: { result: "skipped" }, windows: { result: "skipped" }, apple: { result: "failure" } } }) }), false, "failed mac beta skips downloads page");
+  const macDownloadStep = downloads.match(/- name: Publish the Mac beta download page\n        if: (.+)\n[\s\S]*?run: (.+)/);
+  assert.ok(macDownloadStep, "beta-downloads publishes the Mac DMG");
+  assert.equal(macDownloadStep[2], 'node tools/build/publish_beta_downloads.mjs mac "$LABEL" dist/mac/*.dmg');
+  assert.equal(evalExpr(macDownloadStep[1], { needs: baseNeeds({ outputs: { beta: "true" } }) }), true);
+  assert.equal(evalExpr(macDownloadStep[1], { needs: baseNeeds({ outputs: { beta: "true", has_mac: "false" } }) }), false);
   assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "false" } }) }), false, "release skips beta-downloads");
   assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "false", has_windows: "true" }, jobs: { android: { result: "skipped" }, windows: { result: "success" } } }) }), true, "windows beta publishes downloads page");
-  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "true", has_windows: "false" }, jobs: { android: { result: "failure" }, windows: { result: "skipped" } } }) }), false, "failed android beta skips downloads page");
+  assert.equal(evalExpr(downloadsGate, { needs: baseNeeds({ outputs: { beta: "true", has_android: "true", has_windows: "false", has_mac: "false" }, jobs: { android: { result: "failure" }, windows: { result: "skipped" } } }) }), false, "failed android beta skips downloads page");
   assert.match(job(release, "release"), /^    needs: \[version, summary\]$/m);
 });
 
@@ -512,7 +518,7 @@ test("beta downloads publisher uploads, allows, swaps index, prunes stale keys, 
   assert.match(renderIndexHtml("windows", "1.2.0-beta.1", ["a.exe"]), /Windows beta/);
 });
 
-test("Windows beta installers also go up under names that always mean the newest beta", async (t) => {
+test("Mac and Windows beta packages also go up under names that always mean the newest beta", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "capy-beta-win-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const installers = ["x64", "arm64"].map(architecture => join(dir, `capycanvas-1.2.0-beta.8-windows-${architecture}-setup.exe`));
@@ -537,6 +543,19 @@ test("Windows beta installers also go up under names that always mean the newest
   ]);
   assert.deepEqual(result.deleted, ["beta-downloads/windows/capycanvas-1.2.0-beta.7-windows-x64-setup.exe"]);
   await assert.rejects(publishBetaDownloads("windows", "1.2.0-beta.9", installers, "/web", { putObject: () => {}, allowDownloads: () => {} }), /does not start with capycanvas-1\.2\.0-beta\.9-/);
+  const dmg = join(dir, "capycanvas-1.2.0-beta.8-macos-arm64.dmg");
+  writeFileSync(dmg, "dmg-bytes");
+  const macPuts = [];
+  await publishBetaDownloads("mac", "1.2.0-beta.8", [dmg], "/web", {
+    putObject: (key, path, opts) => macPuts.push([key, opts.contentType, opts.cacheControl]),
+    allowDownloads: () => {},
+    listKeys: async () => [],
+    deleteObject: () => {},
+  });
+  assert.deepEqual(macPuts.slice(0, 2), [
+    ["beta-downloads/mac/capycanvas-1.2.0-beta.8-macos-arm64.dmg", "application/x-apple-diskimage", "public, max-age=31536000, immutable"],
+    ["beta-downloads/mac/capycanvas-beta-macos-arm64.dmg", "application/x-apple-diskimage", "no-cache"],
+  ]);
 });
 
 test("flatpak-beta-publish runs only on signed Linux betas and uses the cloudflare queue", () => {

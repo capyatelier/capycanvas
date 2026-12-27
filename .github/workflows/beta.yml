@@ -16,7 +16,7 @@ on:
         default: false
         type: boolean
       mac:
-        description: Build and publish Mac (TestFlight)
+        description: Build and publish Mac (download)
         default: false
         type: boolean
       linux:

@@ -135,8 +135,8 @@ def write_catalog_languages(path):
     path.write_bytes(gzip.compress(ET.tostring(catalog, encoding='utf-8', xml_declaration=True), mtime=0))
 
 
-def write_names(platform, output):
-    names = app_names()
+def write_names(platform, output, fixed_name=None):
+    names = app_names() if fixed_name is None else dict.fromkeys(app_names(), fixed_name)
     if platform == 'linux':
         write_linux(output, names)
         return

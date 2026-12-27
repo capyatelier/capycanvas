@@ -153,10 +153,11 @@ class TestFlightDistributeTests(unittest.TestCase):
             }),
             ("GET", "builds/b-2/buildBetaDetail", {"data": {"attributes": {"internalBuildState": "IN_BETA_TESTING", "externalBuildState": "READY_FOR_BETA_TESTING"}}}),
         ])
-        summary = testflight.distribute(client, "mac-store", "1.2.0-beta.2", "Mac beta", timeout=60, poll_interval=1)
+        summary = testflight.distribute(client, "ipad", "1.2.0-beta.2", "iPad beta", timeout=60, poll_interval=1)
         self.assertFalse(summary["submitted_review"])
-        self.assertEqual(summary["platform"], "MAC_OS")
-        self.assertIn("filter%5BpreReleaseVersion.platform%5D=MAC_OS", client.calls[1][1])
+        self.assertEqual(summary["platform"], "IOS")
+        with self.assertRaisesRegex(ValueError, "Unsupported TestFlight platform: mac-store"):
+            testflight.distribute(client, "mac-store", "1.2.0-beta.2", "Mac beta")
         self.assertEqual(client.calls[3][0], "POST")
 
     def test_fails_fast_on_invalid_or_failed_processing_state(self):

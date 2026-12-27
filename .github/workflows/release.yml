@@ -46,6 +46,7 @@ jobs:
       has_android: ${{ steps.version.outputs.has_android }}
       has_linux: ${{ steps.version.outputs.has_linux }}
       has_windows: ${{ steps.version.outputs.has_windows }}
+      has_mac: ${{ steps.version.outputs.has_mac }}
       has_apple: ${{ steps.version.outputs.has_apple }}
       has_apple_store: ${{ steps.version.outputs.has_apple_store }}
       apple_platforms: ${{ steps.version.outputs.apple_platforms }}
@@ -325,7 +326,7 @@ jobs:
           name: mac-package
           path: dist/*.dmg
           if-no-files-found: error
-      - if: needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && (matrix.platform == 'ipad' || matrix.platform == 'mac-store')
+      - if: needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && matrix.platform == 'ipad'
         uses: ./.github/actions/apple-publish
         with:
           platform: ${{ matrix.platform }}
@@ -400,8 +401,8 @@ jobs:
           beta: ${{ needs.version.outputs.beta }}
 
   beta-downloads:
-    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && ((needs.version.outputs.has_android == 'true' && needs.android.result == 'success') || (needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success')) }}
-    needs: [version, android, windows]
+    if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && ((needs.version.outputs.has_android == 'true' && needs.android.result == 'success') || (needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success') || (needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success')) }}
+    needs: [version, android, windows, apple]
     runs-on: ubuntu-24.04
     environment: cloudflare
     concurrency:
@@ -448,6 +449,19 @@ jobs:
           CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
           LABEL: ${{ needs.version.outputs.label }}
         run: node tools/build/publish_beta_downloads.mjs windows "$LABEL" dist/windows/*.exe
+      - if: needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-package
+          path: dist/mac
+      - name: Publish the Mac beta download page
+        if: needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
+          LABEL: ${{ needs.version.outputs.label }}
+        run: node tools/build/publish_beta_downloads.mjs mac "$LABEL" dist/mac/*.dmg
 
   flatpak-beta-publish:
     if: ${{ always() && !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.beta == 'true' && needs.version.outputs.has_linux == 'true' && needs.flatpak.result == 'success' }}
