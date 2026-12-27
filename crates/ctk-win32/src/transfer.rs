@@ -35,7 +35,7 @@ pub(crate) fn bottom_up_dib(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
 
 pub(crate) fn dropped_paths(dropfiles: &[u8]) -> Vec<Vec<u16>> {
     let field = |offset: usize| dropfiles.get(offset..offset + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
-    let (Some(start), Some(1)) = (field(0), field(DROPFILES_WIDE_OFFSET)) else { return Vec::new() };
+    let (Some(start), Some(1..)) = (field(0), field(DROPFILES_WIDE_OFFSET)) else { return Vec::new() };
     let list: Vec<u16> = units(dropfiles.get(start as usize..).unwrap_or_default()).collect();
     multi_string(&list).map(<[u16]>::to_vec).collect()
 }
@@ -92,6 +92,9 @@ mod tests {
     fn dropped_file_lists_read_every_wide_path() {
         let paths = dropped_paths(&dropfiles_for(&["C:\\Art\\one.capy", "D:\\Photos\\two.png"]));
         assert_eq!(paths.iter().map(|path| String::from_utf16_lossy(path)).collect::<Vec<_>>(), ["C:\\Art\\one.capy", "D:\\Photos\\two.png"]);
+        let mut from_dot_net = dropfiles_for(&["C:\\Art\\one.capy", "D:\\Photos\\two.png"]);
+        from_dot_net[16..20].fill(0xff);
+        assert_eq!(dropped_paths(&from_dot_net), paths);
         let mut narrow = dropfiles_for(&["C:\\one.capy"]);
         narrow[16] = 0;
         assert!(dropped_paths(&narrow).is_empty());
