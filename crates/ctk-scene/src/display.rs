@@ -1000,6 +1000,7 @@ impl HitArc {
 pub enum HitMask {
     Arc(HitArc),
     OutsideCircle { center: [f32; 2], radius: f32 },
+    OutsideCorner { center: [f32; 2], radius: f32 },
 }
 
 impl HitMask {
@@ -1014,19 +1015,26 @@ impl HitMask {
                 center: [center[0] * factor, center[1] * factor],
                 radius: radius * factor,
             },
+            Self::OutsideCorner { center, radius } => Self::OutsideCorner {
+                center: [center[0] * factor, center[1] * factor],
+                radius: radius * factor,
+            },
         }
     }
 
-    fn contains(self, rect: Rect, point: [f32; 2]) -> bool {
-        rect.contains(point) && self.contains_expanded(rect, point, 0.0)
+    fn contains(self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
+        rect.contains(point) && self.contains_expanded(rect, point, 0.0, curve)
     }
 
-    pub fn contains_expanded(self, rect: Rect, point: [f32; 2], slop: f32) -> bool {
+    pub fn contains_expanded(self, rect: Rect, point: [f32; 2], slop: f32, curve: CornerCurve) -> bool {
         let slop = slop.max(0.0);
         match self {
             Self::Arc(arc) => HitArc { thickness: arc.thickness + slop * 2.0, ..arc }.contains(rect, point),
             Self::OutsideCircle { center, radius } => {
                 (point[0] - rect.x - center[0]).hypot(point[1] - rect.y - center[1]) >= (radius - slop).max(0.0)
+            }
+            Self::OutsideCorner { center, radius } => {
+                curve.norm(point[0] - rect.x - center[0], point[1] - rect.y - center[1]) >= (radius - slop).max(0.0)
             }
         }
     }
@@ -1077,7 +1085,10 @@ impl HitRegion {
     }
 
     pub fn contains_at(&self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
-        self.mask.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point, curve), |mask| mask.contains(rect, point))
+        self.mask.map_or_else(
+            || rect_contains_shape(rect, self.shape, self.radii, point, curve),
+            |mask| mask.contains(rect, point, curve),
+        )
     }
 }
 

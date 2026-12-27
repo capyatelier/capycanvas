@@ -14,14 +14,17 @@ type Reach = contact_gestures::EdgeReach<EdgeTarget>;
 pub enum EdgeTarget {
     Divider { id: u32, axis: Axis },
     Floating { group: u32, edge: ResizeEdge },
+    QuickMenu { edge: ResizeEdge },
 }
 impl contact_gestures::EdgeAxes for EdgeTarget {
     fn axes(self) -> [bool; 2] {
         match self {
             Self::Divider { axis, .. } => [axis == Axis::Horizontal, axis == Axis::Vertical],
-            Self::Floating { edge: ResizeEdge::Left | ResizeEdge::Right, .. } => [true, false],
-            Self::Floating { edge: ResizeEdge::Top | ResizeEdge::Bottom, .. } => [false, true],
-            Self::Floating { .. } => [true, true],
+            Self::Floating { edge: ResizeEdge::Left | ResizeEdge::Right, .. }
+            | Self::QuickMenu { edge: ResizeEdge::Left | ResizeEdge::Right } => [true, false],
+            Self::Floating { edge: ResizeEdge::Top | ResizeEdge::Bottom, .. }
+            | Self::QuickMenu { edge: ResizeEdge::Top | ResizeEdge::Bottom } => [false, true],
+            Self::Floating { .. } | Self::QuickMenu { .. } => [true, true],
         }
     }
 }
@@ -30,7 +33,7 @@ impl EdgeTarget {
         match self {
             Self::Divider { axis: Axis::Horizontal, .. } => "col-resize",
             Self::Divider { .. } => "row-resize",
-            Self::Floating { edge, .. } => edge.cursor(),
+            Self::Floating { edge, .. } | Self::QuickMenu { edge } => edge.cursor(),
         }
     }
 }
@@ -90,7 +93,7 @@ impl ResolvedLayout {
         if contact != EdgeContact::Free { return None; }
         match self.edge_grab_at(point, kind, contact, finger_drawing).filter(|grab| !grab.must_cross)?.edges[0]?.target {
             EdgeTarget::Divider { id, .. } => self.dividers.iter().any(|d| d.id == id && d.owner_side.is_some()).then_some(id),
-            EdgeTarget::Floating { .. } => None,
+            EdgeTarget::Floating { .. } | EdgeTarget::QuickMenu { .. } => None,
         }
     }
 
@@ -141,52 +144,91 @@ impl ResolvedLayout {
         edges
     }
 
-    fn floating_inside(&self, g: &GroupPlacement, [x, y]: [f32; 2], contact: EdgeContact) -> ([Option<Reach>; 2], Option<Reach>) {
-        let b = g.bounds;
-        if tab_strip(g).is_some_and(|strip| strip.contains(x, y)) {
-            return ([None; 2], None);
-        }
-        let side = [(ResizeEdge::Left, x - b.x, b.x), (ResizeEdge::Right, b.x + b.width - x, b.x + b.width)]
-            .into_iter()
-            .filter(|(_, distance, _)| *distance <= EDGE_REACH)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let bottom_reach = contact_gestures::inward_edge_reach(g.scrolls);
-        let bottom = (b.y + b.height - y <= bottom_reach).then_some(b.y + b.height);
-        self.floating_reach(g.id, [x, y], side.map(|(edge, distance, line)| (edge, distance.max(0.), line)), bottom, contact)
+    fn floating_inside(&self, g: &GroupPlacement, point: [f32; 2], contact: EdgeContact) -> ([Option<Reach>; 2], Option<Reach>) {
+        box_inside_reach(g.bounds, g.tabs_visible, g.scrolls, point, contact, |edge| EdgeTarget::Floating { group: g.id, edge })
     }
 
-    fn floating_outside(&self, [x, y]: [f32; 2]) -> ([Option<Reach>; 2], Option<Reach>) {
+    fn floating_outside(&self, point: [f32; 2]) -> ([Option<Reach>; 2], Option<Reach>) {
         self.groups.iter().filter(|g| g.floating).fold(([None; 2], None), |(edges, corner), g| {
-            let b = g.bounds;
-            let top = b.y + tab_strip(g).map_or(0., |strip| strip.height);
-            let side = [(ResizeEdge::Left, b.x - x, b.x), (ResizeEdge::Right, x - b.x - b.width, b.x + b.width)]
-                .into_iter()
-                .find(|(_, distance, _)| (0.0..=EDGE_REACH).contains(distance) && (top..=b.y + b.height + EDGE_REACH).contains(&y));
-            let below = y - b.y - b.height;
-            let bottom = ((0.0..=EDGE_REACH).contains(&below) && (b.x - EDGE_REACH..=b.x + b.width + EDGE_REACH).contains(&x))
-                .then_some(b.y + b.height);
-            let (found, found_corner) = self.floating_reach(g.id, [x, y], side, bottom, EdgeContact::Free);
+            let (found, found_corner) = box_outside_reach(g.bounds, g.tabs_visible, point, |edge| EdgeTarget::Floating { group: g.id, edge });
             ([0, 1].map(|i| Reach::nearer(edges[i], found[i])), Reach::nearer(corner, found_corner))
         })
     }
+}
 
-    fn floating_reach(
-        &self,
-        group: u32,
-        [x, y]: [f32; 2],
-        side: Option<(ResizeEdge, f32, f32)>,
-        bottom: Option<f32>,
-        contact: EdgeContact,
-    ) -> ([Option<Reach>; 2], Option<Reach>) {
-        let reach = |edge, line, distance| Reach { target: EdgeTarget::Floating { group, edge }, line, distance };
-        let below = bottom.map(|line| reach(ResizeEdge::Bottom, [x, line], (y - line).abs()));
-        let beside = side.filter(|_| contact == EdgeContact::Free).map(|(edge, distance, line)| reach(edge, [line, y], distance));
-        let corner = beside.zip(below).map(|(side, bottom)| {
-            let edge = if side.target == (EdgeTarget::Floating { group, edge: ResizeEdge::Left }) { ResizeEdge::BottomLeft } else { ResizeEdge::BottomRight };
-            reach(edge, [side.line[0], bottom.line[1]], side.distance.min(bottom.distance))
-        });
-        if corner.is_some() { ([None; 2], corner) } else { ([beside, below], None) }
+fn box_reach(
+    [x, y]: [f32; 2],
+    side: Option<(ResizeEdge, f32, f32)>,
+    bottom: Option<f32>,
+    contact: EdgeContact,
+    target: impl Fn(ResizeEdge) -> EdgeTarget,
+) -> ([Option<Reach>; 2], Option<Reach>) {
+    let reach = |edge, line, distance| Reach { target: target(edge), line, distance };
+    let below = bottom.map(|line| reach(ResizeEdge::Bottom, [x, line], (y - line).abs()));
+    let beside = side.filter(|_| contact == EdgeContact::Free).map(|(edge, distance, line)| reach(edge, [line, y], distance));
+    let corner = beside.zip(below).map(|(side, bottom)| {
+        let edge = if side.target == target(ResizeEdge::Left) { ResizeEdge::BottomLeft } else { ResizeEdge::BottomRight };
+        reach(edge, [side.line[0], bottom.line[1]], side.distance.min(bottom.distance))
+    });
+    if corner.is_some() { ([None; 2], corner) } else { ([beside, below], None) }
+}
+
+fn box_inside_reach(
+    b: Bounds,
+    has_tabs: bool,
+    scrolls: bool,
+    [x, y]: [f32; 2],
+    contact: EdgeContact,
+    target: impl Fn(ResizeEdge) -> EdgeTarget,
+) -> ([Option<Reach>; 2], Option<Reach>) {
+    if has_tabs && y < b.y + TAB_BAR_HEIGHT.min(b.height) {
+        return ([None; 2], None);
     }
+    let side = [(ResizeEdge::Left, x - b.x, b.x), (ResizeEdge::Right, b.x + b.width - x, b.x + b.width)]
+        .into_iter()
+        .filter(|(_, distance, _)| *distance <= EDGE_REACH)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let bottom = (b.y + b.height - y <= contact_gestures::inward_edge_reach(scrolls)).then_some(b.y + b.height);
+    box_reach([x, y], side.map(|(edge, distance, line)| (edge, distance.max(0.), line)), bottom, contact, target)
+}
+
+fn box_outside_reach(
+    b: Bounds,
+    has_tabs: bool,
+    [x, y]: [f32; 2],
+    target: impl Fn(ResizeEdge) -> EdgeTarget,
+) -> ([Option<Reach>; 2], Option<Reach>) {
+    let top = b.y + if has_tabs { TAB_BAR_HEIGHT.min(b.height) } else { 0.0 };
+    let side = [(ResizeEdge::Left, b.x - x, b.x), (ResizeEdge::Right, x - b.x - b.width, b.x + b.width)]
+        .into_iter()
+        .find(|(_, distance, _)| (0.0..=EDGE_REACH).contains(distance) && (top..=b.y + b.height + EDGE_REACH).contains(&y));
+    let below = y - b.y - b.height;
+    let bottom = ((0.0..=EDGE_REACH).contains(&below) && (b.x - EDGE_REACH..=b.x + b.width + EDGE_REACH).contains(&x))
+        .then_some(b.y + b.height);
+    box_reach([x, y], side, bottom, EdgeContact::Free, target)
+}
+
+pub fn quick_menu_edge_grab_at(
+    bounds: Bounds,
+    has_tabs: bool,
+    scrolls: bool,
+    point: [f32; 2],
+    kind: PointerKind,
+    contact: EdgeContact,
+    finger_drawing: bool,
+) -> Option<EdgeGrab> {
+    if contact == EdgeContact::Input {
+        return None;
+    }
+    let target = |edge| EdgeTarget::QuickMenu { edge };
+    let (edges, corner) = if bounds.contains(point[0], point[1]) {
+        box_inside_reach(bounds, has_tabs, scrolls, point, contact, target)
+    } else if kind == PointerKind::Touch && !finger_drawing {
+        box_outside_reach(bounds, has_tabs, point, target)
+    } else {
+        return None;
+    };
+    EdgeGrab::new(point, edges, corner)
 }
 
 #[cfg(test)]

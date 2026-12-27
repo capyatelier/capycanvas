@@ -151,7 +151,7 @@ impl Component for CapyComponent {
         Some(match ctx.layout().parts.workspace(*hit)? {
             W::GroupGrip { .. } | W::CollapsedColumnGrip { .. } => ctk::ContainerHandle::Grip,
             W::TabStripDrag { .. } => ctk::ContainerHandle::Title,
-            W::PanelTab { .. } | W::CollapsedColumnIcon { .. } => ctk::ContainerHandle::Tab,
+            W::PanelTab { .. } | W::QuickMenuTab { .. } | W::CollapsedColumnIcon { .. } => ctk::ContainerHandle::Tab,
             _ => return None,
         })
     }
@@ -460,8 +460,11 @@ impl Component for CapyComponent {
                         let has_dc = ctx.snapshot()
                             .and_then(|s| s.toolbar_tile(panel, *tile_id, *control))
                             .is_some_and(|v| v.double_click.is_some());
+                        let plain_pull = layer_ui::BubbleSource::tears_without_hold(*control)
+                            || (!matches!(panel, Panel::QuickMenuToolbar(_))
+                                && ctx.snapshot().is_some_and(|s| s.customization.quick_menu.is_some()));
                         (
-                            Some(ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::pull_out() } else { G::NONE }),
+                            Some(ctk::Pickup::Hold.offers() | if plain_pull { R::pull_out() } else { G::NONE }),
                             has_dc.then_some(T::CONTROL),
                         )
                     }
@@ -2100,7 +2103,8 @@ pub(crate) fn build_scene_inner(
                 let mut outlines = Vec::new();
                 if let Some(pair) = sheet_outline { push_pair(&mut outlines, pair); }
                 if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                    push_pair(&mut outlines, shown.outline());
+                    let (b, c) = shown.outline();
+                    push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
                 }
                 push_outline(&mut outlines, phone.grid);
                 Some((
@@ -2112,7 +2116,8 @@ pub(crate) fn build_scene_inner(
                 let qm = quick_menu?;
                 let mut outlines = Vec::new();
                 if let Some(shown) = drawers.iter().find(|shown| shown.anchor == qm.anchor) {
-                    push_pair(&mut outlines, shown.outline());
+                    let (b, c) = shown.outline();
+                    push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
                 }
                 if let Some(shown) = snap.customization.drawer.as_ref().and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
                     push_pair(&mut outlines, shown.outline());
@@ -2158,7 +2163,8 @@ pub(crate) fn build_scene_inner(
             }
             let quick_menu = snap.customization.quick_menu.as_ref();
             if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                push_pair(&mut outlines, shown.outline());
+                let (b, c) = shown.outline();
+                push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
             }
             if let Some((exp, _)) = expansion.as_ref() { push_outline(&mut outlines, exp.bounds); }
             let close_expanded = snap.customization.expanded.is_some() || drawer.is_some();
@@ -2675,6 +2681,12 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     }
     keys.extend(snap.bubbles.iter().filter_map(|b| b.view.card.as_ref().map(|card| ComponentKey::Panel(PanelSlot::Bubble(b.view.id), bubbles::card_panel(card)))));
     for key in state.panels.tearing_choice_mounts() {
+        if !keys.contains(&key) { keys.push(key); }
+    }
+    if let Some((panel, ..)) = state.workspace.dragged_tile()
+        && matches!(panel, Panel::QuickMenuToolbar(_))
+    {
+        let key = ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), panel);
         if !keys.contains(&key) { keys.push(key); }
     }
     keys.extend([ComponentKey::Launch, ComponentKey::WindowOutline]);

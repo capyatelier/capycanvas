@@ -747,3 +747,4 @@ quick-menu-removed-tile = Удалено: { $name }
 quick-menu-removed-tab = Вкладка «{ $name }» удалена
 quick-menu-removed-opener = Удалено: { $name }
 quick-menu-removed-menu = Меню «{ $name }» удалено
+quick-menu-reset-size-menu = Сбросить размер

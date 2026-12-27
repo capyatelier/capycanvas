@@ -747,3 +747,4 @@ quick-menu-removed-tile = { $name } removido
 quick-menu-removed-tab = { $name } removida
 quick-menu-removed-opener = { $name } removido
 quick-menu-removed-menu = { $name } excluído
+quick-menu-reset-size-menu = Redefinir tamanho

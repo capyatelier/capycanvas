@@ -1045,7 +1045,11 @@ impl ContentDrawer {
             anchor: DrawerAnchor::QuickMenu { menu: menu.id },
             columns: vec![vec![active]],
             dismissal: DrawerDismissal::OutsideContact,
-            tabs: (panels.len() > 1).then_some(DrawerTabs { group: menu.id, panels, active }),
+            tabs: (panels.len() > 1).then_some(DrawerTabs {
+                group: crate::quick_menu_tab_group(menu.id),
+                panels,
+                active,
+            }),
             compact: false,
             quick_menu: Some(QuickMenuDrawer { menu: menu.id, origin, top_left, tab_size, opened_by_keyboard }),
         }
@@ -1345,22 +1349,7 @@ impl ContentDrawer {
         }
         if let (DrawerAnchor::QuickMenu { .. }, Some(qm)) = (self.anchor, &self.quick_menu) {
             let active = self.columns.first().and_then(|c| c.first()).copied()?;
-            let [left, top, right, bottom] = safe_area;
-            let margin_l = left.max(WORKSPACE_SPACING);
-            let margin_t = top.max(WORKSPACE_SPACING);
-            let margin_r = right.max(WORKSPACE_SPACING);
-            let margin_b = bottom.max(WORKSPACE_SPACING);
-            let mut available = Bounds {
-                x: margin_l,
-                y: margin_t,
-                width: (viewport[0] - margin_l - margin_r).max(1.0),
-                height: (viewport[1] - margin_t - margin_b).max(1.0),
-            };
-            if let Some(phone) = phone
-                && let Some(clamped) = available.intersection(phone.clear_area)
-            {
-                available = clamped;
-            }
+            let available = quick_menu_available_area(phone.as_ref(), safe_area, viewport);
             let natural_w = if let Some([w, _]) = qm.tab_size {
                 w
             } else if active.kind() == PanelKind::Tiles {
@@ -1373,23 +1362,9 @@ impl ContentDrawer {
             let icon_only_w = PANEL_CONTROL_METRICS.tab_bar_height;
             let tab_floor = self.tabs.as_ref().map_or(0.0, |t| t.panels.len() as f32 * icon_only_w);
             let width = natural_w.max(tab_floor).min(available.width).max(1.0);
-            let tab_presentations = if let Some(tabs) = &self.tabs {
-                let active_index = tabs.panels.iter().position(|p| *p == tabs.active).unwrap_or(0);
-                let widths: Vec<[f32; 2]> = tabs
-                    .panels
-                    .iter()
-                    .map(|panel| {
-                        layout
-                            .measurements
-                            .iter()
-                            .find(|m| m.panel == *panel && m.tab_widths[0] > 0.0)
-                            .map_or([f32::INFINITY, icon_only_w], |m| m.tab_widths)
-                    })
-                    .collect();
-                crate::quick_menus::quick_menu_tab_presentations(width, &widths, active_index)
-            } else {
-                Vec::new()
-            };
+            let tab_presentations = self.tabs.as_ref().map_or_else(Vec::new, |tabs| {
+                vec![TabPresentation { show_icon: true, show_name: false, hover_bottom: [0; 2] }; tabs.panels.len()]
+            });
             let corner_radius = (active.kind() == PanelKind::Tiles)
                 .then(|| layout.panel(active).ok().map(|p| p.tile_style.corner_radius() + TOOLBAR_PADDING))
                 .flatten();
@@ -1597,6 +1572,30 @@ impl ContentDrawer {
         })
     }
 
+}
+
+pub(crate) fn quick_menu_available_area(
+    phone: Option<&crate::PhoneLayout>,
+    safe_area: [f32; 4],
+    viewport: [f32; 2],
+) -> Bounds {
+    let [left, top, right, bottom] = safe_area;
+    let margin_l = left.max(WORKSPACE_SPACING);
+    let margin_t = top.max(WORKSPACE_SPACING);
+    let margin_r = right.max(WORKSPACE_SPACING);
+    let margin_b = bottom.max(WORKSPACE_SPACING);
+    let mut available = Bounds {
+        x: margin_l,
+        y: margin_t,
+        width: (viewport[0] - margin_l - margin_r).max(1.0),
+        height: (viewport[1] - margin_t - margin_b).max(1.0),
+    };
+    if let Some(phone) = phone
+        && let Some(clamped) = available.intersection(phone.clear_area)
+    {
+        available = clamped;
+    }
+    available
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1849,7 +1848,10 @@ impl DrawerMeasure {
             let width = self.placement.bounds.width;
             let available = self.available;
             let h = match qm.tab_size {
-                Some([_, h]) => h.min(available.height),
+                Some([_, h]) => {
+                    let h = if qm.active.kind() == PanelKind::Tiles { h.max(height) } else { h };
+                    h.min(available.height)
+                }
                 None => {
                     let cap = if qm.active.kind() == PanelKind::Tiles || qm.active == Panel::Color {
                         available.height
@@ -1989,7 +1991,6 @@ impl CustomizationState {
                     scrolls: layout.panel_scrolls(active, bounds.height - TAB_BAR_HEIGHT),
                     floating: false,
                     zen_kept: layout.shows_in_zen(group),
-                    resize_handles: Vec::new(),
                     tiles,
                 })
             })

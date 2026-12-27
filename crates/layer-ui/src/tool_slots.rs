@@ -810,12 +810,12 @@ impl DockLayout {
             _ => None,
         }
     }
-    pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
+    pub fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
         self.anchor_control_in(anchor, WorkspacePreset::Painter)
     }
 }
 impl UiState {
-    pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
+    pub fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
         self.workspace.layout.anchor_control_in(anchor, self.phone.preset)
     }
     pub(crate) fn slot_variant(&self, slot: ToolSlotId) -> ToolVariant {

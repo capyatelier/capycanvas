@@ -1318,3 +1318,4 @@ quick-menu-removed-tile = { $name } dihapus
 quick-menu-removed-tab = { $name } dihapus
 quick-menu-removed-opener = { $name } dihapus
 quick-menu-removed-menu = { $name } dihapus
+quick-menu-reset-size-menu = Atur Ulang Ukuran

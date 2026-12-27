@@ -501,7 +501,7 @@ fn update_leaf_bounds<C: Component>(
     let ((hit, stored), _) = g.paths.first_mut()?.first_mut()?;
     let (live, in_bounds) = match hits_and_scrolls {
         Some((hits, scrolls)) => match hits.target_bounds(scrolls, &hit.owner, &hit.target, *stored) {
-            Some((rect, mask)) => { *stored = rect; (Some(rect), point_in_expanded_bounds(rect, mask, pos, g.policy.slop)) }
+            Some((rect, mask)) => { *stored = rect; (Some(rect), point_in_expanded_bounds(rect, mask, pos, g.policy.slop, hits.corner_curve())) }
             None => (None, false),
         },
         None if !stored.is_empty() => (Some(*stored), point_in_expanded_rect(*stored, pos, g.policy.slop)),
@@ -1343,6 +1343,13 @@ impl<C: Component> Components<C> {
                         let ev = g.event(*intent, event.phase, first, event.now_ns, event.device_ns);
                         out.merge(self.route_input(&hit.owner, ctx, Some(hit), *rect, ComponentInput::ContactGesture(&ev)));
                     }
+                } else if *intent == Intent::Tap(1)
+                    && g.down.as_ref().is_some_and(PointerEvent::click_dismiss)
+                {
+                    self.interaction.clicks[lane.index()].clear();
+                    g.down = None;
+                    out.consumed = true;
+                    out.contact_dismissed = true;
                 } else if *intent != Intent::Hold || g.hold_drag && (g.down.is_none() || phase == Phase::Move && g.recognizer.moved()) {
                     if matches!(intent, Intent::Drag(_)) && g.down.is_some() && phase != Phase::Move {
                         if let Some(&idx) = self.index.get(&hit.owner)

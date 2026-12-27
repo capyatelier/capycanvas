@@ -1176,6 +1176,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.push_cursor(rect, cursor, true, None, target);
     }
 
+    pub fn hit_unconditional_masked(&mut self, rect: Rect, mask: ctk_scene::HitMask, cursor: CursorIcon, target: T) {
+        self.last_control_key = None;
+        self.out.hits.push_masked(rect, mask, cursor, None, target);
+    }
+
     pub fn hit_unconditional_shaped(
         &mut self,
         rect: Rect,

@@ -16968,7 +16968,7 @@ fn p3_9_the_session_learns_a_menu_closed_on_the_next_frame_however_it_closed() {
     let snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap, 1);
     host.build_scene(viewport, 1.0, Some(true), 2);
-    let popup_open = |built: &crate::BuiltScene| built.chrome.map(|(_, facts, _)| facts.popup_open);
+    let popup_open = |built: &crate::BuiltScene| built.chrome.as_ref().map(|(_, facts, _)| facts.popup_open);
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 3));
     assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 4)), Some(true), "an opened menu is reported with the frame");
     assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 5)), None, "an unchanged fact is not reported again");

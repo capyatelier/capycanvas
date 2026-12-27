@@ -744,3 +744,4 @@ quick-menu-removed-tile = Removed { $name }
 quick-menu-removed-tab = { $name } removed
 quick-menu-removed-opener = Removed { $name }
 quick-menu-removed-menu = { $name } deleted
+quick-menu-reset-size-menu = Reset Size

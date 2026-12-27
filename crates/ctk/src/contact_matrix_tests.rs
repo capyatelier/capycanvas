@@ -3686,3 +3686,374 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
     let pen_d2 = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(220), PalmTouch::NONE);
     assert_eq!(pen_d2.intents_vec(), vec![Msg::Tap(Target::DialA, Down, 2)]);
 }
+
+#[test]
+fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
+    use crate::dispatch::PointerPhase::{Cancel, Down, Move, Up};
+    use crate::DragClaim;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Target {
+        Direct,
+        Draggable,
+        ScrollViewport,
+        ScrollItem,
+        HoldDrag,
+        Chord,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Down(Target),
+        Click(Target),
+        Cancel(Target),
+        DragUp(Target),
+        LongPress(Target),
+        HoldDragUp(Target),
+        Chord(contact_gestures::Intent),
+    }
+
+    struct DismissComp {
+        scroll: ScrollView,
+        pool: crate::StableTransformPool<u8>,
+        binding: Option<ScrollBinding>,
+        direct_origin: Option<[f32; 2]>,
+        direct_dragged: bool,
+        hold_lifted: bool,
+    }
+
+    impl Component for DismissComp {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ScrollBinding;
+        type Target = Target;
+        type Msg = Msg;
+
+        fn key(&self) -> u8 { 0 }
+
+        fn scroll_area(ctx: &Self::EventCtx<'_>, target: &Self::Target) -> Option<ScrollBinding> {
+            matches!(target, Target::ScrollViewport).then_some(*ctx)
+        }
+
+        fn scroll_view<'a, 'b>(&'a mut self, _: &'a mut ScrollBinding, target: &Self::Target) -> Option<&'a mut ScrollView> {
+            matches!(target, Target::ScrollViewport).then_some(&mut self.scroll)
+        }
+
+        fn gesture_offers(_: &ScrollBinding, target: &Self::Target, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match target {
+                Target::Direct => crate::LeafOffers::NONE,
+                Target::Draggable => (GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)).into(),
+                Target::ScrollViewport => GestureOffers::NONE.into(),
+                Target::ScrollItem => GestureOffers::TAP_YIELDING_DRAGS.into(),
+                Target::HoldDrag => (GestureOffers::TAP | GestureOffers::HOLD_DRAG).into(),
+                Target::Chord => (GestureOffers::TAP | GestureOffers::TRANSFORM | GestureOffers::MULTI_TAP).into(),
+            }
+        }
+
+        fn holds_from_mouse(_: &ScrollBinding, target: &Self::Target) -> bool {
+            *target == Target::HoldDrag
+        }
+
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>) {
+            out.hit(Rect::new(20.0, 20.0, 120.0, 44.0), Target::Direct);
+            out.hit(Rect::new(20.0, 80.0, 120.0, 44.0), Target::Draggable);
+            let scroll_vp = Rect::new(200.0, 20.0, 120.0, 120.0);
+            let spec = crate::ScrollSpec {
+                key: 1u8,
+                viewport: scroll_vp,
+                content_height: 400.0,
+                offset_y: self.scroll.offset_y(),
+                axis: contact_gestures::Axis::Vertical,
+            };
+            self.binding = Some(out.with_scroll(&self.pool, spec, |_, _| Target::ScrollViewport, |out, scope| {
+                out.hit(Rect::new(210.0, 40.0, 100.0, 40.0), Target::ScrollItem);
+                ScrollBinding {
+                    built_offset_y: scope.offset_y,
+                    scroll_id: scope.scroll_id,
+                    transform_id: scope.transform,
+                    viewport_rect: scroll_vp,
+                    max_scroll_y: scope.max_scroll_y,
+                    axis: contact_gestures::Axis::Vertical,
+                }
+            }));
+            out.hit(Rect::new(20.0, 160.0, 120.0, 44.0), Target::HoldDrag);
+            out.hit(Rect::new(200.0, 180.0, 140.0, 120.0), Target::Chord);
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut ScrollBinding,
+            hit: Option<&RoutedHit<Self::Target, Self::Key>>,
+            _: Rect,
+            input: ComponentInput<'_, Self::Target, Self::Key>,
+        ) -> Update<Self::Msg> {
+            let Some(target) = hit.map(|h| h.target) else { return Update::ignored() };
+            match input {
+                ComponentInput::LongPress(_) => {
+                    self.hold_lifted = true;
+                    Update::intent(Msg::LongPress(target))
+                }
+                ComponentInput::ContactGesture(g) => Update::intent(Msg::Chord(g.intent)),
+                ComponentInput::Pointer(ev, _) => match ev.phase {
+                    Down => {
+                        if target == Target::Direct {
+                            self.direct_origin = Some(ev.pos);
+                            self.direct_dragged = false;
+                        }
+                        Update::intent(Msg::Down(target)).with_capture()
+                    }
+                    Move => {
+                        if target == Target::Direct && self.direct_origin.is_some_and(|o| ev.moved_past(o)) {
+                            self.direct_dragged = true;
+                        }
+                        Update::consumed()
+                    }
+                    Up => {
+                        let msg = if ev.activation().is_some() && !(target == Target::Direct && self.direct_dragged) {
+                            Msg::Click(target)
+                        } else if target == Target::HoldDrag && self.hold_lifted {
+                            self.hold_lifted = false;
+                            Msg::HoldDragUp(target)
+                        } else {
+                            Msg::DragUp(target)
+                        };
+                        self.direct_origin = None;
+                        self.direct_dragged = false;
+                        Update::intent(msg).with_release()
+                    }
+                    Cancel | PointerPhase::Leave => {
+                        self.direct_origin = None;
+                        self.direct_dragged = false;
+                        self.hold_lifted = false;
+                        Update::intent(Msg::Cancel(target)).with_release()
+                    }
+                },
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [400.0, 400.0];
+    let direct_r = Rect::new(20.0, 20.0, 120.0, 44.0);
+    let drag_r = Rect::new(20.0, 80.0, 120.0, 44.0);
+    let scroll_item = Rect::new(210.0, 40.0, 100.0, 40.0);
+    let hold_r = Rect::new(20.0, 160.0, 120.0, 44.0);
+    let chord_r = Rect::new(200.0, 180.0, 140.0, 120.0);
+
+    let ms = |n: u64| n * 1_000_000;
+    let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    struct DismissState {
+        binding: ScrollBinding,
+        shell: WindowShell<u8, u8, Target, u8>,
+    }
+
+    impl AsMut<WindowShell<u8, u8, Target, u8>> for DismissState {
+        fn as_mut(&mut self) -> &mut WindowShell<u8, u8, Target, u8> { &mut self.shell }
+    }
+
+    let make = || {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DismissComp {
+            scroll: ScrollView::new(ScrollAreaKey(1)),
+            pool: crate::StableTransformPool::new(),
+            binding: None,
+            direct_origin: None,
+            direct_dragged: false,
+            hold_lifted: false,
+        });
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut target = assembly.splice_target();
+        c.build_scene(&(), vp, 1.0, &mut target);
+        let binding = c.get(&0).unwrap().binding.expect("scroll binding");
+        let state = DismissState {
+            binding,
+            shell: WindowShell::new(0, 0, [Target::Direct; 3], ctk_scene::CornerCurve::SQUIRCLE),
+        };
+        (c, state, assembly.hits)
+    };
+    let send = |c: &mut Components<DismissComp>, state: &mut DismissState, hits: &OwnedHits<Target, u8>, src, phase, pos, t, arm: bool| {
+        let mut ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+        if arm {
+            ev = ev.with_click_dismiss();
+        }
+        dispatch_pointer_event(c, hits, state, &[], ev, |_, _, _, _, _| false, |s, _| s.binding)
+    };
+    let devices = [
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+        ("pen", PointerSource::Pen { tool_id: 7 }),
+        ("finger", PointerSource::Touch { id: 1 }),
+    ];
+
+    for (name, src) in devices {
+        let (mut c, mut shell, hits) = make();
+        let p = center(direct_r);
+        let d = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
+        assert!(!d.contact_dismissed, "{name} direct down");
+        let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(30), false);
+        assert!(u.contact_dismissed, "{name} direct click dismisses");
+        assert_eq!(u.intents_vec(), vec![Msg::Cancel(Target::Direct)], "{name} direct click cancels pressed part");
+
+        let p2 = center(drag_r);
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p2, ms(100), true);
+        let u2 = send(&mut c, &mut shell, &hits, src, Up, p2, ms(120), false);
+        assert!(u2.contact_dismissed, "{name} gesture click dismisses");
+        assert!(u2.intents_vec().is_empty(), "{name} gesture click never activates target");
+
+        let (mut c, mut shell, hits) = make();
+        let p = [direct_r.x + 12.0, direct_r.y + 22.0];
+        let far = [direct_r.x + 60.0, direct_r.y + 22.0];
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
+        let _ = send(&mut c, &mut shell, &hits, src, Move, far, ms(20), false);
+        let _ = send(&mut c, &mut shell, &hits, src, Move, p, ms(30), false);
+        let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(40), false);
+        assert!(!u.contact_dismissed, "{name} direct drag past slop and back never dismisses");
+        assert_eq!(u.intents_vec(), vec![Msg::DragUp(Target::Direct)]);
+
+        let p = [drag_r.x + 12.0, drag_r.y + 22.0];
+        let far = [drag_r.x + 60.0, drag_r.y + 22.0];
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(100), true);
+        let _ = send(&mut c, &mut shell, &hits, src, Move, far, ms(110), false);
+        let _ = send(&mut c, &mut shell, &hits, src, Move, p, ms(120), false);
+        let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(130), false);
+        assert!(!u.contact_dismissed, "{name} gesture drag past slop and back never dismisses");
+        assert_eq!(u.intents_vec(), vec![Msg::DragUp(Target::Draggable)]);
+
+        let (mut c, mut shell, hits) = make();
+        let p = center(hold_r);
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
+        let theme = DefaultTheme::dark();
+        let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let tick = dispatch_timers(&mut c, &mut shell, ms(10) + LONG_PRESS_NS, &tip_style, |s| s.binding);
+        assert!(!tick.contact_dismissed);
+        assert_eq!(tick.intents_vec(), vec![Msg::LongPress(Target::HoldDrag)], "{name} hold lifts");
+        let _ = send(&mut c, &mut shell, &hits, src, Move, [p[0] + 30.0, p[1]], ms(20) + LONG_PRESS_NS, false);
+        let u = send(&mut c, &mut shell, &hits, src, Up, [p[0] + 30.0, p[1]], ms(30) + LONG_PRESS_NS, false);
+        assert!(!u.contact_dismissed, "{name} hold then drag never dismisses");
+        assert_eq!(u.intents_vec(), vec![Msg::HoldDragUp(Target::HoldDrag)]);
+
+        let (mut c, mut shell, hits) = make();
+        let p = center(direct_r);
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
+        let can = send(&mut c, &mut shell, &hits, src, Cancel, p, ms(20), false);
+        assert!(!can.contact_dismissed, "{name} cancelled contact never dismisses");
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(50), false);
+        let ok = send(&mut c, &mut shell, &hits, src, Up, p, ms(70), false);
+        assert!(!ok.contact_dismissed && ok.intents_vec() == vec![Msg::Click(Target::Direct)], "{name} next click works after cancel");
+    }
+
+    for (name, src) in [("pen", PointerSource::Pen { tool_id: 7 }), ("finger", PointerSource::Touch { id: 1 })] {
+        let (mut c, mut shell, hits) = make();
+        let p = center(scroll_item);
+        let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
+        let _ = send(&mut c, &mut shell, &hits, src, Move, [p[0], p[1] - 40.0], ms(20), false);
+        let u = send(&mut c, &mut shell, &hits, src, Up, [p[0], p[1] - 40.0], ms(40), false);
+        assert!(!u.contact_dismissed, "{name} scroll never dismisses");
+        assert!(c.get(&0).unwrap().scroll.offset_y() > 0.0, "{name} scroll moved");
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let p = center(scroll_item);
+        let _ = send(&mut c, &mut shell, &hits, mouse, Down, p, ms(10), true);
+        let wheel = crate::dispatch::ScrollInput::new(p, [0.0, 40.0], ms(20));
+        let w = crate::host::dispatch_wheel(&mut c, &mut shell, &hits, &wheel, &[], |s, _| s.binding);
+        assert!(!w.contact_dismissed);
+        let offset_y = c.get(&0).unwrap().scroll.offset_y();
+        assert!(offset_y > 0.0, "mouse wheel scroll moved");
+        let scrolls = [crate::ScrollHitOffset {
+            scroll_id: shell.binding.scroll_id,
+            viewport_rect: shell.binding.viewport_rect,
+            delta_y: -(offset_y - shell.binding.built_offset_y),
+            offset_y: Some(offset_y),
+            axis: shell.binding.axis,
+            coasting: false,
+        }];
+        let u = dispatch_pointer_event(
+            &mut c,
+            &hits,
+            &mut shell,
+            &scrolls,
+            PointerEvent::from_source(mouse, Up, p, vp, ms(30)).with_device_ns(ms(30)),
+            |_, _, _, _, _| false,
+            |s, _| s.binding,
+        );
+        assert!(!u.contact_dismissed, "scrolled-away item is no longer an activating click");
+        assert!(!u.intents_vec().contains(&Msg::Click(Target::ScrollItem)), "mouse wheel scroll must not run scrolled-away control");
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let pen = PointerSource::Pen { tool_id: 7 };
+        let p_mouse = center(direct_r);
+        let p_pen = center(drag_r);
+        let _ = send(&mut c, &mut shell, &hits, mouse, Down, p_mouse, ms(10), true);
+        let _ = send(&mut c, &mut shell, &hits, pen, Down, p_pen, ms(20), true);
+        let u_pen = send(&mut c, &mut shell, &hits, pen, Up, p_pen, ms(30), false);
+        assert!(u_pen.contact_dismissed, "pen tap elsewhere dismisses");
+        let u_mouse = send(&mut c, &mut shell, &hits, mouse, Up, p_mouse, ms(40), false);
+        assert!(u_mouse.contact_dismissed, "held mouse click still dismisses after pen press elsewhere");
+        assert_eq!(u_mouse.intents_vec(), vec![Msg::Cancel(Target::Direct)], "held mouse must not emit Click");
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let pen = PointerSource::Pen { tool_id: 7 };
+        let p_pen = center(drag_r);
+        let p_scroll = center(scroll_item);
+        let _ = send(&mut c, &mut shell, &hits, pen, Down, p_pen, ms(10), true);
+        let wheel = crate::dispatch::ScrollInput::new(p_scroll, [0.0, 40.0], ms(20));
+        let w = crate::host::dispatch_wheel(&mut c, &mut shell, &hits, &wheel, &[], |s, _| s.binding);
+        assert!(!w.contact_dismissed);
+        assert!(c.get(&0).unwrap().scroll.offset_y() > 0.0, "mouse wheel scrolled list");
+        let u_pen = send(&mut c, &mut shell, &hits, pen, Up, p_pen, ms(30), false);
+        assert!(u_pen.contact_dismissed, "pen tap still dismisses after mouse wheel scroll elsewhere");
+        assert!(u_pen.intents_vec().is_empty(), "pen tap must not run control after wheel scroll elsewhere");
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let key = crate::KeyPress {
+            keysym: b'y' as u32,
+            utf8: "y".into(),
+            modifiers: crate::KeyModifiers::default(),
+        };
+        let p = center(direct_r);
+        let _ = send(&mut c, &mut shell, &hits, mouse, Down, p, ms(10), true);
+        let _ = c.route_input(&0, &mut shell.binding, None, Rect::ZERO, ComponentInput::Key(&key, crate::KeyPhase::Down(None)));
+        let u = send(&mut c, &mut shell, &hits, mouse, Up, p, ms(30), false);
+        assert!(u.contact_dismissed, "key routed between down and up preserves click dismiss");
+        assert_eq!(u.intents_vec(), vec![Msg::Cancel(Target::Direct)], "key between down and up must not let control run");
+    }
+
+    let (mut c, mut shell, hits) = make();
+    let f1 = PointerSource::Touch { id: 1 };
+    let f2 = PointerSource::Touch { id: 2 };
+    let p1 = [chord_r.x + 30.0, chord_r.y + 40.0];
+    let p2 = [chord_r.x + 90.0, chord_r.y + 40.0];
+    let _ = send(&mut c, &mut shell, &hits, f1, Down, p1, ms(10), true);
+    let _ = send(&mut c, &mut shell, &hits, f2, Down, p2, ms(20), true);
+    let u2 = send(&mut c, &mut shell, &hits, f2, Up, p2, ms(40), false);
+    let u1 = send(&mut c, &mut shell, &hits, f1, Up, p1, ms(50), false);
+    assert!(!u2.contact_dismissed && !u1.contact_dismissed, "second finger joining a gesture never dismisses");
+
+    let (mut c, mut shell, hits) = make();
+    let p = center(direct_r);
+    let _ = send(&mut c, &mut shell, &hits, f1, Down, p, ms(10), true);
+    let _ = send(&mut c, &mut shell, &hits, f2, Down, center(drag_r), ms(20), false);
+    let u2 = send(&mut c, &mut shell, &hits, f2, Up, center(drag_r), ms(30), false);
+    let u1 = send(&mut c, &mut shell, &hits, f1, Up, p, ms(40), false);
+    assert!(!u2.contact_dismissed && u1.contact_dismissed, "ignored second finger leaves direct click dismiss armed");
+    assert_eq!(u1.intents_vec(), vec![Msg::Cancel(Target::Direct)], "ignored second finger must not let direct control run");
+
+    let (mut c, mut shell, hits) = make();
+    let p = center(direct_r);
+    let _ = send(&mut c, &mut shell, &hits, f1, Down, p, ms(10), false);
+    let _ = send(&mut c, &mut shell, &hits, f2, Down, center(drag_r), ms(20), true);
+    let u2 = send(&mut c, &mut shell, &hits, f2, Up, center(drag_r), ms(30), false);
+    let u1 = send(&mut c, &mut shell, &hits, f1, Up, p, ms(40), false);
+    assert!(!u2.contact_dismissed && !u1.contact_dismissed, "second finger while another touch holds capture never hijacks it");
+    assert_eq!(u1.intents_vec(), vec![Msg::Click(Target::Direct)]);
+}

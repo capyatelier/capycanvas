@@ -168,7 +168,7 @@ pub enum PointerButton {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChromeFacts {
     /// Native title-bar grab (or DOM header contact), including WM-owned grabs.
     pub held: bool,
@@ -187,6 +187,10 @@ pub struct ChromeFacts {
     pub drawer_connection: Option<crate::Bounds>,
     #[serde(default)]
     pub quick_menu: Option<crate::Bounds>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_menu_tabs: Vec<crate::Bounds>,
+    #[serde(default)]
+    pub keep_quick_menu: bool,
     /// Native/DOM tab hit for the current contact; labels have host-measured widths.
     #[serde(default)]
     pub contact_tab: Option<crate::Panel>,

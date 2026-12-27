@@ -1377,6 +1377,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let control = |anchor| layout.anchor_control(anchor).and_then(BubbleSource::for_control).ok_or_else(unavailable);
         Ok(match grab {
             BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => (self.bubble(id)?.source, None),
+            BubbleGrab::Tile { panel: Panel::QuickMenuToolbar(toolbar), tile } => (
+                control(DrawerAnchor::Tile { panel: Panel::QuickMenuToolbar(toolbar), tile })?,
+                self.quick_menu_current_bounds(viewport),
+            ),
             BubbleGrab::Tile { panel, tile } => (
                 control(DrawerAnchor::Tile { panel, tile })?,
                 self.layout(viewport).groups.iter().find(|g| g.panels.contains(&panel)).map(|g| g.bounds),
@@ -1389,11 +1393,55 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
+    fn bubble_grab_quick_menu_control(&self, grab: BubbleGrab) -> Option<ToolbarControl> {
+        match grab {
+            BubbleGrab::Tile { panel: Panel::QuickMenuToolbar(_), .. } => None,
+            BubbleGrab::Tile { panel, tile } => self
+                .state
+                .workspace
+                .layout
+                .anchor_control(DrawerAnchor::Tile { panel, tile }),
+            BubbleGrab::Header { id } => self
+                .state
+                .workspace
+                .layout
+                .anchor_control(DrawerAnchor::Header { id }),
+            BubbleGrab::Variant { variant } => BubbleSource::for_variant(variant)?.control(),
+            BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => self.bubble(id).ok()?.source.control(),
+        }
+    }
+
+    pub(crate) fn cancel_active_bubble_drag(&mut self) -> GateResult<bool> {
+        self.state.customization.quick_menu_drag = None;
+        let _ = self.quick_menu_restore_pre_drag_tab();
+        if self.bubble_state.pending_drag.take().is_some() {
+            return Ok(true);
+        }
+        if self.bubble_state.drag.take().is_some() {
+            if let Some(before) = self.bubble_state.drag_desk.take() {
+                self.bubble_state.desk.cancel(before);
+            }
+            self.bubble_state.desk.home(false);
+            self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
+            self.sync_bubbles();
+            self.refresh_commands();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> GateResult<UiChange> {
+        use super::quick_menu_session::{QuickMenuDragOutcome, QuickMenuDropSource};
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
         }
+        let qm_source = self
+            .quick_menu_is_open()
+            .then(|| self.bubble_grab_quick_menu_control(grab))
+            .flatten()
+            .map(QuickMenuDropSource::ExternalControl);
+        let had_overlay = self.state.customization.quick_menu_drag.is_some();
         if phase == ContactPhase::Down {
             if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
                 let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
@@ -1402,25 +1450,71 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
             }
-            if !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. }) && !self.can_take_bubble(grab, position, viewport) {
+            let over_qm = match qm_source {
+                Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, |_| Ok(()))? == QuickMenuDragOutcome::OverMenu,
+                None => false,
+            };
+            if !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. })
+                && (over_qm || !self.can_take_bubble(grab, position, viewport))
+            {
                 self.grab_source(grab, viewport)?;
-                self.bubble_state.pending_drag=Some(grab);
-                return Ok(UiChange::default());
+                self.bubble_state.pending_drag = Some(grab);
+                let regions = if self.state.customization.quick_menu_drag.is_some() { regions::CUSTOMIZATION } else { 0 };
+                return Ok(self.changed(regions, false));
             }
             return self.lift_bubble(grab, position, viewport);
         }
-        let mut change = UiChange::default();
-        if let Some(pending)=self.bubble_state.pending_drag {
-            if pending!=grab{return Ok(UiChange::default());}
-            if matches!(phase,ContactPhase::Move|ContactPhase::Up) && self.can_take_bubble(pending,position,viewport) {
-                self.bubble_state.pending_drag=None;
-                change = self.lift_bubble(pending,position,viewport)?;
-            } else {
-                if matches!(phase,ContactPhase::Up|ContactPhase::Cancel){self.bubble_state.pending_drag=None;}
+        if phase == ContactPhase::Cancel {
+            let had_pre_drag = self.quick_menu.pre_drag_tab.is_some();
+            let canceled = self.cancel_active_bubble_drag()?;
+            let regions = if canceled { regions::BUBBLES | regions::COMMANDS } else { 0 }
+                | if had_overlay || had_pre_drag { regions::CUSTOMIZATION | regions::LAYOUT } else { 0 };
+            return Ok(self.changed(regions, false));
+        }
+        if let Some(pending) = self.bubble_state.pending_drag {
+            if pending != grab {
                 return Ok(UiChange::default());
             }
+        } else if let Some(drag) = self.bubble_state.drag {
+            if matches!(grab, BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } if id != drag.id) {
+                return Ok(UiChange::default());
+            }
+        } else {
+            return Ok(UiChange::default());
         }
-        let Some(drag) = self.bubble_state.drag else { return Ok(UiChange::default()) };
+        let mut change = UiChange::default();
+        let qm_outcome = match qm_source {
+            Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, |s| {
+                s.cancel_active_bubble_drag()?;
+                Ok(())
+            })?,
+            None => {
+                self.state.customization.quick_menu_drag = None;
+                QuickMenuDragOutcome::Outside(0)
+            }
+        };
+        if let QuickMenuDragOutcome::Dropped(committed) = qm_outcome {
+            return Ok(self.changed(regions::BUBBLES | regions::CUSTOMIZATION | regions::COMMANDS | committed, false));
+        }
+        if let QuickMenuDragOutcome::Outside(restored) = qm_outcome && restored != 0 {
+            change = change.merged(self.changed(restored, false));
+        }
+        let over_qm = qm_outcome == QuickMenuDragOutcome::OverMenu;
+        if had_overlay || self.state.customization.quick_menu_drag.is_some() {
+            change = change.merged(self.changed(regions::CUSTOMIZATION, false));
+        }
+        if let Some(pending) = self.bubble_state.pending_drag {
+            if !over_qm && matches!(phase, ContactPhase::Move | ContactPhase::Up) && self.can_take_bubble(pending, position, viewport) {
+                self.bubble_state.pending_drag = None;
+                change = change.merged(self.lift_bubble(pending, position, viewport)?);
+            } else {
+                if phase == ContactPhase::Up {
+                    self.bubble_state.pending_drag = None;
+                }
+                return Ok(change);
+            }
+        }
+        let Some(drag) = self.bubble_state.drag else { return Ok(change) };
         let exiting = matches!(phase, ContactPhase::Move | ContactPhase::Up) && viewport == drag.viewport
             && (0..2).any(|axis| position[axis] <= EDGE_DISMISS_DISTANCE && position[axis] < drag.position[axis]
                 || position[axis] >= viewport[axis] - EDGE_DISMISS_DISTANCE && position[axis] > drag.position[axis]);
@@ -1434,7 +1528,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match phase {
             ContactPhase::Move if present => {
                 self.bubble_state.desk.drag(center);
-                let homing = self.bubble_homing(viewport, position, drag.source);
+                let homing = !over_qm && self.bubble_homing(viewport, position, drag.source);
                 self.bubble_state.desk.home(homing);
                 return Ok(change);
             }
@@ -1473,9 +1567,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             _ => {
-                self.bubble_state.drag = None;
-                if let Some(before) = self.bubble_state.drag_desk.take() { self.bubble_state.desk.cancel(before); }
-                self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
+                self.cancel_active_bubble_drag()?;
+                return Ok(change.merged(self.changed(regions::BUBBLES | regions::COMMANDS, false)));
             }
         }
         self.sync_bubbles();

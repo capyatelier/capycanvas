@@ -3047,7 +3047,7 @@ mod tests {
                 for op in out.ops {
                     match op {
                         crate::host::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts: next, viewport: vp }) => {
-                            *facts = next;
+                            *facts = next.clone();
                             let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
                         }
                         crate::host::AppOutputOp::Action(crate::SessionCommand::Ui(a)) => actions.push(a),
@@ -3068,7 +3068,7 @@ mod tests {
                 let built = host.build_scene(viewport, 1.0, Some(true), *rev);
                 transient = built.scene.hit_regions.1;
                 if let Some((event, next, vp)) = built.chrome {
-                    *facts = next;
+                    *facts = next.clone();
                     let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
                 }
                 if built.actions.is_empty() {

@@ -32,6 +32,7 @@ pub struct EventOutcome<Op> {
     pub cursor_changed: bool,
     pub consumed: bool,
     pub suppressed: bool,
+    pub contact_dismissed: bool,
 }
 
 pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
@@ -67,6 +68,7 @@ impl<Op> Default for EventOutcome<Op> {
             cursor_changed: false,
             consumed: false,
             suppressed: false,
+            contact_dismissed: false,
         }
     }
 }
@@ -79,6 +81,7 @@ impl<Op> EventOutcome<Op> {
         self.a11y_changed |= other.a11y_changed;
         self.cursor_changed |= other.cursor_changed;
         self.consumed |= other.consumed;
+        self.contact_dismissed |= other.contact_dismissed;
     }
 }
 
@@ -527,6 +530,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             out.needs_rebuild = true;
         }
         out.consumed |= upd.consumed;
+        out.contact_dismissed |= upd.contact_dismissed;
     }
 
     pub fn activate_popup_item<C: Component<Key = O>, Msg>(

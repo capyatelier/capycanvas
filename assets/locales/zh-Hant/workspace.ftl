@@ -767,3 +767,4 @@ quick-menu-removed-tile = 已移除 { $name }
 quick-menu-removed-tab = 已移除 { $name }
 quick-menu-removed-opener = 已移除 { $name }
 quick-menu-removed-menu = 已刪除 { $name }
+quick-menu-reset-size-menu = 重設大小

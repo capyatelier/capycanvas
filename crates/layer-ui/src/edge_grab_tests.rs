@@ -19,7 +19,7 @@ fn axis_edge(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, axis: Axis)
 fn contact_edge(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, contact: EdgeContact, axis: Axis) -> Option<u32> {
     match r.edge_grab_at(point, kind, contact, false)?.edges[usize::from(axis == Axis::Vertical)]?.target {
         EdgeTarget::Divider { id, .. } => Some(id),
-        EdgeTarget::Floating { .. } => None,
+        EdgeTarget::Floating { .. } | EdgeTarget::QuickMenu { .. } => None,
     }
 }
 

@@ -767,3 +767,4 @@ quick-menu-removed-tile = { $name }を削除しました
 quick-menu-removed-tab = { $name }を削除しました
 quick-menu-removed-opener = { $name }を削除しました
 quick-menu-removed-menu = { $name }を削除しました
+quick-menu-reset-size-menu = サイズをリセット

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod column_stacks;
 #[path = "edge_grab.rs"]
 mod edge_grab;
-pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
+pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE, quick_menu_edge_grab_at};
 pub(crate) use edge_grab::edge_workspace_revision;
 #[path = "layout_columns.rs"]
 mod columns;
@@ -630,7 +630,7 @@ pub struct TileLayout {
 impl TileLayout {
     // Overflow is clipped, not scrolled. Preserve slot indices but never turn a
     // hidden tile into a visible insertion target at the panel edge.
-    fn drop_slot(&self, point: [f32; 2], width: f32, height: f32) -> Option<(usize, Bounds)> {
+    pub(crate) fn drop_slot(&self, point: [f32; 2], width: f32, height: f32) -> Option<(usize, Bounds)> {
         let clip = Bounds {
             width,
             height,
@@ -1794,6 +1794,17 @@ pub enum ResizeEdge {
     BottomRight,
 }
 impl ResizeEdge {
+    pub const HANDLE_HIT: f32 = 6.0;
+
+    pub fn outer_bounds(b: Bounds) -> Bounds {
+        Bounds {
+            x: b.x - Self::HANDLE_HIT,
+            y: b.y - Self::HANDLE_HIT,
+            width: b.width + 2.0 * Self::HANDLE_HIT,
+            height: b.height + 2.0 * Self::HANDLE_HIT,
+        }
+    }
+
     pub fn cursor(self) -> &'static str {
         match self {
             Self::Left | Self::Right => "ew-resize",
@@ -1802,31 +1813,67 @@ impl ResizeEdge {
             Self::TopRight | Self::BottomLeft => "nesw-resize",
         }
     }
-    pub fn handles(b: Bounds) -> Vec<FloatingResizeHandle> {
-        const HIT: f32 = 6.0;
-        let right = b.x + b.width;
-        let bottom = b.y + b.height;
+    pub fn handles(b: Bounds, radii: [f32; 4]) -> Vec<FloatingResizeHandle> {
+        let (hit, right, bottom) = (Self::HANDLE_HIT, b.x + b.width, b.y + b.height);
+        let max_r = b.width.min(b.height).max(0.0) * 0.5;
+        let [tl, tr, br, bl] = radii.map(|r| r.clamp(0.0, max_r));
+        let t = |r: f32, span: f32| (r * 0.5).min(span * 0.25);
+        let (lt, lb, rt, rb) = (t(tl, b.height), t(bl, b.height), t(tr, b.height), t(br, b.height));
+        let (tl_x, tr_x, bl_x, br_x) = (t(tl, b.width), t(tr, b.width), t(bl, b.width), t(br, b.width));
         [
-            (Self::Left, [b.x - HIT, b.y, HIT, b.height]),
-            (Self::Right, [right, b.y, HIT, b.height]),
-            (Self::Top, [b.x, b.y - HIT, b.width, HIT]),
-            (Self::Bottom, [b.x, bottom, b.width, HIT]),
-            (Self::TopLeft, [b.x - HIT, b.y - HIT, HIT, HIT]),
-            (Self::TopRight, [right, b.y - HIT, HIT, HIT]),
-            (Self::BottomLeft, [b.x - HIT, bottom, HIT, HIT]),
-            (Self::BottomRight, [right, bottom, HIT, HIT]),
+            (Self::TopLeft, [b.x - hit, b.y - hit, tl + hit, tl + hit]),
+            (Self::TopRight, [right - tr, b.y - hit, tr + hit, tr + hit]),
+            (Self::BottomLeft, [b.x - hit, bottom - bl, bl + hit, bl + hit]),
+            (Self::BottomRight, [right - br, bottom - br, br + hit, br + hit]),
+            (Self::Left, [b.x - hit, b.y + lt, hit, (b.height - lt - lb).max(0.0)]),
+            (Self::Right, [right, b.y + rt, hit, (b.height - rt - rb).max(0.0)]),
+            (Self::Top, [b.x + tl_x, b.y - hit, (b.width - tl_x - tr_x).max(0.0), hit]),
+            (Self::Bottom, [b.x + bl_x, bottom, (b.width - bl_x - br_x).max(0.0), hit]),
         ]
         .into_iter()
-        .map(|(edge, [x, y, width, height])| FloatingResizeHandle {
-            edge,
-            bounds: Bounds {
-                x,
-                y,
-                width,
-                height,
-            },
-        })
+        .map(|(edge, [x, y, width, height])| FloatingResizeHandle { edge, bounds: Bounds { x, y, width, height } })
         .collect()
+    }
+
+    pub fn resize_bounds(
+        self,
+        start: Bounds,
+        delta: [f32; 2],
+        min_size: [f32; 2],
+        limits: Bounds,
+    ) -> Result<Bounds, String> {
+        if !delta.into_iter().all(f32::is_finite)
+            || ![start.x, start.y, start.width, start.height, limits.x, limits.y, limits.width, limits.height]
+                .into_iter()
+                .all(f32::is_finite)
+            || start.width <= 0.0
+            || start.height <= 0.0
+            || limits.width <= 0.0
+            || limits.height <= 0.0
+        {
+            return Err("Invalid floating panel size".into());
+        }
+        let min_w = min_size[0].min(limits.width).max(1.0);
+        let min_h = min_size[1].min(limits.height).max(1.0);
+        let max_x = limits.x + limits.width;
+        let max_y = limits.y + limits.height;
+        let mut left = start.x;
+        let mut right = start.x + start.width;
+        let mut top = start.y;
+        let mut bottom = start.y + start.height;
+        if matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft) {
+            left = (left + delta[0]).clamp(limits.x, (right - min_w).max(limits.x));
+        }
+        if matches!(self, Self::Right | Self::TopRight | Self::BottomRight) {
+            right = (right + delta[0]).clamp(left + min_w, max_x.max(left + min_w));
+        }
+        if matches!(self, Self::Top | Self::TopLeft | Self::TopRight) {
+            top = (top + delta[1]).clamp(limits.y, (bottom - min_h).max(limits.y));
+        }
+        if matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight) {
+            bottom = (bottom + delta[1]).clamp(top + min_h, max_y.max(top + min_h));
+        }
+        Ok(Bounds { x: left, y: top, width: right - left, height: bottom - top })
     }
 }
 
@@ -1848,7 +1895,6 @@ pub struct GroupPlacement {
     pub scrolls: bool,
     pub floating: bool,
     pub zen_kept: bool,
-    pub resize_handles: Vec<FloatingResizeHandle>,
     /// Content-local geometry for the current tool ribbon (no host tab inset math).
     pub tiles: Option<TileLayout>,
 }
@@ -1867,9 +1913,6 @@ impl GroupPlacement {
         if let Some(grip) = &mut self.footer_grip {
             *grip = Bounds { x: 0., y: (self.bounds.height - PANEL_GRIP_HEIGHT).max(0.),
                 width: self.bounds.width, height: PANEL_GRIP_HEIGHT.min(self.bounds.height) };
-        }
-        if self.floating {
-            self.resize_handles = ResizeEdge::handles(self.bounds);
         }
     }
 }
@@ -3640,20 +3683,24 @@ impl DockLayout {
             .unwrap_or(0.0)
     }
 
+    pub(crate) fn panel_min_width(panel: Panel) -> f32 {
+        match panel {
+            Panel::Layers => LAYERS_MIN_WIDTH,
+            Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes => BRUSH_SETS_MIN_WIDTH,
+            Panel::Tools | Panel::Brushes => TOOL_PANEL_MIN_WIDTH,
+            Panel::ToolSettings | Panel::Palettes | Panel::Histogram | Panel::Waveform
+            | Panel::Properties | Panel::Adjustments | Panel::Proof => PANEL_MIN_WIDTH,
+            Panel::Navigator => 192.0,
+            Panel::Color => 4.0 * TILE_SIZE,
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) | Panel::Sizes | Panel::Stats => 0.0,
+        }
+    }
+
     pub(crate) fn group_min_width(&self, group: u32) -> f32 {
         self.group_panels(group).map_or(0.0, |panels| {
             panels
                 .iter()
-                .map(|p| match p {
-                    Panel::Layers => LAYERS_MIN_WIDTH,
-                    Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes => BRUSH_SETS_MIN_WIDTH,
-                    Panel::Tools | Panel::Brushes => TOOL_PANEL_MIN_WIDTH,
-                    Panel::ToolSettings | Panel::Palettes | Panel::Histogram | Panel::Waveform
-                    | Panel::Properties | Panel::Adjustments | Panel::Proof => PANEL_MIN_WIDTH,
-                    Panel::Navigator => 192.0,
-                    Panel::Color => 4.0 * TILE_SIZE,
-                    Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) | Panel::Sizes | Panel::Stats => 0.0,
-                })
+                .map(|&p| Self::panel_min_width(p))
                 .fold(0.0, f32::max)
         })
     }
@@ -4699,7 +4746,6 @@ impl DockLayout {
             resolve_node(&floating.root, bounds, max_height, axis, self, &mut result, false);
             let group = result.groups.last_mut().unwrap();
             group.floating = true;
-            group.resize_handles = ResizeEdge::handles(bounds);
         }
         result
     }
@@ -4838,14 +4884,7 @@ impl DockLayout {
         delta: [f32; 2],
         viewport: [f32; 2],
     ) -> Result<(), String> {
-        if !viewport.into_iter().all(|v| v.is_finite() && v > 0.0)
-            || !delta.into_iter().all(f32::is_finite)
-            || ![start.x, start.y, start.width, start.height]
-                .into_iter()
-                .all(f32::is_finite)
-            || start.width <= 0.0
-            || start.height <= 0.0
-        {
+        if !viewport.into_iter().all(|v| v.is_finite() && v > 0.0) {
             return Err("Invalid floating panel size".into());
         }
         let minimum_width = self.group_min_width(group).max(TILE_SIZE);
@@ -4854,56 +4893,22 @@ impl DockLayout {
             .ok_or("Unknown floating group")?.root;
         let minimum_height = self.floating_min_height(node)
             .min((available_height - crate::HEADER_HEIGHT - WORKSPACE_SPACING).max(1.));
+        let limits = Bounds {
+            x: WORKSPACE_SPACING,
+            y: crate::HEADER_HEIGHT,
+            width: (viewport[0] - 2.0 * WORKSPACE_SPACING).max(1.0),
+            height: (available_height - crate::HEADER_HEIGHT - WORKSPACE_SPACING).max(1.0),
+        };
+        let next = edge.resize_bounds(start, delta, [minimum_width, minimum_height], limits)?;
         self.fit_tab_groups.retain(|id| *id != group);
         let floating = self
             .floating
             .iter_mut()
             .find(|f| f.root.id() == group)
             .ok_or("Unknown floating group")?;
-        let mut left = start.x;
-        let mut right = start.x + start.width;
-        let mut top = start.y;
-        let mut bottom = start.y + start.height;
-        if matches!(
-            edge,
-            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
-        ) {
-            left = (left + delta[0]).clamp(
-                WORKSPACE_SPACING,
-                (right - minimum_width).max(WORKSPACE_SPACING),
-            );
-        }
-        if matches!(
-            edge,
-            ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight
-        ) {
-            right = (right + delta[0]).clamp(
-                left + minimum_width,
-                (viewport[0] - WORKSPACE_SPACING).max(left + minimum_width),
-            );
-        }
-        if matches!(
-            edge,
-            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
-        ) {
-            top = (top + delta[1]).clamp(
-                crate::HEADER_HEIGHT,
-                (bottom - minimum_height).max(crate::HEADER_HEIGHT),
-            );
-        }
-        if matches!(
-            edge,
-            ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight
-        ) {
-            bottom = (bottom + delta[1]).clamp(
-                top + minimum_height,
-                (available_height - WORKSPACE_SPACING).max(top + minimum_height),
-            );
-        }
-        floating.position = [left, top];
-        floating.width = right - left;
-        floating.height = Some(bottom - top);
-        self.fit_tab_groups.retain(|id| *id != group);
+        floating.position = [next.x, next.y];
+        floating.width = next.width;
+        floating.height = Some(next.height);
         Ok(())
     }
 
@@ -5756,7 +5761,6 @@ fn tabs_placement(
         scrolls: layout.panel_scrolls(*active, bounds.height - if tabs_visible { TAB_BAR_HEIGHT } else if active.kind() == PanelKind::Content { PANEL_GRIP_HEIGHT } else { 0. }),
         floating: false,
         zen_kept: layout.shows_in_zen(*id),
-        resize_handles: Vec::new(),
         tiles: (active.kind() == PanelKind::Tiles).then(|| {
             toolbar_tile_layout(
                 bounds.width,
@@ -7207,10 +7211,11 @@ mod tests {
             .find(|g| g.floating)
             .unwrap();
         let b = g.bounds;
-        for (i, handle) in g.resize_handles.iter().enumerate() {
+        let handles = ResizeEdge::handles(b, [0.0; 4]);
+        for (i, handle) in handles.iter().enumerate() {
             assert!(handle.bounds.intersection(b).is_none());
             assert!(
-                g.resize_handles[..i]
+                handles[..i]
                     .iter()
                     .all(|other| other.bounds.intersection(handle.bounds).is_none())
             );
@@ -7469,7 +7474,7 @@ mod tests {
             .into_iter()
             .find(|g| g.id == group)
             .unwrap();
-        assert!(floating.floating && floating.resize_handles.len() == 8);
+        assert!(floating.floating && ResizeEdge::handles(floating.bounds, floating.corner_radii).len() == 8);
         assert_eq!(floating.bounds.width, original_width);
         assert_eq!(floating.bounds.height, 675.0);
         layout.add_panel_to_group(Panel::Layers, group).unwrap();

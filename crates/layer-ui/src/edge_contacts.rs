@@ -27,6 +27,9 @@ fn edge_action(target: EdgeTarget, phase: ContactPhase, position: [f32; 2], view
     match target {
         EdgeTarget::Divider { id, .. } => UiAction::DragDivider { id, phase, position, viewport },
         EdgeTarget::Floating { group, edge } => UiAction::ResizeFloating { group, edge, phase, position, viewport },
+        EdgeTarget::QuickMenu { edge } => UiAction::QuickMenu {
+            action: QuickMenuAction::Resize { edge, phase, position, viewport },
+        },
     }
 }
 

@@ -198,6 +198,7 @@ pub(crate) struct SessionReports {
     pub(crate) settings_bar_cache: Option<((layer_ui::CanvasBarContext, [u32; 4]), layer_ui::CanvasBarMeasure)>,
     pub(crate) settings_bar_pending: Option<(SettingsBarPendingKey, (layer_ui::CanvasBarLayout, layer_ui::SettingsBarFit))>,
     popup_open: bool,
+    quick_menu_geometry: Option<(u32, Panel, layer_ui::Bounds, Vec<layer_ui::Bounds>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,14 +250,23 @@ pub(crate) struct LayoutTree {
     pub(crate) gallery_texture_gen: u64,
 }
 impl LayoutTree {
-    pub(crate) fn quick_menu_top_left(&self) -> Option<[f32; 2]> {
+    pub(crate) fn quick_menu_bounds(&self) -> Option<layer_ui::Bounds> {
         self.drawers
             .iter()
             .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
-            .map(|d| {
-                let b = d.outline().0;
-                [b.x, b.y]
-            })
+            .map(|d| d.outline().0)
+    }
+
+    pub(crate) fn quick_menu_rect(&self) -> Option<Rect> {
+        self.quick_menu_bounds().map(layer_ui_kit::bounds_to_rect)
+    }
+
+    pub(crate) fn quick_menu_tabs(&self, menu: u32) -> Vec<layer_ui::Bounds> {
+        self.tabs.group_bounds(layer_ui::quick_menu_tab_group(menu))
+    }
+
+    pub(crate) fn quick_menu_top_left(&self) -> Option<[f32; 2]> {
+        self.quick_menu_bounds().map(|b| [b.x, b.y])
     }
 }
 
@@ -295,6 +305,23 @@ impl Default for LayoutTree {
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
         let snapshot = self.snapshot.as_ref()?;
+        if let Some(drawer) = snapshot.customization.quick_menu.as_ref()
+            && let Some(bounds) = self.quick_menu_bounds()
+        {
+            let active = drawer.columns.first().and_then(|c| c.first()).copied();
+            let scrolls = active.is_some_and(|p| p.kind() == layer_ui::PanelKind::Content && !matches!(p, Panel::Color | Panel::Navigator));
+            if let Some(grab) = layer_ui::quick_menu_edge_grab_at(
+                bounds,
+                drawer.tabs.is_some(),
+                scrolls,
+                point,
+                layer_ui::PointerKind::Touch,
+                layer_ui::EdgeContact::Free,
+                snapshot.finger_drawing(),
+            ) {
+                return Some(grab.source_revision(snapshot.edge_workspace_revision));
+            }
+        }
         self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
             .map(|grab| grab.source_revision(snapshot.edge_workspace_revision))
     }
@@ -316,6 +343,7 @@ impl LayoutTree {
 fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
+fn quick_menu_spring_timer() -> u64 { ctk::hash_key("quick-menu-tab-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
 fn job_timer() -> u64 { ctk::hash_key("running-job") }
 
@@ -564,6 +592,7 @@ pub(crate) struct HostState {
     pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
     pub(crate) content_dismissal_gen: u64,
     pub(crate) content_dismissal_key: Option<ContentDismissalKey>,
+    pub(crate) quick_menu_spring_tab: Option<(u32, Panel)>,
     pub(crate) pending_quick_menu_focus: bool,
 }
 
@@ -681,6 +710,7 @@ impl HostState {
             navigator_handoff: None,
             content_dismissal_gen: 0,
             content_dismissal_key: None,
+            quick_menu_spring_tab: None,
             pending_quick_menu_focus: false,
         }
     }
@@ -1584,6 +1614,14 @@ impl WorkspaceHost {
         out.merge_changes(&transient);
         out.ops.extend(transient.ops);
     }
+    pub fn is_quick_menu_dragging_or_resizing(&self) -> bool {
+        self.state.workspace.has_active_interaction()
+            || self.state.bubbles.interaction.is_pulling()
+            || self.state.bubbles.interaction.is_dragging_bubble()
+            || self.state.phone.tile_editing
+            || self.state.snapshot.as_deref().is_some_and(|s| s.customization.quick_menu_drag.is_some())
+    }
+
     pub fn quick_menu_pick_at(&self, pos: [f32; 2]) -> Option<UiAction> {
         let snap = self.state.snapshot.as_deref()?;
         snap.customization.quick_menu.as_ref()?;
@@ -2275,7 +2313,7 @@ impl WorkspaceHost {
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
             .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
-        let contact = self.chrome_contact(&layout, event.pos, layout.viewport);
+        let contact = self.chrome_contact(&layout, event.pos, layout.viewport, false);
         if let Some(node) = text_entry {
             self.begin_chrome_contact(contact.as_ref());
             let mut out = self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
@@ -3061,6 +3099,32 @@ impl WorkspaceHost {
         if self.pending_layer_context.is_some()
             && self.state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) != crate::popup::active_document_id_str(&next)
         { self.pending_layer_context = None; }
+        let next_qm_spring = next
+            .customization
+            .quick_menu
+            .as_ref()
+            .and_then(|qm| {
+                let menu = qm.quick_menu.as_ref()?.menu;
+                let active = qm.columns.first().and_then(|c| c.first()).copied()?;
+                let hovered = next.customization.quick_menu_drag.as_ref()?.hovered_tab?;
+                (hovered != active).then_some((menu, hovered))
+            });
+        if self.state.quick_menu_spring_tab != next_qm_spring {
+            self.state.quick_menu_spring_tab = next_qm_spring;
+            let top_left = self.state.layout.quick_menu_top_left();
+            self.components.schedule(
+                quick_menu_spring_timer(),
+                next_qm_spring.map(|(menu, panel)| {
+                    (
+                        now_ns.saturating_add(ctk::SPRING_LOAD_NS),
+                        ctk::Update::intent(AppIntent::from(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::SelectTab { menu, panel, top_left },
+                        }))
+                        .with_rebuild(),
+                    )
+                }),
+            );
+        }
         let mut changed = scene::update_snapshot(&mut self.state, &mut self.components, next.clone(), now_ns) | toolbar_changed;
         changed |= self.sync_brush_loading_notice(&next, false, now_ns);
         let invalidated_lanes = self.state.phone.take_invalidated_lanes();
@@ -3190,9 +3254,14 @@ impl WorkspaceHost {
         } else { self.inputs.captured_for(lane).cloned() };
         let ctx_layout = layout.clone();
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
+        let keep_quick_menu = down
+            && !background_touch
+            && event_source.is_primary()
+            && self.is_outside_quick_menu_drag_source(&layout, event_pos);
         let contact = (down && !background_touch)
-            .then(|| self.chrome_contact(&layout, event_pos, event_viewport))
+            .then(|| self.chrome_contact(&layout, event_pos, event_viewport, keep_quick_menu))
             .flatten();
+        let event = if keep_quick_menu { event.with_click_dismiss() } else { event };
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
@@ -3216,6 +3285,13 @@ impl WorkspaceHost {
         if win.has_intents() { win.needs_rebuild = true; }
         self.begin_chrome_contact(contact.as_ref());
         let mut out = self.finish_outcome(win, now_ns);
+        if out.contact_dismissed {
+            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu {
+                action: layer_ui::QuickMenuAction::Close,
+            })));
+            out.consumed = true;
+            out.needs_rebuild = true;
+        }
         if down && self.components.has_lane_capture(lane) && !had_capture {
             if use_current_layout {
                 self.snapped_pointer_capture = true;
@@ -3251,7 +3327,76 @@ impl WorkspaceHost {
             || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
     }
 
-    fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
+    fn is_outside_quick_menu_drag_source(&self, layout: &LayoutTree, position: [f32; 2]) -> bool {
+        let Some(snap) = self.state.snapshot.as_deref() else { return false };
+        if snap.customization.quick_menu.is_none() {
+            return false;
+        }
+        if let Some(b) = layout.quick_menu_bounds()
+            && layer_ui::ResizeEdge::outer_bounds(b).contains(position[0], position[1])
+        {
+            return false;
+        }
+        if let Some(child) = snap.customization.drawer.as_ref()
+            && let Some(shown) = layout.drawers.iter().find(|d| d.anchor == child.anchor)
+        {
+            let (b, c) = shown.outline();
+            if b.contains(position[0], position[1]) || c.is_some_and(|b| b.contains(position[0], position[1])) {
+                return false;
+            }
+        }
+        let Some((hit, _)) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets) else {
+            return false;
+        };
+        if !self.components.target_is_live(&hit.target) {
+            return false;
+        }
+        if let Some(part) = layout.parts.workspace(hit.target) {
+            return matches!(
+                part,
+                crate::workspace::WorkspacePart::PanelTab { .. }
+                    | crate::workspace::WorkspacePart::CollapsedColumnIcon { .. }
+                    | crate::workspace::WorkspacePart::GroupGrip { .. }
+                    | crate::workspace::WorkspacePart::TabStripDrag { .. }
+            );
+        }
+        if let Some(part) = layout.parts.header(hit.target) {
+            return !snap.customization.header_editing
+                && matches!(
+                    part,
+                    crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control }, .. }
+                        if layer_ui::BubbleSource::for_control(control).is_some()
+                );
+        }
+        if let Some(part) = layout.parts.bubble(hit.target) {
+            return matches!(
+                part,
+                crate::bubbles::BubblePart::Face { .. }
+                    | crate::bubbles::BubblePart::HistoryHalf { .. }
+                    | crate::bubbles::BubblePart::Wheel { .. }
+            );
+        }
+        if let Some(part) = layout.parts.phone(hit.target) {
+            return matches!(part, layer_ui_kit::components::header::phone::PhonePart::Tile(id)
+                if snap.phone_bar.as_deref().is_some_and(|bar| bar.tiles.iter().any(|t| t.id == id && matches!(t.kind, layer_ui::PhoneTileKind::Control(_)))));
+        }
+        if let Some(part) = layout.parts.form_part(hit.target) {
+            return matches!(
+                part.item,
+                crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Library(crate::brush_library::LibraryItem::Brush(_)))
+            );
+        }
+        layout.parts.with_panel(hit.target, |panel, part| {
+            !matches!(panel, Panel::QuickMenuToolbar(_))
+                && matches!(
+                    part,
+                    PanelPart::ToolbarTile { control, .. } if control.slider().is_none()
+                )
+                || matches!(part, PanelPart::TileGrip { .. } | PanelPart::ToolChoice { .. })
+        }) == Some(true)
+    }
+
+    fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2], keep_quick_menu: bool) -> Option<SessionCommand> {
         let (hit, _) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
         if !self.components.target_is_live(&hit.target) {
             return None;
@@ -3262,14 +3407,14 @@ impl WorkspaceHost {
         let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
             crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
         });
-        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position }, contact_tab, viewport)
+        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position }, contact_tab, viewport, keep_quick_menu)
     }
 
-    fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<SessionCommand> {
-        self.chrome_change(layout, event, contact_tab, viewport).map(|(event, facts, viewport)| SessionCommand::Chrome { event, facts, viewport })
+    fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2], keep_quick_menu: bool) -> Option<SessionCommand> {
+        self.chrome_change(layout, event, contact_tab, viewport, keep_quick_menu).map(|(event, facts, viewport)| SessionCommand::Chrome { event, facts, viewport })
     }
 
-    fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<ChromeChange> {
+    fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2], keep_quick_menu: bool) -> Option<ChromeChange> {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
         let drawer = snapshot
@@ -3279,17 +3424,29 @@ impl WorkspaceHost {
             .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor))
             .map(crate::drawers::PresentedDrawer::outline)
             .or_else(|| crate::phone::sheet_outline(layout));
-        let quick_menu = snapshot
-            .customization
-            .quick_menu
-            .as_ref()
-            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor))
-            .map(|shown| shown.outline().0);
+        let (quick_menu, quick_menu_tabs) = match snapshot.customization.quick_menu.as_ref() {
+            Some(open) => {
+                let bounds = layout
+                    .drawers
+                    .iter()
+                    .find(|shown| shown.anchor == open.anchor)
+                    .map(|shown| shown.outline().0);
+                let tabs = open
+                    .quick_menu
+                    .as_ref()
+                    .map(|qm| layout.quick_menu_tabs(qm.menu))
+                    .unwrap_or_default();
+                (bounds, tabs)
+            }
+            None => (None, Vec::new()),
+        };
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
             content_drawer: drawer.map(|(bounds, _)| bounds),
             drawer_connection: drawer.and_then(|(_, connection)| connection),
             quick_menu,
+            quick_menu_tabs,
+            keep_quick_menu,
             expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion),
             contact_tab,
             ..Default::default()
@@ -3299,11 +3456,21 @@ impl WorkspaceHost {
 
     fn changed_session_facts(&mut self) -> Option<ChromeChange> {
         let popup_open = self.popup_open();
-        if self.state.reports.popup_open == popup_open {
+        let quick_menu_geometry = self.state.snapshot.as_deref()
+            .and_then(|s| s.customization.quick_menu.as_ref())
+            .and_then(|open| {
+                let bounds = self.state.layout.drawers.iter().find(|shown| shown.anchor == open.anchor)?.outline().0;
+                let qm = open.quick_menu.as_ref()?;
+                let active = open.columns.first().and_then(|c| c.first()).copied()?;
+                let tabs = self.state.layout.quick_menu_tabs(qm.menu);
+                Some((qm.menu, active, bounds, tabs))
+            });
+        if self.state.reports.popup_open == popup_open && self.state.reports.quick_menu_geometry == quick_menu_geometry {
             return None;
         }
-        let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport)?;
+        let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport, false)?;
         self.state.reports.popup_open = popup_open;
+        self.state.reports.quick_menu_geometry = quick_menu_geometry;
         Some(change)
     }
 
@@ -3761,7 +3928,7 @@ mod edge_back_tests {
             _ => None,
         }).or(opened.chrome).expect("popover open reports popup_open = true");
         assert!(facts.popup_open);
-        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
+        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts: facts.clone(), viewport: vp }).unwrap();
 
         let open_modal = session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
         rev += 1;
@@ -3784,7 +3951,7 @@ mod edge_back_tests {
         let after_modal = host.build_scene(viewport, 1.0, Some(true), rev);
         let (ev, facts, vp) = after_modal.chrome.expect("closing dialog reports popup_open = false");
         assert!(!facts.popup_open);
-        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
+        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts: facts.clone(), viewport: vp }).unwrap();
 
         let contact = session.input(layer_ui::UiInput::Chrome {
             event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0] },

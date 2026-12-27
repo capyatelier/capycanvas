@@ -2937,14 +2937,21 @@ impl DialogCatalog for CapyTheme {
 }
 
 impl ReorderCatalog for CapyTheme {
-    fn reorder_style(&self, _: SurfaceTone) -> ReorderStyle {
+    fn reorder_style(&self, tone: SurfaceTone) -> ReorderStyle {
         let (m, c) = (&self.metrics, &self.palette);
+        let elevated = self.surface_style(CapySurface::PanelElevated, tone);
         ReorderStyle {
             ghost_fill: c.popup_surface.with_alpha(1.0), ghost_shadow: PICKUP_SHADOW, ghost_border: 2.0, corner_fit: 1.0,
             shape: ShapeKind::Squircle,
             accent: c.pickup_accent, remove: c.pickup_removal,
             indicator: c.drop_hint_border, indicator_fill: c.drop_hint_body,
             indicator_border: m.drop_hint_border, indicator_radius: m.drop_hint_radius,
+            copy_badge_size: 18.0, copy_badge_icon_size: 12.0, copy_badge_border: 1.5,
+            copy_badge_offset: [14.0, -14.0], copy_badge_fill: c.accent, copy_badge_fg: c.accent_fg,
+            copy_badge_icon: "layer-plus-symbolic",
+            bin_fill: elevated.tint, bin_border: elevated.border, bin_shadow: elevated.shadow, bin_icon_color: c.text,
+            bin_hover_fill: c.destructive, bin_hover_border: Border::new(c.destructive, 1.0), bin_hover_icon_color: c.accent_fg,
+            bin_icon: "user-trash-symbolic", bin_icon_size: 20.0,
         }
     }
 }

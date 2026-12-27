@@ -738,3 +738,4 @@ quick-menu-removed-tile = Đã xóa { $name }
 quick-menu-removed-tab = Đã xóa { $name }
 quick-menu-removed-opener = Đã xóa { $name }
 quick-menu-removed-menu = Đã xóa { $name }
+quick-menu-reset-size-menu = Đặt lại kích thước

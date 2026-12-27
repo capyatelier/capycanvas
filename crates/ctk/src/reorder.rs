@@ -218,6 +218,64 @@ impl GhostScope {
     }
 }
 
+pub struct CopyBadge {
+    anchor: [f32; 2],
+    beside_pointer: bool,
+}
+
+impl CopyBadge {
+    pub fn on_rect(rect: Rect) -> Self {
+        Self { anchor: [rect.max_x(), rect.y], beside_pointer: false }
+    }
+
+    pub const fn beside_pointer(pos: [f32; 2]) -> Self {
+        Self { anchor: pos, beside_pointer: true }
+    }
+
+    pub fn paint<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) -> Rect {
+        let style = theme.reorder_style(ctx.tone);
+        let center = if self.beside_pointer {
+            [self.anchor[0] + style.copy_badge_offset[0], self.anchor[1] + style.copy_badge_offset[1]]
+        } else {
+            self.anchor
+        };
+        let size = style.copy_badge_size;
+        let rect = Rect::new(center[0] - size * 0.5, center[1] - size * 0.5, size, size);
+        let overlay = ctx.begin_overlay();
+        ctx.declare(rect)
+            .circle()
+            .fill(style.copy_badge_fill)
+            .border(Border::new(style.copy_badge_fg, style.copy_badge_border))
+            .icon(style.copy_badge_icon, style.copy_badge_fg, Some(style.copy_badge_icon_size))
+            .finish();
+        ctx.end_overlay(overlay);
+        rect
+    }
+}
+
+pub struct RemoveTarget {
+    pub rect: Rect,
+    pub active: bool,
+}
+
+impl RemoveTarget {
+    pub fn paint<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        let style = theme.reorder_style(ctx.tone);
+        let (fill, border, icon_color) = if self.active {
+            (style.bin_hover_fill, style.bin_hover_border, style.bin_hover_icon_color)
+        } else {
+            (style.bin_fill, style.bin_border, style.bin_icon_color)
+        };
+        ctx.declare(self.rect)
+            .circle()
+            .fill(fill)
+            .border(border)
+            .shadow(style.bin_shadow)
+            .icon(style.bin_icon, icon_color, Some(style.bin_icon_size))
+            .finish();
+    }
+}
+
 pub struct DropIndicator { pub rect: Rect }
 
 impl DropIndicator {

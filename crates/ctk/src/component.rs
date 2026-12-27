@@ -232,14 +232,17 @@ pub(crate) fn point_in_expanded_rect(rect: Rect, pos: [f32; 2], slop: f32) -> bo
     !rect.is_empty() && pos[0] >= rect.x - s && pos[0] < rect.max_x() + s && pos[1] >= rect.y - s && pos[1] < rect.max_y() + s
 }
 
-pub(crate) fn point_in_expanded_bounds(rect: Rect, mask: Option<ctk_scene::HitMask>, pos: [f32; 2], slop: f32) -> bool {
-    point_in_expanded_rect(rect, pos, slop) && mask.is_none_or(|m| m.contains_expanded(rect, pos, slop))
+pub(crate) fn point_in_expanded_bounds(
+    rect: Rect, mask: Option<ctk_scene::HitMask>, pos: [f32; 2], slop: f32, curve: ctk_scene::CornerCurve,
+) -> bool {
+    point_in_expanded_rect(rect, pos, slop) && mask.is_none_or(|m| m.contains_expanded(rect, pos, slop, curve))
 }
 
 #[derive(Clone, Copy)]
 struct PressRecord {
     rect: Rect, mask: Option<ctk_scene::HitMask>, slop: f32,
     activate_on: crate::ActivateOn, eligible: bool, tap_live: bool,
+    dismiss: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -416,13 +419,14 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
 
     fn update_press_bounds(
         &mut self, lane: ContactLane, pos: [f32; 2], live: Option<Option<(Rect, Option<ctk_scene::HitMask>)>>, within_target: bool,
+        curve: ctk_scene::CornerCurve,
     ) -> bool {
         let Some(press) = self.press_record[lane.index()].as_mut() else { return within_target };
         if !press.eligible { press.tap_live = false; return false; }
         let in_bounds = match live {
-            Some(Some((rect, mask))) => { (press.rect, press.mask) = (rect, mask); point_in_expanded_bounds(rect, mask, pos, press.slop) }
+            Some(Some((rect, mask))) => { (press.rect, press.mask) = (rect, mask); point_in_expanded_bounds(rect, mask, pos, press.slop, curve) }
             Some(None) => false,
-            None if !press.rect.is_empty() => point_in_expanded_bounds(press.rect, press.mask, pos, press.slop),
+            None if !press.rect.is_empty() => point_in_expanded_bounds(press.rect, press.mask, pos, press.slop, curve),
             None => within_target,
         };
         if !in_bounds { (press.eligible, press.tap_live) = (false, false); }
@@ -1533,7 +1537,7 @@ impl<C: Component> Components<C> {
             PointerPhase::Up => TapObservation::Continue(event, None, None),
             PointerPhase::Down => {
                 let leaf_offers = current.map(|(leaf, rect)| C::gesture_offers(ctx, &leaf.target, &event, *rect));
-                if self.gestures[slot].is_some() || self.dispatcher.has_lane_capture(lane) {
+                if event.click_dismiss() || self.gestures[slot].is_some() || self.dispatcher.has_lane_capture(lane) {
                     self.interaction.clicks[slot].clear();
                     return TapObservation::Continue(event, leaf_offers, None);
                 }
@@ -1672,8 +1676,10 @@ impl<C: Component> Components<C> {
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
+        let curve = self.corner_curve;
         let hit_ref = hit.as_ref();
-        let (resp, transition) = self.dispatcher.dispatch_pointer(
+        let mut contact_dismissed = false;
+        let (mut resp, transition) = self.dispatcher.dispatch_pointer(
             &event, hit_owner.clone(),
             |owner, ev| {
                 let Some(&idx) = index.get(&owner) else { return Update::ignored() };
@@ -1702,6 +1708,7 @@ impl<C: Component> Components<C> {
                             activate_on,
                             eligible: !claimed_drag,
                             tap_live: primary && ev.gesture.is_none(),
+                            dismiss: (ev.click_dismiss() && ev.source.is_primary() && !claimed_drag).then_some(ev.pos),
                         });
                         let ev = &ev.delivered(
                             activate_on == crate::ActivateOn::Press,
@@ -1734,13 +1741,19 @@ impl<C: Component> Components<C> {
                         let live = hits_and_scrolls.map(|(hits, scrolls)| {
                             interaction.pressed_in(lane).and_then(|(k, t)| hits.target_bounds(scrolls, k, t, prev_rect))
                         });
-                        let eligible = interaction.update_press_bounds(lane, ev.pos, live, over_physical);
+                        let eligible = interaction.update_press_bounds(lane, ev.pos, live, over_physical, curve);
                         if !eligible { interaction.clicks[lane.index()].clear(); }
                         let is_up = ev.phase == PointerPhase::Up;
-                        if is_up && let Some(press) = interaction.press_record[lane.index()].as_mut() {
-                            press.tap_live = false;
+                        if let Some(press) = interaction.press_record[lane.index()].as_mut() {
+                            if press.dismiss.is_some_and(|origin| ev.moved_past(origin)) {
+                                press.dismiss = None;
+                            }
+                            if is_up {
+                                press.tap_live = false;
+                            }
                         }
                         let release_activates = interaction.activates_on_release(lane);
+                        let dismiss = is_up && interaction.press_record[lane.index()].is_some_and(|p| p.dismiss.is_some());
                         let routed = if is_up {
                             interaction.take_pressed_routed_in(lane)
                         } else {
@@ -1750,6 +1763,19 @@ impl<C: Component> Components<C> {
                         };
                         let hovered = if is_up { eligible } else { over_physical && !is_touch };
                         let activated = is_up && eligible && release_activates;
+                        if activated && dismiss {
+                            contact_dismissed = true;
+                            interaction.clicks[lane.index()].clear();
+                            let cancel_ev = ev.cancelled();
+                            let mut resp = entries[idx].handle(
+                                ctx,
+                                routed.as_ref(),
+                                Rect::ZERO,
+                                ComponentInput::Pointer(&cancel_ev, Interaction::PRESSED),
+                            );
+                            resp.consumed = true;
+                            return resp;
+                        }
                         let tap_eligible = eligible && release_activates && ev.gesture.is_none_or(|g| g == Intent::Tap(1)) && routed.is_some();
                         let mut pending_key = None;
                         let tap_release = is_up.then(|| ev.source.tap_device_and_id().map(|(dev, id)| {
@@ -1779,6 +1805,9 @@ impl<C: Component> Components<C> {
                 }
             },
         );
+        if contact_dismissed {
+            resp.contact_dismissed = true;
+        }
         if is_down && event.source.is_touch() && matches!(transition, CaptureTransition::Started(..))
             && hits_and_scrolls.is_some_and(|(hits, scrolls)| hits.exclusive_touch_at(event.pos, scrolls, Some(event.source)))
         {

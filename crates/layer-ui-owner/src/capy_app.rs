@@ -1177,9 +1177,10 @@ impl CapyCtkApp {
         if self.host.snapshot().is_none_or(|s| s.customization.quick_menu.is_none()) {
             return;
         }
+        let busy = self.host.is_quick_menu_dragging_or_resizing();
         let policy = self.host.gesture_policy();
-        let moved = policy.moved_past(start, current);
-        let held_long = now_ns.saturating_sub(start_ns) >= policy.hold_ns();
+        let moved = !busy && policy.moved_past(start, current);
+        let held_long = !busy && now_ns.saturating_sub(start_ns) >= policy.hold_ns();
         let pick = moved.then(|| self.host.quick_menu_pick_at(current)).flatten();
         let seq = self.host.next_action_seq();
         outcome.push_action(CapyAction(OwnerMsg::DispatchAsync {

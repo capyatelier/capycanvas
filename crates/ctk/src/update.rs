@@ -102,6 +102,7 @@ pub struct Update<I = ()> {
     pub(crate) capture: CaptureAction,
     pub(crate) long_press: bool,
     pub(crate) dismiss_menu: bool,
+    pub(crate) contact_dismissed: bool,
     pub(crate) button_press: bool,
     pub(crate) tap_vetoed: bool,
     pub(crate) pointer_tick: Option<u64>,
@@ -124,6 +125,7 @@ impl<I> Update<I> {
             capture: CaptureAction::None,
             long_press: false,
             dismiss_menu: false,
+            contact_dismissed: false,
             button_press: false,
             tap_vetoed: false,
             pointer_tick: None,
@@ -361,6 +363,7 @@ impl<I> Update<I> {
             capture: self.capture,
             long_press: self.long_press,
             dismiss_menu: self.dismiss_menu,
+            contact_dismissed: self.contact_dismissed,
             button_press: self.button_press,
             tap_vetoed: self.tap_vetoed,
             pointer_tick: self.pointer_tick,
@@ -371,6 +374,7 @@ impl<I> Update<I> {
         let mut out = Update {
             ops: Vec::with_capacity(self.ops.len()), consumed: self.consumed, rebuild: self.rebuild,
             ime_changed: self.ime_changed, a11y_changed: self.a11y_changed, capture: self.capture, long_press: self.long_press, dismiss_menu: self.dismiss_menu,
+            contact_dismissed: self.contact_dismissed,
             button_press: self.button_press, tap_vetoed: self.tap_vetoed, pointer_tick: self.pointer_tick,
         };
         for op in self.ops {
@@ -394,6 +398,7 @@ impl<I> Update<I> {
         self.a11y_changed |= other.a11y_changed;
         self.long_press |= other.long_press;
         self.dismiss_menu |= other.dismiss_menu;
+        self.contact_dismissed |= other.contact_dismissed;
         self.button_press |= other.button_press;
         self.tap_vetoed |= other.tap_vetoed;
         self.pointer_tick = self.pointer_tick.into_iter().chain(other.pointer_tick).min();

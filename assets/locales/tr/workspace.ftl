@@ -741,3 +741,4 @@ quick-menu-removed-tile = { $name } kaldırıldı
 quick-menu-removed-tab = { $name } kaldırıldı
 quick-menu-removed-opener = { $name } kaldırıldı
 quick-menu-removed-menu = { $name } silindi
+quick-menu-reset-size-menu = Boyutu sıfırla

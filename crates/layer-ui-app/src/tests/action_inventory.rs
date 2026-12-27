@@ -261,7 +261,7 @@ impl LiveRig {
     fn apply_with(&mut self, out: crate::UiEventOutcome, settle: impl FnOnce(&mut Self)) {
         self.actions.extend(out.ui_actions().map(|a| format!("{a:?}").chars().take(2000).collect::<String>()));
         for op in &out.ops {
-            if let AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) = op { let _ = self.session.input(layer_ui::UiInput::Chrome { event: *event, facts: *facts, viewport: *viewport }); }
+            if let AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) = op { let _ = self.session.input(layer_ui::UiInput::Chrome { event: *event, facts: facts.clone(), viewport: *viewport }); }
             if let AppOutputOp::Action(crate::SessionCommand::Proof(action)) = op { let _ = layer_ui::proof_panel::apply(&mut self.session, action.clone()); }
             let text = format!("{op:?}");
             if text.starts_with("Action(Ui(") { continue; }

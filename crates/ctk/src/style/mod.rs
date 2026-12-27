@@ -587,6 +587,12 @@ pub struct ReorderStyle {
     pub ghost_fill: Color, pub ghost_shadow: Shadow, pub ghost_border: f32, pub corner_fit: f32, pub shape: ShapeKind,
     pub accent: Color, pub remove: Color,
     pub indicator: Color, pub indicator_fill: Color, pub indicator_border: f32, pub indicator_radius: f32,
+    pub copy_badge_size: f32, pub copy_badge_icon_size: f32, pub copy_badge_border: f32,
+    pub copy_badge_offset: [f32; 2], pub copy_badge_fill: Color, pub copy_badge_fg: Color,
+    pub copy_badge_icon: &'static str,
+    pub bin_fill: Color, pub bin_border: Border, pub bin_shadow: Shadow, pub bin_icon_color: Color,
+    pub bin_hover_fill: Color, pub bin_hover_border: Border, pub bin_hover_icon_color: Color,
+    pub bin_icon: &'static str, pub bin_icon_size: f32,
 }
 
 pub trait ReorderCatalog {

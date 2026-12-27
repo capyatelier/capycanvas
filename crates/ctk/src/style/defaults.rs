@@ -455,11 +455,18 @@ impl DialogCatalog for DefaultTheme {
 impl ReorderCatalog for DefaultTheme {
     fn reorder_style(&self, _: SurfaceTone) -> ReorderStyle {
         let c = &self.tokens.color;
+        let shadow = self.tokens.shadow(true);
         ReorderStyle {
-            ghost_fill: c.surface.with_alpha(1.0), ghost_shadow: self.tokens.shadow(true), ghost_border: 2.0, corner_fit: 1.0,
+            ghost_fill: c.surface.with_alpha(1.0), ghost_shadow: shadow, ghost_border: 2.0, corner_fit: 1.0,
             shape: ShapeKind::Squircle,
             accent: c.accent, remove: c.destructive,
             indicator: c.accent.with_alpha(0.95), indicator_fill: c.accent.with_alpha(0.25), indicator_border: 2.0, indicator_radius: 6.0,
+            copy_badge_size: 18.0, copy_badge_icon_size: 12.0, copy_badge_border: 1.5,
+            copy_badge_offset: [14.0, -14.0], copy_badge_fill: c.accent, copy_badge_fg: c.accent_fg,
+            copy_badge_icon: "plus",
+            bin_fill: c.surface, bin_border: self.std_border(c.border), bin_shadow: shadow, bin_icon_color: c.text,
+            bin_hover_fill: c.destructive, bin_hover_border: Border::new(c.destructive, 1.0), bin_hover_icon_color: c.accent_fg,
+            bin_icon: "trash", bin_icon_size: 20.0,
         }
     }
 }

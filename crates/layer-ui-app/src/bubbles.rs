@@ -162,7 +162,11 @@ impl BubbleComponent {
     }
 }
 pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
-    ctx.frame().snapshot.is_some_and(|s| s.bubbles.iter().any(|b| b.view.id == id))
+    ctx.frame().snapshot.is_some_and(|s| {
+        s.bubbles.iter().any(|b| b.view.id == id)
+            && !(s.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy)
+                && s.bubble_placements.iter().any(|p| p.id == id && p.lifted))
+    })
 }
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snap) = ctx.frame().snapshot else { return [0.0, 0.0] };

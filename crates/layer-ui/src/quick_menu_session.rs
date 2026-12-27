@@ -4,6 +4,37 @@ use std::collections::{BTreeMap, HashSet};
 
 type MenuToolbarMut<'a> = (&'a mut Option<[f32; 2]>, &'a mut Vec<ToolbarTile>, &'a mut TileStyle, &'a mut String);
 
+const QUICK_MENU_BIN_SIZE: f32 = 44.0;
+const QUICK_MENU_BIN_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickMenuDropSource {
+    ExternalControl(ToolbarControl),
+    MenuTile { menu: u32, toolbar: u32, tile: u32, control: ToolbarControl },
+    ExternalPanel(Panel),
+    MenuTab { menu: u32, panel: Panel },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum QuickMenuDropHit {
+    Target {
+        target: DockTarget,
+        bounds: Bounds,
+        copy: bool,
+        hovered_tab: Option<Panel>,
+    },
+    Bin {
+        bounds: Bounds,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickMenuDragOutcome {
+    Outside(u32),
+    OverMenu,
+    Dropped(u32),
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn project_quick_menu_panels(&mut self) {
         let panels = self.state.settings.project_quick_menu_panels(&self.state.localization);
@@ -72,8 +103,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn quick_menu_available_bounds(&self, viewport: [f32; 2]) -> Bounds {
+        let phone = self.state.phone_presentation(viewport);
+        crate::drawers::quick_menu_available_area(phone.as_ref(), self.state.phone.safe_area, viewport)
+    }
+
+    pub(super) fn quick_menu_current_bounds(&self, viewport: [f32; 2]) -> Option<Bounds> {
+        let drawer = self.state.customization.quick_menu.as_ref()?;
+        if let Some(bounds) = self.interaction.facts.quick_menu
+            && [bounds.x, bounds.y, bounds.width, bounds.height].into_iter().all(f32::is_finite)
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+        {
+            return Some(bounds);
+        }
+        self.quick_menu_estimated_bounds_in(drawer, viewport)
+    }
+
     fn quick_menu_estimated_bounds(&self, drawer: &ContentDrawer) -> Option<Bounds> {
-        let viewport = self.quick_menu_viewport();
+        self.quick_menu_estimated_bounds_in(drawer, self.quick_menu_viewport())
+    }
+
+    fn quick_menu_estimated_bounds_in(&self, drawer: &ContentDrawer, viewport: [f32; 2]) -> Option<Bounds> {
         let active = drawer.columns.first().and_then(|c| c.first()).copied()?;
         let layout = &self.state.workspace.layout;
         let measure = self.state.customization.drawer_measure(drawer, &self.layout_resolve_input(), viewport)?;
@@ -92,6 +143,471 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map_or(360.0, |m| m.content_height)
         };
         measure.placement(&[body_h + tab_h]).map(|p| p.bounds)
+    }
+
+    pub(super) fn quick_menu_interaction_active(&self) -> bool {
+        self.quick_menu.interaction.is_some()
+    }
+
+    fn quick_menu_drag_active(&self) -> bool {
+        matches!(
+            self.quick_menu.interaction,
+            Some(
+                QuickMenuInteraction::MenuTab { .. }
+                    | QuickMenuInteraction::MenuTile { .. }
+                    | QuickMenuInteraction::ExternalControl { .. }
+            )
+        ) || self.workspace_drag.is_some()
+            || self.bubble_state.moving()
+    }
+
+    fn open_quick_menu_active_tab(&self, menu_id: u32) -> Option<QuickMenuTabKey> {
+        let open = self.state.customization.quick_menu.as_ref()?;
+        if open.quick_menu.as_ref()?.menu != menu_id {
+            return None;
+        }
+        let active_panel = open.columns.first()?.first().copied()?;
+        let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+        menus
+            .iter()
+            .find(|m| m.id == menu_id)?
+            .tab_for_panel(active_panel)
+            .map(QuickMenuTab::key)
+    }
+
+    fn quick_menu_switch_drawer_tab(
+        &mut self,
+        menu: u32,
+        panel: Panel,
+        top_left: Option<[f32; 2]>,
+    ) -> Result<(QuickMenuTabKey, u32), String> {
+        let Some(open) = self.state.customization.quick_menu.as_ref() else {
+            return Err("Quick menu is not open".into());
+        };
+        let Some(qm) = open.quick_menu.as_ref().filter(|q| q.menu == menu) else {
+            return Err("Unknown quick menu".into());
+        };
+        let origin = qm.origin;
+        let opened_by_keyboard = qm.opened_by_keyboard;
+        let locked = top_left
+            .filter(|p| p.iter().all(|v| v.is_finite()))
+            .or(self.quick_menu.top_left)
+            .or(qm.top_left)
+            .or_else(|| self.quick_menu_estimated_bounds(open).map(|b| [b.x, b.y]));
+        let (tab_key, next_drawer) = {
+            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let found = menus.iter().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
+            let tab = found.tab_for_panel(panel).ok_or("Unknown quick menu tab")?;
+            (
+                tab.key(),
+                ContentDrawer::for_quick_menu(
+                    found,
+                    tab.panel(),
+                    origin,
+                    locked,
+                    tab.size,
+                    opened_by_keyboard,
+                ),
+            )
+        };
+        self.quick_menu.top_left = locked;
+        self.interaction.facts.quick_menu = None;
+        self.interaction.facts.quick_menu_tabs.clear();
+        self.close_quick_menu_child_drawer(None);
+        self.state.customization.quick_menu = Some(next_drawer);
+        let extra = self.invalidate_controls(control_offers::SurfaceMask::WORKSPACE_TILES);
+        Ok((tab_key, regions::CUSTOMIZATION | regions::LAYOUT | extra))
+    }
+
+    pub(super) fn quick_menu_restore_pre_drag_tab(&mut self) -> u32 {
+        let Some((menu, key)) = self.quick_menu.pre_drag_tab.take() else {
+            return 0;
+        };
+        if self.open_quick_menu_id() != Some(menu) {
+            return 0;
+        }
+        self.quick_menu.last_tabs.insert(menu, key);
+        self.quick_menu_switch_drawer_tab(menu, key.panel(), None)
+            .map_or(0, |(_, r)| r)
+    }
+
+    fn quick_menu_restore_resize(&mut self, previous_top_left: Option<[f32; 2]>, previous_size: Option<[f32; 2]>) {
+        self.quick_menu.top_left = previous_top_left;
+        self.interaction.facts.quick_menu = None;
+        if let Some(drawer) = self.state.customization.quick_menu.as_mut()
+            && let Some(qm) = drawer.quick_menu.as_mut()
+        {
+            qm.top_left = previous_top_left;
+            qm.tab_size = previous_size;
+        }
+    }
+
+    pub(super) fn quick_menu_cancel_interaction(&mut self) -> u32 {
+        let had_overlay = self.state.customization.quick_menu_drag.take().is_some();
+        let restored = self.quick_menu_restore_pre_drag_tab();
+        let Some(interaction) = self.quick_menu.interaction.take() else {
+            return restored | if had_overlay { regions::CUSTOMIZATION } else { 0 };
+        };
+        if let QuickMenuInteraction::Resize { previous_top_left, previous_size, .. } = interaction {
+            self.quick_menu_restore_resize(previous_top_left, previous_size);
+            return restored | regions::CUSTOMIZATION | regions::LAYOUT;
+        }
+        restored | regions::CUSTOMIZATION
+    }
+
+    fn quick_menu_bin_rect(&self, menu_bounds: Bounds, viewport: [f32; 2]) -> Option<Bounds> {
+        let available = self.quick_menu_available_bounds(viewport);
+        if available.width < QUICK_MENU_BIN_SIZE || available.height < QUICK_MENU_BIN_SIZE {
+            return None;
+        }
+        let x = (menu_bounds.x + (menu_bounds.width - QUICK_MENU_BIN_SIZE) * 0.5)
+            .clamp(available.x, (available.x + available.width - QUICK_MENU_BIN_SIZE).max(available.x));
+        let below_y = menu_bounds.y + menu_bounds.height + QUICK_MENU_BIN_GAP;
+        if below_y + QUICK_MENU_BIN_SIZE <= available.y + available.height + 0.5 {
+            return Some(Bounds { x, y: below_y, width: QUICK_MENU_BIN_SIZE, height: QUICK_MENU_BIN_SIZE });
+        }
+        let above_y = menu_bounds.y - QUICK_MENU_BIN_GAP - QUICK_MENU_BIN_SIZE;
+        if above_y >= available.y - 0.5 {
+            return Some(Bounds { x, y: above_y, width: QUICK_MENU_BIN_SIZE, height: QUICK_MENU_BIN_SIZE });
+        }
+        None
+    }
+
+    fn quick_menu_tab_hits(&self, menu: &QuickMenu) -> Vec<TabHit> {
+        let group = quick_menu_tab_group(menu.id);
+        let rects = self.interaction.facts.quick_menu_tabs.as_slice();
+        if rects.len() == menu.tabs.len() && rects.iter().all(|b| b.width > 0.0) {
+            rects
+                .iter()
+                .enumerate()
+                .map(|(index, &bounds)| TabHit { group, index, bounds })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn quick_menu_tab_drop_line(menu_bounds: Bounds, hits: &[TabHit], index: usize) -> Bounds {
+        if hits.is_empty() {
+            return Bounds { x: menu_bounds.x, y: menu_bounds.y, width: menu_bounds.width, height: 3.0 };
+        }
+        let slot = hits
+            .get(index)
+            .map(|t| t.bounds.x)
+            .or_else(|| hits.last().map(|t| t.bounds.x + t.bounds.width))
+            .unwrap_or(menu_bounds.x);
+        Bounds {
+            x: (slot - 1.5).clamp(menu_bounds.x, (menu_bounds.x + menu_bounds.width - 3.0).max(menu_bounds.x)),
+            y: menu_bounds.y,
+            width: 3.0,
+            height: TAB_BAR_HEIGHT.min(menu_bounds.height),
+        }
+    }
+
+    fn quick_menu_min_size(&self, menu: &QuickMenu, active: Panel, limits: Bounds, target_width: Option<f32>) -> [f32; 2] {
+        let has_tabs = menu.tabs.len() > 1;
+        let chrome = if has_tabs { TAB_BAR_HEIGHT } else { 0.0 };
+        let tab_floor = if has_tabs {
+            menu.tabs.len() as f32 * PANEL_CONTROL_METRICS.tab_bar_height
+        } else {
+            0.0
+        };
+        let (min_w, min_h) = if active.kind() == PanelKind::Tiles {
+            let tile_size = self
+                .state
+                .workspace
+                .layout
+                .panel(active)
+                .map_or(TileStyle::Medium.size(), |p| p.tile_style.size());
+            let row_min = (chrome + tile_size[1] + 2.0 * TOOLBAR_PADDING).max(64.0);
+            let reflow_min = target_width
+                .map(|w| chrome + self.state.workspace.layout.quick_menu_toolbar_height(active, w))
+                .unwrap_or(row_min);
+            (
+                (tile_size[0] + 2.0 * TOOLBAR_PADDING).max(tab_floor).max(64.0),
+                reflow_min.max(row_min),
+            )
+        } else {
+            let content_min_h = self
+                .state
+                .workspace
+                .layout
+                .measurements
+                .iter()
+                .find(|m| m.panel == active && m.content_height > 0.0)
+                .map_or(TILE_SIZE, |m| {
+                    if m.scroll.is_some() { m.minimum_content_height() } else { m.content_height.min(TILE_SIZE) }
+                });
+            (
+                DockLayout::panel_min_width(active).max(tab_floor).max(64.0),
+                (chrome + content_min_h).max(64.0),
+            )
+        };
+        [min_w.min(limits.width), min_h.min(limits.height)]
+    }
+
+    pub(super) fn quick_menu_hit_target(
+        &self,
+        drawer: &ContentDrawer,
+        menu: &QuickMenu,
+        menu_bounds: Bounds,
+        source: QuickMenuDropSource,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    ) -> Option<QuickMenuDropHit> {
+        let allow_bin = match source {
+            QuickMenuDropSource::MenuTile { menu: m, .. } => m == menu.id,
+            QuickMenuDropSource::MenuTab { menu: m, .. } => m == menu.id && menu.tabs.len() > 1,
+            _ => false,
+        };
+        if allow_bin
+            && let Some(bin) = self.quick_menu_bin_rect(menu_bounds, viewport)
+            && bin.contains(position[0], position[1])
+        {
+            return Some(QuickMenuDropHit::Bin { bounds: bin });
+        }
+        if let QuickMenuDropSource::MenuTab { menu: m, .. } = source {
+            if m != menu.id {
+                return None;
+            }
+            let QuickMenuInteraction::MenuTab { drag: Some(tab_drag), .. } = self.quick_menu.interaction.as_ref()? else {
+                return None;
+            };
+            let preview = tab_drag.preview(position)?;
+            let hits = self.quick_menu_tab_hits(menu);
+            let line = Self::quick_menu_tab_drop_line(menu_bounds, &hits, preview.insertion);
+            return Some(QuickMenuDropHit::Target {
+                target: DockTarget::Tab { group: quick_menu_tab_group(menu.id), index: Some(preview.insertion) },
+                bounds: line,
+                copy: false,
+                hovered_tab: None,
+            });
+        }
+        if !menu_bounds.contains(position[0], position[1]) {
+            return None;
+        }
+        if let QuickMenuDropSource::ExternalPanel(src_panel) = source {
+            let valid = src_panel.kind() == PanelKind::Content
+                || (src_panel.kind() == PanelKind::Tiles && !matches!(src_panel, Panel::QuickMenuToolbar(_)));
+            if !valid {
+                return None;
+            }
+            let already = src_panel.kind() == PanelKind::Content && menu.tab_for_panel(src_panel).is_some();
+            if !already && menu.tabs.len() >= MAX_QUICK_MENU_TABS {
+                return None;
+            }
+            let hits = self.quick_menu_tab_hits(menu);
+            let index = if !hits.is_empty() && position[1] <= menu_bounds.y + TAB_BAR_HEIGHT {
+                hits.iter()
+                    .find(|t| position[0] < t.bounds.x + t.bounds.width * 0.5)
+                    .map_or(hits.len(), |t| t.index)
+            } else {
+                menu.tabs.len()
+            };
+            let line = Self::quick_menu_tab_drop_line(menu_bounds, &hits, index);
+            return Some(QuickMenuDropHit::Target {
+                target: DockTarget::Tab { group: quick_menu_tab_group(menu.id), index: Some(index) },
+                bounds: line,
+                copy: !already,
+                hovered_tab: None,
+            });
+        }
+        let control = match source {
+            QuickMenuDropSource::ExternalControl(c) | QuickMenuDropSource::MenuTile { control: c, .. } => c,
+            _ => return None,
+        };
+        if control.validate_admission().is_err() {
+            return None;
+        }
+        let has_tabs = drawer.tabs.is_some();
+        let tab_h = if has_tabs { TAB_BAR_HEIGHT } else { 0.0 };
+        if has_tabs && position[1] <= menu_bounds.y + tab_h {
+            let hits = self.quick_menu_tab_hits(menu);
+            let hit_tab = hits.iter().find(|t| t.bounds.contains(position[0], position[1]))?;
+            let tab = menu.tabs.get(hit_tab.index)?;
+            let QuickMenuTabContent::Toolbar { id: target_toolbar, .. } = tab.content else {
+                return None;
+            };
+            let target_panel = Panel::QuickMenuToolbar(target_toolbar);
+            let same = matches!(
+                source,
+                QuickMenuDropSource::MenuTile { menu: m, toolbar, .. } if m == menu.id && toolbar == target_toolbar
+            );
+            return Some(QuickMenuDropHit::Target {
+                target: DockTarget::Tile { panel: target_panel, before: None },
+                bounds: hit_tab.bounds,
+                copy: !same,
+                hovered_tab: Some(target_panel),
+            });
+        }
+        let active_panel = drawer.columns.first().and_then(|c| c.first()).copied()?;
+        let Panel::QuickMenuToolbar(active_toolbar) = active_panel else {
+            return None;
+        };
+        let body = Bounds {
+            x: menu_bounds.x,
+            y: menu_bounds.y + tab_h,
+            width: menu_bounds.width,
+            height: (menu_bounds.height - tab_h).max(1.0),
+        };
+        let config = self.state.workspace.layout.panel(active_panel).ok()?;
+        let tb = self.state.workspace.layout.drawer_toolbar(active_panel, body.width).ok()?;
+        let tiles = config.tiles();
+        let (index, line) = if tiles.is_empty() {
+            (
+                0,
+                Bounds {
+                    x: body.x + TOOLBAR_PADDING,
+                    y: body.y + TOOLBAR_PADDING,
+                    width: 3.0,
+                    height: config.tile_style.size()[1].min((body.height - 2.0 * TOOLBAR_PADDING).max(3.0)),
+                },
+            )
+        } else {
+            let local = [position[0] - body.x, position[1] - body.y];
+            let max_bottom = tb.layout.tiles.iter().map(|t| t.y + t.height).fold(0.0_f32, f32::max);
+            let (idx, local_line) = if local[1] > max_bottom + config.tile_style.gap() {
+                (tiles.len(), *tb.layout.insertion.last()?)
+            } else {
+                tb.layout
+                    .drop_slot(local, body.width, body.height)
+                    .or_else(|| tb.layout.insertion.last().map(|&l| (tiles.len(), l)))?
+            };
+            (idx, Bounds { x: body.x + local_line.x, y: body.y + local_line.y, ..local_line })
+        };
+        let same = matches!(
+            source,
+            QuickMenuDropSource::MenuTile { menu: m, toolbar, .. } if m == menu.id && toolbar == active_toolbar
+        );
+        if let QuickMenuDropSource::MenuTile { tile: src_tile, .. } = source
+            && same
+            && let Some(from) = tiles.iter().position(|t| t.id == src_tile)
+        {
+            let to = if index > from { index - 1 } else { index };
+            if to == from {
+                return None;
+            }
+        }
+        let before = tiles.get(index).map(|t| t.id);
+        Some(QuickMenuDropHit::Target {
+            target: DockTarget::Tile { panel: active_panel, before },
+            bounds: line,
+            copy: !same,
+            hovered_tab: None,
+        })
+    }
+
+    pub(super) fn quick_menu_overlay_for(
+        &self,
+        menu: &QuickMenu,
+        menu_bounds: Bounds,
+        source: QuickMenuDropSource,
+        hit: Option<&QuickMenuDropHit>,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    ) -> Option<QuickMenuDragOverlay> {
+        let show_bin = match source {
+            QuickMenuDropSource::MenuTile { menu: m, .. } => m == menu.id,
+            QuickMenuDropSource::MenuTab { menu: m, .. } => m == menu.id && menu.tabs.len() > 1,
+            _ => false,
+        };
+        let bin = show_bin.then(|| self.quick_menu_bin_rect(menu_bounds, viewport)).flatten();
+        let tab = match &self.quick_menu.interaction {
+            Some(QuickMenuInteraction::MenuTab { menu: m, panel, drag: Some(tab_drag), .. }) if *m == menu.id => {
+                tab_drag.preview(position).map(|preview| WorkspaceTabPresentation {
+                    group: tab_drag.group,
+                    panel: *panel,
+                    clip: tab_drag.clip,
+                    source: tab_drag.source_bounds(),
+                    preview,
+                })
+            }
+            _ => None,
+        };
+        let (drop_hint, copy, hovered_tab, bin_hovered) = match hit {
+            Some(QuickMenuDropHit::Bin { .. }) => (None, false, None, true),
+            Some(QuickMenuDropHit::Target { target, bounds, copy, hovered_tab }) => {
+                let hint = (tab.is_none() && hovered_tab.is_none()).then(|| DropHint {
+                    target: target.clone(),
+                    bounds: *bounds,
+                });
+                (hint, *copy, *hovered_tab, false)
+            }
+            None => (None, false, None, false),
+        };
+        if drop_hint.is_none() && !copy && hovered_tab.is_none() && bin.is_none() && tab.is_none() {
+            return None;
+        }
+        Some(QuickMenuDragOverlay { drop_hint, copy, position, hovered_tab, bin, bin_hovered, tab })
+    }
+
+    pub(super) fn quick_menu_commit_drop(
+        &mut self,
+        source: QuickMenuDropSource,
+        hit: QuickMenuDropHit,
+    ) -> GateResult<u32> {
+        let Some(menu_id) = self.open_quick_menu_id() else {
+            return Ok(0);
+        };
+        match (source, hit) {
+            (QuickMenuDropSource::MenuTile { menu, toolbar, tile, .. }, QuickMenuDropHit::Bin { .. }) => {
+                Ok(self.quick_menu_action(QuickMenuAction::RemoveTile { menu, toolbar, tile })?.regions)
+            }
+            (QuickMenuDropSource::MenuTab { menu, panel }, QuickMenuDropHit::Bin { .. }) => {
+                Ok(self.quick_menu_action(QuickMenuAction::RemoveTab { menu, panel })?.regions)
+            }
+            (
+                QuickMenuDropSource::MenuTile { menu, toolbar: src_tb, tile, control },
+                QuickMenuDropHit::Target { target: DockTarget::Tile { panel: Panel::QuickMenuToolbar(dst_tb), before }, .. },
+            ) => {
+                let action = if src_tb == dst_tb {
+                    QuickMenuAction::MoveTile { menu, toolbar: dst_tb, tile, before }
+                } else {
+                    QuickMenuAction::InsertControl { menu, toolbar: dst_tb, before, control }
+                };
+                Ok(self.quick_menu_action(action)?.regions)
+            }
+            (
+                QuickMenuDropSource::ExternalControl(control),
+                QuickMenuDropHit::Target { target: DockTarget::Tile { panel: Panel::QuickMenuToolbar(dst_tb), before }, .. },
+            ) => Ok(self
+                .quick_menu_action(QuickMenuAction::InsertControl { menu: menu_id, toolbar: dst_tb, before, control })?
+                .regions),
+            (
+                QuickMenuDropSource::ExternalPanel(src_panel),
+                QuickMenuDropHit::Target { target: DockTarget::Tab { index, .. }, .. },
+            ) => {
+                let new_tab = if src_panel.kind() == PanelKind::Content {
+                    QuickMenuNewTab::Panel { panel: src_panel }
+                } else if src_panel.kind() == PanelKind::Tiles && !matches!(src_panel, Panel::QuickMenuToolbar(_)) {
+                    QuickMenuNewTab::CopyToolbar { source: src_panel }
+                } else {
+                    return Ok(0);
+                };
+                self.quick_menu_add_tab(menu_id, new_tab, index).map(|(regions, _, _)| regions)
+            }
+            (
+                QuickMenuDropSource::MenuTab { menu, panel },
+                QuickMenuDropHit::Target { target: DockTarget::Tab { index: Some(insertion), .. }, .. },
+            ) => {
+                let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+                let Some(found) = menus.iter().find(|m| m.id == menu) else {
+                    return Ok(0);
+                };
+                let Some(from) = found.tabs.iter().position(|t| t.panel() == panel) else {
+                    return Ok(0);
+                };
+                let to = if insertion > from { insertion - 1 } else { insertion };
+                if to == from || to >= found.tabs.len() {
+                    return Ok(0);
+                }
+                let mut order: Vec<QuickMenuTabKey> = found.tabs.iter().map(QuickMenuTab::key).collect();
+                let moved = order.remove(from);
+                order.insert(to, moved);
+                Ok(self.quick_menu_action(QuickMenuAction::ReorderTabs { menu, order })?.regions)
+            }
+            _ => Ok(0),
+        }
     }
 
     fn quick_menu_add_tab(
@@ -128,6 +644,432 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok((regions, target_key, already))
     }
 
+    pub(super) fn step_quick_menu_drag(
+        &mut self,
+        source: QuickMenuDropSource,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+        moved: bool,
+        before_commit: impl FnOnce(&mut Self) -> GateResult<()>,
+    ) -> GateResult<QuickMenuDragOutcome> {
+        if phase == ContactPhase::Cancel {
+            self.state.customization.quick_menu_drag = None;
+            let restored = self.quick_menu_restore_pre_drag_tab();
+            return Ok(QuickMenuDragOutcome::Outside(restored));
+        }
+        let (hit, overlay) = {
+            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let active = self.state.customization.quick_menu.as_ref().and_then(|drawer| {
+                let qm = drawer.quick_menu.as_ref()?;
+                let menu = menus.iter().find(|m| m.id == qm.menu)?;
+                let bounds = self.quick_menu_current_bounds(viewport)?;
+                Some((drawer, menu, bounds))
+            });
+            match active {
+                Some((drawer, menu, bounds)) => {
+                    let hit = moved
+                        .then(|| self.quick_menu_hit_target(drawer, menu, bounds, source, position, viewport))
+                        .flatten();
+                    let overlay = (phase != ContactPhase::Up)
+                        .then(|| self.quick_menu_overlay_for(menu, bounds, source, hit.as_ref(), position, viewport))
+                        .flatten();
+                    (hit, overlay)
+                }
+                None => (None, None),
+            }
+        };
+        if phase == ContactPhase::Up {
+            self.state.customization.quick_menu_drag = None;
+            let Some(hit) = hit else {
+                let restored = self.quick_menu_restore_pre_drag_tab();
+                return Ok(QuickMenuDragOutcome::Outside(restored));
+            };
+            self.quick_menu.pre_drag_tab = None;
+            before_commit(self)?;
+            let regions = self.quick_menu_commit_drop(source, hit)?;
+            if let Some(menu) = self.open_quick_menu_id()
+                && let Some(key) = self.open_quick_menu_active_tab(menu)
+            {
+                self.quick_menu.last_tabs.insert(menu, key);
+            }
+            return Ok(QuickMenuDragOutcome::Dropped(regions));
+        }
+        self.state.customization.quick_menu_drag = overlay;
+        Ok(if hit.is_some() {
+            QuickMenuDragOutcome::OverMenu
+        } else {
+            QuickMenuDragOutcome::Outside(0)
+        })
+    }
+
+    pub(super) fn quick_menu_drag_menu_tile(
+        &mut self,
+        panel: Panel,
+        tile: u32,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    ) -> GateResult<u32> {
+        let Panel::QuickMenuToolbar(toolbar) = panel else {
+            return Ok(0);
+        };
+        if phase == ContactPhase::Cancel {
+            return Ok(self.quick_menu_cancel_interaction());
+        }
+        let (source, moved) = if phase == ContactPhase::Down {
+            let Some(menu) = self.open_quick_menu_id() else {
+                return Ok(0);
+            };
+            let Some(control) = self
+                .state
+                .workspace
+                .layout
+                .panel(panel)
+                .ok()
+                .and_then(|p| p.tiles().iter().find(|t| t.id == tile).map(|t| t.control))
+            else {
+                return Ok(0);
+            };
+            self.quick_menu.interaction = Some(QuickMenuInteraction::MenuTile {
+                menu,
+                toolbar,
+                tile,
+                control,
+                press: position,
+                moved: false,
+            });
+            (QuickMenuDropSource::MenuTile { menu, toolbar, tile, control }, false)
+        } else {
+            let Some(QuickMenuInteraction::MenuTile { menu, toolbar: active_tb, tile: active_tile, control, press, moved }) =
+                self.quick_menu.interaction
+            else {
+                return Ok(0);
+            };
+            if active_tb != toolbar || active_tile != tile {
+                return Ok(0);
+            }
+            let moved = moved || position != press;
+            if phase == ContactPhase::Move {
+                self.quick_menu.interaction = Some(QuickMenuInteraction::MenuTile {
+                    menu,
+                    toolbar,
+                    tile,
+                    control,
+                    press,
+                    moved,
+                });
+            }
+            (QuickMenuDropSource::MenuTile { menu, toolbar, tile, control }, moved)
+        };
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+            s.quick_menu.interaction = None;
+            Ok(())
+        })?;
+        if phase == ContactPhase::Up {
+            self.quick_menu.interaction = None;
+            let extra = match outcome {
+                QuickMenuDragOutcome::Dropped(committed) => return Ok(regions::CUSTOMIZATION | committed),
+                QuickMenuDragOutcome::Outside(restored) => restored,
+                QuickMenuDragOutcome::OverMenu => 0,
+            };
+            let QuickMenuDropSource::MenuTile { control, .. } = source else { unreachable!() };
+            let tear_off = moved
+                && self.state.phone_presentation(viewport).is_none()
+                && BubbleSource::for_control(control).is_some()
+                && self.quick_menu_current_bounds(viewport).is_some_and(|b| b.distance_to(position) > crate::layout::WORKSPACE_PROXIMITY)
+                && self.can_take_bubble(BubbleGrab::Tile { panel, tile }, position, viewport);
+            if tear_off {
+                let mut total = extra | regions::CUSTOMIZATION | regions::BUBBLES;
+                for step in [ContactPhase::Down, ContactPhase::Up] {
+                    let change = self.drag_bubble(BubbleGrab::Tile { panel, tile }, step, position, viewport, None)?;
+                    total |= change.regions;
+                }
+                return Ok(total);
+            }
+            return Ok(regions::CUSTOMIZATION | extra);
+        }
+        Ok(regions::CUSTOMIZATION)
+    }
+
+    fn quick_menu_resize(
+        &mut self,
+        edge: ResizeEdge,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    ) -> GateResult<UiChange> {
+        valid_viewport(viewport)?;
+        if !position.into_iter().all(f32::is_finite) {
+            return Err("Invalid resize position".into());
+        }
+        if phase == ContactPhase::Cancel {
+            let regions = self.quick_menu_cancel_interaction();
+            return Ok(self.changed(regions, false));
+        }
+        if phase == ContactPhase::Down {
+            let Some(drawer) = self.state.customization.quick_menu.as_ref() else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(qm) = drawer.quick_menu.as_ref() else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(active) = drawer.columns.first().and_then(|c| c.first()).copied() else {
+                return Ok(self.changed(0, false));
+            };
+            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let Some(menu) = menus.iter().find(|m| m.id == qm.menu) else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(tab) = menu.tab_for_panel(active) else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(start) = self.quick_menu_current_bounds(viewport) else {
+                return Ok(self.changed(0, false));
+            };
+            self.quick_menu.interaction = Some(QuickMenuInteraction::Resize {
+                menu: menu.id,
+                tab: tab.key(),
+                edge,
+                start,
+                press: position,
+                previous_top_left: self.quick_menu.top_left.or(qm.top_left),
+                previous_size: tab.size,
+                current: start,
+            });
+            self.state.customization.quick_menu_drag = None;
+            return Ok(self.changed(regions::CUSTOMIZATION, false));
+        }
+        let Some(QuickMenuInteraction::Resize {
+            menu: menu_id,
+            tab,
+            edge: active_edge,
+            start,
+            press,
+            previous_top_left,
+            previous_size,
+            mut current,
+        }) = self.quick_menu.interaction
+        else {
+            return Ok(self.changed(0, false));
+        };
+        if active_edge != edge {
+            return Ok(self.changed(0, false));
+        }
+        let delta = [position[0] - press[0], position[1] - press[1]];
+        let limits = self.quick_menu_available_bounds(viewport);
+        let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+        if let Some(menu) = menus.iter().find(|m| m.id == menu_id) {
+            let min_size = self.quick_menu_min_size(menu, tab.panel(), limits, None);
+            if let Ok(mut next) = edge.resize_bounds(start, delta, min_size, limits) {
+                if tab.panel().kind() == PanelKind::Tiles {
+                    let reflow_min = self.quick_menu_min_size(menu, tab.panel(), limits, Some(next.width));
+                    if let Ok(fitted) = edge.resize_bounds(start, delta, reflow_min, limits) {
+                        next = fitted;
+                    }
+                    if next.height < reflow_min[1] {
+                        next.height = reflow_min[1];
+                        let max_y = (limits.y + limits.height - next.height).max(limits.y);
+                        next.y = next.y.clamp(limits.y, max_y);
+                    }
+                }
+                current = next;
+            }
+        }
+        if phase == ContactPhase::Move {
+            self.quick_menu.interaction = Some(QuickMenuInteraction::Resize {
+                menu: menu_id,
+                tab,
+                edge,
+                start,
+                press,
+                previous_top_left,
+                previous_size,
+                current,
+            });
+            if current == start {
+                self.quick_menu_restore_resize(previous_top_left, previous_size);
+            } else {
+                self.quick_menu.top_left = Some([current.x, current.y]);
+                self.interaction.facts.quick_menu = Some(current);
+                if let Some(drawer) = self.state.customization.quick_menu.as_mut()
+                    && let Some(qm) = drawer.quick_menu.as_mut()
+                {
+                    qm.top_left = Some([current.x, current.y]);
+                    qm.tab_size = Some([current.width, current.height]);
+                }
+            }
+            return Ok(self.changed(regions::CUSTOMIZATION | regions::LAYOUT, false));
+        }
+        self.quick_menu.interaction = None;
+        if current == start {
+            self.quick_menu_restore_resize(previous_top_left, previous_size);
+            return Ok(self.changed(regions::CUSTOMIZATION | regions::LAYOUT, false));
+        }
+        let resizes_x = !matches!(edge, ResizeEdge::Top | ResizeEdge::Bottom);
+        let resizes_y = !matches!(edge, ResizeEdge::Left | ResizeEdge::Right);
+        let saved_w = if resizes_x {
+            current.width
+        } else {
+            previous_size.map_or(current.width, |s| s[0])
+        };
+        let saved_h = if resizes_y {
+            current.height
+        } else {
+            previous_size.map_or(current.height, |s| s[1])
+        };
+        self.quick_menu.top_left = Some([current.x, current.y]);
+        self.interaction.facts.quick_menu = Some(current);
+        let saved = self.quick_menu_action(QuickMenuAction::SetTabSize {
+            menu: menu_id,
+            tab,
+            size: Some([saved_w, saved_h]),
+        })?;
+        Ok(self.changed(regions::CUSTOMIZATION | regions::LAYOUT, false).merged(saved))
+    }
+
+    fn quick_menu_drag_tab(
+        &mut self,
+        menu_id: u32,
+        panel: Panel,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+        clip: Option<Bounds>,
+    ) -> GateResult<UiChange> {
+        valid_viewport(viewport)?;
+        if !position.into_iter().all(f32::is_finite) {
+            return Err("Invalid drag position".into());
+        }
+        if phase == ContactPhase::Cancel {
+            let regions = self.quick_menu_cancel_interaction();
+            return Ok(self.changed(regions, false));
+        }
+        let moved = if phase == ContactPhase::Down {
+            if self.open_quick_menu_id() != Some(menu_id) {
+                return Ok(self.changed(0, false));
+            }
+            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let Some(menu) = menus.iter().find(|m| m.id == menu_id) else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(source_index) = menu.tabs.iter().position(|t| t.panel() == panel) else {
+                return Ok(self.changed(0, false));
+            };
+            let Some(menu_bounds) = self.quick_menu_current_bounds(viewport) else {
+                return Ok(self.changed(0, false));
+            };
+            let resolved_tabs = self.quick_menu_tab_hits(menu);
+            let strip_clip = clip.unwrap_or(Bounds {
+                height: TAB_BAR_HEIGHT.min(menu_bounds.height),
+                ..menu_bounds
+            });
+            let drag = crate::tab_drag::TabDrag::new(
+                quick_menu_tab_group(menu.id),
+                source_index,
+                position,
+                &resolved_tabs,
+                strip_clip,
+            );
+            self.quick_menu.interaction = Some(QuickMenuInteraction::MenuTab {
+                menu: menu_id,
+                panel,
+                press: position,
+                moved: false,
+                drag,
+            });
+            false
+        } else {
+            let Some(QuickMenuInteraction::MenuTab { menu: active_menu, panel: active_panel, press, moved, drag }) =
+                self.quick_menu.interaction.clone()
+            else {
+                return Ok(self.changed(0, false));
+            };
+            if active_menu != menu_id || active_panel != panel {
+                return Ok(self.changed(0, false));
+            }
+            let moved = moved || position != press;
+            if phase == ContactPhase::Move {
+                self.quick_menu.interaction = Some(QuickMenuInteraction::MenuTab {
+                    menu: menu_id,
+                    panel,
+                    press,
+                    moved,
+                    drag,
+                });
+            }
+            moved
+        };
+        let source = QuickMenuDropSource::MenuTab { menu: menu_id, panel };
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+            s.quick_menu.interaction = None;
+            Ok(())
+        })?;
+        if phase == ContactPhase::Up {
+            self.quick_menu.interaction = None;
+        }
+        let committed = match outcome {
+            QuickMenuDragOutcome::Dropped(regions) | QuickMenuDragOutcome::Outside(regions) => regions,
+            QuickMenuDragOutcome::OverMenu => 0,
+        };
+        Ok(self.changed(regions::CUSTOMIZATION | committed, false))
+    }
+
+    fn quick_menu_drag_control(
+        &mut self,
+        control: ToolbarControl,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    ) -> GateResult<UiChange> {
+        valid_viewport(viewport)?;
+        if !position.into_iter().all(f32::is_finite) {
+            return Err("Invalid drag position".into());
+        }
+        if phase == ContactPhase::Cancel {
+            let regions = self.quick_menu_cancel_interaction();
+            return Ok(self.changed(regions, false));
+        }
+        let moved = if phase == ContactPhase::Down {
+            if !self.quick_menu_is_open() {
+                return Ok(self.changed(0, false));
+            }
+            self.quick_menu.interaction = Some(QuickMenuInteraction::ExternalControl {
+                control,
+                press: position,
+                moved: false,
+            });
+            true
+        } else {
+            let Some(QuickMenuInteraction::ExternalControl { control: active_control, press, moved }) =
+                self.quick_menu.interaction
+            else {
+                return Ok(self.changed(0, false));
+            };
+            if active_control != control {
+                return Ok(self.changed(0, false));
+            }
+            let moved = moved || position != press;
+            if phase == ContactPhase::Move {
+                self.quick_menu.interaction = Some(QuickMenuInteraction::ExternalControl { control, press, moved });
+            }
+            moved
+        };
+        let source = QuickMenuDropSource::ExternalControl(control);
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+            s.quick_menu.interaction = None;
+            Ok(())
+        })?;
+        if phase == ContactPhase::Up {
+            self.quick_menu.interaction = None;
+        }
+        let committed = match outcome {
+            QuickMenuDragOutcome::Dropped(regions) | QuickMenuDragOutcome::Outside(regions) => regions,
+            QuickMenuDragOutcome::OverMenu => 0,
+        };
+        Ok(self.changed(regions::CUSTOMIZATION | committed, false))
+    }
+
     pub(super) fn quick_menu_is_open(&self) -> bool {
         self.state.customization.quick_menu.is_some()
     }
@@ -137,6 +1079,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn close_quick_menu_internal(&mut self, save_tab: bool) -> Result<u32, String> {
+        self.quick_menu.interaction = None;
+        self.quick_menu.pre_drag_tab = None;
+        let opened_tab = self.quick_menu.opened_tab.take();
+        self.state.customization.quick_menu_drag = None;
         let Some(drawer) = self.state.customization.quick_menu.take() else {
             self.quick_menu.hold = None;
             self.quick_menu.top_left = None;
@@ -146,6 +1092,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.close_quick_menu_child_drawer(None);
         self.quick_menu.hold = None;
         self.quick_menu.top_left = None;
+        self.interaction.facts.quick_menu = None;
+        self.interaction.facts.quick_menu_tabs.clear();
         if save_tab
             && let Some(qm) = drawer.quick_menu
             && let Some(active_panel) = drawer.columns.first().and_then(|c| c.first()).copied()
@@ -159,7 +1107,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             let key = tab.key();
             self.quick_menu.last_tabs.insert(qm.menu, key);
-            if self.state.settings.quick_menu_tabs.get(&qm.menu).copied() != Some(key) {
+            if Some(key) != opened_tab && self.state.settings.quick_menu_tabs.get(&qm.menu).copied() != Some(key) {
                 self.state.settings.quick_menu_tabs.insert(qm.menu, key);
                 self.request(HostRequestKind::SaveSettings {
                     settings: Box::new(self.state.settings.clone()),
@@ -200,7 +1148,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let id = menu.id;
         drop(menus);
         self.quick_menu.last_tabs.insert(id, active_key);
+        self.quick_menu.opened_tab = Some(active_key);
+        self.quick_menu.pre_drag_tab = None;
         self.quick_menu.top_left = None;
+        self.quick_menu.interaction = None;
+        self.state.customization.quick_menu_drag = None;
+        self.interaction.facts.quick_menu = None;
+        self.interaction.facts.quick_menu_tabs.clear();
         self.project_quick_menu_panels();
         self.state.customization.quick_menu = Some(drawer);
         regions |= regions::CUSTOMIZATION | regions::LAYOUT | self.invalidate_controls(control_offers::SurfaceMask::WORKSPACE_TILES);
@@ -216,6 +1170,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         };
         let current_panel = open.columns.first().and_then(|c| c.first()).copied();
+        let prev_tabs = open.tabs.as_ref().map(|t| t.panels.clone());
         let rebuilt = {
             let menus = self.state.settings.effective_quick_menus(&self.state.localization);
             menus.iter().find(|m| m.id == qm.menu).and_then(|menu| {
@@ -236,6 +1191,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             return regions::CUSTOMIZATION | regions::LAYOUT;
         };
         self.quick_menu.last_tabs.insert(menu_id, tab_key);
+        let tabs_changed = prev_tabs.as_deref() != next.tabs.as_ref().map(|t| t.panels.as_slice());
+        if current_panel != Some(tab_panel) || tabs_changed {
+            self.interaction.facts.quick_menu = None;
+            self.interaction.facts.quick_menu_tabs.clear();
+        }
         self.state.customization.quick_menu = Some(next);
         self.close_quick_menu_child_drawer(Some(tab_panel));
         regions::CUSTOMIZATION | regions::LAYOUT | self.invalidate_controls(control_offers::SurfaceMask::WORKSPACE_TILES)
@@ -498,41 +1458,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::SelectTab { menu, panel, top_left } => {
-                let Some(open) = self.state.customization.quick_menu.as_ref() else {
+                if self.open_quick_menu_id() != Some(menu) {
                     return Ok(self.changed(0, false));
-                };
-                let Some(qm) = open.quick_menu.as_ref().filter(|q| q.menu == menu) else {
-                    return Ok(self.changed(0, false));
-                };
-                let origin = qm.origin;
-                let opened_by_keyboard = qm.opened_by_keyboard;
-                let locked = top_left
-                    .filter(|p| p.iter().all(|v| v.is_finite()))
-                    .or(self.quick_menu.top_left)
-                    .or(qm.top_left)
-                    .or_else(|| self.quick_menu_estimated_bounds(open).map(|b| [b.x, b.y]));
-                let (tab_key, next_drawer) = {
-                    let menus = self.state.settings.effective_quick_menus(&self.state.localization);
-                    let found = menus.iter().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
-                    let tab = found.tab_for_panel(panel).ok_or("Unknown quick menu tab")?;
-                    (
-                        tab.key(),
-                        ContentDrawer::for_quick_menu(
-                            found,
-                            tab.panel(),
-                            origin,
-                            locked,
-                            tab.size,
-                            opened_by_keyboard,
-                        ),
-                    )
-                };
-                self.quick_menu.top_left = locked;
-                self.quick_menu.last_tabs.insert(menu, tab_key);
-                self.close_quick_menu_child_drawer(None);
-                self.state.customization.quick_menu = Some(next_drawer);
-                let extra = self.invalidate_controls(control_offers::SurfaceMask::WORKSPACE_TILES);
-                Ok(self.changed(regions::CUSTOMIZATION | regions::LAYOUT | extra, false))
+                }
+                let drag_active = self.quick_menu_drag_active();
+                if drag_active
+                    && self.quick_menu.pre_drag_tab.is_none()
+                    && let Some(prev_key) = self.open_quick_menu_active_tab(menu)
+                    && prev_key.panel() != panel
+                {
+                    self.quick_menu.pre_drag_tab = Some((menu, prev_key));
+                }
+                let (tab_key, regions) = self.quick_menu_switch_drawer_tab(menu, panel, top_left)?;
+                if !drag_active {
+                    self.quick_menu.last_tabs.insert(menu, tab_key);
+                }
+                Ok(self.changed(regions, false))
             }
             QuickMenuAction::AddTab { menu, tab } => {
                 let (regions, target_key, already) = self.quick_menu_add_tab(menu, tab, None)?;
@@ -827,7 +1768,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some((_, menu)) = self.quick_menu.hold.take_if(|(held, _)| *held == source) else {
                     return Ok(self.changed(0, false));
                 };
-                if self.open_quick_menu_id() != Some(menu) || (!held_long && !moved) {
+                if self.quick_menu_interaction_active()
+                    || self.workspace_drag.is_some()
+                    || self.bubble_state.moving()
+                    || self.open_quick_menu_id() != Some(menu)
+                    || (!held_long && !moved)
+                {
                     return Ok(self.changed(0, false));
                 }
                 let mut change = UiChange::default();
@@ -836,6 +1782,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let closed = self.close_quick_menu_internal(true)?;
                 Ok(change.merged(self.changed(closed, false)))
+            }
+            QuickMenuAction::Resize { edge, phase, position, viewport } => {
+                self.quick_menu_resize(edge, phase, position, viewport)
+            }
+            QuickMenuAction::DragTab { menu, panel, phase, position, viewport, clip } => {
+                self.quick_menu_drag_tab(menu, panel, phase, position, viewport, clip)
+            }
+            QuickMenuAction::DragControl { control, phase, position, viewport } => {
+                self.quick_menu_drag_control(control, phase, position, viewport)
             }
         }
     }

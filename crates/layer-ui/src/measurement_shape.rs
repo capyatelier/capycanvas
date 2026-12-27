@@ -81,21 +81,7 @@ fn panel_identity(state:&UiState,panel:&PanelConfig)->PanelMeasurementIdentity {
     PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable:!matches!(panel.id,Panel::Stats|Panel::Proof),height_for_width}
 }
 pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
-    let mut list: Vec<_> = state.workspace.layout.panels.iter().map(|panel| panel_identity(state, panel)).collect();
-    if let Some(drawer) = &state.customization.quick_menu {
-        let panels = drawer.tabs.as_ref().map_or_else(
-            || drawer.columns.iter().flatten().copied().collect::<Vec<_>>(),
-            |tabs| tabs.panels.clone(),
-        );
-        for panel in panels {
-            if !list.iter().any(|existing| existing.panel == panel)
-                && let Ok(config) = state.workspace.layout.panel(panel)
-            {
-                list.push(panel_identity(state, config));
-            }
-        }
-    }
-    list
+    state.workspace.layout.panels.iter().map(|panel| panel_identity(state, panel)).collect()
 }
 pub(crate) fn panel_identity_matches(state:&UiState,panel:&PanelConfig,prev:&PanelMeasurementIdentity)->bool {
     panel_identity(state,panel)==*prev

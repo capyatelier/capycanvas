@@ -2416,6 +2416,8 @@ pub struct CustomizationState {
     pub column_drawers: Vec<ContentDrawer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_menu: Option<ContentDrawer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_menu_drag: Option<crate::QuickMenuDragOverlay>,
     #[serde(skip)]
     pub(crate) drawer_tiles: Vec<DrawerTileMeasurement>,
     #[serde(skip)]

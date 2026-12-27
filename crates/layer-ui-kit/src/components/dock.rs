@@ -44,6 +44,11 @@ impl DockTabSnapshot {
         )).collect()).clone()
     }
     pub fn strip(&self, group: u32) -> Option<&DockTabAllocation> { self.groups.get(&group).map(Arc::as_ref) }
+    pub fn group_bounds(&self, group: u32) -> Vec<Bounds> {
+        self.groups
+            .get(&group)
+            .map_or_else(Vec::new, |strip| strip.tabs.iter().copied().map(rect_to_bounds).collect())
+    }
 
     pub fn publish(tabs: &mut Arc<Self>, group: u32, allocation: &Arc<DockTabAllocation>) {
         if tabs.groups.get(&group).is_some_and(|old| Arc::ptr_eq(old, allocation)) { return; }

@@ -95,6 +95,14 @@ impl BubbleInteraction {
     pub fn has_active_interaction(&self) -> bool { self.contact.as_ref().is_some_and(DirectDrag::is_held) }
     pub fn set_work_area(&mut self, area: Option<Bounds>) { self.work_area = area; }
     pub fn is_pulling(&self) -> bool { self.contact.as_ref().is_some_and(|d| matches!(d.payload.contact, Contact::Pull { pull, .. } if pull.is_pulled())) }
+    pub fn is_dragging_bubble(&self) -> bool { self.contact.as_ref().is_some_and(|d| d.is_held() && d.payload.contact.moves_bubble()) }
+    pub fn pulled_grab(&self) -> Option<BubbleGrab> {
+        let drag = self.contact.as_ref().filter(|d| d.is_held() && d.payload.id.is_none())?;
+        match drag.payload.contact {
+            Contact::Pull { grab, pull } if pull.is_pulled() => Some(grab),
+            _ => None,
+        }
+    }
 
     pub fn press_pull(&mut self, grab: BubbleGrab, event: &PointerEvent, source: Rect) {
         (self.now_ns, self.pull_known) = (event.now_ns, Vec::new());

@@ -243,7 +243,14 @@ impl HeaderComponent {
                 return None;
             }
             let editing = ctx.state().snapshot.as_deref().is_none_or(|snap| snap.customization.header_editing);
-            let header = ctx.layout().resolved.as_ref().map(|resolved| Rect::new(0., 0., event.viewport[0], resolved.work_area.y));
+            let quick_menu_open = ctx.state().snapshot.as_deref().is_some_and(|snap| snap.customization.quick_menu.is_some());
+            let header = ctx.layout().resolved.as_ref().map(|resolved| {
+                if quick_menu_open {
+                    Rect::ZERO
+                } else {
+                    Rect::new(0., 0., event.viewport[0], resolved.work_area.y)
+                }
+            });
             self.press = match (part, header, editing) {
                 (Some(HeaderPart::Item { id, item: HeaderItem::Tool { control } }), Some(header), false)
                     if layer_ui::BubbleSource::for_control(*control).is_some() => {

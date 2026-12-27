@@ -1032,6 +1032,7 @@ pub(crate) struct PhoneHostState {
     name_bar_viewport: [f32; 2],
     menu_page: Option<ctk::PageSlide>,
     pub(crate) tile_editing: bool,
+    pub(crate) quick_menu_drag_ghost: Option<Rect>,
     pub(crate) tool_preview: Option<crate::overlays::ToolPreviewDrag>,
     pub(crate) keyboard_focused: bool,
     invalidated_lanes: [bool; ContactLane::COUNT],
@@ -1065,6 +1066,7 @@ impl PhoneHostState {
             name_bar_viewport: [0.0; 2],
             menu_page: None,
             tile_editing: false,
+            quick_menu_drag_ghost: None,
             tool_preview: None,
             keyboard_focused: false,
             invalidated_lanes: [false; ContactLane::COUNT],
@@ -2242,6 +2244,7 @@ impl PhoneComponent {
         if self.reorder.as_ref().is_some_and(|(_, _, drag_gen)| *drag_gen != cancel_gen) {
             self.reorder = None;
             ctx.state_mut().phone.tile_editing = false;
+            ctx.state_mut().phone.quick_menu_drag_ghost = None;
             ctx.state_mut().phone.reorder_held_lane = None;
             return Some(Update::consumed().with_release().with_rebuild());
         }
@@ -2255,26 +2258,78 @@ impl PhoneComponent {
             }
             fallback
         };
+        let quick_menu_open = snap.customization.quick_menu.is_some();
+        let control_for = |tile_id: u32| {
+            tiles.iter().find(|t| t.id == tile_id).and_then(|t| match t.kind {
+                layer_ui::PhoneTileKind::Control(control) => Some(control),
+                _ => None,
+            })
+        };
         if let Some((reorder, slot, _)) = &mut self.reorder {
             let (tile_id, from, adoption_serial) = *reorder.source();
+            let dragged_control = quick_menu_open.then(|| control_for(tile_id)).flatten();
             let step = reorder.track(event, || ctx.state_mut().shell.next_action_seq());
             if !step.consumed { return Some(Update::ignored()); }
-            let (mut drop_to, mut finish) = (None, false);
+            let ghost = reorder.ghost();
+            let (mut drop_to, mut finish, mut dropped_in_qm) = (None, false, false);
             let mut upd = step.flat_map(|s| match s {
-                ReorderStep::Moved(pos) => { *slot = cell_drop(pos, from, *slot); Update::consumed().with_rebuild() }
-                ReorderStep::Dropped(pos) => {
-                    let inside = bounds_to_rect(phone.grid).contains(pos);
-                    drop_to = Some(cell_drop(pos, from, if inside { *slot } else { from }));
-                    finish = true;
-                    Update::consumed()
+                ReorderStep::Moved(pos) => {
+                    *slot = cell_drop(pos, from, *slot);
+                    let mut u = Update::consumed().with_rebuild();
+                    if let Some(control) = dragged_control {
+                        u.push_intent(AppIntent::from(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::DragControl {
+                                control,
+                                phase: ContactPhase::Move,
+                                position: pos,
+                                viewport: event.viewport,
+                            },
+                        }));
+                    }
+                    u
                 }
-                ReorderStep::Cancelled => { finish = true; Update::consumed() }
+                ReorderStep::Dropped(pos) => {
+                    dropped_in_qm = dragged_control.is_some()
+                        && layout.quick_menu_rect().is_some_and(|r| r.contains(pos));
+                    let inside = bounds_to_rect(phone.grid).contains(pos);
+                    drop_to = (!dropped_in_qm).then(|| cell_drop(pos, from, if inside { *slot } else { from }));
+                    finish = true;
+                    let mut u = Update::consumed();
+                    if let Some(control) = dragged_control {
+                        u.push_intent(AppIntent::from(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::DragControl {
+                                control,
+                                phase: ContactPhase::Up,
+                                position: pos,
+                                viewport: event.viewport,
+                            },
+                        }));
+                    }
+                    u
+                }
+                ReorderStep::Cancelled => {
+                    finish = true;
+                    let mut u = Update::consumed();
+                    if let Some(control) = dragged_control {
+                        u.push_intent(AppIntent::from(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::DragControl {
+                                control,
+                                phase: ContactPhase::Cancel,
+                                position: event.pos,
+                                viewport: event.viewport,
+                            },
+                        }));
+                    }
+                    u
+                }
             });
+            ctx.state_mut().phone.quick_menu_drag_ghost = (!finish && dragged_control.is_some()).then_some(ghost);
             if finish {
                 self.reorder = None;
                 ctx.state_mut().phone.tile_editing = false;
+                ctx.state_mut().phone.quick_menu_drag_ghost = None;
                 ctx.state_mut().phone.reorder_held_lane = None;
-                if let Some(to) = drop_to && to != from {
+                if !dropped_in_qm && let Some(to) = drop_to && to != from {
                     let remaining: Vec<u32> = tiles.iter().filter(|t| t.id != tile_id).map(|t| t.id).collect();
                     upd.push_intent(AppIntent::from(UiAction::Phone {
                         action: PhoneAction::MoveTool { tile: tile_id, before: remaining.get(to).copied(), adoption_serial: Some(adoption_serial) },
@@ -2286,10 +2341,24 @@ impl PhoneComponent {
         if let Some(PhonePart::Tile(tile_id)) = part && Pickup::Hold.lifts(event)
             && let Some(from) = tiles.iter().position(|t| t.id == tile_id)
         {
-            self.reorder = Some((ReorderDrag::pickup((tile_id, from, snap.workspace_adoption_serial), event, hit_rect), from, cancel_gen));
+            let drag = ReorderDrag::pickup((tile_id, from, snap.workspace_adoption_serial), event, hit_rect);
+            let ghost = drag.ghost();
+            self.reorder = Some((drag, from, cancel_gen));
             ctx.state_mut().phone.tile_editing = true;
             ctx.state_mut().phone.reorder_held_lane = Some(ContactLane::of(event.source));
-            return Some(Update::consumed().with_capture().with_rebuild());
+            let mut upd = Update::consumed().with_capture().with_rebuild();
+            if quick_menu_open && let Some(control) = control_for(tile_id) {
+                ctx.state_mut().phone.quick_menu_drag_ghost = Some(ghost);
+                upd.push_intent(AppIntent::from(UiAction::QuickMenu {
+                    action: layer_ui::QuickMenuAction::DragControl {
+                        control,
+                        phase: ContactPhase::Down,
+                        position: event.pos,
+                        viewport: event.viewport,
+                    },
+                }));
+            }
+            return Some(upd);
         }
         None
     }

@@ -59,6 +59,12 @@ pub(crate) fn previous_tabs(state: &HostState) -> Option<&Arc<DockTabSnapshot>> 
 
 const POLICY_MOVE_SETTLE_EPSILON: f32 = 0.1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ResizeTarget {
+    Floating { group: u32 },
+    QuickMenu,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspacePart {
     GroupBody { group: u32, panel: Panel, transform_id: TransformId },
@@ -70,7 +76,7 @@ pub enum WorkspacePart {
     CollapsedColumnGrip { column: u32, transform_id: TransformId },
     CollapsedColumnIcon { column: u32, group: u32, panel: Panel },
     Divider { id: u32, band: bool, axis: Axis },
-    FloatingResize { group: u32, edge: ResizeEdge },
+    Resize { target: ResizeTarget, edge: ResizeEdge },
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
     PhoneDrawerScroll,
     PhoneSheetGrip { id: crate::hit::DrawerId },
@@ -94,7 +100,7 @@ impl WorkspacePart {
             Self::CollapsedColumnGrip { column, .. } => hash_key((5u8, *column)),
             Self::CollapsedColumnIcon { column, group, panel } => hash_key((6u8, *column, *group, *panel)),
             Self::Divider { id, .. } => hash_key((7u8, *id)),
-            Self::FloatingResize { group, edge } => hash_key((8u8, *group, std::mem::discriminant(edge))),
+            Self::Resize { target, edge } => hash_key((8u8, *target, std::mem::discriminant(edge))),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
             Self::PhoneDrawerScroll => hash_key(19u8),
@@ -123,7 +129,7 @@ fn release_drawer_swipe(state: &mut HostState, x: Option<f32>, device_ns: u64, n
     Some(CustomizationAction::ToggleColumnDrawer { group, panel: swipe.panel() })
 }
 
-fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
+pub(crate) fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
     use {CursorIcon as C, ResizeEdge as E};
     match edge {
         E::Left | E::Right => C::EwResize,
@@ -141,7 +147,20 @@ enum WorkspaceDragKind {
         pending_tab: Option<(Arc<[TabHit]>, Bounds)>,
         origin_bounds: Bounds,
     },
-    FloatingResize { group: u32, edge: ResizeEdge, start_bounds: Bounds },
+    QuickMenuTab {
+        menu: u32,
+        group: u32,
+        panel: Panel,
+        origin_bounds: Bounds,
+        pending: Option<Bounds>,
+    },
+    QuickMenuControl {
+        panel: Panel,
+        tile: u32,
+        control: ToolbarControl,
+        origin_bounds: Bounds,
+    },
+    Resize { target: ResizeTarget, edge: ResizeEdge, start_bounds: Bounds },
     Cancelled,
 }
 #[derive(Clone, Debug)]
@@ -152,7 +171,11 @@ struct WorkspaceDrag {
 }
 impl WorkspaceDrag {
     fn new(contact: WorkspaceDragKind, original: Arc<LayoutResolveInput<'static>>) -> Self {
-        let preview = matches!(contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+        let preview = matches!(
+            contact,
+            WorkspaceDragKind::Divider { .. }
+                | WorkspaceDragKind::Resize { target: ResizeTarget::Floating { .. }, .. }
+        )
             .then(|| Box::new((**original).clone()));
         Self { contact, original, preview }
     }
@@ -162,7 +185,30 @@ impl WorkspaceDrag {
         match self.contact {
             D::Divider { id, .. } => U::DragDivider { id, phase, position, viewport },
             D::WorkspaceItem { item, .. } => U::DragWorkspace { item, phase, position, viewport, tabs: tabs.hits() },
-            D::FloatingResize { group, edge, .. } => U::ResizeFloating { group, edge, phase, position, viewport },
+            D::QuickMenuTab { menu, panel, .. } => U::QuickMenu {
+                action: layer_ui::QuickMenuAction::DragTab {
+                    menu,
+                    panel,
+                    phase,
+                    position,
+                    viewport,
+                    clip: tabs.strip(layer_ui::quick_menu_tab_group(menu)).map(|s| rect_to_bounds(s.clip)),
+                },
+            },
+            D::QuickMenuControl { control, .. } => U::QuickMenu {
+                action: layer_ui::QuickMenuAction::DragControl {
+                    control,
+                    phase,
+                    position,
+                    viewport,
+                },
+            },
+            D::Resize { target: ResizeTarget::Floating { group }, edge, .. } => {
+                U::ResizeFloating { group, edge, phase, position, viewport }
+            }
+            D::Resize { target: ResizeTarget::QuickMenu, edge, .. } => U::QuickMenu {
+                action: layer_ui::QuickMenuAction::Resize { edge, phase, position, viewport },
+            },
             D::Cancelled => unreachable!("cancelled gesture has already emitted its terminal action"),
         }
     }
@@ -170,7 +216,9 @@ impl WorkspaceDrag {
         let Some(layout) = self.preview.as_mut() else { return; };
         match &mut self.contact {
             WorkspaceDragKind::Divider { id, drag } => { let _ = layout.drag_divider(*id, pos, viewport, drag, &self.original, &self.original); }
-            WorkspaceDragKind::FloatingResize { group, edge, start_bounds } => { let _ = layout.resize_floating(*group, *edge, *start_bounds, delta, viewport); }
+            WorkspaceDragKind::Resize { target: ResizeTarget::Floating { group }, edge, start_bounds } => {
+                let _ = layout.resize_floating(*group, *edge, *start_bounds, delta, viewport);
+            }
             _ => {}
         }
     }
@@ -265,6 +313,25 @@ impl WorkspaceController {
             None => Some((panel, origin_bounds.x + drag.delta()[0], origin_bounds.width)),
         }
     }
+    pub(crate) fn dragged_quick_menu_tab(
+        &self,
+        group: u32,
+        tab_pres: Option<&layer_ui::WorkspaceTabPresentation>,
+    ) -> Option<(Panel, f32, f32)> {
+        let drag = self.drag.as_ref().filter(|d| d.is_held())?;
+        let WorkspaceDragKind::QuickMenuTab { group: gid, panel, origin_bounds, pending: None, .. } = drag.payload.contact else {
+            return None;
+        };
+        if gid != group {
+            return None;
+        }
+        match tab_pres {
+            Some(tab) if tab.group == group && tab.panel == panel => {
+                Some((panel, tab.preview.bounds.x, tab.preview.bounds.width))
+            }
+            _ => Some((panel, origin_bounds.x + drag.delta()[0], origin_bounds.width)),
+        }
+    }
     pub(crate) fn group_content_moving(
         &self,
         group: &GroupPlacement,
@@ -274,7 +341,11 @@ impl WorkspaceController {
         external_motion: bool,
     ) -> bool {
         let resize_released = self.drag.as_ref().is_some_and(|d| {
-            matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+            matches!(
+                d.payload.contact,
+                WorkspaceDragKind::Divider { .. }
+                    | WorkspaceDragKind::Resize { target: ResizeTarget::Floating { .. }, .. }
+            )
                 && d.is_released()
         });
         if resize_released {
@@ -282,7 +353,7 @@ impl WorkspaceController {
         }
         let resize_held = self.drag.as_ref().is_some_and(|d| match d.payload.contact {
             WorkspaceDragKind::Divider { .. } => d.is_held(),
-            WorkspaceDragKind::FloatingResize { group: gid, .. } => gid == group.id && d.is_held(),
+            WorkspaceDragKind::Resize { target: ResizeTarget::Floating { group: gid }, .. } => gid == group.id && d.is_held(),
             _ => false,
         });
         let dragged = self.active_drag_group(snapshot) == Some(group.id)
@@ -315,7 +386,9 @@ impl WorkspaceController {
                         group_id: Some(gid),
                         pending_tab: None,
                         ..
-                    } if gid == group
+                    }
+                    | WorkspaceDragKind::QuickMenuTab { group: gid, pending: None, .. }
+                        if gid == group
                 )
         })
     }
@@ -357,7 +430,7 @@ impl WorkspaceController {
         let origin = ev.pos;
         if !ctx.state().layout.parts.contains(leaf.target) || !ctx.state().snapshot.as_ref().is_some_and(|s| s.layout.workspace_id == snapshot.layout.workspace_id) { return None; }
         let ws = layout.parts.workspace(leaf.target);
-        if matches!(ws, Some(W::Divider { .. } | W::FloatingResize { .. })) { return None; }
+        if matches!(ws, Some(W::Divider { .. } | W::Resize { .. })) { return None; }
         let (kind, contact) = (layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, leaf.target, rect, origin)?);
         let inward = if let Some(W::CollapsedColumnIcon { column, .. }) = ws && snapshot.layout.workspace.layout.column_stack(column).drawers {
             Some((resolved.work_area.x + resolved.work_area.width * 0.5 - origin[0]).signum())
@@ -365,7 +438,15 @@ impl WorkspaceController {
         let rail = matches!(ws, Some(W::CollapsedColumnIcon { .. }));
         let pressed = leaf.clone();
         let revision = snapshot.edge_workspace_revision;
-        let mut edge = resolved.edge_grab_at(origin, kind, contact, snapshot.finger_drawing()).filter(|grab| !grab.must_cross);
+        let qm_grab = move |layout: &crate::host::LayoutTree, snap: &UiSnapshot| {
+            let drawer = snap.customization.quick_menu.as_ref()?;
+            let bounds = layout.quick_menu_bounds()?;
+            let active = drawer.columns.first().and_then(|c| c.first()).copied()?;
+            let scrolls = active.kind() == layer_ui::PanelKind::Content && !matches!(active, Panel::Color | Panel::Navigator);
+            layer_ui::quick_menu_edge_grab_at(bounds, drawer.tabs.is_some(), scrolls, origin, kind, contact, snap.finger_drawing())
+        };
+        let mut edge = qm_grab(layout, snapshot)
+            .or_else(|| resolved.edge_grab_at(origin, kind, contact, snapshot.finger_drawing()).filter(|grab| !grab.must_cross));
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
         let (down_device_ns, down_ns) = (ev.device_ns, ev.now_ns);
@@ -395,14 +476,19 @@ impl WorkspaceController {
                 EdgeGrabProgress::Pending => P::Pending,
                 EdgeGrabProgress::Abandoned => P::Declined,
                 EdgeGrabProgress::Claimed(target) => {
-                    let current = ctx.state().layout.resolved.as_ref()
-                        .zip(ctx.state().snapshot.as_ref())
-                        .and_then(|(r, s)| r.edge_grab_at(origin, kind, contact, s.finger_drawing()));
+                    let current = ctx.state().snapshot.as_ref().and_then(|s| {
+                        qm_grab(&ctx.state().layout, s).or_else(|| {
+                            ctx.state().layout.resolved.as_ref()?
+                                .edge_grab_at(origin, kind, contact, s.finger_drawing())
+                                .filter(|grab| !grab.must_cross)
+                        })
+                    });
                     if !current.is_some_and(|live| live.source_revision(revision) == grab.source_revision(revision)) { return P::Cancelled; }
                     let binding = original.hits.iter_owned().find_map(|(bounds, owner, hit)| {
                         let edge = match original.parts.workspace(*hit)? {
                             W::Divider { id, axis, .. } => EdgeTarget::Divider { id, axis },
-                            W::FloatingResize { group, edge } => EdgeTarget::Floating { group, edge },
+                            W::Resize { target: ResizeTarget::Floating { group }, edge } => EdgeTarget::Floating { group, edge },
+                            W::Resize { target: ResizeTarget::QuickMenu, edge } => EdgeTarget::QuickMenu { edge },
                             _ => return None,
                         };
                         (edge == target).then_some((ctk::RoutedHit { owner: *owner, target: *hit }, *bounds))
@@ -501,25 +587,49 @@ impl WorkspaceController {
                     };
                     Update::intent(intent).with_capture()
                 }
-                Some(P::QuickMenuTab { menu, panel, .. }) => {
-                    ui(UiAction::QuickMenu {
-                        action: layer_ui::QuickMenuAction::SelectTab {
-                            menu,
-                            panel,
-                            top_left: layout.quick_menu_top_left(),
-                        },
-                    })
+                Some(P::QuickMenuTab { menu, panel, index, .. }) => {
+                    let Some(original) = presented_resolver() else {
+                        return ui(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::SelectTab {
+                                menu,
+                                panel,
+                                top_left: layout.quick_menu_top_left(),
+                            },
+                        });
+                    };
+                    let group = layer_ui::quick_menu_tab_group(menu);
+                    let strip = layout.tabs.strip(group);
+                    let pending = strip
+                        .map(|s| rect_to_bounds(s.clip))
+                        .or_else(|| {
+                            layout.quick_menu_bounds().map(|b| Bounds {
+                                height: layer_ui::TAB_BAR_HEIGHT.min(b.height),
+                                ..b
+                            })
+                        });
+                    let origin_bounds = strip
+                        .and_then(|s| s.visible_tab(index).map(rect_to_bounds))
+                        .unwrap_or_else(|| rect_to_bounds(hit_rect));
+                    let kind = WorkspaceDrag::new(
+                        D::QuickMenuTab { menu, group, panel, origin_bounds, pending },
+                        original,
+                    );
+                    state.workspace.drag = Some(DirectDrag::start(kind, ev.pos, ev.pos, Some(ev.source), ev.device_ns, ev.now_ns));
+                    Update::consumed().with_capture()
                 }
                 Some(P::PanelTab { group, panel, index, .. }) => {
                     let Some(drag) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Panel { panel }, Some(index), container))
                         else { return Update::ignored() };
                     if state.workspace.tab_press_pending() { Update::consumed().with_capture() } else { Update::intent(drag).with_capture() }
                 }
-                Some(P::FloatingResize { group, edge }) => {
-                    let start_bounds = layout.resolved.as_ref()
-                        .and_then(|r| r.groups.iter().find(|g| g.id == group)).map_or_default(|g| g.bounds);
+                Some(P::Resize { target, edge }) => {
+                    let start_bounds = match target {
+                        ResizeTarget::Floating { group } => layout.resolved.as_ref()
+                            .and_then(|r| r.groups.iter().find(|g| g.id == group)).map_or_default(|g| g.bounds),
+                        ResizeTarget::QuickMenu => layout.quick_menu_bounds().unwrap_or_default(),
+                    };
                     let Some(original) = presented_resolver() else { return Update::consumed() };
-                    let kind = D::FloatingResize { group, edge, start_bounds };
+                    let kind = D::Resize { target, edge, start_bounds };
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
                 Some(P::CollapsedColumnGrip { column, .. } | P::CollapsedColumnBody { column, .. }) => {
@@ -592,21 +702,61 @@ impl WorkspaceController {
                 };
                 let origin = drag.origin();
                 let mut update = Update::consumed();
-                if !up && ev.moved_past(origin)
-                    && let D::WorkspaceItem { pending_tab, .. } = &mut drag.payload.contact
-                {
-                    if let Some((tabs, clip)) = pending_tab.take() {
-                        if let D::WorkspaceItem { item, .. } = drag.payload.contact {
-                            update.push_intent(AppIntent::from(UiAction::DragWorkspace { item, phase: C::Down, position: origin, viewport: vp, tabs: tabs.clone() }));
+                if !up && ev.moved_past(origin) {
+                    let mut grabbed = false;
+                    match &mut drag.payload.contact {
+                        D::WorkspaceItem { pending_tab, item, .. } => {
+                            if let Some((tabs, clip)) = pending_tab.take() {
+                                update.push_intent(AppIntent::from(UiAction::DragWorkspace {
+                                    item: *item,
+                                    phase: C::Down,
+                                    position: origin,
+                                    viewport: vp,
+                                    tabs: tabs.clone(),
+                                }));
+                                update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
+                            }
+                            grabbed = true;
                         }
-                        update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
+                        D::QuickMenuTab { menu, panel, pending, .. } => {
+                            if let Some(clip) = pending.take() {
+                                update.push_intent(AppIntent::from(UiAction::QuickMenu {
+                                    action: layer_ui::QuickMenuAction::DragTab {
+                                        menu: *menu,
+                                        panel: *panel,
+                                        phase: C::Down,
+                                        position: origin,
+                                        viewport: vp,
+                                        clip: Some(clip),
+                                    },
+                                }));
+                            }
+                            grabbed = true;
+                        }
+                        _ => {}
                     }
-                    state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
+                    if grabbed {
+                        state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
+                    }
                 }
                 if let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.payload.contact {
                     if !up { return update; }
                     state.workspace.drag = None;
                     let selected = ev.activation().map(|_| AppIntent::from(UiAction::SelectPanelTab { group, panel }));
+                    return selected.map_or_else(Update::consumed, Update::intent).with_release().with_rebuild();
+                }
+                if let D::QuickMenuTab { menu, panel, pending: Some(_), .. } = drag.payload.contact {
+                    if !up { return update; }
+                    state.workspace.drag = None;
+                    let selected = ev.activation().map(|_| {
+                        AppIntent::from(UiAction::QuickMenu {
+                            action: layer_ui::QuickMenuAction::SelectTab {
+                                menu,
+                                panel,
+                                top_left: layout.quick_menu_top_left(),
+                            },
+                        })
+                    });
                     return selected.map_or_else(Update::consumed, Update::intent).with_release().with_rebuild();
                 }
                 drag.payload.update_layout(pos, delta, vp);
@@ -634,39 +784,72 @@ impl WorkspaceController {
             if !matches!(step, ctk::PullStep::Pending | ctk::PullStep::Pulled | ctk::PullStep::Following) { state.workspace.tile_pull = false; }
             return Some(update);
         }
-        if let Some((panel, tile, _, grab)) = pressed.filter(|(.., control, _)| matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_)))
-            && ev.phase == PointerPhase::Down && layer_ui::BubbleSource::tears_without_hold(*control)) {
-            let snapshot = layout.snapshot.as_ref()?;
-            let source = snapshot.layout.workspace.layout.panel_group(panel)
-                .and_then(|group| layout.resolved.as_ref()?.groups.iter().find(|g| g.id == group).map(|g| bounds_to_rect(g.bounds)))
-                .unwrap_or(grab);
-            state.bubbles.interaction.press_pull(BubbleGrab::Tile { panel, tile }, ev, source);
-            state.workspace.tile_pull = true;
-            return Some(Update::consumed().with_capture());
-        }
-        if let Some((panel, tile, _, grab)) = pressed.filter(|(panel, ..)| !matches!(panel, Panel::QuickMenuToolbar(_)) && ctk::Pickup::Hold.lifts(ev)) {
-            let (snapshot, original) = (layout.snapshot.as_ref()?, presented_resolver(layout)?);
-            let item = DockItem::Tile { panel, tile };
-            let kind = WorkspaceDrag::new(WorkspaceDragKind::WorkspaceItem {
-                item, group_id: snapshot.layout.workspace.layout.panel_group(panel), move_group: false, pending_tab: None,
-                origin_bounds: rect_to_bounds(grab),
-            }, original);
+        let start_tile_drag = |state: &mut HostState, contact: WorkspaceDragKind, original: Arc<LayoutResolveInput<'static>>| {
+            let kind = WorkspaceDrag::new(contact, original);
             let intent = AppIntent::from(kind.action(ContactPhase::Down, ev.pos, ev.viewport, &layout.tabs));
             state.workspace.drag = Some(DirectDrag::pointer(kind, ev, ev.pos));
             state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
-            return Some(Update::intent(intent).with_capture().with_rebuild());
+            Some(Update::intent(intent).with_capture().with_rebuild())
+        };
+        if let Some((panel, tile, control, grab)) = pressed
+            .filter(|(_, _, control, _)| matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_))) && ev.phase == PointerPhase::Down && control.slider().is_none())
+        {
+            let snapshot = layout.snapshot.as_ref()?;
+            let quick_menu_open = snapshot.customization.quick_menu.is_some();
+            let in_quick_menu = matches!(panel, Panel::QuickMenuToolbar(_));
+            if layer_ui::BubbleSource::tears_without_hold(control) {
+                let source = if in_quick_menu {
+                    layout.quick_menu_rect().unwrap_or(grab)
+                } else if quick_menu_open {
+                    grab
+                } else {
+                    snapshot.layout.workspace.layout.panel_group(panel)
+                        .and_then(|group| layout.resolved.as_ref()?.groups.iter().find(|g| g.id == group).map(|g| bounds_to_rect(g.bounds)))
+                        .unwrap_or(grab)
+                };
+                state.bubbles.interaction.press_pull(BubbleGrab::Tile { panel, tile }, ev, source);
+                state.workspace.tile_pull = true;
+                return Some(Update::consumed().with_capture());
+            }
+            if quick_menu_open && !in_quick_menu {
+                return start_tile_drag(
+                    state,
+                    WorkspaceDragKind::QuickMenuControl { panel, tile, control, origin_bounds: rect_to_bounds(grab) },
+                    presented_resolver(layout)?,
+                );
+            }
+        }
+        if let Some((panel, tile, _, grab)) = pressed.filter(|_| ctk::Pickup::Hold.lifts(ev)) {
+            let (snapshot, original) = (layout.snapshot.as_ref()?, presented_resolver(layout)?);
+            let item = DockItem::Tile { panel, tile };
+            return start_tile_drag(
+                state,
+                WorkspaceDragKind::WorkspaceItem {
+                    item, group_id: snapshot.layout.workspace.layout.panel_group(panel), move_group: false, pending_tab: None,
+                    origin_bounds: rect_to_bounds(grab),
+                },
+                original,
+            );
         }
         state.workspace.dragged_tile()?;
         (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None, Rect::ZERO))
     }
     pub(crate) fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
         let drag = self.drag.as_ref().filter(|d| d.is_held())?;
-        let WorkspaceDragKind::WorkspaceItem { item: DockItem::Tile { panel, tile }, origin_bounds, .. } = drag.payload.contact else { return None };
+        let (panel, tile, origin_bounds) = match drag.payload.contact {
+            WorkspaceDragKind::WorkspaceItem { item: DockItem::Tile { panel, tile }, origin_bounds, .. } => (panel, tile, origin_bounds),
+            WorkspaceDragKind::QuickMenuControl { panel, tile, origin_bounds, .. } => (panel, tile, origin_bounds),
+            _ => return None,
+        };
         let [dx, dy] = drag.delta();
         Some((panel, tile, bounds_to_rect(origin_bounds).translate(dx, dy)))
     }
-    fn tab_press_pending(&self) -> bool {
-        self.drag.as_ref().is_some_and(|d| matches!(d.payload.contact, WorkspaceDragKind::WorkspaceItem { pending_tab: Some(_), .. }))
+    pub(crate) fn tab_press_pending(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| matches!(
+            d.payload.contact,
+            WorkspaceDragKind::WorkspaceItem { pending_tab: Some(_), .. }
+                | WorkspaceDragKind::QuickMenuTab { pending: Some(_), .. }
+        ))
     }
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
         self.edge_drag = None;
@@ -692,8 +875,15 @@ fn edge_contact(layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, 
     use WorkspacePart as W;
     if plain_button(layout, target) { return Some(EdgeContact::Free); }
     match layout.parts.workspace(target) {
-        Some(W::Divider { .. } | W::FloatingResize { .. } | W::GroupBody { .. } | W::CollapsedColumnBody { .. } | W::CollapsedColumnIcon { .. }) => Some(EdgeContact::Free),
-        Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => Some(EdgeContact::Pickup),
+        Some(
+            W::Divider { .. }
+            | W::Resize { .. }
+            | W::GroupBody { .. }
+            | W::DrawerBody { id: crate::hit::DrawerId::QuickMenu, .. }
+            | W::CollapsedColumnBody { .. }
+            | W::CollapsedColumnIcon { .. }
+        ) => Some(EdgeContact::Free),
+        Some(W::PanelTab { .. } | W::QuickMenuTab { .. } | W::TabStripDrag { .. }) => Some(EdgeContact::Pickup),
         None => layout.parts.with_panel(target, |_, part| match part {
             crate::panels::PanelPart::ScrollArea { .. } => Some(EdgeContact::Free),
             crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_hit(rect).grip.is_some_and(|r| r.contains(point)) => Some(EdgeContact::Pickup),
@@ -902,7 +1092,7 @@ pub(crate) struct SurfaceMount {
     table: PartTable<WorkspacePart>,
 }
 impl SurfaceMount {
-    fn register(&mut self, part: WorkspacePart) -> LocalHit { reg(&mut self.table, self.mount, part) }
+    pub(crate) fn register(&mut self, part: WorkspacePart) -> LocalHit { reg(&mut self.table, self.mount, part) }
     pub(crate) fn tab_strip_drag(&mut self, group: u32) -> LocalHit {
         self.register(WorkspacePart::TabStripDrag { group })
     }
@@ -915,6 +1105,35 @@ impl SurfaceMount {
         let hit = part.map(|p| self.register(p));
         hit.zip(bind_panel_shell(out, rect, radii, hit, self.key, Some(node)))
     }
+}
+
+pub(crate) fn register_resize_handles(
+    out: &mut CapyPaintCtx<'_>,
+    surface: &mut SurfaceMount,
+    rect: Rect,
+    radii: Radii,
+    target: ResizeTarget,
+) {
+    let clamped = radii.clamped(rect.width, rect.height).0;
+    for handle in ResizeEdge::handles(rect_to_bounds(rect), clamped) {
+        let (hr, e) = (bounds_to_rect(handle.bounds), handle.edge);
+        if hr.is_empty() { continue; }
+        let hit = surface.register(WorkspacePart::Resize { target, edge: e });
+        let cursor = resize_edge_cursor(e);
+        let (r, center) = match e {
+            ResizeEdge::TopLeft => (clamped[0], [hr.width, hr.height]),
+            ResizeEdge::TopRight => (clamped[1], [0.0, hr.height]),
+            ResizeEdge::BottomRight => (clamped[2], [0.0, 0.0]),
+            ResizeEdge::BottomLeft => (clamped[3], [hr.width, 0.0]),
+            _ => (0.0, [0.0, 0.0]),
+        };
+        if r > 0.0 {
+            out.hit_unconditional_masked(hr, ctk_scene::HitMask::OutsideCorner { center, radius: r }, cursor, hit);
+        } else {
+            out.hit_unconditional_cursor(hr, cursor, hit);
+        }
+    }
+    out.stamp_owner(ComponentKey::Workspace);
 }
 
 pub(crate) fn compose_surface(out: &mut CapyPaintCtx<'_>, state: &HostState,
@@ -941,11 +1160,21 @@ pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostSta
     let DockTabMount { group, parent, grip, grip_node, accessible, quick_menu } = binding;
     let nodes = accessible.then_some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
-        list: NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), node_for: |panel| a11y::panel_tab_node_id(group, panel),
+        list: if quick_menu {
+            ctk::a11y::keyed_node(a11y::PANEL_TABLIST_OFFSET, ("quick-menu", group))
+        } else {
+            NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group))
+        },
+        node_for: |panel| a11y::panel_tab_node_id(group, panel),
     });
     tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
         (surface.key, |index| surface.register(if quick_menu {
-            WorkspacePart::QuickMenuTab { menu: group, panel: frame.panels[index], index, transform_id: surface.tx }
+            WorkspacePart::QuickMenuTab {
+                menu: layer_ui::quick_menu_id_from_tab_group(group).unwrap_or(group),
+                panel: frame.panels[index],
+                index,
+                transform_id: surface.tx,
+            }
         } else {
             WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }
         }), grip));
@@ -1008,10 +1237,10 @@ impl MountedDockSurface {
                     }
                 }
             }
-            let body_hit = surface.bind_body(out, outer, if joined.is_some() { Radii::ZERO } else { radii }, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
+            let clip_radii = if joined.is_some() { Radii::ZERO } else { radii };
+            let body_hit = surface.bind_body(out, outer, clip_radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
-            let clip_radii = if joined.is_some() { Radii::ZERO } else { radii };
             out.with_hit_parent(body_hit.map(|(_, region)| region), |out| out.with_clip(outer, clip_radii, |out| out.with_interactive(interactive, |out| {
                 if g.tabs_visible {
                     let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == gid);
@@ -1046,15 +1275,7 @@ impl MountedDockSurface {
                 out.stamp_owner(ComponentKey::Workspace);
             })));
             if interactive && g.floating {
-                let projected = (rect_to_bounds(rect) != g.bounds).then(|| ResizeEdge::handles(rect_to_bounds(rect)));
-                for handle in projected.as_deref().unwrap_or(&g.resize_handles) {
-                    let (hr, e) = (bounds_to_rect(handle.bounds), handle.edge);
-                    if !hr.is_empty() {
-                        let hit = surface.register(P::FloatingResize { group: gid, edge: e });
-                        out.hit_unconditional_cursor(hr, resize_edge_cursor(e), hit);
-                    }
-                }
-                out.stamp_owner(ComponentKey::Workspace);
+                register_resize_handles(out, surface, rect, clip_radii, ResizeTarget::Floating { group: gid });
             }
             out.set_base_rect(outer, elevated);
         });
@@ -1130,30 +1351,102 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
 }
 
 fn drop_hint_rect(ctx: &CapyCtx<'_>) -> Option<Rect> {
-    let hint = ctx.state().workspace.drag_presentation(ctx.frame().snapshot?)?.drop_hint.as_ref()?;
+    let snap = ctx.frame().snapshot?;
+    let hint = snap
+        .customization
+        .quick_menu_drag
+        .as_ref()
+        .and_then(|d| d.drop_hint.as_ref())
+        .or_else(|| ctx.state().workspace.drag_presentation(snap)?.drop_hint.as_ref())?;
     let rect = bounds_to_rect(hint.bounds);
     (!rect.is_empty()).then_some(rect)
 }
-pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx).is_some() || ctx.state().workspace.dragged_tile().is_some() }
+pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool {
+    drop_hint_rect(ctx).is_some()
+        || ctx.state().workspace.dragged_tile().is_some()
+        || ctx.frame().snapshot.is_some_and(|s| s.customization.quick_menu_drag.is_some())
+}
+
+fn carried_control(state: &HostState, snap: &UiSnapshot) -> Option<layer_ui::ToolbarControl> {
+    if let Some(grab) = state.bubbles.interaction.pulled_grab() {
+        return match grab {
+            BubbleGrab::Tile { panel, tile } => snap.layout.workspace.layout.anchor_control(layer_ui::DrawerAnchor::Tile { panel, tile }),
+            BubbleGrab::Header { id } => snap.layout.workspace.layout.anchor_control(layer_ui::DrawerAnchor::Header { id }),
+            BubbleGrab::Variant { variant } => layer_ui::BubbleSource::for_variant(variant)?.control(),
+            _ => None,
+        };
+    }
+    let lifted = snap.bubble_placements.iter().find(|p| p.lifted)?;
+    snap.bubbles.iter().find(|b| b.view.id == lifted.id)?.view.source.control()
+}
+
 pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let hint = inputs.read(drop_hint_rect);
+    let mut covered = hint.unwrap_or(Rect::ZERO);
     if let Some(rect) = hint { ctk::DropIndicator { rect }.paint(out, &theme); }
+    let has_overlay = inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.quick_menu_drag.is_some()));
     let ghost = inputs.read(|ctx| ctx.state().workspace.dragged_tile());
+    if !has_overlay && ghost.is_none() {
+        out.set_base_rect(covered, false);
+        return;
+    }
+    let ctx = inputs.current_frame();
+    let (state, frame) = (ctx.state(), ctx.frame());
+    let overlay = frame.snapshot.and_then(|s| s.customization.quick_menu_drag.as_ref());
+    if let Some(overlay) = overlay
+        && let Some(bin) = overlay.bin
+    {
+        let bin_r = bounds_to_rect(bin);
+        ctk::RemoveTarget { rect: bin_r, active: overlay.bin_hovered }.paint(out, &theme);
+        covered = covered.union(bin_r);
+    }
+    let copy = overlay.is_some_and(|d| d.copy);
     if let Some((panel, tile, rect)) = ghost {
-        let ctx = inputs.current_frame();
-        let frame = ctx.frame();
-        let tile = frame.snapshot.zip(frame.resolved).and_then(|(snap, resolved)| {
-            let control = snap.layout.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control;
-            let group = resolved.groups.iter().find(|g| g.active == panel)?;
-            let style = group.tiles.as_ref()?.tile_style;
+        let tile_view = frame.snapshot.and_then(|snap| {
+            let panel_cfg = snap.layout.workspace.layout.panel(panel).ok()?;
+            let control = panel_cfg.tiles().iter().find(|t| t.id == tile)?.control;
+            let style = frame
+                .resolved
+                .and_then(|r| r.groups.iter().find(|g| g.active == panel))
+                .and_then(|g| g.tiles.as_ref())
+                .map_or(panel_cfg.tile_style, |t| t.tile_style);
             Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap, frame.optimistic_sdr)))
         });
-        ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile {
+        let removing = overlay.is_some_and(|d| d.bin_hovered);
+        ctk::PickupGhost { rect, removing }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile_view {
             ToolbarButton { key: 0, rect, style, state: ctk::Interaction::NONE, drawer_source: None }.paint(out, &theme, &view.choice, colors, |_, _, _| {});
         });
+        covered = covered.union(rect);
+        if copy {
+            covered = covered.union(ctk::CopyBadge::on_rect(rect).paint(out, &theme));
+        }
+    } else if let Some(overlay) = overlay.filter(|d| d.copy) {
+        let badge = if let Some(control) = frame.snapshot.and_then(|snap| carried_control(state, snap)) {
+            let size = layer_ui::TileStyle::Medium.size();
+            let rect = Rect::new(overlay.position[0] - size[0] * 0.5, overlay.position[1] - size[1] * 0.5, size[0], size[1]);
+            ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| {
+                if let Some(snap) = frame.snapshot {
+                    let choice = layer_ui::tool_choice_localized(control, &snap.settings.localization);
+                    let colors = crate::panels::color::color_pair(snap, frame.optimistic_sdr);
+                    ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Medium, state: ctk::Interaction::NONE, drawer_source: None }
+                        .paint(out, &theme, &choice, colors, |_, _, _| {});
+                }
+            });
+            covered = covered.union(rect);
+            Some(ctk::CopyBadge::on_rect(rect))
+        } else if let Some(rect) = state.phone.quick_menu_drag_ghost {
+            Some(ctk::CopyBadge::on_rect(rect))
+        } else if frame.snapshot.and_then(|s| state.workspace.drag_presentation(s)).is_some() {
+            Some(ctk::CopyBadge::beside_pointer(overlay.position))
+        } else {
+            None
+        };
+        if let Some(badge) = badge {
+            covered = covered.union(badge.paint(out, &theme));
+        }
     }
-    out.set_base_rect(ghost.map_or(Rect::ZERO, |g| g.2).union(hint.unwrap_or(Rect::ZERO)), false);
+    out.set_base_rect(covered, false);
 }
 
 #[cfg(test)]
@@ -2370,7 +2663,8 @@ mod tests {
             .find(|g| g.floating)
             .cloned()
             .expect("floating group");
-        assert_eq!(floating.resize_handles.len(), 8);
+        let handles = ResizeEdge::handles(floating.bounds, floating.corner_radii);
+        assert_eq!(handles.len(), 8);
 
         let expected = |edge: ResizeEdge| match edge {
             ResizeEdge::Left | ResizeEdge::Right => CursorIcon::EwResize,
@@ -2380,7 +2674,7 @@ mod tests {
         };
 
         let gb = floating.bounds;
-        for handle in &floating.resize_handles {
+        for handle in &handles {
             let hb = handle.bounds;
             let px = match handle.edge {
                 ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => hb.x + 1.0,
@@ -2403,6 +2697,43 @@ mod tests {
                     if *group == floating.id && *edge == handle.edge
             )));
             let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, [px, py], vp, 60_000_000);
+        }
+
+        let curve = layer_ui::CAPY_CORNER_CURVE;
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let corners = [
+            (ResizeEdge::TopLeft, [gb.x, gb.y], [-1.0_f32, -1.0_f32], floating.corner_radii[0]),
+            (ResizeEdge::TopRight, [gb.x + gb.width, gb.y], [1.0, -1.0], floating.corner_radii[1]),
+            (ResizeEdge::BottomRight, [gb.x + gb.width, gb.y + gb.height], [1.0, 1.0], floating.corner_radii[2]),
+            (ResizeEdge::BottomLeft, [gb.x, gb.y + gb.height], [-1.0, 1.0], floating.corner_radii[3]),
+        ];
+        for (edge, corner, dir, r) in corners {
+            let inset = r * curve.safe_interior_inset();
+            let on_curve = [corner[0] - dir[0] * inset, corner[1] - dir[1] * inset];
+            for d in [1.0_f32, 3.0, 5.0] {
+                let pt = [on_curve[0] + dir[0] * d * diag, on_curve[1] + dir[1] * d * diag];
+                let _ = host.pointer_hover(Some(pt), 70_000_000);
+                assert_eq!(host.desired_cursor(), expected(edge), "{edge:?} +{d}px cursor");
+                let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, vp, 80_000_000);
+                assert!(
+                    down.ui_actions().any(|a| matches!(
+                        a,
+                        UiAction::ResizeFloating { group, edge: got, phase: ContactPhase::Down, .. }
+                            if *group == floating.id && *got == edge
+                    )),
+                    "{edge:?} +{d}px hits resize handle"
+                );
+                let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, pt, vp, 90_000_000);
+            }
+            let inside = [on_curve[0] - dir[0] * 2.0 * diag, on_curve[1] - dir[1] * 2.0 * diag];
+            let _ = host.pointer_hover(Some(inside), 100_000_000);
+            assert_ne!(host.desired_cursor(), expected(edge), "{edge:?} -2px stays inside body");
+            let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, inside, vp, 110_000_000);
+            assert!(
+                !down.ui_actions().any(|a| matches!(a, UiAction::ResizeFloating { .. })),
+                "{edge:?} -2px must not start resize"
+            );
+            let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, inside, vp, 120_000_000);
         }
     }
 
@@ -2752,7 +3083,7 @@ mod tests {
             host.update_snapshot(s_float, 30_000_000);
             let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);
             let floating = host.resolved_layout().unwrap().groups.iter().find(|g| g.floating && g.panels.contains(&Panel::Layers)).unwrap().clone();
-            let handle = floating.resize_handles.iter().find(|h| h.edge == ResizeEdge::Right).unwrap().bounds;
+            let handle = ResizeEdge::handles(floating.bounds, floating.corner_radii).into_iter().find(|h| h.edge == ResizeEdge::Right).unwrap().bounds;
             let h_start = [handle.x + handle.width * 0.5, handle.y + handle.height * 0.5];
             drag_and_assert(&format!("floating-resize-{name}"), &mut host, device, h_start, [12., 0.], [16., 0.], &|h| {
                 let g = h.resolved_layout().unwrap().groups.iter().find(|g| g.id == floating.id).unwrap();

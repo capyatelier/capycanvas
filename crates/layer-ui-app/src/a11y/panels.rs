@@ -27,7 +27,11 @@ pub(crate) fn action_dock_surface(owner: ComponentKey, ctx: &mut CapyEventCtx<'_
                 (id, g.panels.as_slice())
             }
             ComponentKey::Drawer(id) => {
-                if ctx.layout().zen_hidden || s.drawer_transitions.contains_key(&id) { return None; }
+                if (!matches!(id, crate::hit::DrawerId::QuickMenu) && ctx.layout().zen_hidden)
+                    || s.drawer_transitions.contains_key(&id)
+                {
+                    return None;
+                }
                 let old = crate::drawers::find_drawer(presented, id)?.tabs.as_ref()?;
                 let new = crate::drawers::find_drawer(live, id)?.tabs.as_ref()?;
                 if old.group != new.group || old.panels != new.panels { return None; }
@@ -46,7 +50,11 @@ pub(crate) fn action_dock_surface(owner: ComponentKey, ctx: &mut CapyEventCtx<'_
     };
     let select = if owner == ComponentKey::Drawer(crate::hit::DrawerId::QuickMenu) {
         UiAction::QuickMenu {
-            action: layer_ui::QuickMenuAction::SelectTab { menu: group, panel, top_left: None },
+            action: layer_ui::QuickMenuAction::SelectTab {
+                menu: layer_ui::quick_menu_id_from_tab_group(group).unwrap_or(group),
+                panel,
+                top_left: None,
+            },
         }
     } else {
         UiAction::SelectPanelTab { group, panel }

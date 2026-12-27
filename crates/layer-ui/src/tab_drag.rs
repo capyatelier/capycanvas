@@ -44,6 +44,7 @@ impl Serialize for TabDragOffsets {
 
 /// Geometry captured at grab time. Switch points are distances from the press,
 /// so variable tab widths and the grab position do not change the halfway rule.
+#[derive(Clone, Debug)]
 pub(crate) struct TabDrag {
     pub group: u32,
     source: usize,

@@ -204,31 +204,13 @@ fn quick_menu_tab_titles_never_widen_and_top_left_stays_fixed_across_tabs_and_ph
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([500.0, 400.0]) },
     }).unwrap();
-    let metric_ctx = PanelMetricContext {
-        generation: 1,
-        scale: 1.0,
-        layout_grid: 1.0,
-        text_scale: 1.0,
-        style: "test".into(),
-    };
-    let reqs = s.layout_resolve_input().panel_measurement_requests([1280.0, 800.0], &metric_ctx).unwrap();
-    assert!(reqs.iter().any(|r| r.identity.panel == Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)),
-        "panel_measurement_requests includes open quick menu toolbar tabs");
-    let batch = PanelMeasurementBatch::measure(
-        metric_ctx,
-        reqs,
-        |_, width| Some(PanelBodyMeasurement { actual_width: width, content_height: 200.0, scroll: None }),
-        |panel| Some(PANEL_CONTROL_METRICS.tab_widths(match panel {
-            Panel::Color => 40.0,
-            _ => 80.0,
-        })),
-    );
-    s.dispatch(UiAction::MeasurePanels { measurements: batch }).unwrap();
     let drawer = s.state.customization.quick_menu.as_ref().unwrap().clone();
     let input = s.layout_resolve_input();
     let m0 = s.state.customization.drawer_measure(&drawer, &input, [1280.0, 800.0]).unwrap();
     assert_eq!(m0.placement.bounds.width, 5.0 * TAB_BAR_HEIGHT);
-    assert!(m0.placement.tab_presentations.iter().all(|p| p.show_icon && !p.show_name));
+    let widths = [80.0, 80.0, 80.0, 40.0, 80.0].map(|w| PANEL_CONTROL_METRICS.tab_widths(w));
+    let p0_tabs = quick_menu_tab_presentations(m0.placement.bounds.width, &widths, 0);
+    assert!(p0_tabs.iter().all(|p| p.show_icon && !p.show_name));
     let p0 = m0.placement(&[200.0]).unwrap();
 
     s.dispatch(UiAction::QuickMenu {
@@ -237,7 +219,8 @@ fn quick_menu_tab_titles_never_widen_and_top_left_stays_fixed_across_tabs_and_ph
     let color_drawer = s.state.customization.quick_menu.as_ref().unwrap().clone();
     let m1 = s.state.customization.drawer_measure(&color_drawer, &s.layout_resolve_input(), [1280.0, 800.0]).unwrap();
     assert!(m1.placement.bounds.width > m0.placement.bounds.width);
-    assert!(m1.placement.tab_presentations[3].show_name);
+    let p1_tabs = quick_menu_tab_presentations(m1.placement.bounds.width, &widths, 3);
+    assert!(p1_tabs[3].show_name);
     let p1 = m1.placement(&[420.0]).unwrap();
     assert!((p1.bounds.x - p0.bounds.x).abs() < 0.01);
     assert!((p1.bounds.y - p0.bounds.y).abs() < 0.01);
@@ -332,6 +315,407 @@ fn quick_menu_finger_tap_midpoint_and_outside_pen_vs_mouse_rules() {
     let pen_out = s.input(UiInput::Pointer { id: 11, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: [50.0, 50.0], time_ns: 500_000_000 }).unwrap();
     assert!(pen_out.paint, "pen stroke outside quick menu closes it and paints at once");
     assert!(s.state.customization.quick_menu.is_none());
+}
+
+#[test]
+fn quick_menu_resize_uses_shared_bounds_saves_once_and_cancel_blur_rotation_restore() {
+    let vp = [1280.0, 800.0];
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(vp, [1280, 800]).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([500.0, 360.0]) },
+    }).unwrap();
+    let saves_count = |s: &UiSession<Recorder>| {
+        s.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count()
+    };
+    let mut base_saves = saves_count(&s);
+
+    let ctx_before = s.state.settings.quick_menu_context_menu(
+        &s.state.workspace.layout,
+        ContextTarget::Panel { panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID) },
+        &s.state.localization,
+    ).unwrap().unwrap();
+    assert!(!ctx_before.sections.iter().flatten().any(|i| matches!(
+        i.action,
+        Some(UiAction::QuickMenu { action: QuickMenuAction::SetTabSize { size: None, .. } })
+    )));
+
+    let start = s.quick_menu_current_bounds(vp).unwrap();
+    let durable_before = s.durable_workspace().layout;
+    let corner = [start.x + start.width, start.y + start.height];
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Down, position: corner, viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Move, position: [corner[0] + 120.0, corner[1] + 90.0], viewport: vp },
+    }).unwrap();
+    assert_eq!(saves_count(&s), base_saves);
+    let live = s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().tab_size.unwrap();
+    assert!((live[0] - (start.width + 120.0)).abs() < 1.0 && (live[1] - (start.height + 90.0)).abs() < 1.0);
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Up, position: [corner[0] + 120.0, corner[1] + 90.0], viewport: vp },
+    }).unwrap();
+    assert_eq!(saves_count(&s), base_saves + 1);
+    base_saves = saves_count(&s);
+    assert!(s.state.notice.is_none());
+    assert_eq!(s.durable_workspace().layout, durable_before);
+    let saved_size = s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].size.unwrap();
+    assert!((saved_size[0] - (start.width + 120.0)).abs() < 1.0);
+
+    let ctx_after = s.state.settings.quick_menu_context_menu(
+        &s.state.workspace.layout,
+        ContextTarget::Panel { panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID) },
+        &s.state.localization,
+    ).unwrap().unwrap();
+    assert!(ctx_after.sections.iter().flatten().any(|i| matches!(
+        i.action,
+        Some(UiAction::QuickMenu { action: QuickMenuAction::SetTabSize { size: None, .. } })
+    )));
+
+    let resized_bounds = s.quick_menu_current_bounds(vp).unwrap();
+    for cancel_kind in [0u8, 1, 2] {
+        let p0 = [resized_bounds.x + resized_bounds.width, resized_bounds.y + resized_bounds.height];
+        s.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Down, position: p0, viewport: vp },
+        }).unwrap();
+        s.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Move, position: [p0[0] + 80.0, p0[1] + 60.0], viewport: vp },
+        }).unwrap();
+        match cancel_kind {
+            0 => {
+                s.dispatch(UiAction::QuickMenu {
+                    action: QuickMenuAction::Resize { edge: ResizeEdge::BottomRight, phase: ContactPhase::Cancel, position: p0, viewport: vp },
+                }).unwrap();
+            }
+            1 => {
+                let _ = s.input(UiInput::Blur).unwrap();
+            }
+            _ => {
+                s.set_viewport_rotated([800.0, 1280.0], [800, 1280], 1).unwrap();
+                s.set_viewport_rotated(vp, [1280, 800], 3).unwrap();
+            }
+        }
+        assert_eq!(saves_count(&s), base_saves);
+        let restored = s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().tab_size;
+        assert_eq!(restored, Some(saved_size), "cancel_kind={cancel_kind}");
+    }
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SetTabSize {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID },
+            size: Some([4000.0, 4000.0]),
+        },
+    }).unwrap();
+    base_saves = saves_count(&s);
+    let drawer = s.state.customization.quick_menu.as_ref().unwrap().clone();
+    let fitted = s.state.customization.drawer_measure(&drawer, &s.layout_resolve_input(), vp).unwrap().placement(&[4000.0]).unwrap();
+    assert!(fitted.bounds.width <= vp[0] && fitted.bounds.height <= vp[1]);
+    assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].size, Some([4000.0, 4000.0]));
+    assert_eq!(saves_count(&s), base_saves);
+
+    let docked_before = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tile_style;
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SetToolbarStyle {
+            menu: STARTER_QUICK_MENU_ID,
+            toolbar: STARTER_QUICK_MENU_TOOLBAR_ID,
+            style: TileStyle::Large,
+        },
+    }).unwrap();
+    assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].size, None);
+    assert_eq!(s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tile_style, docked_before);
+}
+
+#[test]
+fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
+    let vp = [1440.0, 900.0];
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(vp, [1440, 900]).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([720.0, 450.0]) },
+    }).unwrap();
+    let saves_count = |s: &UiSession<Recorder>| {
+        s.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count()
+    };
+    let qm_bounds = s.quick_menu_current_bounds(vp).unwrap();
+    let qm_body_center = [qm_bounds.x + qm_bounds.width * 0.5, qm_bounds.y + TAB_BAR_HEIGHT + 40.0];
+    let qm_tab_center = [qm_bounds.x + 20.0, qm_bounds.y + 18.0];
+
+    let layout_before = s.durable_workspace().layout;
+    let resolved = s.layout(vp);
+    let tb_group = resolved.groups.iter().find(|g| g.active == Panel::Toolbar && g.tiles.is_some()).unwrap();
+    let tb_tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles()[0].clone();
+    let tb_tile_pos = [
+        tb_group.body().x + tb_group.tiles.as_ref().unwrap().tiles[0].x + 10.0,
+        tb_group.body().y + tb_group.tiles.as_ref().unwrap().tiles[0].y + 10.0,
+    ];
+    let item = DockItem::Tile { panel: Panel::Toolbar, tile: tb_tile.id };
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: tb_tile_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, tabs: Default::default() }).unwrap();
+    let overlay = s.state.customization.quick_menu_drag.as_ref().expect("drop overlay over quick menu");
+    assert!(overlay.copy && overlay.drop_hint.is_some());
+    assert!(s.workspace_update().drag.unwrap().drop_hint.is_none());
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.durable_workspace().layout, layout_before);
+    assert!(!s.workspace_history.can_undo());
+    assert!(s.state.notice.is_none());
+    let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].content else { unreachable!() };
+    assert_eq!(tiles.len(), 10);
+    assert!(tiles.iter().any(|t| t.control == tb_tile.control));
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Down, position: [40.0, 40.0], viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Move, position: [100.0, 100.0], viewport: vp },
+    }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.is_none());
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Up, position: [100.0, 100.0], viewport: vp },
+    }).unwrap();
+    let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].content else { unreachable!() };
+    assert_eq!(tiles.len(), 10);
+
+    let brush_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Airbrush as u32 } };
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.drop_hint.is_some()));
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
+    assert!(!s.workspace_history.can_undo());
+    let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].content else { unreachable!() };
+    assert_eq!(tiles.len(), 11);
+
+    let medium_grab = BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: ToolGroup::Pen } };
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.is_none());
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Cancel, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+
+    let layers_group = s.layout(vp).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap();
+    let layers_pos = [layers_group.bounds.x + 20.0, layers_group.bounds.y + 18.0];
+    let layers_item = DockItem::Panel { panel: Panel::Layers };
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Down, position: layers_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Move, position: qm_tab_center, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.drop_hint.is_some()));
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Up, position: qm_tab_center, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.durable_workspace().layout, layout_before);
+    assert!(!s.workspace_history.can_undo());
+    assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs.len(), 6);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().tabs.as_ref().unwrap().active, Panel::Layers);
+
+    let base_saves = saves_count(&s);
+    let brushes_group = s.layout(vp).groups.into_iter().find(|g| g.panels.contains(&Panel::Brushes)).unwrap();
+    let brushes_pos = [brushes_group.bounds.x + 20.0, brushes_group.bounds.y + 18.0];
+    let brushes_item = DockItem::Panel { panel: Panel::Brushes };
+    let qm_now = s.quick_menu_current_bounds(vp).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Down, position: brushes_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| !d.copy));
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Up, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs.len(), 6);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().tabs.as_ref().unwrap().active, Panel::Brushes);
+    assert_eq!(saves_count(&s), base_saves);
+
+    let multi = s.layout(vp).groups.into_iter().find(|g| g.panels.len() > 1).unwrap();
+    let multi_pos = [multi.bounds.x + 20.0, multi.bounds.y + 18.0];
+    let multi_item = DockItem::Group { group: multi.id };
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Down, position: multi_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.is_none());
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Cancel, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+
+    let mut s2 = session(Platform::Gtk);
+    s2.set_viewport(vp, [1440, 900]).unwrap();
+    s2.dispatch(UiAction::MovePanel { panel: Panel::Brushes, target: DockTarget::Float { position: [420.0, 260.0] }, viewport: vp }).unwrap();
+    let col_group = s2.layout(vp).groups.into_iter().find(|g| !g.floating && g.panels.contains(&Panel::Layers)).unwrap();
+    let col_id = s2.state.workspace.layout.column_for_group(col_group.id).unwrap();
+    s2.mutate_session(|m| { m.workspace.layout.column_stack_mut(col_id).drawers = true; }).unwrap();
+    s2.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: col_group.id, collapsed: true } }).unwrap();
+    s2.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: col_group.id, panel: Panel::Layers } }).unwrap();
+    let bubble_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Pencil as u32 } };
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Down, position: [540.0, 500.0], viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Up, position: [540.0, 500.0], viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([760.0, 440.0]) },
+    }).unwrap();
+    let qm2 = s2.quick_menu_current_bounds(vp).unwrap();
+    let col_drawer_bounds = s2.state.customization.column_drawers[0]
+        .placement(&s2.state.workspace.layout, vp, &[400.0])
+        .unwrap()
+        .bounds;
+    s2.dispatch(UiAction::MeasureColumnDrawers {
+        measurements: vec![ColumnDrawerMeasurement { group: col_group.id, bounds: col_drawer_bounds }],
+    }).unwrap();
+    let durable_before = s2.durable_workspace().layout;
+    let bubbles_before = s2.state.workspace.layout.bubbles.clone();
+    let column_drawers_before = s2.state.customization.column_drawers.clone();
+    let undo_before = s2.command(CommandId::UndoWorkspace).label;
+    let drag_start = [col_drawer_bounds.x + 20.0, col_drawer_bounds.y + 18.0];
+    let drop_at = [qm2.x + 24.0, qm2.y + 18.0];
+    let panel_item = DockItem::Panel { panel: Panel::Layers };
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Down, position: drag_start, viewport: vp, tabs: Default::default() }).unwrap();
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Move, position: drop_at, viewport: vp, tabs: Default::default() }).unwrap();
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Up, position: drop_at, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s2.durable_workspace().layout, durable_before);
+    assert_eq!(s2.state.workspace.layout.bubbles, bubbles_before);
+    assert_eq!(s2.state.customization.column_drawers.len(), column_drawers_before.len());
+    assert_eq!(s2.command(CommandId::UndoWorkspace).label, undo_before);
+    assert!(s2.state.settings.effective_quick_menus(&s2.state.localization)[0].tab_for_panel(Panel::Layers).is_some());
+    invoke(&mut s2, CommandId::UndoWorkspace);
+    assert!(s2.state.workspace.layout.bubbles.bubbles.is_empty());
+
+    let qm_panel = Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID);
+    s2.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }),
+            origin: Some([760.0, 440.0]),
+        },
+    }).unwrap();
+    let qm2 = s2.quick_menu_current_bounds(vp).unwrap();
+    let tiles_before = s2.state.workspace.layout.panel(qm_panel).unwrap().tiles().len();
+    let first_grab = BubbleGrab::Tile { panel: Panel::Toolbar, tile: s2.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles()[0].id };
+    let other_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Airbrush as u32 } };
+    let inside_body = [qm2.x + 24.0, qm2.y + TAB_BAR_HEIGHT + 24.0];
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Down, position: [40.0, 200.0], viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: other_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None } }).unwrap();
+    assert_eq!(s2.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), tiles_before);
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None } }).unwrap();
+    assert_eq!(s2.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), tiles_before + 1);
+}
+
+#[test]
+fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_off() {
+    let vp = [1440.0, 900.0];
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(vp, [1440, 900]).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([720.0, 420.0]) },
+    }).unwrap();
+    let qm_bounds = s.quick_menu_current_bounds(vp).unwrap();
+    let tab_widths = [84.0_f32, 36.0, 36.0, 36.0, 36.0];
+    let mut tab_x = qm_bounds.x;
+    let tab_bounds: Vec<Bounds> = tab_widths
+        .iter()
+        .map(|&width| {
+            let b = Bounds { x: tab_x, y: qm_bounds.y, width, height: TAB_BAR_HEIGHT };
+            tab_x += width;
+            b
+        })
+        .collect();
+    let tab_rects = tab_bounds.clone();
+    let widened = Bounds { width: tab_widths.iter().sum(), ..qm_bounds };
+    let _ = s.input(UiInput::Chrome {
+        event: ChromeEvent::Refresh,
+        facts: ChromeFacts { quick_menu: Some(widened), quick_menu_tabs: tab_rects.clone(), ..Default::default() },
+        viewport: vp,
+    }).unwrap();
+    let qm_bounds = widened;
+    let qm_panel = Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID);
+    let tools_panel = Panel::QuickMenuToolbar(STARTER_TOOLS_TOOLBAR_ID);
+
+    let first_tile = s.state.workspace.layout.panel(qm_panel).unwrap().tiles()[0].clone();
+    let item = DockItem::Tile { panel: qm_panel, tile: first_tile.id };
+    let start_pos = [qm_bounds.x + 24.0, qm_bounds.y + TAB_BAR_HEIGHT + 24.0];
+    let end_pos = [qm_bounds.x + qm_bounds.width - 12.0, qm_bounds.y + qm_bounds.height - 12.0];
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: start_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    let bin = s.state.customization.quick_menu_drag.as_ref().and_then(|d| d.bin).expect("bin shown for menu tile");
+    assert!(bin.y > qm_bounds.y + qm_bounds.height);
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| !d.copy && d.drop_hint.is_some()));
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(!s.workspace_history.can_undo());
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().last().unwrap().id, first_tile.id);
+
+    let _ = s.input(UiInput::Chrome {
+        event: ChromeEvent::Refresh,
+        facts: ChromeFacts { quick_menu: Some(qm_bounds), quick_menu_tabs: tab_rects.clone(), ..Default::default() },
+        viewport: vp,
+    }).unwrap();
+    let tools_tab_pos = [tab_bounds[2].x + tab_bounds[2].width * 0.5, tab_bounds[2].y + 18.0];
+    let color_tab_pos = [tab_bounds[3].x + tab_bounds[3].width * 0.5, tab_bounds[3].y + 18.0];
+    let tools_before = s.state.workspace.layout.panel(tools_panel).unwrap().tiles().len();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: color_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.hovered_tab.is_none() && d.drop_hint.is_none()));
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: tools_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.hovered_tab == Some(tools_panel)));
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: tools_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.state.workspace.layout.panel(tools_panel).unwrap().tiles().len(), tools_before + 1);
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
+
+    let near_canvas = [qm_bounds.x - 30.0, qm_bounds.y + 60.0];
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: near_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: near_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
+    assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
+
+    let far_canvas = [qm_bounds.x - 160.0, qm_bounds.y + 60.0];
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: far_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: far_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
+    assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
+
+    let _ = s.input(UiInput::Chrome {
+        event: ChromeEvent::Refresh,
+        facts: ChromeFacts { quick_menu: Some(qm_bounds), quick_menu_tabs: tab_rects.clone(), ..Default::default() },
+        viewport: vp,
+    }).unwrap();
+    let bin_center = [bin.x + bin.width * 0.5, bin.y + bin.height * 0.5];
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: bin_center, viewport: vp, tabs: Default::default() }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.bin_hovered));
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: bin_center, viewport: vp, tabs: Default::default() }).unwrap();
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 8);
+    let undo_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: undo_id, accept: true, action: None }).unwrap();
+    assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
+
+    let _ = s.input(UiInput::Chrome {
+        event: ChromeEvent::Refresh,
+        facts: ChromeFacts { quick_menu: Some(qm_bounds), quick_menu_tabs: tab_rects.clone(), ..Default::default() },
+        viewport: vp,
+    }).unwrap();
+    let tab_press = [tab_bounds[0].x + 18.0, tab_bounds[0].y + 18.0];
+    let tab_drop = [tab_bounds[4].x + tab_bounds[4].width - 4.0, tab_bounds[4].y + 18.0];
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragTab { menu: STARTER_QUICK_MENU_ID, panel: qm_panel, phase: ContactPhase::Down, position: tab_press, viewport: vp, clip: None },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragTab { menu: STARTER_QUICK_MENU_ID, panel: qm_panel, phase: ContactPhase::Move, position: tab_drop, viewport: vp, clip: None },
+    }).unwrap();
+    assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.tab.is_some() && d.bin.is_some()));
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragTab { menu: STARTER_QUICK_MENU_ID, panel: qm_panel, phase: ContactPhase::Up, position: tab_drop, viewport: vp, clip: None },
+    }).unwrap();
+    assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs.last().unwrap().panel(), qm_panel);
+
+    let _ = s.input(UiInput::Chrome {
+        event: ChromeEvent::Refresh,
+        facts: ChromeFacts { quick_menu: Some(qm_bounds), quick_menu_tabs: tab_rects.clone(), ..Default::default() },
+        viewport: vp,
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::DragTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Palettes, phase: ContactPhase::Down, position: [tab_bounds[3].x + 10.0, tab_bounds[3].y + 18.0], viewport: vp, clip: None },
+    }).unwrap();
+    let esc = s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    assert!(esc.handled);
+    assert!(s.state.customization.quick_menu.is_some());
+    assert!(s.state.customization.quick_menu_drag.is_none());
+
+    let near_bottom = [720.0, vp[1] - 40.0];
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }), origin: Some(near_bottom) },
+    }).unwrap();
+    let bottom_bounds = s.quick_menu_current_bounds(vp).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default() }).unwrap();
+    let bin_above = s.state.customization.quick_menu_drag.as_ref().and_then(|d| d.bin).expect("bin moves above when no room below");
+    assert!(bin_above.y + bin_above.height < bottom_bounds.y);
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Cancel, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default() }).unwrap();
 }
 
 #[test]
@@ -873,5 +1257,235 @@ fn quick_menu_dividers_collapse_and_undo_restores_them() {
             ToolbarControl::Command { command: CommandId::Fill },
         ],
         "Undo restores both removed tile and its collapsed divider"
+    );
+}
+
+#[test]
+fn quick_menu_resize_unmoved_saves_nothing_and_single_axis_keeps_other_saved_axis() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let big_vp = [1280.0, 1000.0];
+    let small_vp = [680.0, 440.0];
+    s.set_viewport(big_vp, [1280, 1000]).unwrap();
+    let color_key = QuickMenuTabKey::Panel { panel: Panel::Color };
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(color_key), origin: Some([300.0, 300.0]) },
+    }).unwrap();
+    let saves_before = s.state.requests.len();
+    let edge_pt = [520.0, 300.0];
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Down, position: edge_pt, viewport: big_vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Up, position: edge_pt, viewport: big_vp },
+    }).unwrap();
+    assert_eq!(s.state.requests.len(), saves_before, "unmoved edge click on natural tab saves nothing");
+    let color_size = s.state.settings.effective_quick_menus(&english)[0]
+        .tabs.iter().find(|t| t.key() == color_key).unwrap().size;
+    assert_eq!(color_size, None, "unmoved edge click keeps natural size as None");
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SetTabSize { menu: STARTER_QUICK_MENU_ID, tab: color_key, size: Some([420.0, 760.0]) },
+    }).unwrap();
+    s.set_viewport(small_vp, [680, 440]).unwrap();
+    let saves_before = s.state.requests.len();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Down, position: [420.0, 220.0], viewport: small_vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Up, position: [420.0, 220.0], viewport: small_vp },
+    }).unwrap();
+    assert_eq!(s.state.requests.len(), saves_before, "unmoved click while clamped saves nothing");
+    let color_size = s.state.settings.effective_quick_menus(&english)[0]
+        .tabs.iter().find(|t| t.key() == color_key).unwrap().size;
+    assert_eq!(color_size, Some([420.0, 760.0]), "clamped saved size survives unmoved click");
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Down, position: [420.0, 220.0], viewport: small_vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Move, position: [460.0, 220.0], viewport: small_vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Up, position: [460.0, 220.0], viewport: small_vp },
+    }).unwrap();
+    let saved_after = s.state.settings.effective_quick_menus(&english)[0]
+        .tabs.iter().find(|t| t.key() == color_key).unwrap().size.unwrap();
+    assert!((saved_after[0] - 460.0).abs() < 1.0, "resized width updates to ~460, got {}", saved_after[0]);
+    assert_eq!(saved_after[1], 760.0, "resizing X preserves saved Y even while Y was clamped by small viewport");
+}
+
+#[test]
+fn quick_menu_toolbar_cannot_resize_below_reflow_height() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let vp = [1280.0, 900.0];
+    s.set_viewport(vp, [1280, 900]).unwrap();
+    let qm_tab = QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID };
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(qm_tab), origin: Some([500.0, 400.0]) },
+    }).unwrap();
+    let drawer = s.state.customization.quick_menu.clone().unwrap();
+    let natural_w = s.state.customization.drawer_measure(&drawer, &s.layout_resolve_input(), vp).unwrap().placement.bounds.width;
+    let natural_body_h = s.state.workspace.layout.quick_menu_toolbar_height(qm_tab.panel(), natural_w);
+    let natural_total_h = TAB_BAR_HEIGHT + natural_body_h;
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Down, position: [500.0, 500.0], viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Move, position: [500.0, 200.0], viewport: vp },
+    }).unwrap();
+    let moved_h = s.state.customization.quick_menu.as_ref().unwrap()
+        .quick_menu.as_ref().unwrap().tab_size.map_or(natural_total_h, |sz| sz[1]);
+    assert!(moved_h >= natural_total_h - 0.5, "pulling bottom edge up cannot shrink toolbar below 3-row reflow height {natural_total_h}, got {moved_h}");
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Up, position: [500.0, 200.0], viewport: vp },
+    }).unwrap();
+    assert_eq!(
+        s.state.settings.effective_quick_menus(&english)[0].tabs[0].size,
+        None,
+        "clamped no-op shrink leaves natural size untouched"
+    );
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SetTabSize { menu: STARTER_QUICK_MENU_ID, tab: qm_tab, size: Some([natural_w, 80.0]) },
+    }).unwrap();
+    let drawer = s.state.customization.quick_menu.clone().unwrap();
+    let placed = s.state.customization.drawer_measure(&drawer, &s.layout_resolve_input(), vp).unwrap()
+        .placement(&[natural_total_h]).unwrap();
+    assert!(
+        placed.bounds.height >= natural_total_h - 0.5,
+        "layout never clips a saved toolbar height below reflow height {natural_total_h}, got {}",
+        placed.bounds.height
+    );
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SetTabSize { menu: STARTER_QUICK_MENU_ID, tab: qm_tab, size: Some([natural_w + 180.0, natural_total_h]) },
+    }).unwrap();
+    let wide_w = natural_w + 180.0;
+    let wide_reflow_h = TAB_BAR_HEIGHT + s.state.workspace.layout.quick_menu_toolbar_height(qm_tab.panel(), wide_w);
+    assert!(wide_reflow_h < natural_total_h - 10.0, "wider toolbar needs fewer rows");
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Down, position: [500.0, 500.0], viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Move, position: [500.0, 300.0], viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Bottom, phase: ContactPhase::Up, position: [500.0, 300.0], viewport: vp },
+    }).unwrap();
+    let shrunk = s.state.settings.effective_quick_menus(&english)[0].tabs[0].size.unwrap();
+    assert!(
+        (shrunk[1] - wide_reflow_h).abs() < 1.0,
+        "wider toolbar can shrink down to its new reflow height {wide_reflow_h}, got {}",
+        shrunk[1]
+    );
+
+    let narrow_w = 180.0;
+    let narrow_reflow_h = TAB_BAR_HEIGHT + s.state.workspace.layout.quick_menu_toolbar_height(qm_tab.panel(), narrow_w);
+    assert!(narrow_reflow_h > shrunk[1] + 10.0);
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Down, position: [500.0, 400.0], viewport: vp },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Move, position: [500.0 - (wide_w - narrow_w), 400.0], viewport: vp },
+    }).unwrap();
+    let narrowed_h = s.state.customization.quick_menu.as_ref().unwrap()
+        .quick_menu.as_ref().unwrap().tab_size.unwrap()[1];
+    assert!(
+        narrowed_h >= narrow_reflow_h - 1.0,
+        "narrowing toolbar expands live height to fit reflowed rows {narrow_reflow_h}, got {narrowed_h}"
+    );
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Cancel, position: [500.0, 400.0], viewport: vp },
+    }).unwrap();
+}
+
+#[test]
+fn quick_menu_cancelled_drag_restores_tab_and_unchanged_close_does_not_overwrite_settings() {
+    let mut s = session(Platform::Gtk);
+    let vp = [1280.0, 800.0];
+    s.set_viewport(vp, [1280, 800]).unwrap();
+    let tools_key = QuickMenuTabKey::Toolbar { id: STARTER_TOOLS_TOOLBAR_ID };
+    let qm_key = QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID };
+    let color_key = QuickMenuTabKey::Panel { panel: Panel::Color };
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(tools_key), origin: Some([500.0, 400.0]) },
+    }).unwrap();
+    let tools_tile = s.state.workspace.layout.panel(tools_key.panel()).unwrap().tiles()[0].id;
+    s.dispatch(UiAction::DragWorkspace {
+        item: DockItem::Tile { panel: tools_key.panel(), tile: tools_tile },
+        phase: ContactPhase::Down,
+        position: [500.0, 420.0],
+        viewport: vp,
+        tabs: Default::default(),
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: qm_key.panel(), top_left: None },
+    }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], qm_key.panel());
+
+    s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    assert_eq!(
+        s.state.customization.quick_menu.as_ref().unwrap().columns[0][0],
+        tools_key.panel(),
+        "cancelling drag immediately restores the pre-drag tab"
+    );
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([500.0, 400.0]) },
+    }).unwrap();
+    assert_eq!(
+        s.state.customization.quick_menu.as_ref().unwrap().columns[0][0],
+        tools_key.panel(),
+        "reopening after cancelled drag returns to Tools, not previewed Quick Menu"
+    );
+
+    let dock_tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles()
+        .iter().find(|t| t.control == ToolbarControl::Command { command: CommandId::Brush }).unwrap().id;
+    let dock_bounds = s.layout(vp).groups.into_iter().find(|g| g.active == Panel::Toolbar).unwrap().bounds;
+    let dock_start = [dock_bounds.x + 16.0, dock_bounds.y + 16.0];
+    s.dispatch(UiAction::DragWorkspace {
+        item: DockItem::Tile { panel: Panel::Toolbar, tile: dock_tile },
+        phase: ContactPhase::Down,
+        position: dock_start,
+        viewport: vp,
+        tabs: Default::default(),
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: qm_key.panel(), top_left: None },
+    }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], qm_key.panel());
+    let release_regions = s.drag_workspace(
+        DockItem::Tile { panel: Panel::Toolbar, tile: dock_tile },
+        ContactPhase::Up,
+        [1100.0, 720.0],
+        vp,
+        Default::default(),
+    ).unwrap();
+    assert_eq!(
+        s.state.customization.quick_menu.as_ref().unwrap().columns[0][0],
+        tools_key.panel(),
+        "dropping a docked tool over canvas after spring-opening another tab puts the menu back on Tools"
+    );
+    assert_ne!(
+        release_regions & regions::CUSTOMIZATION,
+        0,
+        "drag_workspace reports CUSTOMIZATION when restoring the pre-drag tab"
+    );
+
+    let mut other_window = s.state.settings.clone();
+    other_window.quick_menu_tabs.insert(STARTER_QUICK_MENU_ID, color_key);
+    s.apply_settings(other_window).unwrap();
+    let saves_before = s.state.requests.len();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    assert_eq!(s.state.requests.len(), saves_before, "closing without changing tab writes nothing");
+    assert_eq!(
+        s.state.settings.quick_menu_tabs.get(&STARTER_QUICK_MENU_ID).copied(),
+        Some(color_key),
+        "closing unchanged tab preserves another window's saved last tab"
     );
 }

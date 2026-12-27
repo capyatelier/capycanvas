@@ -248,6 +248,7 @@ struct WorkspaceDrag {
     original: DockItem,
     item: DockItem,
     panel: Panel,
+    single_panel: bool,
     source: Bounds,
     detach_bounds: Bounds,
     source_is_icon: bool,
@@ -1739,7 +1740,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 {
                     return Ok(InputReply::default());
                 }
-                self.interaction.facts = facts;
+                self.interaction.facts = facts.clone();
                 self.interaction.viewport = Some(viewport);
                 if let ChromeEvent::Contact { position } = event
                     && (self.state.phone.menu || self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar))
@@ -1759,7 +1760,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let ChromeEvent::Contact { position } = event
                     && self.quick_menu_is_open()
                     && !facts.popup_open
-                    && !facts.quick_menu.is_some_and(|b| b.contains(position[0], position[1]))
+                    && !facts.keep_quick_menu
+                    && !facts.quick_menu.is_some_and(|b| ResizeEdge::outer_bounds(b).contains(position[0], position[1]))
                     && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
                     && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
                 {
@@ -2282,6 +2284,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiInput::Blur => {
                 self.quick_menu_clear_pointer();
                 self.quick_menu_cancel_hold();
+                let qm_cancel = self.quick_menu_cancel_interaction();
+                if qm_cancel != 0 {
+                    reply.change = reply.change.merged(self.changed(qm_cancel, false));
+                }
                 self.navigation.indirect_pinch = None;
                 let finger_contact = self.finger.has_contact()
                     || self.finger.raw.is_some()
@@ -2419,7 +2425,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 || drawer.tabs.iter().flat_map(|t| t.panels.iter().copied()).any(&mut changed)
         };
         if self.state.customization.drawer.as_ref().is_some_and(&mut drawer_changed)
-            || self.state.customization.quick_menu.as_ref().is_some_and(&mut drawer_changed)
             || self.state.customization.column_drawers.iter().any(&mut drawer_changed)
             || self.state.customization.expanded.is_some_and(changed)
         {
@@ -2543,13 +2548,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                             preview,
                         })
                 }),
-                drop_hint: (self.workspace_tab_drag.is_none() || !self.dragging_attached_tab()).then(|| self.drop_hint(
-                    drag.viewport,
-                    drag.position,
-                    &self.workspace_drag_tabs,
-                    drag.original,
-                    None,
-                )).flatten(),
+                drop_hint: (self.state.customization.quick_menu_drag.is_none()
+                    && (self.workspace_tab_drag.is_none() || !self.dragging_attached_tab()))
+                    .then(|| {
+                        self.drop_hint(
+                            drag.viewport,
+                            drag.position,
+                            &self.workspace_drag_tabs,
+                            drag.original,
+                            None,
+                        )
+                    })
+                    .flatten(),
             }),
         }
     }
@@ -2561,6 +2571,55 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(regions::LAYOUT | regions::COMMANDS, false).merged(followed))
     }
 
+    fn workspace_drag_quick_menu_source(&self, drag: WorkspaceDrag) -> Option<quick_menu_session::QuickMenuDropSource> {
+        use quick_menu_session::QuickMenuDropSource as S;
+        match drag.original {
+            DockItem::Tile { panel, tile } if !matches!(panel, Panel::QuickMenuToolbar(_)) => self
+                .state
+                .workspace
+                .layout
+                .panel(panel)
+                .ok()?
+                .tiles()
+                .iter()
+                .find(|t| t.id == tile)
+                .map(|t| S::ExternalControl(t.control)),
+            DockItem::Panel { panel } => Some(S::ExternalPanel(panel)),
+            DockItem::Group { .. } if drag.single_panel => Some(S::ExternalPanel(drag.panel)),
+            _ => None,
+        }
+    }
+
+    fn cancel_workspace_drag(&mut self, item: DockItem) -> GateResult<u32> {
+        self.state.customization.quick_menu_drag = None;
+        let restored = self.quick_menu_restore_pre_drag_tab();
+        if let Some(drag) = self.workspace_drag.filter(|d| d.original == item) {
+            self.workspace_drag = None;
+            self.workspace_tab_drag = None;
+            self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
+            if let Some(DrawerAnchor::Column {
+                column,
+                group,
+                origin,
+            }) = drag.drawer
+            {
+                self.state.customization.column_drawers.retain(|d| {
+                    !matches!(d.anchor, DrawerAnchor::Column { column: c, .. } if c == column)
+                });
+                self.state
+                    .customization
+                    .column_drawers
+                    .push(ContentDrawer::for_column(
+                        &self.state.workspace.layout,
+                        group,
+                        origin,
+                    )?);
+            }
+            self.interaction.keep_chrome_until_contact = false;
+        }
+        Ok(restored)
+    }
+
     fn drag_workspace(
         &mut self,
         item: DockItem,
@@ -2568,42 +2627,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         viewport: [f32; 2],
         tabs: std::sync::Arc<[TabHit]>,
-    ) -> GateResult<bool> {
+    ) -> GateResult<u32> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
         }
+        if let DockItem::Tile { panel: panel @ Panel::QuickMenuToolbar(_), tile } = item {
+            return self.quick_menu_drag_menu_tile(panel, tile, phase, position, viewport);
+        }
         if phase == ContactPhase::Cancel {
-            if let Some(drag) = self.workspace_drag.filter(|d| d.original == item) {
-                self.workspace_drag = None;
-                self.workspace_tab_drag = None;
-                self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
-                if let Some(DrawerAnchor::Column {
-                    column,
-                    group,
-                    origin,
-                }) = drag.drawer
-                {
-                    self.state.customization.column_drawers.retain(|d| {
-                        !matches!(d.anchor, DrawerAnchor::Column { column: c, .. } if c == column)
-                    });
-                    self.state
-                        .customization
-                        .column_drawers
-                        .push(ContentDrawer::for_column(
-                            &self.state.workspace.layout,
-                            group,
-                            origin,
-                        )?);
-                }
-                self.interaction.keep_chrome_until_contact = false;
-            }
-            return Ok(false);
+            return self.cancel_workspace_drag(item);
         }
         self.workspace_drag_tabs = tabs;
         self.interaction.viewport = Some(viewport);
         if phase == ContactPhase::Down {
             self.workspace_tab_drag = None;
+            self.state.customization.quick_menu_drag = None;
             let mut layout = self.layout(viewport);
             layout.groups.extend(
                 self.state
@@ -2611,7 +2650,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .column_drawer_groups(&self.state.workspace.layout, &self.state.phone, viewport),
             );
             if let DockItem::Column { column } = item {
-                let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(false) };
+                let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(0) };
                 let desc = LayoutChange::panels(
                     LayoutPanelAction::Moved,
                     workspace::description::item_name(&self.state.workspace.layout, item),
@@ -2621,6 +2660,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     original: item,
                     item,
                     panel: source.groups[0].active,
+                    single_panel: false,
                     source: source.bounds,
                     detach_bounds: source.bounds,
                     source_is_icon: false,
@@ -2635,26 +2675,27 @@ impl<R: CanvasRenderer> UiSession<R> {
                     position,
                     viewport,
                 });
-                self.state.customization = CustomizationState::default();
-                return Ok(false);
+                let quick_menu = self.state.customization.quick_menu.take();
+                self.state.customization = CustomizationState { quick_menu, ..CustomizationState::default() };
+                return Ok(0);
             }
             if let DockItem::Tile { panel, tile } = item {
                 let index = self.state.workspace.layout.panel(panel).ok().and_then(|p| p.tiles().iter().position(|t| t.id == tile));
                 let Some(source) = layout.groups.iter().filter(|g| g.active == panel).find_map(|g| {
                     let b = *g.tiles.as_ref()?.tiles.get(index?)?;
                     Some(Bounds { x: g.body().x + b.x, y: g.body().y + b.y, ..b })
-                }) else { return Ok(false) };
+                }) else { return Ok(0) };
                 let desc = LayoutChange::panels(
                     LayoutPanelAction::Moved,
                     workspace::description::item_name(&self.state.workspace.layout, item),
                 );
                 self.mutate_session(|m| m.workspace_history.begin_named(m.workspace, desc))?;
                 self.workspace_drag = Some(WorkspaceDrag {
-                    original: item, item, panel, source, detach_bounds: source, source_is_icon: false, torn_off: false,
+                    original: item, item, panel, single_panel: false, source, detach_bounds: source, source_is_icon: false, torn_off: false,
                     floating: None, preview: None, offset: [position[0] - source.x, position[1] - source.y], press: position,
                     chrome_visible: true, moved: false, drawer: None, position, viewport,
                 });
-                return Ok(false);
+                return Ok(0);
             }
             // Collapsed icon tiles are panel sources too. Keep their small
             // pickup bounds so tear-off starts from the icon, without opening
@@ -2700,7 +2741,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ))
                     })
             else {
-                return Ok(false);
+                return Ok(0);
             };
             let normalized = if source_count == 1 {
                 DockItem::Group { group: source_id }
@@ -2733,6 +2774,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     DockItem::Panel { panel } => panel,
                     _ => source_active,
                 },
+                single_panel: source_count == 1,
                 source: source_bounds,
                 detach_bounds,
                 source_is_icon: icon_source.is_some(),
@@ -2760,27 +2802,43 @@ impl<R: CanvasRenderer> UiSession<R> {
             column_drawers.retain(|d| {
                 matches!(d.anchor, DrawerAnchor::Column { group, .. } if self.state.customization.column_drawer_bounds.iter().any(|m| m.group == group))
             });
+            let quick_menu = self.state.customization.quick_menu.take();
             self.state.customization = CustomizationState {
                 column_drawers,
                 column_drawer_bounds: std::mem::take(
                     &mut self.state.customization.column_drawer_bounds,
                 ),
                 drawer_tiles: std::mem::take(&mut self.state.customization.drawer_tiles),
+                quick_menu,
                 ..CustomizationState::default()
             };
-            return Ok(false);
+            return Ok(0);
         }
-        let Some(mut drag) = self.workspace_drag.filter(|d| d.original == item) else { return Ok(false) };
+        let Some(mut drag) = self.workspace_drag.filter(|d| d.original == item) else { return Ok(0) };
         if self.state.phone_presentation(viewport).is_some() {
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
+            self.state.customization.quick_menu_drag = None;
             self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
             self.interaction.keep_chrome_until_contact = false;
-            return Ok(false);
+            return Ok(0);
         }
         drag.position = position;
         drag.viewport = viewport;
         drag.moved |= position != drag.press;
+        let mut qm_regions = 0;
+        if let Some(source) = self.quick_menu_is_open().then(|| self.workspace_drag_quick_menu_source(drag)).flatten() {
+            match self.step_quick_menu_drag(source, phase, position, viewport, drag.moved, |s| {
+                s.cancel_workspace_drag(item)?;
+                Ok(())
+            })? {
+                quick_menu_session::QuickMenuDragOutcome::Dropped(committed) => return Ok(committed),
+                quick_menu_session::QuickMenuDragOutcome::Outside(restored) => qm_regions |= restored,
+                quick_menu_session::QuickMenuDragOutcome::OverMenu => {}
+            }
+        } else {
+            self.state.customization.quick_menu_drag = None;
+        }
         if drag.floating.is_none()
             && !matches!(drag.item, DockItem::Column { .. } | DockItem::Tile { .. })
             && drag.detach_bounds.distance_to(position) > crate::layout::WORKSPACE_PROXIMITY
@@ -2897,12 +2955,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             })?;
             self.interaction.keep_chrome_until_contact = false;
         }
-        let Some(grab) = torn else { return Ok(false) };
+        let Some(grab) = torn else { return Ok(qm_regions) };
         for phase in [ContactPhase::Down, ContactPhase::Up] {
             let dragged = self.drag_bubble(grab, phase, position, viewport, None)?;
             self.defer_publication(dragged);
         }
-        Ok(true)
+        Ok(regions::BUBBLES | qm_regions)
     }
 
     fn tile_dropped_outside_its_toolbar(&mut self, item: DockItem, moved: bool, position: [f32; 2], viewport: [f32; 2]) -> Option<BubbleGrab> {
@@ -3213,6 +3271,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn escape_one(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
+        if self.quick_menu_interaction_active() {
+            let regions = self.quick_menu_cancel_interaction();
+            return Ok(Some(self.changed(regions, false)));
+        }
+        if self.quick_menu_is_open() {
+            if let Some(drag) = self.workspace_drag {
+                let _ = self.drag_workspace(
+                    drag.original,
+                    ContactPhase::Cancel,
+                    drag.position,
+                    drag.viewport,
+                    Default::default(),
+                );
+                return Ok(Some(self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false)));
+            }
+            if self.bubble_state.moving() && self.cancel_active_bubble_drag().unwrap_or(false) {
+                return Ok(Some(self.changed(regions::BUBBLES | regions::CUSTOMIZATION | regions::LAYOUT, false)));
+            }
+        }
         if self.files.import_report.comparing {
             let id = self.files.import_report.id;
             let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare { id })?;
@@ -4275,7 +4352,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canceling_workspace_gesture = matches!(&action,
             UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. }
             | UiAction::DragDivider { phase: ContactPhase::Cancel, .. }
-            | UiAction::ResizeFloating { phase: ContactPhase::Cancel, .. });
+            | UiAction::ResizeFloating { phase: ContactPhase::Cancel, .. }
+            | UiAction::QuickMenu {
+                action: QuickMenuAction::Resize { phase: ContactPhase::Cancel, .. }
+                    | QuickMenuAction::DragTab { phase: ContactPhase::Cancel, .. }
+                    | QuickMenuAction::DragControl { phase: ContactPhase::Cancel, .. }
+            });
         if self.is_stale_dialog_action(&action) {
             return Ok(UiChange::default());
         }
@@ -5253,8 +5335,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
                 tabs,
             } => {
-                let torn = self.drag_workspace(item, phase, position, viewport, tabs)?;
-                (LAYOUT | CUSTOMIZATION | if torn { BUBBLES } else { 0 }, false)
+                let extra = self.drag_workspace(item, phase, position, viewport, tabs)?;
+                (LAYOUT | CUSTOMIZATION | extra, false)
             }
             UiAction::ResizeFloating {
                 group,
@@ -6808,7 +6890,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let before = self.phone_layout().map(|p| p.landscape);
         let after = self.state.phone_presentation(logical).map(|p| p.landscape);
         let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
-        let transition = if phone_transition { self.cancel_phone_presentation()? } else { 0 };
+        let mut transition = if phone_transition { self.cancel_phone_presentation()? } else { 0 };
+        if rotated || phone_transition {
+            transition |= self.quick_menu_cancel_interaction();
+        }
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
         let resized = self.state.camera.viewport != physical;
@@ -16136,7 +16221,7 @@ mod tests {
                 let facts = ChromeFacts { held, dragging, popup_open, ..Default::default() };
                 for input in [ChromeEvent::Refresh, ChromeEvent::Motion,
                     ChromeEvent::Contact { position: [600., 450.] }]
-                    .map(|event| UiInput::Chrome { event, facts, viewport: [1200., 900.] })
+                    .map(|event| UiInput::Chrome { event, facts: facts.clone(), viewport: [1200., 900.] })
                     .into_iter().chain([UiInput::Blur, UiInput::CursorLeave]) {
                     s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
                     s.state.settings.zen_show_capy = show;
@@ -16145,7 +16230,7 @@ mod tests {
                     s.workspace_access = if read_only { WorkspaceAccess::OwnerLost } else { WorkspaceAccess::Writable };
                     s.workspace_transition = transitioning;
                     s.interaction.keep_chrome_until_contact = until_contact;
-                    s.interaction.facts = facts;
+                    s.interaction.facts = facts.clone();
                     s.refresh_chrome();
                     s.refresh_commands();
                     let contact = matches!(input, UiInput::Chrome { event: ChromeEvent::Contact { .. }, .. });
@@ -19409,11 +19494,11 @@ mod tests {
         let facts = ChromeFacts::default();
         let center = [650.0, 440.0];
         assert!(
-            chrome(&mut app, ChromeEvent::Motion, facts).chrome_hidden
+            chrome(&mut app, ChromeEvent::Motion, facts.clone()).chrome_hidden
         );
         let drag = |app: &mut UiSession<_>, phase, position| {
             drag(app, DockItem::Panel { panel: Panel::Sizes }, phase, position, viewport);
-            chrome(app, ChromeEvent::Refresh, facts)
+            chrome(app, ChromeEvent::Refresh, facts.clone())
         };
         let start = find_group(&app, viewport, |g| g.floating).bounds;
         let grip = [start.x + 110.0, start.y + 12.0];
@@ -20780,7 +20865,7 @@ mod tests {
             ChromeEvent::Contact {
                 position: [400.0, 200.0],
             },
-            facts,
+            facts.clone(),
         );
         assert!(!inside.handled);
         assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
@@ -20789,7 +20874,7 @@ mod tests {
             ChromeEvent::Contact {
                 position: [800.0, 700.0],
             },
-            facts,
+            facts.clone(),
         );
         assert!(outside.handled && !outside.paint);
         assert!(
@@ -20892,11 +20977,11 @@ mod tests {
                 contact_tab: Some(Panel::Layers),
                 ..ChromeFacts::default()
             };
-            assert!(!chrome(&mut app, event, facts).handled);
+            assert!(!chrome(&mut app, event, facts.clone()).handled);
             assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
             activate(&mut app, Panel::Layers);
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-            assert!(!chrome(&mut app, event, facts).handled);
+            assert!(!chrome(&mut app, event, facts.clone()).handled);
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
             activate(&mut app, Panel::Layers);
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
@@ -21160,7 +21245,7 @@ mod tests {
                 ChromeEvent::Contact {
                     position: point(placement.anchor),
                 },
-                facts
+                facts.clone()
             )
             .handled
         );

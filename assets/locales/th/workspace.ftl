@@ -729,3 +729,4 @@ quick-menu-removed-tile = ลบ { $name } แล้ว
 quick-menu-removed-tab = ลบ { $name } แล้ว
 quick-menu-removed-opener = ลบ { $name } แล้ว
 quick-menu-removed-menu = ลบ { $name } แล้ว
+quick-menu-reset-size-menu = รีเซ็ตขนาด

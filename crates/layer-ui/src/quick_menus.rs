@@ -19,6 +19,13 @@ pub(crate) fn alloc_quick_menu_id(used: &HashSet<u32>, start: u32) -> Result<u32
     (start.max(1)..QUICK_MENU_TAB_GROUP_BASE)
         .find(|id| !used.contains(id))
         .ok_or_else(|| "Quick menu ID space exhausted".into())
+
+pub fn quick_menu_tab_group(menu: u32) -> u32 {
+    QUICK_MENU_TAB_GROUP_BASE | menu
+}
+
+pub fn quick_menu_id_from_tab_group(group: u32) -> Option<u32> {
+    (group & QUICK_MENU_TAB_GROUP_BASE != 0).then_some(group & !QUICK_MENU_TAB_GROUP_BASE).filter(|&id| id > 0)
 }
 
 pub fn quick_menu_action_id(menu: u32) -> String {
@@ -401,7 +408,77 @@ pub enum QuickMenuAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuickMenuHoldSource {
     Key { key: String },
-    PenButton { button: PenButton },
+    PenButton { button: PenButton }
+    Resize {
+        edge: ResizeEdge,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    },
+    DragTab {
+        menu: u32,
+        panel: Panel,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+        #[serde(default)]
+        clip: Option<Bounds>,
+    },
+    DragControl {
+        control: ToolbarControl,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuDragOverlay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_hint: Option<DropHint>,
+    pub copy: bool,
+    pub position: [f32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hovered_tab: Option<Panel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bin: Option<Bounds>,
+    pub bin_hovered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<WorkspaceTabPresentation>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum QuickMenuInteraction {
+    Resize {
+        menu: u32,
+        tab: QuickMenuTabKey,
+        edge: ResizeEdge,
+        start: Bounds,
+        press: [f32; 2],
+        previous_top_left: Option<[f32; 2]>,
+        previous_size: Option<[f32; 2]>,
+        current: Bounds,
+    },
+    MenuTab {
+        menu: u32,
+        panel: Panel,
+        press: [f32; 2],
+        moved: bool,
+        drag: Option<crate::tab_drag::TabDrag>,
+    },
+    MenuTile {
+        menu: u32,
+        toolbar: u32,
+        tile: u32,
+        control: ToolbarControl,
+        press: [f32; 2],
+        moved: bool,
+    },
+    ExternalControl {
+        control: ToolbarControl,
+        press: [f32; 2],
+        moved: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -441,6 +518,8 @@ pub(crate) struct RightClickTrack {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct QuickMenuRuntime {
     pub last_tabs: BTreeMap<u32, QuickMenuTabKey>,
+    pub opened_tab: Option<QuickMenuTabKey>,
+    pub pre_drag_tab: Option<(u32, QuickMenuTabKey)>,
     pub top_left: Option<[f32; 2]>,
     pub last_pointer: Option<[f32; 2]>,
     pub hold: Option<(QuickMenuHoldSource, u32)>,
@@ -450,6 +529,7 @@ pub(crate) struct QuickMenuRuntime {
     pub closed_by_touch_down: Option<u32>,
     pub undo: Option<(u64, QuickMenuUndo)>,
     pub next_undo_id: u64,
+    pub interaction: Option<QuickMenuInteraction>,
 }
 
 pub fn quick_menu_tab_presentations(
@@ -806,11 +886,20 @@ impl Settings {
         l: &Localizer,
     ) -> Option<Result<ContextMenu, String>> {
         let menus = self.effective_quick_menus(l);
-        let quick_menu_section = |menu: &QuickMenu, panel: Panel| -> Vec<ContextMenuItem> {
-            let mut items = vec![ContextMenuItem::submenu(
+        let quick_menu_section = |menu: &QuickMenu, tab: &QuickMenuTab, panel: Panel| -> Vec<ContextMenuItem> {
+            let mut items = Vec::new();
+            if tab.size.is_some() {
+                items.push(ContextMenuItem::command(
+                    l.text(MessageId::QUICK_MENU_RESET_SIZE_MENU).to_string(),
+                    UiAction::QuickMenu {
+                        action: QuickMenuAction::SetTabSize { menu: menu.id, tab: tab.key(), size: None },
+                    },
+                ));
+            }
+            items.push(ContextMenuItem::submenu(
                 &l.text(MessageId::QUICK_MENU_ADD_TAB_MENU),
                 self.quick_menu_add_tab_sections(layout, Some(menu.id), l),
-            )];
+            ));
             if menu.tabs.len() > 1 {
                 items.push(ContextMenuItem::command(
                     l.text(MessageId::QUICK_MENU_REMOVE_TAB_MENU).to_string(),
@@ -866,7 +955,7 @@ impl Settings {
                         ),
                     ],
                     toolbar_styles(menu.id, toolbar_id, *tile_style),
-                    quick_menu_section(menu, panel),
+                    quick_menu_section(menu, tab, panel),
                 ],
             }));
         }
@@ -886,9 +975,9 @@ impl Settings {
                     CustomizationAction::InsertTools { panel, before: None },
                 )],
                 toolbar_styles(menu.id, toolbar_id, *tile_style),
-                quick_menu_section(menu, panel),
+                quick_menu_section(menu, tab, panel),
             ],
-            _ => vec![quick_menu_section(menu, panel)],
+            _ => vec![quick_menu_section(menu, tab, panel)],
         };
         Some(Ok(ContextMenu { title: tab.title(l), sections }))
     }
