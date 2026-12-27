@@ -933,6 +933,21 @@ fn a_closed_coordinator_cannot_redirect_captured_writers_to_another_root() {
 }
 
 #[test]
+fn a_window_closed_by_its_last_reply_has_released_its_lease() {
+    struct Lease;
+    impl WindowLease for Lease {fn admit_retirement(&self,_:&str)->Result<Box<dyn Send>,String> {Ok(Box::new(()))}}
+    let fixture=Fixture::new();let queue=fixture.queue.clone();let lease=Arc::new(Lease);let held=Arc::downgrade(&lease);
+    let stores=SessionStores::new(fixture.root.clone(),Arc::new(move |work|queue.lock().unwrap().push_back(work)),Arc::new(||{})).holding(lease).unwrap();
+    let document=layer_core::Document::new(PortableId::random(),64,64,layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let session=layer_ui::UiSession::new(Photos(document.composition().color),document,[256;2],layer_ui::Platform::Gtk).unwrap();
+    stores.install_storage(1,&session).unwrap();
+    let (capture,stamp)=(session.capture_session().unwrap(),session.session_stamp());drop(session);
+    let (closed,leases)=std::sync::mpsc::channel();
+    stores.checkpoint(1,capture,stamp,true).unwrap().on_finished(Box::new(move |result| {result.unwrap();drop(stores);closed.send(held.strong_count()).unwrap();}));
+    fixture.run();
+    assert_eq!(leases.recv().unwrap(),0);
+}
+#[test]
 fn panicked_or_dropped_work_completes_replies_wakes_and_releases_busy_state() {
     use std::future::Future;
     for panic in [false, true] {

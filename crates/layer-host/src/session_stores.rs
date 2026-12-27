@@ -50,8 +50,9 @@ enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
-        let mut result=Some(result);let count=self.replies.len();
-        for (index,reply) in self.replies.into_iter().enumerate() {
+        let Self {work,replies}=self;drop(work);
+        let mut result=Some(result);let count=replies.len();
+        for (index,reply) in replies.into_iter().enumerate() {
             let value=if index+1==count {result.take().unwrap()}else {match result.as_ref().unwrap() {
                 Ok(StoreResult::Imported(result))=>Ok(StoreResult::Imported(result.clone())),Ok(StoreResult::Checkpoint(id))=>Ok(StoreResult::Checkpoint(*id)),Ok(StoreResult::Durable(bytes))=>Ok(StoreResult::Durable(*bytes)),
                 Ok(StoreResult::StorageReady(ready))=>Ok(StoreResult::StorageReady(*ready)),Ok(StoreResult::RetirementPrepared)=>Ok(StoreResult::RetirementPrepared),Ok(StoreResult::RetirementWithdrawn)=>Ok(StoreResult::RetirementWithdrawn),Ok(StoreResult::Retired)=>Ok(StoreResult::Retired),Ok(StoreResult::Superseded)=>Ok(StoreResult::Superseded),Err(error)=>Err(error.clone()),
@@ -586,7 +587,8 @@ impl DrawingWork {
             let watched=self.stores.0.pressure.lock().unwrap().clone();
             if let Some((source,generation))=watched && source.is_current(generation) && source.error().is_some() {source.storage_completed(Ok(()));}
         }
-        let wake=!matches!(result,Ok(StoreResult::StorageReady(false))) && !matches!(request.work,Work::Package {..}|Work::Compact);request.finish(result);if wake {self.stores.wake();}
+        let wake=(!matches!(result,Ok(StoreResult::StorageReady(false))) && !matches!(request.work,Work::Package {..}|Work::Compact)).then(||self.stores.0.wake.lock().unwrap().clone());
+        drop(self);request.finish(result);if let Some(wake)=wake {wake();}
     }
     fn complete(&self,committed:Option<SessionStamp>,retired:bool) {
         let mut state=self.stores.0.state.lock().unwrap();
