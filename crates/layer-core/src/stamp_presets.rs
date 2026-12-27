@@ -675,12 +675,12 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             tip: images(&[ACRYLIC_ROUND_R3V1_01_TIP_ASSET, ACRYLIC_ROUND_R3V1_02_TIP_ASSET, ACRYLIC_ROUND_R3V1_03_TIP_ASSET, ACRYLIC_ROUND_R3V1_04_TIP_ASSET]),
             diameter: 80.,
             flow: 1.,
-            spacing: 0.028,
+            spacing: 0.031,
             aspect: 0.86,
             angle_radians: FRAC_PI_2,
             mappings: Arc::from([
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.84, output_bias: 0.16, curve: BrushCurve { samples: [0., 0.20790602, 0.31078815, 0.3931854, 0.46458146, 0.5287735, 0.58775294, 0.64272314, 0.6944792, 0.74358004, 0.7904366, 0.8353622, 0.878602, 0.9203525, 0.9607742, 1.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.612, output_bias: 0.288, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
+                in_straight_lines(between(BrushTarget::Diameter, 0., 1.), &[[0., 0.02], [0.2, 0.12], [0.4, 0.4], [0.65, 0.75], [1., 1.]]),
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.15, output_bias: 0.85, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.23, output_bias: 1., curve: BrushCurve { samples: [0., 0.04441146, 0.0985552, 0.157103, 0.21870768, 0.28269008, 0.3486334, 0.41625342, 0.48534274, 0.5557429, 0.6273286, 0.6999977, 0.77366596, 0.8482618, 0.9237241, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.161, output_bias: 1., curve: BrushCurve { samples: [0., 0.04441146, 0.0985552, 0.157103, 0.21870768, 0.28269008, 0.3486334, 0.41625342, 0.48534274, 0.5557429, 0.6273286, 0.6999977, 0.77366596, 0.8482618, 0.9237241, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.08, output_bias: 0.96, curve: BrushCurve::LINEAR, rule: None },
@@ -688,7 +688,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainInteriorStreaks, combine: BrushCombine::Replace, input_min: 0., input_max: 0.75, output_scale: -0.05, output_bias: 0.085, curve: BrushCurve::LINEAR, rule: None },
                 BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 250., input_max: 1800., output_scale: -0.46, output_bias: 1., curve: BrushCurve { samples: [0., 0.08740129, 0.16309658, 0.2349238, 0.30434898, 0.37204105, 0.43838328, 0.5036236, 0.5679353, 0.6314459, 0.69425315, 0.75643444, 0.8180522, 0.8791579, 0.93979496, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 350., input_max: 1800., output_scale: -0.15, output_bias: 1., curve: BrushCurve::LINEAR, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.48, output_bias: 0.52, curve: BrushCurve { samples: [0., 0.108543836, 0.19162394, 0.267205, 0.33829406, 0.4062193, 0.4717253, 0.5352856, 0.5972263, 0.6577851, 0.71714205, 0.7754382, 0.83278674, 0.8892804, 0.9449964, 1.] }, rule: None },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.95, output_bias: 0.15, curve: BrushCurve { samples: [0., 0.108543836, 0.19162394, 0.267205, 0.33829406, 0.4062193, 0.4717253, 0.5352856, 0.5972263, 0.6577851, 0.71714205, 0.7754382, 0.83278674, 0.8892804, 0.9449964, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.3, output_bias: 0.85, curve: BrushCurve::LINEAR, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.16, output_bias: 0.92, curve: BrushCurve::LINEAR, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.24, output_bias: -0.12, curve: BrushCurve::LINEAR, rule: None },
@@ -712,7 +712,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 contact_rim_relief: 0.24,
                 ..Default::default()
             }),
-            wet_mix: BrushWetMix { pull: 0.65, mix_space: ColorMixSpace::Paint, ..Default::default() },
+            wet_mix: BrushWetMix { pull: 0.65, mix_space: ColorMixSpace::Paint, blur: 0.4, ..Default::default() },
             ..Default::default()
         }),
         P::Scrub => in_own_frame(|| BrushSnapshot {
@@ -908,7 +908,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             wet_mix: BrushWetMix { pull: 0.93, mix_space: ColorMixSpace::Paint, blur: 0.2, ..Default::default() },
             ..Default::default()
         }),
-        P::PaintingKnife => in_own_frame(|| BrushSnapshot {
+        P::PaintingKnife => in_own_frame(|| paired(BrushSnapshot {
             tip: image(PAINTING_KNIFE_R3V2_02_TIP_ASSET),
             diameter: 100.,
             flow: 1.,
@@ -917,7 +917,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             angle_radians: FRAC_PI_2,
             mappings: Arc::from([
                 BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.42, output_bias: 0.58, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.3588, output_bias: 0.4212, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.05, output_bias: 0.95, curve: BrushCurve { samples: [0., 0.10007427, 0.18038397, 0.25461003, 0.32514226, 0.3930492, 0.4589348, 0.52318555, 0.5860692, 0.64778155, 0.7084716, 0.7682564, 0.8272304, 0.88547087, 0.9430425, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.24, output_bias: 1., curve: BrushCurve { samples: [0., 0.04441146, 0.0985552, 0.157103, 0.21870768, 0.28269008, 0.3486334, 0.41625342, 0.48534274, 0.5557429, 0.6273286, 0.6999977, 0.77366596, 0.8482618, 0.9237241, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.168, output_bias: 1., curve: BrushCurve { samples: [0., 0.04441146, 0.0985552, 0.157103, 0.21870768, 0.28269008, 0.3486334, 0.41625342, 0.48534274, 0.5557429, 0.6273286, 0.6999977, 0.77366596, 0.8482618, 0.9237241, 1.] }, rule: None },
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.08, output_bias: 0.96, curve: BrushCurve::LINEAR, rule: None },
@@ -934,7 +934,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.18, output_bias: 0.91, curve: BrushCurve::LINEAR, rule: None },
             ]),
             path: BrushPath { spacing_jitter: 0.09, ..Default::default() },
-            shape: BrushShape { size_jitter: 0.021, follow_direction: 1., follow_tilt: 0.2, follow_twist: 0.95, tilt_gradation: 0.06, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.021, follow_direction: 1., follow_tilt: 0.2, follow_twist: 0.95, flip_x_probability: 0.5, tilt_gradation: 0.06, ..Default::default() },
             grain: Some(BrushGrain {
                 texture: Some(AssetId::from(SPOTT_STROKE_TEXTURE)),
                 placement: GrainPlacement::FollowsStroke,
@@ -952,7 +952,9 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             wet_mix: BrushWetMix { pull: 0.7, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
-        }),
+        }, SecondBrushJoin::Multiply, 1., 1.8, dry_hairs(FRAYED_FLAT_TIP_ASSET, 2., 0.05, BrushGrain { edge_softness: 0.15, ..pressed_picture(THRUMPTON_STROKE_TEXTURE, 0.55) }, &[
+            within(fill(0.15, 1.3), 0., 0.7),
+        ]))),
         P::Sumi => in_own_frame(|| BrushSnapshot {
             tip: BrushTip::Masks { assets: [SUMI_01_TIP_ASSET, SUMI_02_TIP_ASSET, SUMI_03_TIP_ASSET, SUMI_04_TIP_ASSET, SUMI_05_TIP_ASSET, SUMI_06_TIP_ASSET, SUMI_07_TIP_ASSET, SUMI_08_TIP_ASSET, SUMI_09_TIP_ASSET, SUMI_10_TIP_ASSET, SUMI_11_TIP_ASSET, SUMI_12_TIP_ASSET, SUMI_13_TIP_ASSET, SUMI_14_TIP_ASSET, SUMI_15_TIP_ASSET, SUMI_16_TIP_ASSET].map(AssetId::from).into(), order: BrushTipOrder::Once },
             diameter: 168.,
