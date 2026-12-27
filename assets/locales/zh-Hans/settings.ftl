@@ -81,6 +81,7 @@ settings-page-appearance = 外观
 settings-page-touch = 触控
 settings-page-color = 颜色
 settings-page-input = 笔与鼠标
+settings-page-quick-menus = 快捷菜单
 settings-page-shortcuts = 键盘快捷键
 settings-page-about = 关于
 settings-opening-photos = 打开照片

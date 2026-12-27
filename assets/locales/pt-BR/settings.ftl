@@ -81,6 +81,7 @@ settings-page-appearance = Aparência
 settings-page-touch = Toque
 settings-page-color = Cor
 settings-page-input = Caneta e mouse
+settings-page-quick-menus = Menus Rápidos
 settings-page-shortcuts = Atalhos de teclado
 settings-page-about = Sobre
 settings-opening-photos = Abertura de fotos

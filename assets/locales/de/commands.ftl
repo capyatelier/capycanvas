@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3 Verformungsraster
 command-warp-grid-four = 4 × 4 Verformungsraster
 command-warp-grid-five = 5 × 5 Verformungsraster
 command-keyboard-shortcuts = Tastenkürzel
+command-quick-menus = Schnellmenüs…
 command-about = Über { common-app-name }
 command-website = Website
 command-source-code = Quellcode

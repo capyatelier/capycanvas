@@ -81,6 +81,7 @@ settings-page-appearance = 外観
 settings-page-touch = タッチ
 settings-page-color = 色
 settings-page-input = ペンとマウス
+settings-page-quick-menus = クイックメニュー
 settings-page-shortcuts = キーボードショートカット
 settings-page-about = このアプリについて
 settings-opening-photos = 写真を開くとき

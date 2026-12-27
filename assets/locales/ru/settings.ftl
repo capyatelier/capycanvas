@@ -81,6 +81,7 @@ settings-page-appearance = Внешний вид
 settings-page-touch = Касание
 settings-page-color = Цвет
 settings-page-input = Перо и мышь
+settings-page-quick-menus = Быстрые меню
 settings-page-shortcuts = Сочетания клавиш
 settings-page-about = О приложении
 settings-opening-photos = Открытие фотографий

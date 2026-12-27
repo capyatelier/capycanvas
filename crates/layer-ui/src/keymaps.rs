@@ -676,7 +676,9 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         if !known(&id) { unavailable.push(Entry::Literal(id)); continue; }
         for key in &keys {
             for other in candidate.shortcuts.values_mut() { other.retain(|other| other != key); }
-            claim(crate::QuickMenuOpener::Key { chord: key.clone() });
+            if key.key != crate::shortcuts::RIGHT_MOUSE_BUTTON {
+                claim(crate::QuickMenuOpener::Key { chord: key.clone() });
+            }
         }
         candidate.shortcuts.insert(id, keys);
     }
@@ -689,12 +691,8 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
                 }
                 available
             });
-            if !hold.actions.is_empty() {
-                if hold.key.key == crate::shortcuts::RIGHT_MOUSE_BUTTON {
-                    claim(crate::QuickMenuOpener::RightClick);
-                } else {
-                    claim(crate::QuickMenuOpener::Key { chord: hold.key.clone() });
-                }
+            if !hold.actions.is_empty() && hold.key.key != crate::shortcuts::RIGHT_MOUSE_BUTTON {
+                claim(crate::QuickMenuOpener::Key { chord: hold.key.clone() });
             }
         }
         candidate.hold_keys = Some(modifiers);
@@ -748,20 +746,34 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
     }
     for trigger in crate::GESTURE_TRIGGERS {
         let binding = |settings: &Settings| {
-            if let Some(menu_id) = settings.quick_menu_for_gesture(trigger.id, platform, localization)
-                && let Some(menu) = settings.effective_quick_menus(localization).iter().find(|m| m.id == menu_id)
-            {
-                return crate::shortcuts::ShortcutLabel::Literal(menu.first_tab_name(localization));
-            }
-            definitions
-                .iter()
-                .find(|(definition, _)| definition.id == settings.gesture_binding(trigger.id))
-                .map_or(crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING), |(definition, _)| definition.label.clone())
+            crate::shortcut_page::trigger_owner_label(settings, &trigger, platform, localization).map_or(
+                crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING),
+                crate::shortcuts::ShortcutLabel::Literal,
+            )
         };
         let (before, after) = (binding(settings), binding(&candidate));
         if before != after {
             copy.changed.push(Entry::Change { action: Value::Label(crate::shortcuts::ShortcutLabel::Message(trigger.label)), before: Value::Label(before), after: Value::Label(after) });
         }
+    }
+    let right_binding = |s: &Settings| {
+        if let Some(menu_id) = s.quick_menu_for_right_click(platform, localization)
+            && let Some(menu) = s.effective_quick_menus(localization).iter().find(|m| m.id == menu_id)
+        {
+            return crate::shortcuts::ShortcutLabel::Literal(menu.first_tab_name(localization));
+        }
+        if let Some(owner) = s.plain_right_click_non_pan_owner(platform, localization) {
+            return crate::shortcuts::ShortcutLabel::Literal(owner);
+        }
+        crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING)
+    };
+    let (before_rc, after_rc) = (right_binding(settings), right_binding(&candidate));
+    if before_rc != after_rc {
+        copy.changed.push(Entry::Change {
+            action: Value::Label(crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_RIGHT_MOUSE_BUTTON)),
+            before: Value::Label(before_rc),
+            after: Value::Label(after_rc),
+        });
     }
     let patch = KeymapPatch {
         keymap: patch_keymap,

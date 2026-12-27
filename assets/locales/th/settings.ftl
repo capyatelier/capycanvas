@@ -80,6 +80,7 @@ settings-page-appearance = รูปลักษณ์
 settings-page-touch = สัมผัส
 settings-page-color = สี
 settings-page-input = ปากกาและเมาส์
+settings-page-quick-menus = เมนูด่วน
 settings-page-shortcuts = แป้นพิมพ์ลัด
 settings-page-about = เกี่ยวกับ
 settings-opening-photos = การเปิดภาพถ่าย

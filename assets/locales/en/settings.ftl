@@ -81,6 +81,7 @@ settings-page-appearance = Appearance
 settings-page-touch = Touch
 settings-page-color = Color
 settings-page-input = Pen & Mouse
+settings-page-quick-menus = Quick Menus
 settings-page-shortcuts = Keyboard Shortcuts
 settings-page-about = About
 settings-opening-photos = Opening photos

@@ -1163,6 +1163,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn sync_open_quick_menu(&mut self) -> u32 {
         self.project_quick_menu_panels();
+        self.state.preferences.reconcile_quick_menu(&self.state.settings, &self.state.localization);
         let Some(open) = self.state.customization.quick_menu.as_ref() else {
             return 0;
         };
@@ -1516,6 +1517,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     menus.push(QuickMenu { id, tabs: vec![built], openers: Some(Vec::new()) });
                     Ok(Some(None))
                 })?;
+                if self.state.settings_open && self.state.preferences.page == SettingsPage::QuickMenus {
+                    self.state.preferences.open_quick_menu_editor(
+                        id,
+                        true,
+                        &self.state.settings,
+                        self.state.platform,
+                        &self.state.localization,
+                    );
+                }
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::DeleteMenu { menu } => {
@@ -1561,57 +1571,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::AddOpener { menu, opener, replace } => {
                 let platform = self.state.platform;
                 let l = self.state.localization.clone();
-                match &opener {
-                    QuickMenuOpener::Key { chord } => {
-                        chord.validate_for_localized(false, &l)?;
-                        if !chord.available(platform) {
-                            return Err(l.text(MessageId::SETTINGS_THIS_SHORTCUT_IS_RESERVED_BY_THE_BROWSER).to_string().into());
-                        }
-                    }
-                    _ if !opener.is_valid() => return Err("Unknown gesture or pen button".into()),
-                    _ => {}
-                }
-                if self.state.settings.opener_claimed_by_other(menu, &opener, platform, &l) {
-                    if !replace {
-                        return Err("Opener is already assigned".into());
-                    }
-                    match &opener {
-                        QuickMenuOpener::Key { chord } => {
-                            let conflicts = self.state.settings.conflicts_localized(&quick_menu_action_id(menu), chord, platform, &l);
-                            for conflict in conflicts {
-                                if conflict.id.starts_with(crate::shortcuts::MODIFIER_PREFIX) {
-                                    let mut table = self.state.settings.hold_keys(platform);
-                                    table.retain(|h| h.key != *chord);
-                                    crate::shortcut_page::store_modifiers(&mut self.state.settings, platform, table);
-                                } else if parse_quick_menu_action_id(&conflict.id).is_some() {
-                                    self.state.settings.steal_quick_menu_opener(&opener, platform, &l);
-                                } else {
-                                    let keys = self.state.settings.keys(&conflict.id).into_iter().filter(|c| c != chord).collect();
-                                    self.state.settings.shortcuts.insert(conflict.id, keys);
-                                }
-                            }
-                        }
-                        QuickMenuOpener::RightClick => {
-                            self.state.settings.steal_quick_menu_opener(&opener, platform, &l);
-                        }
-                        QuickMenuOpener::Gesture { trigger } => {
-                            self.state.settings.steal_quick_menu_opener(&opener, platform, &l);
-                            if !self.state.settings.gesture_binding(trigger).is_empty() {
-                                self.state.settings.gestures.insert(trigger.clone(), String::new());
-                            }
-                            if !self.state.settings.pen_actions(trigger).is_empty() {
-                                self.state.settings.pen_buttons.insert(trigger.clone(), Default::default());
-                            }
-                        }
-                    }
-                }
-                let changed = self.state.settings.edit_quick_menu_openers(menu, platform, &l, |list| {
-                    if list.contains(&opener) {
-                        return false;
-                    }
-                    list.push(opener);
-                    true
-                })?;
+                let changed = self.state.settings.add_quick_menu_opener(menu, opener, replace, platform, &l)?;
                 let regions = if changed { self.finish_quick_menu_mutation(None)? } else { 0 };
                 Ok(self.changed(regions, false))
             }
@@ -1759,10 +1719,27 @@ impl<R: CanvasRenderer> UiSession<R> {
                 })?;
                 Ok(self.changed(regions, false))
             }
-            QuickMenuAction::OpenSettings { .. } => {
+            QuickMenuAction::OpenSettings { menu } => {
                 let closed = self.close_quick_menu_internal(true)?;
-                let opened = self.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts })?;
-                Ok(self.changed(closed, false).merged(opened))
+                let opened = self.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus })?;
+                if self.state.settings.effective_quick_menus(&self.state.localization).iter().any(|m| m.id == menu) {
+                    self.state.preferences.open_quick_menu_editor(
+                        menu,
+                        false,
+                        &self.state.settings,
+                        self.state.platform,
+                        &self.state.localization,
+                    );
+                }
+                Ok(self.changed(closed | regions::SETTINGS, false).merged(opened))
+            }
+            QuickMenuAction::EditTools { menu, tab } => {
+                if !self.quick_menu_drawing_open() {
+                    return Err("Open a drawing to edit tools".into());
+                }
+                let closed = self.dispatch(UiAction::CloseSettings)?;
+                let opened = self.open_quick_menu(menu, Some(tab), None, false)?;
+                Ok(closed.merged(self.changed(opened, false)))
             }
             QuickMenuAction::ReleaseHold { source, pick, moved, held_long } => {
                 let Some((_, menu)) = self.quick_menu.hold.take_if(|(held, _)| *held == source) else {

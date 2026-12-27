@@ -319,6 +319,7 @@ command-warp-grid-four = Kisi lengkung 4 × 4
 command-warp-grid-five = Kisi lengkung 5 × 5
 
 command-keyboard-shortcuts = Pintasan Papan Ketik
+command-quick-menus = Menu Cepat…
 
 command-about = Tentang { common-app-name }
 

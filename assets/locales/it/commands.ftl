@@ -181,6 +181,7 @@ command-warp-grid-three = Griglia di deformazione 3 × 3
 command-warp-grid-four = Griglia di deformazione 4 × 4
 command-warp-grid-five = Griglia di deformazione 5 × 5
 command-keyboard-shortcuts = Scorciatoie da tastiera
+command-quick-menus = Menu rapidi…
 command-about = Informazioni su { common-app-name }
 command-website = Sito web
 command-source-code = Codice sorgente

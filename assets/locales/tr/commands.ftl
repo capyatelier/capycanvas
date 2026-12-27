@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3 çarpıtma ızgarası
 command-warp-grid-four = 4 × 4 çarpıtma ızgarası
 command-warp-grid-five = 5 × 5 çarpıtma ızgarası
 command-keyboard-shortcuts = Klavye kısayolları
+command-quick-menus = Hızlı Menüler…
 command-about = { common-app-name } hakkında
 command-website = Web sitesi
 command-source-code = Kaynak kodu

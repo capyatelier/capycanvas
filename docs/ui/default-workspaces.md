@@ -316,7 +316,7 @@ pages scroll below the navigation header so Close and Back stay available.
 
 The Window menu starts with Customize Title Bar…, then Undo Layout Change and
 Redo Layout Change, then the **Workspaces** and **Quick Access Toolbars**
-submenus, then the panel rows. Workspaces lists the current workspace and up to
+submenus, **Quick Menus…**, **Brushes…**, and the panel rows. Workspaces lists the current workspace and up to
 five others, then New Workspace… and Manage Workspaces…; Layout History… and
 Restore Starting Layout…; and Reset All Brushes…. Captions come from
 [`workspace_manager_ui.rs`](../../crates/layer-ui/src/workspace_manager_ui.rs).

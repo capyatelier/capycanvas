@@ -181,6 +181,7 @@ command-warp-grid-three = Grade de deformação 3 × 3
 command-warp-grid-four = Grade de deformação 4 × 4
 command-warp-grid-five = Grade de deformação 5 × 5
 command-keyboard-shortcuts = Atalhos de teclado
+command-quick-menus = Menus Rápidos…
 command-about = Sobre o { common-app-name }
 command-website = Site
 command-source-code = Código-fonte

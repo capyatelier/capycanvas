@@ -19,6 +19,7 @@ pub(crate) fn alloc_quick_menu_id(used: &HashSet<u32>, start: u32) -> Result<u32
     (start.max(1)..QUICK_MENU_TAB_GROUP_BASE)
         .find(|id| !used.contains(id))
         .ok_or_else(|| "Quick menu ID space exhausted".into())
+}
 
 pub fn quick_menu_tab_group(menu: u32) -> u32 {
     QUICK_MENU_TAB_GROUP_BASE | menu
@@ -395,6 +396,7 @@ pub enum QuickMenuAction {
     MoveTile { menu: u32, toolbar: u32, tile: u32, before: Option<u32> },
     InsertControl { menu: u32, toolbar: u32, before: Option<u32>, control: ToolbarControl },
     OpenSettings { menu: u32 },
+    EditTools { menu: u32, tab: QuickMenuTabKey },
     ReleaseHold {
         source: QuickMenuHoldSource,
         #[serde(default)]
@@ -402,13 +404,6 @@ pub enum QuickMenuAction {
         moved: bool,
         held_long: bool,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum QuickMenuHoldSource {
-    Key { key: String },
-    PenButton { button: PenButton }
     Resize {
         edge: ResizeEdge,
         phase: ContactPhase,
@@ -447,6 +442,72 @@ pub struct QuickMenuDragOverlay {
     pub tab: Option<WorkspaceTabPresentation>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuPageCopy {
+    pub new_menu: String,
+    pub restore_starter: String,
+    pub opens_with: String,
+    pub add_opener: String,
+    pub tabs: String,
+    pub edit_tools: String,
+    pub add_tab: String,
+    pub delete_menu: String,
+    pub remove_opener: String,
+    pub remove_tab: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuListRow {
+    pub id: u32,
+    pub title: String,
+    pub openers: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuOpenerRow {
+    pub opener: QuickMenuOpener,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuOpenerChoice {
+    pub opener: QuickMenuOpener,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuTabRow {
+    pub key: QuickMenuTabKey,
+    pub panel: Panel,
+    pub title: String,
+    pub icon: &'static str,
+    pub is_toolbar: bool,
+    pub can_edit_tools: bool,
+    pub can_remove: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenuDetailView {
+    pub id: u32,
+    pub title: String,
+    pub openers: Vec<QuickMenuOpenerRow>,
+    pub adding_opener: bool,
+    pub has_pending_opener: bool,
+    pub opener_choices: Vec<QuickMenuOpenerChoice>,
+    pub tabs: Vec<QuickMenuTabRow>,
+    pub can_add_tab: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickMenusPageView {
+    pub menus: Vec<QuickMenuListRow>,
+    pub can_create: bool,
+    pub show_restore_starter: bool,
+    pub detail: Option<QuickMenuDetailView>,
+    pub copy: QuickMenuPageCopy,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum QuickMenuInteraction {
     Resize {
@@ -479,6 +540,13 @@ pub(crate) enum QuickMenuInteraction {
         press: [f32; 2],
         moved: bool,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuickMenuHoldSource {
+    Key { key: String },
+    PenButton { button: PenButton },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -584,6 +652,10 @@ pub fn quick_menu_panel_pick_closes(panel: Panel, action: &UiAction) -> bool {
     }
 }
 
+pub(crate) fn is_pan_hold_target(target: &str) -> bool {
+    crate::shortcuts::hold_id(target).as_deref() == Some("canvas.pan")
+}
+
 impl Settings {
     pub fn effective_quick_menus(&self, l: &Localizer) -> std::borrow::Cow<'_, [QuickMenu]> {
         match &self.quick_menus {
@@ -614,7 +686,7 @@ impl Settings {
             .effective_quick_menus(l)
             .iter()
             .find(|m| m.id == menu_id)
-            .map(|m| self.quick_menu_openers(m, platform))
+            .map(|m| self.quick_menu_own_openers(m, platform))
             .ok_or("Unknown quick menu")?;
         if !edit(&mut openers) {
             return Ok(false);
@@ -628,6 +700,64 @@ impl Settings {
         Ok(true)
     }
 
+    pub(crate) fn plain_right_click_pans(&self, platform: Platform) -> bool {
+        let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+        if self.shortcuts.iter().any(|(id, keys)| id != "canvas.pan" && keys.contains(&right_key)) {
+            return false;
+        }
+        let table = self.hold_keys(platform);
+        match table.iter().find(|h| h.key == right_key) {
+            Some(hold) => !hold.actions.is_empty() && hold.actions.values().all(|a| is_pan_hold_target(a)),
+            None => !table.iter().any(|h| h.key.key == crate::shortcuts::RIGHT_MOUSE_BUTTON),
+        }
+    }
+
+    pub(crate) fn plain_right_click_non_pan_owner(&self, platform: Platform, l: &Localizer) -> Option<String> {
+        let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+        let all = crate::shortcuts::definitions(platform);
+        if let Some(hold) = self.hold_keys(platform).into_iter().find(|h| h.key == right_key)
+            && hold.actions.values().any(|a| !is_pan_hold_target(a))
+        {
+            return crate::shortcut_page::actions_owner_label(all, &hold.actions, l);
+        }
+        self.shortcuts
+            .iter()
+            .find(|(id, keys)| *id != "canvas.pan" && keys.contains(&right_key))
+            .map(|(id, _)| crate::shortcut_page::target_label(all, id, l))
+    }
+
+    pub(crate) fn opener_owner_label(
+        &self,
+        menu_id: u32,
+        opener: &QuickMenuOpener,
+        platform: Platform,
+        l: &Localizer,
+    ) -> Option<(String, bool)> {
+        match opener {
+            QuickMenuOpener::Key { chord } => {
+                let conflict = self.conflict_localized(&quick_menu_action_id(menu_id), chord, platform, l)?;
+                Some((conflict.label.resolve(l), true))
+            }
+            QuickMenuOpener::RightClick => {
+                if let Some(owner) = self.quick_menu_for_right_click(platform, l) {
+                    let name = self
+                        .effective_quick_menus(l)
+                        .iter()
+                        .find(|m| m.id == owner)
+                        .map_or_else(|| l.text(MessageId::QUICK_MENU_STARTER_NAME).to_string(), |m| m.first_tab_name(l));
+                    return Some((name, owner != menu_id));
+                }
+                self.plain_right_click_non_pan_owner(platform, l).map(|label| (label, true))
+            }
+            QuickMenuOpener::Gesture { trigger } => {
+                let def = crate::GESTURE_TRIGGERS.iter().find(|t| t.id == trigger)?;
+                let label = crate::shortcut_page::trigger_owner_label(self, def, platform, l)?;
+                let same_menu = self.quick_menu_for_gesture(trigger, platform, l) == Some(menu_id);
+                Some((label, !same_menu))
+            }
+        }
+    }
+
     pub(crate) fn opener_claimed_by_other(
         &self,
         menu_id: u32,
@@ -635,20 +765,262 @@ impl Settings {
         platform: Platform,
         l: &Localizer,
     ) -> bool {
-        match opener {
-            QuickMenuOpener::Key { chord } => {
-                !self.conflicts_localized(&quick_menu_action_id(menu_id), chord, platform, l).is_empty()
+        self.opener_owner_label(menu_id, opener, platform, l)
+            .is_some_and(|(_, conflict)| conflict)
+    }
+
+    pub(crate) fn transfer_key_binding(
+        &mut self,
+        target_id: &str,
+        chord: KeyChord,
+        replace: bool,
+        platform: Platform,
+        l: &Localizer,
+    ) -> Result<bool, String> {
+        let modifier = target_id == crate::shortcuts::MODIFIER_CAPTURE;
+        let quick_menu = parse_quick_menu_action_id(target_id);
+        if modifier {
+            if !chord.holdable() {
+                return Err(l.text(MessageId::SETTINGS_CHOOSE_ANOTHER_KEY_FOR_THIS_MODIFIER_KEY).to_string());
             }
-            QuickMenuOpener::RightClick => self
-                .quick_menu_for_right_click(platform, l)
-                .is_some_and(|other| other != menu_id),
-            QuickMenuOpener::Gesture { trigger } => {
-                !self.gesture_binding(trigger).is_empty()
-                    || !self.pen_actions(trigger).is_empty()
-                    || self
-                        .quick_menu_for_gesture(trigger, platform, l)
-                        .is_some_and(|other| other != menu_id)
+        } else {
+            if let Some(menu_id) = quick_menu {
+                if !self.effective_quick_menus(l).iter().any(|m| m.id == menu_id) {
+                    return Err(l.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
+                }
+            } else if !crate::shortcuts::definitions(platform).iter().any(|(d, _)| d.id == target_id) {
+                return Err(l.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
             }
+            chord.validate_for_localized(self.held_shortcut(target_id, platform), l)?;
+        }
+        if !chord.available(platform) {
+            return Err(l.text(MessageId::SETTINGS_THIS_SHORTCUT_IS_RESERVED_BY_THE_BROWSER).to_string());
+        }
+        let mut keys = match quick_menu {
+            Some(menu_id) => self.quick_menu_keys(menu_id, platform, l),
+            None => self.keys(target_id),
+        };
+        if !modifier && keys.contains(&chord) {
+            return Err(l.text(MessageId::SETTINGS_THIS_SHORTCUT_IS_ALREADY_ASSIGNED_TO_THIS_ACTION).to_string());
+        }
+        if !modifier && keys.len() >= crate::shortcuts::MAX_SHORTCUTS {
+            return Err(l.text(MessageId::SETTINGS_REMOVE_A_SHORTCUT_BEFORE_ADDING_ANOTHER).to_string());
+        }
+        let conflicts = self.conflicts_localized(target_id, &chord, platform, l);
+        if let Some(conflict) = conflicts.first().filter(|_| !replace) {
+            let mut args = crate::localization::FluentArgs::new();
+            args.set("action", conflict.label.resolve(l));
+            return Err(l.format(MessageId::SETTINGS_ALREADY_ASSIGNED, &args));
+        }
+        let mut next = self.clone();
+        for conflict in conflicts {
+            if conflict.id.starts_with(crate::shortcuts::MODIFIER_PREFIX) {
+                let mut table = next.hold_keys(platform);
+                table.retain(|h| h.key != chord);
+                crate::shortcut_page::store_modifiers(&mut next, platform, table);
+            } else if parse_quick_menu_action_id(&conflict.id).is_some() {
+                next.steal_quick_menu_opener(&QuickMenuOpener::Key { chord: chord.clone() }, platform, l);
+            } else {
+                let kept = next.keys(&conflict.id).into_iter().filter(|c| *c != chord).collect();
+                next.shortcuts.insert(conflict.id, kept);
+            }
+        }
+        if let Some(menu_id) = quick_menu {
+            next.edit_quick_menu_openers(menu_id, platform, l, |openers| {
+                let opener = QuickMenuOpener::Key { chord };
+                if openers.contains(&opener) {
+                    return false;
+                }
+                openers.push(opener);
+                true
+            })?;
+        } else if modifier {
+            let mut table = next.hold_keys(platform);
+            if !table.iter().any(|h| h.key == chord) {
+                table.push(crate::shortcuts::HoldKey { key: chord, actions: Default::default() });
+            }
+            crate::shortcut_page::store_modifiers(&mut next, platform, table);
+        } else {
+            keys.push(chord);
+            next.shortcuts.insert(target_id.to_owned(), keys);
+        }
+        *self = next;
+        Ok(true)
+    }
+
+    pub(crate) fn add_quick_menu_opener(
+        &mut self,
+        menu: u32,
+        opener: QuickMenuOpener,
+        replace: bool,
+        platform: Platform,
+        l: &Localizer,
+    ) -> Result<bool, String> {
+        if let QuickMenuOpener::Key { chord } = opener {
+            if self.quick_menu_keys(menu, platform, l).contains(&chord) {
+                return Ok(false);
+            }
+            return self.transfer_key_binding(&quick_menu_action_id(menu), chord, replace, platform, l);
+        }
+        if !opener.is_valid() {
+            return Err(l.text(MessageId::SETTINGS_UNKNOWN_GESTURE_OR_PEN_BUTTON).to_string());
+        }
+        let Some(existing) = self.effective_quick_menus(l).iter().find(|m| m.id == menu).cloned() else {
+            return Err(l.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
+        };
+        if self.quick_menu_openers(&existing, platform).contains(&opener) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        let mut stole = false;
+        if next.opener_claimed_by_other(menu, &opener, platform, l) {
+            if !replace {
+                return Err("Opener is already assigned".into());
+            }
+            if let QuickMenuOpener::Gesture { trigger } = &opener {
+                stole |= !next.steal_quick_menu_opener(&opener, platform, l).is_empty();
+                if !next.gesture_binding(trigger).is_empty() {
+                    next.gestures.insert(trigger.clone(), String::new());
+                    stole = true;
+                }
+                if !next.pen_actions(trigger).is_empty() {
+                    next.pen_buttons.insert(trigger.clone(), Default::default());
+                    stole = true;
+                }
+            }
+        }
+        if matches!(opener, QuickMenuOpener::RightClick) {
+            stole |= !next.steal_quick_menu_opener(&opener, platform, l).is_empty();
+            if !next.plain_right_click_pans(platform) {
+                let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+                for (id, keys) in &mut next.shortcuts {
+                    if id != "canvas.pan" {
+                        let before = keys.len();
+                        keys.retain(|k| *k != right_key);
+                        stole |= keys.len() != before;
+                    }
+                }
+                if !next.plain_right_click_pans(platform) {
+                    let mut table = next.hold_keys(platform);
+                    let pan_actions: std::collections::BTreeMap<ToolCategory, String> = crate::shortcut_page::CONTEXTS
+                        .iter()
+                        .map(|category| (*category, "command.Hand".to_string()))
+                        .collect();
+                    if let Some(hold) = table.iter_mut().find(|h| h.key == right_key) {
+                        hold.actions = pan_actions;
+                    } else {
+                        table.push(crate::shortcuts::HoldKey { key: right_key, actions: pan_actions });
+                    }
+                    crate::shortcut_page::store_modifiers(&mut next, platform, table);
+                    stole = true;
+                }
+            }
+        }
+        let added = next.edit_quick_menu_openers(menu, platform, l, |list| {
+            if list.contains(&opener) {
+                return false;
+            }
+            list.push(opener);
+            true
+        })?;
+        *self = next;
+        Ok(stole || added)
+    }
+
+    pub(crate) fn quick_menus_page_view(
+        &self,
+        layout: &DockLayout,
+        editing: Option<u32>,
+        opener_capture: Option<bool>,
+        drawing_open: bool,
+        platform: Platform,
+        l: &Localizer,
+    ) -> QuickMenusPageView {
+        let adding_opener = opener_capture.is_some();
+        let has_pending_opener = opener_capture == Some(true);
+        let menus = self.effective_quick_menus(l);
+        let list_rows = menus
+            .iter()
+            .map(|menu| QuickMenuListRow {
+                id: menu.id,
+                title: menu.row_title(l),
+                openers: self.format_quick_menu_openers(menu, platform, l),
+            })
+            .collect();
+        let detail = editing.and_then(|id| menus.iter().find(|m| m.id == id)).map(|menu| {
+            let openers = self
+                .quick_menu_openers(menu, platform)
+                .into_iter()
+                .map(|opener| QuickMenuOpenerRow {
+                    label: opener.localized_label(platform, l),
+                    opener,
+                })
+                .collect::<Vec<_>>();
+            let nothing = l.text(MessageId::SHORTCUT_NOTHING).to_string();
+            let mut choices = Vec::new();
+            if adding_opener {
+                let mut candidates = vec![QuickMenuOpener::RightClick];
+                let mut ordered: Vec<_> = crate::shortcut_page::triggers(platform).collect();
+                ordered.sort_by_key(|t| !t.held);
+                for trigger in ordered {
+                    candidates.push(QuickMenuOpener::Gesture { trigger: trigger.id.into() });
+                }
+                for opener in candidates {
+                    let owner = self.opener_owner_label(menu.id, &opener, platform, l);
+                    if matches!(owner, Some((_, false))) {
+                        continue;
+                    }
+                    let label = opener.localized_label(platform, l);
+                    let detail = owner.map_or_else(|| nothing.clone(), |(owner_label, _)| owner_label);
+                    choices.push(QuickMenuOpenerChoice { opener, label, detail });
+                }
+            }
+            let can_remove = menu.tabs.len() > 1;
+            let tabs = menu
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let is_toolbar = matches!(tab.content, QuickMenuTabContent::Toolbar { .. });
+                    let panel = tab.panel();
+                    QuickMenuTabRow {
+                        key: tab.key(),
+                        panel,
+                        title: tab.title(l),
+                        icon: layout.panel_label_icon(panel, l).1,
+                        is_toolbar,
+                        can_edit_tools: is_toolbar && drawing_open,
+                        can_remove,
+                    }
+                })
+                .collect();
+            QuickMenuDetailView {
+                id: menu.id,
+                title: menu.first_tab_name(l),
+                openers,
+                adding_opener,
+                has_pending_opener,
+                opener_choices: choices,
+                tabs,
+                can_add_tab: menu.tabs.len() < MAX_QUICK_MENU_TABS,
+            }
+        });
+        QuickMenusPageView {
+            menus: list_rows,
+            can_create: menus.len() < MAX_QUICK_MENUS,
+            show_restore_starter: !self.has_starter_quick_menu(),
+            detail,
+            copy: QuickMenuPageCopy {
+                new_menu: l.text(MessageId::QUICK_MENU_NEW_MENU).to_string(),
+                restore_starter: l.text(MessageId::QUICK_MENU_RESTORE_STARTER).to_string(),
+                opens_with: l.text(MessageId::QUICK_MENU_OPENS_WITH).to_string(),
+                add_opener: l.text(MessageId::QUICK_MENU_ADD_OPENER).to_string(),
+                tabs: l.text(MessageId::QUICK_MENU_TABS).to_string(),
+                edit_tools: l.text(MessageId::QUICK_MENU_EDIT_TOOLS).to_string(),
+                add_tab: l.text(MessageId::QUICK_MENU_ADD_TAB_BUTTON).to_string(),
+                delete_menu: l.text(MessageId::QUICK_MENU_DELETE_MENU).to_string(),
+                remove_opener: l.text(MessageId::QUICK_MENU_REMOVE_OPENER).to_string(),
+                remove_tab: l.text(MessageId::QUICK_MENU_REMOVE_TAB).to_string(),
+            },
         }
     }
 
@@ -679,24 +1051,6 @@ impl Settings {
         }) || self.hold_keys(platform).iter().any(|h| h.key == *chord && !h.actions.is_empty())
             || (self.hold_keys.is_some() && self.default_hold_keys(platform).iter().any(|h| h.key == *chord))
             || self.shortcuts.values().any(|keys| keys.contains(chord))
-    }
-
-    fn right_click_default_available(&self, platform: Platform) -> bool {
-        if self.keymap.as_ref().is_some_and(|k| k.id == "clip-studio") {
-            return false;
-        }
-        let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
-        if self.shortcuts.values().any(|keys| keys.contains(&right_key)) {
-            return false;
-        }
-        if let Some(holds) = &self.hold_keys {
-            let default_right = self.default_hold_keys(platform).into_iter().find(|h| h.key == right_key);
-            let current_right = holds.iter().find(|h| h.key == right_key).cloned();
-            if current_right != default_right {
-                return false;
-            }
-        }
-        true
     }
 
     fn gesture_default_available(&self, trigger: &str) -> bool {
@@ -746,7 +1100,15 @@ impl Settings {
         })
     }
 
-    pub fn quick_menu_openers(&self, menu: &QuickMenu, platform: Platform) -> Vec<QuickMenuOpener> {
+    pub fn quick_menu_default_keys(&self, menu_id: u32, _platform: Platform) -> Vec<KeyChord> {
+        if menu_id == STARTER_QUICK_MENU_ID {
+            vec![KeyChord::new("y", Modifiers::default())]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn quick_menu_own_openers(&self, menu: &QuickMenu, platform: Platform) -> Vec<QuickMenuOpener> {
         if let Some(openers) = &menu.openers {
             return openers.clone();
         }
@@ -759,9 +1121,7 @@ impl Settings {
         if !self.key_claimed_by_non_menu(&y_chord, platform) && !self.explicit_opener_claimed_elsewhere(menu.id, &y) {
             defaults.push(y);
         }
-        if self.right_click_default_available(platform)
-            && !self.explicit_opener_claimed_elsewhere(menu.id, &QuickMenuOpener::RightClick)
-        {
+        if !self.explicit_opener_claimed_elsewhere(menu.id, &QuickMenuOpener::RightClick) {
             defaults.push(QuickMenuOpener::RightClick);
         }
         let upper = QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
@@ -771,6 +1131,14 @@ impl Settings {
             defaults.push(upper);
         }
         defaults
+    }
+
+    pub fn quick_menu_openers(&self, menu: &QuickMenu, platform: Platform) -> Vec<QuickMenuOpener> {
+        let mut openers = self.quick_menu_own_openers(menu, platform);
+        if !self.plain_right_click_pans(platform) {
+            openers.retain(|o| !matches!(o, QuickMenuOpener::RightClick));
+        }
+        openers
     }
 
     fn quick_menu_for_opener(&self, opener: &QuickMenuOpener, platform: Platform, l: &Localizer) -> Option<u32> {
@@ -810,16 +1178,19 @@ impl Settings {
         let owner_ids: Vec<u32> = self
             .effective_quick_menus(l)
             .iter()
-            .filter(|m| self.quick_menu_openers(m, platform).contains(opener))
+            .filter(|m| self.quick_menu_own_openers(m, platform).contains(opener))
             .map(|m| m.id)
             .collect();
         let mut stolen = Vec::with_capacity(owner_ids.len());
         for id in owner_ids {
-            if self.edit_quick_menu_openers(id, platform, l, |list| {
-                let before = list.len();
-                list.retain(|o| o != opener);
-                list.len() != before
-            }).unwrap_or(false) {
+            let removed = self
+                .edit_quick_menu_openers(id, platform, l, |list| {
+                    let before = list.len();
+                    list.retain(|o| o != opener);
+                    list.len() != before
+                })
+                .unwrap_or(false);
+            if removed {
                 stolen.push(id);
             }
         }

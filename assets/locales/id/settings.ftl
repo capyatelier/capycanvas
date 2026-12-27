@@ -160,6 +160,7 @@ settings-page-touch = Sentuh
 settings-page-color = Warna
 
 settings-page-input = Pena & Mouse
+settings-page-quick-menus = Menu Cepat
 
 settings-page-shortcuts = Pintasan Papan Ketik
 

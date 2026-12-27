@@ -265,7 +265,7 @@ fn held_label(all: &[(ShortcutDefinition, ShortcutSection)], target: &str, l: &L
 }
 
 /// Held actions read as what they do ("Sample color"); others keep their name.
-fn target_label(all: &[(ShortcutDefinition, ShortcutSection)], target: &str, l: &Localizer) -> String {
+pub(crate) fn target_label(all: &[(ShortcutDefinition, ShortcutSection)], target: &str, l: &Localizer) -> String {
     match hold_id(target) {
         Some(_) => held_label(all, target, l),
         None if target.is_empty() => l.text(MessageId::SHORTCUT_NOTHING).to_string(),
@@ -273,10 +273,26 @@ fn target_label(all: &[(ShortcutDefinition, ShortcutSection)], target: &str, l: 
     }
 }
 
-fn actions_summary(all: &[(ShortcutDefinition, ShortcutSection)], actions: &std::collections::BTreeMap<ToolCategory, String>, l: &Localizer) -> (String, String) {
-    let mut targets: Vec<&String> = actions.values().collect();
+fn distinct_targets(actions: &std::collections::BTreeMap<ToolCategory, String>) -> Vec<&str> {
+    let mut targets: Vec<&str> = actions.values().map(String::as_str).collect();
     targets.sort();
     targets.dedup();
+    targets
+}
+
+pub(crate) fn actions_owner_label(
+    all: &[(ShortcutDefinition, ShortcutSection)],
+    actions: &std::collections::BTreeMap<ToolCategory, String>,
+    l: &Localizer,
+) -> Option<String> {
+    let targets = distinct_targets(actions);
+    (!targets.is_empty()).then(|| {
+        targets.into_iter().map(|t| target_label(all, t, l)).collect::<Vec<_>>().join(" · ")
+    })
+}
+
+fn actions_summary(all: &[(ShortcutDefinition, ShortcutSection)], actions: &std::collections::BTreeMap<ToolCategory, String>, l: &Localizer) -> (String, String) {
+    let targets = distinct_targets(actions);
     match targets.as_slice() {
         [] => (l.text(MessageId::SHORTCUT_NOTHING).to_string(), String::new()),
         [one] if actions.len() == CONTEXTS.len() => (target_label(all, one, l), String::new()),
@@ -284,10 +300,38 @@ fn actions_summary(all: &[(ShortcutDefinition, ShortcutSection)], actions: &std:
             let tools: Vec<_> = actions.keys().copied().collect();
             (target_label(all, one, l), shortcut_context_summary(l, tools_phrase(&tools, l)))
         }
-        many => (
+        _ => (
             l.text(MessageId::SHORTCUT_CONTEXT_DEPENDENT).to_string(),
-            many.iter().map(|t| target_label(all, t, l)).collect::<Vec<_>>().join(" · "),
+            actions_owner_label(all, actions, l).unwrap_or_default(),
         ),
+    }
+}
+
+fn trigger_quick_menu_label(
+    settings: &Settings,
+    trigger: &crate::GestureTrigger,
+    platform: Platform,
+    l: &Localizer,
+) -> Option<String> {
+    let id = settings.quick_menu_for_gesture(trigger.id, platform, l)?;
+    settings.effective_quick_menus(l).iter().find(|m| m.id == id).map(|m| m.first_tab_name(l))
+}
+
+pub(crate) fn trigger_owner_label(
+    settings: &Settings,
+    trigger: &crate::GestureTrigger,
+    platform: Platform,
+    l: &Localizer,
+) -> Option<String> {
+    if let Some(menu) = trigger_quick_menu_label(settings, trigger, platform, l) {
+        return Some(menu);
+    }
+    let all = definitions(platform);
+    if trigger.held {
+        actions_owner_label(all, &settings.pen_actions(trigger.id), l)
+    } else {
+        let bound = settings.gesture_binding(trigger.id);
+        (!bound.is_empty()).then(|| action_label(all, bound, l))
     }
 }
 
@@ -339,8 +383,7 @@ pub(crate) fn pen_editor_localized(settings: &Settings, platform: Platform, trig
     let all = definitions(platform);
     let pen_actions = settings.pen_actions(trigger);
     let (per_tool, mut actions) = per_tool_rows(all, &pen_actions, per_tool, l);
-    if pen_actions.is_empty()
-        && let Some(menu_id) = settings.quick_menu_for_gesture(trigger, platform, l)
+    if let Some(menu_id) = settings.quick_menu_for_gesture(trigger, platform, l)
         && let Some(menu) = settings.effective_quick_menus(l).iter().find(|m| m.id == menu_id)
     {
         let label = menu.first_tab_name(l);
@@ -587,7 +630,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
                 _ => None,
             })
             .collect();
-        let modified = menu.openers.is_some();
+        let modified = menu.openers.is_some() && keys != settings.quick_menu_default_keys(menu.id, platform);
         let shortcut = [
             keys.iter().map(|k| k.localized_label(platform, l)).collect::<Vec<_>>().join(" / "),
             gestures.join(" · "),
@@ -658,18 +701,10 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localize
     ordered
         .into_iter()
         .map(|trigger| {
-            let quick_menu = settings
-                .quick_menu_for_gesture(trigger.id, platform, l)
-                .and_then(|id| settings.effective_quick_menus(l).iter().find(|m| m.id == id).cloned());
-            let (action, detail) = if trigger.held {
-                let actions = settings.pen_actions(trigger.id);
-                if actions.is_empty() && let Some(menu) = &quick_menu {
-                    (menu.first_tab_name(l), String::new())
-                } else {
-                    actions_summary(all, &actions, l)
-                }
-            } else if let Some(menu) = &quick_menu {
-                (menu.first_tab_name(l), String::new())
+            let (action, detail) = if let Some(label) = trigger_quick_menu_label(settings, trigger, platform, l) {
+                (label, String::new())
+            } else if trigger.held {
+                actions_summary(all, &settings.pen_actions(trigger.id), l)
             } else {
                 (action_label(all, settings.gesture_binding(trigger.id), l), String::new())
             };

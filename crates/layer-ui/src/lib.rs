@@ -756,6 +756,7 @@ command_ids! {
     NewWindow,
     CloseWindow,
     KeyboardShortcuts,
+    QuickMenus,
     About,
     Website,
     SourceCode,
@@ -1137,6 +1138,7 @@ impl CommandId {
             | Self::WarpSplitVertical | Self::WarpSplitHorizontal | Self::WarpSplitCross | Self::WarpResetGrid => "warp",
             Self::WarpSelectPoints => "edit-points",
             Self::KeyboardShortcuts => "keyboard",
+            Self::QuickMenus => "toolbar",
             Self::About => "info",
             Self::Website => "website",
             Self::SourceCode => "source-code",
@@ -1486,6 +1488,7 @@ impl CommandId {
             Self::WarpResetGrid => MessageId::COMMAND_WARP_RESET_GRID,
 
             Self::KeyboardShortcuts => MessageId::COMMAND_KEYBOARD_SHORTCUTS,
+            Self::QuickMenus => MessageId::COMMAND_QUICK_MENUS,
             Self::About => MessageId::COMMAND_ABOUT,
             Self::Website => MessageId::COMMAND_WEBSITE,
             Self::SourceCode => MessageId::COMMAND_SOURCE_CODE,

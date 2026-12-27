@@ -83,11 +83,29 @@ fn quick_menu_starter_default_openers_and_yield_rules() {
     .unwrap();
     assert!(!per_tool_pen.quick_menu_openers(&starter, Platform::Gtk).contains(&upper));
 
-    let mut custom_right = Settings::default();
-    let mut holds = custom_right.default_hold_keys(Platform::Gtk);
+    let mut no_right_rows = Settings::default();
+    let mut holds = no_right_rows.default_hold_keys(Platform::Gtk);
     holds.retain(|h| h.key.key != crate::RIGHT_MOUSE_BUTTON);
-    custom_right.hold_keys = Some(holds);
-    assert!(!custom_right.quick_menu_openers(&starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
+    no_right_rows.hold_keys = Some(holds.clone());
+    assert!(no_right_rows.quick_menu_openers(&starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
+
+    let mut modified_only_right = Settings::default();
+    holds.push(HoldKey {
+        key: KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers { command: false, shift: false, alt: true }),
+        actions: std::collections::BTreeMap::from([(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id())]),
+    });
+    modified_only_right.hold_keys = Some(holds);
+    assert!(!modified_only_right.quick_menu_openers(&starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
+
+    let mut empty_plain_right = Settings::default();
+    let mut empty_holds = empty_plain_right.default_hold_keys(Platform::Gtk);
+    for h in &mut empty_holds {
+        if h.key == KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers::default()) {
+            h.actions.clear();
+        }
+    }
+    empty_plain_right.hold_keys = Some(empty_holds);
+    assert!(!empty_plain_right.quick_menu_openers(&starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
 }
 
 #[test]
@@ -984,6 +1002,227 @@ fn quick_menu_wins_consistently_on_key_tap_and_pen_button_clash() {
     touch(&mut s, 2, ContactPhase::Up, [400.0, 300.0], 45_000_000);
     assert!(s.state.customization.quick_menu.is_some(), "two-finger tap clash opens quick menu");
 }
+
+#[test]
+fn quick_menu_preferences_page_search_window_menu_and_edit_tools() {
+    let input_pos = SettingsPage::ALL.iter().position(|p| *p == SettingsPage::Input).unwrap();
+    let qm_pos = SettingsPage::ALL.iter().position(|p| *p == SettingsPage::QuickMenus).unwrap();
+    let shortcuts_pos = SettingsPage::ALL.iter().position(|p| *p == SettingsPage::Shortcuts).unwrap();
+    assert_eq!(qm_pos, input_pos + 1);
+    assert_eq!(shortcuts_pos, qm_pos + 1);
+
+    let mut s = session(Platform::Android);
+    s.set_viewport([1200.0, 800.0], [1200, 800]).unwrap();
+    assert!(s.workspace_menu().sections.iter().flatten().any(|i| i.action == Some(UiAction::Invoke { command: CommandId::QuickMenus })));
+    invoke(&mut s, CommandId::QuickMenus);
+    let view = s.preferences().unwrap();
+    assert_eq!(view.page, SettingsPage::QuickMenus);
+    assert_eq!(view.quick_menus.menus.len(), 1);
+    assert!(!view.quick_menus.show_restore_starter);
+    assert!(view.quick_menus.detail.is_none());
+    assert!(view.quick_menus.menus[0].title.contains("Palettes"));
+    assert!(view.quick_menus.menus[0].openers.contains("Y"));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::Search { query: "Palettes".into() } }).unwrap();
+    let searched = s.preferences().unwrap();
+    let qm_result = searched.search_results.iter()
+        .find(|r| r.description == "Quick Menus" && r.title.contains("Palettes"))
+        .expect("Preferences search finds quick menu by any tab name");
+    s.dispatch(UiAction::Preferences { action: qm_result.action.clone() }).unwrap();
+    let detail_view = s.preferences().unwrap();
+    assert_eq!(detail_view.page, SettingsPage::QuickMenus);
+    assert_eq!(detail_view.quick_menus.detail.as_ref().unwrap().id, STARTER_QUICK_MENU_ID);
+    assert_eq!(detail_view.navigation.title.as_deref(), Some("Quick Menu"));
+    assert_eq!(detail_view.navigation.back, Some(PreferenceAction::CloseQuickMenu));
+
+    let detail = detail_view.quick_menus.detail.as_ref().unwrap();
+    assert!(detail.tabs[0].is_toolbar && detail.tabs[0].can_edit_tools);
+    assert!(!detail.tabs[1].is_toolbar && !detail.tabs[1].can_edit_tools);
+    s.set_gallery_shown(true);
+    assert!(!s.preferences().unwrap().quick_menus.detail.unwrap().tabs[0].can_edit_tools);
+    assert!(s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::EditTools {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID },
+        },
+    }).is_err());
+    s.set_gallery_shown(false);
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::EditTools {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: QuickMenuTabKey::Toolbar { id: STARTER_TOOLS_TOOLBAR_ID },
+        },
+    }).unwrap();
+    assert!(s.preferences().is_none(), "Edit Tools closes Preferences");
+    assert_eq!(
+        s.state.customization.quick_menu.as_ref().and_then(|d| d.columns.first()).and_then(|c| c.first()),
+        Some(&Panel::QuickMenuToolbar(STARTER_TOOLS_TOOLBAR_ID)),
+        "Edit Tools opens the menu on the canvas at that tab"
+    );
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::OpenSettings { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    let reopened = s.preferences().unwrap();
+    assert_eq!(reopened.page, SettingsPage::QuickMenus);
+    assert_eq!(reopened.quick_menus.detail.as_ref().unwrap().id, STARTER_QUICK_MENU_ID);
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::CloseQuickMenu }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
+    let created = s.preferences().unwrap();
+    let new_detail = created.quick_menus.detail.as_ref().expect("New Quick Menu opens detail subpage");
+    let new_id = new_detail.id;
+    assert_ne!(new_id, STARTER_QUICK_MENU_ID);
+    assert!(new_detail.adding_opener && created.capture.is_some(), "New Quick Menu starts waiting for a key");
+    assert!(!new_detail.tabs[0].can_remove, "only tab has no remove button");
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+    let after_cancel = s.preferences().unwrap();
+    assert!(after_cancel.capture.is_none());
+    assert!(after_cancel.quick_menus.detail.as_ref().unwrap().openers.is_empty());
+
+    s.state.settings.gestures.insert("touch.tap.4".into(), String::new());
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: new_id } }).unwrap();
+    let choices = &s.preferences().unwrap().quick_menus.detail.unwrap().opener_choices;
+    assert!(choices.iter().any(|c| c.opener == QuickMenuOpener::RightClick));
+    assert!(choices.iter().any(|c| c.opener == QuickMenuOpener::Gesture { trigger: "touch.tap.4".into() } && c.detail == "Nothing"));
+    assert!(choices.iter().any(|c| c.opener == QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() } && c.detail == "Undo"));
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: new_id,
+            opener: QuickMenuOpener::Gesture { trigger: "touch.tap.4".into() },
+        },
+    }).unwrap();
+    assert!(s.preferences().unwrap().capture.is_none(), "free opener adds immediately");
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.4", Platform::Android, &s.state.localization), Some(new_id));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: new_id } }).unwrap();
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: new_id,
+            opener: QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() },
+        },
+    }).unwrap();
+    let conflict_view = s.preferences().unwrap();
+    assert!(conflict_view.quick_menus.detail.as_ref().unwrap().has_pending_opener);
+    assert_eq!(conflict_view.capture.as_ref().unwrap().conflict.as_deref(), Some("Undo"));
+    assert_eq!(conflict_view.capture_icon, Some(ShortcutCaptureIcon::Warning));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Android, &s.state.localization), Some(new_id));
+    assert!(s.state.settings.gesture_binding("touch.tap.2").is_empty());
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    assert!(s.preferences().unwrap().quick_menus.show_restore_starter);
+    let undo_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: undo_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(!s.preferences().unwrap().quick_menus.show_restore_starter);
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    assert!(s.preferences().unwrap().quick_menus.show_restore_starter);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RestoreStarter }).unwrap();
+    assert!(!s.preferences().unwrap().quick_menus.show_restore_starter);
+}
+
+#[test]
+fn quick_menu_shortcut_editor_effective_right_click_keymap_round_trip_and_atomic_transfer() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+    let qm_id = quick_menu_action_id(STARTER_QUICK_MENU_ID);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::EditShortcut { id: qm_id.clone() } }).unwrap();
+    let ed = s.preferences().unwrap().shortcut_editor.expect("shortcut editor opens for quick menu");
+    assert_eq!(ed.bindings, vec!["Y"]);
+    assert_eq!(ed.keys, vec![vec!["Y".to_string()]]);
+    assert_eq!(ed.defaults, vec!["Y"]);
+    assert!(ed.can_add);
+    assert!(!ed.modified);
+
+    let k1 = KeyChord::new("k", Modifiers { command: false, shift: true, alt: true });
+    let k2 = KeyChord::new("j", Modifiers { command: false, shift: true, alt: true });
+    let k3 = KeyChord::new("u", Modifiers { command: false, shift: true, alt: true });
+    for chord in [k1.clone(), k2.clone(), k3.clone()] {
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: qm_id.clone() } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: false } }).unwrap();
+    }
+    let full = s.preferences().unwrap().shortcut_editor.unwrap();
+    assert_eq!(full.bindings.len(), crate::shortcuts::MAX_SHORTCUTS);
+    assert!(!full.can_add, "shortcut editor counts the menu's own keys");
+    assert!(full.modified);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::RemoveShortcut { id: qm_id.clone(), index: 0 } }).unwrap();
+    assert_eq!(s.preferences().unwrap().shortcut_editor.unwrap().bindings.len(), crate::shortcuts::MAX_SHORTCUTS - 1);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetShortcut { id: qm_id.clone() } }).unwrap();
+    let reset = s.preferences().unwrap().shortcut_editor.unwrap();
+    assert_eq!(reset.bindings, vec!["Y"]);
+    assert!(!reset.modified);
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_gesture("pen.button.secondary", Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+
+    let brush_id = CommandId::Brush.shortcut_id();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: brush_id } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: KeyChord::new("y", Modifiers::default()) } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    assert!(s.state.settings.quick_menus.as_ref().unwrap()[0].openers.is_some());
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SelectKeymap { id: "clip-studio".into() } }).unwrap();
+    assert_eq!(
+        s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+        None,
+        "switching to Clip Studio Paint Style hides incompatible right-click even on explicit opener lists"
+    );
+    let starter = &s.state.settings.effective_quick_menus(&english)[0];
+    assert!(!s.state.settings.quick_menu_openers(starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
+    assert!(s.preferences().unwrap().shortcuts.iter().find(|r| r.id == qm_id).unwrap().gestures.iter().all(|g| !g.contains("Right")));
+    let rc_owner = s.state.settings.opener_owner_label(STARTER_QUICK_MENU_ID, &QuickMenuOpener::RightClick, Platform::Gtk, &english);
+    assert!(rc_owner.is_some_and(|(_, conflict)| conflict));
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener { menu: STARTER_QUICK_MENU_ID, opener: QuickMenuOpener::RightClick, replace: true },
+    }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+
+    let mut capy = Settings::default();
+    let mut holds = capy.hold_keys(Platform::Gtk);
+    holds.push(HoldKey {
+        key: KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers { command: false, shift: false, alt: true }),
+        actions: std::collections::BTreeMap::from([(ToolCategory::Drawing, "command.Eyedropper".into())]),
+    });
+    capy.hold_keys = Some(holds);
+    let exported = crate::keymaps::export(&capy);
+    let base = Settings::default();
+    let imported = crate::keymaps::import_typed(&base, &exported, Platform::Gtk, &english).unwrap();
+    assert!(
+        !imported.preview.body.contains("Right"),
+        "compatible plain right-drag on Pan and Alt+right do not steal right-click: {}",
+        imported.preview.body
+    );
+    let mut applied = base.clone();
+    imported.apply(&mut applied, Platform::Gtk, &english);
+    assert_eq!(applied.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+
+    let mut steal_rc = Settings::default();
+    let mut steal_holds = steal_rc.hold_keys(Platform::Gtk);
+    for h in &mut steal_holds {
+        if h.key == KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers::default()) {
+            h.actions = std::collections::BTreeMap::from([(ToolCategory::Drawing, "command.Eyedropper".into())]);
+        }
+    }
+    steal_rc.hold_keys = Some(steal_holds);
+    let exported_steal = crate::keymaps::export(&steal_rc);
+    let imported_steal = crate::keymaps::import_typed(&base, &exported_steal, Platform::Gtk, &english).unwrap();
+    assert!(
+        imported_steal.preview.body.contains("Right") && imported_steal.preview.body.contains("Quick Menu"),
+        "real right-click loss appears in import preview: {}",
+        imported_steal.preview.body
+    );
+    let mut applied_steal = base.clone();
+    imported_steal.apply(&mut applied_steal, Platform::Gtk, &english);
+    assert_eq!(applied_steal.quick_menu_for_right_click(Platform::Gtk, &english), None);
+
+    let mut atomic = Settings::default();
+    let undo_key = atomic.keys(&CommandId::Undo.shortcut_id())[0].clone();
+    assert!(atomic.transfer_key_binding(&quick_menu_action_id(999), undo_key.clone(), true, Platform::Gtk, &english).is_err());
+    assert!(
+        atomic.keys(&CommandId::Undo.shortcut_id()).contains(&undo_key),
+        "failed destination transfer must not remove the old binding"
+    );
+}
+
 #[test]
 fn quick_menu_saved_fields_decode_leniently() {
     let english = Localizer::shared(UiLanguage::English);
@@ -1487,5 +1726,529 @@ fn quick_menu_cancelled_drag_restores_tab_and_unchanged_close_does_not_overwrite
         s.state.settings.quick_menu_tabs.get(&STARTER_QUICK_MENU_ID).copied(),
         Some(color_key),
         "closing unchanged tab preserves another window's saved last tab"
+    );
+}
+
+#[test]
+fn quick_menu_preferences_icons_remove_label_close_path_and_subpage_reconcile() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddTab {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: QuickMenuNewTab::CopyToolbar { source: Panel::Toolbar },
+        },
+    }).unwrap();
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID },
+    }).unwrap();
+    let prefs = s.preferences().unwrap();
+    assert_eq!(prefs.quick_menus.copy.remove_opener, "Remove");
+    let detail = prefs.quick_menus.detail.as_ref().unwrap();
+    let copied = detail.tabs.last().unwrap();
+    let expected_icon = s.state.workspace.layout.panel_label_icon(copied.panel, &english).1;
+    assert_eq!(copied.icon, expected_icon, "Preferences Tabs row matches menu tab strip icon");
+    assert_ne!(copied.icon, copied.panel.icon(), "copied toolbar uses its own tool icon rather than generic toolbar icon");
+
+    s.state.preferences.query = "stale query".into();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::EditTools {
+            menu: STARTER_QUICK_MENU_ID,
+            tab: copied.key,
+        },
+    }).unwrap();
+    assert!(!s.state.settings_open);
+    assert!(s.state.preferences.query.is_empty(), "Edit Tools closes Preferences via CloseSettings and resets state");
+    assert_eq!(s.state.preferences.quick_menu_editor, None);
+    assert!(s.state.customization.quick_menu.is_some());
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu {
+            tab: QuickMenuNewTab::Panel { panel: Panel::Layers },
+        },
+    }).unwrap();
+    let second_id = s.state.settings.effective_quick_menus(&english)[1].id;
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::EditQuickMenu { menu: second_id },
+    }).unwrap();
+    assert!(s.preferences().unwrap().navigation.subpage);
+    let mut without_second = s.state.settings.clone();
+    without_second.quick_menus = Some(vec![starter_quick_menu(&english)]);
+    s.apply_settings(without_second).unwrap();
+    assert_eq!(s.state.preferences.quick_menu_editor, None, "reload removing edited menu clears editor");
+    assert!(!s.preferences().unwrap().navigation.subpage, "navigation.subpage clears after reload removes edited menu");
+}
+
+#[test]
+fn quick_menu_editing_key_in_clip_studio_keeps_hidden_right_click() {
+    let english = Localizer::shared(UiLanguage::English);
+    let y = KeyChord::new("y", Modifiers::default());
+    let u = KeyChord::new("F9", Modifiers::default());
+
+    for remove_y_first in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+        if remove_y_first {
+            s.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::RemoveOpener {
+                    menu: STARTER_QUICK_MENU_ID,
+                    opener: QuickMenuOpener::Key { chord: y.clone() },
+                },
+            }).unwrap();
+        }
+        s.dispatch(UiAction::Preferences {
+            action: PreferenceAction::SelectKeymap { id: "clip-studio".into() },
+        }).unwrap();
+        assert_eq!(s.state.preferences.error, None);
+        assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), None);
+        s.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::AddOpener {
+                menu: STARTER_QUICK_MENU_ID,
+                opener: QuickMenuOpener::Key { chord: u.clone() },
+                replace: false,
+            },
+        }).unwrap();
+        assert_eq!(
+            s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+            None,
+            "remove_y_first={remove_y_first}: right-click stays hidden while Clip Studio Paint Style is active"
+        );
+        s.dispatch(UiAction::Preferences {
+            action: PreferenceAction::SelectKeymap { id: "capy".into() },
+        }).unwrap();
+        assert_eq!(s.state.preferences.error, None);
+        assert_eq!(
+            s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+            Some(STARTER_QUICK_MENU_ID),
+            "remove_y_first={remove_y_first}: right-click returns after switching back to Capy style"
+        );
+        assert_eq!(
+            s.state.settings.quick_menu_for_key(&u, Platform::Gtk, &english),
+            Some(STARTER_QUICK_MENU_ID),
+            "remove_y_first={remove_y_first}: added key survives switching back"
+        );
+    }
+}
+
+#[test]
+fn quick_menu_reset_binding_and_reset_all_keep_single_owner() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let undo_id = CommandId::Undo.shortcut_id();
+    let undo_key = s.state.settings.keys(&undo_id)[0].clone();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::Key { chord: undo_key.clone() },
+            replace: true,
+        },
+    }).unwrap();
+    assert!(!s.state.settings.keys(&undo_id).contains(&undo_key));
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SearchShortcuts { query: "Undo".into() } }).unwrap();
+    assert!(s.preferences().unwrap().shortcut_editor.is_none());
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetShortcut { id: undo_id.clone() } }).unwrap();
+    assert!(
+        !s.state.settings.keys(&undo_id).contains(&undo_key),
+        "Reset must not give Undo a key still owned by a quick menu"
+    );
+    let expected_err = {
+        let mut args = crate::localization::FluentArgs::new();
+        args.set("action", "Quick Menu");
+        english.format(MessageId::SETTINGS_REMOVE_SHORTCUT_FIRST, &args)
+    };
+    let view = s.preferences().unwrap();
+    assert_eq!(view.shortcut_editor.as_ref().map(|e| e.id.as_str()), Some(undo_id.as_str()));
+    assert_eq!(view.error.as_deref(), Some(expected_err.as_str()));
+
+    let mut other_action = session(Platform::Gtk);
+    let redo_id = CommandId::Redo.shortcut_id();
+    other_action.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: redo_id.clone() } }).unwrap();
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: undo_key.clone() } }).unwrap();
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::CloseShortcutEditor }).unwrap();
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::SearchShortcuts { query: "Undo".into() } }).unwrap();
+    assert!(other_action.preferences().unwrap().shortcut_editor.is_none());
+    other_action.dispatch(UiAction::Preferences { action: PreferenceAction::ResetShortcut { id: undo_id.clone() } }).unwrap();
+    let other_view = other_action.preferences().unwrap();
+    assert_eq!(other_view.shortcut_editor.as_ref().map(|e| e.id.as_str()), Some(undo_id.as_str()));
+    assert!(
+        other_view.error.as_deref().is_some_and(|e| e.contains("Redo")),
+        "refused reset from list opens Undo editor showing conflicting action: {:?}",
+        other_view.error
+    );
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+    }).unwrap();
+    let custom_id = s.state.settings.effective_quick_menus(&english)[1].id;
+    let f9 = KeyChord::new("F9", Modifiers::default());
+    let y = KeyChord::new("y", Modifiers::default());
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Key { chord: f9.clone() },
+            replace: false,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Key { chord: y.clone() },
+            replace: true,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::RightClick,
+            replace: true,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() },
+            replace: true,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Gesture { trigger: "pen.button.tertiary".into() },
+            replace: true,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Gesture { trigger: "touch.tap.4".into() },
+            replace: true,
+        },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::Key { chord: undo_key.clone() },
+            replace: true,
+        },
+    }).unwrap();
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetAllShortcuts }).unwrap();
+    let menus = s.state.settings.effective_quick_menus(&english);
+    let starter = menus.iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap();
+    let custom = menus.iter().find(|m| m.id == custom_id).unwrap();
+    assert_eq!(starter.openers, None, "ResetAllShortcuts returns starter to default openers");
+    assert!(s.state.settings.keys(&undo_id).contains(&undo_key), "Undo regains Ctrl+Z");
+    assert_eq!(s.state.settings.quick_menu_for_key(&undo_key, Platform::Gtk, &english), None);
+    assert_eq!(s.state.settings.quick_menu_for_key(&y, Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_gesture("pen.button.secondary", Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    let custom_openers = s.state.settings.quick_menu_openers(custom, Platform::Gtk);
+    assert!(custom_openers.contains(&QuickMenuOpener::Key { chord: f9 }), "unclaimed custom key survives Reset All");
+    assert!(
+        custom_openers.contains(&QuickMenuOpener::Gesture { trigger: "pen.button.tertiary".into() }),
+        "unclaimed third pen button survives Reset All"
+    );
+    assert!(!custom_openers.contains(&QuickMenuOpener::Gesture { trigger: "touch.tap.4".into() }), "4-finger tap returns to Zen Mode default");
+    assert!(!custom_openers.contains(&QuickMenuOpener::Key { chord: undo_key }));
+    assert!(!custom_openers.contains(&QuickMenuOpener::Key { chord: y }));
+    assert!(!custom_openers.contains(&QuickMenuOpener::RightClick));
+    assert!(!custom_openers.contains(&QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() }));
+}
+
+#[test]
+fn quick_menu_per_tool_owner_summary_and_keymap_import_preview() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let mut pen_map = std::collections::BTreeMap::new();
+    pen_map.insert(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id());
+    pen_map.insert(ToolCategory::Selection, CommandId::Hand.shortcut_id());
+    s.state.settings.pen_buttons.insert("pen.button.primary".into(), pen_map.clone());
+
+    let mut holds = s.state.settings.hold_keys(Platform::Gtk);
+    let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+    let right_hold = holds.iter_mut().find(|h| h.key == right_key).unwrap();
+    right_hold.actions.insert(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id());
+    right_hold.actions.insert(ToolCategory::Selection, CommandId::Hand.shortcut_id());
+    crate::shortcut_page::store_modifiers(&mut s.state.settings, Platform::Gtk, holds);
+
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::Gesture { trigger: "pen.button.primary".into() },
+        },
+    }).unwrap();
+    let pen_notice = s.preferences().unwrap().capture.unwrap().notice;
+    assert!(
+        pen_notice.contains("Sample color") && pen_notice.contains("Pan"),
+        "pen button confirmation must name every per-tool action, got: {pen_notice}"
+    );
+
+    s.dispatch(UiAction::Preferences {
+        action: PreferenceAction::PickQuickMenuOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::RightClick,
+        },
+    }).unwrap();
+    let rc_notice = s.preferences().unwrap().capture.unwrap().notice;
+    assert!(
+        rc_notice.contains("Sample color") && rc_notice.contains("Pan"),
+        "right-click confirmation must name every per-tool action, got: {rc_notice}"
+    );
+
+    let base = Settings::default();
+    let mut file_settings = base.clone();
+    let mut upper_map = std::collections::BTreeMap::new();
+    upper_map.insert(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id());
+    file_settings.pen_buttons.insert("pen.button.secondary".into(), upper_map);
+    let exported = crate::keymaps::export(&file_settings);
+    let imported = crate::keymaps::import_typed(&base, &exported, Platform::Gtk, &english).unwrap();
+    assert!(
+        imported.preview.body.contains("Quick Menu") && imported.preview.body.contains("Sample color"),
+        "import preview must show Sample color instead of Nothing for pen button takeover, got: {}",
+        imported.preview.body
+    );
+    assert!(
+        !imported.preview.body.contains("Quick Menu → Nothing"),
+        "import preview must not report Nothing when pen button samples color: {}",
+        imported.preview.body
+    );
+}
+
+#[test]
+fn quick_menu_adding_right_click_when_unbound_restores_plain_pan_and_keeps_modified_drags() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+    let alt_right = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers { alt: true, ..Default::default() });
+    let mut holds = s.state.settings.hold_keys(Platform::Gtk);
+    if let Some(h) = holds.iter_mut().find(|h| h.key == right_key) {
+        h.actions.clear();
+    }
+    let alt_hold = crate::shortcuts::HoldKey {
+        key: alt_right.clone(),
+        actions: [(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id())].into_iter().collect(),
+    };
+    holds.push(alt_hold.clone());
+    crate::shortcut_page::store_modifiers(&mut s.state.settings, Platform::Gtk, holds);
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), None);
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::RightClick,
+            replace: false,
+        },
+    }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(STARTER_QUICK_MENU_ID));
+    let holds_after = s.state.settings.hold_keys(Platform::Gtk);
+    assert_eq!(
+        holds_after.iter().find(|h| h.key == alt_right).cloned(),
+        Some(alt_hold),
+        "modified right-drag stays untouched"
+    );
+
+    s.input(UiInput::Pointer {
+        id: 1,
+        phase: ContactPhase::Down,
+        kind: PointerKind::Mouse,
+        button: PointerButton::Secondary,
+        position: [640.0, 400.0],
+        time_ns: 1,
+    }).unwrap();
+    s.input(UiInput::Pointer {
+        id: 1,
+        phase: ContactPhase::Up,
+        kind: PointerKind::Mouse,
+        button: PointerButton::Secondary,
+        position: [640.0, 400.0],
+        time_ns: 2,
+    }).unwrap();
+    assert!(
+        s.state.customization.quick_menu.is_some(),
+        "plain right-click opens the quick menu after adding Right-click from unbound state"
+    );
+}
+
+#[test]
+fn quick_menu_right_click_hidden_never_removed_and_keeps_hold_keys_unpinned() {
+    let english = Localizer::shared(UiLanguage::English);
+    let right_key = KeyChord::new(crate::shortcuts::RIGHT_MOUSE_BUTTON, Modifiers::default());
+    let y = KeyChord::new("y", Modifiers::default());
+
+    let click_right = |s: &mut UiSession<Recorder>, t: u64| {
+        s.input(UiInput::Pointer {
+            id: 1,
+            phase: ContactPhase::Down,
+            kind: PointerKind::Mouse,
+            button: PointerButton::Secondary,
+            position: [640.0, 400.0],
+            time_ns: t,
+        }).unwrap();
+        s.input(UiInput::Pointer {
+            id: 1,
+            phase: ContactPhase::Up,
+            kind: PointerKind::Mouse,
+            button: PointerButton::Secondary,
+            position: [640.0, 400.0],
+            time_ns: t + 1,
+        }).unwrap();
+    };
+
+    for saved_list in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+        if saved_list {
+            s.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::RemoveOpener {
+                    menu: STARTER_QUICK_MENU_ID,
+                    opener: QuickMenuOpener::Key { chord: y.clone() },
+                },
+            }).unwrap();
+        }
+        crate::shortcut_page::set_modifier_localized(
+            &mut s.state.settings,
+            Platform::Gtk,
+            &right_key,
+            None,
+            &CommandId::Eyedropper.shortcut_id(),
+            &english,
+        ).unwrap();
+        assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), None);
+        click_right(&mut s, 10);
+        assert!(s.state.customization.quick_menu.is_none());
+
+        crate::shortcut_page::set_modifier_localized(
+            &mut s.state.settings,
+            Platform::Gtk,
+            &right_key,
+            None,
+            &CommandId::Hand.shortcut_id(),
+            &english,
+        ).unwrap();
+        assert_eq!(
+            s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+            Some(STARTER_QUICK_MENU_ID),
+            "saved_list={saved_list}: right-click returns after modifier editor restores Pan"
+        );
+        click_right(&mut s, 20);
+        assert!(s.state.customization.quick_menu.is_some());
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+        let mut import_src = Settings::default();
+        crate::shortcut_page::set_modifier_localized(
+            &mut import_src,
+            Platform::Gtk,
+            &right_key,
+            None,
+            &CommandId::Eyedropper.shortcut_id(),
+            &english,
+        ).unwrap();
+        let exported = crate::keymaps::export(&import_src);
+        let imported = crate::keymaps::import_typed(&s.state.settings, &exported, Platform::Gtk, &english).unwrap();
+        assert!(
+            imported.preview.body.contains("Right") && imported.preview.body.contains("Quick Menu"),
+            "import preview still shows right-click change: {}",
+            imported.preview.body
+        );
+        imported.apply(&mut s.state.settings, Platform::Gtk, &english);
+        assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), None);
+        crate::shortcut_page::set_modifier_localized(
+            &mut s.state.settings,
+            Platform::Gtk,
+            &right_key,
+            None,
+            &CommandId::Hand.shortcut_id(),
+            &english,
+        ).unwrap();
+        assert_eq!(
+            s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+            Some(STARTER_QUICK_MENU_ID),
+            "saved_list={saved_list}: right-click returns after keymap import followed by Pan"
+        );
+        click_right(&mut s, 30);
+        assert!(s.state.customization.quick_menu.is_some());
+    }
+
+    let mut no_default_right = session(Platform::Gtk);
+    no_default_right.state.settings.shortcuts.insert(
+        "canvas.pan".into(),
+        vec![KeyChord::new(" ", Modifiers::default())],
+    );
+    assert_eq!(no_default_right.state.settings.hold_keys, None);
+    assert!(!no_default_right.state.settings.hold_keys(Platform::Gtk).iter().any(|h| h.key.key == crate::RIGHT_MOUSE_BUTTON));
+    no_default_right.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+    }).unwrap();
+    let custom_id = no_default_right.state.settings.effective_quick_menus(&english)[1].id;
+    no_default_right.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id,
+            opener: QuickMenuOpener::RightClick,
+            replace: true,
+        },
+    }).unwrap();
+    assert_eq!(
+        no_default_right.state.settings.hold_keys,
+        None,
+        "adding RightClick without right-button rows leaves hold_keys unpinned"
+    );
+    assert_eq!(no_default_right.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(custom_id));
+
+    let mut custom_no_right = session(Platform::Gtk);
+    let mut trimmed = custom_no_right.state.settings.default_hold_keys(Platform::Gtk);
+    trimmed.retain(|h| h.key.key != crate::RIGHT_MOUSE_BUTTON);
+    custom_no_right.state.settings.hold_keys = Some(trimmed.clone());
+    custom_no_right.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+    }).unwrap();
+    let custom_id2 = custom_no_right.state.settings.effective_quick_menus(&english)[1].id;
+    custom_no_right.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: custom_id2,
+            opener: QuickMenuOpener::RightClick,
+            replace: true,
+        },
+    }).unwrap();
+    assert_eq!(
+        custom_no_right.state.settings.hold_keys.as_deref(),
+        Some(trimmed.as_slice()),
+        "adding RightClick with explicit hold_keys lacking right rows leaves hold_keys unchanged"
+    );
+
+    let mut hidden_takeover = session(Platform::Gtk);
+    crate::shortcut_page::set_modifier_localized(
+        &mut hidden_takeover.state.settings,
+        Platform::Gtk,
+        &right_key,
+        None,
+        "",
+        &english,
+    ).unwrap();
+    assert_eq!(hidden_takeover.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), None);
+    hidden_takeover.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
+    }).unwrap();
+    let other_id = hidden_takeover.state.settings.effective_quick_menus(&english)[1].id;
+    hidden_takeover.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: other_id,
+            opener: QuickMenuOpener::RightClick,
+            replace: false,
+        },
+    }).unwrap();
+    assert_eq!(
+        hidden_takeover.state.settings.quick_menu_for_right_click(Platform::Gtk, &english),
+        Some(other_id),
+        "taking RightClick while starter's RightClick is hidden gives sole ownership to the new menu"
     );
 }

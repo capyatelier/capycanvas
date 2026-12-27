@@ -966,13 +966,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn quick_menu_drawing_open(&self) -> bool {
+        !self.gallery_shown && !self.rendering_suspended
+    }
     pub fn preferences(&self) -> Option<PreferencesView> {
         self.state.settings_open.then(|| {
             self.state.preferences.view(
                 &self.state.settings,
+                &self.state.workspace.layout,
                 self.state.platform,
                 self.platform_prediction_available(),
                 self.system_accent,
+                self.quick_menu_drawing_open(),
                 &self.state.localization,
             )
         })
@@ -1054,7 +1059,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     command(CommandId::NewToolbar),
                     command(CommandId::ManageToolbars),
                 ],
-                vec![command(CommandId::BrushLibrary)],
+                vec![command(CommandId::QuickMenus), command(CommandId::BrushLibrary)],
                 [CommandId::Drawings, CommandId::NextDrawing, CommandId::PreviousDrawing].into_iter().filter(|id| id.available_on(self.state.platform)).map(command).collect(),
             ],
         };
@@ -8099,7 +8104,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let change = self.brush_settings_action(crate::BrushSettingsAction::ResetAll)?;
                 Ok((change.regions, change.canvas_wake))
             }
-            CommandId::Settings | CommandId::KeyboardShortcuts | CommandId::About => {
+            CommandId::Settings | CommandId::KeyboardShortcuts | CommandId::QuickMenus | CommandId::About => {
                 let canceled = if self.state.customization.header_editing {
                     self.mutate_session(|m| m.customization.cancel_header(&mut m.workspace.layout))?
                 } else {
@@ -8108,6 +8113,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.customization = CustomizationState::default();
                 self.open_settings(match command {
                     CommandId::KeyboardShortcuts => Some(SettingsPage::Shortcuts),
+                    CommandId::QuickMenus => Some(SettingsPage::QuickMenus),
                     CommandId::About => Some(SettingsPage::About),
                     _ => None,
                 });
@@ -11915,8 +11921,10 @@ mod tests {
                 .tooltip
                 .contains("Restore Starting Layout")
         );
-        assert_eq!(menu.sections[2].len(), 3);
-        assert_eq!(menu.sections[2][2].action, Some(UiAction::Invoke { command: CommandId::BrushLibrary }));
+        assert_eq!(menu.sections[2].len(), 4);
+        assert_eq!(menu.sections[2][2].label, "Quick Menus…");
+        assert_eq!(menu.sections[2][2].action, Some(UiAction::Invoke { command: CommandId::QuickMenus }));
+        assert_eq!(menu.sections[2][3].action, Some(UiAction::Invoke { command: CommandId::BrushLibrary }));
         let toolbars = &menu.sections[2][1];
         assert_eq!(toolbars.label, "Quick Access Toolbars");
         assert!(
@@ -22108,7 +22116,9 @@ mod tests {
     fn preferences_metadata_search_dependencies_and_deep_links() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::Settings);
-        assert_eq!(s.preferences().unwrap().pages.len(), 6);
+        let pages = s.preferences().unwrap().pages;
+        assert_eq!(pages.len(), 7);
+        assert!(pages.iter().any(|p| p.id == SettingsPage::QuickMenus));
         let rows = |s: &UiSession<Recorder>| {
             s.preferences()
                 .unwrap()

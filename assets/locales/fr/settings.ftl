@@ -81,6 +81,7 @@ settings-page-appearance = Apparence
 settings-page-touch = Tactile
 settings-page-color = Couleur
 settings-page-input = Stylet et souris
+settings-page-quick-menus = Menus rapides
 settings-page-shortcuts = Raccourcis clavier
 settings-page-about = À propos
 settings-opening-photos = Ouverture des photos

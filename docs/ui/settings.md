@@ -13,7 +13,7 @@ so changing one does not silently modify another.
 platform-specific availability. The frontend renders these definitions rather
 than maintaining its own copy of allowed values or defaults.
 
-The pages cover appearance, canvas navigation and cursors, layers, pen input,
+The pages cover appearance, color and layers, touch, pen and mouse, quick menus,
 keyboard shortcuts and application information. A preference row can describe a choice,
 number, toggle or text field, together with its current value, enabled state and
 reset action. Theme colors use the shared
@@ -311,11 +311,13 @@ classes. Bluetooth support alone does not make a device compatible.
 ## Touch gestures and pen buttons
 
 The Touch page maps finger taps and Pen & Mouse maps pen side buttons to the same
-shortcut definitions. By default a two-finger tap undoes, a three-finger tap redoes, and the pen's lower
-side button samples color while held. Four-finger taps and the upper side button, plus
-a third on Linux, do nothing until chosen. An unbound side button stays with the tablet driver and the host's
+shortcut definitions, and the Quick Menus page manages each quick menu's tabs and
+openers (keys, right-click, pen side buttons and finger taps). By default a two-finger tap undoes, a three-finger tap redoes, and the pen's lower
+side button samples color while held, while the starter quick menu opens with Y, right-click
+(except in Clip Studio Paint Style) and the pen's upper side button. Four-finger taps and the third
+side button on Linux do nothing until chosen. An unbound side button stays with the tablet driver and the host's
 previous behavior. Tap overrides are stored under `gestures`, keyed by trigger ID.
-An empty value turns off a default.
+An empty value turns off a default. Quick menus are stored in `quick_menus` and each menu's last tab in `quick_menu_tabs`.
 
 Each pen button opens its own page with an action per tool category, stored
 under `pen_buttons`. Tools, brushes and modes last while the button is held;

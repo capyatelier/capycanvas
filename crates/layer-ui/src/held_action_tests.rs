@@ -394,7 +394,7 @@ fn scoped_bindings_conflict_whenever_their_tools_overlap() {
     assert_eq!(matched(&settings, &bracket, Some(ToolCategory::Drawing)).as_deref(), Some("tool_setting.size.decrease"));
     assert_eq!(matched(&settings, &bracket, None), Some(CommandId::Undo.shortcut_id()));
     assert_eq!(
-        settings.conflict(&CommandId::Undo.shortcut_id(), &bracket, platform).map(|d| d.id).as_deref(),
+        settings.conflicts(&CommandId::Undo.shortcut_id(), &bracket, platform).into_iter().next().map(|d| d.id).as_deref(),
         Some("tool_setting.size.decrease"),
         "a key that does two things with the same tool is a conflict"
     );
@@ -407,7 +407,7 @@ fn scoped_bindings_conflict_whenever_their_tools_overlap() {
     assert_eq!(alt_key.actions.get(&ToolCategory::Drawing).map(String::as_str), Some("command.Eyedropper"));
     assert!(!alt_key.actions.contains_key(&ToolCategory::Selection));
     assert_eq!(
-        settings.conflict(&CommandId::Undo.shortcut_id(), &alt, platform).map(|d| d.id),
+        settings.conflicts(&CommandId::Undo.shortcut_id(), &alt, platform).into_iter().next().map(|d| d.id),
         Some("modifier:Alt".to_string()),
         "a modifier key conflicts with shortcuts on the same key"
     );

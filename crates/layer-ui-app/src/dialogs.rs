@@ -48,6 +48,7 @@ pub enum DialogItem {
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
+    QuickMenuList, QuickMenuNew, QuickMenuRestoreStarter, QuickMenuOpener(u8), QuickMenuAddOpener, QuickMenuOpenerChoices, QuickMenuTabs, QuickMenuAddTab, QuickMenuDelete,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -64,6 +65,7 @@ pub enum DialogItem {
 
 mod color_form;
 mod credits;
+mod quick_menus;
 mod shortcuts;
 mod workspace;
 
@@ -171,6 +173,14 @@ pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, D
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
 }
 
+pub(super) fn add_button(label: &str) -> FormControl<'_, DialogItem> {
+    FormControl::Button { label, icon: Some("list-add-symbolic"), destructive: false, tip: "" }
+}
+
+pub(super) fn remove_row<'a>(id: DialogItem, label: &'a str, remove_label: &'a str) -> FormBlock<'a, DialogItem> {
+    row(id, label, FormControl::Icon { icon: "user-trash-symbolic", label: remove_label })
+}
+
 impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).next() }
 
@@ -252,6 +262,7 @@ impl<'a> OpenDialog<'a> {
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key(("preferences", (!view.showing_results).then_some(view.page), self.subpage(single_pane), view.showing_results,
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some(),
+                view.quick_menus.detail.as_ref().map(|d| d.id),
                 view.credits.is_some(), view.credits.as_ref().and_then(|c| c.detail.as_ref()).map(|d| (d.section, d.index)))),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.id, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
@@ -363,6 +374,12 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
+        if let Self::Preferences(view) = self
+            && quick_menus::shown(view)
+            && view.quick_menus.detail.as_ref().is_some_and(|d| d.adding_opener)
+        {
+            return Some(preference(PreferenceAction::CancelShortcut));
+        }
         if let Self::Preferences(view) = self && view.searching
             && let Some((item @ (DialogItem::Search | DialogItem::Results), text)) = &focused {
             let text = if *item == DialogItem::Search { text } else { &view.query };
@@ -518,9 +535,10 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>, library: Library<'_>) -> Option<Activation> {
+    pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>, snapshot: &UiSnapshot) -> Option<Activation> {
         use DialogItem as D;
         use FormTarget as T;
+        let library: Library<'_> = (&snapshot.saved_profiles, &snapshot.settings.localization);
         match (self, part.item, part.target) {
             (Self::Workspace(view), D::Header(header), _) => workspace::header(view, header).map(Activation::Action),
             (Self::Workspace(view), _, _) => workspace::activate(view, part, single_pane, fields),
@@ -579,6 +597,7 @@ impl<'a> OpenDialog<'a> {
             }
             (Self::Preferences(view), item, target) if let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), item, target) if let Some(activation) = credits::activate(view, item, target) => Some(activation),
+            (Self::Preferences(view), item, target) if let Some(activation) = quick_menus::activate(view, item, target, snapshot) => Some(activation),
             (Self::Preferences(view), D::Search, T::Activate) => Some(Activation::Action(preference(PreferenceAction::ToggleSearch { open: !view.searching }))),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
@@ -800,11 +819,19 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn reorderable(&self, item: DialogItem) -> Option<usize> {
-        match self { Self::Workspace(view) => workspace::reorderable(view, item).then_some(view.rows.len()), _ => None }
+        match self {
+            Self::Workspace(view) => workspace::reorderable(view, item).then_some(view.rows.len()),
+            Self::Preferences(view) => quick_menus::reorderable(view, item),
+            _ => None,
+        }
     }
 
     pub(crate) fn reorder(&self, from: usize, to: usize) -> Option<UiAction> {
-        match self { Self::Workspace(view) => workspace::reorder(view, from, to), _ => None }
+        match self {
+            Self::Workspace(view) => workspace::reorder(view, from, to),
+            Self::Preferences(view) => quick_menus::reorder(view, from, to),
+            _ => None,
+        }
     }
 
     pub(crate) fn number(&self, item: DialogItem, value: f64) -> Option<UiAction> {
@@ -1223,6 +1250,7 @@ fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<D
         FormControl::Field { field: fields.field(DialogItem::ProfileSearch), placeholder, unit: "", steps: false }));
     let rows = (!view.rows.is_empty()).then(|| FormBlock::Ordered { id: DialogItem::ProfileRows, rows: view.rows.iter().map(|row| FormOrdered {
         entry: FormEntry { detail: &row.description, enabled: !view.busy, ..entry(&row.name) },
+        action: None,
         toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: Some(row.visible), enabled: !view.busy, ink: ToggleInk::Plain }),
         grip: false,
         editor: None,
@@ -1859,6 +1887,7 @@ fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     if let Some(form) = shortcuts::form(view, fields) { return form; }
     if let Some(form) = credits::form(view, fields) { return form; }
+    if let Some(form) = quick_menus::form(view, fields) { return form; }
     if view.showing_results {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Lead(&view.no_results)] }; }
         return Form { blocks: vec![FormBlock::Destinations { id: DialogItem::Results, entries: view.search_results.iter()

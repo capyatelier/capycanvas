@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3 뒤틀기 격자
 command-warp-grid-four = 4 × 4 뒤틀기 격자
 command-warp-grid-five = 5 × 5 뒤틀기 격자
 command-keyboard-shortcuts = 키보드 단축키
+command-quick-menus = 빠른 메뉴…
 command-about = { common-app-name } 정보
 command-website = 웹사이트
 command-source-code = 소스 코드

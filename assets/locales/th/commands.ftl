@@ -181,6 +181,7 @@ command-warp-grid-three = ตารางบิดรูป 3 × 3
 command-warp-grid-four = ตารางบิดรูป 4 × 4
 command-warp-grid-five = ตารางบิดรูป 5 × 5
 command-keyboard-shortcuts = แป้นพิมพ์ลัด
+command-quick-menus = เมนูด่วน…
 command-about = เกี่ยวกับ { common-app-name }
 command-website = เว็บไซต์
 command-source-code = ซอร์สโค้ด

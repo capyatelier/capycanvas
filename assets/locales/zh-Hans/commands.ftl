@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3 变形网格
 command-warp-grid-four = 4 × 4 变形网格
 command-warp-grid-five = 5 × 5 变形网格
 command-keyboard-shortcuts = 键盘快捷键
+command-quick-menus = 快捷菜单…
 command-about = 关于 { common-app-name }
 command-website = 网站
 command-source-code = 源代码

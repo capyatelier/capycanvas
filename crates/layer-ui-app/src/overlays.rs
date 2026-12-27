@@ -854,7 +854,7 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     let Some(dialog) = OpenDialog::of(snapshot) else { return Update::consumed() };
     let node = OverlayPart::Form(part).node();
     if let Some(step) = state.dialogs.step(part) { return form_update(ctx, Update::intent(step)); }
-    let update = match dialog.activate(part, single_pane_in(ctx), &state.dialogs, (&snapshot.saved_profiles, &snapshot.settings.localization)) {
+    let update = match dialog.activate(part, single_pane_in(ctx), &state.dialogs, snapshot) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
         Some(Activation::Copy { text, target }) => Update::intent(AppIntent::Copy { text, target }),

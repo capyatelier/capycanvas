@@ -10,7 +10,7 @@ use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageBut
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
 
-use super::{Activation, DialogItem as D, cell, cells, entry, row};
+use super::{Activation, DialogItem as D, add_button, cell, cells, entry, remove_row, row};
 
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
 
@@ -168,7 +168,8 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::ResetShortcut, _) => action(PreferenceAction::ResetShortcut { id: editor(view)?.id.clone() }),
         (D::CancelCapture, _) => action(PreferenceAction::CancelShortcut),
         (D::ConfirmCapture, _) => {
-            let capture = view.capture.as_ref().filter(|capture| capture.chord.is_some() && capture.error.is_none())?;
+            let pending_opener = view.quick_menus.detail.as_ref().is_some_and(|d| d.has_pending_opener);
+            let capture = view.capture.as_ref().filter(|capture| (capture.chord.is_some() || pending_opener) && capture.error.is_none())?;
             action(PreferenceAction::ConfirmShortcut { replace: capture.conflict.is_some() })
         }
         _ => None,
@@ -313,8 +314,6 @@ fn modifier_list(view: &PreferencesView) -> impl Iterator<Item = FormBlock<'_, D
     }))
 }
 
-fn add_button(label: &str) -> FormControl<'_, D> { FormControl::Button { label, icon: Some("list-add-symbolic"), destructive: false, tip: "" } }
-
 fn caption<'a>(id: D, text: &'a str, modified: bool, copy: &'a layer_ui::ShortcutCopy) -> FormBlock<'a, D> {
     if modified { FormBlock::Caption { id, text, reset: &copy.reset_default } } else { FormBlock::Note(text) }
 }
@@ -323,7 +322,7 @@ fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> For
     let copy = &view.shortcut_copy;
     let mut blocks = vec![FormBlock::Lead(&editor.description), caption(D::ResetShortcut, &editor.caption, editor.modified, copy)];
     for (index, binding) in editor.bindings.iter().enumerate() {
-        blocks.push(row(D::ShortcutBinding(index as u8), binding, FormControl::Icon { icon: "user-trash-symbolic", label: &copy.remove_shortcut }));
+        blocks.push(remove_row(D::ShortcutBinding(index as u8), binding, &copy.remove_shortcut));
     }
     match view.capture.as_ref().filter(|capture| capture.id == editor.id) {
         Some(capture) => capture_blocks(view, capture, &mut blocks),
@@ -340,14 +339,15 @@ fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> For
     Form { blocks }
 }
 
-fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, blocks: &mut Vec<FormBlock<'a, D>>) {
+pub(super) fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, blocks: &mut Vec<FormBlock<'a, D>>) {
     let copy = &view.shortcut_copy;
     let prompt = FormEntry { detail: &capture.notice, icon: view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name),
         warning: view.capture_icon == Some(layer_ui::ShortcutCaptureIcon::Warning), ..entry(&capture.shortcut) };
     let confirm = cell(D::ConfirmCapture, copy.confirm(capture), FormControl::Accent(copy.confirm(capture)), Caption::Hidden, 0.0);
+    let ready = (capture.chord.is_some() || view.quick_menus.detail.as_ref().is_some_and(|d| d.has_pending_opener)) && capture.error.is_none();
     blocks.push(cells(vec![cell(D::CaptureShortcut, "", FormControl::Card(prompt), Caption::Hidden, 1.0),
         cell(D::CancelCapture, &copy.cancel, FormControl::Action(&copy.cancel), Caption::Hidden, 0.0),
-        layer_ui_kit::components::form::FormCell { row: FormRow { enabled: capture.chord.is_some() && capture.error.is_none(), ..confirm.row }, ..confirm }]));
+        layer_ui_kit::components::form::FormCell { row: FormRow { enabled: ready, ..confirm.row }, ..confirm }]));
 }
 
 fn details_form(view: &PreferencesView) -> Form<'_, D> {
@@ -999,6 +999,64 @@ mod tests {
         let view = m.view();
         let (group, index) = groups(&view).iter().enumerate().find_map(|(g, (_, rows))| rows.iter().position(|row| row.id == id).map(|i| (g, i))).unwrap();
         assert_eq!(m.click(D::Shortcut(group as u16, index as u16), FormTarget::Reset), [preference(PreferenceAction::ResetShortcut { id })]);
+    }
+
+    #[test]
+    fn refused_list_reset_opens_action_editor_and_shows_reason() {
+        let undo_id = layer_ui::CommandId::Undo.shortcut_id();
+        let redo_id = layer_ui::CommandId::Redo.shortcut_id();
+
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let undo_key = KeyChord::new("z", layer_ui::Modifiers { command: true, ..Default::default() });
+        m.sync([UiAction::QuickMenu {
+            action: layer_ui::QuickMenuAction::AddOpener {
+                menu: layer_ui::STARTER_QUICK_MENU_ID,
+                opener: layer_ui::QuickMenuOpener::Key { chord: undo_key.clone() },
+                replace: true,
+            },
+        }]);
+        m.sync([preference(PreferenceAction::SearchShortcuts { query: "Undo".into() })]);
+        let view = m.view();
+        assert!(view.shortcut_editor.is_none());
+        let (group, index) = groups(&view).iter().enumerate()
+            .find_map(|(g, (_, rows))| rows.iter().position(|row| row.id == undo_id).map(|i| (g, i)))
+            .expect("Undo row in search results");
+        let reset = m.click(D::Shortcut(group as u16, index as u16), FormTarget::Reset);
+        m.sync(reset);
+        let view = m.view();
+        let ed = view.shortcut_editor.as_ref().expect("refused list reset opens Undo editor");
+        assert_eq!(ed.id, undo_id);
+        let form = editor_form(&view, ed);
+        assert!(
+            form.blocks.iter().any(|b| matches!(b, FormBlock::Error(msg) if msg.contains("Quick Menu"))),
+            "Undo editor shows Quick Menu refusal reason: {:?}",
+            view.error
+        );
+
+        let mut m2 = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m2.sync([
+            preference(PreferenceAction::BeginShortcut { id: redo_id.clone() }),
+            preference(PreferenceAction::RecordShortcut { chord: undo_key }),
+            preference(PreferenceAction::ConfirmShortcut { replace: true }),
+            preference(PreferenceAction::CloseShortcutEditor),
+            preference(PreferenceAction::SearchShortcuts { query: "Undo".into() }),
+        ]);
+        let view2 = m2.view();
+        assert!(view2.shortcut_editor.is_none());
+        let (g2, i2) = groups(&view2).iter().enumerate()
+            .find_map(|(g, (_, rows))| rows.iter().position(|row| row.id == undo_id).map(|i| (g, i)))
+            .expect("Undo row in search results");
+        let reset2 = m2.click(D::Shortcut(g2 as u16, i2 as u16), FormTarget::Reset);
+        m2.sync(reset2);
+        let view2 = m2.view();
+        let ed2 = view2.shortcut_editor.as_ref().expect("refused list reset opens Undo editor for ordinary conflict");
+        assert_eq!(ed2.id, undo_id);
+        let form2 = editor_form(&view2, ed2);
+        assert!(
+            form2.blocks.iter().any(|b| matches!(b, FormBlock::Error(msg) if msg.contains("Redo"))),
+            "Undo editor shows Redo refusal reason: {:?}",
+            view2.error
+        );
     }
 
     #[test]

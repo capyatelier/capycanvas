@@ -488,7 +488,7 @@ impl ToolbarControl {
         match self {
             Self::ToolSlot {slot} => slot.variants()[0].icon(),
             Self::Command { command } => command.icon().unwrap_or(match command {
-                CommandId::ToggleTheme => "appearance", CommandId::KeyboardShortcuts => "keyboard", CommandId::About => "info", _ => "menu",
+                CommandId::ToggleTheme => "appearance", CommandId::KeyboardShortcuts => "keyboard", CommandId::QuickMenus => "toolbar", CommandId::About => "info", _ => "menu",
             }),
             Self::Brush { id } => preset(id).map(|_| crate::tools::icon(id)).unwrap_or("brush"),
             Self::BrushSet { set } => match set {
@@ -1641,6 +1641,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::ExportDocument | CommandId::ExportAgain => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EXPORT_DOCUMENT).to_string(),
                 CommandId::CloseDocument => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CLOSE_DOCUMENT).to_string(),
                 CommandId::KeyboardShortcuts => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_KEYBOARD_SHORTCUTS).to_string(),
+                CommandId::QuickMenus => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_QUICK_MENUS).to_string(),
                 CommandId::About => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ABOUT).to_string(),
                 CommandId::Website => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_WEBSITE).to_string(),
                 CommandId::SourceCode => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SOURCE_CODE).to_string(),

@@ -181,6 +181,7 @@ command-warp-grid-three = Lưới uốn cong 3 × 3
 command-warp-grid-four = Lưới uốn cong 4 × 4
 command-warp-grid-five = Lưới uốn cong 5 × 5
 command-keyboard-shortcuts = Phím tắt
+command-quick-menus = Menu nhanh…
 command-about = Giới thiệu { common-app-name }
 command-website = Trang web
 command-source-code = Mã nguồn

@@ -81,6 +81,7 @@ settings-page-appearance = Görünüm
 settings-page-touch = Dokunma
 settings-page-color = Renk
 settings-page-input = Kalem ve fare
+settings-page-quick-menus = Hızlı Menüler
 settings-page-shortcuts = Klavye kısayolları
 settings-page-about = Hakkında
 settings-opening-photos = Fotoğraf açma

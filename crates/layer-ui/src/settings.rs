@@ -498,15 +498,17 @@ pub enum SettingsPage {
     Color,
     Touch,
     Input,
+    QuickMenus,
     Shortcuts,
     About,
 }
 impl SettingsPage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Color,
         Self::Touch,
         Self::Input,
+        Self::QuickMenus,
         Self::Shortcuts,
         Self::About,
     ];
@@ -516,6 +518,7 @@ impl SettingsPage {
             Self::Touch => "touch",
             Self::Color => "color",
             Self::Input => "input",
+            Self::QuickMenus => "quick_menus",
             Self::Shortcuts => "shortcuts",
             Self::About => "about",
         }
@@ -526,6 +529,7 @@ impl SettingsPage {
             Self::Touch => "Touch",
             Self::Color => "Color",
             Self::Input => "Pen & Mouse",
+            Self::QuickMenus => "Quick Menus",
             Self::Shortcuts => "Keyboard Shortcuts",
             Self::About => "About",
         }
@@ -536,6 +540,7 @@ impl SettingsPage {
             Self::Touch => MessageId::SETTINGS_PAGE_TOUCH,
             Self::Color => MessageId::SETTINGS_PAGE_COLOR,
             Self::Input => MessageId::SETTINGS_PAGE_INPUT,
+            Self::QuickMenus => MessageId::SETTINGS_PAGE_QUICK_MENUS,
             Self::Shortcuts => MessageId::SETTINGS_PAGE_SHORTCUTS,
             Self::About => MessageId::SETTINGS_PAGE_ABOUT,
         }).to_string()
@@ -546,6 +551,7 @@ impl SettingsPage {
             Self::Touch => "finger-draw",
             Self::Color => "color",
             Self::Input => "brush",
+            Self::QuickMenus => "toolbar",
             Self::Shortcuts => "keyboard",
             Self::About => "info",
         }
@@ -842,6 +848,10 @@ pub struct PreferencesState {
     pub(crate) credits_selected: Option<(crate::CreditSection, usize, std::sync::Arc<str>)>,
     #[serde(skip)]
     pub(crate) credits: crate::CreditsStatus,
+    #[serde(skip)]
+    pub(crate) quick_menu_editor: Option<u32>,
+    #[serde(skip)]
+    pub(crate) pending_quick_menu_opener: Option<crate::QuickMenuOpener>,
 }
 #[derive(Clone, Debug)]
 enum PreferenceErrorSource {
@@ -917,6 +927,7 @@ pub struct PreferencesView {
     pub modifier_editor: Option<ModifierKeyEditor>,
     pub pen_button_editor: Option<crate::shortcut_page::PenButtonEditor>,
     pub shortcut_page: crate::shortcut_page::ShortcutPageView,
+    pub quick_menus: crate::QuickMenusPageView,
     pub shortcuts: Vec<ShortcutRow>,
     pub keymap: crate::keymaps::KeymapView,
     pub shortcut_copy: crate::native_copy::ShortcutCopy,
@@ -930,13 +941,14 @@ pub struct PreferencesView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PreferencesRoute { Root, Category, Modifier, Pen, Credits, CreditDetail }
+pub enum PreferencesRoute { Root, Category, Modifier, Pen, QuickMenu, Credits, CreditDetail }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PreferencesNavigation {
     pub subpage: bool,
     pub shortcuts: Vec<PreferencesRoute>,
     pub input: Vec<PreferencesRoute>,
+    pub quick_menus: Vec<PreferencesRoute>,
     pub about: Vec<PreferencesRoute>,
     pub title: Option<String>,
     pub back: Option<PreferenceAction>,
@@ -981,6 +993,7 @@ impl PreferencesState {
             SettingsPage::Shortcuts => self.modifier_editor.is_some() || self.shortcut_page.category.is_some(),
             SettingsPage::Input => self.pen_editor.is_some(),
             SettingsPage::About => self.credits_open,
+            SettingsPage::QuickMenus => self.quick_menu_editor.is_some(),
             _ => false,
         }
     }
@@ -1160,6 +1173,17 @@ pub enum PreferenceAction {
         index: usize,
     },
     CloseCredit,
+    EditQuickMenu {
+        menu: u32,
+    },
+    CloseQuickMenu,
+    BeginQuickMenuOpener {
+        menu: u32,
+    },
+    PickQuickMenuOpener {
+        menu: u32,
+        opener: crate::QuickMenuOpener,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1573,6 +1597,7 @@ impl Settings {
                 },
             ],
             Vec::new(),
+            Vec::new(),
             vec![PreferenceGroup {
                 title: localizer.text(MessageId::COMMON_APP_NAME).to_string(),
                 rows: vec![
@@ -1886,13 +1911,42 @@ impl Settings {
     }
 }
 fn reset_binding(settings: &mut Settings, id: &str, platform: Platform, localizer: &Localizer) -> Result<(), String> {
+    if let Some(menu_id) = crate::parse_quick_menu_action_id(id) {
+        if !settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu_id) {
+            return Err(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
+        }
+        let defaults = settings.quick_menu_default_keys(menu_id, platform);
+        let mut candidate = settings.clone();
+        candidate.edit_quick_menu_openers(menu_id, platform, localizer, |openers| {
+            openers.retain(|o| !matches!(o, crate::QuickMenuOpener::Key { .. }));
+            for chord in &defaults {
+                let opener = crate::QuickMenuOpener::Key { chord: chord.clone() };
+                if !openers.contains(&opener) {
+                    openers.insert(0, opener);
+                }
+            }
+            true
+        })?;
+        for chord in &defaults {
+            if let Some(conflict) = candidate.conflict_localized(id, chord, platform, localizer) {
+                let mut args = crate::localization::FluentArgs::new();
+                args.set("action", conflict.label.resolve(localizer));
+                return Err(localizer.format(MessageId::SETTINGS_REMOVE_SHORTCUT_FIRST, &args));
+            }
+        }
+        *settings = candidate;
+        return Ok(());
+    }
     if !crate::shortcuts::definitions(platform).iter().any(|(d, _)| d.id == id) {
         return Err(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
     }
     let mut candidate = settings.clone();
     candidate.shortcuts.remove(id);
     for chord in candidate.base_keys(id) {
-        if let Some(conflict) = candidate.conflict(id, &chord, platform).filter(|c| settings.shortcuts.contains_key(&c.id)) {
+        if let Some(conflict) = candidate
+            .conflict_localized(id, &chord, platform, localizer)
+            .filter(|c| settings.shortcuts.contains_key(&c.id) || crate::parse_quick_menu_action_id(&c.id).is_some())
+        {
             return Err({ let mut args = crate::localization::FluentArgs::new(); args.set("action", conflict.label.resolve(localizer)); localizer.format(MessageId::SETTINGS_REMOVE_SHORTCUT_FIRST, &args) });
         }
     }
@@ -1916,12 +1970,27 @@ impl PreferencesState {
             import.set_localization(localizer);
         }
     }
+    pub(crate) fn reconcile_quick_menu(&mut self, settings: &Settings, localizer: &Localizer) {
+        if let Some(id) = self.quick_menu_editor
+            && !settings.effective_quick_menus(localizer).iter().any(|m| m.id == id)
+        {
+            self.quick_menu_editor = None;
+            self.pending_quick_menu_opener = None;
+            if self.capture.as_ref().is_some_and(|c| c.id == crate::quick_menu_action_id(id)) {
+                self.capture = None;
+                self.capture_key = None;
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn view(
         &self,
         settings: &Settings,
+        layout: &crate::DockLayout,
         platform: Platform,
         platform_prediction_available: bool,
         system_accent: Option<HexColor>,
+        drawing_open: bool,
         localizer: &Localizer,
     ) -> PreferencesView {
         let query = crate::search::normalize(self.query.trim());
@@ -2007,6 +2076,46 @@ impl PreferencesState {
         let canonical_triggers = if query.is_empty() || localizer.language() == UiLanguage::English { Vec::new() } else {
             crate::shortcut_page::trigger_rows(settings, platform, &english)
         };
+        let qm_page_title = SettingsPage::QuickMenus.localized_title(localizer);
+        let qm_english_title = SettingsPage::QuickMenus.title();
+        let qm_menus = settings.effective_quick_menus(localizer);
+        let english_qm_menus = if query.is_empty() || localizer.language() == UiLanguage::English {
+            std::borrow::Cow::Borrowed(&[][..])
+        } else {
+            settings.effective_quick_menus(&english)
+        };
+        if !query.is_empty() {
+            for menu in qm_menus.iter() {
+                let english_menu = english_qm_menus.iter().find(|m| m.id == menu.id).unwrap_or(menu);
+                let openers = settings.format_quick_menu_openers(menu, platform, localizer);
+                let hay = format!(
+                    "{qm_page_title} {qm_english_title} {} {} {openers}",
+                    menu.row_title(localizer),
+                    english_menu.row_title(&english),
+                );
+                if crate::search::normalize(&hay).contains(&query) {
+                    search_results.push(PreferenceSearchResult {
+                        title: menu.row_title(localizer),
+                        description: qm_page_title.clone(),
+                        action: PreferenceAction::EditQuickMenu { menu: menu.id },
+                    });
+                }
+            }
+        }
+        let editing_qm = self
+            .quick_menu_editor
+            .filter(|id| qm_menus.iter().any(|m| m.id == *id));
+        let adding_qm_opener = editing_qm.is_some_and(|id| {
+            self.capture.as_ref().is_some_and(|c| c.id == crate::quick_menu_action_id(id))
+        });
+        let quick_menus = settings.quick_menus_page_view(
+            layout,
+            editing_qm,
+            adding_qm_opener.then_some(self.pending_quick_menu_opener.is_some()),
+            drawing_open,
+            platform,
+            localizer,
+        );
         for trigger in &shortcut_page.triggers {
             let canonical = canonical_triggers.iter().find(|row| row.id == trigger.id).unwrap_or(trigger);
             if !query.is_empty() && crate::search::normalize(&format!("{} {} {} {} {} {} {} {}", SettingsPage::Shortcuts.localized_title(localizer), trigger.label, trigger.action, trigger.detail,
@@ -2037,15 +2146,36 @@ impl PreferencesState {
         }
         let shortcut_editor = self.editing_shortcut.as_ref().and_then(|id| {
             let row = shortcuts.iter().find(|r| &r.id == id)?;
-            let bindings: Vec<_> = settings
-                .keys(id)
+            let quick_menu = crate::parse_quick_menu_action_id(id);
+            let current_keys = match quick_menu {
+                Some(menu_id) => settings.quick_menu_keys(menu_id, platform, localizer),
+                None => settings.keys(id),
+            };
+            let bindings: Vec<_> = current_keys
                 .iter()
                 .map(|k| k.localized_label(platform, localizer))
                 .collect();
             let (scope, overlaps) = settings.shortcut_scope_localized(id, platform, localizer);
-            let defaults: Vec<_> = settings.base_keys(id).iter().map(|k| k.localized_label(platform, localizer)).collect();
+            let default_keys = match quick_menu {
+                Some(menu_id) => settings.quick_menu_default_keys(menu_id, platform),
+                None => settings.base_keys(id),
+            };
+            let defaults: Vec<_> = default_keys.iter().map(|k| k.localized_label(platform, localizer)).collect();
             let caption = std::iter::once(crate::keymaps::shortcut_default_caption(localizer, &defaults)).chain(overlaps.iter().cloned())
                 .collect::<Vec<_>>().join("\n");
+            let source = if quick_menu.is_some() {
+                if row.modified {
+                    localizer.text(MessageId::SETTINGS_CUSTOM).to_string()
+                } else {
+                    localizer.text(MessageId::SETTINGS_CAPYCANVAS_DEFAULT).to_string()
+                }
+            } else if settings.shortcuts.contains_key(id) {
+                localizer.text(MessageId::SETTINGS_CUSTOM).to_string()
+            } else if settings.keymap_preset().is_some_and(|p| p.keys_for(id).is_some()) {
+                settings.keymap_preset().unwrap().preset.title.into()
+            } else {
+                localizer.text(MessageId::SETTINGS_CAPYCANVAS_DEFAULT).to_string()
+            };
             Some(ShortcutEditor {
                 dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
                 id: id.clone(),
@@ -2059,17 +2189,11 @@ impl PreferencesState {
                     .unwrap_or_else(|| row.group.clone()),
                 group: row.group.clone(),
                 scope,
-                source: if settings.shortcuts.contains_key(id) {
-                    localizer.text(MessageId::SETTINGS_CUSTOM).to_string()
-                } else if settings.keymap_preset().is_some_and(|p| p.keys_for(id).is_some()) {
-                    settings.keymap_preset().unwrap().preset.title.into()
-                } else {
-                    localizer.text(MessageId::SETTINGS_CAPYCANVAS_DEFAULT).to_string()
-                },
+                source,
                 overlaps,
                 can_add: bindings.len() < crate::shortcuts::MAX_SHORTCUTS,
                 bindings,
-                keys: settings.keys(id).iter().map(|k| k.localized_label_parts(platform, localizer)).collect(),
+                keys: current_keys.iter().map(|k| k.localized_label_parts(platform, localizer)).collect(),
                 gestures: row.gestures.clone(),
                 defaults,
                 caption,
@@ -2083,11 +2207,12 @@ impl PreferencesState {
         let credits = (self.page == SettingsPage::About && self.credits_open && !(self.has_query() && !self.page_requested))
             .then(|| crate::CreditsPageView::build(&self.credits, &self.credits_query, self.credits_selected.as_ref(), localizer));
         let mut navigation = PreferencesNavigation { subpage: self.subpage(), shortcuts: vec![PreferencesRoute::Root], input: vec![PreferencesRoute::Root],
-            about: vec![PreferencesRoute::Root],
+            quick_menus: vec![PreferencesRoute::Root], about: vec![PreferencesRoute::Root],
             title: None, back: self.page_requested.then_some(PreferenceAction::PageList) };
         if shortcut_page.category.is_some() { navigation.shortcuts.push(PreferencesRoute::Category); }
         if modifier_editor.is_some() { navigation.shortcuts.push(PreferencesRoute::Modifier); }
         if pen_button_editor.is_some() { navigation.input.push(PreferencesRoute::Pen); }
+        if quick_menus.detail.is_some() { navigation.quick_menus.push(PreferencesRoute::QuickMenu); }
         if self.credits_open { navigation.about.push(PreferencesRoute::Credits); }
         if credits.as_ref().is_some_and(|c| c.detail.is_some()) { navigation.about.push(PreferencesRoute::CreditDetail); }
         match self.page {
@@ -2099,6 +2224,7 @@ impl PreferencesState {
                 }
             }
             SettingsPage::Input => if let Some(editor) = &pen_button_editor { navigation.title = Some(editor.label.clone()); navigation.back = Some(PreferenceAction::ClosePenButton); },
+            SettingsPage::QuickMenus => if let Some(detail) = &quick_menus.detail { navigation.title = Some(detail.title.clone()); navigation.back = Some(PreferenceAction::CloseQuickMenu); },
             SettingsPage::About => if let Some(credits_view) = &credits {
                 if let Some(detail) = &credits_view.detail {
                     navigation.title = Some(detail.title.clone());
@@ -2155,6 +2281,7 @@ impl PreferencesState {
             modifier_editor,
             pen_button_editor,
             shortcut_page,
+            quick_menus,
             keymap: crate::keymaps::view(settings, self.keymap_import.as_ref(), self.keymap_details),
             shortcut_copy: crate::native_copy::ShortcutCopy::new(localizer),
             shortcuts,
@@ -2203,8 +2330,67 @@ impl PreferencesState {
         }
         if self.capture.is_none() {
             self.capture_key = None;
+            self.pending_quick_menu_opener = None;
         }
         accepted
+    }
+    pub(crate) fn open_quick_menu_editor(
+        &mut self,
+        menu: u32,
+        begin_opener: bool,
+        settings: &Settings,
+        platform: Platform,
+        localizer: &Localizer,
+    ) {
+        self.page = SettingsPage::QuickMenus;
+        self.page_requested = true;
+        self.custom_swatch = None;
+        self.shortcut_page.category = None;
+        self.modifier_editor = None;
+        self.pen_editor = None;
+        self.reveal = None;
+        self.query.clear();
+        self.searching = false;
+        self.search_choice = None;
+        self.editing_shortcut = None;
+        self.clear_credits();
+        self.quick_menu_editor = Some(menu);
+        self.pending_quick_menu_opener = None;
+        self.capture = None;
+        self.capture_key = None;
+        if begin_opener {
+            let _ = self.try_edit(
+                &mut settings.clone(),
+                PreferenceAction::BeginQuickMenuOpener { menu },
+                platform,
+                localizer,
+            );
+        }
+    }
+    fn open_shortcut_editor(
+        &mut self,
+        settings: &Settings,
+        id: String,
+        platform: Platform,
+        localizer: &Localizer,
+    ) -> Result<(), PreferenceEditError> {
+        let id = crate::shortcuts::hold_target(&id).unwrap_or(id);
+        let is_quick_menu = crate::parse_quick_menu_action_id(&id)
+            .is_some_and(|menu| settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu));
+        if !is_quick_menu
+            && !crate::shortcuts::definitions(platform)
+                .iter()
+                .any(|(d, _)| d.id == id)
+        {
+            return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string()));
+        }
+        self.page = SettingsPage::Shortcuts;
+        self.page_requested = true;
+        self.query.clear();
+        self.searching = false;
+        self.editing_shortcut = Some(id);
+        self.capture = None;
+        Ok(())
     }
     fn try_edit(
         &mut self,
@@ -2243,6 +2429,8 @@ impl PreferencesState {
                 self.shortcut_page.category = None;
                 self.modifier_editor = None;
                 self.pen_editor = None;
+                self.quick_menu_editor = None;
+                self.pending_quick_menu_opener = None;
                 self.reveal = None;
                 self.query.clear();
                 self.searching = false;
@@ -2292,24 +2480,7 @@ impl PreferencesState {
                 self.custom_swatch = None;
                 settings.localized_edit(id, settings.default_value(id, platform)?, platform, localizer)?;
             }
-            PreferenceAction::EditShortcut { id } => {
-                let id = crate::shortcuts::hold_target(&id).unwrap_or(id);
-                let is_quick_menu = crate::parse_quick_menu_action_id(&id)
-                    .is_some_and(|menu| settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu));
-                if !is_quick_menu
-                    && !crate::shortcuts::definitions(platform)
-                        .iter()
-                        .any(|(d, _)| d.id == id)
-                {
-                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string()));
-                }
-                self.page = SettingsPage::Shortcuts;
-                self.page_requested = true;
-                self.query.clear();
-                self.searching = false;
-                self.editing_shortcut = Some(id);
-                self.capture = None;
-            }
+            PreferenceAction::EditShortcut { id } => self.open_shortcut_editor(settings, id, platform, localizer)?,
             PreferenceAction::CloseShortcutEditor => {
                 self.editing_shortcut = None;
                 self.capture = None;
@@ -2376,91 +2547,64 @@ impl PreferencesState {
             PreferenceAction::RecordShortcut { chord } => {
                 self.record(settings, chord, platform, localizer);
             }
-            PreferenceAction::CancelShortcut => self.capture = None,
+            PreferenceAction::CancelShortcut => {
+                self.capture = None;
+                self.pending_quick_menu_opener = None;
+            }
             PreferenceAction::ConfirmShortcut { replace } => {
                 let capture = self
                     .capture
                     .as_ref()
                     .ok_or(localizer.text(MessageId::SETTINGS_NO_SHORTCUT_IS_BEING_RECORDED).to_string())?;
+                if let Some(opener) = self.pending_quick_menu_opener.clone()
+                    && let Some(menu_id) = crate::parse_quick_menu_action_id(&capture.id)
+                {
+                    settings
+                        .add_quick_menu_opener(menu_id, opener, replace, platform, localizer)
+                        .map_err(PreferenceEditError::Localized)?;
+                    self.capture = None;
+                    self.pending_quick_menu_opener = None;
+                    return Ok(());
+                }
                 let chord = capture
                     .chord
                     .clone()
                     .ok_or(localizer.text(MessageId::SETTINGS_PRESS_A_KEY_COMBINATION_FIRST).to_string())?;
                 let modifier = capture.id == crate::shortcuts::MODIFIER_CAPTURE;
-                let quick_menu = crate::parse_quick_menu_action_id(&capture.id);
-                if modifier && !chord.holdable() {
-                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_CHOOSE_ANOTHER_KEY_FOR_THIS_MODIFIER_KEY).to_string()));
-                } else if !modifier {
-                    chord.validate_for_localized(settings.held_shortcut(&capture.id, platform), localizer)?;
-                }
-                if !chord.available(platform) {
-                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_THIS_SHORTCUT_IS_RESERVED_BY_THE_BROWSER).to_string()));
-                }
-                let mut keys = match quick_menu {
-                    Some(menu_id) => settings.quick_menu_keys(menu_id, platform, localizer),
-                    None => settings.keys(&capture.id),
-                };
-                if !modifier && keys.contains(&chord) {
-                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_THIS_SHORTCUT_IS_ALREADY_ASSIGNED_TO_THIS_ACTION).to_string()));
-                }
-                if !modifier && keys.len() >= crate::shortcuts::MAX_SHORTCUTS {
-                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_REMOVE_A_SHORTCUT_BEFORE_ADDING_ANOTHER).to_string()));
-                }
-                let conflicts = settings.conflicts_localized(&capture.id, &chord, platform, localizer);
-                if let Some(conflict) = conflicts.first().filter(|_| !replace) {
-                    return Err(PreferenceEditError::Localized({ let mut args = crate::localization::FluentArgs::new(); args.set("action", conflict.label.resolve(localizer)); localizer.format(MessageId::SETTINGS_ALREADY_ASSIGNED, &args) }));
-                }
-                for conflict in conflicts {
-                    if conflict.id.starts_with(crate::shortcuts::MODIFIER_PREFIX) {
-                        let mut table = settings.hold_keys(platform);
-                        table.retain(|h| h.key != chord);
-                        crate::shortcut_page::store_modifiers(settings, platform, table);
-                        continue;
-                    }
-                    if crate::parse_quick_menu_action_id(&conflict.id).is_some() {
-                        settings.steal_quick_menu_opener(
-                            &crate::QuickMenuOpener::Key { chord: chord.clone() },
-                            platform,
-                            localizer,
-                        );
-                        continue;
-                    }
-                    let keys = settings
-                        .keys(&conflict.id)
-                        .into_iter()
-                        .filter(|c| *c != chord)
-                        .collect();
-                    settings.shortcuts.insert(conflict.id, keys);
-                }
-                if let Some(menu_id) = quick_menu {
-                    let _ = settings.edit_quick_menu_openers(menu_id, platform, localizer, |openers| {
-                        let opener = crate::QuickMenuOpener::Key { chord };
-                        if openers.contains(&opener) {
-                            return false;
-                        }
-                        openers.push(opener);
-                        true
-                    });
-                } else if modifier {
-                    let mut table = settings.hold_keys(platform);
-                    if !table.iter().any(|h| h.key == chord) {
-                        table.push(crate::shortcuts::HoldKey { key: chord.clone(), actions: Default::default() });
-                    }
-                    crate::shortcut_page::store_modifiers(settings, platform, table);
+                settings
+                    .transfer_key_binding(&capture.id, chord.clone(), replace, platform, localizer)
+                    .map_err(PreferenceEditError::Localized)?;
+                if modifier {
                     self.modifier_editor = Some((chord, false));
-                } else {
-                    keys.push(chord);
-                    settings.shortcuts.insert(capture.id.clone(), keys);
                 }
                 self.capture = None;
             }
-            PreferenceAction::ResetShortcut { id } => reset_binding(settings, &id, platform, localizer)?,
+            PreferenceAction::ResetShortcut { id } => {
+                if let Err(err) = reset_binding(settings, &id, platform, localizer) {
+                    let _ = self.open_shortcut_editor(settings, id, platform, localizer);
+                    return Err(PreferenceEditError::Localized(err));
+                }
+            }
             PreferenceAction::ResetAllShortcuts => {
                 settings.shortcuts.clear();
                 settings.hold_keys = None;
                 settings.gestures.clear();
                 settings.pen_buttons.clear();
+                if let Some(mut menus) = settings.quick_menus.take() {
+                    if let Some(starter) = menus.iter_mut().find(|m| m.id == crate::STARTER_QUICK_MENU_ID) {
+                        starter.openers = None;
+                    }
+                    let mut claimed = settings.clone();
+                    claimed.quick_menus = Some(menus.iter().filter(|m| m.id == crate::STARTER_QUICK_MENU_ID).cloned().collect());
+                    for menu in menus.iter_mut().filter(|m| m.id != crate::STARTER_QUICK_MENU_ID) {
+                        if let Some(openers) = &mut menu.openers {
+                            openers.retain(|o| !claimed.opener_claimed_by_other(menu.id, o, platform, localizer));
+                        }
+                    }
+                    settings.quick_menus = Some(menus);
+                }
                 self.capture = None;
+                self.pending_quick_menu_opener = None;
             }
             PreferenceAction::EditModifierKey { key } => {
                 if !settings.hold_keys(platform).iter().any(|h| h.key == key) {
@@ -2533,6 +2677,7 @@ impl PreferencesState {
             PreferenceAction::ConfirmKeymapImport => {
                 let imported = self.keymap_import.take().ok_or(localizer.text(MessageId::SETTINGS_CHOOSE_A_KEYMAP_FILE_FIRST).to_string())?;
                 imported.apply(settings, platform, localizer);
+                self.reconcile_quick_menu(settings, localizer);
                 self.capture = None;
             }
             PreferenceAction::CancelKeymapImport => self.keymap_import = None,
@@ -2636,6 +2781,8 @@ impl PreferencesState {
                 self.query.clear();
                 self.searching = false;
                 self.search_choice = None;
+                self.quick_menu_editor = None;
+                self.pending_quick_menu_opener = None;
                 self.credits_open = true;
                 self.credits_selected = None;
                 self.credits_query.clear();
@@ -2666,6 +2813,80 @@ impl PreferencesState {
             PreferenceAction::CloseCredit => {
                 self.credits_selected = None;
             }
+            PreferenceAction::EditQuickMenu { menu } => {
+                if !settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu) {
+                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string()));
+                }
+                self.page = SettingsPage::QuickMenus;
+                self.page_requested = true;
+                self.query.clear();
+                self.searching = false;
+                self.clear_credits();
+                self.quick_menu_editor = Some(menu);
+                self.capture = None;
+                self.pending_quick_menu_opener = None;
+            }
+            PreferenceAction::CloseQuickMenu => {
+                self.quick_menu_editor = None;
+                self.capture = None;
+                self.pending_quick_menu_opener = None;
+            }
+            PreferenceAction::BeginQuickMenuOpener { menu } => {
+                let menus = settings.effective_quick_menus(localizer);
+                let found = menus
+                    .iter()
+                    .find(|m| m.id == menu)
+                    .ok_or(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string())?;
+                self.quick_menu_editor = Some(menu);
+                self.editing_shortcut = None;
+                self.capture_key = None;
+                self.pending_quick_menu_opener = None;
+                self.capture = Some(ShortcutCapture {
+                    id: crate::quick_menu_action_id(menu),
+                    label: found.first_tab_name(localizer),
+                    chord: None,
+                    shortcut: localizer.text(MessageId::SETTINGS_PRESS_A_NEW_KEY_COMBINATION).to_string(),
+                    keys: Vec::new(),
+                    conflict: None,
+                    error: None,
+                    existing: false,
+                    notice: String::new(),
+                });
+            }
+            PreferenceAction::PickQuickMenuOpener { menu, opener } => {
+                if matches!(opener, crate::QuickMenuOpener::Key { .. }) || !opener.is_valid() {
+                    return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_GESTURE_OR_PEN_BUTTON).to_string()));
+                }
+                let menus = settings.effective_quick_menus(localizer);
+                let found = menus
+                    .iter()
+                    .find(|m| m.id == menu)
+                    .ok_or(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string())?;
+                if settings.quick_menu_openers(found, platform).contains(&opener) {
+                    return Ok(());
+                }
+                if let Some((owner_label, true)) = settings.opener_owner_label(menu, &opener, platform, localizer) {
+                    self.capture_key = None;
+                    self.pending_quick_menu_opener = Some(opener.clone());
+                    self.capture = Some(ShortcutCapture {
+                        id: crate::quick_menu_action_id(menu),
+                        label: found.first_tab_name(localizer),
+                        chord: None,
+                        shortcut: opener.localized_label(platform, localizer),
+                        keys: Vec::new(),
+                        conflict: Some(owner_label),
+                        error: None,
+                        existing: false,
+                        notice: String::new(),
+                    });
+                } else {
+                    settings
+                        .add_quick_menu_opener(menu, opener, false, platform, localizer)
+                        .map_err(PreferenceEditError::Localized)?;
+                    self.capture = None;
+                    self.pending_quick_menu_opener = None;
+                }
+            }
         }
         Ok(())
     }
@@ -2683,8 +2904,10 @@ impl PreferencesState {
         if chord.key == "escape" {
             self.capture = None;
             self.capture_key = None;
+            self.pending_quick_menu_opener = None;
             return;
         }
+        self.pending_quick_menu_opener = None;
         self.capture_key = Some(chord);
         self.refresh_capture(settings, platform, localizer);
     }
@@ -2703,6 +2926,19 @@ impl PreferencesState {
                 crate::shortcuts::definitions(platform).iter().find(|(d, _)| d.id == capture.id)
                     .map_or_else(|| capture.label.clone(), |(d, _)| d.label.resolve(localizer))
             };
+            if let Some(opener) = &self.pending_quick_menu_opener
+                && let Some(menu_id) = crate::parse_quick_menu_action_id(&capture.id)
+            {
+                capture.shortcut = opener.localized_label(platform, localizer);
+                capture.conflict = settings
+                    .opener_owner_label(menu_id, opener, platform, localizer)
+                    .filter(|(_, conflict)| *conflict)
+                    .map(|(owner, _)| owner);
+                capture.chord = None;
+                capture.error = None;
+                capture.existing = false;
+                return;
+            }
             let Some(chord) = self.capture_key.as_ref().or(capture.chord.as_ref()).cloned() else {
                 capture.shortcut = localizer.text(if modifier { MessageId::SETTINGS_PRESS_A_KEY_OR_BUTTON } else { MessageId::SETTINGS_PRESS_A_NEW_KEY_COMBINATION }).to_string();
                 return;
@@ -2781,7 +3017,7 @@ mod copy_tests {
 
     fn accent_row(settings: &Settings, system: Option<HexColor>) -> (Vec<Swatch>, u32, String) {
         let row = PreferencesState::default()
-            .view(settings, Platform::Gtk, false, system, &Localizer::shared(UiLanguage::English))
+            .view(settings, &crate::DockLayout::default(), Platform::Gtk, false, system, true, &Localizer::shared(UiLanguage::English))
             .pages
             .into_iter()
             .flat_map(|p| p.groups)
@@ -3343,7 +3579,7 @@ mod copy_tests {
                 state.capture.as_mut().unwrap().conflict = Some(definition.label.resolve(&Localizer::shared(UiLanguage::English)));
                 check(
                     &state
-                        .view(&capture_settings, platform, true, None, &Localizer::shared(UiLanguage::English))
+                        .view(&capture_settings, &crate::DockLayout::default(), platform, true, None, true, &Localizer::shared(UiLanguage::English))
                         .capture
                         .unwrap()
                         .notice,
@@ -3351,7 +3587,7 @@ mod copy_tests {
                 state.error = Some("Choose another key for this shortcut.".into());
                 assert_eq!(
                     state
-                        .view(&capture_settings, platform, true, None, &Localizer::shared(UiLanguage::English))
+                        .view(&capture_settings, &crate::DockLayout::default(), platform, true, None, true, &Localizer::shared(UiLanguage::English))
                         .capture
                         .unwrap()
                         .notice,
@@ -3533,7 +3769,7 @@ mod localization_tests {
                 assert_eq!(capture.chord.as_ref(), Some(&chord));
                 assert_eq!(capture.label, CommandId::Redo.localized_label(&l).to_string());
                 assert_eq!(capture.conflict.as_ref().unwrap(), &CommandId::Undo.localized_label(&l).to_string());
-                let view = state.view(&settings, platform, true, None, &l);
+                let view = state.view(&settings, &crate::DockLayout::default(), platform, true, None, true, &l);
                 assert_eq!(view.capture_icon, Some(crate::ShortcutCaptureIcon::Warning));
                 assert_eq!(view.capture.unwrap().notice, state.error.clone().unwrap());
                 assert_eq!(settings, before);
@@ -3609,7 +3845,7 @@ mod localization_tests {
         assert!(capture.existing);
         assert_eq!(capture.chord.as_ref(), Some(&key));
         assert_eq!(capture.label, japanese.text(MessageId::SETTINGS_NEW_MODIFIER_KEY).to_string());
-        let view = state.view(&settings, Platform::Gtk, true, None, &japanese);
+        let view = state.view(&settings, &crate::DockLayout::default(), Platform::Gtk, true, None, true, &japanese);
         assert_eq!(view.capture_icon, Some(crate::ShortcutCaptureIcon::Information));
         assert_eq!(view.capture.unwrap().notice, japanese.text(MessageId::SETTINGS_ALREADY_A_MODIFIER_KEY).to_string());
     }
@@ -3665,7 +3901,7 @@ mod localization_tests {
         let localizer = Localizer::shared(UiLanguage::Japanese);
         for query in ["言語", "ＬＡＮＧＵＡＧＥ"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&Settings::default(), Platform::Gtk, true, None, &localizer);
+            let view = state.view(&Settings::default(), &crate::DockLayout::default(), Platform::Gtk, true, None, true, &localizer);
             assert!(view.search_results.iter().any(|result| result.title == "言語"));
         }
     }
@@ -3677,7 +3913,7 @@ mod localization_tests {
         crate::shortcut_page::set_pen_button_localized(&mut settings, Platform::Gtk, "pen.button.primary", None, "command.Eyedropper", &localizer).unwrap();
         for query in ["Undo", "元に戻す"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
+            let view = state.view(&settings, &crate::DockLayout::default(), Platform::Gtk, true, None, true, &localizer);
             let opens = |result: &PreferenceSearchResult, target: PreferenceAction| matches!(&result.action, PreferenceAction::OpenResult { action, .. } if **action == target);
             assert!(view.search_results.iter().any(|result| opens(result, PreferenceAction::EditShortcut { id: crate::CommandId::Undo.shortcut_id() })));
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "touch.tap.2").unwrap();
@@ -3685,7 +3921,7 @@ mod localization_tests {
         }
         for query in ["Sample color", "色を取得"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
+            let view = state.view(&settings, &crate::DockLayout::default(), Platform::Gtk, true, None, true, &localizer);
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "pen.button.primary").unwrap();
             assert!(view.search_results.iter().any(|result| result.title == trigger.label && matches!(&result.action,
                 PreferenceAction::OpenResult { action, .. } if **action == PreferenceAction::Page { page: SettingsPage::Input })));
@@ -3696,7 +3932,7 @@ mod localization_tests {
     fn preference_search_normalizes_compatibility_characters() {
         let localizer = Localizer::shared(UiLanguage::English);
         let state = PreferencesState { query: "ＣＯＬＯＲ ＴＨＥＭＥ".into(), ..Default::default() };
-        let view = state.view(&Settings::default(), Platform::Gtk, true, None, &localizer);
+        let view = state.view(&Settings::default(), &crate::DockLayout::default(), Platform::Gtk, true, None, true, &localizer);
         assert!(view.search_results.iter().any(|result| result.title == "Color theme"));
     }
 }

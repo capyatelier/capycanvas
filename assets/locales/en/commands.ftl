@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3 warp grid
 command-warp-grid-four = 4 × 4 warp grid
 command-warp-grid-five = 5 × 5 warp grid
 command-keyboard-shortcuts = Keyboard Shortcuts
+command-quick-menus = Quick Menus…
 command-about = About { common-app-name }
 command-website = Website
 command-source-code = Source code

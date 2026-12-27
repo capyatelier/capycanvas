@@ -752,7 +752,7 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
 fn preference_scene(page: layer_ui::SettingsPage) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
     let name: &'static str = match page {
         layer_ui::SettingsPage::Appearance => "prefs-appearance", layer_ui::SettingsPage::Color => "prefs-color", layer_ui::SettingsPage::Touch => "prefs-touch",
-        layer_ui::SettingsPage::Input => "prefs-input", layer_ui::SettingsPage::Shortcuts => "prefs-shortcuts", layer_ui::SettingsPage::About => "prefs-about",
+        layer_ui::SettingsPage::Input => "prefs-input", layer_ui::SettingsPage::QuickMenus => "prefs-quick-menus", layer_ui::SettingsPage::Shortcuts => "prefs-shortcuts", layer_ui::SettingsPage::About => "prefs-about",
     };
     audit_scene(name, Platform::Gtk, [POLICY_PAGE_VIEWPORT.0, POLICY_PAGE_VIEWPORT.1], move |session| { session.dispatch(UiAction::OpenSettings { page }).unwrap(); }, |_| {})
 }

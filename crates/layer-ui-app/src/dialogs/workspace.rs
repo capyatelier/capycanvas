@@ -242,6 +242,7 @@ fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHos
     if page == ManagerPage::Workspaces {
         blocks.push(FormBlock::Ordered { id: D::WorkspaceRows, rows: view.rows.iter().map(|item| FormOrdered {
             entry: FormEntry { detail: &item.subtitle, selected: selected(&item.id), ..entry(&item.title) },
+            action: None,
             toggle: item.pin.as_ref().map(|pin| FormToggle {
                 icon: if pin.selected { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" },
                 label: &pin.label, on: Some(pin.selected), enabled: pin.enabled && !view.switcher_busy, ink: ToggleInk::Plain,

@@ -216,7 +216,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert_eq!(preview.title, "Clip Studio Paint Style");
     assert_eq!(preview.unavailable, ["command.FutureThing"]);
     assert!(preview.changed.iter().any(|c| c.starts_with("Undo:")), "{preview:?}");
-    assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Sample color while held →")), "{preview:?}");
+    assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Sample color → Pan")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → O / K", CommandId::Move.label()))), "{preview:?}");
     assert!(preview.added.iter().any(|c| c == "Paint with transparency: C"), "{preview:?}");
     assert!(preview.removed.iter().any(|c| c == "Redo: Volume Down"), "{preview:?}");

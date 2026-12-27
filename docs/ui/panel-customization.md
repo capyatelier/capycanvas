@@ -118,7 +118,7 @@ controls only when the current host supports that panel, matching the panel
 picker's availability rules.
 
 - The **Window** menu (see the [workspace manager](default-workspaces.md#workspace-manager))
-  has checkable built-in-panel rows and a **Quick Access Toolbars** submenu with
+  has checkable built-in-panel rows, **Quick Menus…**, and a **Quick Access Toolbars** submenu with
   toolbar visibility, **New Toolbar…** and **Manage Toolbars…**. Hiding removes
   placement, not configuration; checking the item shows it again. A content panel
   opens floating when the dock cannot provide its minimum width.

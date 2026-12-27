@@ -181,6 +181,7 @@ command-warp-grid-three = 3 × 3の変形グリッド
 command-warp-grid-four = 4 × 4の変形グリッド
 command-warp-grid-five = 5 × 5の変形グリッド
 command-keyboard-shortcuts = キーボードショートカット
+command-quick-menus = クイックメニュー…
 command-about = { common-app-name }について
 command-website = ウェブサイト
 command-source-code = ソースコード

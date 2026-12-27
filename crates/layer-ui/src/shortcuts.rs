@@ -1308,7 +1308,7 @@ impl Settings {
         matches
     }
     pub(crate) fn shortcut_scope_localized(&self, id: &str, platform: Platform, l: &Localizer) -> (String, Vec<String>) {
-        let all = definitions(platform);
+        let all = self.shortcut_definitions(platform, l);
         let Some((definition, _)) = all.iter().find(|(d, _)| d.id == id) else { return (String::new(), Vec::new()); };
         let describe = |scope: &BindingScope| match scope {
             BindingScope::Application => l.text(MessageId::SHORTCUT_EVERYWHERE).to_string(),
@@ -1316,11 +1316,15 @@ impl Settings {
             BindingScope::Gallery => l.text(MessageId::SHORTCUT_IN_GALLERY).to_string(),
             BindingScope::Tools { categories } => shortcut_with_tools(l, categories.iter().map(|c| c.localized_label(l).to_string()).collect::<Vec<_>>().join(", ")),
         };
+        let keys_of = |action_id: &str| match crate::parse_quick_menu_action_id(action_id) {
+            Some(menu_id) => self.quick_menu_keys(menu_id, platform, l),
+            None => self.keys(action_id),
+        };
         let mut overlaps = Vec::new();
-        for chord in self.keys(id) {
-            for (other, _) in all {
+        for chord in keys_of(id) {
+            for (other, _) in &all {
                 if other.id != definition.id && other.scope.overlaps(&definition.scope)
-                    && other.scope.specificity() != definition.scope.specificity() && self.keys(&other.id).contains(&chord) {
+                    && other.scope.specificity() != definition.scope.specificity() && keys_of(&other.id).contains(&chord) {
                     overlaps.push(shortcut_scope_overlap(l, chord.localized_label(platform, l), other.label.resolve(l), &other.scope, other.scope.specificity() > definition.scope.specificity()));
                 }
             }
@@ -1401,9 +1405,6 @@ impl Settings {
             }
         }
         table
-    }
-    pub(crate) fn conflict(&self, id: &str, chord: &KeyChord, platform: Platform) -> Option<ShortcutDefinition> {
-        self.conflicts(id, chord, platform).into_iter().next()
     }
     pub(crate) fn conflict_localized(&self, id: &str, chord: &KeyChord, platform: Platform, l: &Localizer) -> Option<ShortcutDefinition> {
         self.conflicts_localized(id, chord, platform, l).into_iter().next()

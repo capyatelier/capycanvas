@@ -24,7 +24,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row, Label, Eye, Pen, Readout, Value }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Action(usize), Grip(usize), Surface, Slider, Reset, Row, Label, Eye, Pen, Readout, Value }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -217,7 +217,7 @@ pub enum ToggleInk { Plain, Eye, Link, Input }
 
 pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
 
-pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: bool, pub editor: Option<FormEditor<'a, I>> }
+pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub action: Option<(&'a str, bool)>, pub toggle: Option<FormToggle<'a>>, pub grip: bool, pub editor: Option<FormEditor<'a, I>> }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
@@ -1411,7 +1411,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
                         let (grip_width, slot_gap) = (m.f.grip_width, m.f.slot_gap);
-                        let reserve = if row.grip { grip_width + slot_gap } else { 0.0 } + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 };
+                        let action_width = row.action.map_or(0.0, |(label, _)| {
+                            theme.button_natural_width(m.action(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil())
+                        });
+                        let reserve = if row.grip { grip_width + slot_gap } else { 0.0 }
+                            + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 }
+                            + if action_width > 0.0 { action_width + slot_gap } else { 0.0 };
                         let source_opacity = if drag.is_some_and(|drag| drag.from == index) { m.f.drag_source_opacity } else { 1.0 };
                         ctx.with_opacity(source_opacity, |ctx| {
                             match &row.editor {
@@ -1445,11 +1450,21 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if let Some(toggle) = &row.toggle {
                             let r = slot(m.control);
                             let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
-                                let mut node = labeled_node(Role::Switch, "", toggle.label, Some(r));
+                                let role = if toggle.on.is_some() { Role::Switch } else { Role::Button };
+                                let mut node = labeled_node(role, "", toggle.label, Some(r));
                                 if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
                                 node
                             });
                             Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on == Some(true))).paint(ctx, theme);
+                        }
+                        if let Some((label, enabled)) = row.action {
+                            let r = slot(action_width);
+                            let state = bind_control(ctx, binding, part(FormTarget::Action(index)), r, enabled, MountedFocus::Button, |r| {
+                                let mut node = labeled_node(Role::Button, "", label, Some(r));
+                                set_click_enabled(&mut node, enabled);
+                                node
+                            });
+                            Button::new(m.action(), r).label(label).state(state).paint(ctx, theme);
                         }
                     }
                     if let Some((drag, row, cell, state)) = drag.and_then(|drag| Some((drag, rows.get(drag.from)?, cells.get(drag.from)?, *states.get(drag.from)?))) {

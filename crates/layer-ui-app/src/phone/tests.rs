@@ -16470,7 +16470,7 @@ fn steer44_finding4_window_mid_growth_scroll_uses_presented_extent_not_queued() 
     h.host.record_submitted_scene(1);
     h.host.ack_scene_presented(1);
     let expected_max = h.host.presented_layout().unwrap().scroll_bindings.get(&scroll_key).expect("Window scroll binding").max_scroll_y;
-    assert!((expected_max - 379.0).abs() < 2.0, "independent Window scroll oracle expected ~379 pt, got {expected_max}");
+    assert!((expected_max - 411.0).abs() < 2.0, "independent Window scroll oracle expected ~411 pt, got {expected_max}");
 
     let src = PointerSource::Touch { id: 44 };
     let _ = h.host.dispatch_pointer_for_sample(
@@ -16497,8 +16497,8 @@ fn steer44_finding4_window_mid_growth_scroll_uses_presented_extent_not_queued() 
     );
     let offset_at_release = h.host.scroll_offset(scroll_key);
     assert!(
-        (offset_at_release - 379.0).abs() < 2.0 && (offset_at_release - expected_max).abs() < 1.5,
-        "release offset must match independent ~379 pt presented-extent limit ({expected_max}), got {offset_at_release}"
+        (offset_at_release - 411.0).abs() < 2.0 && (offset_at_release - expected_max).abs() < 1.5,
+        "release offset must match independent ~411 pt presented-extent limit ({expected_max}), got {offset_at_release}"
     );
 }
 

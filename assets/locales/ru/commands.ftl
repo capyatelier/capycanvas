@@ -181,6 +181,7 @@ command-warp-grid-three = Сетка деформации 3 × 3
 command-warp-grid-four = Сетка деформации 4 × 4
 command-warp-grid-five = Сетка деформации 5 × 5
 command-keyboard-shortcuts = Сочетания клавиш
+command-quick-menus = Быстрые меню…
 command-about = О { common-app-name }
 command-website = Сайт
 command-source-code = Исходный код

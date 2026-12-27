@@ -521,6 +521,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             command,
             CommandId::Settings
                 | CommandId::KeyboardShortcuts
+                | CommandId::QuickMenus
                 | CommandId::ToggleTheme
                 | CommandId::Fullscreen
                 | CommandId::NewWindow
@@ -547,7 +548,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             | UiAction::GallerySidebarWidth { .. }
             | UiAction::OpenNewDrawing { .. }
             | UiAction::NewDrawing { .. } => true,
-            UiAction::OpenSettings { .. } | UiAction::Preferences { .. } | UiAction::SetTheme { .. } => true,
+            UiAction::OpenSettings { .. }
+            | UiAction::CloseSettings
+            | UiAction::Preferences { .. }
+            | UiAction::SetTheme { .. }
+            | UiAction::Notice { .. } => true,
+            UiAction::QuickMenu { action } => matches!(
+                action,
+                QuickMenuAction::CreateMenu { .. }
+                    | QuickMenuAction::DeleteMenu { .. }
+                    | QuickMenuAction::RestoreStarter
+                    | QuickMenuAction::AddOpener { .. }
+                    | QuickMenuAction::RemoveOpener { .. }
+                    | QuickMenuAction::AddTab { .. }
+                    | QuickMenuAction::RemoveTab { .. }
+                    | QuickMenuAction::ReorderTabs { .. }
+            ),
             UiAction::CanvasSize { action, .. } => *action == CanvasSizeAction::Cancel,
             UiAction::ImageSize { action, .. } => *action == ImageSizeAction::Cancel,
             UiAction::FrequencySeparation { action, .. } => *action == FrequencySeparationAction::Cancel,

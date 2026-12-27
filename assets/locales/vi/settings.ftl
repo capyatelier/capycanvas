@@ -81,6 +81,7 @@ settings-page-appearance = Diện mạo
 settings-page-touch = Cảm ứng
 settings-page-color = Màu
 settings-page-input = Bút và chuột
+settings-page-quick-menus = Menu nhanh
 settings-page-shortcuts = Phím tắt
 settings-page-about = Giới thiệu
 settings-opening-photos = Mở ảnh
