@@ -64,7 +64,7 @@ fn with_second(
         size_ratio,
         size_offset: size_offset_px,
         main_size: None,
-        main_flow: None,
+        main_flow: join.paints_outside_main().then_some(main.flow),
     });
     main
 }
