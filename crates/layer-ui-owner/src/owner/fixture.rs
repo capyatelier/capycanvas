@@ -251,15 +251,22 @@ impl ctk_runtime::platform::JobRunner for BrowserLane {
     }
 }
 
-struct HeldWorker(ctk_runtime::platform::WorkerLane, Arc<StorageGate>, Arc<std::sync::atomic::AtomicUsize>);
+#[derive(Default)]
+struct WorkerCount {
+    submitted: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
+}
+
+struct HeldWorker(ctk_runtime::platform::WorkerLane, Arc<StorageGate>, Arc<WorkerCount>);
 
 impl ctk_runtime::platform::WorkerRunner for HeldWorker {
     fn submit(&self, job: ctk_runtime::platform::WorkerJob, input: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
-        self.2.fetch_add(1, Ordering::AcqRel);
-        let gate = self.1.clone();
+        self.2.submitted.fetch_add(1, Ordering::AcqRel);
+        let (gate, count) = (self.1.clone(), self.2.clone());
         self.0.submit(job, input, Box::new(move |outcome| {
             gate.pass();
             done(outcome);
+            count.finished.fetch_add(1, Ordering::AcqRel);
         }));
     }
 
@@ -279,7 +286,7 @@ struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woke
 struct HeldLanes {
     inner: ctk_runtime::platform::ThreadLoopHost,
     gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>,
-    worker_counts: Mutex<std::collections::BTreeMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    worker_counts: Mutex<std::collections::BTreeMap<String, Arc<WorkerCount>>>,
     browser: Option<Arc<BrowserJobs>>,
     browser_lanes: Option<&'static [&'static str]>,
     fail_workers: bool,
@@ -290,7 +297,7 @@ impl HeldLanes {
         self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| Arc::new(StorageGate::new())).clone()
     }
 
-    fn worker_count(&self, name: &str) -> Arc<std::sync::atomic::AtomicUsize> {
+    fn worker_count(&self, name: &str) -> Arc<WorkerCount> {
         self.worker_counts.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 }
@@ -780,7 +787,12 @@ impl OwnerFixture {
     }
 
     pub(super) fn worker_lane_jobs(&self, name: &str) -> usize {
-        self.lanes.worker_count(name).load(Ordering::Acquire)
+        self.lanes.worker_count(name).submitted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn worker_lane_working(&self, name: &str) -> bool {
+        let count = self.lanes.worker_count(name);
+        count.finished.load(Ordering::Acquire) < count.submitted.load(Ordering::Acquire)
     }
 
     pub(super) fn turn(&mut self) {

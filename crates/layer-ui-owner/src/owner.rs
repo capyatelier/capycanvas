@@ -6144,16 +6144,14 @@ mod tests {
     }
 
     fn wait_proof_idle(owner: &mut super::fixture::OwnerFixture, mut on_turn: impl FnMut(&super::fixture::OwnerFixture)) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
+        let (mut settled_turns, mut stalled_turns) = (0, 0);
+        while settled_turns < 2 {
+            let working = owner.worker_lane_working("capy-live-edit");
             owner.turn();
             on_turn(owner);
-            if !owner.runtime().snapshot.proof_print.busy {
-                owner.turn();
-                on_turn(owner);
-                if !owner.runtime().snapshot.proof_print.busy { break; }
-            }
-            assert!(std::time::Instant::now() < deadline, "proof work never settled");
+            settled_turns = if owner.runtime().snapshot.proof_print.busy { 0 } else { settled_turns + 1 };
+            stalled_turns = if working { 0 } else { stalled_turns + 1 };
+            assert!(stalled_turns < 64, "proof work never settled");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
