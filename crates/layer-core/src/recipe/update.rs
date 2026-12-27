@@ -1,6 +1,7 @@
 use super::{Converted, Effect, Part, Recipe, Response, Rule, Tip, TipImage, TipOrder, from_snapshot};
 use crate::{AssetId, BrushSnapshot};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub fn updated(recipe: &Recipe, before: &BrushSnapshot, after: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Converted {
     let [old, new] = [before, after].map(|brush| from_snapshot(brush, &recipe.id, &recipe.name, recipe.tool, picture));
@@ -8,14 +9,15 @@ pub fn updated(recipe: &Recipe, before: &BrushSnapshot, after: &BrushSnapshot, p
     let (old, new) = (old.recipe, new.recipe);
     let mut out = recipe.clone();
     if old.second_color != new.second_color { out.second_color = new.second_color; }
-    put_part(&mut out.main, old.main, new.main);
+    put_part(&mut out.main, old.main, new.main, &after.tip_ids);
     match (&mut out.second, old.second, new.second) {
         (Some(out), Some(old), Some(new)) => {
             if old.combine != new.combine { out.combine = new.combine; }
             if old.strength != new.strength { out.strength = new.strength; }
             if old.size_ratio != new.size_ratio { out.size_ratio = new.size_ratio; }
             if old.size_offset_px != new.size_offset_px { out.size_offset_px = new.size_offset_px; }
-            put_part(&mut out.part, old.part, new.part);
+            let second_ids = after.second_brush.as_ref().map_or(&[][..], |second| &second.brush.tip_ids);
+            put_part(&mut out.part, old.part, new.part, second_ids);
         }
         (second, old, new) if old != new => {
             *second = new.map(|mut added| {
@@ -30,31 +32,50 @@ pub fn updated(recipe: &Recipe, before: &BrushSnapshot, after: &BrushSnapshot, p
     Converted { recipe: out.canonical(), left_out }
 }
 
-fn put_part(out: &mut Part, old: Part, new: Part) {
+fn put_part(out: &mut Part, old: Part, new: Part, after_tip_ids: &[Arc<str>]) {
     if old.engine == new.engine {
         put_changes(&mut out.settings, &old.settings, &new.settings);
         put_changes(&mut out.procreate, &old.procreate, &new.procreate);
         put_changes(&mut out.curves, &old.curves, &new.curves);
         if old.texture != new.texture { out.texture = new.texture; }
         put_rules(&mut out.rules, &old.rules, &new.rules);
-        put_tip(&mut out.tip, old.tip, new.tip);
+        put_tip(&mut out.tip, old.tip, new.tip, after_tip_ids);
     } else {
         *out = Part { id: out.id.clone(), ..new };
     }
 }
 
-fn put_tip(out: &mut Tip, old: Tip, new: Tip) {
+fn put_tip(out: &mut Tip, old: Tip, new: Tip, after_tip_ids: &[Arc<str>]) {
     if old.second_color != new.second_color { out.second_color = new.second_color; }
     if old.shape != new.shape { out.shape = new.shape; }
     if old.order != new.order { out.order = new.order; }
     if old.images != new.images {
-        let mut kept = std::mem::take(&mut out.images);
-        let matched: Vec<Result<TipImage, TipImage>> = new.images.into_iter().map(|added| {
-            match kept.iter().position(|existing| existing.image == added.image) {
-                Some(at) => Ok(kept.remove(at)),
-                None => Err(added),
+        let mut kept: Vec<Option<TipImage>> = std::mem::take(&mut out.images).into_iter().map(Some).collect();
+        let explicit_ids = after_tip_ids.len() == new.images.len();
+        let mut matched: Vec<Result<TipImage, TipImage>> = new.images.into_iter().map(Err).collect();
+        for (i, slot) in matched.iter_mut().enumerate() {
+            let Err(added) = slot else { continue };
+            let target_id = if explicit_ids { after_tip_ids[i].as_ref() } else { added.id.as_str() };
+            if target_id.is_empty() { continue; }
+            if let Some(at) = kept.iter().position(|existing| {
+                existing.as_ref().is_some_and(|existing| existing.id == target_id && existing.image == added.image)
+            }) {
+                let mut existing = kept[at].take().unwrap();
+                existing.color = added.color;
+                *slot = Ok(existing);
             }
-        }).collect();
+        }
+        for (i, slot) in matched.iter_mut().enumerate() {
+            let Err(added) = slot else { continue };
+            if explicit_ids && after_tip_ids[i].is_empty() { continue; }
+            if let Some(at) = kept.iter().position(|existing| {
+                existing.as_ref().is_some_and(|existing| existing.image == added.image)
+            }) {
+                let mut existing = kept[at].take().unwrap();
+                existing.color = added.color;
+                *slot = Ok(existing);
+            }
+        }
         let mut used: Vec<String> = matched.iter().filter_map(|item| item.as_ref().ok().map(|image| image.id.clone())).collect();
         out.images = matched.into_iter().map(|item| match item {
             Ok(image) => image,

@@ -3,11 +3,14 @@ use super::{Curve, Effect, Original, Part, Picture, Recipe, Response, Rule, Seco
 use serde_json::{Map, Value as Json};
 
 fn version(recipe: &Recipe) -> u8 {
+    let colored = recipe.main.tip.images.iter().any(|image| image.color.is_some())
+        || recipe.main.texture.as_ref().is_some_and(|texture| texture.color.is_some());
     std::iter::once(&recipe.main)
         .chain(recipe.second.as_ref().map(|second| &second.part))
         .flat_map(|part| part.settings.keys().filter_map(|id| table::setting_on(part.engine, id)))
         .map(|setting| setting.version)
         .chain(recipe.second.as_ref().map(|second| second.combine.version()))
+        .chain(colored.then_some(2))
         .max()
         .unwrap_or(1)
 }
@@ -100,7 +103,11 @@ fn part(part: &Part, second: Option<&Second>) -> String {
         ("tip", Some(tip)),
         ("texture", part.texture.as_ref().map(|texture| {
             let (kind, name) = match &texture.picture { Picture::Image(name) => ("image", name), Picture::Paper(name) => ("paper", name) };
-            object([("images", Some(list([object([("id", Some(text(&texture.id))), (kind, Some(text(name)))])])))])
+            object([("images", Some(list([object([
+                ("id", Some(text(&texture.id))),
+                (kind, Some(text(name))),
+                ("color", texture.color.map(|color| text(color.id()))),
+            ])])))])
         })),
         ("rules", rules(&part.rules)),
     ])
@@ -110,6 +117,7 @@ fn tip_image(image: &TipImage) -> String {
     object([
         ("id", Some(text(&image.id))),
         ("image", Some(text(&image.image))),
+        ("color", image.color.map(|color| text(color.id()))),
         ("when", when(&image.when)),
         ("weight", image.weight.map(number)),
         ("rules", rules(&image.rules)),

@@ -760,11 +760,11 @@ const ASSET_AND_PIPELINE_SCOPE: [&str; 10] = [
 ];
 
 const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 12] = [
-    ("layer-ui/src/paper_library.rs", 1, "stored_tip host storage helper"),
+    ("layer-ui/src/paper_library.rs", 3, "stored_tip, stored_tip_picture and stored_strip_picture host storage helpers"),
     ("layer-ui/src/proof_workflow.rs", 1, "native ProofPreparation::build and web worker proof_lut_worker_job"),
-    ("layer-core/src/tip_masks.rs", 2, "embedded_pixels decodes built-in tip and texture PNGs; decode_tip_png applies the stored size limit"),
+    ("layer-core/src/tip_masks.rs", 4, "embedded_pixels decodes built-in tip and texture PNGs; tip and strip PNG decoders apply stored size limits"),
     ("layer-host/src/papers.rs", 1, "host storage worker decodes stored tip PNGs"),
-    ("layer-host/src/brush_files/abr.rs", 1, "host ABR import worker decodes tip PNGs"),
+    ("layer-host/src/brush_files/abr.rs", 1, "host ABR export worker decodes tip PNGs"),
     ("layer-render-wgpu/src/builtin_masks.rs", 1, "builtin tip preparation traces mask_outline once"),
     ("layer-render-wgpu/src/lib.rs", 2, "GPU worker traces MaskAsset::outline and copies raw prepare_asset rows"),
     ("layer-render-wgpu/src/deferred.rs", 2, "native immediate pipeline compiler"),
@@ -785,7 +785,7 @@ fn non_test_cfg(predicate: &str) -> bool {
 fn asset_or_sync_pipeline_calls(line: &str) -> usize {
     let code = line.split("//").next().unwrap_or(line).trim_start();
     if code.starts_with("pub fn ") || code.starts_with("fn ") || code.starts_with("pub(crate) fn ") || code.starts_with("pub(super) fn ") { 0 }
-    else { count(code, &["decode_tip_png(", "decode_gray_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline(", "ProofLut::build(", "proof_lut_worker_job("]) }
+    else { count(code, &["decode_tip_png(", "decode_tip_picture_png(", "decode_strip_picture_png(", "decode_picture_png(", "decode_gray_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline(", "ProofLut::build(", "proof_lut_worker_job("]) }
 }
 
 #[test]

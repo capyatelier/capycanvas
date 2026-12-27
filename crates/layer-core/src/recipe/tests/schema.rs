@@ -79,11 +79,15 @@ fn tip(engine: Engine, on_main: bool) -> Json {
         main_only(MainOnly::Color)
     }));
     if !engine.shapes().contains(&Shape::Images) { return object([shape].into_iter().chain(second_color), &["shape"]); }
+    let color = (engine == Engine::Stamp).then(|| (
+        "color",
+        if on_main { words(PictureColor::ALL.iter().map(|c| c.id())) } else { main_only(MainOnly::Color) },
+    ));
     let own = (engine != Engine::Procreate).then(|| [
         ("when", spans(engine)), ("weight", from_to(WEIGHT)),
         ("rules", list(1, IMAGE_RULES, rule(engine, on_main, true))),
     ]);
-    let image = object(named_image().into_iter().chain(own.into_iter().flatten()), &["id", "image"]);
+    let image = object(named_image().into_iter().chain(color).chain(own.into_iter().flatten()), &["id", "image"]);
     let images = [("order", words(TipOrder::ALL.iter().map(|order| order.id()))), ("images", list(1, engine.tip_images(), image))];
     with(object([shape].into_iter().chain(images).chain(second_color), &["shape"]), json!({
         "if": {"properties": {"shape": {"const": "images"}}}, "then": {"required": ["images"]}, "else": {"not": {"required": ["images"]}},
@@ -97,7 +101,14 @@ fn part(engine: Engine, on_main: bool) -> Json {
         ("id", defined("id")), ("engine", json!({"const": engine.id()})), ("settings", object(settings, &[])), ("tip", tip(engine, on_main)),
         ("rules", list(0, PART_RULES, rule(engine, on_main, false))),
     ];
-    if engine.textured() { members.push(("texture", defined("texture"))); }
+    if engine.textured() {
+        let tex = if engine == Engine::Stamp {
+            if on_main { "stamp_texture" } else { "second_stamp_texture" }
+        } else {
+            "texture"
+        };
+        members.push(("texture", defined(tex)));
+    }
     if engine == Engine::Procreate {
         let curve = |curve: &table::PressureCurve| (curve.id, curve.main_only.filter(|_| !on_main).map_or_else(|| defined("spline"), main_only));
         let curves = with(object(CURVES.iter().map(curve), &[]), json!({"minProperties": 1}));
@@ -172,13 +183,14 @@ impl Place {
             Fact::Texture => self.part(json!({"required": ["texture"]})),
             Fact::SecondColor => json!({"required": ["colors"], "properties": {"colors": {"required": ["second"]}}}),
             Fact::TipSecondColor => self.tip(json!({"required": ["second_color"]})),
+            Fact::PlainTip => self.tip(json!({"not": {"required": ["images"], "properties": {"images": {"contains": {"required": ["color"]}}}}})),
             Fact::Tip(shapes) => self.tip(json!({"properties": {"shape": words(shapes.iter().map(|shape| shape.id()))}})),
             Fact::Images(least) => self.tip(json!({"required": ["images"], "properties": {"images": {"minItems": least}}})),
             Fact::RandomOrder => self.tip(json!({"required": ["order"], "properties": {"order": {"const": "random"}}})),
             Fact::Tool(tools) => json!({"properties": {"tool": words(tools.iter().map(|tool| tool.id()))}}),
             Fact::NotTool(tools) => json!({"properties": {"tool": {"not": words(tools.iter().map(|tool| tool.id()))}}}),
             Fact::OnEngine(mask) => self.on(engines(mask)),
-            Fact::Above(_) | Fact::RuleBy(..) => unreachable!("{fact:?} makes a note, not a mistake"),
+            Fact::Above(_) | Fact::RuleBy(..) | Fact::PictureSecondColor => unreachable!("{fact:?} makes a note, not a mistake"),
         }
     }
 
@@ -222,6 +234,19 @@ impl Place {
             ("`weight`".to_owned(), all, weighted, table::WEIGHT_NEEDS),
         ];
         if self.0 == 0 {
+            let colored_tip = self.tip(json!({"required": ["images"], "properties": {"images": {"contains": {"required": ["color"]}}}}));
+            let colored_texture = self.part(json!({"required": ["texture"], "properties": {"texture": {"required": ["images"], "properties": {"images": {"contains": {"required": ["color"]}}}}}}));
+            out.push(json!({
+                "title": "`color` on a tip image needs version 2",
+                "if": {"allOf": [{"properties": {"parts": {"minItems": 1}}}, self.on([Engine::Stamp]), colored_tip]},
+                "then": {"properties": {"version": {"minimum": 2}}},
+            }));
+            out.push(json!({
+                "title": "`color` on a texture image needs version 2",
+                "if": {"allOf": [{"properties": {"parts": {"minItems": 1}}}, self.on([Engine::Stamp]), colored_texture.clone()]},
+                "then": {"properties": {"version": {"minimum": 2}}},
+            }));
+            others.push(("`color` on a texture image".into(), Engine::Stamp.bit(), colored_texture, table::TEXTURE_COLOR_NEEDS));
             others.push(("`second_color` on the tip".into(), all, self.holds(&Fact::TipSecondColor), table::TIP_SECOND_COLOR_NEEDS));
             others.push(("A second color in `colors`".into(), all, self.holds(&Fact::SecondColor), table::SECOND_COLOR_NEEDS));
             others.push(("`engine` `retouch`".into(), Engine::Retouch.bit(), json!({}), table::RETOUCH_NEEDS));
@@ -303,12 +328,23 @@ fn schema() -> Json {
         with(object(inputs.map(|input| (input.id(), pair(json!({"type": ["number", "null"]})))), &[]), json!({"minProperties": 1}))
     };
     let papers = std::iter::once("document").chain(crate::paper::built_in_papers().iter().filter(|paper| paper.texture.is_some()).map(|paper| paper.id.as_ref()));
-    let textures = json!({"oneOf": [object(named_image(), &["id", "image"]), object([("id", defined("id")), ("paper", words(papers))], &["id", "paper"])]});
+    let paper_item = || object([("id", defined("id")), ("paper", words(papers.clone()))], &["id", "paper"]);
+    let textures = json!({"oneOf": [object(named_image(), &["id", "image"]), paper_item()]});
+    let stamp_textures = json!({"oneOf": [
+        object(named_image().into_iter().chain([("color", words(PictureColor::ALL.iter().map(|c| c.id())))]), &["id", "image"]),
+        paper_item(),
+    ]});
+    let second_stamp_textures = json!({"oneOf": [
+        object(named_image().into_iter().chain([("color", main_only(MainOnly::Color))]), &["id", "image"]),
+        paper_item(),
+    ]});
     let mut definitions: Map<_, _> = [
         ("id", json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"})), ("sha256", json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})),
         ("when", span(Engine::Stamp)), ("when_drawn", span(Engine::Ink)),
         ("spline", list(2, PRESSURE_CURVE_POINTS, pair(from_to(Response::FULL)))),
         ("texture", object([("images", list(1, 1, textures))], &["images"])),
+        ("stamp_texture", object([("images", list(1, 1, stamp_textures))], &["images"])),
+        ("second_stamp_texture", object([("images", list(1, 1, second_stamp_textures))], &["images"])),
     ].map(|(name, schema)| (name.to_owned(), schema)).into_iter().collect();
     definitions.extend(MainOnly::ALL.map(|reason| {
         (format!("main_only_{reason:?}").to_lowercase(), json!({"not": {}, "title": format!("is set on the main brush only: {}", reason.why())}))

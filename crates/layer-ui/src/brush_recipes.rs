@@ -27,7 +27,7 @@ pub fn picture_name(asset: &AssetId) -> String {
 }
 
 pub fn picture_asset(kind: PictureUse, name: &str) -> Option<AssetId> {
-    let own = if kind == PictureUse::Tip { tip_asset_id(name) } else { paper_asset_id(name) };
+    let own = if kind.is_tip() { tip_asset_id(name) } else { paper_asset_id(name) };
     Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
 }
 

@@ -46,7 +46,7 @@ impl SavedRecipe {
         let mut found: BTreeSet<_> = recipe.iter().flat_map(Recipe::pictures).map(|(kind, name)| (kind, name.to_owned())).collect();
         let mut others = serde_json::from_str(&self.text).map_or_default(|json| image_names(&json));
         others.retain(|name| !found.iter().any(|(_, known)| known == name));
-        found.extend(others.into_iter().flat_map(|name| [(PictureUse::Tip, name.clone()), (PictureUse::Texture, name)]));
+        found.extend(others.into_iter().map(|name| (PictureUse::Opaque, name)));
         found
     }
 
@@ -54,6 +54,13 @@ impl SavedRecipe {
 
     pub fn read(&self, name: &str) -> Option<Recipe> {
         if let Reading::Recipe(recipe) = read_saved(self.text.as_bytes(), name) { Some(*recipe) } else { None }
+    }
+
+    pub fn uses_picture_color(&self) -> bool {
+        self.read("").is_some_and(|recipe| {
+            recipe.main.tip.images.iter().any(|image| image.color.is_some())
+                || recipe.main.texture.as_ref().is_some_and(|texture| texture.color.is_some())
+        })
     }
 }
 

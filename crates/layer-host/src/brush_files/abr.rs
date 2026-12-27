@@ -8,7 +8,7 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::paper::paper_id_from_asset;
 use layer_core::recipe::{Effect, How, Input, Join, Recipe, Rule, When, beside};
-use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, decode_tip_png, encode_tip_png, tip_id_from_asset};
+use layer_core::tip_masks::{MAX_STORED_TIP_SIDE, encode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
     BrushTip, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
@@ -501,7 +501,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     settings.insert("anti_aliasing".into(), if lb.anti_alias { 1.0 } else { 0.0 });
                     let name = if lb.name.trim().is_empty() { format!("Brush {}", idx + 1) } else { lb.name.trim().to_string() };
                     told["tip"] = json!({ "width": sample.width, "height": sample.height, "sampledData": legacy_id(idx) });
-                    (name, SavedBrushTip::Image { asset })
+                    (name, SavedBrushTip::image(asset))
                 }
             };
             let mut brush = imported_brush(name, settings, tip);
@@ -536,7 +536,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     let (asset, ds) = sampled_tip(sample, (flip_x_static, flip_y_static), &mut tip_cache, &mut assets, budget)?;
                     any_downsampled |= ds;
                     tip_settings(&mut settings, brsh, Some(sample));
-                    SavedBrushTip::Image { asset }
+                    SavedBrushTip::image(asset)
                 } else {
                     missing_tips += 1;
                     continue;
@@ -615,7 +615,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         Some(stored)
                     } else { None };
                     if let Some((asset, reduced)) = tex_asset {
-                        texture = Some(SavedBrushTexture::Image { asset });
+                        texture = Some(SavedBrushTexture::image(asset));
                         let scale = desc_pct(preset, "textureScale");
                         if scale.is_some() || reduced != 1.0 {
                             settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
@@ -767,7 +767,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                             let flips = |key| desc_bool(second, key) == Some(true);
                             let (asset, ds) = sampled_tip(sample, (flips("flipX"), flips("flipY")), &mut tip_cache, &mut assets, budget)?;
                             any_downsampled |= ds;
-                            SavedBrushTip::Image { asset }
+                            SavedBrushTip::image(asset)
                         } else {
                             SavedBrushTip::Round
                         };
@@ -795,7 +795,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let mut settings = stamp_brush_base();
             settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
             budget.charge_brushes(1)?;
-            let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::Image { asset });
+            let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::image(asset));
             let recipe = imported.convert(&mut brush, &assets, &mut picture_names, budget)?;
             recipes.push(from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } })));
             manifest.brushes.push(brush);
@@ -942,7 +942,8 @@ pub fn export_abr(
                     raw
                 } else if let Some(id) = tip_id_from_asset(asset) {
                     let png = load_asset_png(BrushAssetKind::Tip, id)?;
-                    decode_tip_png(&png).map_err(|_| BrushImportRefusal::InvalidImage)?
+                    let picture = layer_core::tip_masks::decode_tip_picture_png(&png).map_err(|_| BrushImportRefusal::InvalidImage)?;
+                    (picture.width, picture.height, picture.alpha_mask())
                 } else {
                     return Err(BrushImportRefusal::MissingAsset);
                 };
@@ -1029,8 +1030,14 @@ pub fn export_abr(
             let pid = if let Some(existing) = pattern_ids.get(id) {
                 existing.clone()
             } else if let Ok(png) = load_asset_png(BrushAssetKind::Texture, id)
-                && let Ok(img) = stored_paper(id, &png)
-                && let Some((w, h, px)) = layer_ui::paper_library::texture_mask(&img)
+                && let Some((w, h, px)) = stored_paper(id, &png)
+                    .ok()
+                    .and_then(|img| layer_ui::paper_library::texture_mask(&img))
+                    .or_else(|| {
+                        layer_ui::paper_library::stored_strip_picture(id, &png)
+                            .ok()
+                            .map(|picture| (picture.width, picture.height, picture.alpha_mask().into()))
+                    })
             {
                 let pid = abr_uuid(patterns.len() + 1, id);
                 patterns.push(PsdPattern {

@@ -1,4 +1,4 @@
-use super::{Original, Picture, Recipe};
+use super::{Original, Picture, PictureColor, Recipe};
 use std::{collections::{BTreeMap, HashMap}, sync::LazyLock};
 
 const NAMES: &str = include_str!("../../../../assets/brushes/picture-names.txt");
@@ -13,15 +13,60 @@ pub fn built_in_picture(name: &str) -> Option<&'static str> { BY_NAME.get(name).
 pub fn built_in_picture_name(asset: &str) -> Option<&'static str> { BY_ASSET.get(asset).copied() }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum PictureUse { Tip, Texture, Original }
+pub enum PictureUse {
+    Tip,
+    ColoredTip(PictureColor),
+    Texture,
+    ColoredTexture(PictureColor),
+    Original,
+    Opaque,
+}
+
+impl PictureUse {
+    pub const fn tip(color: Option<PictureColor>) -> Self {
+        match color {
+            Some(color) => Self::ColoredTip(color),
+            None => Self::Tip,
+        }
+    }
+
+    pub const fn texture(color: Option<PictureColor>) -> Self {
+        match color {
+            Some(color) => Self::ColoredTexture(color),
+            None => Self::Texture,
+        }
+    }
+
+    pub const fn is_tip(self) -> bool {
+        matches!(self, Self::Tip | Self::ColoredTip(_))
+    }
+
+    pub const fn is_texture(self) -> bool {
+        matches!(self, Self::Texture | Self::ColoredTexture(_))
+    }
+
+    pub const fn color(self) -> Option<PictureColor> {
+        match self {
+            Self::ColoredTip(color) | Self::ColoredTexture(color) => Some(color),
+            Self::Tip | Self::Texture | Self::Original | Self::Opaque => None,
+        }
+    }
+}
 
 impl Recipe {
     pub fn pictures(&self) -> impl Iterator<Item = (PictureUse, &str)> {
         let parts = std::iter::once(&self.main).chain(self.second.as_ref().map(|second| &second.part));
         let painted = parts.flat_map(|part| {
-            let tips = part.tip.images.iter().map(|image| &image.image).chain(part.tip.second_color.as_ref().map(|color| &color.image));
-            let texture = part.texture.iter().filter_map(|texture| if let Picture::Image(name) = &texture.picture { Some(name) } else { None });
-            tips.map(|name| (PictureUse::Tip, name.as_str())).chain(texture.map(|name| (PictureUse::Texture, name.as_str())))
+            let tips = part.tip.images.iter().map(|image| (PictureUse::tip(image.color), image.image.as_str()))
+                .chain(part.tip.second_color.as_ref().map(|color| (PictureUse::Tip, color.image.as_str())));
+            let texture = part.texture.iter().filter_map(|texture| {
+                if let Picture::Image(name) = &texture.picture {
+                    Some((PictureUse::texture(texture.color), name.as_str()))
+                } else {
+                    None
+                }
+            });
+            tips.chain(texture)
         });
         let originals = self.source.iter().flat_map(|source| std::iter::once(&source.original).chain(&source.second)).flat_map(|Original { images, .. }| images);
         painted.chain(originals.map(|[_, name]| (PictureUse::Original, name.as_str())))

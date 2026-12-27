@@ -701,19 +701,61 @@ pub(crate) fn ignores_second_brush_setting(brush: &BrushSnapshot, id: &str) -> b
 }
 
 pub(crate) fn set_tip_image(brush: &mut BrushSnapshot, tip: BrushTip) {
-    if !brush.tip_images.is_empty() && brush.tip.assets() != tip.assets() {
+    set_tip_image_with_ids(brush, tip, &[]);
+}
+
+fn remap_tip_slots<T: Clone>(
+    old_assets: &[layer_core::AssetId],
+    old_ids: &[std::sync::Arc<str>],
+    old_values: &[T],
+    new_assets: &[layer_core::AssetId],
+    new_ids: &[std::sync::Arc<str>],
+    fallback: impl Fn() -> T,
+) -> Vec<T> {
+    let explicit_ids = new_ids.len() == new_assets.len() && new_ids.iter().any(|id| !id.is_empty());
+    let has_old_ids = old_ids.len() == old_assets.len();
+    let mut used = vec![false; old_assets.len()];
+    let mut next: Vec<Option<T>> = vec![None; new_assets.len()];
+    if explicit_ids && has_old_ids {
+        for (i, asset) in new_assets.iter().enumerate() {
+            if new_ids[i].is_empty() { continue; }
+            if let Some(at) = (0..old_assets.len()).find(|&j| !used[j] && old_assets[j] == *asset && old_ids[j].as_ref() == new_ids[i].as_ref()) {
+                used[at] = true;
+                next[i] = Some(old_values[at].clone());
+            }
+        }
+    }
+    for (i, asset) in new_assets.iter().enumerate() {
+        if next[i].is_some() || (explicit_ids && new_ids[i].is_empty()) { continue; }
+        if let Some(at) = (0..old_assets.len()).find(|&j| !used[j] && old_assets[j] == *asset) {
+            used[at] = true;
+            next[i] = Some(old_values[at].clone());
+        }
+    }
+    next.into_iter().map(|slot| slot.unwrap_or_else(&fallback)).collect()
+}
+
+pub(crate) fn set_tip_image_with_ids(brush: &mut BrushSnapshot, tip: BrushTip, ids: &[std::sync::Arc<str>]) {
+    let same_assets = brush.tip.assets() == tip.assets();
+    let explicit_ids = ids.len() == tip.assets().len() && ids.iter().any(|id| !id.is_empty());
+    if !brush.tip_images.is_empty() && (!same_assets || explicit_ids) {
         let plain = || layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) };
-        let mut kept: Vec<_> = brush.tip.assets().iter().cloned().zip(brush.tip_images.iter().cloned()).collect();
-        let next: Vec<_> = tip.assets().iter().map(|asset| {
-            kept.iter().position(|(old, _)| old == asset)
-                .map_or_else(plain, |at| kept.remove(at).1)
-        }).collect();
         let empty = plain();
-        brush.tip_images = if next.iter().any(|img| *img != empty) {
-            next.into()
+        let resolved = remap_tip_slots(brush.tip.assets(), &brush.tip_ids, &brush.tip_images, tip.assets(), ids, plain);
+        brush.tip_images = if resolved.iter().any(|img| *img != empty) {
+            resolved.into()
         } else {
             Default::default()
         };
+    }
+    if !same_assets {
+        if !brush.tip_colors.is_empty() {
+            let resolved = remap_tip_slots(brush.tip.assets(), &brush.tip_ids, &brush.tip_colors, tip.assets(), ids, || None);
+            brush.tip_colors = if resolved.iter().any(Option::is_some) { resolved.into() } else { Default::default() };
+        }
+        if !explicit_ids {
+            brush.tip_ids = Default::default();
+        }
     }
     brush.tip = tip;
 }

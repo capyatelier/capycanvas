@@ -430,7 +430,7 @@ pub struct BrushFields {
     pub tip: Option<SavedBrushTip>,
     #[serde(default, deserialize_with = "saved_tip", skip_serializing_if = "Option::is_none")]
     pub second_tip: Option<SavedBrushTip>,
-    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "saved_texture", skip_serializing_if = "Option::is_none")]
     pub texture: Option<SavedBrushTexture>,
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub brush_type: Option<BrushType>,
@@ -441,18 +441,23 @@ impl BrushFields {
         SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
     }
 
+    pub(crate) fn uses_picture_color(&self) -> bool {
+        self.tip.as_ref().is_some_and(SavedBrushTip::has_color)
+            || self.texture.as_ref().is_some_and(SavedBrushTexture::has_color)
+    }
+
     pub(crate) fn rename_pictures(&mut self, names: &std::collections::BTreeMap<String, String>) {
         for tip in [&mut self.tip, &mut self.second_tip].into_iter().flatten() {
             let assets = match tip {
                 SavedBrushTip::Round => &mut [],
-                SavedBrushTip::Image { asset } => std::slice::from_mut(asset),
+                SavedBrushTip::Image { asset, .. } => std::slice::from_mut(asset),
                 SavedBrushTip::Images { assets, .. } => assets.as_mut_slice(),
             };
             for asset in assets {
                 if let Some(name) = layer_core::tip_masks::tip_id_from_asset(asset).and_then(|id| names.get(id)) { *asset = layer_core::tip_masks::tip_asset_id(name); }
             }
         }
-        if let Some(SavedBrushTexture::Image { asset }) = &mut self.texture
+        if let Some(SavedBrushTexture::Image { asset, .. }) = &mut self.texture
             && let Some(name) = layer_core::paper::paper_id_from_asset(asset).and_then(|id| names.get(id))
         { *asset = layer_core::paper::paper_asset_id(name); }
     }
@@ -628,6 +633,8 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
         out.path = source.path;
         if source.is_stamp() {
             out.tip = source.tip.clone();
+            out.tip_colors = source.tip_colors.clone();
+            out.tip_ids = source.tip_ids.clone();
             out.second_brush = source.second_brush.clone();
             out.second_color = source.second_color.clone();
         }
@@ -644,7 +651,11 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     if let Some(grain) = &source.grain
         && (out.grain.is_some() || target == BrushType::Stamp)
     {
-        out.grain = Some(grain.clone());
+        let mut grain = grain.clone();
+        if target != BrushType::Stamp {
+            grain.color = None;
+        }
+        out.grain = Some(grain);
     }
     if out.contact.is_some_and(|c| c.paper > 0.0) && out.grain.is_none() {
         out.grain = template.grain.clone();
@@ -825,15 +836,46 @@ pub enum BrushTipShape {
     Images,
 }
 
+fn lenient_picture_color<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<layer_core::PictureColor>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(layer_core::PictureColor::from_id))
+}
+
+fn lenient_picture_colors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Option<layer_core::PictureColor>>, D::Error> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::Value::deserialize(deserializer) else {
+        return Ok(Vec::new());
+    };
+    let colors: Vec<_> = items.iter().map(|v| v.as_str().and_then(layer_core::PictureColor::from_id)).collect();
+    Ok(if colors.iter().any(Option::is_some) { colors } else { Vec::new() })
+}
+
+fn valid_slot_id(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedBrushTip {
     Round,
-    Image { asset: String },
+    Image {
+        asset: String,
+        #[serde(default, deserialize_with = "lenient_picture_color", skip_serializing_if = "Option::is_none")]
+        color: Option<layer_core::PictureColor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_id: Option<String>,
+    },
     Images {
         assets: Vec<String>,
         #[serde(default)]
         order: layer_core::BrushTipOrder,
+        #[serde(default, deserialize_with = "lenient_picture_colors", skip_serializing_if = "Vec::is_empty")]
+        colors: Vec<Option<layer_core::PictureColor>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slot_ids: Vec<Option<String>>,
     },
 }
 
@@ -851,27 +893,82 @@ pub(crate) fn saved_tips<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl SavedBrushTip {
+    pub fn image(asset: String) -> Self {
+        Self::Image { asset, color: None, slot_id: None }
+    }
+
+    pub fn images(assets: Vec<String>, order: layer_core::BrushTipOrder) -> Self {
+        Self::Images { assets, order, colors: Vec::new(), slot_ids: Vec::new() }
+    }
+
     pub(crate) fn with_first_image(self, asset: String) -> Self {
         match self {
-            Self::Images { mut assets, order } if !assets.is_empty() => {
+            Self::Images { mut assets, order, mut colors, mut slot_ids } if !assets.is_empty() => {
                 match assets.iter().position(|existing| *existing == asset) {
-                    Some(index) => assets.swap(0, index),
-                    None => assets[0] = asset,
+                    Some(index) => {
+                        assets.swap(0, index);
+                        if colors.len() == assets.len() { colors.swap(0, index); }
+                        if slot_ids.len() == assets.len() { slot_ids.swap(0, index); }
+                    }
+                    None => {
+                        assets[0] = asset;
+                        if let Some(first) = colors.first_mut() { *first = None; }
+                        if let Some(first) = slot_ids.first_mut() { *first = None; }
+                    }
                 }
-                Self::Images { assets, order }
+                Self::canonical_images(assets, order, colors, slot_ids)
             }
-            _ => Self::Image { asset },
+            _ => Self::image(asset),
         }
     }
+
+    pub(crate) fn canonical_images(
+        assets: Vec<String>,
+        order: layer_core::BrushTipOrder,
+        mut colors: Vec<Option<layer_core::PictureColor>>,
+        mut slot_ids: Vec<Option<String>>,
+    ) -> Self {
+        if colors.len() != assets.len() || !colors.iter().any(Option::is_some) {
+            colors.clear();
+        }
+        if slot_ids.len() != assets.len() || !slot_ids.iter().any(Option::is_some) {
+            slot_ids.clear();
+        }
+        Self::Images { assets, order, colors, slot_ids }
+    }
+
     fn from_saved(value: &serde_json::Value) -> Option<Self> {
+        let color_for = |asset: &str, raw: Option<&serde_json::Value>| -> Option<layer_core::PictureColor> {
+            layer_core::tip_masks::tip_id_from_asset(asset)?;
+            raw.and_then(serde_json::Value::as_str).and_then(layer_core::PictureColor::from_id)
+        };
+        let slot_for = |raw: Option<&serde_json::Value>| -> Option<String> {
+            raw.and_then(serde_json::Value::as_str).filter(|s| valid_slot_id(s)).map(str::to_owned)
+        };
         let tip = match value.get("kind")?.as_str()? {
             "round" => Self::Round,
-            "image" => Self::Image { asset: value.get("asset")?.as_str()?.into() },
-            "images" => Self::Images {
-                assets: value.get("assets")?.as_array()?.iter().filter_map(serde_json::Value::as_str)
-                    .filter(|asset| Self::valid_asset(asset)).map(str::to_owned).collect(),
-                order: value.get("order").and_then(|order| serde_json::from_value(order.clone()).ok()).unwrap_or_default(),
-            },
+            "image" => {
+                let asset: String = value.get("asset")?.as_str()?.into();
+                Self::Image {
+                    color: color_for(&asset, value.get("color")),
+                    slot_id: slot_for(value.get("slot_id")),
+                    asset,
+                }
+            }
+            "images" => {
+                let raw_assets = value.get("assets")?.as_array()?;
+                let raw_colors = value.get("colors").and_then(serde_json::Value::as_array);
+                let raw_ids = value.get("slot_ids").and_then(serde_json::Value::as_array);
+                let (mut assets, mut colors, mut slot_ids) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, item) in raw_assets.iter().enumerate() {
+                    let Some(asset) = item.as_str().filter(|asset| Self::valid_asset(asset)) else { continue };
+                    assets.push(asset.to_owned());
+                    colors.push(color_for(asset, raw_colors.and_then(|c| c.get(i))));
+                    slot_ids.push(slot_for(raw_ids.and_then(|ids| ids.get(i))));
+                }
+                let order = value.get("order").and_then(|order| serde_json::from_value(order.clone()).ok()).unwrap_or_default();
+                Self::canonical_images(assets, order, colors, slot_ids)
+            }
             _ => return None,
         };
         tip.is_valid().then_some(tip)
@@ -886,21 +983,135 @@ impl SavedBrushTip {
     pub(crate) fn from_tip(tip: &layer_core::BrushTip) -> Self {
         match tip {
             layer_core::BrushTip::AnalyticEllipse => Self::Round,
-            layer_core::BrushTip::Mask(asset) => Self::Image { asset: asset.0.to_string() },
-            layer_core::BrushTip::Masks { assets, order } => Self::Images {
-                assets: assets.iter().map(|a| a.0.to_string()).collect(),
-                order: *order,
+            layer_core::BrushTip::Mask(asset) => Self::image(asset.0.to_string()),
+            layer_core::BrushTip::Masks { assets, order } => Self::images(
+                assets.iter().map(|a| a.0.to_string()).collect(),
+                *order,
+            ),
+        }
+    }
+
+    pub(crate) fn from_brush_primary(brush: &layer_core::BrushSnapshot) -> Self {
+        let keep_ids = brush.tip_ids.len() == brush.tip.assets().len()
+            && (brush.has_colored_tip() || !brush.tip_images.is_empty());
+        let id_at = |i: usize| -> Option<String> {
+            keep_ids
+                .then(|| brush.tip_ids.get(i).map(AsRef::as_ref))
+                .flatten()
+                .filter(|id| valid_slot_id(id))
+                .map(str::to_owned)
+        };
+        match &brush.tip {
+            layer_core::BrushTip::AnalyticEllipse => Self::Round,
+            layer_core::BrushTip::Mask(asset) => Self::Image {
+                asset: asset.0.to_string(),
+                color: brush.tip_color(0),
+                slot_id: id_at(0),
             },
+            layer_core::BrushTip::Masks { assets, order } => {
+                let colors: Vec<_> = (0..assets.len()).map(|i| brush.tip_color(i)).collect();
+                let slot_ids: Vec<_> = (0..assets.len()).map(id_at).collect();
+                Self::canonical_images(assets.iter().map(|a| a.0.to_string()).collect(), *order, colors, slot_ids)
+            }
+        }
+    }
+
+    pub(crate) fn match_default_slots(self, default: &Self) -> Self {
+        let default_assets = default.assets();
+        if default_assets.is_empty() {
+            return self;
+        }
+        let match_slots = |assets: &[String], colors: &mut [Option<layer_core::PictureColor>], slot_ids: &mut [Option<String>]| {
+            let mut used = vec![false; default_assets.len()];
+            for (i, asset) in assets.iter().enumerate() {
+                if let Some(id) = slot_ids[i].as_deref()
+                    && let Some(j) = (0..default_assets.len()).find(|&j| {
+                        !used[j] && default_assets[j] == *asset && default.slot_id_at(j) == Some(id)
+                    })
+                {
+                    used[j] = true;
+                }
+            }
+            for (i, asset) in assets.iter().enumerate() {
+                if slot_ids[i].is_some() {
+                    continue;
+                }
+                if let Some(j) = (0..default_assets.len()).find(|&j| !used[j] && default_assets[j] == *asset) {
+                    used[j] = true;
+                    slot_ids[i] = default.slot_id_at(j).map(str::to_owned);
+                    if colors[i].is_none() {
+                        colors[i] = default.color_at(j);
+                    }
+                }
+            }
+        };
+        match self {
+            Self::Round => Self::Round,
+            Self::Image { asset, color, slot_id } => {
+                let mut colors = [color];
+                let mut slot_ids = [slot_id];
+                match_slots(std::slice::from_ref(&asset), &mut colors, &mut slot_ids);
+                Self::Image { asset, color: colors[0], slot_id: slot_ids[0].take() }
+            }
+            Self::Images { assets, order, colors, slot_ids } => {
+                let mut colors: Vec<_> = (0..assets.len()).map(|i| colors.get(i).copied().flatten()).collect();
+                let mut slot_ids: Vec<_> = (0..assets.len()).map(|i| slot_ids.get(i).cloned().flatten()).collect();
+                match_slots(&assets, &mut colors, &mut slot_ids);
+                Self::canonical_images(assets, order, colors, slot_ids)
+            }
+        }
+    }
+
+    pub(crate) fn without_colors(self) -> Self {
+        match self {
+            Self::Round => Self::Round,
+            Self::Image { asset, slot_id, .. } => Self::Image { asset, color: None, slot_id },
+            Self::Images { assets, order, slot_ids, .. } => Self::Images { assets, order, colors: Vec::new(), slot_ids },
+        }
+    }
+
+    pub(crate) fn has_color(&self) -> bool {
+        match self {
+            Self::Round => false,
+            Self::Image { color, .. } => color.is_some(),
+            Self::Images { colors, .. } => colors.iter().any(Option::is_some),
+        }
+    }
+
+    pub(crate) fn color_at(&self, index: usize) -> Option<layer_core::PictureColor> {
+        match self {
+            Self::Round => None,
+            Self::Image { color, .. } => (index == 0).then_some(*color).flatten(),
+            Self::Images { colors, .. } => colors.get(index).copied().flatten(),
+        }
+    }
+
+    pub(crate) fn slot_id_at(&self, index: usize) -> Option<&str> {
+        match self {
+            Self::Round => None,
+            Self::Image { slot_id, .. } => (index == 0).then_some(slot_id.as_deref()).flatten(),
+            Self::Images { slot_ids, .. } => slot_ids.get(index).and_then(Option::as_deref),
         }
     }
 
     pub(crate) fn is_valid(&self) -> bool {
+        let color_ok = |asset: &str, color: Option<layer_core::PictureColor>| {
+            color.is_none() || layer_core::tip_masks::tip_id_from_asset(asset).is_some()
+        };
         match self {
             Self::Round => true,
-            Self::Image { asset } => Self::valid_asset(asset),
-            Self::Images { assets, .. } => {
+            Self::Image { asset, color, slot_id } => {
+                Self::valid_asset(asset)
+                    && color_ok(asset, *color)
+                    && slot_id.as_deref().is_none_or(valid_slot_id)
+            }
+            Self::Images { assets, colors, slot_ids, .. } => {
                 (1..=layer_core::MAX_BRUSH_TIP_IMAGES).contains(&assets.len())
                     && assets.iter().all(|a| Self::valid_asset(a))
+                    && (colors.is_empty() || colors.len() == assets.len())
+                    && (slot_ids.is_empty() || slot_ids.len() == assets.len())
+                    && colors.iter().enumerate().all(|(i, c)| color_ok(&assets[i], *c))
+                    && slot_ids.iter().all(|id| id.as_deref().is_none_or(valid_slot_id))
             }
         }
     }
@@ -908,11 +1119,33 @@ impl SavedBrushTip {
     pub(crate) fn to_brush_tip(&self) -> layer_core::BrushTip {
         match self {
             Self::Round => layer_core::BrushTip::AnalyticEllipse,
-            Self::Image { asset } => layer_core::BrushTip::Mask(layer_core::AssetId::from(asset.as_str())),
-            Self::Images { assets, order } => layer_core::BrushTip::Masks {
+            Self::Image { asset, .. } => layer_core::BrushTip::Mask(layer_core::AssetId::from(asset.as_str())),
+            Self::Images { assets, order, .. } => layer_core::BrushTip::Masks {
                 assets: assets.iter().map(|a| layer_core::AssetId::from(a.as_str())).collect(),
                 order: *order,
             },
+        }
+    }
+
+    pub(crate) fn apply_primary(&self, brush: &mut BrushSnapshot) {
+        let tip = self.to_brush_tip();
+        let ids: Vec<Arc<str>> = match self {
+            Self::Round => Vec::new(),
+            Self::Image { slot_id: Some(id), .. } => vec![Arc::from(id.as_str())],
+            Self::Images { slot_ids, .. } if !slot_ids.is_empty() => {
+                slot_ids.iter().map(|id| Arc::from(id.as_deref().unwrap_or(""))).collect()
+            }
+            _ => Vec::new(),
+        };
+        crate::tool_settings::set_tip_image_with_ids(brush, tip, &ids);
+        let len = brush.tip.assets().len();
+        brush.tip_colors = if self.has_color() && len > 0 {
+            (0..len).map(|i| self.color_at(i)).collect()
+        } else {
+            Default::default()
+        };
+        if !ids.is_empty() {
+            brush.tip_ids = ids.into();
         }
     }
 
@@ -927,7 +1160,7 @@ impl SavedBrushTip {
     pub(crate) fn assets(&self) -> &[String] {
         match self {
             Self::Round => &[],
-            Self::Image { asset } => std::slice::from_ref(asset),
+            Self::Image { asset, .. } => std::slice::from_ref(asset),
             Self::Images { assets, .. } => assets,
         }
     }
@@ -1296,11 +1529,55 @@ pub struct BrushTipShapeOption {
 pub enum SavedBrushTexture {
     #[default]
     DocumentPaper,
-    Image { asset: String },
+    Image {
+        asset: String,
+        #[serde(default, deserialize_with = "lenient_picture_color", skip_serializing_if = "Option::is_none")]
+        color: Option<layer_core::PictureColor>,
+    },
     Off,
 }
 
+pub(crate) fn saved_texture<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<SavedBrushTexture>, D::Error> {
+    Ok(SavedBrushTexture::from_saved(&serde_json::Value::deserialize(deserializer)?))
+}
+
+pub(crate) fn saved_textures<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<std::collections::BTreeMap<u32, SavedBrushTexture>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(entries) => entries.iter()
+            .filter_map(|(id, texture)| Some((id.parse().ok()?, SavedBrushTexture::from_saved(texture)?)))
+            .collect(),
+        _ => std::collections::BTreeMap::new(),
+    })
+}
+
 impl SavedBrushTexture {
+    pub fn image(asset: String) -> Self {
+        Self::Image { asset, color: None }
+    }
+
+    fn custom_file_asset(asset: &str) -> bool {
+        !layer_core::paper::is_builtin_paper_asset(asset)
+            && !layer_core::tip_masks::is_builtin_stroke_texture(asset)
+            && layer_core::paper::paper_id_from_asset(asset)
+                .is_some_and(crate::paper_library::valid_paper_id)
+    }
+
+    fn from_saved(value: &serde_json::Value) -> Option<Self> {
+        let texture = match value.get("kind")?.as_str()? {
+            "document_paper" => Self::DocumentPaper,
+            "off" => Self::Off,
+            "image" => {
+                let asset: String = value.get("asset")?.as_str()?.into();
+                let color = Self::custom_file_asset(&asset)
+                    .then(|| value.get("color").and_then(serde_json::Value::as_str).and_then(layer_core::PictureColor::from_id))
+                    .flatten();
+                Self::Image { asset, color }
+            }
+            _ => return None,
+        };
+        texture.is_valid().then_some(texture)
+    }
+
     pub(crate) fn valid_asset(asset: &str) -> bool {
         layer_core::paper::is_builtin_paper_asset(asset)
             || layer_core::tip_masks::is_builtin_stroke_texture(asset)
@@ -1309,9 +1586,12 @@ impl SavedBrushTexture {
     }
 
     pub(crate) fn from_grain(grain: Option<&layer_core::BrushGrain>) -> Self {
-        match grain.map(|g| g.texture.as_ref()) {
-            Some(Some(asset)) => Self::Image { asset: asset.0.to_string() },
-            Some(None) => Self::DocumentPaper,
+        match grain.map(|g| (g.texture.as_ref(), g.color)) {
+            Some((Some(asset), color)) => Self::Image {
+                asset: asset.0.to_string(),
+                color: color.filter(|_| Self::custom_file_asset(&asset.0)),
+            },
+            Some((None, _)) => Self::DocumentPaper,
             None => Self::Off,
         }
     }
@@ -1320,7 +1600,7 @@ impl SavedBrushTexture {
         match self {
             Self::DocumentPaper => DOCUMENT_PAPER_TEXTURE,
             Self::Off => NO_TEXTURE,
-            Self::Image { asset } => asset,
+            Self::Image { asset, .. } => asset,
         }
     }
 
@@ -1330,7 +1610,7 @@ impl SavedBrushTexture {
 
     pub(crate) fn from_asset(asset: Option<String>) -> Self {
         match asset {
-            Some(asset) => Self::Image { asset },
+            Some(asset) => Self::image(asset),
             None => Self::DocumentPaper,
         }
     }
@@ -1338,22 +1618,38 @@ impl SavedBrushTexture {
     pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::DocumentPaper | Self::Off => true,
-            Self::Image { asset } => Self::valid_asset(asset),
+            Self::Image { asset, color } => Self::valid_asset(asset) && (color.is_none() || Self::custom_file_asset(asset)),
         }
     }
 
     pub(crate) fn asset(&self) -> Option<&str> {
         match self {
             Self::DocumentPaper | Self::Off => None,
-            Self::Image { asset } => Some(asset.as_str()),
+            Self::Image { asset, .. } => Some(asset.as_str()),
         }
+    }
+
+    pub(crate) fn color(&self) -> Option<layer_core::PictureColor> {
+        match self {
+            Self::Image { color, .. } => *color,
+            Self::DocumentPaper | Self::Off => None,
+        }
+    }
+
+    pub(crate) fn has_color(&self) -> bool {
+        self.color().is_some()
     }
 
     pub(crate) fn apply(&self, brush: &mut BrushSnapshot) {
         if brush.is_stamp() {
-            brush.grain = (*self != Self::Off).then(|| layer_core::BrushGrain { texture: self.to_asset_id(), ..brush.grain.take().unwrap_or_default() });
+            brush.grain = (*self != Self::Off).then(|| layer_core::BrushGrain {
+                texture: self.to_asset_id(),
+                color: self.color(),
+                ..brush.grain.take().unwrap_or_default()
+            });
         } else if *self != Self::Off && let Some(grain) = &mut brush.grain {
             grain.texture = self.to_asset_id();
+            grain.color = None;
         }
     }
 
@@ -2810,8 +3106,10 @@ pub(crate) fn view(
         unused: pen_unused,
     };
     let tip_well = input.brush.is_stamp().then(|| {
-        let current = input.tip_override.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
-        let default_tip = SavedBrushTip::from_tip(&input.defaults.tip);
+        let default_tip = SavedBrushTip::from_brush_primary(input.defaults);
+        let current = input.tip_override
+            .map(|tip| tip.clone().match_default_slots(&default_tip))
+            .unwrap_or_else(|| SavedBrushTip::from_brush_primary(input.brush));
         tip_well_view(TipTarget::Primary, TipTarget::Primary.labels(words.is_empty()), true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &session.pictures, &input, localizer, &about, &command)
     });
     let second_mode = tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke);

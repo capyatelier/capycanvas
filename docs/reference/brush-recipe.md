@@ -142,7 +142,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | `saturation_shift` | -1 to 1 | 0 | per print | `stamp`, `ink`, `dry_media`, `watercolor` | Makes the color more vivid, or grayer when below 0. | a `tool` other than `eraser` |
 | `lightness_shift` | -1 to 1 | 0 | per print | `stamp`, `ink`, `dry_media`, `watercolor` | Makes the color lighter, or darker when below 0. | a `tool` other than `eraser` |
 | `second_color_mix` | 0 to 1 = 0 to 100% | 0 | per print | `stamp`, `ink`, `dry_media`, `watercolor` | How much of the second color is mixed into the paint. | a `tool` other than `eraser` |
-| `secondary_color_source` | `color_panel`, `brush` | `color_panel` |  | `stamp`, `ink`, `dry_media`, `watercolor`, `procreate` | Takes the second color from the Color panel or from the brush itself. | `brush`: a second color in `colors`; `brush`: `second_color_mix` or `stamp_secondary_jitter` away from its default or `second_color` on the tip |
+| `secondary_color_source` | `color_panel`, `brush` | `color_panel` |  | `stamp`, `ink`, `dry_media`, `watercolor`, `procreate` | Takes the second color from the Color panel or from the brush itself. | `brush`: a second color in `colors`; `brush`: `second_color_mix` or `stamp_secondary_jitter` away from its default or `second_color` on the tip or a tip or `follows_stroke` texture image with `color` `second_color` on a brush that doesn't mix paint |
 
 ## Paper contact
 
@@ -305,6 +305,7 @@ Rules of one kind count in the byte order of their IDs. The product stays within
 ## Pictures and limits
 
 - An image of a tip has a `weight` from 0.01 to 100. `order` is one of `repeat`, `back_and_forth`, `random`, `once`.
+- On the main part of a `stamp` brush (version 2), a tip image or a file `texture` image may set `color` to `second_color`, `picture`, `main`: omitted is an 8-bit grey mask, `second_color` is 8-bit grey + alpha (alpha prints, grey mixes the main and second colors), `picture` is 8-bit RGBA (alpha prints, RGB supplies its own color), and `main` is 8-bit grey + alpha or RGBA painted in the main color. `color` cannot stand on a named paper, on `parts[1]`, or on both a tip image and a texture together. A colored texture uses its colors only with `grain_placement` `follows_stroke`, and a brush that mixes paint ignores `color`.
 - `source.images` keeps at most 32 pictures of the imported file under the IDs that they have there. `source.missing` names those that the file lacks or that are not kept whole.
 - A recipe has at most 1 MiB, an imported Procreate brush 16 MiB.
 - A texture is an `image` or one of these papers: `document`, `hot_press`, `cold_press`, `rough`, `torchon`, `drawing_paper`, `bristol`, `newsprint`, `ingres`, `pastel_paper`, `sanded_pastel`, `coarse_sanded`, `washi`, `unryu`, `handmade_paper`, `canvas`, `linen`, `canvas_paper`, `rough_linen`, `burlap`, `gesso_panel`, `gesso_across`, `gesso_down`, `brushed_gesso`, `rough_gesso_across`, `rough_gesso_down`, `drafting_film`, `chalkboard`, `concrete`, `sand`, `asphalt`, `weathered_wood`, `cracked_earth`, `crumpled_paper`, `papyrus`, `reeds_across`, `reeds_down`, `leaf`, `toilet`.

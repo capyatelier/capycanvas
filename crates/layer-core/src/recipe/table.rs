@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use Fact::{Above, Is, Mixes, Not, NotTool, Off, On, OnEngine, RuleBy, SecondColor, Texture, Tip, TipSecondColor};
+use Fact::{Above, Is, Mixes, Not, NotTool, Off, On, OnEngine, PictureSecondColor, PlainTip, RuleBy, SecondColor, Texture, Tip, TipSecondColor};
 use Field::{Amount, Count, Degrees, Number, OneMinus, Power15, Reversed, Slot, Switch, TiltStart, Words};
 use Need::{Any, One, Strict};
 
@@ -111,6 +111,8 @@ pub enum Fact {
     Texture,
     SecondColor,
     TipSecondColor,
+    PictureSecondColor,
+    PlainTip,
     Tip(&'static [Shape]),
     Images(usize),
     RandomOrder,
@@ -307,6 +309,7 @@ const PICTURED: Need = Any(&[&[Tip(&[Shape::Images])], &[TipSecondColor]]);
 const NOT_ROUND: Need = Any(&[&[Tip(&[Shape::Images, Shape::Rectangle])], &[TipSecondColor], &[On(&["aspect"])], &[OnEngine(D | C | R)]]);
 
 pub const TEXTURE_NEEDS: &[Need] = &[Any(&[&[OnEngine(S | M)], &[On(&["paper_grip"])]])];
+pub const TEXTURE_COLOR_NEEDS: &[Need] = &[One(PlainTip)];
 pub const SECOND_COLOR_NEEDS: &[Need] = &[One(Is("secondary_color_source", &["brush"]))];
 pub const TIP_SECOND_COLOR_NEEDS: &[Need] = &[PAINTS];
 pub const ORDER_NEEDS: &[Need] = &[One(Fact::Images(2))];
@@ -565,7 +568,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         choice("secondary_color_source", S | I | D | C | P, "color_panel", words!(b => b.color_dynamics.secondary_color_source, SecondColorSource { "color_panel" ColorPanel, "brush" Brush }),
             "Takes the second color from the Color panel or from the brush itself.")
             .main_only(MainOnly::Color)
-            .word_needs(&[("brush", &[One(SecondColor), Any(&[&[On(&["second_color_mix", "stamp_secondary_jitter"])], &[TipSecondColor]])])]),
+            .word_needs(&[("brush", &[One(SecondColor), Any(&[&[On(&["second_color_mix", "stamp_secondary_jitter"])], &[TipSecondColor], &[PictureSecondColor]])])]),
     ]),
     ("Paper contact", &[
         share("paper_grip", I | D, 0.0, Number(|b| &mut contact(b).paper), "How much the paper breaks up the line.")

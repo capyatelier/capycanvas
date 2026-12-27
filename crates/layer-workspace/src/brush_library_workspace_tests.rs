@@ -2239,3 +2239,90 @@ fn hand_pairs_and_beta_second_tips_survive_sqlite_and_browser_stores() {
     run_hand_pairs_and_beta_second_tips_store(SqliteTestStore::new("hand-pairs-and-beta"), Platform::Gtk);
     run_hand_pairs_and_beta_second_tips_store(BrowserTestStore::new(), Platform::Web);
 }
+
+fn run_colored_tips_and_strips_store<S: RawStoreInspect>(store: S, platform: Platform) {
+    use layer_core::{GrainPlacement, PictureColor};
+    use layer_ui::{SavedBrushTexture, SavedBrushTip};
+
+    let tip_a_id = "33".repeat(32);
+    let tip_b_id = "44".repeat(32);
+    let strip_id = "55".repeat(32);
+    let tip_a = layer_core::tip_masks::tip_asset_id(&tip_a_id);
+    let tip_b = layer_core::tip_masks::tip_asset_id(&tip_b_id);
+    let strip = layer_core::paper::paper_asset_id(&strip_id);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let own = layer_ui::OWN_BRUSH_FIRST;
+    let recipe = serde_json::json!({
+        "format": "capy.brush", "version": 2, "id": "6".repeat(32), "name": "Colored", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp", "settings": {},
+            "tip": {
+                "shape": "images", "order": "repeat",
+                "images": [
+                    {"id": "slot-1", "image": tip_a_id, "color": "picture"},
+                    {"id": "slot-2", "image": tip_b_id, "color": "second_color"},
+                ],
+            },
+        }],
+    }).to_string();
+
+    let mut raw: serde_json::Value = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    raw["tools"]["brushes"][own.to_string()] = serde_json::json!({
+        "base": pb, "name": "Colored", "recipe": recipe,
+    });
+    raw["tools"]["textures"][pb.to_string()] = serde_json::json!({
+        "kind": "image", "asset": strip, "color": "second_color",
+    });
+    raw["tools"]["overrides"][pb.to_string()] = serde_json::json!({
+        "grain_placement": GrainPlacement::FollowsStroke as u8 as f32,
+    });
+    store.set_raw_editing_json(&raw.to_string());
+
+    let pixels: std::sync::Arc<[u8]> = vec![200u8; 16 * 16].into();
+    let mut win = ControllerWindow::open(store.clone(), platform, 2_000);
+    win.host.session.tip_loaded(&tip_a_id, 16, 16, pixels.clone()).unwrap();
+    win.host.session.tip_loaded(&tip_b_id, 16, 16, pixels.clone()).unwrap();
+    win.host.session.texture_loaded(&strip_id, 16, 16, pixels.clone()).unwrap();
+    win.dispatch(UiAction::SelectBrush { id: own });
+    let own_brush = win.host.session.engine().configured_brush();
+    assert_eq!(own_brush.tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
+    win.dispatch(UiAction::SelectBrush { id: pb });
+    assert_eq!(win.host.session.engine().configured_brush().active_ribbon_color(), Some(PictureColor::SecondColor));
+    win.flush_save();
+    pollster::block_on(win.controller.manager.close()).unwrap();
+    drop(win);
+
+    let mut reopened = ControllerWindow::open(store.clone(), platform, 3_000);
+    let saved_own = reopened.host.session.editing_state().tools.brush(own).unwrap();
+    assert_eq!(saved_own.tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
+    assert_eq!(saved_own.tip_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["slot-1", "slot-2"]);
+    assert_eq!(saved_own.tip.assets().iter().map(|a| a.0.as_ref()).collect::<Vec<_>>(), [tip_a.as_str(), tip_b.as_str()]);
+    reopened.host.session.tip_loaded(&tip_a_id, 16, 16, pixels.clone()).unwrap();
+    reopened.host.session.tip_loaded(&tip_b_id, 16, 16, pixels.clone()).unwrap();
+    reopened.host.session.texture_loaded(&strip_id, 16, 16, pixels).unwrap();
+    reopened.dispatch(UiAction::SelectBrush { id: own });
+    assert_eq!(reopened.host.session.engine().configured_brush().tip_colors.as_ref(), &[Some(PictureColor::Picture), Some(PictureColor::SecondColor)]);
+    reopened.dispatch(UiAction::SelectBrush { id: pb });
+    assert_eq!(reopened.host.session.engine().configured_brush().active_ribbon_color(), Some(PictureColor::SecondColor));
+    pollster::block_on(reopened.controller.manager.close()).unwrap();
+    drop(reopened);
+
+    let mut bad_raw: serde_json::Value = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    bad_raw["tools"]["tips"][pb.to_string()] = serde_json::json!({"kind": "image", "asset": tip_a, "color": "unknown_kind"});
+    bad_raw["tools"]["textures"][pb.to_string()] = serde_json::json!({"kind": "image", "asset": strip, "color": "unknown_kind"});
+    let bad_text = bad_raw.to_string();
+    store.set_raw_editing_json(&bad_text);
+
+    let bad_win = ControllerWindow::open(store.clone(), platform, 4_000);
+    let restored_tools = bad_win.host.session.editing_state().tools;
+    assert_eq!(restored_tools.tips.get(&pb), Some(&SavedBrushTip::image(tip_a)));
+    assert_eq!(restored_tools.textures.get(&pb), Some(&SavedBrushTexture::image(strip)));
+    assert_eq!(store.raw_editing_json().as_deref(), Some(bad_text.as_str()));
+    pollster::block_on(bad_win.controller.manager.close()).unwrap();
+}
+
+#[test]
+fn colored_tips_and_strips_survive_sqlite_and_browser_stores_and_bad_color_never_writes() {
+    run_colored_tips_and_strips_store(SqliteTestStore::new("colored-tips-and-strips"), Platform::Gtk);
+    run_colored_tips_and_strips_store(BrowserTestStore::new(), Platform::Web);
+}

@@ -505,6 +505,35 @@ impl BrushTipOrder {
     pub const ALL: [Self; 4] = [Self::Repeat, Self::Reverse, Self::Random, Self::Once];
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum PictureColor {
+    SecondColor = 1,
+    Picture = 2,
+    Main = 3,
+}
+
+impl PictureColor {
+    pub const ALL: [Self; 3] = [Self::SecondColor, Self::Picture, Self::Main];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SecondColor => "second_color",
+            Self::Picture => "picture",
+            Self::Main => "main",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|word| word.id() == id)
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Main)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BrushTip {
     AnalyticEllipse,
@@ -766,6 +795,8 @@ impl BrushSecond {
             || self.main_flow.is_some_and(|f| !f.is_finite() || !(0.0..=1.0).contains(&f))
             || self.brush.second_brush.is_some()
             || self.brush.second_color.is_some()
+            || self.brush.has_colored_tip()
+            || self.brush.grain.as_ref().is_some_and(|g| g.color.is_some())
             || (self.join.is_active() && !ordered && self.brush.rendering.wet_edge > 0.0)
         {
             return Err(BrushError::InvalidAdvanced);
@@ -1050,6 +1081,18 @@ pub(crate) fn deserialize_or_default<'de, D: serde::Deserializer<'de>, T: serde:
     deserializer: D,
 ) -> Result<T, D::Error> {
     Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn is_empty_slice<T>(slice: &[T]) -> bool { slice.is_empty() }
+
+fn deserialize_tip_colors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<[Option<PictureColor>]>, D::Error> {
+    let Ok(serde_json::Value::Array(items)) = <serde_json::Value as serde::Deserialize>::deserialize(deserializer) else {
+        return Ok(Default::default());
+    };
+    let colors: Vec<_> = items.into_iter().map(|v| v.as_str().and_then(PictureColor::from_id)).collect();
+    Ok(if colors.iter().any(Option::is_some) { colors.into() } else { Default::default() })
 }
 
 fn deserialize_or_f32<'de, D: serde::Deserializer<'de>>(deserializer: D, fallback: f32) -> Result<f32, D::Error> {
@@ -1425,6 +1468,8 @@ pub struct BrushGrain {
     pub contact_rim_fade: f32,
     #[serde(default, deserialize_with = "deserialize_or_zero_unit", skip_serializing_if = "is_zero_f32")]
     pub paper_tooth: f32,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "Option::is_none")]
+    pub color: Option<PictureColor>,
 }
 
 impl Default for BrushGrain {
@@ -1463,6 +1508,7 @@ impl BrushGrain {
             contact_rim_relief: DEFAULT_CONTACT_RIM_RELIEF,
             contact_rim_fade: DEFAULT_CONTACT_RIM_FADE,
             paper_tooth: 0.0,
+            color: None,
         }
     }
 
@@ -1869,6 +1915,10 @@ pub struct BrushSnapshot {
     pub tip: BrushTip,
     #[serde(default)]
     pub tip_images: Arc<[BrushTipImage]>,
+    #[serde(default, deserialize_with = "deserialize_tip_colors", skip_serializing_if = "is_empty_slice")]
+    pub tip_colors: Arc<[Option<PictureColor>]>,
+    #[serde(skip)]
+    pub tip_ids: Arc<[Arc<str>]>,
     /// Straight linear document RGB; coverage alpha is bounded independently.
     pub color_rgba_linear: [f32; 4],
     pub diameter: f32,
@@ -1926,6 +1976,8 @@ impl Default for BrushSnapshot {
         Self {
             tip: BrushTip::AnalyticEllipse,
             tip_images: Default::default(),
+            tip_colors: Default::default(),
+            tip_ids: Default::default(),
             color_rgba_linear: [0.02, 0.02, 0.018, 1.0],
             diameter: 12.0,
             opacity: 1.0,
@@ -2172,6 +2224,43 @@ impl BrushSnapshot {
         self.shape.rotation_jitter.abs() * std::f32::consts::TAU
     }
 
+    pub fn tip_color(&self, index: usize) -> Option<PictureColor> {
+        self.tip_colors.get(index).copied().flatten()
+    }
+
+    pub fn has_colored_tip(&self) -> bool {
+        self.tip_colors.iter().any(Option::is_some)
+    }
+
+    fn allows_picture_color(&self) -> bool {
+        self.is_stamp()
+            && self.stabilization.filter != InputFilter::Ordered
+            && !self.mixes_stamp_paint()
+            && self.second_color.is_none()
+    }
+
+    pub fn active_tip_colors(&self) -> bool {
+        self.allows_picture_color()
+            && self.tip_colors.iter().any(|color| color.is_some_and(PictureColor::is_active))
+    }
+
+    pub fn active_ribbon_color(&self) -> Option<PictureColor> {
+        if !self.allows_picture_color() || self.has_colored_tip() {
+            return None;
+        }
+        self.grain
+            .as_ref()
+            .filter(|grain| grain.placement == GrainPlacement::FollowsStroke)
+            .and_then(|grain| grain.color)
+            .filter(|color| color.is_active())
+    }
+
+    pub fn active_two_ink(&self) -> bool {
+        self.allows_picture_color()
+            && (self.tip_colors.contains(&Some(PictureColor::SecondColor))
+                || self.active_ribbon_color() == Some(PictureColor::SecondColor))
+    }
+
     pub fn uses_second_color(&self) -> bool {
         if matches!(self.execution, BrushExecution::Smudge | BrushExecution::Liquify)
             || self.execution.retouches()
@@ -2180,6 +2269,7 @@ impl BrushSnapshot {
             return false;
         }
         self.active_second_color().is_some()
+            || self.active_two_ink()
             || self.color_dynamics.stamp_secondary_jitter > 0.0
             || self.color_dynamics.stroke_secondary_jitter > 0.0
             || self.all_rules().any(|mapping| {
@@ -2225,12 +2315,17 @@ impl BrushSnapshot {
         }
         brush.execution = BrushExecution::Dry;
         if !brush.contact.is_some_and(|c| c.dry.is_some()) {
-            brush.grain = None;
+            let ribbon = brush.grain.take().filter(|g| g.color.is_some() && g.placement == GrainPlacement::FollowsStroke);
+            brush.grain = ribbon.map(|mut g| {
+                g.color = None;
+                g
+            });
             if let Some(contact) = &mut brush.contact {
                 contact.paper = 0.;
             }
             brush.rendering = Default::default();
         }
+        brush.tip_colors = Default::default();
         brush.transport = None;
         brush.wet_mix = Default::default();
         brush.deform = Default::default();
@@ -2334,6 +2429,17 @@ impl BrushSnapshot {
             || !self.path.shift.iter().all(|shift| shift.abs() <= MAX_BRUSH_SHIFT_DIAMETERS)
             || !self.tip_images.is_empty() && self.tip_images.len() != self.tip.assets().len()
             || !self.tip_images.iter().all(BrushTipImage::valid)
+            || !self.tip_colors.is_empty() && self.tip_colors.len() != self.tip.assets().len()
+            || self.has_colored_tip() && (!self.is_stamp() || self.stabilization.filter == InputFilter::Ordered)
+            || self.grain.as_ref().is_some_and(|g| {
+                g.color.is_some()
+                    && (!self.is_stamp()
+                        || self.stabilization.filter == InputFilter::Ordered
+                        || self.has_colored_tip()
+                        || g.texture.as_ref().is_none_or(|a| {
+                            paper::is_builtin_paper_asset(&a.0) || tip_masks::is_builtin_stroke_texture(&a.0)
+                        }))
+            })
             || self.path.jitter_along > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.jitter_across > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.continuous_rate_hz > 1_000.0

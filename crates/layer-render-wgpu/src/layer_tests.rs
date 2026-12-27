@@ -365,6 +365,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         alpha_locked: false,
         selection: None,
         tip: brush.tip,
+        tip_colors: brush.tip_colors,
         tip_bounds: Default::default(),
         watercolor_tip: brush.shape.watercolor_tip,
         follow_direction: brush.shape.follow_direction,

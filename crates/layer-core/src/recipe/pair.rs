@@ -1,6 +1,6 @@
 use super::laws::shortest_where;
 use super::table::{self, CURVES, MainOnly, SIZE_OFFSET, SIZE_RATIO, Setting, Value};
-use super::{Engine, Join, Part, Rule, Second};
+use super::{Engine, Join, Part, PictureColor, Rule, Second};
 
 const PART_OF_ANOTHER_SETTING: [&str; 4] = ["color_mixing", "secondary_color_source", "finger_pressure", "finger_pressure_erasing"];
 
@@ -14,7 +14,11 @@ pub fn beside(main: &Part, mut part: Part, combine: Join) -> (Second, Vec<MainOn
     part.procreate.retain(|id, _| table::procreate_settings().any(|setting| setting.id == *id && setting.main_only.is_none()));
     part.curves.retain(|id, _| CURVES.iter().any(|curve| curve.id == *id && curve.main_only.is_none()));
     part.rules.retain(fits);
-    for image in &mut part.tip.images { image.rules.retain(fits); }
+    for image in &mut part.tip.images {
+        image.rules.retain(fits);
+        image.color = None;
+    }
+    if let Some(texture) = &mut part.texture { texture.color = None; }
     part.tip.second_color = None;
     part.id = if main.id == "second" { "main" } else { "second" }.into();
     (Second { part, combine, strength: 1.0, size_ratio, size_offset_px }, missed)
@@ -23,10 +27,15 @@ pub fn beside(main: &Part, mut part: Part, combine: Join) -> (Second, Vec<MainOn
 fn missed(main: &Part, part: &Part) -> Vec<MainOnly> {
     let common = table::settings().filter_map(|setting| setting.on(part.engine));
     let own = table::procreate_settings().copied().filter(|_| part.engine == Engine::Procreate);
-    let told: Vec<_> = common.chain(own).filter(|setting| {
+    let mut told: Vec<_> = common.chain(own).filter(|setting| {
         !PART_OF_ANOTHER_SETTING.contains(&setting.id) && !setting.id.ends_with("_tilt_start") && !setting.id.ends_with("_with_tilt")
             && value(part, setting) != if setting.main_only == Some(MainOnly::Path) { value(main, setting) } else { setting.default }
     }).filter_map(|setting| setting.main_only).collect();
+    if part.tip.images.iter().any(|image| image.color.is_some_and(PictureColor::is_active))
+        || part.texture.as_ref().is_some_and(|texture| texture.color.is_some_and(PictureColor::is_active))
+    {
+        told.push(MainOnly::Color);
+    }
     MainOnly::ALL.into_iter().filter(|reason| !matches!(reason, MainOnly::Preview | MainOnly::Size) && told.contains(reason)).collect()
 }
 

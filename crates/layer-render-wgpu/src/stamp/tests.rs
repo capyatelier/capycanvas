@@ -173,6 +173,7 @@ fn stamp_style(
         execution: layer_core::BrushExecution::Dry,
         blend_space,
         tip: BrushTip::AnalyticEllipse,
+        tip_colors: Default::default(),
         tip_bounds: Default::default(),
         watercolor_tip: layer_core::WatercolorTip::Round,
         follow_direction: 0.,

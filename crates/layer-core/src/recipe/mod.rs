@@ -27,6 +27,7 @@ pub use saved::SavedRecipe;
 pub use update::{differences, updated};
 pub use write::write;
 
+pub use crate::PictureColor;
 use crate::BrushSensor;
 use forgive::Piece;
 use serde_json::{Map, Value as Json};
@@ -297,6 +298,7 @@ pub struct Tip {
 pub struct TipImage {
     pub id: String,
     pub image: String,
+    pub color: Option<PictureColor>,
     pub when: When,
     pub weight: Option<f64>,
     pub rules: Vec<Rule>,
@@ -312,6 +314,7 @@ pub struct TipColor {
 pub struct Texture {
     pub id: String,
     pub picture: Picture,
+    pub color: Option<PictureColor>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

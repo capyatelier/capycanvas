@@ -235,8 +235,8 @@ fn tip_entries(directory: &Path, index: &Index) -> Vec<PaperEntry> {
         let bytes = std::fs::metadata(tip_image(directory, &named.id)).ok()?.len();
         let preview = read_bounded(&tip_preview(directory, &named.id), size as u64).ok().filter(|p| p.len() == size)
             .or_else(|| {
-                let (w, h, pixels) = layer_core::tip_masks::decode_tip_png(&read_bounded(&tip_image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
-                Some(layer_core::tip_masks::tip_preview_pixels(w, h, &pixels))
+                let picture = layer_core::tip_masks::decode_tip_picture_png(&read_bounded(&tip_image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
+                Some(picture.preview_pixels())
             })?;
         Some(PaperEntry { id: named.id.clone(), name: named.name.clone(), bytes, preview: preview.into() })
     }).collect()
@@ -247,13 +247,17 @@ pub fn list_tips(directory: &Path) -> Result<Vec<PaperEntry>, String> {
     Ok(tip_entries(directory, &read_index(directory)?))
 }
 
-pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
-    let id = layer_core::tip_masks::tip_identity(width, height, pixels);
+pub fn store_tip_picture(
+    directory: &Path,
+    picture: &layer_core::tip_masks::TipPicture,
+    name: &str,
+) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+    let id = picture.identity();
     let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?;
     let mut index = read_index(directory)?;
     let present = index.tips.iter().any(|named| named.id == id);
     if !present || load_tip(directory, &id).is_err() {
-        let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &tip_entries(directory, &index))?;
+        let prepared = layer_ui::paper_library::prepare_tip_picture(&id, picture, name, &tip_entries(directory, &index))?;
         std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         atomic_publish(&tip_image(directory, &id), |file| std::io::Write::write_all(file, &prepared.png).map_err(|e| e.to_string()), || Ok(()))?;
         std::fs::write(tip_preview(directory, &id), &prepared.preview).map_err(|e| e.to_string())?;
@@ -263,6 +267,16 @@ pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name:
         }
     }
     Ok((id, tip_entries(directory, &index)))
+}
+
+pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+    let picture = layer_core::tip_masks::TipPicture {
+        kind: layer_core::tip_masks::PictureKind::Gray,
+        width,
+        height,
+        pixels: pixels.to_vec(),
+    };
+    store_tip_picture(directory, &picture, name)
 }
 
 pub type ImportedTip = (String, u32, u32, Vec<u8>, Vec<PaperEntry>);
@@ -275,7 +289,8 @@ pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled:
 
 pub fn load_tip(directory: &Path, id: &str) -> Result<(u32, u32, Vec<u8>), String> {
     if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
-    layer_ui::paper_library::stored_tip(id, &read_tip_png(directory, id)?)
+    let picture = layer_ui::paper_library::stored_tip_picture(id, &read_tip_png(directory, id)?)?;
+    Ok((picture.width, picture.height, picture.alpha_mask()))
 }
 
 #[derive(Clone)]
@@ -443,9 +458,18 @@ fn work_native(
     Ok(match &capture.action {
         None => PaperResult::Entries(list(directory)?),
         Some(PaperRequest::Load { id }) => {
-            let source = canonical_source(id, load(directory, id)?, retained)?;
-            let mask = layer_ui::paper_library::texture_mask(&source);
-            PaperResult::Loaded(id.clone(), source, mask)
+            let png = read_texture_png(directory, id)?;
+            match layer_ui::paper_library::stored_paper(id, &png) {
+                Ok(paper) => {
+                    let source = canonical_source(id, paper, retained)?;
+                    let mask = layer_ui::paper_library::texture_mask(&source);
+                    PaperResult::Loaded(id.clone(), source, mask)
+                }
+                Err(error) => match layer_ui::paper_library::stored_strip_picture(id, &png) {
+                    Ok(picture) => PaperResult::TextureLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into()),
+                    Err(_) => return Err(error),
+                },
+            }
         }
         Some(PaperRequest::Import { layer }) => {
             let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
@@ -611,8 +635,8 @@ pub(crate) mod browser {
             .or_else(|| {
                 let bytes = png.to_vec();
                 if tip {
-                    let (w, h, pixels) = layer_ui::paper_library::stored_tip(&id, &bytes).ok()?;
-                    Some(layer_core::tip_masks::tip_preview_pixels(w, h, &pixels))
+                    let picture = layer_ui::paper_library::stored_tip_picture(&id, &bytes).ok()?;
+                    Some(picture.preview_pixels())
                 } else {
                     let paper = layer_ui::paper_library::stored_paper(&id, &bytes).ok()?;
                     layer_core::paper::image_preview(&paper).ok()
@@ -739,7 +763,7 @@ pub(crate) mod browser {
     async fn store_tip(width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
         let id = layer_core::tip_masks::tip_identity(width, height, pixels);
         let existing = read_record(TIPS, &id).await.map_err(PaperLibraryError::Failed)?;
-        let readable = existing.as_ref().is_some_and(|(_, png, _)| layer_ui::paper_library::stored_tip(&id, png).is_ok());
+        let readable = existing.as_ref().is_some_and(|(_, png, _)| layer_ui::paper_library::stored_tip_picture(&id, png).is_ok());
         if !readable {
             let current = list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?;
             let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &current)?;
@@ -907,9 +931,17 @@ pub(crate) mod browser {
             Some(PaperRequest::Load { id }) => {
                 if !valid_paper_id(id) { return Err("Unknown paper".into()); }
                 let png = read_asset_png(BrushAssetKind::Texture, id).await?;
-                let source = canonical_source(id, layer_ui::paper_library::stored_paper(id, &png)?, retained)?;
-                let mask = layer_ui::paper_library::texture_mask(&source);
-                PaperResult::Loaded(id.clone(), source, mask)
+                match layer_ui::paper_library::stored_paper(id, &png) {
+                    Ok(paper) => {
+                        let source = canonical_source(id, paper, retained)?;
+                        let mask = layer_ui::paper_library::texture_mask(&source);
+                        PaperResult::Loaded(id.clone(), source, mask)
+                    }
+                    Err(error) => match layer_ui::paper_library::stored_strip_picture(id, &png) {
+                        Ok(picture) => PaperResult::TextureLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into()),
+                        Err(_) => return Err(error),
+                    },
+                }
             }
             Some(PaperRequest::Import { layer }) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
@@ -950,8 +982,8 @@ pub(crate) mod browser {
             Some(PaperRequest::LoadTip { id }) => {
                 if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
                 let png = read_asset_png(BrushAssetKind::Tip, id).await?;
-                let (width, height, pixels) = layer_ui::paper_library::stored_tip(id, &png)?;
-                PaperResult::TipLoaded(id.clone(), width, height, pixels.into())
+                let picture = layer_ui::paper_library::stored_tip_picture(id, &png)?;
+                PaperResult::TipLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into())
             }
         })
     }
@@ -1462,6 +1494,78 @@ mod tests {
         assert!(admitted);
         assert!(read_tip_png(&directory, &id_a).is_ok());
         assert!(read_tip_png(&directory, &id_b).is_ok());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn colored_tip_and_strip_pictures_store_list_silhouettes_and_load_alpha_as_one_ink() {
+        use layer_core::tip_masks::{PictureKind, TipPicture, encode_strip_picture_png, tip_preview_pixels};
+        let directory = std::env::temp_dir().join(format!("capy-colored-pictures-{}", layer_core::PortableId::random()));
+        let alpha: Vec<u8> = (0..16 * 16).map(|i| if (i / 16) < 8 { 220 } else { 40 }).collect();
+        let ga = TipPicture {
+            kind: PictureKind::GrayAlpha,
+            width: 16,
+            height: 16,
+            pixels: alpha.iter().flat_map(|&a| [180u8, a]).collect(),
+        };
+        let rgba = TipPicture {
+            kind: PictureKind::Rgba,
+            width: 16,
+            height: 16,
+            pixels: alpha.iter().flat_map(|&a| [240u8, 60, 20, a]).collect(),
+        };
+        let expected_preview = tip_preview_pixels(16, 16, &alpha);
+
+        let (ga_id, _) = store_tip_picture(&directory, &ga, "Two Ink").unwrap();
+        let (rgba_id, entries) = store_tip_picture(&directory, &rgba, "Own Color").unwrap();
+        assert_eq!(entries.len(), 2);
+        for id in [&ga_id, &rgba_id] {
+            let entry = entries.iter().find(|e| &e.id == id).unwrap();
+            assert_eq!(entry.preview.as_ref(), expected_preview.as_slice());
+            assert_eq!(load_tip(&directory, id).unwrap(), (16, 16, alpha.clone()));
+            std::fs::remove_file(tip_preview(&directory, id)).unwrap();
+        }
+        let listed = list_tips(&directory).unwrap();
+        for id in [&ga_id, &rgba_id] {
+            let entry = listed.iter().find(|e| &e.id == id).unwrap();
+            assert_eq!(entry.preview.as_ref(), expected_preview.as_slice());
+            assert!(!tip_preview(&directory, id).exists());
+        }
+
+        let strip_alpha: Vec<u8> = (0..64 * 8).map(|i| ((i % 64) * 4) as u8).collect();
+        let strip_rgba: Vec<u8> = strip_alpha.iter().flat_map(|&a| [20u8, 120, 220, a]).collect();
+        let strip_png = encode_strip_picture_png(PictureKind::Rgba, 64, 8, &strip_rgba).unwrap();
+        let strip_sha = sha256_hex(&strip_png);
+        admit_brush_assets(&directory, &BTreeMap::from([(strip_sha.clone(), strip_png.clone())])).unwrap();
+        assert!(load(&directory, &strip_sha).is_err());
+
+        let mut host = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut editing = host.session.editing_state();
+        editing.tools.textures.insert(pb, layer_ui::SavedBrushTexture::Image {
+            asset: layer_core::paper::paper_asset_id(&strip_sha),
+            color: Some(layer_core::PictureColor::Picture),
+        });
+        editing.tools.set_override(pb, "grain_placement", f32::from(layer_core::GrainPlacement::FollowsStroke as u8), &loc).unwrap();
+        host.session.restore_editing(editing).unwrap();
+        host.dispatch(layer_ui::UiAction::SelectBrush { id: pb }).unwrap();
+        let request = host.session.state().requests.iter().find_map(|item| matches!(
+            &item.kind,
+            layer_ui::HostRequestKind::Paper { request: PaperRequest::Load { id } } if id == &strip_sha
+        ).then_some(item.id)).unwrap();
+        let task = PaperTask::capture(&host.session, Some(request), directory.clone()).unwrap();
+        let result = task.work(None::<(std::io::Cursor<&[u8]>, &str)>, &std::sync::atomic::AtomicBool::new(false), crate::photo_reader::local).unwrap();
+        match &result {
+            PaperResult::TextureLoaded(id, w, h, pixels) => {
+                assert_eq!((id.as_str(), *w, *h), (strip_sha.as_str(), 64, 8));
+                assert_eq!(pixels.as_ref(), strip_alpha.as_slice());
+            }
+            _ => panic!("expected PaperResult::TextureLoaded for colored strip"),
+        }
+        task.apply(&mut host, Ok(result), false).unwrap();
+        assert!(host.session.paint_ready());
+        assert_eq!(read_texture_png(&directory, &strip_sha).unwrap(), strip_png);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

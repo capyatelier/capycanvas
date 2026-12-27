@@ -3,8 +3,8 @@ use super::laws::{LAWS, shortest, shortest_where};
 use super::needs::{Subject, View};
 use super::table::{self, CURVES, Field, MIXING, Setting, Value, options};
 use super::{
-    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape, Source,
-    Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
+    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape,
+    Source, Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
 };
 use crate::paper::paper_id_from_asset;
 use crate::{
@@ -77,7 +77,8 @@ fn part_of(
     }
     let mut part = Part {
         id: id.into(), engine, settings, procreate: Settings::new(), curves: Default::default(),
-        tip: tip(&b, engine, on_main, left_out, picture), texture: texture(&b, picture),
+        tip: tip(&b, engine, on_main, left_out, picture),
+        texture: texture(&b, engine, on_main, picture),
         rules: rules(&b, &b.mappings, engine, on_main, left_out),
     };
     if engine == Engine::Procreate {
@@ -189,41 +190,77 @@ fn amount(b: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     })
 }
 
-fn tip(b: &BrushSnapshot, engine: Engine, on_main: bool, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {
-    let (assets, more) = b.tip.assets().split_at(b.tip.assets().len().min(engine.tip_images()));
+fn tip(
+    b: &BrushSnapshot,
+    engine: Engine,
+    on_main: bool,
+    left_out: &mut Vec<String>,
+    picture: &dyn Fn(&AssetId) -> String,
+) -> Tip {
+    let tip = &b.tip;
+    let tip_colors = &b.tip_colors;
+    let tip_ids = &b.tip_ids;
+    let (assets, more) = tip.assets().split_at(tip.assets().len().min(engine.tip_images()));
     if !more.is_empty() { left_out.push(format!("{} tip images", more.len())); }
     let several = assets.len() > 1;
-    let order = several.then_some(match b.tip.order() {
+    let order = several.then_some(match tip.order() {
         BrushTipOrder::Repeat => TipOrder::Repeat,
         BrushTipOrder::Reverse => TipOrder::BackAndForth,
         BrushTipOrder::Random => TipOrder::Random,
         BrushTipOrder::Once => TipOrder::Once,
     });
+    let has_ids = tip_ids.len() == tip.assets().len();
+    let reserved: Vec<&str> = if has_ids {
+        tip_ids[..assets.len()].iter().map(Arc::as_ref).filter(|id| super::read::is_id(id)).collect()
+    } else {
+        Vec::new()
+    };
     let fade = Fade::of(b);
+    let mut used = Vec::with_capacity(assets.len());
     let images = assets.iter().enumerate().map(|(i, asset)| {
+        let candidate = has_ids.then(|| tip_ids[i].as_ref()).filter(|id| super::read::is_id(id) && !used.iter().any(|u: &String| u == id));
+        let id = match candidate {
+            Some(id) => id.to_owned(),
+            None => {
+                let default = if several { format!("tip-{}", i + 1) } else { "tip".into() };
+                std::iter::once(default)
+                    .chain((1..).map(|n| format!("tip-{n}")))
+                    .find(|id| !used.contains(id) && !reserved.contains(&id.as_str()))
+                    .unwrap_or_default()
+            }
+        };
+        used.push(id.clone());
+        let color = (on_main && engine == Engine::Stamp)
+            .then(|| tip_colors.get(i).copied().flatten())
+            .flatten();
         let own = b.tip_images.get(i);
         TipImage {
-            id: if several { format!("tip-{}", i + 1) } else { "tip".into() },
+            id,
             image: picture(asset),
+            color,
             when: own.iter().flat_map(|own| &own.when).filter_map(|when| condition(when, fade)).collect(),
             weight: own.filter(|_| order == Some(TipOrder::Random)).map(|own| shortest(own.weight)),
             rules: own.map(|own| rules(b, &own.rules, engine, on_main, left_out)).unwrap_or_default(),
         }
     }).collect();
     let rectangular = b.contact.is_some_and(|contact| contact.rectangular);
-    let shape = if b.tip.is_mask() { Shape::Images } else if rectangular { Shape::Rectangle } else { Shape::Round };
+    let shape = if tip.is_mask() { Shape::Images } else if rectangular { Shape::Rectangle } else { Shape::Round };
     Tip { shape, order, images, second_color: None }
 }
 
-fn texture(b: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Option<Texture> {
-    let (id, picture) = match &b.grain.as_ref()?.texture {
+fn texture(b: &BrushSnapshot, engine: Engine, on_main: bool, picture: &dyn Fn(&AssetId) -> String) -> Option<Texture> {
+    let grain = b.grain.as_ref()?;
+    let (id, picture) = match &grain.texture {
         None => ("paper", Picture::Paper("document".into())),
         Some(asset) => match paper_id_from_asset(&asset.0).filter(|id| table::is_paper(id)) {
             Some(paper) => ("paper", Picture::Paper(paper.into())),
             None => ("texture", Picture::Image(picture(asset))),
         },
     };
-    Some(Texture { id: id.into(), picture })
+    let color = (on_main && engine == Engine::Stamp && matches!(picture, Picture::Image(_)))
+        .then_some(grain.color)
+        .flatten();
+    Some(Texture { id: id.into(), picture, color })
 }
 
 fn rules(b: &BrushSnapshot, mappings: &[BrushMapping], engine: Engine, on_main: bool, left_out: &mut Vec<String>) -> Vec<Rule> {
@@ -428,6 +465,7 @@ fn drop_idle(recipe: &mut Recipe) {
     loop {
         let left = |r: &Recipe| (
             r.main.settings.len(), r.main.rules.len(), r.main.tip.second_color.is_some(), r.second_color.is_some(),
+            r.main.texture.as_ref().is_some_and(|t| t.color.is_some()),
             r.second.as_ref().map(|s| (s.part.settings.len(), s.part.rules.len())),
         );
         let before = left(recipe);
@@ -437,6 +475,7 @@ fn drop_idle(recipe: &mut Recipe) {
             match subject {
                 Subject::Setting(id) => { recipe.main.settings.remove(id); recipe.main.rules.retain(|rule| rule.target != id); }
                 Subject::RulesOn(id) => recipe.main.rules.retain(|rule| rule.target != id),
+                Subject::TextureColor => if let Some(texture) = &mut recipe.main.texture { texture.color = None; },
                 Subject::TipSecondColor => recipe.main.tip.second_color = None,
                 Subject::SecondColor => recipe.second_color = None,
                 _ => {}

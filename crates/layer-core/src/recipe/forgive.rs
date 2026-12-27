@@ -92,7 +92,9 @@ fn whole<'a>(json: &Json, mut path: Path<'a>) -> Option<Path<'a>> {
         }
         [Key("parts"), Item(_), Key("engine" | "combine"), ..] | [Key("colors"), Key("second"), ..] | [Key("source"), Key("missing"), ..] => 2,
         [Key("parts"), _, Key("tip"), Key("images"), _, Key("rules"), _, ..] => 7,
-        [Key("parts"), _, Key("tip"), Key("images"), _, Key("rules" | "weight")] | [Key("parts"), _, Key("tip"), Key("second_color"), Key("strength")] => path.len(),
+        [Key("parts"), _, Key("tip"), Key("images"), _, Key("rules" | "weight" | "color")]
+            | [Key("parts"), _, Key("texture"), Key("images"), _, Key("color")]
+            | [Key("parts"), _, Key("tip"), Key("second_color"), Key("strength")] => path.len(),
         [Key("parts"), _, Key("tip"), Key("images"), _, ..] | [Key("parts"), _, Key("procreate"), Key("curves"), _, ..] => 5,
         [Key("parts"), _, Key("tip"), Key("shape" | "images")] | [Key("parts"), _, Key("texture"), ..] | [Key("source"), Key("images"), _, ..] | [Key("source"), Key("second"), Key("missing"), ..] => 3,
         [Key("parts"), _, Key("rules" | "settings" | "procreate"), _, ..] | [Key("parts"), _, Key("tip"), Key("second_color"), ..] | [Key("source"), Key("second"), Key("images"), _, ..] => 4,

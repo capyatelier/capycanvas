@@ -1,15 +1,16 @@
 use super::table::{
-    self, Engines, Fact, MIXING, Need, ORDER_NEEDS, RETOUCH_NEEDS, RETOUCH_TOOL_NEEDS, RETOUCH_TOOLS, SECOND_COLOR_NEEDS, Setting, TEXTURE_NEEDS,
-    TIP_SECOND_COLOR_NEEDS, Value, WEIGHT_NEEDS,
+    self, Engines, Fact, MIXING, Need, ORDER_NEEDS, RETOUCH_NEEDS, RETOUCH_TOOL_NEEDS, RETOUCH_TOOLS, SECOND_COLOR_NEEDS, Setting,
+    TEXTURE_COLOR_NEEDS, TEXTURE_NEEDS, TIP_SECOND_COLOR_NEEDS, Value, WEIGHT_NEEDS,
 };
 use super::forgive::Piece;
-use super::{Engine, Mistake, Part, Recipe, TipOrder, Tool};
+use super::{Engine, Mistake, Part, PictureColor, Recipe, TipOrder, Tool};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Subject {
     Setting(&'static str),
     RulesOn(&'static str),
     Texture,
+    TextureColor,
     SecondColor,
     TipSecondColor,
     Order,
@@ -70,6 +71,14 @@ impl<'a> View<'a> {
             Fact::Texture => part.texture.is_some(),
             Fact::SecondColor => recipe.second_color.is_some(),
             Fact::TipSecondColor => part.tip.second_color.is_some(),
+            Fact::PictureSecondColor => {
+                part.engine == Engine::Stamp
+                    && !self.mixes()
+                    && (part.tip.images.iter().any(|image| image.color == Some(PictureColor::SecondColor))
+                        || part.texture.as_ref().is_some_and(|texture| texture.color == Some(PictureColor::SecondColor))
+                            && self.is_word("grain_placement", &["follows_stroke"]))
+            }
+            Fact::PlainTip => part.tip.images.iter().all(|image| image.color.is_none()),
             Fact::Tip(shapes) => shapes.contains(&part.tip.shape),
             Fact::Images(least) => part.tip.images.len() >= least,
             Fact::RandomOrder => part.tip.order == Some(TipOrder::Random),
@@ -103,6 +112,7 @@ impl<'a> View<'a> {
             }
         }
         look(self.part.texture.is_some() && engine != Engine::Procreate, Subject::Texture, TEXTURE_NEEDS);
+        look(self.part.texture.as_ref().is_some_and(|texture| texture.color.is_some()), Subject::TextureColor, TEXTURE_COLOR_NEEDS);
         look(tip.second_color.is_some(), Subject::TipSecondColor, TIP_SECOND_COLOR_NEEDS);
         look(tip.order.is_some(), Subject::Order, ORDER_NEEDS);
         look(tip.images.iter().any(|image| image.weight.is_some()), Subject::Weight, WEIGHT_NEEDS);
@@ -120,6 +130,7 @@ impl<'a> View<'a> {
             Subject::Setting(id) if self.part.settings.contains_key(id) => format!("{part}.settings.{id}"),
             Subject::Setting(_) | Subject::RulesOn(_) => format!("{part}.rules"),
             Subject::Texture => format!("{part}.texture"),
+            Subject::TextureColor => format!("{part}.texture.images[0].color"),
             Subject::SecondColor => "$.colors.second".into(),
             Subject::TipSecondColor => format!("{part}.tip.second_color"),
             Subject::Order => format!("{part}.tip.order"),
@@ -183,6 +194,8 @@ fn say(fact: &Fact) -> String {
         Fact::Texture => "a texture".into(),
         Fact::SecondColor => "a second color in `colors`".into(),
         Fact::TipSecondColor => "`second_color` on the tip".into(),
+        Fact::PictureSecondColor => "a tip or `follows_stroke` texture image with `color` `second_color` on a brush that doesn't mix paint".into(),
+        Fact::PlainTip => "tip images without `color`".into(),
         Fact::Tip(shapes) => format!("a tip of shape {}", listed(shapes.iter().map(|shape| shape.id()))),
         Fact::Images(least) => format!("at least {least} tip images"),
         Fact::RandomOrder => "`order` `random`".into(),

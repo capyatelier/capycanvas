@@ -1,7 +1,7 @@
 use super::laws::{LAWS, Law};
 use super::needs::View;
 use super::table::{self, CURVES, Field, Setting, Value, contact, dry, grain, options, transport};
-use super::{ColorSpace, Curve, Effect, Engine, How, Input, Mistake, Picture, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
+use super::{ColorSpace, Curve, Effect, Engine, How, Input, Mistake, Picture, PictureColor, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
 use crate::color::{RgbColor, RgbSpace};
 use crate::paper::{DOCUMENT_PAPER_ASSET, paper_asset_id};
 use crate::{
@@ -50,13 +50,21 @@ struct Compiler<'a> {
     refused: &'a mut Vec<Mistake>,
 }
 
+struct CompiledTip {
+    tip: BrushTip,
+    images: Arc<[BrushTipImage]>,
+    colors: Arc<[Option<PictureColor>]>,
+    ids: Arc<[Arc<str>]>,
+}
+
 impl Compiler<'_> {
     fn refuse(&mut self, place: &str, why: impl Into<String>) { self.refused.push(Mistake::new(format!("{}.{place}", self.place), why)); }
 
     fn brush(mut self) -> BrushSnapshot {
         let part = self.view.part;
         let mut b = self.frame();
-        (b.tip, b.tip_images) = self.tip();
+        let compiled_tip = self.tip();
+        (b.tip, b.tip_images, b.tip_colors, b.tip_ids) = (compiled_tip.tip, compiled_tip.images, compiled_tip.colors, compiled_tip.ids);
         for setting in table::settings().filter_map(|s| s.on(part.engine)).filter(|s| self.view.applies(s)) {
             let value = if self.view.is_main() || setting.main_only.is_none() || setting.id == "size" {
                 part.settings.get(setting.id).copied().unwrap_or(setting.default)
@@ -105,10 +113,14 @@ impl Compiler<'_> {
             Engine::Stamp | Engine::Blend | Engine::Filter => {}
         }
         if let Some(texture) = &part.texture {
-            grain(&mut b).texture = match &texture.picture {
-                Picture::Image(name) => self.picture(PictureUse::Texture, name, "texture"),
+            let g = grain(&mut b);
+            g.texture = match &texture.picture {
+                Picture::Image(name) => self.picture(PictureUse::texture(texture.color), name, "texture"),
                 Picture::Paper(id) => Some(paper_asset_id(id)).filter(|id| id != DOCUMENT_PAPER_ASSET).map(|id| AssetId::from(id.as_str())),
             };
+            g.color = (self.view.is_main() && part.engine == Engine::Stamp && matches!(texture.picture, Picture::Image(_)))
+                .then_some(texture.color)
+                .flatten();
         }
         b
     }
@@ -119,9 +131,9 @@ impl Compiler<'_> {
         found
     }
 
-    fn tip(&mut self) -> (BrushTip, Arc<[BrushTipImage]>) {
+    fn tip(&mut self) -> CompiledTip {
         let tip = &self.view.part.tip;
-        let assets: Vec<_> = tip.images.iter().filter_map(|image| self.picture(PictureUse::Tip, &image.image, &format!("tip.{}", image.id))).collect();
+        let assets: Vec<_> = tip.images.iter().filter_map(|image| self.picture(PictureUse::tip(image.color), &image.image, &format!("tip.{}", image.id))).collect();
         let order = match tip.order.unwrap_or(TipOrder::Repeat) {
             TipOrder::Repeat => BrushTipOrder::Repeat,
             TipOrder::BackAndForth => BrushTipOrder::Reverse,
@@ -134,12 +146,19 @@ impl Compiler<'_> {
             weight: image.weight.unwrap_or(1.0) as f32,
             rules: self.mappings(image.rules.iter().collect(), Some(&image.id)).into(),
         }).collect();
+        let colored = self.view.is_main() && self.view.part.engine == Engine::Stamp && tip.images.iter().any(|image| image.color.is_some());
+        let colors: Arc<[Option<PictureColor>]> = if colored {
+            tip.images.iter().map(|image| image.color).collect()
+        } else {
+            Default::default()
+        };
+        let ids: Arc<[Arc<str>]> = tip.images.iter().map(|image| Arc::from(image.id.as_str())).collect();
         let tip = match &assets[..] {
             [] => BrushTip::AnalyticEllipse,
             [asset] => BrushTip::Mask(asset.clone()),
             _ => BrushTip::Masks { assets: assets.into(), order },
         };
-        (tip, images)
+        CompiledTip { tip, images, colors, ids }
     }
 
     fn colors(&mut self, b: &mut BrushSnapshot) {

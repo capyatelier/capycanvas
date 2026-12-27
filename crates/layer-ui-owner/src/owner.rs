@@ -11782,7 +11782,7 @@ mod tests {
             name: "Blocked Tip".into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+            tip: Some(layer_ui::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id))),
             second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         let mut tip_pack_bytes = Vec::new();

@@ -7,17 +7,23 @@ use layer_ui::brush_pack::{
     manifest_version, parse_manifest_strict, BrushArchiveManifest, BrushImportRefusal, BrushPack, PackManifest,
     BRUSH_ARCHIVE_RECIPE_VERSION, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA,
 };
-use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES};
+use layer_ui::paper_library::{
+    sha256_hex, stored_paper, stored_strip_picture, stored_tip, stored_tip_picture, valid_paper_id, BrushAssetKind, BRUSH_ASSET_BYTES,
+    BRUSH_ASSET_ENTRIES,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
 pub(super) const PICTURE_BYTES: usize = 32 << 20;
 
-fn fits(kind: BrushAssetKind, name: &str, png: &[u8]) -> bool {
-    match kind {
-        BrushAssetKind::Tip => stored_tip(name, png).is_ok(),
-        BrushAssetKind::Texture => stored_paper(name, png).is_ok(),
+fn fits_use(used: PictureUse, name: &str, png: &[u8]) -> bool {
+    match used {
+        PictureUse::Tip => stored_tip(name, png).is_ok(),
+        PictureUse::ColoredTip(color) => stored_tip_picture(name, png).is_ok_and(|picture| picture.kind.matches_color(Some(color))),
+        PictureUse::Texture => stored_paper(name, png).is_ok(),
+        PictureUse::ColoredTexture(color) => stored_strip_picture(name, png).is_ok_and(|picture| picture.kind.matches_color(Some(color))),
+        PictureUse::Original | PictureUse::Opaque => true,
     }
 }
 
@@ -25,15 +31,28 @@ pub fn write_capybrushes(
     output: &mut Vec<u8>, pack: &BrushPack, mut load: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
 ) -> Result<(), BrushImportRefusal> {
     let mut pack = pack.clone();
-    let (mut names, mut images) = (BTreeMap::new(), BTreeMap::new());
-    for (name, kind) in pack.pictures() {
-        let png = if let Some(asset) = built_in_picture(&name) { builtin_picture_png(asset).ok_or(BrushImportRefusal::MissingAsset)?.into_owned() } else { load(kind, &name)? };
-        let checksum = sha256_hex(&png);
+    let (mut names, mut images, mut loaded) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (used, name) in pack.picture_uses() {
+        let kind = if used.is_texture() { BrushAssetKind::Texture } else { BrushAssetKind::Tip };
+        let built_in = built_in_picture(&name);
+        let png = match loaded.entry(name.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let bytes = if let Some(asset) = built_in {
+                    builtin_picture_png(asset).ok_or(BrushImportRefusal::MissingAsset)?.into_owned()
+                } else {
+                    load(kind, &name)?
+                };
+                entry.insert(bytes)
+            }
+        };
+        let checksum = sha256_hex(png);
+        let check_id = if built_in.is_some() { checksum.as_str() } else { name.as_str() };
+        if !fits_use(used, check_id, png) { return Err(BrushImportRefusal::InvalidImage); }
         if checksum != name {
-            if !fits(kind, &name, &png) { return Err(BrushImportRefusal::InvalidImage); }
             names.insert(name, checksum.clone());
         }
-        images.insert(checksum, png);
+        images.entry(checksum).or_insert_with(|| png.clone());
     }
     pack.rename_pictures(&names).map_err(|_| BrushImportRefusal::MemoryBudget)?;
     let mut files = vec![("mimetype".to_owned(), BRUSHES_MIMETYPE.to_vec()), ("manifest.json".to_owned(), pack.manifest().map_err(|_| BrushImportRefusal::DamagedFile)?)];
@@ -100,11 +119,7 @@ fn read_recipes<R: Read + Seek>(
     let mut checked = BTreeMap::new();
     let mut usable = |used: PictureUse, name: &str| -> Result<(), BrushImportRefusal> {
         let png = read.pictures.get(name).ok_or(BrushImportRefusal::MissingAsset)?;
-        let whole = *checked.entry((used, name.to_owned())).or_insert_with(|| match used {
-            PictureUse::Tip => fits(BrushAssetKind::Tip, name, png),
-            PictureUse::Texture => fits(BrushAssetKind::Texture, name, png),
-            PictureUse::Original => true,
-        });
+        let whole = *checked.entry((used, name.to_owned())).or_insert_with(|| fits_use(used, name, png));
         if whole { Ok(()) } else { Err(BrushImportRefusal::InvalidImage) }
     };
     let mut recipes = BTreeMap::new();
@@ -118,7 +133,7 @@ fn read_recipes<R: Read + Seek>(
                 (Some(recipe.name.clone()), found.and_then(|()| SavedRecipe::try_from(&*recipe).map_err(|_| BrushImportRefusal::DamagedFile)))
             }
             Reading::NeedsNewer { name, images } => {
-                let found = images.iter().try_for_each(|name| usable(PictureUse::Original, name));
+                let found = images.iter().try_for_each(|name| usable(PictureUse::Opaque, name));
                 (name, found.and_then(|()| Ok(String::from_utf8(bytes).map_err(|_| BrushImportRefusal::DamagedFile)?.into())))
             }
             Reading::Mistakes(_) => (serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|json| json["name"].as_str().map(str::to_owned)), Err(BrushImportRefusal::DamagedFile)),
@@ -130,7 +145,7 @@ fn read_recipes<R: Read + Seek>(
         }
     }
     read.pack = manifest.pack(recipes);
-    read.pack.keep_changes_with(|kind, name| usable(if kind == BrushAssetKind::Tip { PictureUse::Tip } else { PictureUse::Texture }, name).is_ok());
+    read.pack.keep_changes_with(|used, name| usable(used, name).is_ok());
     Ok(read)
 }
 
@@ -153,7 +168,8 @@ fn read_beta<R: Read + Seek>(
         check_cancelled(cancelled)?;
         let png = dir.read_member(input, dir.member(&asset.path).unwrap(), PICTURE_BYTES).map_err(|_| BrushImportRefusal::DamagedFile)?;
         if sha256_hex(&png) != asset.sha256 { return Err(BrushImportRefusal::DamagedFile); }
-        if !fits(asset.kind, &asset.id, &png) { return Err(BrushImportRefusal::InvalidImage); }
+        let used = match asset.kind { BrushAssetKind::Tip => PictureUse::Tip, BrushAssetKind::Texture => PictureUse::Texture };
+        if !fits_use(used, &asset.id, &png) { return Err(BrushImportRefusal::InvalidImage); }
         names.insert(asset.id.clone(), read.add_picture(png));
     }
     read.skip_unknown(&manifest.skipped);
@@ -242,8 +258,8 @@ mod tests {
         tools.set_override(own_id, "size@pressure", 0.73, &loc).unwrap();
         tools.set_override(own_id, "flow@pressure", 0.3, &loc).unwrap();
         tools.curves.entry(own_id).or_default().insert(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(curve.clone()));
-        tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
-        tools.textures.insert(own_id, SavedBrushTexture::Image { asset: layer_core::paper::paper_asset_id(&tex_id) });
+        tools.tips.insert(own_id, SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id)));
+        tools.textures.insert(own_id, SavedBrushTexture::image(layer_core::paper::paper_asset_id(&tex_id)));
         tools.set_override(DefaultBrushPreset::Pencil as u32, "size", 24.0, &loc).unwrap();
         let set_receipt = BrushLibraryOp::NewSet { tool: Tool::Brush }
             .apply(&mut tools, &mut slots, &loc)
@@ -470,7 +486,7 @@ mod tests {
         BrushLibraryOp::RenameBrush { id: own_id, name: "Leaf".into() }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
-        tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
+        tools.tips.insert(own_id, SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id)));
         let pack = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &loc).unwrap();
         let mut bytes = Vec::new();
         write_capybrushes(&mut bytes, &pack, |_, _| Ok(tip_png.clone())).unwrap();
@@ -816,5 +832,150 @@ mod tests {
         let unknown_tools = restored(unknown_back.pack);
         assert_eq!(unknown_tools.brush(stamp).unwrap().diameter, 32.0);
         assert!(unknown_tools.brush(stamp).unwrap().active_second_brush().is_none());
+    }
+
+    #[test]
+    fn colored_tips_and_strips_round_trip_in_packs_and_backups_with_strict_validation() {
+        use layer_core::tip_masks::{PictureKind, TipPicture, encode_strip_picture_png, encode_tip_picture_png, tip_asset_id};
+        use layer_core::{GrainPlacement, PictureColor};
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let ga_tip = TipPicture { kind: PictureKind::GrayAlpha, width: 8, height: 8, pixels: [90, 200].repeat(64) };
+        let rgba_tip = TipPicture { kind: PictureKind::Rgba, width: 8, height: 8, pixels: [220, 40, 20, 180].repeat(64) };
+        let ga_strip = TipPicture { kind: PictureKind::GrayAlpha, width: 32, height: 8, pixels: [120, 255].repeat(256) };
+        let rgba_strip = TipPicture { kind: PictureKind::Rgba, width: 32, height: 8, pixels: [40, 180, 90, 255].repeat(256) };
+        let gray_bar = vec![255u8; 8 * 8];
+
+        let ga_tip_png = encode_tip_picture_png(ga_tip.kind, ga_tip.width, ga_tip.height, &ga_tip.pixels).unwrap();
+        let rgba_tip_png = encode_tip_picture_png(rgba_tip.kind, rgba_tip.width, rgba_tip.height, &rgba_tip.pixels).unwrap();
+        let ga_strip_png = encode_strip_picture_png(ga_strip.kind, ga_strip.width, ga_strip.height, &ga_strip.pixels).unwrap();
+        let rgba_strip_png = encode_strip_picture_png(rgba_strip.kind, rgba_strip.width, rgba_strip.height, &rgba_strip.pixels).unwrap();
+        let gray_bar_png = layer_core::tip_masks::encode_tip_png(8, 8, &gray_bar).unwrap();
+
+        let (ga_tip_id, rgba_tip_id) = (ga_tip.identity(), rgba_tip.identity());
+        let (ga_strip_id, rgba_strip_id) = (ga_strip.identity(), rgba_strip.identity());
+        let gray_bar_id = layer_core::tip_masks::tip_identity(8, 8, &gray_bar);
+
+        let local_pngs: BTreeMap<String, Vec<u8>> = BTreeMap::from([
+            (ga_tip_id.clone(), ga_tip_png.clone()),
+            (rgba_tip_id.clone(), rgba_tip_png.clone()),
+            (ga_strip_id.clone(), ga_strip_png.clone()),
+            (rgba_strip_id.clone(), rgba_strip_png.clone()),
+            (gray_bar_id.clone(), gray_bar_png.clone()),
+        ]);
+        let load = |_: BrushAssetKind, id: &str| local_pngs.get(id).cloned().ok_or(BrushImportRefusal::MissingAsset);
+
+        let mut tools = ToolMemory::default();
+        let mut slots = ToolSlotMemory::default();
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+
+        let tip_brush = tools.duplicate(pb, &loc).unwrap();
+        BrushLibraryOp::RenameBrush { id: tip_brush, name: "Multi Color".into() }.apply(&mut tools, &mut slots, &loc).unwrap();
+        tools.tips.insert(tip_brush, SavedBrushTip::Images {
+            assets: vec![tip_asset_id(&ga_tip_id), tip_asset_id(&rgba_tip_id), tip_asset_id(&rgba_tip_id), tip_asset_id(&ga_tip_id)],
+            order: layer_core::BrushTipOrder::Repeat,
+            colors: vec![Some(PictureColor::SecondColor), Some(PictureColor::Picture), Some(PictureColor::Main), Some(PictureColor::Main)],
+            slot_ids: vec![Some("two-ink".into()), Some("pic".into()), Some("pic-off".into()), Some("ink-off".into())],
+        });
+        BrushLibraryOp::UpdateDefault { id: tip_brush }.apply(&mut tools, &mut slots, &loc).unwrap();
+        let tip_uid = tools.own_brush_uid(tip_brush).unwrap();
+
+        let ribbon_brush = tools.duplicate(pb, &loc).unwrap();
+        BrushLibraryOp::RenameBrush { id: ribbon_brush, name: "Color Ribbon".into() }.apply(&mut tools, &mut slots, &loc).unwrap();
+        tools.tips.insert(ribbon_brush, SavedBrushTip::image(tip_asset_id(&gray_bar_id)));
+        tools.textures.insert(ribbon_brush, SavedBrushTexture::Image { asset: layer_core::paper::paper_asset_id(&rgba_strip_id), color: Some(PictureColor::Picture) });
+        tools.set_override(ribbon_brush, "grain_placement", f32::from(GrainPlacement::FollowsStroke as u8), &loc).unwrap();
+        BrushLibraryOp::UpdateDefault { id: ribbon_brush }.apply(&mut tools, &mut slots, &loc).unwrap();
+        let ribbon_uid = tools.own_brush_uid(ribbon_brush).unwrap();
+
+        tools.textures.insert(pb, SavedBrushTexture::Image { asset: layer_core::paper::paper_asset_id(&ga_strip_id), color: Some(PictureColor::SecondColor) });
+        tools.set_override(pb, "grain_placement", f32::from(GrainPlacement::FollowsStroke as u8), &loc).unwrap();
+
+        let set_key = BrushLibraryOp::NewSet { tool: Tool::Brush }.apply(&mut tools, &mut slots, &loc).unwrap().target_set.unwrap();
+        let SetKey::Own(set_id) = set_key else { panic!() };
+        tools.ensure_set_uid(set_id).unwrap();
+        BrushLibraryOp::MoveBrushes { ids: vec![tip_brush, ribbon_brush], destination: set_key, index: None }.apply(&mut tools, &mut slots, &loc).unwrap();
+
+        let pack = tools.capture_brush_pack(&BrushExportTarget::Set { set: set_key }, &loc).unwrap();
+        let mut pack_bytes = Vec::new();
+        write_capybrushes(&mut pack_bytes, &pack, load).unwrap();
+        let pack_manifest: Json = serde_json::from_slice(&unzip(&pack_bytes)[1].1).unwrap();
+        assert_eq!(pack_manifest["version"], json!(7));
+        let pack_read = read(&pack_bytes).unwrap();
+        assert!(pack_read.skipped.is_empty());
+        assert_eq!(pack_read.pack.brushes.len(), 2);
+        let tip_painted = pack_read.pack.brushes.iter().find(|b| b.recipe.id() == Some(tip_uid)).unwrap().painted().unwrap();
+        assert_eq!(tip_painted.tip_colors.as_ref(), &[Some(PictureColor::SecondColor), Some(PictureColor::Picture), Some(PictureColor::Main), Some(PictureColor::Main)]);
+        let ribbon_painted = pack_read.pack.brushes.iter().find(|b| b.recipe.id() == Some(ribbon_uid)).unwrap().painted().unwrap();
+        assert_eq!(ribbon_painted.active_ribbon_color(), Some(PictureColor::Picture));
+
+        let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let mut backup_bytes = Vec::new();
+        write_capybrushes(&mut backup_bytes, &backup, load).unwrap();
+        let backup_manifest: Json = serde_json::from_slice(&unzip(&backup_bytes)[1].1).unwrap();
+        assert_eq!(backup_manifest["version"], json!(7));
+        let backup_read = read(&backup_bytes).unwrap();
+        assert!(backup_read.skipped.is_empty());
+
+        let replaced = restored(backup_read.pack.clone());
+        let mut merged = tools.clone();
+        BrushLibraryOp::RestoreBackup { pack: Box::new(backup_read.pack), mode: RestoreBackupMode::Merge, skipped: Vec::new() }
+            .apply(&mut merged, &mut ToolSlotMemory::default(), &loc).unwrap();
+        for restored_tools in [replaced, merged] {
+            assert_eq!(restored_tools.brush(pb).unwrap().active_ribbon_color(), Some(PictureColor::SecondColor));
+            let rt_tip = restored_tools.own_brush_uids().find(|(_, uid)| *uid == tip_uid).unwrap().0;
+            assert_eq!(restored_tools.brush(rt_tip).unwrap().tip_colors.as_ref(), tip_painted.tip_colors.as_ref());
+            let rt_rib = restored_tools.own_brush_uids().find(|(_, uid)| *uid == ribbon_uid).unwrap().0;
+            assert_eq!(restored_tools.brush(rt_rib).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
+        }
+
+        let make_archive = |recipe: Json, png: &[u8]| -> Vec<u8> {
+            let uid = recipe["id"].as_str().unwrap().to_owned();
+            let sha = sha256_hex(png);
+            let manifest = json!({
+                "format": "capy.brushes", "version": 7, "kind": "pack",
+                "sets": [{"id": PortableId::random().to_string(), "name": "S", "tool": "brush", "brushes": [uid]}],
+            });
+            zip(&[
+                ("mimetype".into(), BRUSHES_MIMETYPE.to_vec()),
+                ("manifest.json".into(), serde_json::to_vec(&manifest).unwrap()),
+                (format!("brushes/{uid}.json"), serde_json::to_vec(&recipe).unwrap()),
+                (format!("images/{sha}.png"), png.to_vec()),
+            ])
+        };
+
+        let ga_sha = sha256_hex(&ga_tip_png);
+        let rgba_sha = sha256_hex(&rgba_tip_png);
+        let gray_sha = sha256_hex(&gray_bar_png);
+        let big_rgba_png = encode_strip_picture_png(PictureKind::Rgba, 513, 2, &vec![200u8; 513 * 2 * 4]).unwrap();
+        let big_rgba_sha = sha256_hex(&big_rgba_png);
+
+        let invalid_cases = [
+            (json!({"format": "capy.brush", "version": 1, "id": PortableId::random().to_string(), "name": "V1GA", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": ga_sha}]}}]}), ga_tip_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 1, "id": PortableId::random().to_string(), "name": "V1RGBA", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": rgba_sha}]}}]}), rgba_tip_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "OmittedRGBA", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": rgba_sha}]}}]}), rgba_tip_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "PicWithGA", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": ga_sha, "color": "picture"}]}}]}), ga_tip_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "SubWithRGBA", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": rgba_sha, "color": "second_color"}]}}]}), rgba_tip_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "MainWithGray", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": gray_sha, "color": "main"}]}}]}), gray_bar_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "BigColorTip", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "images", "images": [{"id": "a", "image": big_rgba_sha, "color": "picture"}]}}]}), big_rgba_png.as_slice()),
+            (json!({"format": "capy.brush", "version": 2, "id": PortableId::random().to_string(), "name": "OmittedStrip", "tool": "brush", "parts": [{"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "round"}, "texture": {"images": [{"id": "t", "image": sha256_hex(&rgba_strip_png)}]}}]}), rgba_strip_png.as_slice()),
+        ];
+        for (bad_recipe, png) in invalid_cases {
+            let name = bad_recipe["name"].as_str().unwrap().to_owned();
+            assert_eq!(read(&make_archive(bad_recipe, png)).err(), Some(BrushImportRefusal::InvalidImage), "{name}");
+        }
+
+        let future_uid = PortableId::random();
+        let future_recipe = json!({
+            "format": "capy.brush", "version": 9, "id": future_uid.to_string(), "name": "Future", "tool": "brush",
+            "parts": [{"id": "main", "engine": "future", "tip": {"image": big_rgba_sha}}],
+        });
+        let future_bytes = make_archive(future_recipe, &big_rgba_png);
+        let future_read = read(&future_bytes).unwrap();
+        assert_eq!(future_read.pack.brushes.len(), 1);
+        assert_eq!(future_read.pictures.get(&big_rgba_sha), Some(&big_rgba_png));
+        let mut future_again = Vec::new();
+        write_capybrushes(&mut future_again, &future_read.pack, |_, id| Ok(future_read.pictures[id].clone())).unwrap();
+        assert_eq!(read(&future_again).unwrap().pictures, future_read.pictures);
     }
 }

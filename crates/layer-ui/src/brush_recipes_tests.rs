@@ -130,8 +130,8 @@ fn image_tip(names: &[&str]) -> Value {
     let assets: Vec<_> = names.iter().map(|name| format!("builtin:brush-tip/dry-ink-{name}-v1")).collect();
     assert!(assets.iter().all(|asset| built_in_picture_name(asset).is_some()), "{assets:?}");
     let tip = match &assets[..] {
-        [asset] => crate::SavedBrushTip::Image { asset: asset.clone() },
-        _ => crate::SavedBrushTip::Images { assets, order: layer_core::BrushTipOrder::Random },
+        [asset] => crate::SavedBrushTip::image(asset.clone()),
+        _ => crate::SavedBrushTip::images(assets, layer_core::BrushTipOrder::Random),
     };
     serde_json::to_value(tip).unwrap()
 }
@@ -551,4 +551,97 @@ fn a_slider_step_keeps_the_prepared_motion_kernels() {
     let before = kernels(&tools);
     tools.overrides.entry(OWN).or_default().insert("opacity".into(), 0.4);
     assert!(Arc::ptr_eq(&before, &kernels(&tools)));
+}
+
+#[test]
+fn colored_tips_and_strips_keep_choices_in_saved_state_color_panel_and_double_loaded_compat() {
+    use crate::brush_pack::{BrushExportTarget, ManifestError, PackManifest};
+    use crate::{ColorState, EditingState, SavedBrushTexture, SavedBrushTip, TipTarget};
+    use layer_core::PictureColor;
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let dlaf = DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32;
+    let tip_hash = "11".repeat(32);
+    let strip_hash = "22".repeat(32);
+    let tip_asset = tip_asset_id(&tip_hash);
+    let strip_asset = paper_asset_id(&strip_hash);
+
+    let saved = json!({
+        "tools": {
+            "tips": {
+                pb.to_string(): {"kind": "image", "asset": tip_asset, "color": "bogus"},
+            },
+            "second_tips": {
+                pb.to_string(): {"kind": "image", "asset": tip_asset, "color": "second_color"},
+            },
+            "textures": {
+                pb.to_string(): {"kind": "image", "asset": strip_asset, "color": "not-a-color"},
+            },
+        }
+    });
+    let restored = EditingState::restore(&saved.to_string(), &loc);
+    assert_eq!(restored.tools.tips.get(&pb), Some(&SavedBrushTip::image(tip_asset.clone())));
+    assert_eq!(restored.tools.second_tips.get(&pb), Some(&SavedBrushTip::image(tip_asset.clone())));
+    assert_eq!(restored.tools.textures.get(&pb), Some(&SavedBrushTexture::image(strip_asset.clone())));
+
+    let builtin_colored = json!({
+        "tools": {
+            "tips": {pb.to_string(): {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET, "color": "picture"}},
+            "textures": {pb.to_string(): {"kind": "image", "asset": paper_asset_id("canvas"), "color": "second_color"}},
+        }
+    });
+    let builtin_restored = EditingState::restore(&builtin_colored.to_string(), &loc);
+    assert_eq!(builtin_restored.tools.tips.get(&pb), Some(&SavedBrushTip::image(layer_core::LEAF_TIP_ASSET.into())));
+    assert_eq!(builtin_restored.tools.textures.get(&pb), Some(&SavedBrushTexture::image(paper_asset_id("canvas"))));
+
+    let mut tools = ToolMemory::default();
+    let colored_tip = SavedBrushTip::Image { asset: tip_asset.clone(), color: Some(PictureColor::SecondColor), slot_id: Some("ink".into()) };
+    assert!(tools.set_tip(pb, TipTarget::Second, colored_tip.clone()).is_err());
+    tools.set_tip(pb, TipTarget::Primary, colored_tip).unwrap();
+    let mut tip_brush = tools.brush(pb).unwrap();
+    assert!(tip_brush.active_two_ink() && tip_brush.uses_second_color());
+    let mut colors = ColorState::default();
+    let expected_secondary = RgbColor::new(RgbSpace::Srgb, [0.2, 0.8, 0.4, 1.0]).unwrap();
+    colors.background = expected_secondary;
+    colors.load_paint(&mut tip_brush, RgbSpace::Srgb).unwrap();
+    assert_eq!(tip_brush.color_dynamics.secondary_color_rgba_linear, expected_secondary.linear_in(RgbSpace::Srgb).unwrap());
+
+    let tip_backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+    let tip_manifest: Value = serde_json::from_slice(&tip_backup.manifest().unwrap()).unwrap();
+    assert_eq!(tip_manifest["version"], json!(7));
+
+    let future_manifest = serde_json::to_vec(&json!({
+        "format": "capy.brushes", "version": 8, "kind": "pack", "sets": [],
+    })).unwrap();
+    assert_eq!(PackManifest::read(&future_manifest).err(), Some(ManifestError::UnsupportedVersion));
+
+    let mut strip_tools = ToolMemory::default();
+    strip_tools.set_texture(pb, SavedBrushTexture::Image { asset: strip_asset.clone(), color: Some(PictureColor::SecondColor) }).unwrap();
+    strip_tools.set_override(pb, "grain_placement", f32::from(layer_core::GrainPlacement::FollowsStroke as u8), &loc).unwrap();
+    let mut strip_brush = strip_tools.brush(pb).unwrap();
+    assert_eq!(strip_brush.active_ribbon_color(), Some(PictureColor::SecondColor));
+    assert!(strip_brush.active_two_ink() && strip_brush.uses_second_color());
+    colors.load_paint(&mut strip_brush, RgbSpace::Srgb).unwrap();
+    assert_eq!(strip_brush.color_dynamics.secondary_color_rgba_linear, expected_secondary.linear_in(RgbSpace::Srgb).unwrap());
+
+    let own = strip_tools.duplicate(pb, &loc).unwrap();
+    assert_eq!(strip_tools.brush(own).unwrap().active_ribbon_color(), Some(PictureColor::SecondColor));
+    strip_tools.set_texture(own, SavedBrushTexture::Image { asset: strip_asset, color: Some(PictureColor::Picture) }).unwrap();
+    strip_tools.update_default(own, &loc).unwrap();
+    let copy = strip_tools.duplicate(own, &loc).unwrap();
+    assert_eq!(strip_tools.brush(copy).unwrap().active_ribbon_color(), Some(PictureColor::Picture));
+    let own_pack = strip_tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap();
+    let own_manifest: Value = serde_json::from_slice(&own_pack.manifest().unwrap()).unwrap();
+    assert_eq!(own_manifest["version"], json!(7));
+
+    let mut dlaf_tools = ToolMemory::default();
+    let dlaf_default = dlaf_tools.brush(dlaf).unwrap();
+    assert!(dlaf_default.mixes_stamp_paint() && dlaf_default.active_second_color().is_some());
+    dlaf_tools.set_override(dlaf, "second_strength", 0.0, &loc).unwrap();
+    dlaf_tools.set_tip(dlaf, TipTarget::Primary, SavedBrushTip::Image { asset: tip_asset, color: Some(PictureColor::Picture), slot_id: None }).unwrap();
+    let dlaf_zero = dlaf_tools.brush(dlaf).unwrap();
+    assert!(dlaf_zero.mixes_stamp_paint());
+    assert_eq!(dlaf_zero.second_color.as_ref().map(|s| s.strength), Some(0.0));
+    assert!(!dlaf_zero.active_tip_colors() && !dlaf_zero.active_two_ink());
 }

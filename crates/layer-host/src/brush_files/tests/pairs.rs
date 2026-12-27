@@ -250,7 +250,7 @@ fn a_clip_studio_dual_brush_keeps_its_values_and_says_that_the_second_brush_is_l
 fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
     use layer_core::color::{DocumentColor, RgbColor};
     use layer_core::paper::{decode_png, paper_asset_id};
-    use layer_core::tip_masks::{decode_tip_png, tip_asset_id};
+    use layer_core::tip_masks::tip_asset_id;
     use layer_core::{DefaultBrushPreset, Point, StrokeTool};
     use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
     use layer_render::{CanvasRenderer, HostImage, PixelFormat, ViewState};
@@ -286,16 +286,16 @@ fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
             for (kind, name) in recipe.pictures() {
                 if layer_core::recipe::built_in_picture(name).is_some() { continue; }
                 let asset = match kind {
-                    layer_core::recipe::PictureUse::Tip => tip_asset_id(name),
-                    layer_core::recipe::PictureUse::Texture => paper_asset_id(name),
-                    layer_core::recipe::PictureUse::Original => continue,
+                    layer_core::recipe::PictureUse::Tip | layer_core::recipe::PictureUse::ColoredTip(_) => tip_asset_id(name),
+                    layer_core::recipe::PictureUse::Texture | layer_core::recipe::PictureUse::ColoredTexture(_) => paper_asset_id(name),
+                    layer_core::recipe::PictureUse::Original | layer_core::recipe::PictureUse::Opaque => continue,
                 };
                 if loaded.contains_key(&asset) { continue; }
                 let png = &read.imported.pictures[name];
                 let decoded = match kind {
-                    layer_core::recipe::PictureUse::Tip => {
-                        let (w, h, px) = decode_tip_png(png).unwrap();
-                        (w, h, px)
+                    layer_core::recipe::PictureUse::Tip | layer_core::recipe::PictureUse::ColoredTip(_) => {
+                        let pic = layer_core::tip_masks::decode_tip_picture_png(png).unwrap();
+                        (pic.width, pic.height, pic.alpha_mask())
                     }
                     layer_core::recipe::PictureUse::Texture => {
                         let source = decode_png(png).unwrap();
@@ -306,7 +306,11 @@ fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
                         }
                         (source.extent[0], source.extent[1], px)
                     }
-                    layer_core::recipe::PictureUse::Original => continue,
+                    layer_core::recipe::PictureUse::ColoredTexture(_) => {
+                        let pic = layer_core::tip_masks::decode_strip_picture_png(png).unwrap();
+                        (pic.width, pic.height, pic.alpha_mask())
+                    }
+                    layer_core::recipe::PictureUse::Original | layer_core::recipe::PictureUse::Opaque => continue,
                 };
                 loaded.insert(asset, decoded);
             }

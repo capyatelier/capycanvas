@@ -774,7 +774,7 @@ fn read_brush<R: Read + Seek>(
             flags.damaged_image = true;
             ROUGH_BLOB_TIP_ASSET.into()
         };
-        tip = SavedBrushTip::Image { asset };
+        tip = SavedBrushTip::image(asset);
     } else if let Some(stock) = &shape_bundled {
         flags.stand_in_tip = true;
         match tip_stand_in(stock) {
@@ -783,10 +783,10 @@ fn read_brush<R: Read + Seek>(
                 settings.insert("hardness".into(), hardness);
             }
             TipStandIn::Square => {
-                tip = SavedBrushTip::Image { asset: store_square_tip_asset(256, &[255; 256 * 256], assets, budget)? };
+                tip = SavedBrushTip::image(store_square_tip_asset(256, &[255; 256 * 256], assets, budget)?);
             }
             TipStandIn::Image(asset) => {
-                tip = SavedBrushTip::Image { asset: asset.into() };
+                tip = SavedBrushTip::image(asset.into());
             }
         }
     } else {
@@ -983,14 +983,14 @@ fn read_brush<R: Read + Seek>(
     let raw_scale = number("textureScale").map(|v| (v as f32).max(0.0));
     let wants_large_grain = placement == GrainPlacement::Moving || raw_scale.unwrap_or(1.0) > std::f32::consts::SQRT_2;
     let wanted_grain_side = if wants_large_grain { grain_max_side } else { CAPPED_GRAIN_SIDE };
-    let blank_grain = |level: u8, assets: &mut Assets, budget: &mut BrushJobBudget| store_texture_asset(256, 256, &[level; 256 * 256], assets, budget).map(|asset| Some(SavedBrushTexture::Image { asset }));
+    let blank_grain = |level: u8, assets: &mut Assets, budget: &mut BrushJobBudget| store_texture_asset(256, 256, &[level; 256 * 256], assets, budget).map(|asset| Some(SavedBrushTexture::image(asset)));
     let (mut texture, mut reduced, mut grain_side, mut grain_baked_invert): (Option<SavedBrushTexture>, f32, u32, bool) = (None, 1.0, CAPPED_GRAIN_SIDE, false);
     if let Some((name, path, bytes)) = embedded("Grain.png", grain_bundled.as_deref(), &mut missing, budget)? {
         grain_baked_invert = true;
         if let Some((w, h, side, asset)) = load_embedded_image(bytes, true, grain_inverted, wanted_grain_side, assets, image_cache, budget, cancelled)? {
             images.push(["grain".to_owned(), path]);
             flags.grains_capped |= wants_large_grain && grain_max_side == CAPPED_GRAIN_SIDE && w.max(h) > CAPPED_GRAIN_SIDE;
-            texture = Some(SavedBrushTexture::Image { asset });
+            texture = Some(SavedBrushTexture::image(asset));
             reduced = texture_scale_factor((w, h), paper_extent(w, h));
             grain_side = side;
         } else {
@@ -1002,7 +1002,7 @@ fn read_brush<R: Read + Seek>(
         let tone_of_white = number("textureBrightness").unwrap_or(0.0) + 0.5 * number("textureContrast").unwrap_or(0.0);
         if let Some(asset) = grain_stand_in(stock) {
             flags.stand_in_grain = true;
-            texture = Some(SavedBrushTexture::Image { asset });
+            texture = Some(SavedBrushTexture::image(asset));
         } else if tone_of_white < 0.0 && !grain_inverted && stock_picture("texture", stock).is_none() {
             texture = blank_grain(255, assets, budget)?;
         }

@@ -9,7 +9,7 @@ fn dry_stamp() -> u32 {
 }
 
 fn leaf_tip() -> crate::SavedBrushTip {
-    crate::SavedBrushTip::Image { asset: layer_core::LEAF_TIP_ASSET.into() }
+    crate::SavedBrushTip::image(layer_core::LEAF_TIP_ASSET.into())
 }
 
 fn english() -> std::sync::Arc<crate::localization::Localizer> {
@@ -192,10 +192,10 @@ fn brush_files_hold_the_second_tip_with_its_image() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();
     let custom = layer_core::tip_masks::tip_asset_id(&"ab".repeat(32));
-    tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: custom.clone() });
+    tools.second_tips.insert(id, crate::SavedBrushTip::image(custom.clone()));
     tools.set_override(id, "second_mode", 1., &l).unwrap();
     let pack = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
-    assert_eq!(read_again(&pack).brushes[0].painted().unwrap().second_brush.unwrap().brush.tip, crate::SavedBrushTip::Image { asset: custom }.to_brush_tip());
+    assert_eq!(read_again(&pack).brushes[0].painted().unwrap().second_brush.unwrap().brush.tip, crate::SavedBrushTip::image(custom).to_brush_tip());
     assert_eq!(pack.pictures().get(&"ab".repeat(32)), Some(&crate::paper_library::BrushAssetKind::Tip));
     assert!(tools.collect_referenced_brush_assets().contains(&"ab".repeat(32)));
 
@@ -218,7 +218,7 @@ fn a_library_backup_restores_second_tips_and_their_overrides() {
     let (l, id) = (english(), dry_stamp());
     let (mut tools, own) = old_own_brush(id, serde_json::json!({"second_tip": leaf_tip(), "settings": {"second_mode": 1}}));
     tools.second_tips.insert(id, crate::SavedBrushTip::Round);
-    tools.second_tips.insert(own, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
+    tools.second_tips.insert(own, crate::SavedBrushTip::image(layer_core::SPLATTER_TIP_ASSET.into()));
     let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
     let read = read_again(&backup);
     let mut restored = crate::tools::ToolMemory::default();
@@ -373,8 +373,8 @@ fn the_second_tip_image_well_edits_and_resets_only_the_second_tip() {
     act(&mut s, crate::BrushSettingsAction::SetTipShape { target: crate::TipTarget::Second, shape: crate::BrushTipShape::Images });
     act(&mut s, crate::BrushSettingsAction::ToggleTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() });
     act(&mut s, crate::BrushSettingsAction::SetTipOrder { target: crate::TipTarget::Second, order: layer_core::BrushTipOrder::Random });
-    assert_eq!(s.tools.second_tips.get(&id), Some(&crate::SavedBrushTip::Images {
-        assets: vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()], order: layer_core::BrushTipOrder::Random }));
+    assert_eq!(s.tools.second_tips.get(&id), Some(&crate::SavedBrushTip::images(
+        vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()], layer_core::BrushTipOrder::Random)));
     assert_eq!(s.tools.tip_of(id, crate::TipTarget::Primary).unwrap(), primary);
     let well = s.state.brush_settings.clone().unwrap().second_tip_well.unwrap();
     assert!(well.changed && well.order.as_ref().and_then(|order| order.id()) == Some("second_tip_order"));
@@ -426,8 +426,8 @@ fn a_saved_image_list_keeps_its_readable_members_in_order() {
         "tips": {id.to_string(): {"kind": "images", "assets": [7], "order": "random"}},
     }});
     let tools = crate::EditingState::restore(&saved.to_string(), &l).tools;
-    assert_eq!(tools.second_tips.get(&id), Some(&crate::SavedBrushTip::Images {
-        assets: vec![layer_core::LEAF_TIP_ASSET.into(), custom.clone()], order: layer_core::BrushTipOrder::Repeat }));
+    assert_eq!(tools.second_tips.get(&id), Some(&crate::SavedBrushTip::images(
+        vec![layer_core::LEAF_TIP_ASSET.into(), custom.clone()], layer_core::BrushTipOrder::Repeat)));
     assert_eq!(tools.tips.get(&id), None, "a list with no readable image is dropped");
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{:?}", crate::tools::preset(id).unwrap()), "name": "Two tips",
@@ -493,7 +493,7 @@ fn missing_second_image(s: &mut UiSession<Recorder>) -> (u32, String) {
     let id = second_tip_preset(dry_paint);
     let custom = "cd".repeat(32);
     s.try_mutate_session(|m| {
-        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&custom) });
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&custom)));
         m.tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK), m.localization)
     }).unwrap();
     (id, custom)
@@ -584,7 +584,7 @@ fn the_eraser_end_paints_while_an_image_only_the_pen_tip_uses_loads_or_fails() {
     let id = second_tip_preset(dry_paint);
     let color = "ab".repeat(32);
     s.try_mutate_session(|m| {
-        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&color) });
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&color)));
         wet(id, m.tools);
         m.tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_TWO_COLORS), m.localization)
     }).unwrap();
@@ -625,7 +625,7 @@ fn missing_color() -> (UiSession<Recorder>, u32) {
     let id = second_tip_preset(dry_paint);
     let (color, _) = color_pixels();
     s.try_mutate_session(|m| {
-        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&color) });
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&color)));
         wet(id, m.tools);
         m.tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_TWO_COLORS), m.localization)
     }).unwrap();
@@ -849,7 +849,7 @@ fn an_untouched_brush_with_a_saved_mode_and_no_image_shows_no_change_and_stores_
 #[test]
 fn two_colors_shows_one_image_and_replaces_only_the_first_slice() {
     let (leaf, splatter) = (layer_core::LEAF_TIP_ASSET.to_string(), layer_core::SPLATTER_TIP_ASSET.to_string());
-    let dry = crate::SavedBrushTip::Images { assets: vec![leaf.clone(), splatter.clone()], order: layer_core::BrushTipOrder::Random };
+    let dry = crate::SavedBrushTip::images(vec![leaf.clone(), splatter.clone()], layer_core::BrushTipOrder::Random);
     let mut s = open_second_tip_editor(dry_paint, |id, tools| {
         tools.second_tips.insert(id, dry.clone());
         wet(id, tools);
@@ -867,7 +867,7 @@ fn two_colors_shows_one_image_and_replaces_only_the_first_slice() {
     assert_eq!(pictures.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.id.to_string()).collect::<Vec<_>>(), [leaf.as_str()]);
     let other = pictures.tiles.iter().find(|tile| tile.group.is_some() && *tile.id != *leaf && *tile.id != *splatter).unwrap();
     s.dispatch(other.action.clone()).unwrap();
-    let images = |first: &str| crate::SavedBrushTip::Images { assets: vec![first.to_string(), splatter.clone()], order: layer_core::BrushTipOrder::Random };
+    let images = |first: &str| crate::SavedBrushTip::images(vec![first.to_string(), splatter.clone()], layer_core::BrushTipOrder::Random);
     assert_eq!(s.tools.second_tips[&id], images(&other.id), "the dry slices and order stay for later");
     s.apply_imported_tip_to_brush(id, crate::TipTarget::Second, layer_core::SCATTERED_DOTS_TIP_ASSET.into(), true).unwrap();
     assert_eq!(s.tools.second_tips[&id], images(layer_core::SCATTERED_DOTS_TIP_ASSET), "an import replaces the first image");
@@ -897,7 +897,7 @@ fn two_colors_keeps_an_untouched_image_set_when_its_fixed_image_shape_is_tapped(
 fn an_image_import_started_for_several_images_still_adds_after_switching_to_two_colors() {
     let leaf = layer_core::LEAF_TIP_ASSET.to_string();
     let mut s = open_second_tip_editor(dry_paint, |id, tools| {
-        tools.second_tips.insert(id, crate::SavedBrushTip::Images { assets: vec![leaf.clone()], order: layer_core::BrushTipOrder::Random });
+        tools.second_tips.insert(id, crate::SavedBrushTip::images(vec![leaf.clone()], layer_core::BrushTipOrder::Random));
         tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK), &english()).unwrap();
     });
     let id = s.state.brush.preset;
@@ -909,16 +909,16 @@ fn an_image_import_started_for_several_images_still_adds_after_switching_to_two_
     let custom = layer_core::tip_masks::tip_identity(32, 32, &pixels);
     let entry = crate::paper_library::PaperEntry { id: custom.clone(), name: "Mine".into(), bytes: 512, preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &pixels).into() };
     s.tip_imported(Some(request), vec![entry], &custom, 32, 32, pixels.into()).unwrap();
-    assert_eq!(s.tools.second_tips[&id], crate::SavedBrushTip::Images {
-        assets: vec![leaf, layer_core::tip_masks::tip_asset_id(&custom)], order: layer_core::BrushTipOrder::Random,
-    }, "the import adds the image it was started for");
+    assert_eq!(s.tools.second_tips[&id], crate::SavedBrushTip::images(
+        vec![leaf, layer_core::tip_masks::tip_asset_id(&custom)], layer_core::BrushTipOrder::Random,
+    ), "the import adds the image it was started for");
 }
 
 #[test]
 fn a_second_tip_that_paints_nothing_loads_no_images() {
     let ids = ["ab".repeat(32), "cd".repeat(32)];
     let assets = ids.clone().map(|id| layer_core::tip_masks::tip_asset_id(&id));
-    let saved = crate::SavedBrushTip::Images { assets: assets.to_vec(), order: layer_core::BrushTipOrder::Repeat };
+    let saved = crate::SavedBrushTip::images(assets.to_vec(), layer_core::BrushTipOrder::Repeat);
     let requested = |s: &UiSession<Recorder>, id: &str| s.state.requests.iter().any(|r| matches!(&r.kind,
         HostRequestKind::Paper { request: crate::paper_library::PaperRequest::LoadTip { id: wanted } } if wanted == id));
     let mut s = open_second_tip_editor(dry_paint, |id, tools| {
@@ -953,7 +953,7 @@ fn abr_export_names_the_lost_second_tip_and_leaves_its_images_out() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();
     let custom = "ab".repeat(32);
-    tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&custom) });
+    tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&custom)));
     tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_MASK), &l).unwrap();
     let pack = tools.capture_abr_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
     assert!(crate::brush_pack::abr_export_loss_notes(&pack, &l).contains(&"Second tips aren't stored in .abr files.".to_string()));

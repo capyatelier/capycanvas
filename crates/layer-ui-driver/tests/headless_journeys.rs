@@ -4536,7 +4536,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
-            tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+            tip: Some(layer_ui::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id))),
             second_tip: None,
             texture: None,
             brush_type: None,

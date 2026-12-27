@@ -389,11 +389,11 @@ fn complete_editing(english:&Localizer)->EditingState {
             editing.tools.set_color(id,"secondary_color",color).unwrap();
         }
         if defaults.is_stamp() {
-            editing.tools.set_tip(id, crate::TipTarget::Primary, crate::SavedBrushTip::Images {
-                assets: vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()],
-                order: layer_core::BrushTipOrder::Reverse,
-            }).unwrap();
-            editing.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
+            editing.tools.set_tip(id, crate::TipTarget::Primary, crate::SavedBrushTip::images(
+                vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()],
+                layer_core::BrushTipOrder::Reverse,
+            )).unwrap();
+            editing.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::SPLATTER_TIP_ASSET.into()));
             let modes = crate::tool_settings::usable_second_modes(id, &defaults, crate::tool_settings::StrokeUse::default());
             let mode = modes.iter().rev().copied().find(|&mode| crate::tool_settings::is_second_brush_mode(mode)).or(modes.last().copied()).unwrap();
             editing.tools.set_override(id, "second_mode", f32::from(mode), english).unwrap();
@@ -405,9 +405,9 @@ fn complete_editing(english:&Localizer)->EditingState {
             }
         }
         if crate::tool_settings::reads_texture(&defaults) {
-            editing.tools.set_texture(id, crate::SavedBrushTexture::Image {
-                asset: layer_core::paper::paper_asset_id("burlap"),
-            }).unwrap();
+            editing.tools.set_texture(id, crate::SavedBrushTexture::image(
+                layer_core::paper::paper_asset_id("burlap"),
+            )).unwrap();
         }
         editing.tools.set_curve(id,crate::PenInput::Pressure.into(),vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());

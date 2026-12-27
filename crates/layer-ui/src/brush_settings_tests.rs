@@ -1953,7 +1953,7 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
     let restored = EditingState::restore(&saved_json, &Localizer::shared(UiLanguage::English));
     assert_eq!(
         restored.tools.textures.get(&pb),
-        Some(&SavedBrushTexture::Image { asset: canvas_asset.clone() })
+        Some(&SavedBrushTexture::image(canvas_asset.clone()))
     );
     let mut bad_json: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
     bad_json["tools"]["textures"][pb.to_string()] = serde_json::json!({ "kind": "image", "asset": "paper://nonexistent" });
@@ -4661,4 +4661,282 @@ fn saved_bristle_settings_and_brush_type_open_as_a_stamp_brush() {
     let typed = read(serde_json::json!({"settings": bristles, "brush_type": "bristle"}));
     assert_eq!(typed.brush_type, Some(BrushType::Stamp));
     assert!(typed.to_snapshot().unwrap().is_stamp());
+}
+
+#[test]
+fn unchanged_tip_without_slot_ids_regains_default_slots_and_clears_change_mark() {
+    use crate::{BrushSettingsAction, SavedBrushTip, TipTarget};
+    use layer_core::recipe::{
+        self, Effect, Engine, How, Input, Part, PictureColor, Recipe, Response, Rule, Shape, Tip, TipImage, TipOrder, Tool as RecipeTool, When,
+    };
+    use layer_core::{PaintHandle, Point, SourceTarget, Stroke, StrokeId, StrokePoint, StrokeTool};
+
+    let english = Localizer::shared(UiLanguage::English);
+    let pic1 = layer_core::ROUGH_BLOB_TIP_ASSET;
+    let pic2 = layer_core::LEAF_TIP_ASSET;
+    let pic3 = layer_core::SPLATTER_TIP_ASSET;
+    let pic1_name = recipe::built_in_picture_name(pic1).unwrap().to_owned();
+    let pic2_name = recipe::built_in_picture_name(pic2).unwrap().to_owned();
+
+    let rule1 = Rule {
+        id: "r1".into(),
+        target: "size",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.4, 1.0]),
+        when: When::new(),
+        scale: None,
+    };
+    let rule2 = Rule {
+        id: "r2".into(),
+        target: "flow",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.2, 0.7]),
+        when: When::new(),
+        scale: None,
+    };
+    let make_recipe = |images: Vec<TipImage>| Recipe {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        name: "Two Picture Brush".into(),
+        tool: RecipeTool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: Default::default(),
+            procreate: Default::default(),
+            curves: Default::default(),
+            tip: Tip { shape: Shape::Images, order: Some(TipOrder::Random), images, second_color: None },
+            texture: None,
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    };
+    let own_id = crate::tools::OWN_BRUSH_FIRST;
+    let install = |recipe: &Recipe| {
+        let mut s = session(Platform::Gtk);
+        let saved = layer_core::recipe::SavedRecipe::try_from(recipe).unwrap();
+        let own = crate::tools::OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, recipe.name.clone(), saved);
+        s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        s
+    };
+    let paint_dabs = |brush: &layer_core::BrushSnapshot| {
+        let point = |x: f32, pressure| StrokePoint {
+            position: Point { x, y: 40.0 },
+            pressure,
+            tilt: [0.2, 0.1],
+            twist: 0.0,
+            elapsed_micros: x as u32 * 200,
+        };
+        let stroke = Stroke::new(
+            StrokeId(1),
+            SourceTarget::Paint(PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            brush.clone(),
+            vec![point(40.0, 0.25), point(360.0, 0.6), point(700.0, 0.95)],
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+        dabs
+    };
+    let mut failures = Vec::new();
+    let check_matches_default = |failures: &mut Vec<String>, s: &UiSession<Recorder>, default_dabs: &[layer_render::Dab], configured_dabs: &[layer_render::Dab], case: &str| {
+        if let Some(tip) = s.tools.tips.get(&own_id) {
+            failures.push(format!("{case}: saved tip entry still present: {tip:?}"));
+        }
+        let view = s.state.brush_settings.as_ref().unwrap();
+        if view.tip_well.as_ref().unwrap().changed {
+            failures.push(format!("{case}: tip row marked changed"));
+        }
+        if view.has_changes || view.changes != 0 {
+            failures.push(format!("{case}: brush marked changed (changes={})", view.changes));
+        }
+        if paint_dabs(&s.tools.brush(own_id).unwrap()) != default_dabs {
+            failures.push(format!("{case}: tools.brush painted dabs differ from default"));
+        }
+        if paint_dabs(s.engine.configured_brush()) != configured_dabs {
+            failures.push(format!("{case}: configured brush painted dabs differ from default"));
+        }
+    };
+
+    let two_pic_recipe = make_recipe(vec![
+        TipImage { id: "slot-1".into(), image: pic1_name.clone(), color: None, when: When::new(), weight: Some(2.0), rules: vec![rule1.clone()] },
+        TipImage { id: "slot-2".into(), image: pic2_name.clone(), color: None, when: When::new(), weight: Some(5.0), rules: vec![rule2.clone()] },
+    ]);
+    let s_default = install(&two_pic_recipe);
+    let default_brush = s_default.tools.brush(own_id).unwrap();
+    let default_dabs = paint_dabs(&default_brush);
+    let configured_default_dabs = paint_dabs(s_default.engine.configured_brush());
+
+    let mut plain_second = default_brush.clone();
+    let mut imgs = plain_second.tip_images.to_vec();
+    imgs[1] = layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) };
+    plain_second.tip_images = imgs.into();
+    assert_ne!(paint_dabs(&plain_second), default_dabs, "losing slot-2 rules and weight must change painted dabs");
+
+    let mut s_a = install(&two_pic_recipe);
+    s_a.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![pic1.into(), pic3.into()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: Vec::new(),
+                slot_ids: vec![Some("slot-1".into()), None],
+            },
+        )
+    })
+    .unwrap();
+    assert!(s_a.tools.tips.contains_key(&own_id));
+    s_a.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![pic1.into(), pic2.into()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: Vec::new(),
+                slot_ids: vec![Some("slot-1".into()), None],
+            },
+        )
+    })
+    .unwrap();
+    s_a.select_brush(own_id).unwrap();
+    check_matches_default(&mut failures, &s_a, &default_dabs, &configured_default_dabs, "(a) replace picture 2 and pick the old one again");
+
+    let mut s_b = install(&two_pic_recipe);
+    s_b.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::ToggleTipImage { target: TipTarget::Primary, asset: pic2.into() },
+    })
+    .unwrap();
+    assert!(s_b.tools.tips.contains_key(&own_id));
+    assert!(s_b.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().changed);
+    s_b.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::ToggleTipImage { target: TipTarget::Primary, asset: pic2.into() },
+    })
+    .unwrap();
+    check_matches_default(&mut failures, &s_b, &default_dabs, &configured_default_dabs, "(b) remove picture 2 and add it again");
+
+    let mut beta_json = serde_json::to_value(s_default.editing_state()).unwrap();
+    beta_json["tools"]["tips"][own_id.to_string()] = serde_json::json!({
+        "kind": "images",
+        "assets": [pic1, pic2],
+        "order": "random",
+    });
+    let restored = EditingState::restore(&beta_json.to_string(), &english);
+    let mut s_c = session(Platform::Gtk);
+    s_c.restore_editing(restored).unwrap();
+    s_c.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+    s_c.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    check_matches_default(&mut failures, &s_c, &default_dabs, &configured_default_dabs, "(c) 1.2 beta saved tip without slot_ids");
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    let custom_pixels: std::sync::Arc<[u8]> = vec![200u8; 16 * 16].into();
+    let custom_hash = layer_core::tip_masks::tip_identity(16, 16, &custom_pixels);
+    let custom_asset = layer_core::tip_masks::tip_asset_id(&custom_hash);
+    let repeated_colored = make_recipe(vec![
+        TipImage {
+            id: "slot-a".into(),
+            image: custom_hash.clone(),
+            color: Some(PictureColor::Picture),
+            when: When::new(),
+            weight: Some(2.0),
+            rules: vec![rule1.clone()],
+        },
+        TipImage {
+            id: "slot-b".into(),
+            image: custom_hash.clone(),
+            color: Some(PictureColor::SecondColor),
+            when: When::new(),
+            weight: Some(5.0),
+            rules: vec![rule2.clone()],
+        },
+    ]);
+    let mut s_rep = install(&repeated_colored);
+    s_rep.tip_loaded(&custom_hash, 16, 16, custom_pixels).unwrap();
+    let rep_default = s_rep.tools.brush(own_id).unwrap();
+    let rep_dabs = paint_dabs(&rep_default);
+    let rep_configured_dabs = paint_dabs(s_rep.engine.configured_brush());
+
+    s_rep.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![custom_asset.clone(), custom_asset.clone()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: vec![Some(PictureColor::SecondColor), Some(PictureColor::Picture)],
+                slot_ids: vec![Some("slot-b".into()), Some("slot-a".into())],
+            },
+        )
+    })
+    .unwrap();
+    let reordered = s_rep.tools.brush(own_id).unwrap();
+    assert_eq!(reordered.tip_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["slot-b", "slot-a"]);
+    assert_eq!(reordered.tip_images[0], rep_default.tip_images[1]);
+    assert_eq!(reordered.tip_images[1], rep_default.tip_images[0]);
+    assert_eq!((reordered.tip_color(0), reordered.tip_color(1)), (Some(PictureColor::SecondColor), Some(PictureColor::Picture)));
+
+    s_rep.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![custom_asset.clone(), custom_asset.clone()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: vec![Some(PictureColor::Picture), Some(PictureColor::Main)],
+                slot_ids: vec![Some("slot-a".into()), None],
+            },
+        )
+    })
+    .unwrap();
+    let color_override = s_rep.tools.brush(own_id).unwrap();
+    assert!(s_rep.tools.tips.contains_key(&own_id), "explicit color choice stays changed");
+    assert_eq!(color_override.tip_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["slot-a", "slot-b"]);
+    assert_eq!(color_override.tip_images[1], rep_default.tip_images[1]);
+    assert_eq!(color_override.tip_color(1), Some(PictureColor::Main));
+
+    s_rep.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![custom_asset.clone(), custom_asset.clone()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: vec![Some(PictureColor::Picture), None],
+                slot_ids: vec![Some("slot-a".into()), None],
+            },
+        )
+    })
+    .unwrap();
+    s_rep.select_brush(own_id).unwrap();
+    check_matches_default(&mut failures, &s_rep, &rep_dabs, &rep_configured_dabs, "repeated picture re-added without slot_id or color");
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    s_rep.try_mutate_session(|m| {
+        m.tools.set_tip(
+            own_id,
+            TipTarget::Primary,
+            SavedBrushTip::Images {
+                assets: vec![custom_asset.clone(), custom_asset.clone(), custom_asset.clone()],
+                order: layer_core::BrushTipOrder::Random,
+                colors: vec![Some(PictureColor::Picture), Some(PictureColor::SecondColor), None],
+                slot_ids: vec![Some("slot-a".into()), Some("slot-b".into()), None],
+            },
+        )
+    })
+    .unwrap();
+    let third = s_rep.tools.brush(own_id).unwrap();
+    assert_eq!(third.tip_images.len(), 3);
+    assert_eq!(third.tip_images[0], rep_default.tip_images[0]);
+    assert_eq!(third.tip_images[1], rep_default.tip_images[1]);
+    assert_eq!(third.tip_images[2], layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: std::sync::Arc::from([]) });
+    assert_eq!(third.tip_color(2), None);
 }

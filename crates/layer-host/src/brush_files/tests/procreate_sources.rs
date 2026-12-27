@@ -14,7 +14,7 @@ fn asset(file: &str, image: &[u8], inverse: bool) -> (u32, u32, Vec<u8>) {
     let parsed = read_procreate(&mut Cursor::new(&zip), "tip.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     if file == "Grain.png" {
-        let SavedBrushTexture::Image { asset } = parsed.manifest.brushes[0].texture.as_ref().unwrap() else { panic!() };
+        let SavedBrushTexture::Image { asset, .. } = parsed.manifest.brushes[0].texture.as_ref().unwrap() else { panic!() };
         let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
         let input = stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
         let [w, h] = input.extent;
@@ -22,7 +22,7 @@ fn asset(file: &str, image: &[u8], inverse: bool) -> (u32, u32, Vec<u8>) {
         input.rows().read(0, &mut data).unwrap();
         return (w, h, data);
     }
-    let SavedBrushTip::Image { asset } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+    let SavedBrushTip::Image { asset, .. } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
     let id = tip_id_from_asset(asset).unwrap();
     decode_tip_png(&parsed.assets[&(BrushAssetKind::Tip, id.into())]).unwrap()
 }
@@ -139,7 +139,7 @@ fn grain_inverts_the_half_byte_before_rounding() {
     let parsed = read_procreate(&mut Cursor::new(&zip), "inverse.brush",
         &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let b = &parsed.manifest.brushes[0];
-    let SavedBrushTexture::Image { asset } = b.texture.as_ref().unwrap() else { panic!() };
+    let SavedBrushTexture::Image { asset, .. } = b.texture.as_ref().unwrap() else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     let input = stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
     let mut row = vec![0; input.row_bytes()];
@@ -163,7 +163,7 @@ fn distinct_512_sources_keep_their_detail() {
         let parsed = read_procreate(&mut Cursor::new(&zip), "detail.brush",
             &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
         let b = &parsed.manifest.brushes[0];
-        let SavedBrushTip::Image { asset } = b.tip.as_ref().unwrap() else { panic!() };
+        let SavedBrushTip::Image { asset, .. } = b.tip.as_ref().unwrap() else { panic!() };
         let id = tip_id_from_asset(asset).unwrap();
         let (w,h,data) = decode_tip_png(&parsed.assets[&(BrushAssetKind::Tip, id.into())]).unwrap();
         eprintln!("512 input, reverse={reverse}, {w}x{h}, first pair {:?}, {} assets, id {id}",

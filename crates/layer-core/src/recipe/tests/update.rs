@@ -70,7 +70,7 @@ fn rules_that_sumi_says_differently_are_changed_removed_and_added() {
 fn a_changed_tip_replaces_all_images_and_their_rules() {
     let tip = BrushTip::Mask(AssetId::from("builtin:brush-tip/dry-ink-sweep-v1"));
     let (mut own, copy) = changed(|brush| brush.tip = tip.clone());
-    let image = TipImage { id: "tip".into(), image: picture(&tip.assets()[0]), when: When::new(), weight: None, rules: Vec::new() };
+    let image = TipImage { id: "tip".into(), image: picture(&tip.assets()[0]), color: None, when: When::new(), weight: None, rules: Vec::new() };
     assert!(own.main.tip.images.iter().any(|image| !image.rules.is_empty()));
     own.main.tip = Tip { shape: Shape::Images, order: None, images: vec![image], second_color: own.main.tip.second_color.take() };
     assert_eq!(own, copy);
@@ -124,7 +124,7 @@ fn changing_tip_order_or_editing_the_image_list_keeps_retained_image_metadata_an
     recipe.main.tip.images[0].rules.push(half.clone());
     let recipe = recipe.canonical();
     let before = compile(&recipe, &|kind, name| {
-        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        let own = if kind.is_tip() { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
         Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
     }).unwrap().brush;
 
@@ -144,7 +144,7 @@ fn changing_tip_order_or_editing_the_image_list_keeps_retained_image_metadata_an
     random_recipe.main.tip.images[1].id = "tip-1".into();
     random_recipe.main.tip.images[1].weight = Some(0.5);
     let random_before = compile(&random_recipe, &|kind, name| {
-        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        let own = if kind.is_tip() { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
         Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
     }).unwrap().brush;
     let mut edited_list = random_before.clone();
@@ -260,7 +260,7 @@ fn updating_rules_carries_when_and_scale_and_keeps_same_target_and_input_rules_d
     let recipe = recipe.canonical();
 
     let asset = |kind: PictureUse, name: &str| {
-        let own = if kind == PictureUse::Tip { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        let own = if kind.is_tip() { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
         Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
     };
     let before = compile(&recipe, &asset).unwrap().brush;
@@ -311,4 +311,99 @@ fn updating_rules_carries_when_and_scale_and_keeps_same_target_and_input_rules_d
     assert_eq!(sec_rules.iter().find(|r| r.id == "late").unwrap().when.get(&Input::Stamp), Some(&[Some(1.0), Some(5.0)]));
     assert_eq!(sec_rules.iter().find(|r| r.id == "scaled-flow").unwrap().scale.as_ref().unwrap().range, [1.0, 11.0]);
     assert_eq!(sec_rules.iter().filter(|r| r.target == "flow" && r.by() == Some(Input::Pressure)).count(), 2);
+}
+
+#[test]
+fn repeated_pictures_preserve_slot_color_conditions_weight_and_rules_through_edits() {
+    use crate::BrushTipOrder;
+    use std::sync::Arc;
+    let same = "aa".repeat(32);
+    let rule_a = Rule {
+        id: "r-a".into(),
+        target: "size",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.4, 1.0]),
+        when: When::new(),
+        scale: None,
+    };
+    let rule_b = Rule {
+        id: "r-b".into(),
+        target: "flow",
+        how: How::Multiply,
+        effect: Effect::Driven(Response { by: Input::Pressure, range: [0.0, 1.0], curve: None }, [0.2, 0.8]),
+        when: When::new(),
+        scale: None,
+    };
+    let recipe = Recipe {
+        id: "2".repeat(32),
+        name: "Repeated".into(),
+        tool: Tool::Brush,
+        main: Part {
+            id: "main".into(),
+            engine: Engine::Stamp,
+            settings: Settings::new(),
+            procreate: Settings::new(),
+            curves: Default::default(),
+            tip: Tip {
+                shape: Shape::Images,
+                order: Some(TipOrder::Random),
+                images: vec![
+                    TipImage {
+                        id: "slot-a".into(),
+                        image: same.clone(),
+                        color: Some(PictureColor::Picture),
+                        when: When::from([(Input::Pressure, [Some(0.0), Some(0.5)])]),
+                        weight: Some(2.0),
+                        rules: vec![rule_a.clone()],
+                    },
+                    TipImage {
+                        id: "slot-b".into(),
+                        image: same.clone(),
+                        color: Some(PictureColor::Main),
+                        when: When::from([(Input::Pressure, [Some(0.5), Some(1.0)])]),
+                        weight: Some(5.0),
+                        rules: vec![rule_b.clone()],
+                    },
+                ],
+                second_color: None,
+            },
+            texture: None,
+            rules: Vec::new(),
+        },
+        second: None,
+        second_color: None,
+        controls: Vec::new(),
+        info: Default::default(),
+        extra: Default::default(),
+        source: None,
+    }.canonical();
+
+    let asset = |kind: PictureUse, name: &str| {
+        let own = if kind.is_tip() { crate::tip_masks::tip_asset_id(name) } else { crate::paper::paper_asset_id(name) };
+        Some(AssetId::from(built_in_picture(name).unwrap_or(&own)))
+    };
+    let before = compile(&recipe, &asset).unwrap().brush;
+    assert_eq!(before.tip_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["slot-a", "slot-b"]);
+
+    let mut reordered = before.clone();
+    reordered.tip = BrushTip::Masks {
+        assets: Arc::from([before.tip.assets()[1].clone(), before.tip.assets()[0].clone()]),
+        order: BrushTipOrder::Random,
+    };
+    reordered.tip_ids = Arc::from([before.tip_ids[1].clone(), before.tip_ids[0].clone()]);
+    reordered.tip_colors = Arc::from([Some(PictureColor::Picture), Some(PictureColor::Main)]);
+    reordered.tip_images = Arc::from([before.tip_images[1].clone(), before.tip_images[0].clone()]);
+
+    let pic_name = |a: &AssetId| crate::tip_masks::tip_id_from_asset(&a.0).unwrap_or(&a.0).to_owned();
+    let made = updated(&recipe, &before, &reordered, &pic_name);
+    assert_eq!(made.left_out, [""; 0]);
+    let images = &made.recipe.main.tip.images;
+    assert_eq!(images.len(), 2);
+    assert_eq!((images[0].id.as_str(), images[0].color, images[0].weight), ("slot-b", Some(PictureColor::Picture), Some(5.0)));
+    assert_eq!(images[0].when, When::from([(Input::Pressure, [Some(0.5), Some(1.0)])]));
+    assert_eq!(images[0].rules, vec![rule_b]);
+    assert_eq!((images[1].id.as_str(), images[1].color, images[1].weight), ("slot-a", Some(PictureColor::Main), Some(2.0)));
+    assert_eq!(images[1].when, When::from([(Input::Pressure, [Some(0.0), Some(0.5)])]));
+    assert_eq!(images[1].rules, vec![rule_a]);
+    assert_eq!(opened(&write(&made.recipe)), made.recipe);
 }

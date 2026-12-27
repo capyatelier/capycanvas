@@ -74,3 +74,81 @@ fn a_damaged_piece_is_left_out_and_the_rest_stays() {
         assert!(matches!(read_saved(lost.to_string().as_bytes(), "Kept"), Reading::Mistakes(_)), "{lost}");
     }
 }
+
+#[test]
+fn unreadable_or_disallowed_color_falls_back_to_one_ink_without_dropping_slot() {
+    let img = |n: u8| format!("{n:064x}");
+    let id = "1".repeat(32);
+    let slot_rule = json!({"id": "r1", "target": "size", "how": "multiply", "by": "pressure", "in": [0.0, 1.0], "out": [0.5, 1.0]});
+    let base = json!({
+        "format": "capy.brush", "version": 2, "id": id, "name": "ColorTip", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp", "settings": {},
+            "tip": {
+                "shape": "images", "order": "random",
+                "images": [
+                    {"id": "first", "image": img(1), "color": "bogus", "weight": 2.0, "when": {"pressure": [0.2, 0.9]}, "rules": [slot_rule]},
+                    {"id": "second", "image": img(2), "color": "picture"},
+                ],
+            },
+            "texture": {"images": [{"id": "strip", "image": img(3), "color": "second_color"}]},
+        }],
+    });
+    let recovered = saved(&base);
+    assert_eq!(recovered.main.tip.images.len(), 2);
+    assert_eq!(recovered.main.tip.images[0].id, "first");
+    assert_eq!(recovered.main.tip.images[0].color, None);
+    assert_eq!(recovered.main.tip.images[0].weight, Some(2.0));
+    assert!(!recovered.main.tip.images[0].when.is_empty());
+    assert_eq!(recovered.main.tip.images[0].rules.len(), 1);
+    assert_eq!(recovered.main.tip.images[1].color, Some(PictureColor::Picture));
+    assert_eq!(recovered.main.texture.as_ref().unwrap().color, None);
+
+    let v1_colored = json!({
+        "format": "capy.brush", "version": 1, "id": id, "name": "V1", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp", "settings": {},
+            "tip": {"shape": "images", "images": [{"id": "a", "image": img(1), "color": "picture"}]},
+            "texture": {"images": [{"id": "t", "image": img(2), "color": "second_color"}]},
+        }],
+    });
+    let v1_saved = saved(&v1_colored);
+    assert_eq!(v1_saved.main.tip.images.len(), 1);
+    assert_eq!(v1_saved.main.tip.images[0].color, None);
+    assert_eq!(v1_saved.main.texture.as_ref().unwrap().color, None);
+
+    let bad_slot = json!({
+        "format": "capy.brush", "version": 2, "id": id, "name": "BadSlot", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp", "settings": {},
+            "tip": {"shape": "images", "images": [
+                {"id": "broken", "image": "not-a-hash", "color": "picture"},
+                {"id": "good", "image": img(4), "color": "second_color"},
+            ]},
+        }],
+    });
+    let bad_slot_saved = saved(&bad_slot);
+    assert_eq!(bad_slot_saved.main.tip.images.len(), 1);
+    assert_eq!(bad_slot_saved.main.tip.images[0].id, "good");
+    assert_eq!(bad_slot_saved.main.tip.images[0].color, Some(PictureColor::SecondColor));
+
+    let all_bad = json!({
+        "format": "capy.brush", "version": 2, "id": id, "name": "AllBad", "tool": "brush",
+        "parts": [{
+            "id": "main", "engine": "stamp", "settings": {},
+            "tip": {"shape": "images", "images": [{"id": "broken", "image": "not-a-hash", "color": "picture"}]},
+        }],
+    });
+    assert_eq!(saved(&all_bad).main.tip.shape, Shape::Round);
+
+    let on_second_and_paper = json!({
+        "format": "capy.brush", "version": 2, "id": id, "name": "SecondAndPaper", "tool": "brush",
+        "parts": [
+            {"id": "main", "engine": "stamp", "settings": {}, "tip": {"shape": "round"}, "texture": {"images": [{"id": "p", "paper": "canvas", "color": "picture"}]}},
+            {"id": "sec", "engine": "stamp", "combine": "multiply", "settings": {}, "tip": {"shape": "images", "images": [{"id": "s", "image": img(5), "color": "second_color"}]}},
+        ],
+    });
+    let sec_saved = saved(&on_second_and_paper);
+    assert_eq!(sec_saved.main.texture.as_ref().unwrap().color, None);
+    assert_eq!(sec_saved.second.as_ref().unwrap().part.tip.images[0].color, None);
+}

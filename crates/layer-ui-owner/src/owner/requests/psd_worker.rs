@@ -2302,7 +2302,7 @@ pub(super) mod tests {
                 settings: Default::default(),
                 colors: Default::default(),
                 curves: Default::default(),
-                tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&tip_identity(16, 16, &tip_pixels)) }),
+                tip: Some(layer_ui::SavedBrushTip::image(tip_asset_id(&tip_identity(16, 16, &tip_pixels)))),
                 second_tip: None,
                 texture: None,
                 brush_type: None,

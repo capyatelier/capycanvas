@@ -1728,9 +1728,9 @@ impl HostRequests {
                             let result = async {
                                 let pack = tools.capture_brush_pack(&target, &loc)?;
                                 name = sanitize_export_filename(pack.name.as_deref().unwrap_or(fallback), fallback, "capybrushes");
-                                let mut pngs = load_brush_pictures(services.as_ref(), pack.pictures().into_iter().map(|(name, kind)| (kind, name))).await?;
+                                let pngs = load_brush_pictures(services.as_ref(), pack.pictures().into_iter().map(|(name, kind)| (kind, name))).await?;
                                 let mut bytes = Vec::new();
-                                write_capybrushes(&mut bytes, &pack, |_, name| pngs.remove(name).ok_or(BrushImportRefusal::MissingAsset))
+                                write_capybrushes(&mut bytes, &pack, |_, name| pngs.get(name).cloned().ok_or(BrushImportRefusal::MissingAsset))
                                     .map_err(|e| e.message(&loc))?;
                                 Ok(bytes)
                             }.await;
@@ -3457,7 +3457,7 @@ mod tests {
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
-            tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&tip_identity(64, 64, &[201; 64 * 64])) }),
+            tip: Some(layer_ui::SavedBrushTip::image(tip_asset_id(&tip_identity(64, 64, &[201; 64 * 64])))),
             second_tip: None,
             texture: None,
             brush_type: None,
@@ -3680,7 +3680,7 @@ mod tests {
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
-            tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&tip_identity(16, 16, &pixels)) }),
+            tip: Some(layer_ui::SavedBrushTip::image(tip_asset_id(&tip_identity(16, 16, &pixels)))),
             second_tip: None,
             texture: None,
             brush_type: None,

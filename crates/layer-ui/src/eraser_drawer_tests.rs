@@ -800,8 +800,8 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     use crate::brush_pack::{BrushExportTarget, ImportPackFilePlan};
     let own = tools::OWN_BRUSH_FIRST;
     let loc = Localizer::shared(UiLanguage::English);
-    let tip = crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() };
-    let second = crate::SavedBrushTip::Image { asset: layer_core::LEAF_TIP_ASSET.into() };
+    let tip = crate::SavedBrushTip::image(layer_core::SPLATTER_TIP_ASSET.into());
+    let second = crate::SavedBrushTip::image(layer_core::LEAF_TIP_ASSET.into());
     let settings = serde_json::json!({"size": 40.0, "spacing": 0.2, "rotation_jitter": 0.5, "size_jitter": 0.3, "scatter_across": 0.4});
     let mut saved = serde_json::to_value(session(Platform::Gtk).editing_state()).unwrap();
     saved["tools"]["overrides"] = serde_json::json!({eraser.to_string(): settings});

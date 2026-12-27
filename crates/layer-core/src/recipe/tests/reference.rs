@@ -113,8 +113,13 @@ fn page() -> String {
     out += &format!("`when` and `scale` take every input except {}. Brushes that draw a line have no `stamp`.\n\n", code(Input::ALL.iter().filter(|input| input.is_random()).map(|input| input.id())));
 
     out += &format!("## Pictures and limits\n\n- An image of a tip has a `weight` from {} to {}. `order` is one of {}.\n\
+        - On the main part of a `stamp` brush (version 2), a tip image or a file `texture` image may set `color` to {}: \
+        omitted is an 8-bit grey mask, `second_color` is 8-bit grey + alpha (alpha prints, grey mixes the main and second colors), \
+        `picture` is 8-bit RGBA (alpha prints, RGB supplies its own color), and `main` is 8-bit grey + alpha or RGBA painted in the main color. \
+        `color` cannot stand on a named paper, on `parts[1]`, or on both a tip image and a texture together. \
+        A colored texture uses its colors only with `grain_placement` `follows_stroke`, and a brush that mixes paint ignores `color`.\n\
         - `source.images` keeps at most {SOURCE_IMAGES} pictures of the imported file under the IDs that they have there. `source.missing` names those that the file lacks or that are not kept whole.\n- A recipe has at most {} MiB, an imported Procreate brush {} MiB.\n\
-        - A texture is an `image` or one of these papers: {}.\n\n", WEIGHT[0], WEIGHT[1], code(TipOrder::ALL.iter().map(|order| order.id())), RECIPE_BYTES >> 20, PROCREATE_RECIPE_BYTES >> 20,
+        - A texture is an `image` or one of these papers: {}.\n\n", WEIGHT[0], WEIGHT[1], code(TipOrder::ALL.iter().map(|order| order.id())), code(PictureColor::ALL.iter().map(|color| color.id())), RECIPE_BYTES >> 20, PROCREATE_RECIPE_BYTES >> 20,
         code(std::iter::once("document").chain(crate::paper::built_in_papers().iter().filter(|paper| paper.texture.is_some()).map(|paper| paper.id.as_ref()))));
 
     out += "## Imported Procreate brushes\n\nThese stand in `procreate`.\n\n";

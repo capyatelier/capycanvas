@@ -6,8 +6,8 @@ use super::table::{
     PROCREATE_RECIPE_BYTES, RECIPE_BYTES, Rules, SIZE_OFFSET, SIZE_RATIO, SOURCE_IMAGES, Setting, TIP_COLOR_STRENGTH, Value, WEIGHT,
 };
 use super::{
-    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape,
-    Source, Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
+    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Original, Part, Picture, PictureColor, Recipe, Response, Rule, Second,
+    Settings, Shape, Source, Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
 };
 use crate::{MAX_RULE_VALUE, valid_natural_knots};
 use crate::package::json::parse_json;
@@ -83,7 +83,7 @@ pub fn image_names(json: &Json) -> BTreeSet<String> {
     found
 }
 
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     (1..=64).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 fn is_hex(text: &str, length: usize) -> bool { text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
@@ -263,7 +263,7 @@ impl Reader {
             curves = json.get("curves").map(|v| self.curves(v, &format!("{place}.curves"), on_main)).unwrap_or_default();
         }
         let tip = part.get("tip").and_then(|v| self.tip(v, &format!("{place}.tip"), engine, on_main));
-        let texture = part.get("texture").filter(|_| engine.textured()).and_then(|v| self.texture(v, &format!("{place}.texture")));
+        let texture = part.get("texture").filter(|_| engine.textured()).and_then(|v| self.texture(v, &format!("{place}.texture"), engine, on_main));
         let rules = part.get("rules").map(|v| self.rules(v, &format!("{place}.rules"), engine, on_main, false)).unwrap_or_default();
         Some(Part { id: id?, engine, settings: settings?, procreate, curves, tip: tip?, texture, rules })
     }
@@ -349,31 +349,54 @@ impl Reader {
     fn tip_image(&mut self, json: &Json, place: &str, engine: Engine, on_main: bool) -> Option<TipImage> {
         if engine == Engine::Procreate {
             let [id, image] = self.object(json, place, &["id", "image"], &["id", "image"]).and_then(|image| self.named_image(image, place))?;
-            return Some(TipImage { id, image, when: When::new(), weight: None, rules: Vec::new() });
+            return Some(TipImage { id, image, color: None, when: When::new(), weight: None, rules: Vec::new() });
         }
-        let members = self.object(json, place, &["id", "image", "when", "weight", "rules"], &["id", "image"])?;
+        let allows_color = engine == Engine::Stamp && (!on_main || self.version >= 2);
+        let known: &[&str] = if allows_color {
+            &["id", "image", "color", "when", "weight", "rules"]
+        } else {
+            &["id", "image", "when", "weight", "rules"]
+        };
+        let members = self.object(json, place, known, &["id", "image"])?;
         let named = self.named_image(members, place);
+        let color = members.get("color").filter(|_| allows_color).and_then(|v| {
+            let at = format!("{place}.color");
+            if !self.may_stand(Some(MainOnly::Color), &at, on_main) { return None; }
+            self.word(v, &at, PictureColor::from_id)
+        });
         let when = members.get("when").map(|v| self.when(v, &format!("{place}.when"), engine)).unwrap_or_default();
         let weight = members.get("weight").and_then(|v| self.within(v, &format!("{place}.weight"), WEIGHT));
         let rules = members.get("rules").map(|v| self.rules(v, &format!("{place}.rules"), engine, on_main, true)).unwrap_or_default();
-        named.map(|[id, image]| TipImage { id, image, when, weight, rules })
+        named.map(|[id, image]| TipImage { id, image, color, when, weight, rules })
     }
 
-    fn texture(&mut self, json: &Json, place: &str) -> Option<Texture> {
+    fn texture(&mut self, json: &Json, place: &str, engine: Engine, on_main: bool) -> Option<Texture> {
         let images = self.object(json, place, &["images"], &["images"])?.get("images")?;
         let place = format!("{place}.images");
         let json = self.list(images, &place, 1, 1).first()?;
         let place = format!("{place}[0]");
         let of_paper = json.get("paper").is_some();
-        let known = ["id", if of_paper { "paper" } else { "image" }];
-        let texture = self.object(json, &place, &known, &known)?;
+        let allows_color = !of_paper && engine == Engine::Stamp && (!on_main || self.version >= 2);
+        let (known, needed): (&[&str], &[&str]) = if of_paper {
+            (&["id", "paper"], &["id", "paper"])
+        } else if allows_color {
+            (&["id", "image", "color"], &["id", "image"])
+        } else {
+            (&["id", "image"], &["id", "image"])
+        };
+        let texture = self.object(json, &place, known, needed)?;
         let id = self.id(texture, &place);
+        let color = texture.get("color").filter(|_| allows_color).and_then(|v| {
+            let at = format!("{place}.color");
+            if !self.may_stand(Some(MainOnly::Color), &at, on_main) { return None; }
+            self.word(v, &at, PictureColor::from_id)
+        });
         let picture = if of_paper {
             self.name(&texture["paper"], &format!("{place}.paper"), table::is_paper).map(Picture::Paper)
         } else {
             self.image(texture, &place).map(Picture::Image)
         };
-        Some(Texture { id: id?, picture: picture? })
+        Some(Texture { id: id?, picture: picture?, color })
     }
 
     fn rules(&mut self, json: &Json, place: &str, engine: Engine, on_main: bool, of_image: bool) -> Vec<Rule> {

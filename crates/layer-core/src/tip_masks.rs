@@ -10,7 +10,78 @@ pub const TIP_MASK_SIZE: u32 = 256;
 pub const TIP_PREVIEW_SIZE: u32 = 64;
 pub const MAX_TIP_SIDE: u32 = 512;
 pub const MAX_STORED_TIP_SIDE: u32 = 1024;
+pub const MAX_COLOR_STRIP_TEXELS: u64 = 16 * 512 * 512;
 pub const TIP_ASSET_PREFIX: &str = "tip://";
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum PictureKind {
+    Gray = 0,
+    GrayAlpha = 1,
+    Rgba = 2,
+}
+
+impl PictureKind {
+    pub const fn channels(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::GrayAlpha => 2,
+            Self::Rgba => 4,
+        }
+    }
+
+    pub const fn png_color_type(self) -> png::ColorType {
+        match self {
+            Self::Gray => png::ColorType::Grayscale,
+            Self::GrayAlpha => png::ColorType::GrayscaleAlpha,
+            Self::Rgba => png::ColorType::Rgba,
+        }
+    }
+
+    pub const fn matches_color(self, color: Option<crate::PictureColor>) -> bool {
+        matches!(
+            (self, color),
+            (Self::Gray, None)
+                | (Self::GrayAlpha, Some(crate::PictureColor::SecondColor | crate::PictureColor::Main))
+                | (Self::Rgba, Some(crate::PictureColor::Picture | crate::PictureColor::Main))
+        )
+    }
+
+    pub const fn default_color(self) -> Option<crate::PictureColor> {
+        match self {
+            Self::Gray => None,
+            Self::GrayAlpha => Some(crate::PictureColor::SecondColor),
+            Self::Rgba => Some(crate::PictureColor::Picture),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TipPicture {
+    pub kind: PictureKind,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl TipPicture {
+    pub fn identity(&self) -> String {
+        picture_identity(self.kind, self.width, self.height, &self.pixels)
+    }
+
+    pub fn alpha_mask(&self) -> Vec<u8> {
+        match self.kind {
+            PictureKind::Gray => self.pixels.clone(),
+            PictureKind::GrayAlpha => self.pixels.as_chunks::<2>().0.iter().map(|px| px[1]).collect(),
+            PictureKind::Rgba => self.pixels.as_chunks::<4>().0.iter().map(|px| px[3]).collect(),
+        }
+    }
+
+    pub fn preview_pixels(&self) -> Vec<u8> {
+        tip_preview_pixels(self.width, self.height, &self.alpha_mask())
+    }
+}
 
 macro_rules! image_tips {
     ($($asset:ident = $name:literal;)+) => {
@@ -424,8 +495,17 @@ pub fn tip_id_from_asset(asset: &str) -> Option<&str> {
 }
 
 pub fn tip_identity(width: u32, height: u32, pixels: &[u8]) -> String {
+    picture_identity(PictureKind::Gray, width, height, pixels)
+}
+
+pub fn picture_identity(kind: PictureKind, width: u32, height: u32, pixels: &[u8]) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"capy-tip-v1");
+    let tag: &[u8] = match kind {
+        PictureKind::Gray => b"capy-tip-v1",
+        PictureKind::GrayAlpha => b"capy-tip-gray-alpha-v1",
+        PictureKind::Rgba => b"capy-tip-rgba-v1",
+    };
+    hash.update(tag);
     hash.update(width.to_le_bytes());
     hash.update(height.to_le_bytes());
     hash.update(pixels);
@@ -662,16 +742,41 @@ pub fn tip_mask_from_source(
 }
 
 pub fn encode_tip_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > MAX_STORED_TIP_SIDE || height > MAX_STORED_TIP_SIDE {
+    encode_tip_picture_png(PictureKind::Gray, width, height, pixels)
+}
+
+pub fn encode_tip_picture_png(kind: PictureKind, width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    let max_side = if kind == PictureKind::Gray { MAX_STORED_TIP_SIDE } else { MAX_TIP_SIDE };
+    encode_picture_png(kind, width, height, max_side, u64::from(max_side) * u64::from(max_side), pixels)
+}
+
+pub fn encode_strip_picture_png(kind: PictureKind, width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    if kind == PictureKind::Gray {
+        return Err("Colored strips must be gray-alpha or RGBA".into());
+    }
+    encode_picture_png(kind, width, height, crate::MAX_PAPER_IMAGE_EXTENT, MAX_COLOR_STRIP_TEXELS, pixels)
+}
+
+fn encode_picture_png(
+    kind: PictureKind,
+    width: u32,
+    height: u32,
+    max_side: u32,
+    max_texels: u64,
+    pixels: &[u8],
+) -> Result<Vec<u8>, String> {
+    let texels = u64::from(width).saturating_mul(u64::from(height));
+    if width == 0 || height == 0 || width > max_side || height > max_side || texels > max_texels {
         return Err("Invalid tip mask dimensions".into());
     }
-    if pixels.len() != (width as usize) * (height as usize) {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(kind.channels());
+    if pixels.len() != expected {
         return Err("Tip mask size mismatch".into());
     }
     let mut bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
-        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_color(kind.png_color_type());
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(pixels).map_err(|e| e.to_string())?;
@@ -681,6 +786,52 @@ pub fn encode_tip_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>,
 
 pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     decode_gray_png(bytes, MAX_STORED_TIP_SIDE)
+}
+
+pub fn decode_tip_picture_png(bytes: &[u8]) -> Result<TipPicture, String> {
+    decode_picture_png(bytes, true)
+}
+
+pub fn decode_strip_picture_png(bytes: &[u8]) -> Result<TipPicture, String> {
+    decode_picture_png(bytes, false)
+}
+
+fn decode_picture_png(bytes: &[u8], is_tip: bool) -> Result<TipPicture, String> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let info = reader.info();
+    let kind = match (info.color_type, is_tip) {
+        (png::ColorType::Grayscale, true) => PictureKind::Gray,
+        (png::ColorType::GrayscaleAlpha, _) => PictureKind::GrayAlpha,
+        (png::ColorType::Rgba, _) => PictureKind::Rgba,
+        _ => return Err("Not a stored tip image".into()),
+    };
+    let (max_side, max_texels) = if is_tip {
+        let side = if kind == PictureKind::Gray { MAX_STORED_TIP_SIDE } else { MAX_TIP_SIDE };
+        (side, u64::from(side) * u64::from(side))
+    } else {
+        (crate::MAX_PAPER_IMAGE_EXTENT, MAX_COLOR_STRIP_TEXELS)
+    };
+    let texels = u64::from(info.width).saturating_mul(u64::from(info.height));
+    if info.bit_depth != png::BitDepth::Eight
+        || info.width == 0
+        || info.height == 0
+        || info.width > max_side
+        || info.height > max_side
+        || texels > max_texels
+    {
+        return Err("Not a stored tip image".into());
+    }
+    let (width, height) = (info.width, info.height);
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(kind.channels());
+    let mut pixels = Vec::with_capacity(expected);
+    while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
+        pixels.extend_from_slice(row.data());
+    }
+    if pixels.len() != expected {
+        return Err("Stored tip image is truncated".into());
+    }
+    Ok(TipPicture { kind, width, height, pixels })
 }
 
 fn decode_gray_png(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1034,6 +1185,70 @@ mod tests {
     fn embedded_pictures_are_statics_so_every_crate_shares_one_copy() {
         let copied = include_str!("tip_masks.rs").lines().map(str::trim_start).filter(|line| line.starts_with("const ") && line.contains("[u8]"));
         assert_eq!(copied.collect::<Vec<_>>(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn colored_tip_and_strip_codecs_enforce_formats_sizes_identities_and_silhouettes() {
+        let gray = vec![0u8, 64, 191, 255];
+        let ga = vec![12u8, 0, 80, 64, 180, 191, 240, 255];
+        let rgba = vec![
+            10u8, 20, 30, 0,
+            40, 50, 60, 64,
+            70, 80, 90, 191,
+            200, 150, 100, 255,
+        ];
+        let gray_pic = TipPicture { kind: PictureKind::Gray, width: 2, height: 2, pixels: gray.clone() };
+        let ga_pic = TipPicture { kind: PictureKind::GrayAlpha, width: 2, height: 2, pixels: ga.clone() };
+        let rgba_pic = TipPicture { kind: PictureKind::Rgba, width: 2, height: 2, pixels: rgba.clone() };
+
+        assert_eq!(gray_pic.identity(), tip_identity(2, 2, &gray));
+        assert_ne!(ga_pic.identity(), gray_pic.identity());
+        assert_ne!(rgba_pic.identity(), gray_pic.identity());
+        assert_ne!(rgba_pic.identity(), ga_pic.identity());
+
+        let expected_preview = tip_preview_pixels(2, 2, &gray);
+        for pic in [&gray_pic, &ga_pic, &rgba_pic] {
+            assert_eq!(pic.alpha_mask(), gray);
+            assert_eq!(pic.preview_pixels(), expected_preview);
+            let png = encode_tip_picture_png(pic.kind, pic.width, pic.height, &pic.pixels).unwrap();
+            assert_eq!(decode_tip_picture_png(&png).unwrap(), *pic);
+        }
+
+        let ga_png = encode_tip_picture_png(PictureKind::GrayAlpha, 2, 2, &ga).unwrap();
+        let rgba_png = encode_tip_picture_png(PictureKind::Rgba, 2, 2, &rgba).unwrap();
+        assert!(decode_tip_png(&ga_png).is_err());
+        assert!(decode_tip_png(&rgba_png).is_err());
+
+        let wide_gray = vec![200u8; 1024];
+        let wide_gray_png = encode_tip_picture_png(PictureKind::Gray, 1024, 1, &wide_gray).unwrap();
+        assert_eq!(decode_tip_picture_png(&wide_gray_png).unwrap().width, 1024);
+        assert!(encode_tip_picture_png(PictureKind::Gray, 1025, 1, &[200u8; 1025]).is_err());
+        assert!(encode_tip_picture_png(PictureKind::GrayAlpha, 513, 1, &vec![200u8; 513 * 2]).is_err());
+        assert!(encode_tip_picture_png(PictureKind::Rgba, 513, 1, &vec![200u8; 513 * 4]).is_err());
+        let max_ga = encode_tip_picture_png(PictureKind::GrayAlpha, 512, 1, &vec![128u8; 512 * 2]).unwrap();
+        assert_eq!(decode_tip_picture_png(&max_ga).unwrap().width, 512);
+
+        let strip_ga = encode_strip_picture_png(PictureKind::GrayAlpha, 4096, 2, &vec![180u8; 4096 * 2 * 2]).unwrap();
+        assert_eq!(decode_strip_picture_png(&strip_ga).unwrap().width, 4096);
+        assert!(decode_tip_picture_png(&strip_ga).is_err());
+        let strip_rgba = encode_strip_picture_png(PictureKind::Rgba, 2048, 2, &vec![90u8; 2048 * 2 * 4]).unwrap();
+        assert_eq!(decode_strip_picture_png(&strip_rgba).unwrap().kind, PictureKind::Rgba);
+        assert!(encode_strip_picture_png(PictureKind::Gray, 8, 8, &[255u8; 64]).is_err());
+        assert!(decode_strip_picture_png(&wide_gray_png).is_err());
+        assert!(encode_strip_picture_png(PictureKind::GrayAlpha, 4097, 1, &vec![0u8; 4097 * 2]).is_err());
+        assert!(encode_strip_picture_png(PictureKind::GrayAlpha, 4096, 1025, &vec![0u8; 4096 * 1025 * 2]).is_err());
+
+        for kind in [PictureKind::Gray, PictureKind::GrayAlpha, PictureKind::Rgba] {
+            for color in [None, Some(crate::PictureColor::SecondColor), Some(crate::PictureColor::Picture), Some(crate::PictureColor::Main)] {
+                let expected = matches!(
+                    (kind, color),
+                    (PictureKind::Gray, None)
+                        | (PictureKind::GrayAlpha, Some(crate::PictureColor::SecondColor | crate::PictureColor::Main))
+                        | (PictureKind::Rgba, Some(crate::PictureColor::Picture | crate::PictureColor::Main))
+                );
+                assert_eq!(kind.matches_color(color), expected, "{kind:?} {color:?}");
+            }
+        }
     }
 
     #[test]

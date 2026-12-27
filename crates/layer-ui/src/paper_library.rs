@@ -159,12 +159,27 @@ pub fn library_tip(source: &SourceImage, cancelled: &dyn Fn() -> bool) -> Result
 }
 
 pub fn prepare_tip(id: &str, width: u32, height: u32, pixels: &[u8], name: &str, stored: &[PaperEntry]) -> Result<StoredTip, PaperLibraryError> {
-    let png = layer_core::tip_masks::encode_tip_png(width, height, pixels)?;
+    let picture = layer_core::tip_masks::TipPicture {
+        kind: layer_core::tip_masks::PictureKind::Gray,
+        width,
+        height,
+        pixels: pixels.to_vec(),
+    };
+    prepare_tip_picture(id, &picture, name, stored)
+}
+
+pub fn prepare_tip_picture(
+    id: &str,
+    picture: &layer_core::tip_masks::TipPicture,
+    name: &str,
+    stored: &[PaperEntry],
+) -> Result<StoredTip, PaperLibraryError> {
+    let png = layer_core::tip_masks::encode_tip_picture_png(picture.kind, picture.width, picture.height, &picture.pixels)?;
     let total = stored.iter().map(|entry| entry.bytes).sum::<u64>() + png.len() as u64;
     if stored.len() >= TIP_LIBRARY_ENTRIES || total > TIP_LIBRARY_BYTES { return Err(PaperLibraryError::Full); }
     Ok(StoredTip {
         name: paper_name(name).unwrap_or_else(|| id[..8].into()),
-        preview: layer_core::tip_masks::tip_preview_pixels(width, height, pixels),
+        preview: picture.preview_pixels(),
         png,
     })
 }
@@ -176,6 +191,24 @@ pub fn stored_tip(id: &str, png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err("The stored tip image changed".into());
     }
     Ok((width, height, pixels))
+}
+
+pub fn stored_tip_picture(id: &str, png: &[u8]) -> Result<layer_core::tip_masks::TipPicture, String> {
+    if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
+    let picture = layer_core::tip_masks::decode_tip_picture_png(png)?;
+    if sha256_hex(png) != id && picture.identity() != id {
+        return Err("The stored tip image changed".into());
+    }
+    Ok(picture)
+}
+
+pub fn stored_strip_picture(id: &str, png: &[u8]) -> Result<layer_core::tip_masks::TipPicture, String> {
+    if !valid_paper_id(id) { return Err("Unknown paper".into()); }
+    let picture = layer_core::tip_masks::decode_strip_picture_png(png)?;
+    if sha256_hex(png) != id && picture.identity() != id {
+        return Err("The stored paper changed".into());
+    }
+    Ok(picture)
 }
 
 pub fn canonical_source(id: &str, source: SourceImage, retained: &[Image]) -> Result<SourceImage, String> {
@@ -212,6 +245,7 @@ pub fn texture_mask(image: &SourceImage) -> Option<TextureMask> {
 pub enum PaperResult {
     Entries(Vec<PaperEntry>),
     Loaded(String, SourceImage, Option<TextureMask>),
+    TextureLoaded(String, u32, u32, Arc<[u8]>),
     Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
     TipLoaded(String, u32, u32, Arc<[u8]>),
@@ -223,6 +257,7 @@ pub enum PaperSync {
     RenameEntry { id: String, entry: Option<PaperEntry> },
     DeleteEntry { id: String },
     PaperLoaded { id: String, image: SourceImage, mask: Option<TextureMask> },
+    TextureLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
     PaperImported { entry: Option<PaperEntry>, id: String, image: SourceImage, mask: Option<TextureMask> },
     MergeTipEntries(Vec<PaperEntry>),
     TipLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
@@ -244,6 +279,12 @@ impl PaperResult {
                 id: id.clone(),
                 image: image.clone(),
                 mask: mask.clone(),
+            },
+            Self::TextureLoaded(id, width, height, pixels) => PaperSync::TextureLoaded {
+                id: id.clone(),
+                width: *width,
+                height: *height,
+                pixels: pixels.clone(),
             },
             Self::Imported(_, id, image, mask, entries) => PaperSync::PaperImported {
                 entry: entries.iter().find(|entry| entry.id == *id).cloned(),
@@ -308,6 +349,8 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Ok(PaperResult::Entries(entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::Loaded(id, image, mask)) if !cancelled => self.paper_loaded(&id, image, mask).map(Some),
             Ok(PaperResult::Loaded(..)) => Ok(None),
+            Ok(PaperResult::TextureLoaded(id, width, height, pixels)) if !cancelled => self.texture_loaded(&id, width, height, pixels).map(Some),
+            Ok(PaperResult::TextureLoaded(..)) => Ok(None),
             Ok(PaperResult::Imported(layer, id, image, mask, entries))
                 if current
                     && !cancelled

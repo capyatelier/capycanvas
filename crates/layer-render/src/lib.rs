@@ -407,6 +407,7 @@ pub struct DabStyle {
     pub alpha_locked: bool,
     pub selection: Option<std::sync::Arc<layer_core::Selection>>,
     pub tip: BrushTip,
+    pub tip_colors: std::sync::Arc<[Option<layer_core::PictureColor>]>,
     pub tip_bounds: std::sync::Arc<[TipBounds]>,
     pub watercolor_tip: layer_core::WatercolorTip,
     pub follow_direction: f32,
@@ -571,6 +572,17 @@ impl DabStyle {
                 material
             })
         };
+        let paint_tool = tool == layer_core::StrokeTool::Brush;
+        let tip_colors = if paint_tool && brush.active_tip_colors() {
+            brush.tip_colors.clone()
+        } else {
+            Default::default()
+        };
+        let active_ribbon = paint_tool.then(|| brush.active_ribbon_color()).flatten();
+        let grain = brush.grain.clone().map(|mut grain| {
+            grain.color = active_ribbon;
+            grain
+        });
         Self {
             diameter,
             spacing: brush.spacing,
@@ -582,6 +594,7 @@ impl DabStyle {
             alpha_locked: false,
             selection: None,
             tip: brush.tip.clone(),
+            tip_colors,
             tip_bounds: Default::default(),
             watercolor_tip: brush.shape.watercolor_tip,
             follow_direction: brush.shape.follow_direction,
@@ -591,7 +604,7 @@ impl DabStyle {
                 layer_core::StrokeTool::Eraser => DabMode::Erase,
             },
             execution,
-            grain: brush.grain.clone(),
+            grain,
             paper: None,
             rendering: layer_core::BrushRendering { alpha_threshold: brush.strength_scaled_cutoff(), ..brush.rendering },
             wet_mix: layer_core::BrushWetMix {
@@ -954,6 +967,7 @@ fn stamp_field_style(style: &DabStyle, tip: BrushTip, anti_aliasing: bool) -> Da
         mode: DabMode::Paint,
         blend_space: layer_core::BlendSpace::Linear,
         tip,
+        tip_colors: Default::default(),
         opacity: 1.0,
         alpha_locked: false,
         grain: None,

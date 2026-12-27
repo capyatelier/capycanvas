@@ -96,7 +96,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     let samp = &res.manifest.brushes[1];
     assert_eq!(samp.name, "Ink Tip");
     assert_eq!(samp.settings.get("anti_aliasing"), Some(&0.0));
-    let SavedBrushTip::Image { asset } = samp.tip.as_ref().unwrap() else { panic!("expected sampled tip") };
+    let SavedBrushTip::Image { asset, .. } = samp.tip.as_ref().unwrap() else { panic!("expected sampled tip") };
     let tip_id = tip_id_from_asset(asset).unwrap();
     let (tw, th, tpx) = decode_tip_png(&res.assets[&(BrushAssetKind::Tip, tip_id.into())]).unwrap();
     assert_eq!((tw, th), (4, 4));
@@ -154,10 +154,10 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert_eq!(b0.settings.get("blend_mode"), Some(&(BrushBlendMode::ColorBurn as u8 as f32)));
     assert_eq!(b0.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
     assert_eq!(b0.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
-    let SavedBrushTip::Image { asset: big_tip_asset } = b0.tip.as_ref().unwrap() else { panic!() };
+    let SavedBrushTip::Image { asset: big_tip_asset, .. } = b0.tip.as_ref().unwrap() else { panic!() };
     let (dw, dh, _) = decode_tip_png(&parsed.assets[&(BrushAssetKind::Tip, tip_id_from_asset(big_tip_asset).unwrap().into())]).unwrap();
     assert_eq!((dw, dh), (1024, 1024));
-    let SavedBrushTexture::Image { asset: tex_asset } = b0.texture.as_ref().unwrap() else { panic!() };
+    let SavedBrushTexture::Image { asset: tex_asset, .. } = b0.texture.as_ref().unwrap() else { panic!() };
     let tex_img = stored_paper(layer_core::paper::paper_id_from_asset(tex_asset).unwrap(), &parsed.assets[&(BrushAssetKind::Texture, layer_core::paper::paper_id_from_asset(tex_asset).unwrap().into())]).unwrap();
     assert_eq!(tex_img.extent, [16, 8]);
     assert!(parsed.notes.contains(&BrushImportNote::TipsScaledDown));
@@ -205,7 +205,7 @@ fn imported_tips_keep_up_to_1024_px_and_cap_brushes_with_more_than_four_tips() {
             ));
         let abr = write_v6_folders(2, &[sample], &[], &[preset], &[vec![]], true).unwrap();
         let parsed = read_abr(&abr, "comb.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
-        let SavedBrushTip::Image { asset } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let SavedBrushTip::Image { asset, .. } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
         let (w, h, got) = read_tip(&parsed, asset);
         assert_eq!((w, h), (expected_side, expected_side), "abr {side}");
         assert_eq!(parsed.notes.contains(&BrushImportNote::TipsScaledDown), expect_note, "abr {side}");
@@ -224,7 +224,7 @@ fn imported_tips_keep_up_to_1024_px_and_cap_brushes_with_more_than_four_tips() {
             ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:comb".into()), SqlValue::Blob(png)]]),
         ]);
         let parsed = read_sut(&db, "comb.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
-        let SavedBrushTip::Image { asset } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let SavedBrushTip::Image { asset, .. } = parsed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
         let (w, h, got) = read_tip(&parsed, asset);
         assert_eq!((w, h), (expected_side, expected_side), "sut {side}");
         assert_eq!(parsed.notes.contains(&BrushImportNote::TipsScaledDown), expect_note, "sut {side}");
@@ -280,7 +280,7 @@ fn imported_tips_keep_up_to_1024_px_and_cap_brushes_with_more_than_four_tips() {
     ]);
     let mixed = read_sut(&mixed_db, "five.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert!(mixed.notes.contains(&BrushImportNote::TipsScaledDown));
-    let SavedBrushTip::Image { asset: single_asset } = mixed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+    let SavedBrushTip::Image { asset: single_asset, .. } = mixed.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
     let (sw, sh, single_px) = read_tip(&mixed, single_asset);
     assert_eq!((sw, sh), (1024, 1024));
     assert_eq!(&single_px[1..1024], &comb_1024[1..1024]);
@@ -395,7 +395,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Graphite Stamp".into(), set: Some(PortableSetRef::Own(set_uid)), settings: s1,
         colors: BTreeMap::new(), curves: layer_ui::CurveOverrides::from([(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]))]),
-        tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+        tip: Some(SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id))),
         second_tip: None,
         texture: None, brush_type: None, options: None, meta: None,
     });
@@ -843,7 +843,7 @@ fn a_clip_studio_tip_squashed_sideways_keeps_its_size_as_the_long_side() {
         ]);
         let read = read_sut(&db, "flat.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
         let brush = read.manifest.brushes[0].to_snapshot().unwrap();
-        let SavedBrushTip::Image { asset } = read.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
+        let SavedBrushTip::Image { asset, .. } = read.manifest.brushes[0].tip.as_ref().unwrap() else { panic!() };
         let (_, _, pixels) = decode_tip_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
         (brush.diameter, 1.0 / brush.aspect, read.manifest.brushes[0].settings["angle"].to_degrees().round(), pixels)
     };
@@ -1172,7 +1172,7 @@ fn sut_with_materials(layers: &[(&str, &[u8])], texture: bool) -> Vec<u8> {
 
 fn imported_tip(sut: &[u8], budget: &mut BrushJobBudget) -> (u32, Vec<u8>, bool) {
     let read = read_sut(sut, "full.sut", None, budget, &AtomicBool::new(false)).unwrap();
-    let Some(SavedBrushTip::Image { asset }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
+    let Some(SavedBrushTip::Image { asset, .. }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
     let (side, _, mask) = decode_tip_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
     (side, mask, read.notes.contains(&BrushImportNote::SutPreviewTips))
 }
@@ -1198,7 +1198,7 @@ fn clip_studio_materials_come_from_their_own_path() {
     let layers: [(&str, &[u8]); 2] = [("0:data:full-tip-2", &longer), ("0:data:full-tip", &own)];
     assert_eq!(imported_tip(&sut_with_materials(&layers, false), &mut BrushJobBudget::for_process()).0, 128);
     let read = read_sut(&sut_with_materials(&layers, true), "paper.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!() };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &read.manifest.brushes[0].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [128, 128]);
 }
@@ -1372,7 +1372,7 @@ fn textures_reduced_to_fit_keep_their_repeat() {
     let abr = write_v6_folders(2, &[], &[pattern], &[preset("Half", 50.0), preset("Full", 100.0)], &[], true).unwrap();
     let parsed = read_abr(&abr, "wide.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert_eq!(parsed.manifest.brushes.iter().map(|b| b.settings["grain_scale"]).collect::<Vec<_>>(), [1.0, 2.0]);
-    let Some(SavedBrushTexture::Image { asset }) = &parsed.manifest.brushes[1].texture else { panic!() };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &parsed.manifest.brushes[1].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 32]);
     assert_eq!(parsed.assets.keys().filter(|(kind, _)| *kind == BrushAssetKind::Texture).count(), 1);
@@ -1440,7 +1440,7 @@ fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
     ]);
     let read = read_sut(&db, "wide-png.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert!(!read.notes.contains(&BrushImportNote::SutMissingMaterials));
-    let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!("expected reduced PNG texture") };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &read.manifest.brushes[0].texture else { panic!("expected reduced PNG texture") };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 55]);
     assert!((read.manifest.brushes[0].settings["grain_scale"] - 0.5 * 4800.0 / 4096.0).abs() < 1e-5);
@@ -1462,7 +1462,7 @@ fn clip_studio_png_texture_over_4096_is_reduced_instead_of_dropped() {
     ]);
     let read_rgba = read_sut(&db_rgba, "big-rgba.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert!(!read_rgba.notes.contains(&BrushImportNote::SutMissingMaterials));
-    let Some(SavedBrushTexture::Image { asset }) = &read_rgba.manifest.brushes[0].texture else { panic!("expected reduced RGBA PNG texture") };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &read_rgba.manifest.brushes[0].texture else { panic!("expected reduced RGBA PNG texture") };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &read_rgba.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 1997]);
     assert!((read_rgba.manifest.brushes[0].settings["grain_scale"] - 4200.0 / 4096.0).abs() < 1e-5);
@@ -1529,7 +1529,7 @@ fn photoshop_pattern_over_4096_is_box_resized_instead_of_skipping_pixels() {
         .with("textureScale", unit_f(b"#Prc", 50.0));
     let abr = write_v6_folders(2, &[], &[pat], &[preset], &[], true).unwrap();
     let parsed = read_abr(&abr, "stripes.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let Some(SavedBrushTexture::Image { asset }) = &parsed.manifest.brushes[0].texture else { panic!() };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &parsed.manifest.brushes[0].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     let paper = stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
     assert_eq!(paper.extent, [4096, 4]);
@@ -1747,7 +1747,7 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
         ),
     ]);
     let read = read_sut(&db, "repeat.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let Some(SavedBrushTip::Images { assets, order: BrushTipOrder::Repeat }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
+    let Some(SavedBrushTip::Images { assets, order: BrushTipOrder::Repeat, .. }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
     assert_eq!(assets.len(), 3);
     assert!(assets[0] == assets[1] && assets[1] != assets[2]);
     let recipe = pairs::recipes(&read).remove(0);
@@ -1928,16 +1928,16 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
         [1.0, 0.75, 0.5, 0.15, 0.15],
     );
     let full_square = layer_core::tip_masks::tip_asset_id(&layer_core::tip_masks::tip_identity(256, 256, &[255; 256 * 256]));
-    assert_eq!(stock("bundledShapePath", "Brush-Preset-Blank.png").tip, Some(SavedBrushTip::Image { asset: full_square }));
+    assert_eq!(stock("bundledShapePath", "Brush-Preset-Blank.png").tip, Some(SavedBrushTip::image(full_square)));
     let image = |path: &str| stock("bundledShapePath", path).tip;
-    let builtin = |asset: &str| Some(SavedBrushTip::Image { asset: asset.into() });
+    let builtin = |asset: &str| Some(SavedBrushTip::image(asset.into()));
     assert_eq!(image("My-Burst.jpg"), builtin(SPLATTER_TIP_ASSET));
     assert_eq!(image("My-Halftone.png"), builtin(SCATTERED_DOTS_TIP_ASSET));
     assert_eq!(image("My-Water-Bleed.jpg"), builtin(WATERCOLOR_TIP_TEXTURE_ASSET));
     assert_eq!(image("Procreate_Library/Unknown_Shape.png"), builtin(ROUGH_BLOB_TIP_ASSET));
 
     let paper = |path: &str| stock("bundledGrainPath", path).texture;
-    let builtin_paper = |id: &str| Some(SavedBrushTexture::Image { asset: paper_asset_id(id) });
+    let builtin_paper = |id: &str| Some(SavedBrushTexture::image(paper_asset_id(id)));
     assert_eq!(paper("My-Board-Coarse.jpg"), builtin_paper("coarse_sanded"));
     assert_eq!(paper("My-Board-Wash.jpg"), builtin_paper("cold_press"));
     assert_eq!(paper("My-Charcoal-Rough.jpg"), builtin_paper("sanded_pastel"));
@@ -1954,7 +1954,7 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
         let known = is_builtin_tip(picture) || is_builtin_stroke_texture(picture) || is_builtin_paper_asset(picture);
         match (kind, picture) {
             ("texture", "none") => assert_eq!(paper(&path), None, "{line}"),
-            ("texture", _) => assert_eq!((known, paper(&path)), (true, Some(SavedBrushTexture::Image { asset: picture.into() })), "{line}"),
+            ("texture", _) => assert_eq!((known, paper(&path)), (true, Some(SavedBrushTexture::image(picture.into()))), "{line}"),
             _ => assert_eq!((known, image(&path)), (true, builtin(picture)), "{line}"),
         }
     }
@@ -2351,7 +2351,7 @@ fn clip_studio_ribbons_run_along_the_stroke_as_one_strip() {
         assert_eq!((snap.diameter, snap.aspect, snap.angle_radians, snap.shape.follow_direction, grain.texture_width), (30.0, 1.0, 0.0, 1.0, 1.0), "{}", row.0);
         assert_eq!(snap.rendering.accumulation, layer_core::BrushAccumulation::Max, "{}", row.0);
         assert!(snap.spacing < 0.05 && grain.start_at_stroke_start && !grain.repeat_across, "{}", row.0);
-        let Some(SavedBrushTexture::Image { asset }) = &brush.texture else { panic!("{} has no strip", row.0) };
+        let Some(SavedBrushTexture::Image { asset, .. }) = &brush.texture else { panic!("{} has no strip", row.0) };
         let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
         let image = stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
         let (along, across, ink) = layer_ui::paper_library::texture_mask(&image).unwrap();
@@ -3449,8 +3449,8 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(res.manifest.brushes[1].name, "Oil Mix");
 
     let sb = &res.manifest.brushes[0];
-    assert_eq!(sb.tip, Some(SavedBrushTip::Image { asset: BRISTLE_LINES_TIP_ASSET.into() }));
-    assert_eq!(sb.texture, Some(SavedBrushTexture::Image { asset: paper_asset_id("canvas") }));
+    assert_eq!(sb.tip, Some(SavedBrushTip::image(BRISTLE_LINES_TIP_ASSET.into())));
+    assert_eq!(sb.texture, Some(SavedBrushTexture::image(paper_asset_id("canvas"))));
     assert_eq!(sb.settings.get("dilution"), None);
     assert_eq!(sb.settings.get("color_mixing"), None);
     assert_eq!(sb.settings.get("blend_mode"), Some(&(BrushBlendMode::Darken as u8 as f32)));
@@ -3471,7 +3471,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("wet_edge"), Some(&0.4));
     assert_eq!(wb.settings.get("grain_placement"), Some(&(GrainPlacement::PerStroke as u8 as f32)));
     assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Normal as u8 as f32)));
-    let Some(SavedBrushTexture::Image { asset: tex_asset }) = &wb.texture else { panic!("embedded grain expected") };
+    let Some(SavedBrushTexture::Image { asset: tex_asset, .. }) = &wb.texture else { panic!("embedded grain expected") };
     let tex_id = layer_core::paper::paper_id_from_asset(tex_asset).unwrap();
     let tex_img = stored_paper(tex_id, &res.assets[&(BrushAssetKind::Texture, tex_id.to_string())]).unwrap();
     let mut tex_row = vec![0; tex_img.row_bytes()];
@@ -3483,7 +3483,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb_opts.taper_clock, Some(layer_core::TaperClock::Timed));
     assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().table(layer_core::ResponseChannel::PressureOverall).is_some());
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
-    let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
+    let Some(SavedBrushTip::Image { asset: tip_asset, .. }) = &wb.tip else { panic!("embedded tip expected") };
     let tip_id = tip_id_from_asset(tip_asset).unwrap();
     let (tw, th, decoded_tip) = decode_tip_png(res.assets.get(&(BrushAssetKind::Tip, tip_id.to_string())).unwrap()).unwrap();
     assert_eq!((tw, th), (256, 256));
@@ -4508,7 +4508,7 @@ fn an_earlier_imports_spacing_limits_its_size_and_an_own_brush_keeps_that_size()
     let mut state = layer_ui::EditingState::restore(&saved.to_string(), &loc);
     assert!((state.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
 
-    state.tools.tips.insert(id, SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
+    state.tools.tips.insert(id, SavedBrushTip::image(layer_core::SPLATTER_TIP_ASSET.into()));
     state.tools.set_override(id, "spacing", 0.2, &loc).unwrap();
     let edited = state.tools.brush(id).unwrap();
     assert!(matches!(edited.tip, layer_core::BrushTip::Mask(_)));
@@ -4685,9 +4685,9 @@ fn clip_studio_tilt_runs_over_ninety_degrees_with_maximum_curves_and_targets() {
             panic!("tilt recipe did not validate: {written}");
         };
         let compiled = layer_core::recipe::compile(&reopened, &|kind, name| match kind {
-            layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
-            layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
-            layer_core::recipe::PictureUse::Original => None,
+            layer_core::recipe::PictureUse::Tip | layer_core::recipe::PictureUse::ColoredTip(_) => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+            layer_core::recipe::PictureUse::Texture | layer_core::recipe::PictureUse::ColoredTexture(_) => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+            layer_core::recipe::PictureUse::Original | layer_core::recipe::PictureUse::Opaque => None,
         }).unwrap().brush;
         (direct, compiled)
     };
@@ -5155,9 +5155,9 @@ fn clip_studio_textures_follow_clip_studio_laws() {
             panic!("texture recipe did not validate: {written}");
         };
         let compiled = layer_core::recipe::compile(&read_back, &|kind, name| match kind {
-            layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
-            layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
-            layer_core::recipe::PictureUse::Original => None,
+            layer_core::recipe::PictureUse::Tip | layer_core::recipe::PictureUse::ColoredTip(_) => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+            layer_core::recipe::PictureUse::Texture | layer_core::recipe::PictureUse::ColoredTexture(_) => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+            layer_core::recipe::PictureUse::Original | layer_core::recipe::PictureUse::Opaque => None,
         }).unwrap().brush;
         (read_back, compiled)
     };
@@ -5336,9 +5336,9 @@ fn import_sut_texture_case(case: SutTextureCase) -> (layer_core::recipe::Recipe,
         panic!("contact texture recipe did not validate: {written}");
     };
     let compiled = layer_core::recipe::compile(&reopened, &|kind, name| match kind {
-        layer_core::recipe::PictureUse::Tip => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
-        layer_core::recipe::PictureUse::Texture => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
-        layer_core::recipe::PictureUse::Original => None,
+        layer_core::recipe::PictureUse::Tip | layer_core::recipe::PictureUse::ColoredTip(_) => Some(layer_core::AssetId::from(format!("tip:{name}").as_str())),
+        layer_core::recipe::PictureUse::Texture | layer_core::recipe::PictureUse::ColoredTexture(_) => Some(layer_core::AssetId::from(format!("paper:{name}").as_str())),
+        layer_core::recipe::PictureUse::Original | layer_core::recipe::PictureUse::Opaque => None,
     }).unwrap().brush;
     (*reopened, compiled)
 }
@@ -5735,7 +5735,7 @@ fn procreate_grains_keep_2048_detail_and_canvas_period() {
         ]);
         let read = read_procreate(&mut Cursor::new(&zip), "grain.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap();
         assert!(!read.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
-        let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!() };
+        let Some(SavedBrushTexture::Image { asset, .. }) = &read.manifest.brushes[0].texture else { panic!() };
         let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
         let extent = stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent;
         let grain_scale = read.manifest.brushes[0].settings.get("grain_scale").copied().unwrap_or(1.0);
@@ -5824,14 +5824,14 @@ fn procreate_64_mib_grain_threshold_caps_at_1024_with_notice() {
     let under_zip = build_set(&g4_under);
     let under = read_procreate(&mut Cursor::new(&under_zip), "under.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert!(!under.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
-    let Some(SavedBrushTexture::Image { asset }) = &under.manifest.brushes[0].texture else { panic!() };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &under.manifest.brushes[0].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &under.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [2048, 2048]);
 
     let over_zip = build_set(&g4_over);
     let over = read_procreate(&mut Cursor::new(&over_zip), "over.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert!(over.notes.contains(&BrushImportNote::ProcreateGrainsCapped));
-    let Some(SavedBrushTexture::Image { asset }) = &over.manifest.brushes[0].texture else { panic!() };
+    let Some(SavedBrushTexture::Image { asset, .. }) = &over.manifest.brushes[0].texture else { panic!() };
     let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
     assert_eq!(stored_paper(id, &over.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [1024, 1024]);
 }

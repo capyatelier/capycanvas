@@ -1044,7 +1044,7 @@ pub fn read_sut(
         }
         let mut prints = Vec::new();
         let tip = if let Some((bar, ..)) = &ribbon {
-            SavedBrushTip::Image { asset: bar.clone() }
+            SavedBrushTip::image(bar.clone())
         } else {
             let tip_cap = if keys.len() > LARGE_TIP_COUNT_LIMIT { MAX_TIP_SIDE } else { MAX_STORED_TIP_SIDE };
             let mut tip_assets = Vec::new();
@@ -1069,8 +1069,8 @@ pub fn read_sut(
             }
             match tip_assets.len() {
                 0 => SavedBrushTip::Round,
-                1 => SavedBrushTip::Image { asset: tip_assets.remove(0) },
-                _ => SavedBrushTip::Images { assets: tip_assets, order },
+                1 => SavedBrushTip::image(tip_assets.remove(0)),
+                _ => SavedBrushTip::images(tip_assets, order),
             }
         };
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
@@ -1267,7 +1267,7 @@ pub fn read_sut(
                 ("grain_depth", 1.0), ("grain_mode", GrainBlendMode::Multiply as u8 as f32), ("grain_placement", GrainPlacement::FollowsStroke as u8 as f32),
                 ("grain_texture_width", 1.0), ("grain_repeat_length", repeat.clamp(0.25, 64.0)), ("grain_start_at_stroke_start", 1.0),
             ].map(|(key, value)| (key.to_string(), value)));
-            texture = Some(SavedBrushTexture::Image { asset: strip });
+            texture = Some(SavedBrushTexture::image(strip));
         } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
             let (code, density, emphasize) = (num("texturecompositemode").map_or(0, |v| v as i64), percent("texturedensity", 0.0).unwrap_or(1.0), num("texturestressdensity").is_some_and(|v| v != 0.0));
@@ -1292,7 +1292,7 @@ pub fn read_sut(
                 })).cloned();
                 if let Some((asset, own_scale, is_thumb)) = loaded {
                     any_thumb_tip |= is_thumb;
-                    texture = Some(SavedBrushTexture::Image { asset });
+                    texture = Some(SavedBrushTexture::image(asset));
                     let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
                     settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
                     settings.insert("grain_placement".into(), placement as u8 as f32);

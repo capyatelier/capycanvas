@@ -22,6 +22,7 @@ pub const BRUSH_ARCHIVE_FORMAT: &str = "capy.brushes";
 pub const BRUSH_ARCHIVE_VERSION: u32 = 1;
 pub const BRUSH_ARCHIVE_RECIPE_VERSION: u32 = 5;
 pub const BRUSH_ARCHIVE_RECIPE_V2_VERSION: u32 = 6;
+pub const BRUSH_ARCHIVE_COLOR_TIP_VERSION: u32 = 7;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2 + MAX_BRUSH_JOB_BRUSHES + BRUSH_ASSET_ENTRIES;
@@ -258,15 +259,36 @@ impl fmt::Display for ManifestError {
     }
 }
 
-fn collect_assets(images: SavedBrushImages, out: &mut BTreeSet<(BrushAssetKind, String)>) {
-    for asset in images.tip.into_iter().chain(images.second_tip).flat_map(|t| t.assets()) {
-        if let Some(id) = layer_core::tip_masks::tip_id_from_asset(asset) { out.insert((BrushAssetKind::Tip, id.to_string())); }
+fn collect_picture_uses(images: SavedBrushImages, out: &mut BTreeSet<(PictureUse, String)>) {
+    if let Some(tip) = images.tip {
+        for (i, asset) in tip.assets().iter().enumerate() {
+            if let Some(id) = layer_core::tip_masks::tip_id_from_asset(asset) {
+                out.insert((PictureUse::tip(tip.color_at(i)), id.to_string()));
+            }
+        }
     }
-    if let Some(raw) = images.texture.and_then(|t| t.asset()).and_then(layer_core::paper::paper_id_from_asset)
-        && layer_core::paper::built_in_paper(raw).is_none() && valid_paper_id(raw)
+    if let Some(second_tip) = images.second_tip {
+        for asset in second_tip.assets() {
+            if let Some(id) = layer_core::tip_masks::tip_id_from_asset(asset) {
+                out.insert((PictureUse::Tip, id.to_string()));
+            }
+        }
+    }
+    if let Some(texture) = images.texture
+        && let Some(raw) = texture.asset().and_then(layer_core::paper::paper_id_from_asset)
+        && layer_core::paper::built_in_paper(raw).is_none()
+        && valid_paper_id(raw)
     {
-        out.insert((BrushAssetKind::Texture, raw.to_string()));
+        out.insert((PictureUse::texture(texture.color()), raw.to_string()));
     }
+}
+
+fn collect_assets(images: SavedBrushImages, out: &mut BTreeSet<(BrushAssetKind, String)>) {
+    let mut uses = BTreeSet::new();
+    collect_picture_uses(images, &mut uses);
+    out.extend(uses.into_iter().map(|(used, id)| {
+        (if used.is_texture() { BrushAssetKind::Texture } else { BrushAssetKind::Tip }, id)
+    }));
 }
 
 impl PackBrush {
@@ -721,7 +743,7 @@ struct ListedSet {
 impl PackManifest {
     pub fn read(bytes: &[u8]) -> Result<Self, ManifestError> {
         let mut json = parse_manifest(bytes)?;
-        if !matches!(json["version"].as_u64(), Some(v) if (u64::from(BRUSH_ARCHIVE_RECIPE_VERSION)..=u64::from(BRUSH_ARCHIVE_RECIPE_V2_VERSION)).contains(&v)) {
+        if !matches!(json["version"].as_u64(), Some(v) if (u64::from(BRUSH_ARCHIVE_RECIPE_VERSION)..=u64::from(BRUSH_ARCHIVE_COLOR_TIP_VERSION)).contains(&v)) {
             return Err(ManifestError::UnsupportedVersion);
         }
         let mut skipped = BTreeSet::new();
@@ -779,6 +801,8 @@ impl BrushPack {
             id: set.id, name: set.name.clone(), tool: set.tool, origin: set.origin,
             brushes: self.brushes.iter().filter(|brush| brush.set == Some(index)).map(id).collect::<Result<_, _>>()?,
         }));
+        let needs_color = self.brushes.iter().any(|brush| brush.recipe.uses_picture_color())
+            || library.as_ref().is_some_and(|lib| lib.brushes.values().any(|known| known.changes.uses_picture_color()));
         let needs_v2 = library.as_ref().is_some_and(|lib| {
             lib.brushes.values().any(|known| {
                 known.changes.settings.iter().any(|(id, value)| {
@@ -790,7 +814,13 @@ impl BrushPack {
                 })
             })
         });
-        let version = if needs_v2 { BRUSH_ARCHIVE_RECIPE_V2_VERSION } else { BRUSH_ARCHIVE_RECIPE_VERSION };
+        let version = if needs_color {
+            BRUSH_ARCHIVE_COLOR_TIP_VERSION
+        } else if needs_v2 {
+            BRUSH_ARCHIVE_RECIPE_V2_VERSION
+        } else {
+            BRUSH_ARCHIVE_RECIPE_VERSION
+        };
         let manifest = PackManifest {
             format: BRUSH_ARCHIVE_FORMAT.into(), version, name: self.name.clone(), sets: sets.collect::<Result<_, String>>()?,
             kind: if library.is_some() { BrushArchiveKind::Backup } else { BrushArchiveKind::Pack }, library, skipped: BTreeSet::new(),
@@ -798,15 +828,17 @@ impl BrushPack {
         serde_json::to_vec(&manifest).map_err(|error| error.to_string())
     }
 
-    fn picture_uses(&self) -> impl Iterator<Item = (PictureUse, String)> + '_ {
+    pub fn picture_uses(&self) -> impl Iterator<Item = (PictureUse, String)> + '_ {
         let mut found = BTreeSet::new();
-        for changed in self.library.iter().flat_map(|library| library.brushes.values()) { collect_assets(changed.changes.images(), &mut found); }
+        for changed in self.library.iter().flat_map(|library| library.brushes.values()) {
+            collect_picture_uses(changed.changes.images(), &mut found);
+        }
         let painted = self.brushes.iter().flat_map(|brush| brush.recipe.pictures());
-        painted.chain(found.into_iter().map(|(kind, name)| (if kind == BrushAssetKind::Texture { PictureUse::Texture } else { PictureUse::Tip }, name)))
+        painted.chain(found)
     }
 
     pub fn pictures(&self) -> BTreeMap<String, BrushAssetKind> {
-        self.picture_uses().map(|(used, name)| (name, if used == PictureUse::Texture { BrushAssetKind::Texture } else { BrushAssetKind::Tip })).collect()
+        self.picture_uses().map(|(used, name)| (name, if used.is_texture() { BrushAssetKind::Texture } else { BrushAssetKind::Tip })).collect()
     }
 
     pub fn rename_pictures(&mut self, names: &BTreeMap<String, String>) -> Result<(), String> {
@@ -819,14 +851,15 @@ impl BrushPack {
         Ok(())
     }
 
-    pub fn keep_changes_with(&mut self, mut usable: impl FnMut(BrushAssetKind, &str) -> bool) {
+    pub fn keep_changes_with(&mut self, mut usable: impl FnMut(PictureUse, &str) -> bool) {
         let mut there = |images: SavedBrushImages| {
             let mut needed = BTreeSet::new();
-            collect_assets(images, &mut needed);
-            needed.iter().all(|(kind, name)| usable(*kind, name))
+            collect_picture_uses(images, &mut needed);
+            needed.iter().all(|(used, name)| usable(*used, name))
         };
         for BrushFields { tip, second_tip, texture, .. } in self.library.iter_mut().flat_map(|library| library.brushes.values_mut()).map(|known| &mut known.changes) {
-            for tip in [tip, second_tip] { tip.take_if(|tip| !there(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() })); }
+            tip.take_if(|tip| !there(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() }));
+            second_tip.take_if(|tip| !there(SavedBrushImages { second_tip: Some(tip), ..SavedBrushImages::default() }));
             texture.take_if(|texture| !there(SavedBrushImages { texture: Some(texture), ..SavedBrushImages::default() }));
         }
     }
