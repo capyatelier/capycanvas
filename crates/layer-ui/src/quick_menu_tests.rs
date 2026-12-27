@@ -109,6 +109,29 @@ fn quick_menu_starter_default_openers_and_yield_rules() {
 }
 
 #[test]
+fn quick_menu_openers_leave_out_buttons_the_platform_never_reports() {
+    let english = Localizer::shared(UiLanguage::English);
+    let y = QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) };
+    let f8 = QuickMenuOpener::Key { chord: KeyChord::new("f8", Modifiers::default()) };
+    let upper = QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
+    let starter = |settings: &Settings| settings.effective_quick_menus(&english)[0].clone();
+
+    for platform in [Platform::Windows, Platform::Ios] {
+        let mut settings = Settings::default();
+        assert_eq!(settings.quick_menu_openers(&starter(&settings), platform), [y.clone(), QuickMenuOpener::RightClick]);
+        settings
+            .edit_quick_menu_openers(STARTER_QUICK_MENU_ID, platform, &english, |openers| {
+                openers.push(f8.clone());
+                true
+            })
+            .unwrap();
+        let edited = starter(&settings);
+        assert_eq!(settings.quick_menu_openers(&edited, platform), [y.clone(), QuickMenuOpener::RightClick, f8.clone()]);
+        assert!(settings.quick_menu_openers(&edited, Platform::Gtk).contains(&upper), "the saved button still works where it exists");
+    }
+}
+
+#[test]
 fn quick_menu_settings_decode_leniently_and_keep_1_0_15_compat() {
     let english = Localizer::shared(UiLanguage::English);
     let released = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/settings-complete.json");

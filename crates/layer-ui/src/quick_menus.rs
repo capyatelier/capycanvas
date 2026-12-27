@@ -1135,9 +1135,12 @@ impl Settings {
 
     pub fn quick_menu_openers(&self, menu: &QuickMenu, platform: Platform) -> Vec<QuickMenuOpener> {
         let mut openers = self.quick_menu_own_openers(menu, platform);
-        if !self.plain_right_click_pans(platform) {
-            openers.retain(|o| !matches!(o, QuickMenuOpener::RightClick));
-        }
+        let right_click = self.plain_right_click_pans(platform);
+        openers.retain(|opener| match opener {
+            QuickMenuOpener::Key { .. } => true,
+            QuickMenuOpener::RightClick => right_click,
+            QuickMenuOpener::Gesture { trigger } => crate::shortcut_page::triggers(platform).any(|t| t.id == trigger),
+        });
         openers
     }
 
