@@ -2267,6 +2267,7 @@ name = "layer-windows-gpu"
 version = "1.2.0"
 dependencies = [
  "ctk-win32",
+ "layer-build-info",
  "layer-canvas-host",
  "layer-color",
  "layer-core",

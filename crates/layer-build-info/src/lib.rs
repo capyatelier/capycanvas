@@ -1,4 +1,5 @@
 pub const VERSION: &str = env!("CAPY_BUILD_VERSION");
+pub const BETA: bool = !env!("CAPY_BUILD_BETA_VERSION").is_empty();
 
 #[inline(never)]
 pub fn revision() -> &'static str {

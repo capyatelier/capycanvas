@@ -68,6 +68,8 @@ build uses Known Folders named for its build.
 | Parked drawing tabs, copies of opened `.capy` files, clipboard images | `%TEMP%\CapyCanvas` | `%TEMP%\CapyCanvas-Dev` | `TempState` |
 
 The Store folders are under `%LOCALAPPDATA%\Packages\<package family name>`.
+A beta build (`CAPY_BETA_VERSION` set) uses `CapyCanvas-Beta` in place of
+`CapyCanvas`, so the beta installs beside the regular app with its own settings.
 Only [`package.ps1`](#portable-zip) builds with the `release-identity` feature, so
 a development build never opens an installed app's files or windows. The MSIX
 holds that same build; with package identity it writes only to its package
@@ -159,8 +161,9 @@ installer uses NSIS's zlib/libpng-licensed stub and zlib compression, not the
 LZMA module, which is under the Common Public License. It builds the setup
 program twice and requires identical bytes, and versions it like the MSIX.
 `-TestIdentity` gives the program, uninstall entry and file type a separate name
-so a test never replaces an installed app; `test-installer.ps1` refuses any
-other installer. The test identity preserves the default app for `.capy` files.
+so a test never replaces an installed app, and a beta installs as
+**Capy Canvas Beta**; both keep the default app for `.capy` files, and
+`test-installer.ps1` refuses any installer that would replace the regular app.
 The check verifies the installed files, Apps entry, shortcut and registered file
 type command, starts the test app directly, checks that setup refuses to replace
 a running app and reinstalls a closed one, then uninstalls it. This same-version

@@ -64,7 +64,7 @@ Section
     File /r "${PAYLOAD}\*"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\CapyCanvas.exe" "" "$INSTDIR\CapyCanvas.ico"
-!ifndef TEST_IDENTITY
+!ifndef OPEN_WITH_ONLY
     WriteRegStr HKCU "Software\Classes\.capy" "" "${PROGID}"
 !endif
     WriteRegStr HKCU "Software\Classes\.capy\OpenWithProgids" "${PROGID}" ""

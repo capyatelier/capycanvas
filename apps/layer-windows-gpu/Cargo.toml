@@ -14,6 +14,7 @@ layer-core = { path = "../../crates/layer-core" }
 layer-color = { path = "../../crates/layer-color" }
 layer-windows-common = { path = "../../crates/layer-windows-common" }
 layer-host = { path = "../../crates/layer-host" }
+layer-build-info = { path = "../../crates/layer-build-info" }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
 layer-ui = { path = "../../crates/layer-ui" }
 layer-canvas-host = { path = "../../crates/layer-canvas-host" }

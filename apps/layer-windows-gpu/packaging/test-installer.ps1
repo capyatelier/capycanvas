@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'PortablePackage.ps1')
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $result=Get-Content -LiteralPath (Resolve-Path -LiteralPath $ResultFile).Path -Raw|ConvertFrom-Json
-if(!$result.test_identity){throw 'Install only an installer built with -TestIdentity.'}
+if(!$result.beside_regular){throw 'Install only a test or beta installer, which installs beside the regular app.'}
 $target=Join-Path $env:LOCALAPPDATA ('Programs\'+$result.name)
 $uninstall='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\'+$result.key
 $progid='HKCU:\Software\Classes\'+$result.progid
@@ -28,7 +28,7 @@ try {
     if($result.signed -and (Get-AuthenticodeSignature -LiteralPath (Join-Path $target 'Uninstall.exe')).Status -ne 'Valid'){throw 'The installed uninstaller is not signed.'}
     $entry=Get-ItemProperty -LiteralPath $uninstall
     if($entry.DisplayName -ne $result.name -or $entry.DisplayVersion -ne $result.display_version -or $entry.InstallLocation -ne $target){throw 'The uninstall entry does not describe the installed app.'}
-    if((Default 'HKCU:\Software\Classes\.capy') -cne $associationBefore){throw 'The test installer changed the default app for .capy drawings.'}
+    if((Default 'HKCU:\Software\Classes\.capy') -cne $associationBefore){throw 'Setup changed the default app for .capy drawings.'}
     if((Default ($progid+'\shell\open\command')) -ne ('"'+$target+'\CapyCanvas.exe" "%1"')){throw 'The .capy open command does not start the installed app.'}
     if(!(Test-Path -LiteralPath $shortcut)){throw 'The Start menu shortcut is missing.'}
     $drawing=Join-Path $run 'Installed drawing.capy'
@@ -49,7 +49,7 @@ try {
     if($remove.ExitCode -ne 0){throw "The uninstaller failed: $($remove.ExitCode)"}
     if(Test-Path -LiteralPath $uninstall){throw 'The uninstall entry remains.'}
     if(Test-Path -LiteralPath $progid){throw 'The .capy file type remains.'}
-    if((Default 'HKCU:\Software\Classes\.capy') -cne $associationBefore){throw 'The test uninstaller changed the default app for .capy drawings.'}
+    if((Default 'HKCU:\Software\Classes\.capy') -cne $associationBefore){throw 'The uninstaller changed the default app for .capy drawings.'}
     if(Test-Path -LiteralPath $shortcut){throw 'The Start menu shortcut remains.'}
     $left=@(Get-ChildItem -LiteralPath $target -Recurse -Force|ForEach-Object Name)
     if($left.Count -ne 1 -or $left[0] -ne 'Uninstall.exe'){throw "The uninstaller left app files: $($left -join ', ')"}

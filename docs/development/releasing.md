@@ -526,7 +526,11 @@ Play open-testing option, and dispatches `release.yml` on that tag with
 - Windows builds signed x64 and ARM64 NSIS installers named with the beta label
   (file version `X.Y.Z.N`, `DisplayVersion` `X.Y.Z-beta.N`, skipping MSIX and
   the portable ZIP) and publishes them under
-  `downloads.capycanvas.art/beta-downloads/windows/index.html`.
+  `downloads.capycanvas.art/beta-downloads/windows/index.html`, plus
+  `capycanvas-beta-windows-{x64,arm64}-setup.exe` copies of the newest one for
+  the website to link. The beta installs beside the regular app as
+  **Capy Canvas Beta**, keeps its settings under `CapyAtelier\CapyCanvas-Beta`
+  and only adds itself to **Open with** for drawings.
 - Web stays on its own **Deploy beta** workflow in `capycanvas-release`.
 - Betas skip the saved-data fixture gate and are use at your own risk; workspace
   store version copies are taken before each new beta or release writes (up to

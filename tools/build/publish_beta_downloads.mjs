@@ -4,7 +4,7 @@ import { basename, extname, join } from "node:path";
 import { allowDownloads, deleteObject, listKeys, prunePrefix, putObject } from "./cloudflare_r2.mjs";
 
 export const DOWNLOADS_ORIGIN = "https://downloads.capycanvas.art";
-const PLATFORMS = { android: "Android", windows: "Windows" };
+const PLATFORMS = { android: { name: "Android", latest: false }, windows: { name: "Windows", latest: true } };
 const CONTENT_TYPES = {
   ".apk": "application/vnd.android.package-archive",
   ".exe": "application/octet-stream",
@@ -17,7 +17,7 @@ function escapeHtml(text) {
 }
 
 export function renderIndexHtml(platform, label, fileNames) {
-  const title = `Capy Canvas ${label} (${PLATFORMS[platform]} beta)`;
+  const title = `Capy Canvas ${label} (${PLATFORMS[platform].name} beta)`;
   const items = fileNames.map((name) => {
     const url = `${DOWNLOADS_ORIGIN}/beta-downloads/${platform}/${name}`;
     return `<li><a href="${escapeHtml(url)}">${escapeHtml(name)}</a></li>`;
@@ -63,10 +63,15 @@ export async function publishBetaDownloads(platform, label, filePaths, webDir, o
     names.push(name);
     const key = `${prefix}${name}`;
     keepKeys.push(key);
-    put(key, filePath, {
-      contentType: CONTENT_TYPES[extname(name)] ?? "application/octet-stream",
-      cacheControl: "public, max-age=31536000, immutable",
-    });
+    const contentType = CONTENT_TYPES[extname(name)] ?? "application/octet-stream";
+    put(key, filePath, { contentType, cacheControl: "public, max-age=31536000, immutable" });
+    if (PLATFORMS[platform].latest) {
+      const versioned = `capycanvas-${label}-`;
+      if (!name.startsWith(versioned)) throw new Error(`Beta asset ${name} does not start with ${versioned}`);
+      const latestKey = `${prefix}capycanvas-beta-${name.slice(versioned.length)}`;
+      keepKeys.push(latestKey);
+      put(latestKey, filePath, { contentType, cacheControl: "no-cache" });
+    }
   }
 
   allow(webDir);

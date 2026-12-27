@@ -6,6 +6,7 @@ pub struct StorageIdentity { pub release: &'static str, pub development: &'stati
 
 impl StorageIdentity {
     pub const WINDOWS: Self = Self { release: "CapyCanvas", development: "CapyCanvas-Gpu-Dev", bench: "CapyCanvas-Bench" };
+    pub const WINDOWS_BETA: &'static str = "CapyCanvas-Beta";
     pub const APPLE: Self = Self { release: "art.capycanvas.CapyCanvas", development: "art.capycanvas.ctkbringup", bench: "art.capycanvas.bench" };
     pub const ANDROID: Self = Self { release: "art.capycanvas", development: "art.capycanvas.gpu", bench: "art.capycanvas.bench" };
 
@@ -53,5 +54,15 @@ mod tests {
         assert!(gradle.contains(&format!("\"{}\"", StorageIdentity::ANDROID.bench)));
         assert!(gradle.contains("\"--features\", \"bench\""));
         assert!(std::panic::catch_unwind(|| StorageIdentity::ANDROID.chosen(true, true)).is_err());
+    }
+
+    #[test]
+    fn the_windows_beta_installs_beside_the_release_with_its_own_settings() {
+        let windows = StorageIdentity::WINDOWS;
+        assert!(![windows.release, windows.development, windows.bench].contains(&StorageIdentity::WINDOWS_BETA));
+        assert!(shipped("apps/layer-windows-gpu/src/storage.rs").contains("if cfg!(feature = \"release-identity\") && layer_build_info::BETA { layer_host::StorageIdentity::WINDOWS_BETA } else"));
+        let installer = shipped("apps/layer-windows-gpu/packaging/package-installer.ps1");
+        assert!(installer.contains(&format!("folder='{}'", StorageIdentity::WINDOWS_BETA)));
+        assert!(installer.contains(&format!("folder='{}'", windows.release)));
     }
 }
