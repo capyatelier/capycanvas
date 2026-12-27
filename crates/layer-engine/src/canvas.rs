@@ -373,18 +373,26 @@ pub(crate) fn resolve_input_brush(
 ) -> std::borrow::Cow<'_, BrushSnapshot> {
     let untilted = !tilted && brush.contact.is_some_and(|contact| contact.dry.is_some());
     let taper = brush.taper_for_input(pen || exact);
+    let second_taper = brush.second_brush.as_ref().and_then(|second| {
+        let taper = second.brush.taper_for_input(pen || exact);
+        (taper != second.brush.taper).then_some(taper)
+    });
     let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
     let drop_stab = guided && brush.stabilization.strength != 0.0;
     if !untilted
         && !exact
         && !drop_stab
         && taper == brush.taper
+        && second_taper.is_none()
         && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
     {
         return std::borrow::Cow::Borrowed(brush);
     }
     let mut resolved = brush.clone();
     resolved.taper = taper;
+    if let Some((second, taper)) = resolved.second_brush.as_mut().zip(second_taper) {
+        second.brush.taper = taper;
+    }
     if untilted && let Some(contact) = &mut resolved.contact {
         contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
     }
@@ -6508,6 +6516,35 @@ mod tests {
         let whole = replay(None);
         let limit = (whole.0 / 2, whole.1 / 2 + 1);
         assert_eq!(replay(Some((limit.0 as u32, limit.1 as u32))), limit, "replay keeps each accepted prefix whole");
+    }
+
+    #[test]
+    fn a_second_tip_with_automatic_taper_comes_to_a_point_only_without_a_pen() {
+        let hits = |tool: ToolKind, mode: layer_core::TaperMode| {
+            let (mut input, mut engine) = engine("automatic second taper", 256, 128);
+            let mut second = second_brush_test(layer_core::SecondBrushJoin::Normal, 1., 1., 0.25, 1);
+            second.brush.taper.mode = mode;
+            second.brush.mappings = std::sync::Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure, target: layer_core::BrushTarget::Diameter, combine: layer_core::BrushCombine::Multiply,
+                input_min: 0., input_max: 1., output_scale: 0.8, output_bias: 0.2, curve: layer_core::BrushCurve::LINEAR, rule: None,
+            }]);
+            engine.set_brush(BrushSnapshot { diameter: 20., second_brush: Some(second), ..Default::default() }).unwrap();
+            let mut draw = |sequence: u64, phase, x| {
+                input.push(PenEvent { tool, ..event(sequence, phase, x) }).unwrap();
+                engine.render_frame_at(sequence * 8_000_000).unwrap();
+                engine.backend().persistent.iter().filter(|dab| dab.is_second_tip()).copied().collect::<Vec<_>>()
+            };
+            draw(1, PenPhase::Down, 32.);
+            for i in 1..11u64 { draw(10 * i, PenPhase::Move, 32. + 16. * i as f32); }
+            let while_drawing = draw(110, PenPhase::Move, 208.);
+            draw(120, PenPhase::Up, 224.);
+            (while_drawing, draw(200, PenPhase::Hover, 224.))
+        };
+        use layer_core::TaperMode::{Auto, Off};
+        let plain = hits(ToolKind::Pen, Off);
+        assert!(plain.0.len() > 20, "the hits land while the pen moves, got {}", plain.0.len());
+        assert_eq!(hits(ToolKind::Pen, Auto), plain);
+        assert_ne!(hits(ToolKind::Mouse, Auto).1, hits(ToolKind::Mouse, Off).1);
     }
 
     #[test]
