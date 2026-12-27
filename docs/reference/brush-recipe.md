@@ -277,7 +277,7 @@ These settings are the main brush's only.
 | `hard_mix` | `1 if m + s ≥ 1, else 0` * | Paint is there in full or not at all. |  |
 | `difference` | `abs(m − s)` * | Where both paint, they cancel each other. |  |
 | `divide` | `min(1, m ÷ max(s, 1/16384))` * | Where the second brush is faint, the main one gets denser. |  |
-| `wash` | `min(m, s, clamp(3 × m + s − 1, 0, 1))` | The second brush shows in faint paint and fades as the main one gets dense. |  |
+| `wash` | `min(m, s, clamp(3 × m + s − 1, 0, 1))` | Paint stays only where both brushes paint, and faint paint goes first. |  |
 | `linear_height` | `min(1, m × (2 − s))` | Where the second brush is faint, the main one gets denser, up to twice as dense. | version 2 |
 | `linear_light` | `clamp(m + 2 × s − 1, 0, 1)` * | Where the second brush is faint, the main one gets fainter; where dense, it gets denser. | version 2 |
 

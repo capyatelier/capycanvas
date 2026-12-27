@@ -200,7 +200,7 @@ impl Join {
             Self::HardMix => "Paint is there in full or not at all.",
             Self::Difference => "Where both paint, they cancel each other.",
             Self::Divide => "Where the second brush is faint, the main one gets denser.",
-            Self::Wash => "The second brush shows in faint paint and fades as the main one gets dense.",
+            Self::Wash => "Paint stays only where both brushes paint, and faint paint goes first.",
             Self::LinearHeight => "Where the second brush is faint, the main one gets denser, up to twice as dense.",
             Self::LinearLight => "Where the second brush is faint, the main one gets fainter; where dense, it gets denser.",
         }
