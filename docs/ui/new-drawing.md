@@ -40,10 +40,11 @@ If display dimensions are unavailable, the sheet is 1,440 × 1,080 px.
   start landscape. Pocket books, journals, botanical plates, cards, bookmarks,
   scrolls, comics pages, zines, posters and portrait device/social formats keep
   portrait. Leaf, Reed screen and Toilet paper keep their physical proportions.
-  Square presets stay square, and Screen pad and This screen follow the display's orientation.
-- **Screen size.** Every category starts with a sheet the size of the display on its own paper:
-  Screen pad in Sketch, and This screen on Cold press, Pastel, Canvas, Handmade, Bristol,
-  Hot press or no texture in the others.
+  Square presets stay square, and screen-sized presets follow the display's orientation.
+- **Screen size.** Each category except Comics and Prints, which hold page sizes, starts with
+  a sheet the size of the display on a paper that suits it: Screen pad (Cold press) in Sketch,
+  Screen block (Cold press) in Watercolor, Screen sheet (Pastel), Screen canvas (Canvas),
+  Screen paper (Handmade) in Mixed media, and This screen (no texture) in Digital.
 - **Paper.** The Choose Texture grid with No paper first, None, the built-in papers,
   then imported papers, and an Import… tile last. Texture visibility, a 0–300%
   field like W and H, sits at the left of the footer and is disabled for No
@@ -80,8 +81,8 @@ their zero budget without a driver recommendation.
 
 The dialog opens with the last used preset or custom sheet, or `Screen pad`
 before the first one. Built-in preset
-identities, saved setups and recents are stored in settings; `Screen pad` and
-`This screen` take the display's pixels and density from the host.
+identities, saved setups and recents are stored in settings; screen-sized
+presets take the display's pixels and density from the host.
 
 ## Host contract
 
