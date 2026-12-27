@@ -518,14 +518,19 @@ test("beta downloads publisher uploads, allows, swaps index, prunes stale keys, 
   assert.match(renderIndexHtml("windows", "1.2.0-beta.1", ["a.exe"]), /Windows beta/);
 });
 
-test("Mac and Windows beta packages also go up under names that always mean the newest beta", async (t) => {
+test("Mac and Windows beta packages, including the Windows ZIPs, also go up under names that always mean the newest beta", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "capy-beta-win-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const installers = ["x64", "arm64"].map(architecture => join(dir, `capycanvas-1.2.0-beta.8-windows-${architecture}-setup.exe`));
-  for (const path of installers) writeFileSync(path, "exe-bytes");
+  const archives = ["x64", "arm64"].map(architecture => join(dir, `capycanvas-1.2.0-beta.8-windows-${architecture}.zip`));
+  for (const path of [...installers, ...archives]) writeFileSync(path, "package-bytes");
+  const windowsJob = job(release, "windows");
+  assert.match(windowsJob, /^          Copy-Item \(Get-Content \$portable -Raw \| ConvertFrom-Json\)\.archive dist$/m, "betas keep the portable ZIP");
+  assert.match(windowsJob, /^          if \(-not \$beta\) \{ Copy-Item \(Get-Content \$msix -Raw \| ConvertFrom-Json\)\.archive dist \}$/m, "only releases keep the MSIX");
+  assert.match(job(release, "beta-downloads"), /publish_beta_downloads\.mjs windows "\$LABEL" dist\/windows\/\*\.exe dist\/windows\/\*\.zip/);
   const puts = [];
-  const result = await publishBetaDownloads("windows", "1.2.0-beta.8", installers, "/web", {
-    putObject: (key, path, opts) => puts.push([key, opts.cacheControl]),
+  const result = await publishBetaDownloads("windows", "1.2.0-beta.8", [...installers, ...archives], "/web", {
+    putObject: (key, path, opts) => puts.push([key, opts.cacheControl, opts.contentType]),
     allowDownloads: () => {},
     listKeys: async () => [
       "beta-downloads/windows/capycanvas-1.2.0-beta.7-windows-x64-setup.exe",
@@ -535,11 +540,15 @@ test("Mac and Windows beta packages also go up under names that always mean the 
     ],
     deleteObject: () => {},
   });
-  assert.deepEqual(puts.slice(0, 4), [
-    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-x64-setup.exe", "public, max-age=31536000, immutable"],
-    ["beta-downloads/windows/capycanvas-beta-windows-x64-setup.exe", "no-cache"],
-    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-arm64-setup.exe", "public, max-age=31536000, immutable"],
-    ["beta-downloads/windows/capycanvas-beta-windows-arm64-setup.exe", "no-cache"],
+  assert.deepEqual(puts.slice(0, 8), [
+    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-x64-setup.exe", "public, max-age=31536000, immutable", "application/octet-stream"],
+    ["beta-downloads/windows/capycanvas-beta-windows-x64-setup.exe", "no-cache", "application/octet-stream"],
+    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-arm64-setup.exe", "public, max-age=31536000, immutable", "application/octet-stream"],
+    ["beta-downloads/windows/capycanvas-beta-windows-arm64-setup.exe", "no-cache", "application/octet-stream"],
+    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-x64.zip", "public, max-age=31536000, immutable", "application/zip"],
+    ["beta-downloads/windows/capycanvas-beta-windows-x64.zip", "no-cache", "application/zip"],
+    ["beta-downloads/windows/capycanvas-1.2.0-beta.8-windows-arm64.zip", "public, max-age=31536000, immutable", "application/zip"],
+    ["beta-downloads/windows/capycanvas-beta-windows-arm64.zip", "no-cache", "application/zip"],
   ]);
   assert.deepEqual(result.deleted, ["beta-downloads/windows/capycanvas-1.2.0-beta.7-windows-x64-setup.exe"]);
   await assert.rejects(publishBetaDownloads("windows", "1.2.0-beta.9", installers, "/web", { putObject: () => {}, allowDownloads: () => {} }), /does not start with capycanvas-1\.2\.0-beta\.9-/);
@@ -583,6 +592,14 @@ test("flatpak-beta-publish runs only on signed Linux betas and uses the cloudfla
   assert.equal(wranglerBeta.name, "capycanvas-flatpak-beta");
   assert.equal(wranglerBeta.routes[0].pattern, "flatpak-beta.capycanvas.art");
   assert.equal(wranglerBeta.routes[0].custom_domain, true);
+});
+
+test("Windows beta ZIP carries the beta label and names the beta's own settings folder", () => {
+  const pkg = readFileSync(join(root, "apps/layer-windows-gpu/packaging/package.ps1"), "utf8");
+  assert.match(pkg, /^    \$beta=\$env:CAPY_BETA_VERSION$/m);
+  assert.match(pkg, /\$label='capycanvas-'\+\$\(if\(\$beta\)\{\$beta\}else\{\$version\}\)\+'-windows-'\+\$Architecture/);
+  assert.match(pkg, /\.Replace\('NAME',\$\(if\(\$beta\)\{'Capy Canvas Beta'\}else\{'Capy Canvas'\}\)\)\.Replace\('FOLDER',\$\(if\(\$beta\)\{'CapyCanvas-Beta'\}else\{'CapyCanvas'\}\)\)/);
+  assert.match(pkg, /AppData\\Roaming\\CapyAtelier\\FOLDER\nand AppData\\Local\\CapyAtelier\\FOLDER;/);
 });
 
 test("Windows beta installer separates numeric VIProductVersion from DisplayVersion", () => {

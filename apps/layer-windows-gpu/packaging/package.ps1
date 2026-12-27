@@ -52,21 +52,22 @@ try {
     }
     & (Join-Path $PSScriptRoot 'collect-package-notices.ps1') -Architecture $Architecture -Destination (Join-Path $payload 'Notices') -PackagesDirectory $packages -VisualStudio $installation.installationPath
     $utf8=[Text.UTF8Encoding]::new($false);$lf=[string][char]10
+    $beta=$env:CAPY_BETA_VERSION
     $readme=@'
-Capy Canvas for Windows
+NAME for Windows
 
 Extract the entire ZIP to a folder, then run CapyCanvas.exe.
 Keep the files and subfolders together. Windows 11 ARCHITECTURE is required.
 The Visual C++ runtime and shader compiler are included beside the app.
-Preferences and app data are kept in AppData\Roaming\CapyAtelier\CapyCanvas
-and AppData\Local\CapyAtelier\CapyCanvas; deleting the app folder keeps them.
+Preferences and app data are kept in AppData\Roaming\CapyAtelier\FOLDER
+and AppData\Local\CapyAtelier\FOLDER; deleting the app folder keeps them.
 
 Its manifest identifies the source commit, whether uncommitted development
 changes were included and whether the executables are signed. See Notices for
 project, branding, dependency and runtime terms. See package-manifest.json for
 all file sizes and SHA-256 hashes.
 '@
-    [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),$readme.Replace('ARCHITECTURE',$Architecture).Replace(([string][char]13+[char]10),$lf)+$lf,$utf8)
+    [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),$readme.Replace('NAME',$(if($beta){'Capy Canvas Beta'}else{'Capy Canvas'})).Replace('FOLDER',$(if($beta){'CapyCanvas-Beta'}else{'CapyCanvas'})).Replace('ARCHITECTURE',$Architecture).Replace(([string][char]13+[char]10),$lf)+$lf,$utf8)
     [string[]]$paths=@(Get-ChildItem -LiteralPath $payload -File -Recurse|ForEach-Object {$_.FullName.Substring($payload.Length+1).Replace('\','/')})
     [Array]::Sort($paths,[StringComparer]::Ordinal)
     $files=@(foreach($path in $paths){
@@ -100,7 +101,7 @@ all file sizes and SHA-256 hashes.
             }
         }finally{$zip.Dispose();$stream.Dispose()}
     }
-    $label='capycanvas-'+$version+'-windows-'+$Architecture+$(if($dirty){'-development'}else{''})
+    $label='capycanvas-'+$(if($beta){$beta}else{$version})+'-windows-'+$Architecture+$(if($dirty){'-development'}else{''})
     $archive=Join-Path $run ($label+'.zip')
     Write-Archive $archive
     $repeat=Join-Path $run 'reproducibility-check.zip';Write-Archive $repeat

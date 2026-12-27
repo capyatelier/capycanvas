@@ -9,6 +9,7 @@ const CONTENT_TYPES = {
   ".apk": "application/vnd.android.package-archive",
   ".exe": "application/octet-stream",
   ".dmg": "application/x-apple-diskimage",
+  ".zip": "application/zip",
 };
 const BETA_LABEL = /^\d+\.\d+\.\d+-beta\.[1-9]\d*$/;
 const SAFE_NAME = /^[\w.-]+$/;
