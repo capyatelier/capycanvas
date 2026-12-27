@@ -514,6 +514,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         Ok(())
     }
+    pub(super) fn hover_polygon(&mut self, event: PenEvent) {
+        if self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Polygon)
+            && !self.selection_tools.contact && !self.layer_interaction.path.is_empty()
+            && let Err(cause) = self.layer_pen(event) { self.notify(cause); }
+    }
     pub(super) fn remove_polygon_point(&mut self) {
         self.layer_interaction.path.pop();
         if self.layer_interaction.path.is_empty() {

@@ -1199,8 +1199,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.cursor.place(event);
         self.warp_hover(event.filter(|e| e.phase == PenPhase::Hover).map(|e| self.state.camera.input_transform().map(e.surface_position)));
-        if event.is_some_and(|e| e.phase == PenPhase::Hover) {
+        if let Some(event) = event.filter(|e| e.phase == PenPhase::Hover) {
             self.sync_retouch_points();
+            self.hover_polygon(event);
         }
         if self.eyedropper.picking.previous.is_some() && !self.eyedropper.picking.finishing
             && self.eyedropper.picking.touch.is_none() {

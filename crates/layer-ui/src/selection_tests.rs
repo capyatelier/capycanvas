@@ -100,6 +100,30 @@ mod selection_tools_checks {
         )
     }
     #[test]
+    fn the_polygonal_lasso_draws_its_line_to_the_hovering_pointer() {
+        for kind in [layer_engine::ToolKind::Mouse, layer_engine::ToolKind::Pen] {
+            let mut s = session(Platform::Gtk);
+            invoke(&mut s, CommandId::PolygonSelect);
+            let hover = |s: &mut UiSession<Recorder>, [x, y]: [f32; 2]| {
+                let surface_position = on_surface(s, Point { x, y });
+                s.cursor_input(Some(PenEvent { tool: kind, surface_position, ..event(s, 1, PenPhase::Hover, 0.) }));
+                s.frame(1, 1).unwrap();
+            };
+            hover(&mut s, [300., 300.]);
+            assert!(s.selection_outline().is_empty(), "nothing before the first point");
+            click(&mut s, [400., 400.]);
+            for place in [[600., 450.], [420., 700.]] {
+                hover(&mut s, place);
+                let outline = s.selection_outline();
+                assert_eq!(outline.len(), 2);
+                for (point, [x, y]) in outline.iter().zip([[400., 400.], place]) {
+                    assert!((point.x - x).hypot(point.y - y) < 0.01, "{outline:?}");
+                }
+            }
+            assert_eq!(s.layer_interaction.path.len(), 1, "hovering places no point");
+        }
+    }
+    #[test]
     fn geometric_selection_constraints_history_cancel_and_workspace_memory() {
         for platform in Platform::ALL {
             for command in [CommandId::RectangleSelect, CommandId::EllipseSelect] {
