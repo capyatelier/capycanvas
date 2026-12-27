@@ -5,7 +5,7 @@
 use std::ops::{Deref, DerefMut};
 
 /// A cached GPU value is usable in queue order while its producing commands
-/// are pending. Discarding those commands must invalidate the CPU cache key.
+/// are pending. Discarding recorded commands must invalidate the CPU cache key.
 pub(crate) struct CacheWrite {
     valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tracked: std::sync::atomic::AtomicBool,
@@ -26,10 +26,10 @@ impl CacheWrite {
     pub fn recorded(&self)->bool {self.tracked.load(std::sync::atomic::Ordering::Acquire)}
     pub(crate) fn guard(&self)->DiscardedCacheWrite {
         assert!(!self.tracked.swap(true,std::sync::atomic::Ordering::Relaxed));
-        DiscardedCacheWrite(Some(self.valid.clone()))
+        DiscardedCacheWrite {valid:Some(self.valid.clone()),recorded:None}
     }
     pub fn track(&self, encoder: &CommandEncoder) {
-        let guard=self.guard();
+        let mut guard=self.guard();guard.recorded=Some(encoder.recorded());
         encoder.on_submitted_work_done(move || guard.complete());
     }
     pub fn track_raw(&self,device:&crate::PipelineDevice,encoder:&wgpu::CommandEncoder) {
@@ -45,15 +45,18 @@ impl Drop for CacheWrite {
         }
     }
 }
-pub(crate) struct DiscardedCacheWrite(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+pub(crate) struct DiscardedCacheWrite {
+    valid:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    recorded:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
 impl DiscardedCacheWrite {
     pub(crate) fn complete(mut self) {
-        self.0 = None;
+        self.valid = None;
     }
 }
 impl Drop for DiscardedCacheWrite {
     fn drop(&mut self) {
-        if let Some(valid) = &self.0 {
+        if let Some(valid) = &self.valid && self.recorded.as_ref().is_none_or(|recorded| recorded.load(std::sync::atomic::Ordering::Acquire)) {
             valid.store(false, std::sync::atomic::Ordering::Release);
         }
     }
@@ -134,6 +137,7 @@ pub(crate) struct CommandEncoder {
     wash_clock: Option<WashClock>,
     wash_mark: Option<std::sync::Arc<WashMark>>,
     resource_work: bool,
+    recorded: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     completions: std::cell::RefCell<Vec<Box<dyn FnOnce()+Send>>>,
     released: std::cell::RefCell<Vec<Released>>,
     latest: std::sync::Arc<std::sync::Mutex<LatestSubmission>>,
@@ -175,6 +179,7 @@ impl CommandEncoder {
             wash_clock: None,
             wash_mark: None,
             resource_work: false,
+            recorded: Default::default(),
             completions: Default::default(),
             released: Default::default(),
             latest: device.latest_submission.clone(),
@@ -228,7 +233,7 @@ impl CommandEncoder {
         assert!(count <= Self::PASSES_PER_SUBMISSION);
         #[cfg(test)]
         crate::test_support::PassCounts {total:count as u64,..Default::default()}.record();
-        self.resource_work |= count != 0;
+        if count != 0 { self.retain_resources(); }
         self.compute = None;
         if self.passes + count > Self::PASSES_PER_SUBMISSION {
             self.rotate(false);
@@ -322,7 +327,13 @@ impl CommandEncoder {
 
     pub fn pass_count(&self) -> u64 { self.total_passes }
     pub fn has_work(&self)->bool {self.resource_work || self.total_passes!=0}
-    pub fn retain_resources(&mut self) { self.resource_work = true; }
+    pub fn retain_resources(&mut self) {
+        self.resource_work = true;
+        if let Some(recorded) = self.recorded.get() { recorded.store(true, std::sync::atomic::Ordering::Release); }
+    }
+    fn recorded(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.recorded.get_or_init(|| std::sync::Arc::new(self.has_work().into())).clone()
+    }
     pub fn can_fit_passes(&self, count: usize) -> bool {
         count <= Self::PASSES_PER_SUBMISSION - self.passes
     }
@@ -357,7 +368,7 @@ impl CommandEncoder {
     /// RegionRecords that run before every other command of this encoder, such as
     /// uploads to storage that nothing earlier in it reads.
     pub fn prologue(&mut self) -> &mut wgpu::CommandEncoder {
-        self.resource_work = true;
+        self.retain_resources();
         let device = &self.device;
         self.prologue.get_or_insert_with(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("submission prologue"),
@@ -445,7 +456,7 @@ impl Deref for CommandEncoder {
 }
 impl DerefMut for CommandEncoder {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.resource_work = true;
+        self.retain_resources();
         self.compute = None;
         self.current_mut()
     }
@@ -506,6 +517,20 @@ mod tests {
         latest.record(&newer,late.clone(),true);latest.record(&older,early,false);
         let (completed,observe)=latest.completed();
         assert!(Arc::ptr_eq(&completed,&late) && !observe,"the latest submission went back to an older one recorded after it");
+    }
+    #[test]
+    fn only_a_discarded_encoder_with_recorded_commands_invalidates_its_cache_writes() {
+        let r=renderer();
+        let buffer=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:16,usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        for recorded in [None,Some(false),Some(true)] {
+            let valid=Arc::new(AtomicBool::new(true));
+            let mut commands=encoder(&r);
+            if recorded==Some(false) {commands.clear_buffer(&buffer,0,None);}
+            CacheWrite::shared(valid.clone()).track(&commands);
+            if recorded==Some(true) {commands.clear_buffer(&buffer,0,None);}
+            drop(commands);
+            assert_eq!(valid.load(Ordering::Acquire),recorded.is_none(),"{recorded:?}");
+        }
     }
     #[cfg(not(target_arch="wasm32"))]
     #[test]

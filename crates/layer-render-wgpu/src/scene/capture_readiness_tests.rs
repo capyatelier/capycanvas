@@ -390,9 +390,7 @@ fn a_display_capture_declares_its_inputs_with_the_frames_signature() {
     assert_eq!(reads, 0, "a display capture captured a signature frame of its own");
 }
 
-#[cfg(not(target_arch="wasm32"))]
-#[test]
-fn a_capture_requests_its_cold_decodes_at_the_class_its_inputs_were_admitted_at() {
+fn cold_photo()->Fixture {
     use layer_core::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey};
     let extent=[PAGE_SIZE;2];
     let mut artwork=layer_core::authored::Artwork::new(extent).unwrap();
@@ -400,8 +398,32 @@ fn a_capture_requests_its_cold_decodes_at_the_class_its_inputs_were_admitted_at(
     let (_,SourceTarget::Paint(paint))=crate::test_support::add_paint(&mut artwork,"Photo",extent) else {unreachable!()};
     let tile=RasterTile::backed(TileBlob::encode(descriptor,&[40,80,120,255].repeat(PAGE_SIZE.pow(2) as usize)).unwrap());
     artwork.paint.get_mut(paint).unwrap().raster=RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},tile)].into(),watercolor:None});
-    let mut fixture=Fixture::new(Document::from_artwork(artwork).unwrap());
+    Fixture::new(Document::from_artwork(artwork).unwrap())
+}
+
+#[test]
+fn a_capture_that_waits_for_its_source_keeps_its_scene() {
+    let mut fixture=cold_photo();
     let (r,frame)=fixture.frame();
+    let mut scene=Scene::new(r).unwrap();
+    let kept=scene.valid.clone();
+    let (texture,_)=create_color_target(&r.device,frame.document_extent,"waiting capture");
+    for _ in 0..3 {
+        let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+        let captured=scene.capture_region(r,frame,&texture,PixelRect::full(frame.document_extent),Output::Artwork(None),&mut encoder);
+        assert!(matches!(captured,Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))),"{captured:?}");
+        assert!(!encoder.has_work());
+        drop(encoder);
+        assert!(Arc::ptr_eq(&kept,&scene.valid),"an attempt that recorded nothing rebuilt the scene");
+    }
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn a_capture_requests_its_cold_decodes_at_the_class_its_inputs_were_admitted_at() {
+    let mut fixture=cold_photo();
+    let (r,frame)=fixture.frame();
+    let extent=frame.document_extent;
     let mut scene=Scene::new(r).unwrap();
     let region=PixelRect::full(extent);
     let (texture,view)=create_color_target(&r.device,extent,"refined capture");
