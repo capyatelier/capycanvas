@@ -456,7 +456,7 @@ impl Cache {
             GpuRasterError::Waiting(waiting)=>Streamed::Refused(waiting.need().clone()),error=>Streamed::Waiting(waiting_on(scene,r,declarations,&error)),
         };
         let mut waiting=None;
-        let authored=|r:&WgpuRasterizer|r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.awaits(Class::Authored));
+        let yields=|r:&WgpuRasterizer|class!=Class::Authored && r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.awaits(Class::Authored));
         let (mut batch,mut batch_jobs,mut batch_source_jobs,mut unit_ends)=(Vec::<(usize,Unit,[u32;2],u64)>::new(),Vec::new(),Vec::new(),Vec::<usize>::new());
         let mut placed=None;
         let mut flush=|cache:&mut Self,scene:&mut Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
@@ -509,7 +509,7 @@ impl Cache {
             let mut progressed=false;
             let mut index=0;
             while budget.source_pages(class)!=0 && let Some(mut accepted)=stream.steps.get_mut(index).and_then(|step|step.acquired.take()) {
-                let ready=match if index==batch.len() {accepted.prepare(r)}else {accepted.prepare_at(r,(!authored(r)).then_some(Class::Prefetch))} {
+                let ready=match if index==batch.len() {accepted.prepare(r)}else {accepted.prepare_at(r,(!yields(r)).then_some(Class::Prefetch))} {
                     Ok(ready)=>ready,
                     Err(error)=>{
                         stream.steps[index].acquired=Some(accepted);
@@ -586,7 +586,7 @@ impl Cache {
             let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|pair|pair.bytes).sum::<u64>();
             let mut credit=stream.cohort.spare_credit(&r.source_tiles.borrow(),stream.steps.iter().filter(|step|step.acquired.is_none()).map(|step|&step.native));
             for (index,step) in stream.steps.iter_mut().enumerate().skip_while(|(_,step)|step.acquired.is_some()) {
-                if ahead>=super::super::sources::ARRAY_BYTES || index!=0 && authored(r) {break;}
+                if ahead>=super::super::sources::ARRAY_BYTES || index!=0 && yields(r) {break;}
                 let (bytes,need)={let cache=r.source_tiles.borrow();(step.native.additional_bytes(&cache),step.native.uncovered_bytes(&cache,&mut credit))};
                 let drawn=if need==0 {None}else {match stream.workspace.as_mut().and_then(|workspace|workspace.split(need)) {
                     Some(drawn)=>Some(drawn),

@@ -192,7 +192,7 @@ fn a_discarded_native_write_into_a_reduced_source_page_is_owed_again_whichever_s
     drop(store);crate::test_support::complete(&attempt.r);
 }
 
-fn waiting_parent(attempt:&mut Attempt)->(PixelRect,Vec<(SourceTarget,SourceRequest)>,pages::Accepted) {
+fn waiting_parent(attempt:&mut Attempt,class:Class)->(PixelRect,Vec<(SourceTarget,SourceRequest)>,pages::Accepted) {
     let frame=frame(&attempt.doc,1);
     let Attempt {r,scene,cache,..}=attempt;
     scene.begin_frame();scene.scale_sources.prepare(r,frame,&[]);
@@ -201,10 +201,10 @@ fn waiting_parent(attempt:&mut Attempt)->(PixelRect,Vec<(SourceTarget,SourceRequ
     let requests=cache.region_sources(scene,r,frame,region,true);
     let root=cache.graph.root.clone().unwrap();
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    let handle=match cache.accept_parent(scene,r,frame,region,&requests,0,true,std::slice::from_ref(&root),Root::Store,false,Class::Visible,Class::Visible,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap() {
+    let handle=match cache.accept_parent(scene,r,frame,region,&requests,0,true,std::slice::from_ref(&root),Root::Store,false,class,class,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap() {
         Ok(handle)=>handle,Err(refusal)=>panic!("the producer is admitted: {refusal:?}"),
     };
-    let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,Class::Visible,&mut work,None,None).unwrap()};
+    let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,class,&mut work,None,None).unwrap()};
     assert!(matches!(streamed,sources::Streamed::Waiting(_)),"gated decodes keep the producer's stream waiting");
     assert!(cache.streaming(region).unwrap());
     scene.discard_unencoded_jobs();r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
@@ -212,9 +212,19 @@ fn waiting_parent(attempt:&mut Attempt)->(PixelRect,Vec<(SourceTarget,SourceRequ
 }
 
 #[test]
+fn a_stream_requests_the_pages_behind_its_first_missing_one_at_every_class() {
+    for class in [Class::Visible,Class::Authored] {
+        let mut attempt=Attempt::inputs(0,1,[2*PAGE_SIZE;2],1,false,false,None);
+        waiting_parent(&mut attempt,class);
+        assert_eq!(attempt.r.moving_decode.as_ref().unwrap().1.awaited(),4,"{class:?}: one turn requests every page of the cell");
+        attempt.finish();
+    }
+}
+
+#[test]
 fn a_parent_stream_serves_only_the_selection_it_was_declared_for() {
     let mut attempt=Attempt::inputs(0,1,[2*PAGE_SIZE;2],1,false,false,None);
-    let (region,requests,_)=waiting_parent(&mut attempt);
+    let (region,requests,_)=waiting_parent(&mut attempt,Class::Visible);
     let Attempt {r,scene,cache,doc,..}=&mut attempt;
     let frame=frame(doc,1);
     let root=cache.graph.root.clone().unwrap();
@@ -230,7 +240,7 @@ fn a_parent_stream_serves_only_the_selection_it_was_declared_for() {
 #[test]
 fn a_waiting_parent_does_not_write_a_reduced_source_page_another_path_has_written() {
     let mut attempt=Attempt::inputs(0,1,[2*PAGE_SIZE;2],1,false,false,None);
-    let (region,requests,handle)=waiting_parent(&mut attempt);
+    let (region,requests,handle)=waiting_parent(&mut attempt,Class::Visible);
     crate::test_support::count_source_preparations();
     attempt.store.gate.release();
     crate::test_support::settle_decodes(&mut attempt.r);
