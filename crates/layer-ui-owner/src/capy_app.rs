@@ -1151,10 +1151,13 @@ impl CapyCtkApp {
     }
 
     fn release_owner_key(&mut self, end: ctk::KeyEnd, input_ns: u64, outcome: &mut InputOutcome<CapyAction>) {
-        self.owner_repeat.take_if(|held| end == ctk::KeyEnd::Cancel || end == ctk::KeyEnd::Released(held.press.keysym));
+        self.owner_repeat.take_if(|held| {
+            end == ctk::KeyEnd::Cancel
+                || matches!(end, ctk::KeyEnd::Released(keysym) if ctk::keysym_eq_ignore_case(held.press.keysym, keysym))
+        });
         match end {
             ctk::KeyEnd::Released(keysym) => {
-                if let Some(index) = self.owner_keys.iter().position(|key| key.keysym == keysym) {
+                if let Some(index) = self.owner_keys.iter().position(|key| ctk::keysym_eq_ignore_case(key.keysym, keysym)) {
                     let key = KeyPress { modifiers: self.key_modifiers, ..self.owner_keys.swap_remove(index) };
                     outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: false, input_ns, divider: None }));
                 }
@@ -1365,7 +1368,7 @@ impl CtkApp for CapyCtkApp {
                         outcome.push_action(CapyAction(OwnerMsg::DrawingTabOrderHistory { redo }));
                         outcome.consumed = true;
                     } else {
-                        if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) {
+                        if !self.owner_keys.iter().any(|held| ctk::keysym_eq_ignore_case(held.keysym, key.keysym)) {
                             if phase == ctk::KeyPhase::Repeat { return outcome; }
                             self.owner_keys.push(key.clone());
                         }
@@ -2745,6 +2748,54 @@ mod tests {
         assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 600_000_000 }), [] as [bool; 0]);
         let repeat = AppInput::Key { key: ctk::KeyEvent::Press { key, phase: ctk::KeyPhase::Repeat }, input_ns: 0, now_ns: 700_000_000 };
         assert_eq!(owner_keys(repeat), [] as [bool; 0], "a repeat of a press the window already used starts nothing on the canvas");
+    }
+
+    #[test]
+    fn held_key_release_reaches_owner_when_shift_changed_in_between() {
+        use ctk_runtime::ui::{AppInput, CtkApp};
+        let (owner, _inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let mut owner_keys = |input| app.handle_input(input).ops.into_iter().filter_map(|op| match op {
+            OutcomeOp::Action(CapyAction(OwnerMsg::Key { key, pressed, .. })) => Some((key.keysym, pressed)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let repeat = ctk::KeyPhase::Down(ctk::KeyRepeat::from_rate(25, 500));
+        let plain = ctk::KeyModifiers::default();
+        let shifted = ctk::KeyModifiers { shift: true, ..plain };
+
+        let y = KeyPress { keysym: u32::from('y'), utf8: "y".into(), modifiers: plain };
+        let shift_down = KeyPress { keysym: ctk::text_edit::KEYSYM_SHIFT_L, utf8: String::new(), modifiers: shifted };
+        assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: y.clone(), phase: repeat }, input_ns: 0, now_ns: 0 }), [(y.keysym, true)]);
+        let _ = owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: shift_down, phase: ctk::KeyPhase::Down(None) }, input_ns: 10, now_ns: 10 });
+        assert_eq!(
+            owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(u32::from('Y'))), input_ns: 20, now_ns: 20 }),
+            [(y.keysym, false)],
+            "releasing Y after pressing Shift releases held y"
+        );
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 600_000_000 }), [], "repeat stops when Y releases y");
+        let _ = owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_SHIFT_L)), input_ns: 30, now_ns: 30 });
+
+        let big_k = KeyPress { keysym: u32::from('K'), utf8: "K".into(), modifiers: shifted };
+        let shift_down = KeyPress { keysym: ctk::text_edit::KEYSYM_SHIFT_L, utf8: String::new(), modifiers: shifted };
+        let _ = owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: shift_down, phase: ctk::KeyPhase::Down(None) }, input_ns: 40, now_ns: 40 });
+        assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: big_k.clone(), phase: repeat }, input_ns: 50, now_ns: 50 }), [(big_k.keysym, true)]);
+        let _ = owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_SHIFT_L)), input_ns: 60, now_ns: 60 });
+        assert_eq!(
+            owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(u32::from('k'))), input_ns: 70, now_ns: 70 }),
+            [(big_k.keysym, false)],
+            "releasing k after letting go of Shift releases held K"
+        );
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 1_200_000_000 }), [], "repeat stops when k releases K");
+
+        let cyr_low = 0x0100_0000 | u32::from('ж');
+        let cyr_up = 0x0100_0000 | u32::from('Ж');
+        let zhe = KeyPress { keysym: cyr_low, utf8: "ж".into(), modifiers: plain };
+        assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: zhe, phase: repeat }, input_ns: 80, now_ns: 80 }), [(cyr_low, true)]);
+        assert_eq!(
+            owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(cyr_up)), input_ns: 90, now_ns: 90 }),
+            [(cyr_low, false)],
+            "non-ASCII case-folded keysym release matches held key"
+        );
     }
 
     #[test]

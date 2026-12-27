@@ -249,6 +249,21 @@ impl KeyPress {
 
 pub const PAGE_STEPS: f64 = 10.0;
 
+fn keysym_char(keysym: u32) -> Option<char> {
+    match keysym {
+        0x0100_0000..=0x0110_ffff => char::from_u32(keysym - 0x0100_0000),
+        0x0020..=0x00ff => char::from_u32(keysym),
+        _ => None,
+    }
+}
+
+pub fn keysym_eq_ignore_case(a: u32, b: u32) -> bool {
+    a == b
+        || keysym_char(a)
+            .zip(keysym_char(b))
+            .is_some_and(|(ca, cb)| ca.to_lowercase().eq(cb.to_lowercase()))
+}
+
 pub fn slider_key_steps(key: &KeyPress) -> Option<f64> {
     match key.keysym {
         KEYSYM_RIGHT | KEYSYM_UP => Some(1.0),
