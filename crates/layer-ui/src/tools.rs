@@ -2712,8 +2712,7 @@ impl ToolMemory {
             && brush.is_stamp()
             && saved_tip.is_valid()
         {
-            let default_tip = crate::SavedBrushTip::from_brush_primary(&brush);
-            saved_tip.clone().match_default_slots(&default_tip).apply_primary(&mut brush);
+            saved_tip.apply_primary(&mut brush);
         }
         if brush.has_colored_tip()
             && let Some(grain) = &mut brush.grain

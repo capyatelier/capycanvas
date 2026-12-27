@@ -222,6 +222,7 @@ pub fn canonical_source(id: &str, source: SourceImage, retained: &[Image]) -> Re
 }
 
 pub type TextureMask = (u32, u32, Arc<[u8]>);
+pub type TipMask = (layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>);
 
 pub fn texture_mask(image: &SourceImage) -> Option<TextureMask> {
     let [width, height] = image.extent;
@@ -248,7 +249,7 @@ pub enum PaperResult {
     TextureLoaded(String, u32, u32, Arc<[u8]>),
     Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
-    TipLoaded(String, u32, u32, Arc<[u8]>),
+    TipLoaded(String, layer_core::tip_masks::PictureKind, u32, u32, Arc<[u8]>),
     TipImported(String, u32, u32, Arc<[u8]>, Vec<PaperEntry>),
 }
 
@@ -260,7 +261,7 @@ pub enum PaperSync {
     TextureLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
     PaperImported { entry: Option<PaperEntry>, id: String, image: SourceImage, mask: Option<TextureMask> },
     MergeTipEntries(Vec<PaperEntry>),
-    TipLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
+    TipLoaded { id: String, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]> },
     TipImported { entry: Option<PaperEntry>, id: String, width: u32, height: u32, pixels: Arc<[u8]> },
 }
 
@@ -293,8 +294,9 @@ impl PaperResult {
                 mask: mask.clone(),
             },
             Self::TipEntries(entries) => PaperSync::MergeTipEntries(entries.clone()),
-            Self::TipLoaded(id, width, height, pixels) => PaperSync::TipLoaded {
+            Self::TipLoaded(id, kind, width, height, pixels) => PaperSync::TipLoaded {
                 id: id.clone(),
+                kind: *kind,
                 width: *width,
                 height: *height,
                 pixels: pixels.clone(),
@@ -360,7 +362,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             }
             Ok(PaperResult::Imported(_, _, _, _, entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::TipEntries(entries)) => self.set_tip_library(entries).map(Some),
-            Ok(PaperResult::TipLoaded(id, width, height, pixels)) if !cancelled => self.tip_loaded(&id, width, height, pixels).map(Some),
+            Ok(PaperResult::TipLoaded(id, kind, width, height, pixels)) if !cancelled => self.tip_picture_loaded(&id, kind, width, height, pixels).map(Some),
             Ok(PaperResult::TipLoaded(..)) => Ok(None),
             Ok(PaperResult::TipImported(id, width, height, pixels, entries)) if !cancelled => self.tip_imported(capture.request, entries, &id, width, height, pixels).map(Some),
             Ok(PaperResult::TipImported(_, _, _, _, entries)) => self.set_tip_library(entries).map(Some),
@@ -415,7 +417,7 @@ pub(crate) struct PaperLibrary {
     pub pending: Option<PendingPaper>,
     pub prepared_default: Option<String>,
     pub tip_entries: Option<Vec<PaperEntry>>,
-    tips: BTreeMap<String, TextureMask>,
+    tips: BTreeMap<String, TipMask>,
     textures: BTreeMap<String, TextureMask>,
     mask_lru: VecDeque<(BrushAssetKind, String)>,
     resident_mask_bytes: usize,
@@ -608,22 +610,30 @@ impl PaperLibrary {
         if let Some(index) = self.mask_lru.iter().rposition(|(k, k_id)| *k == kind && k_id == id) { self.mask_lru.remove(index); }
         self.mask_lru.push_back((kind, id.to_string()));
     }
-    fn keep_mask(&mut self, kind: BrushAssetKind, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
-        if !valid_paper_id(id) || width == 0 || height == 0 || pixels.len() != (width as usize).saturating_mul(height as usize) { return None; }
-        let map = match kind { BrushAssetKind::Tip => &mut self.tips, BrushAssetKind::Texture => &mut self.textures };
-        if let Some((_, _, old)) = map.insert(id.to_string(), (width, height, pixels.clone())) {
-            self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.len());
-        }
-        self.resident_mask_bytes = self.resident_mask_bytes.saturating_add(pixels.len());
-        self.requested_masks.remove(&(kind, id.to_string()));
-        self.touch_mask(kind, id);
-        Some((width, height, pixels))
+    fn keep_mask_entry(
+        &mut self, asset: BrushAssetKind, id: &str, kind: layer_core::tip_masks::PictureKind,
+        width: u32, height: u32, pixels: Arc<[u8]>,
+    ) -> Option<TipMask> {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(kind.channels());
+        if !valid_paper_id(id) || width == 0 || height == 0 || pixels.len() != expected { return None; }
+        let old = match asset {
+            BrushAssetKind::Tip => self.tips.insert(id.to_string(), (kind, width, height, pixels.clone())).map(|t| t.3.len()),
+            BrushAssetKind::Texture => self.textures.insert(id.to_string(), (width, height, pixels.clone())).map(|t| t.2.len()),
+        };
+        self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.unwrap_or(0)).saturating_add(pixels.len());
+        self.requested_masks.remove(&(asset, id.to_string()));
+        self.touch_mask(asset, id);
+        Some((kind, width, height, pixels))
     }
-    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
-        self.keep_mask(BrushAssetKind::Tip, id, width, height, pixels)
+    pub fn keep_tip_picture(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
+        self.keep_mask_entry(BrushAssetKind::Tip, id, kind, width, height, pixels)
+    }
+    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
+        self.keep_mask_entry(BrushAssetKind::Tip, id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
     }
     pub fn keep_texture(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
-        self.keep_mask(BrushAssetKind::Texture, id, width, height, pixels)
+        self.keep_mask_entry(BrushAssetKind::Texture, id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
+            .map(|(_, w, h, px)| (w, h, px))
     }
     pub fn evict_unpinned_masks(&mut self, pinned_tips: &BTreeSet<String>, pinned_textures: &BTreeSet<String>, budget_bytes: usize) -> Vec<layer_core::AssetId> {
         let (mut evicted, mut index) = (Vec::new(), 0);
@@ -632,23 +642,29 @@ impl PaperLibrary {
             let pinned = match kind { BrushAssetKind::Tip => pinned_tips.contains(id), BrushAssetKind::Texture => pinned_textures.contains(id) };
             if pinned { index += 1; continue; }
             let (kind, id) = self.mask_lru.remove(index).unwrap();
-            let (removed, asset_id) = match kind {
-                BrushAssetKind::Tip => { self.uploaded_tips.remove(&id); (self.tips.remove(&id), layer_core::tip_masks::tip_asset_id(&id)) }
-                BrushAssetKind::Texture => { self.uploaded_textures.remove(&id); (self.textures.remove(&id), layer_core::paper::paper_asset_id(&id)) }
+            let (removed_bytes, asset_id) = match kind {
+                BrushAssetKind::Tip => {
+                    self.uploaded_tips.remove(&id);
+                    (self.tips.remove(&id).map(|(_, _, _, px)| px.len()), layer_core::tip_masks::tip_asset_id(&id))
+                }
+                BrushAssetKind::Texture => {
+                    self.uploaded_textures.remove(&id);
+                    (self.textures.remove(&id).map(|(_, _, px)| px.len()), layer_core::paper::paper_asset_id(&id))
+                }
             };
-            if let Some((_, _, pixels)) = removed { self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(pixels.len()); }
+            if let Some(len) = removed_bytes { self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(len); }
             evicted.push(layer_core::AssetId::from(asset_id.as_str()));
         }
         evicted
     }
-    pub fn tip_pixels(&mut self, id: &str) -> Option<TextureMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
+    pub fn tip_pixels(&mut self, id: &str) -> Option<TipMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
     pub fn texture_pixels(&mut self, id: &str) -> Option<TextureMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
     #[cfg(test)]
     pub fn resident_mask_bytes(&self) -> usize { self.resident_mask_bytes }
-    pub fn cached_tips(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    pub fn cached_tips(&self) -> Vec<(String, TipMask)> {
         self.tips
             .iter()
-            .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
+            .map(|(id, tip)| (id.clone(), tip.clone()))
             .collect()
     }
     pub fn cached_textures(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {

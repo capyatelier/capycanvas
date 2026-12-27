@@ -19,6 +19,7 @@ pub(crate) const FLAG_DIRECT_FEEDBACK: u32 = 512;
 pub(crate) const FLAG_DIRECT_SEPARATE: u32 = 1024;
 pub(crate) const FLAG_ALPHA_LOCKED: u32 = 2048;
 pub(crate) const FLAG_FRACTIONAL_CEILING: u32 = 4096;
+pub(crate) const FLAG_PERCEPTUAL: u32 = 8192;
 
 const JOINS_CONTACT: u32 = 1;
 
@@ -87,6 +88,7 @@ pub(crate) struct AccumUniform {
     pub blend_params: [u32; 4],
     pub grain_sharp: [u32; 4],
     pub contact_params: [f32; 4],
+    pub tip_second_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -403,17 +405,32 @@ pub(crate) use layer_render::{
     stamp_is_hairline as is_hairline,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TipMetrics<'a> {
     pub side: u32,
     pub coverage: &'a [f32],
+    pub mean_pigment: &'a [[f32; 3]],
+    pub slot_modes: u32,
     pub bounds: &'a [layer_render::TipBounds],
 }
 
 impl TipMetrics<'_> {
+    fn layer_of(&self, dab: &Dab) -> usize {
+        let count = self.coverage.len().max(1);
+        ((dab.previous[3].max(0.0) + 0.5) as usize).min(count - 1)
+    }
+
     pub(crate) fn coverage_of(&self, dab: &Dab) -> f32 {
-        let layer = (dab.previous[3].max(0.0) + 0.5) as usize;
-        self.coverage.get(layer.min(self.coverage.len().saturating_sub(1))).copied().unwrap_or(1.0)
+        self.coverage.get(self.layer_of(dab)).copied().unwrap_or(1.0)
+    }
+
+    pub(crate) fn slot_mode_of(&self, dab: &Dab) -> u32 {
+        let layer = self.layer_of(dab).min(15);
+        (self.slot_modes >> (layer * 2)) & 3
+    }
+
+    pub(crate) fn mean_pigment_of(&self, dab: &Dab) -> [f32; 3] {
+        self.mean_pigment.get(self.layer_of(dab)).copied().unwrap_or([0.0; 3])
     }
 
     pub(crate) fn local_rect(
@@ -815,28 +832,46 @@ pub(crate) fn dab_pixel_bounds(dab: &Dab, analytic: bool, extent: [u32; 2]) -> O
     dab_pixel_bounds_shifted(dab, analytic, extent, 0)
 }
 
+#[derive(Default)]
+struct ColorRange {
+    max_abs: f32,
+    outside_unit: bool,
+}
+
+impl ColorRange {
+    fn include(&mut self, rgb: [f32; 3]) {
+        for c in rgb {
+            if !c.is_finite() {
+                self.max_abs = f32::INFINITY;
+            } else {
+                self.max_abs = self.max_abs.max(c.abs());
+                if !(0.0..=1.0).contains(&c) {
+                    self.outside_unit = true;
+                }
+            }
+        }
+    }
+
+    fn mode(&self) -> StorageMode {
+        if self.max_abs > 65000.0 {
+            StorageMode::ColorF32
+        } else if self.outside_unit {
+            StorageMode::ColorHdr16
+        } else {
+            StorageMode::ColorSdr
+        }
+    }
+}
+
 pub(crate) fn classify_color_range(
     style: &DabStyle,
     dabs: &[Dab],
     space: RgbSpace,
     extra_rgb: Option<[f32; 3]>,
 ) -> StorageMode {
-    let mut max_abs = 0.0_f32;
-    let mut outside_unit = false;
-    let mut check = |rgb: [f32; 3]| {
-        for c in rgb {
-            if !c.is_finite() {
-                max_abs = f32::INFINITY;
-            } else {
-                max_abs = max_abs.max(c.abs());
-                if !(0.0..=1.0).contains(&c) {
-                    outside_unit = true;
-                }
-            }
-        }
-    };
+    let mut range = ColorRange::default();
     if let Some(rgb) = extra_rgb {
-        check(rgb);
+        range.include(rgb);
     }
     let rule = style.rendering.accumulation;
     for dab in dabs {
@@ -846,21 +881,14 @@ pub(crate) fn classify_color_range(
         if dab_needs_f32_coverage(rule, dab) {
             return StorageMode::ColorF32;
         }
-        let rgb = encode_dab_rgb(
+        range.include(encode_dab_rgb(
             [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
             space,
             style.blend_space,
             style.mode,
-        );
-        check(rgb);
+        ));
     }
-    if max_abs > 65000.0 {
-        StorageMode::ColorF32
-    } else if outside_unit {
-        StorageMode::ColorHdr16
-    } else {
-        StorageMode::ColorSdr
-    }
+    range.mode()
 }
 
 pub(crate) fn needs_per_dab_blend(style: &DabStyle, is_mask: bool) -> bool {
@@ -896,11 +924,90 @@ fn needs_f32_storage(style: &DabStyle, is_mask: bool) -> bool {
         || (style.ordered_stamp && style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard)
 }
 
-pub(crate) fn style_storage(style: &DabStyle, is_mask: bool, depth: SampleDepth) -> StorageMode {
+fn max_storage(a: StorageMode, b: StorageMode) -> StorageMode {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+fn srgb_picture_exceeds_unit(space: RgbSpace) -> bool {
+    static TABLE: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        [RgbSpace::Srgb, RgbSpace::DisplayP3, RgbSpace::AdobeRgb, RgbSpace::ProPhoto].map(|s| {
+            if s == RgbSpace::Srgb {
+                return false;
+            }
+            RgbSpace::Srgb.linear_transform(s).iter().any(|row| {
+                let min: f64 = row.iter().copied().filter(|&v| v < 0.0).sum();
+                let max: f64 = row.iter().copied().filter(|&v| v > 0.0).sum();
+                min < -1e-5 || max > 1.0 + 1e-5
+            })
+        })
+    });
+    match space {
+        RgbSpace::Srgb => table[0],
+        RgbSpace::DisplayP3 => table[1],
+        RgbSpace::AdobeRgb => table[2],
+        RgbSpace::ProPhoto => table[3],
+    }
+}
+
+fn resolve_tiny_tip_rgb(
+    slot_mode: u32,
+    dab_lin: [f32; 3],
+    second_enc: [f32; 3],
+    mean_pigment: [f32; 3],
+    space: RgbSpace,
+    blend_space: BlendSpace,
+) -> [f32; 3] {
+    if slot_mode == 1 {
+        let m_enc = crate::dry_material::encode_perceptual_rgb(dab_lin, space);
+        let g = mean_pigment[0].clamp(0.0, 1.0);
+        let mixed = [0, 1, 2].map(|i| m_enc[i] + (second_enc[i] - m_enc[i]) * g);
+        if blend_space == BlendSpace::Perceptual {
+            mixed
+        } else {
+            mixed.map(|c| space.decode(f64::from(c)) as f32)
+        }
+    } else {
+        let srgb = mean_pigment.map(|c| f64::from(c.clamp(0.0, 1.0)));
+        if blend_space == BlendSpace::Perceptual {
+            RgbSpace::Srgb.convert(space, srgb).map(|c| c as f32)
+        } else {
+            layer_core::color::rgb::apply(
+                RgbSpace::Srgb.linear_transform(space),
+                srgb.map(|c| RgbSpace::Srgb.decode(c)),
+            )
+            .map(|c| c as f32)
+        }
+    }
+}
+
+pub(crate) fn style_storage(style: &DabStyle, is_mask: bool, space: RgbSpace, depth: SampleDepth) -> StorageMode {
     if needs_f32_storage(style, is_mask) {
         StorageMode::ColorF32
     } else if !is_mask && style.stamp_wet_mix() {
         if depth != SampleDepth::U8 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 }
+    } else if !is_mask && style.has_active_tip_colors() {
+        if depth.is_float() {
+            return StorageMode::ColorF32;
+        }
+        let mut range = ColorRange::default();
+        if style.has_active_two_ink_tip() {
+            range.include(encode_dab_rgb(style.second_color, space, style.blend_space, style.mode));
+            range.include(style.second_color);
+        }
+        if let Some(rgb) = style.stroke_color
+            && (style.has_active_two_ink_tip()
+                || style.tip_colors.iter().any(|c| !matches!(c, Some(layer_core::PictureColor::Picture))))
+        {
+            range.include(encode_dab_rgb(rgb, space, style.blend_space, style.mode));
+            range.include(rgb);
+        }
+        let mode = range.mode();
+        if style.has_active_picture_tip() && srgb_picture_exceeds_unit(space) {
+            max_storage(mode, StorageMode::ColorHdr16)
+        } else {
+            mode
+        }
     } else if needs_per_dab_blend(style, is_mask) {
         if depth.is_float() && blend_mode_may_exceed_unit(style.rendering.blend_mode) {
             StorageMode::ColorF32
@@ -921,21 +1028,16 @@ pub(crate) fn classify_storage_for(
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> StorageMode {
     if needs_f32_storage(style, is_mask) { return StorageMode::ColorF32; }
-    let empty_storage = || {
-        if !is_mask && style.stamp_wet_mix() {
-            let needed = style_storage(style, is_mask, depth);
-            match existing {
-                Some((current, _)) if current.rank() > needed.rank() => current,
-                _ => needed,
-            }
-        } else {
-            existing.map_or(StorageMode::Scalar, |(m, _)| m)
-        }
-    };
-    if dabs.is_empty() { return empty_storage(); }
+    let existing_mode = existing.map_or(StorageMode::Scalar, |(m, _)| m);
+    let floor = style_storage(style, is_mask, space, depth);
     let rule = style.rendering.accumulation;
-    let Some(first_fed) = dabs.iter().find(|d| dab_is_fed(rule, d)) else {
-        return empty_storage();
+    let first_fed = dabs.iter().find(|d| dab_is_fed(rule, d));
+    let Some(first_fed) = first_fed else {
+        return if !is_mask && (style.stamp_wet_mix() || style.has_active_tip_colors()) {
+            max_storage(floor, existing_mode)
+        } else {
+            existing_mode
+        };
     };
     if dabs.iter().any(|d| dab_needs_f32_coverage(rule, &hairline(*d, style, 0))) {
         return StorageMode::ColorF32;
@@ -947,20 +1049,11 @@ pub(crate) fn classify_storage_for(
         };
     }
     if style.stamp_wet_mix() {
-        let needed = style_storage(style, is_mask, depth);
-        return match existing {
-            Some((current, _)) if current.rank() > needed.rank() => current,
-            _ => needed,
-        };
+        return max_storage(floor, existing_mode);
     }
-    if needs_per_dab_blend(style, is_mask) {
-        let mut needed = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
-        let floor = style_storage(style, is_mask, depth);
-        if needed.rank() < floor.rank() { needed = floor; }
-        return match existing {
-            Some((current, _)) if current.rank() > needed.rank() => current,
-            _ => needed,
-        };
+    if style.has_active_tip_colors() || needs_per_dab_blend(style, is_mask) {
+        let range = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
+        return max_storage(max_storage(range, floor), existing_mode);
     }
     let first = encode_dab_rgb(
         [first_fed.color_rgba_linear[0], first_fed.color_rgba_linear[1], first_fed.color_rgba_linear[2]],
@@ -985,14 +1078,7 @@ pub(crate) fn classify_storage_for(
                 classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb))
             }
         }
-        Some((current, _)) => {
-            let needed = classify_color_range(style, dabs, space, None);
-            if needed.rank() > current.rank() {
-                needed
-            } else {
-                current
-            }
-        }
+        Some((current, _)) => max_storage(classify_color_range(style, dabs, space, None), current),
     }
 }
 
@@ -1041,21 +1127,15 @@ pub(crate) fn classify_batch_dabs(
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> BatchDecision {
     let active_dabs = filter_active_dabs(style, dabs, extent);
-    if active_dabs.is_empty() {
-        let fallback = if needs_f32_storage(style, is_mask) { StorageMode::ColorF32 } else { StorageMode::Scalar };
-        return BatchDecision { storage: existing.map_or(fallback, |(m, _)| m), first_rgb: None };
-    }
     let storage = classify_storage_for(style, &active_dabs, is_mask, space, depth, existing);
-    let first_rgb = Some(encode_dab_rgb(
-        [
-            active_dabs[0].color_rgba_linear[0],
-            active_dabs[0].color_rgba_linear[1],
-            active_dabs[0].color_rgba_linear[2],
-        ],
-        space,
-        style.blend_space,
-        style.mode,
-    ));
+    let first_rgb = active_dabs.first().map(|dab| {
+        encode_dab_rgb(
+            [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
+            space,
+            style.blend_space,
+            style.mode,
+        )
+    });
     BatchDecision { storage, first_rgb }
 }
 
@@ -1184,6 +1264,12 @@ pub(crate) fn bin_dabs_shifted(
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let grain_scale = stroke_scale.unwrap_or([inv_scale, inv_scale]);
+    let colored_slots = tip.slot_modes != 0 && storage != StorageMode::Scalar && !analytic;
+    let second_enc = if colored_slots {
+        crate::dry_material::encode_perceptual_rgb(style.second_color, space)
+    } else {
+        [0.0; 3]
+    };
 
     for (dab, ink, hit_id) in &active_with_bounds {
         let (min_x, min_y, max_x, max_y) = ink.unwrap_or_default();
@@ -1204,12 +1290,16 @@ pub(crate) fn bin_dabs_shifted(
         let (mut eff_flow, cap) = dab_flow_cap(rule, dab);
         if direct { eff_flow = (eff_flow * style.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0); }
         let word7 = if has_extra {
-            let rgb = encode_dab_rgb(
-                [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
-                space,
-                style.blend_space,
-                style.mode,
-            );
+            let dab_lin = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]];
+            let slot_mode = if colored_slots { tip.slot_mode_of(dab) } else { 0 };
+            let rgb = match slot_mode {
+                1 | 2 if lod < 0.0 => resolve_tiny_tip_rgb(
+                    slot_mode, dab_lin, second_enc, tip.mean_pigment_of(dab), space, style.blend_space,
+                ),
+                1 => crate::dry_material::encode_perceptual_rgb(dab_lin, space),
+                2 => [0.0; 3],
+                _ => encode_dab_rgb(dab_lin, space, style.blend_space, style.mode),
+            };
             let (gd, grain_xform, goff, glod, softness, interior) = pack_dab_grain_frame(
                 style, dab, grain_tile, grain_axes, grain_extent, display_shift, grain_scale, [1.0, 1.0],
                 grain_placement, is_contact, relief, false,

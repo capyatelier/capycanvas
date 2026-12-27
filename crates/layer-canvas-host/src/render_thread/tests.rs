@@ -5936,6 +5936,7 @@ fn selecting_a_resident_custom_tip_shares_pixels_without_owner_copy_or_outline_t
     session.dispatch(layer_ui::UiAction::SelectBrush { id: pencil }).unwrap();
     session.apply_parked_paper_sync(layer_ui::paper_library::PaperSync::TipLoaded {
         id: tip_id,
+        kind: layer_core::tip_masks::PictureKind::Gray,
         width: 16,
         height: 16,
         pixels: Arc::clone(&pixels),

@@ -6,11 +6,31 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectAssetFormat {
     R8Unorm,
+    GrayAlpha8,
+    Rgba8Unorm,
 }
 impl ProjectAssetFormat {
     pub fn channels(self) -> u32 {
         match self {
             Self::R8Unorm => 1,
+            Self::GrayAlpha8 => 2,
+            Self::Rgba8Unorm => 4,
+        }
+    }
+
+    pub fn from_picture_kind(kind: crate::tip_masks::PictureKind) -> Self {
+        match kind {
+            crate::tip_masks::PictureKind::Gray => Self::R8Unorm,
+            crate::tip_masks::PictureKind::GrayAlpha => Self::GrayAlpha8,
+            crate::tip_masks::PictureKind::Rgba => Self::Rgba8Unorm,
+        }
+    }
+
+    pub fn picture_kind(self) -> crate::tip_masks::PictureKind {
+        match self {
+            Self::R8Unorm => crate::tip_masks::PictureKind::Gray,
+            Self::GrayAlpha8 => crate::tip_masks::PictureKind::GrayAlpha,
+            Self::Rgba8Unorm => crate::tip_masks::PictureKind::Rgba,
         }
     }
 }

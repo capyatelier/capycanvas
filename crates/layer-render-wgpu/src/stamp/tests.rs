@@ -1413,6 +1413,7 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
     assert!((p_f32[0] - 100000.0).abs() < 1.0);
 }
 
+mod colored_tip;
 mod ordered_preview;
 mod second_brush;
 mod wet_edge;
@@ -3897,7 +3898,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &small_particles,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
+        TipMetrics { side: 1, coverage: &[1.0], ..Default::default() },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3914,7 +3915,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &mixed,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
+        TipMetrics { side: 1, coverage: &[1.0], ..Default::default() },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3930,7 +3931,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &big,
         [512, 512],
-        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
+        TipMetrics { side: 1, coverage: &[1.0], ..Default::default() },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3949,7 +3950,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &unfed,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
+        TipMetrics { side: 1, coverage: &[1.0], ..Default::default() },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -10991,7 +10992,7 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
-    let binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     let (pickup, _, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
     let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
@@ -11358,7 +11359,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
-        let binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+        let binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
         let (pickup, _, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
         pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
@@ -13711,7 +13712,7 @@ fn moving_grain_lods_follow_each_dab_grain_transform() {
         &style,
         &dabs,
         [512, 256],
-        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
+        TipMetrics { side: 1, coverage: &[1.0], ..Default::default() },
         RgbSpace::Srgb,
         StorageMode::ColorHdr16,
         1.0,
@@ -14010,7 +14011,7 @@ fn ordered_scalar_max_omits_only_empty_corners_at_native_and_preview_scale() {
     let mut dab = make_dab([1024.; 2], 512., [1.; 4], 1., 0.75);
     dab.rotation = [0.48, 0.64];
     for shift in [0, 1] {
-        let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.], bounds: &[] },
+        let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.], ..Default::default() },
             RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, None, 0, None, None);
         let g = layer_render::ordered_dab_geom(&dab, &style, shift);
         let center = 1024 >> shift;
@@ -14073,7 +14074,7 @@ fn ordered_styles_never_require_general_resolve() {
                                     for is_mask in [false, true] {
                                         let variants = accum_variants(&style, is_mask);
                                         for depth in [SampleDepth::U8, SampleDepth::F32] {
-                                            let base_mode = binning::style_storage(&style, is_mask, depth);
+                                            let base_mode = binning::style_storage(&style, is_mask, RgbSpace::Srgb, depth);
                                             let mut modes = vec![base_mode, StorageMode::ColorF32];
                                             if !is_mask && mode == DabMode::Paint && !style.stamp_direct_feedback(false) {
                                                 modes.push(StorageMode::ColorSdr);
@@ -14145,7 +14146,7 @@ fn wet_strokes_prepare_only_the_wet_resolve() {
         for (ordered, wet_edge) in [(false, 0.0), (true, 0.0), (false, 0.5), (true, 0.5)] {
             style.ordered_stamp = ordered;
             style.rendering.wet_edge = wet_edge;
-            assert!(style.stamp_wet_mix() && binning::style_storage(&style, false, depth) == mode);
+            assert!(style.stamp_wet_mix() && binning::style_storage(&style, false, RgbSpace::Srgb, depth) == mode);
             let mut needs = crate::compile::Needs::default();
             needs.stroke(&r, &style, crate::dry_material::Reach::NONE, false, true);
             let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(mode, half, route).identity());
@@ -14232,7 +14233,7 @@ fn tip_bounds_culls_empty_tiles_for_wet_and_dry_image_tips() {
             }).collect();
             for chunk in dabs.chunks(3) {
                 let binned = bin_dabs(
-                    style, chunk, extent, TipMetrics { side: 512, coverage: &[0.3], bounds },
+                    style, chunk, extent, TipMetrics { side: 512, coverage: &[0.3], bounds, ..Default::default() },
                     RgbSpace::Srgb, storage, 0.0, [0.0; 4], [0.0; 4], [1, 1], None,
                 );
                 tile_size = binned.tile_size;
@@ -14273,17 +14274,17 @@ fn tip_bounds_culls_empty_tiles_for_wet_and_dry_image_tips() {
     d0.previous[3] = 0.0;
     d1.previous[3] = 1.0;
     let multi_bounds = [knife_bounds, TipBounds { extent: [512, 512], min: [0, 0], max: [512, 512] }];
-    let b0 = bin_dabs(&dry_style, &[d0], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-    let b1 = bin_dabs(&dry_style, &[d1], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let b0 = bin_dabs(&dry_style, &[d0], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds, ..Default::default() }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let b1 = bin_dabs(&dry_style, &[d1], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds, ..Default::default() }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     assert!(b0.sub_tiles.len() < b1.sub_tiles.len());
 
     let edge_dab = make_dab([5.0, 200.0], 100.0, [1.0; 4], 1.0, 1.0);
     let right_only = TipBounds { extent: [256, 256], min: [200, 100], max: [250, 150] };
-    let b_zero = bin_dabs(&wet_style, &[edge_dab], [512, 512], TipMetrics { side: 64, coverage: &[0.0], bounds: &[zero_bounds] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let b_zero = bin_dabs(&wet_style, &[edge_dab], [512, 512], TipMetrics { side: 64, coverage: &[0.0], bounds: &[zero_bounds], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     assert!(b_zero.sub_tiles.is_empty() && b_zero.radii.len() == 1 && b_zero.extras.len() == 1);
     let mut left_flipped = edge_dab;
     left_flipped.texture_sign = [-1.0, 1.0];
-    let b_off = bin_dabs(&wet_style, &[left_flipped], [512, 512], TipMetrics { side: 256, coverage: &[0.1], bounds: &[right_only] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let b_off = bin_dabs(&wet_style, &[left_flipped], [512, 512], TipMetrics { side: 256, coverage: &[0.1], bounds: &[right_only], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     assert!(b_off.sub_tiles.is_empty() && b_off.radii.len() == 1 && b_off.extras.len() == 1);
 }
 

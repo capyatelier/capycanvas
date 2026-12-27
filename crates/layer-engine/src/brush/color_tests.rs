@@ -220,3 +220,56 @@ fn document_color_survives_generator_reset_clone_and_stroke_correction() {
         assert_eq!(corrected, expected.into_iter().chain(a).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn colored_tip_dabs_isolate_picture_alpha_from_swatches_and_drop_on_eraser_or_mask() {
+    use layer_core::{AssetId, BrushTip, BrushTipOrder, PictureColor, StrokeTool};
+
+    let target = layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1));
+    let mut base = BrushSnapshot {
+        diameter: 20.0,
+        spacing: 0.5,
+        flow: 1.0,
+        stamp_opacity: 0.6,
+        color_rgba_linear: [0.2, 0.5, 0.9, 0.0],
+        tip: BrushTip::Masks {
+            assets: Arc::from([AssetId::from("test:pic"), AssetId::from("test:two"), AssetId::from("test:main")]),
+            order: BrushTipOrder::Repeat,
+        },
+        tip_colors: Arc::from([
+            Some(PictureColor::Picture),
+            Some(PictureColor::SecondColor),
+            Some(PictureColor::Main),
+        ]),
+        ..Default::default()
+    };
+    base.color_dynamics.secondary_color_rgba_linear = [0.9, 0.7, 0.1, 0.25];
+    base.color_dynamics.stamp_hue_jitter = 0.4;
+    base.color_dynamics.stamp_secondary_jitter = 0.8;
+
+    let pts = vec![point(0.0), point(20.0), point(40.0)];
+    let stroke = Stroke::new(StrokeId(7), target, StrokeTool::Brush, base.clone(), pts.clone()).unwrap();
+    let mut dabs = Vec::new();
+    DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    assert!(dabs.len() >= 3);
+    assert_eq!(dabs[0].previous[3], 0.0);
+    assert_eq!(dabs[0].color_rgba_linear, [1.0, 1.0, 1.0, 0.6]);
+    assert_eq!(dabs[1].previous[3], 1.0);
+    assert_eq!(dabs[1].color_rgba_linear[3], 0.0);
+
+    let mut solid_main = base.clone();
+    solid_main.color_rgba_linear[3] = 0.5;
+    let stroke_two = Stroke::new(StrokeId(8), target, StrokeTool::Brush, solid_main.clone(), pts.clone()).unwrap();
+    let mut dabs_two = Vec::new();
+    DabGenerator::generate(&stroke_two, RgbSpace::Srgb, &mut dabs_two);
+    assert_eq!(dabs_two[0].color_rgba_linear, [1.0, 1.0, 1.0, 0.6]);
+    assert!((dabs_two[1].color_rgba_linear[3] - 0.3).abs() < 1e-6);
+
+    let eraser_stroke = Stroke::new(StrokeId(9), target, StrokeTool::Eraser, base.clone(), pts.clone()).unwrap();
+    let mut eraser_dabs = Vec::new();
+    DabGenerator::generate(&eraser_stroke, RgbSpace::Srgb, &mut eraser_dabs);
+    assert_ne!(eraser_dabs[0].color_rgba_linear, [1.0, 1.0, 1.0, 0.6]);
+
+    let mask_brush = base.normalized_for_mask();
+    assert!(!mask_brush.active_tip_colors() && mask_brush.tip_colors.is_empty());
+}

@@ -2792,7 +2792,7 @@ fn bin_live_steps(
         let primary = (false, style.clone(), primaries.iter().map(|d| layer_render::stamp_hairline(*d, style, 0)).collect::<Vec<_>>());
         let hit = second.as_ref().map(|s| (true, s.clone(), hits.iter().map(|d| layer_render::stamp_hairline(super::second_hit_dab(d), s, 0)).collect()));
         for (is_hit, s, stream) in std::iter::once(primary).chain(hit).filter(|(_, _, stream)| !stream.is_empty()) {
-            let tip = super::binning::TipMetrics { side: if s.tip.is_mask() { 64 } else { 0 }, coverage: &[], bounds: &[] };
+            let tip = super::binning::TipMetrics { side: if s.tip.is_mask() { 64 } else { 0 }, ..Default::default() };
             let binned = super::binning::bin_dabs_shifted(
                 &s, &stream, extent, tip, RgbSpace::Srgb, super::StorageMode::Scalar,
                 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, clip, None,

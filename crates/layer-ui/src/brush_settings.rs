@@ -3108,7 +3108,7 @@ pub(crate) fn view(
     let tip_well = input.brush.is_stamp().then(|| {
         let default_tip = SavedBrushTip::from_brush_primary(input.defaults);
         let current = input.tip_override
-            .map(|tip| tip.clone().match_default_slots(&default_tip))
+            .cloned()
             .unwrap_or_else(|| SavedBrushTip::from_brush_primary(input.brush));
         tip_well_view(TipTarget::Primary, TipTarget::Primary.labels(words.is_empty()), true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SECOND_MODE_OFF), &session.pictures, &input, localizer, &about, &command)
     });

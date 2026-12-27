@@ -180,22 +180,25 @@ pub fn encode_png(image: &SourceImage) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<SourceImage, String> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let info = reader.info();
-    if info.color_type != png::ColorType::Grayscale || info.bit_depth != png::BitDepth::Eight
-        || info.width > MAX_PAPER_SIDE || info.height > MAX_PAPER_SIDE {
-        return Err("Not a stored paper".into());
-    }
-    let extent = [info.width, info.height];
-    let resolution = info.pixel_dims.filter(|d| d.unit == png::Unit::Meter && d.xppu > 0 && d.yppu > 0)
+    let mut builder = None;
+    let (_, _, _, pixel_dims) = crate::tip_masks::decode_png_rows(
+        bytes,
+        crate::tip_masks::PngLimits {
+            allow_gray: true, allow_color: false, max_gray_side: MAX_PAPER_SIDE, max_color_side: 0,
+            max_texels: u64::MAX, bad_msg: "Not a stored paper",
+        },
+        |_, width, height, row| {
+            let b = match &mut builder {
+                Some(b) => b,
+                None => builder.insert(SourceBuilder::new([width, height], gray_interpretation(), 1 << 26)?),
+            };
+            b.push_row(row)
+        },
+    )?;
+    let resolution = pixel_dims.filter(|d| d.unit == png::Unit::Meter && d.xppu > 0 && d.yppu > 0)
         .map(|d| ImageResolution { unit: crate::ResolutionUnit::Inch,
             density: [d.xppu, d.yppu].map(|v| [(f64::from(v) * 2.54).round() as u32, 100]) });
-    let mut builder = SourceBuilder::new(extent, gray_interpretation(), 1 << 26)?;
-    while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
-        builder.push_row(row.data())?;
-    }
-    let mut image = builder.finish()?;
+    let mut image = builder.ok_or("Not a stored paper")?.finish()?;
     image.resolution = resolution;
     Ok(image)
 }

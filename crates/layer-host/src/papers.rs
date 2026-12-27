@@ -52,6 +52,20 @@ struct Named {
     name: String,
 }
 
+fn load_stored_texture(id: &str, png: &[u8], retained: &[layer_core::authored::Image]) -> Result<PaperResult, String> {
+    match layer_ui::paper_library::stored_paper(id, png) {
+        Ok(paper) => {
+            let source = canonical_source(id, paper, retained)?;
+            let mask = layer_ui::paper_library::texture_mask(&source);
+            Ok(PaperResult::Loaded(id.to_owned(), source, mask))
+        }
+        Err(error) => match layer_ui::paper_library::stored_strip_picture(id, png) {
+            Ok(picture) => Ok(PaperResult::TextureLoaded(id.to_owned(), picture.width, picture.height, picture.alpha_mask().into())),
+            Err(_) => Err(error),
+        },
+    }
+}
+
 fn image(directory: &Path, id: &str) -> PathBuf { directory.join(format!("{id}.png")) }
 fn preview(directory: &Path, id: &str) -> PathBuf { directory.join(format!("{id}.preview")) }
 fn tip_image(directory: &Path, id: &str) -> PathBuf { directory.join(format!("tip-{id}.png")) }
@@ -287,9 +301,13 @@ pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled:
     Ok((id, width, height, pixels, entries))
 }
 
-pub fn load_tip(directory: &Path, id: &str) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn load_tip_picture(directory: &Path, id: &str) -> Result<layer_core::tip_masks::TipPicture, String> {
     if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
-    let picture = layer_ui::paper_library::stored_tip_picture(id, &read_tip_png(directory, id)?)?;
+    layer_ui::paper_library::stored_tip_picture(id, &read_tip_png(directory, id)?)
+}
+
+pub fn load_tip(directory: &Path, id: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let picture = load_tip_picture(directory, id)?;
     Ok((picture.width, picture.height, picture.alpha_mask()))
 }
 
@@ -459,17 +477,7 @@ fn work_native(
         None => PaperResult::Entries(list(directory)?),
         Some(PaperRequest::Load { id }) => {
             let png = read_texture_png(directory, id)?;
-            match layer_ui::paper_library::stored_paper(id, &png) {
-                Ok(paper) => {
-                    let source = canonical_source(id, paper, retained)?;
-                    let mask = layer_ui::paper_library::texture_mask(&source);
-                    PaperResult::Loaded(id.clone(), source, mask)
-                }
-                Err(error) => match layer_ui::paper_library::stored_strip_picture(id, &png) {
-                    Ok(picture) => PaperResult::TextureLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into()),
-                    Err(_) => return Err(error),
-                },
-            }
+            load_stored_texture(id, &png, retained)?
         }
         Some(PaperRequest::Import { layer }) => {
             let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
@@ -492,8 +500,8 @@ fn work_native(
             PaperResult::TipImported(id, width, height, pixels.into(), entries)
         }
         Some(PaperRequest::LoadTip { id }) => {
-            let (width, height, pixels) = load_tip(directory, id)?;
-            PaperResult::TipLoaded(id.clone(), width, height, pixels.into())
+            let picture = load_tip_picture(directory, id)?;
+            PaperResult::TipLoaded(id.clone(), picture.kind, picture.width, picture.height, picture.pixels.into())
         }
     })
 }
@@ -502,7 +510,7 @@ fn work_native(
 pub(crate) mod browser {
     use super::{
         BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity,
-        BrushAssetKey, BrushAssetKind, brush_asset_name, parse_brush_asset_name, MAX_PAPER_BYTES, PaperCapture, PaperEntry, PaperLibraryError,
+        BrushAssetKey, BrushAssetKind, brush_asset_name, load_stored_texture, parse_brush_asset_name, MAX_PAPER_BYTES, PaperCapture, PaperEntry, PaperLibraryError,
         PaperRequest, PaperResult, canonical_source, decode_source, paper_identity, valid_paper_id,
     };
     use std::cell::{Cell, RefCell};
@@ -931,17 +939,7 @@ pub(crate) mod browser {
             Some(PaperRequest::Load { id }) => {
                 if !valid_paper_id(id) { return Err("Unknown paper".into()); }
                 let png = read_asset_png(BrushAssetKind::Texture, id).await?;
-                match layer_ui::paper_library::stored_paper(id, &png) {
-                    Ok(paper) => {
-                        let source = canonical_source(id, paper, retained)?;
-                        let mask = layer_ui::paper_library::texture_mask(&source);
-                        PaperResult::Loaded(id.clone(), source, mask)
-                    }
-                    Err(error) => match layer_ui::paper_library::stored_strip_picture(id, &png) {
-                        Ok(picture) => PaperResult::TextureLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into()),
-                        Err(_) => return Err(error),
-                    },
-                }
+                load_stored_texture(id, &png, retained)?
             }
             Some(PaperRequest::Import { layer }) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
@@ -983,7 +981,7 @@ pub(crate) mod browser {
                 if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
                 let png = read_asset_png(BrushAssetKind::Tip, id).await?;
                 let picture = layer_ui::paper_library::stored_tip_picture(id, &png)?;
-                PaperResult::TipLoaded(id.clone(), picture.width, picture.height, picture.alpha_mask().into())
+                PaperResult::TipLoaded(id.clone(), picture.kind, picture.width, picture.height, picture.pixels.into())
             }
         })
     }
@@ -1519,6 +1517,8 @@ mod tests {
         let (ga_id, _) = store_tip_picture(&directory, &ga, "Two Ink").unwrap();
         let (rgba_id, entries) = store_tip_picture(&directory, &rgba, "Own Color").unwrap();
         assert_eq!(entries.len(), 2);
+        assert_eq!(load_tip_picture(&directory, &ga_id).unwrap(), ga);
+        assert_eq!(load_tip_picture(&directory, &rgba_id).unwrap(), rgba);
         for id in [&ga_id, &rgba_id] {
             let entry = entries.iter().find(|e| &e.id == id).unwrap();
             assert_eq!(entry.preview.as_ref(), expected_preview.as_slice());

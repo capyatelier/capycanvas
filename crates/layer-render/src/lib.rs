@@ -496,6 +496,25 @@ impl DabStyle {
         self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
     }
 
+    pub fn has_active_tip_colors(&self) -> bool {
+        self.mode == DabMode::Paint
+            && self.is_stamp()
+            && !self.ordered_stamp
+            && !self.stamp_wet_mix()
+            && self.second_color_tip.is_none()
+            && self.tip_colors.iter().any(|color| color.is_some_and(layer_core::PictureColor::is_active))
+    }
+
+    pub fn has_active_two_ink_tip(&self) -> bool {
+        self.has_active_tip_colors()
+            && self.tip_colors.contains(&Some(layer_core::PictureColor::SecondColor))
+    }
+
+    pub fn has_active_picture_tip(&self) -> bool {
+        self.has_active_tip_colors()
+            && self.tip_colors.contains(&Some(layer_core::PictureColor::Picture))
+    }
+
     pub fn stamp_direct_feedback(&self, is_mask: bool) -> bool {
         !is_mask && self.is_stamp() && self.ordered_stamp && self.recursive_mixing
             && self.mode == DabMode::Paint && !self.stamp_wet_mix()
@@ -522,8 +541,20 @@ impl DabStyle {
         layer_core::BrushWetMix::stamps_at_once(eff_spacing).min(MAX_WET_STAMP_PLOTS / self.copies())
     }
 
+    pub fn tip_array_max_side(&self) -> u32 {
+        if self.has_active_tip_colors() {
+            layer_core::tip_masks::MAX_TIP_SIDE
+        } else {
+            layer_core::tip_masks::MAX_STORED_TIP_SIDE
+        }
+    }
+
     pub fn ink_bounds(&self, known: impl Fn(&AssetId) -> Option<TipBounds>) -> std::sync::Arc<[TipBounds]> {
-        if stamp_wet_edge(self, true) { Default::default() } else { TipBounds::of_tip(&self.tip, known) }
+        if stamp_wet_edge(self, true) {
+            Default::default()
+        } else {
+            TipBounds::of_tip_within(&self.tip, self.tip_array_max_side(), known)
+        }
     }
 
     fn tip_reach(&self, dab: &Dab, display_shift: u32) -> Option<[f32; 2]> {
@@ -951,6 +982,7 @@ pub fn stamp_second_style(style: &DabStyle, second: &SecondBrushStyle) -> DabSty
         mode: DabMode::Paint,
         blend_space: layer_core::BlendSpace::Linear,
         alpha_locked: false,
+        tip_colors: Default::default(),
         wet_mix: BrushWetMix::default(),
         selection: None,
         second_brush: None,
@@ -1492,6 +1524,7 @@ pub fn stamp_reduced_plan_kind(
         || per_dab_blend
         || style.ordered_stamp
         || stamp_second_field(style, is_mask).is_some()
+        || (!is_mask && style.has_active_tip_colors())
     {
         return None;
     }

@@ -12,9 +12,13 @@ impl TipBounds {
     pub const FULL: Self = Self { extent: [0, 0], min: [0, 0], max: [0, 0] };
 
     pub fn of_tip(tip: &BrushTip, known: impl Fn(&AssetId) -> Option<Self>) -> Arc<[Self]> {
+        Self::of_tip_within(tip, MAX_STORED_TIP_SIDE, known)
+    }
+
+    pub fn of_tip_within(tip: &BrushTip, max_side: u32, known: impl Fn(&AssetId) -> Option<Self>) -> Arc<[Self]> {
         let mut bounds = tip.assets().iter().map(known).collect::<Option<Vec<_>>>().unwrap_or_default();
         if bounds.len() > 1 {
-            let side = bounds.iter().map(|b| b.side()).max().unwrap().clamp(1, MAX_STORED_TIP_SIDE);
+            let side = bounds.iter().map(|b| b.side()).max().unwrap().clamp(1, max_side.max(1));
             for b in &mut bounds { *b = b.resized(side); }
         }
         bounds.into()
@@ -25,12 +29,19 @@ impl TipBounds {
     fn resized(self, side: u32) -> Self {
         if self.extent.contains(&0) { return Self { extent: [side; 2], min: [0; 2], max: [side; 2] }; }
         if self.extent == [side; 2] || self.min[0] >= self.max[0] { return Self { extent: [side; 2], ..self }; }
-        let to = |a: usize, edge: f64| (edge * f64::from(side) / f64::from(self.extent[a]) - 0.5).clamp(0.0, f64::from(side));
-        Self {
-            extent: [side; 2],
-            min: [0, 1].map(|a| to(a, f64::from(self.min[a]) - 0.5).floor() as u32),
-            max: [0, 1].map(|a| to(a, f64::from(self.max[a]) + 0.5).ceil() as u32),
-        }
+        let axis = |a: usize| {
+            let (s, e) = (f64::from(side), f64::from(self.extent[a]));
+            if side < self.extent[a] {
+                let lo = (f64::from(self.min[a]) * s / e).floor().clamp(0.0, s) as u32;
+                let hi = (f64::from(self.max[a]) * s / e).ceil().clamp(0.0, s) as u32;
+                (lo, hi)
+            } else {
+                let to = |edge: f64| (edge * s / e - 0.5).clamp(0.0, s);
+                (to(f64::from(self.min[a]) - 0.5).floor() as u32, to(f64::from(self.max[a]) + 0.5).ceil() as u32)
+            }
+        };
+        let ((x0, x1), (y0, y1)) = (axis(0), axis(1));
+        Self { extent: [side; 2], min: [x0, y0], max: [x1, y1] }
     }
 
     pub fn of_bytes(bytes: &[u8], width: u32, height: u32) -> Self {

@@ -4689,8 +4689,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let det = (f64::from(pre_guide[0]) * f64::from(pre_guide[3])
                     - f64::from(pre_guide[1]) * f64::from(pre_guide[2])).abs();
                 let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
-                let mut style = stroke_style(&self.backend, &brush, tool);
-                if style.second_brush.is_none() { brush.second_brush = None; }
+                let mut style = prepare_stroke_style(&self.backend, &mut brush, tool);
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
                 style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
                 style.alpha_locked = alpha_locked;
@@ -5946,6 +5945,21 @@ pub(crate) fn stroke_style(renderer: &impl CanvasRenderer, brush: &BrushSnapshot
     let mut style = DabStyle::for_brush(brush, tool);
     if style.is_stamp() {
         style.tip_bounds = style.ink_bounds(|id| renderer.tip_bounds(id));
+    }
+    style
+}
+
+pub(crate) fn prepare_stroke_style(
+    renderer: &impl CanvasRenderer,
+    brush: &mut BrushSnapshot,
+    tool: StrokeTool,
+) -> DabStyle {
+    let style = stroke_style(renderer, brush, tool);
+    if style.second_brush.is_none() {
+        brush.second_brush = None;
+    }
+    if style.tip_colors.is_empty() {
+        brush.tip_colors = Default::default();
     }
     style
 }

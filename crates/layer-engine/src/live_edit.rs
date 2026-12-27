@@ -756,11 +756,8 @@ pub(crate) fn resolve_live_brush_and_style(
     }
 
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
-    let mut style = crate::canvas::stroke_style(renderer, &brush, editable.stroke.tool);
+    let mut style = crate::canvas::prepare_stroke_style(renderer, &mut brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { style.diameter = ctx.scale_diameter(&brush, style.diameter); }
-    if style.second_brush.is_none() {
-        brush.second_brush = None;
-    }
     style.stroke_color = Some(DabGenerator::stroke_color_for(
         doc.composition().color.space,
         editable.seed_stroke_id,

@@ -102,6 +102,32 @@ struct LaidContact {
     claim: f32,
 }
 
+fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
+    let modes = frame.blend_params.w;
+    if modes == 0u || lod < 0.0 || raw.r <= 0.0 {
+        return extra_rgb;
+    }
+    let layer = min(tip_layer(edge), 15u);
+    let mode = (modes >> (layer * 2u)) & 3u;
+    if mode == 0u {
+        return extra_rgb;
+    }
+    let perceptual = (flags & FLAG_PERCEPTUAL) != 0u;
+    if mode == 1u {
+        let g = clamp(raw.g / raw.r, 0.0, 1.0);
+        let c = working_mix(extra_rgb, frame.tip_second_color.rgb, g);
+        if perceptual { return c; }
+        return sdr_decode(c, WORKING_SPACE);
+    }
+    let srgb = clamp(raw.gba / raw.r, vec3<f32>(0.0), vec3<f32>(1.0));
+    if WORKING_SPACE == 0u && perceptual {
+        return srgb;
+    }
+    let lin = working_from_srgb(sdr_decode(srgb, 0u));
+    if perceptual { return sdr_encode(lin, WORKING_SPACE); }
+    return lin;
+}
+
 fn accum_hit_pixel(
     gx: u32, gy: u32, world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>,
     extra: DabExtra, canvas_g: f32, paper_q: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
@@ -115,11 +141,16 @@ fn accum_hit_pixel(
     let d = world - center;
     let loc = tip_local(world, center, ax, ay);
     var tip = 0.0;
+    var color = extra.color.rgb;
     if ordered {
         tip = eval_tip_ordered(loc, extra.params.x, extra.params.y, flags);
     } else {
-        tip = eval_tip(loc, extra.params.x, extra.params.y, (flags & FLAG_NO_AA) != 0u);
+        let raw = eval_tip_texel(loc, extra.params.x, extra.params.y);
+        tip = apply_tip_no_aa(raw.r, extra.params.x, (flags & FLAG_NO_AA) != 0u);
         if (flags & FLAG_TILT_FADE) != 0u { tip *= tilt_fade(d, extra.fade_grain_lod.xy); }
+        if !ACCUM_FAST && frame.blend_params.w != 0u && tip > 0.0 {
+            color = resolve_tip_color(raw, extra.params.x, extra.params.y, extra.color.rgb, flags);
+        }
     }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
@@ -137,7 +168,7 @@ fn accum_hit_pixel(
     if joined { *state = (*laid).before; }
     if direct {
         let raw = clamp(strength, 0.0, 1.0);
-        *state = step_direct(*state, extra.color.rgb, raw, sel, gx, gy, center, extra.hit_id, flags);
+        *state = step_direct(*state, color, raw, sel, gx, gy, center, extra.hit_id, flags);
         *dirty = true;
     } else if !ACCUM_FAST && !ordered && (flags & FLAG_HAS_GRAIN) != 0u
         && (grain_mode & 31u) == GRAIN_MODE_CONTACT
@@ -147,14 +178,14 @@ fn accum_hit_pixel(
         if stepped.y > 0.0 {
             let sa = stepped.y;
             if rule == 0u && blend_mode(blend_code) != 0u {
-                *state = blend_composite(vec4<f32>(extra.color.rgb * sa, sa), *state, blend_code);
+                *state = blend_composite(vec4<f32>(color * sa, sa), *state, blend_code);
             } else {
-                *state = vec4<f32>((*state).rgb * (1.0 - sa) + extra.color.rgb * sa, stepped.x);
+                *state = vec4<f32>((*state).rgb * (1.0 - sa) + color * sa, stepped.x);
             }
             *dirty = true;
         }
     } else {
-        let next = step_color(rule, blend_code, *state, extra.color.rgb, strength, extra.color.w, ordered);
+        let next = step_color(rule, blend_code, *state, color, strength, extra.color.w, ordered);
         if any(next != *state) {
             *state = next;
             *dirty = true;

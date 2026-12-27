@@ -18,12 +18,20 @@ pub(crate) struct TipSource {
     pub l_tip_euc: f32,
     pub rim_max: f32,
     pub coverage: Vec<f32>,
+    pub mean_pigment: Vec<[f32; 3]>,
+    pub slot_modes: u32,
     pub bounds: std::sync::Arc<[TipBounds]>,
 }
 
 impl TipSource {
     pub(crate) fn metrics(&self) -> TipMetrics<'_> {
-        TipMetrics { side: self.side, coverage: &self.coverage, bounds: &self.bounds }
+        TipMetrics {
+            side: self.side,
+            coverage: &self.coverage,
+            mean_pigment: &self.mean_pigment,
+            slot_modes: self.slot_modes,
+            bounds: &self.bounds,
+        }
     }
 }
 

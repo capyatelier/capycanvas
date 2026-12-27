@@ -1455,7 +1455,7 @@ impl DabGenerator {
             let image = original.previous[3] as u32;
             let own = self.printed(evaluated, brush, image, copy_seed, Some(transfer));
             let evaluated = own.as_ref().unwrap_or(evaluated);
-            let mut dab = self.copy_contact(evaluated, brush, copy_seed).0;
+            let mut dab = self.copy_contact(evaluated, brush, image, copy_seed).0;
             super::pack_native_stamp_grain(evaluated, image, brush.resolved_diameter(), &mut dab);
             dab
         } else {
@@ -1491,7 +1491,7 @@ impl DabGenerator {
         let stamp = brush.is_stamp();
         let connected = brush.contact.is_some();
         let heading = has_strands(brush);
-        let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, s).0 };
+        let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, 0, s).0 };
         let thinning = resolution.preview;
         let mut linked = previous.map(|(_, dab)| dab);
         let mut push = |mut dab: Dab, output: &mut Vec<Dab>| {

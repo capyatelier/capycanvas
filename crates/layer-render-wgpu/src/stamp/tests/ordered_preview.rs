@@ -129,6 +129,73 @@ fn v1_dense_swatch_reaches_last_dab() {
 }
 
 #[test]
+fn colored_swatch_bounds_edge_and_second_passes_and_reaches_last_hit() {
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let main_id = AssetId::from("test:bounded-sec-main");
+    let sec_id = AssetId::from("test:bounded-sec-sub");
+    r.prepare_project_asset(
+        &main_id,
+        layer_core::ProjectAsset::from_packed([32, 32], PixelFormat::Rgba8Unorm, [230u8, 40, 40, 255].repeat(32 * 32).into()).unwrap(),
+    ).unwrap();
+    r.prepare_project_asset(
+        &sec_id,
+        layer_core::ProjectAsset::from_packed([32, 32], PixelFormat::R8Unorm, vec![255u8; 32 * 32].into()).unwrap(),
+    ).unwrap();
+    let mut b = default_brush(DefaultBrushPreset::Paintbrush);
+    b.diameter = 128.0;
+    b.flow = 1.0;
+    b.opacity = 1.0;
+    b.rendering = BrushRendering { accumulation: BrushAccumulation::Flow, wet_edge: 0.5, ..Default::default() };
+    b.tip = BrushTip::Mask(main_id);
+    b.tip_colors = Arc::from([Some(layer_core::PictureColor::Picture)]);
+    b.grain = None;
+    b.wet_mix = Default::default();
+    let mut sub = default_brush(DefaultBrushPreset::Paintbrush);
+    sub.diameter = 128.0;
+    sub.flow = 1.0;
+    sub.opacity = 1.0;
+    sub.tip = BrushTip::Mask(sec_id);
+    sub.grain = None;
+    sub.wet_mix = Default::default();
+    b.second_brush = Some(layer_core::BrushSecond {
+        brush: Box::new(sub),
+        join: layer_core::SecondBrushJoin::Normal,
+        strength: 1.0,
+        size_ratio: 1.0,
+        size_offset: 0.0,
+        main_size: None,
+        main_flow: Some(1.0),
+    });
+    let mut style = DabStyle::for_brush(&b, StrokeTool::Brush);
+    style.blend_space = BlendSpace::Perceptual;
+
+    let mut dabs = Vec::with_capacity(72);
+    dabs.push(make_dab([32.0, 64.0], 20.0, [0.1, 0.4, 0.9, 1.0], 1.0, 1.0));
+    for _ in 0..70 {
+        dabs.push(make_dab([64.0, 64.0], 96.0, [0.1, 0.4, 0.9, 1.0], 1.0, 1.0).as_second_tip());
+    }
+    dabs.push(make_dab([168.0, 64.0], 16.0, [0.1, 0.4, 0.9, 1.0], 1.0, 1.0).as_second_tip());
+
+    crate::test_support::take_brush_stamp_pairs();
+    let image = stamp_preview_readback(&mut r, BrushStampRequest {
+        style,
+        bounds: Rect::from_extent([192, 128]),
+        shape_strength: None,
+        size: [192, 128],
+        colored_ground: None,
+        dabs,
+    }, 713);
+    let pairs = crate::test_support::take_brush_stamp_pairs();
+    assert!(
+        pairs.len() > 1
+            && pairs.iter().all(|&p| (1..=layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION).contains(&p))
+            && pairs.iter().sum::<u64>() > layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION,
+        "expected bounded multi-submission accounting across all passes, got {pairs:?}"
+    );
+    assert!(value(&image, 168, 64)[3] > 200, "last secondary hit was lost: {:?}", value(&image, 168, 64));
+}
+
+#[test]
 fn v1_pooling_isolated_only_and_no_burn() {
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
     for (mode, expected, id) in [(BrushAccumulation::Flow, 167_u8, 714),
@@ -177,10 +244,10 @@ fn b09_b22_b25_tile_choice_is_bounded_after_slicing() {
     crate::test_support::take_brush_stamp_pairs();
     stamp_preview_readback(&mut r,req.clone(),930);
     let charges = crate::test_support::take_brush_stamp_pairs();
-    let Some(StampPreview::Ordered(sw)) = r.request_stamp_preview(931,&req).unwrap() else {
+    let Some(StampPreview::Swatch(sw)) = r.request_stamp_preview(931,&req).unwrap() else {
         panic!("warmed ordered card unavailable");
     };
-    let remaining: Vec<_> = sw.chunks.iter().map(|(batch,debit)| {
+    let remaining: Vec<_> = sw.chunks.iter().map(|(_, batch, debit)| {
         let visits = batch.sub_tiles.iter().map(|(_,_,s)| u64::from(s.end-s.start)).sum::<u64>();
         let actual = visits*u64::from(batch.tile_size).pow(2);
         (batch.tile_size, visits, actual, *debit)

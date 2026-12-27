@@ -805,6 +805,52 @@ fn a_wet_preview_strip_lays_the_switch_track_shade_and_follows_theme_switches() 
 }
 
 #[test]
+fn colored_tip_previews_use_color_pad_load_both_inks_and_key_on_blend_space() {
+    use layer_core::tip_masks::{PictureKind, TipPicture};
+    use layer_core::PictureColor;
+
+    let mut s = pad_session(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let pic = TipPicture {
+        kind: PictureKind::GrayAlpha,
+        width: 8,
+        height: 8,
+        pixels: [128u8, 255].repeat(64),
+    };
+    let id = pic.identity();
+    let asset = layer_core::tip_masks::tip_asset_id(&id);
+    s.tip_picture_loaded(&id, pic.kind, pic.width, pic.height, pic.pixels.clone().into()).unwrap();
+    assert_eq!(s.papers.tip_pixels(&id).map(|(k, w, h, _)| (k, w, h)), Some((PictureKind::GrayAlpha, 8, 8)));
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Duplicate }).unwrap();
+    let own = s.state.brush.preset;
+    let saved = crate::brush_settings::SavedBrushTip::Images {
+        assets: vec![asset],
+        order: layer_core::BrushTipOrder::Repeat,
+        colors: vec![Some(PictureColor::SecondColor)],
+        slot_ids: vec![Some("s0".into())],
+    };
+    s.try_mutate_session(|m| m.tools.set_tip(own, crate::TipTarget::Primary, saved)).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
+
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.pad_in_color && !view.pad_ground);
+    let pad = pad_request(&mut s);
+    assert!(pad.colored_ground.is_none() && pad.style.has_active_tip_colors());
+    let swatch = swatch_request(&mut s, own);
+    assert!(swatch.style.has_active_two_ink_tip());
+    assert_eq!(swatch.style.blend_space, s.engine.document().composition().blend);
+    let key_before = s.preview_key();
+    let next_blend = if s.engine.document().composition().blend == layer_core::BlendSpace::Linear {
+        layer_core::BlendSpace::Perceptual
+    } else {
+        layer_core::BlendSpace::Linear
+    };
+    s.set_blend_space(next_blend).unwrap();
+    assert_ne!(s.preview_key(), key_before);
+}
+
+#[test]
 fn a_dense_preview_strip_stays_within_the_dab_budget() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);

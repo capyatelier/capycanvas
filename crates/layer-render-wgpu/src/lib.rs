@@ -882,17 +882,24 @@ fn animates(scene: layer_core::SceneView<'_>) -> bool {
     scene.order().iter().any(|&handle| scene.visible(handle) && scene.effect(handle).is_some_and(|effect| effect.animated()))
 }
 
-fn texture_bytes(texture: &wgpu::Texture) -> u64 {
-    let format = texture.format();
+fn texture_bytes_for(
+    size: wgpu::Extent3d,
+    mip_level_count: u32,
+    dimension: wgpu::TextureDimension,
+    format: wgpu::TextureFormat,
+) -> u64 {
     let (block_width, block_height) = format.block_dimensions();
     let block_bytes = u64::from(format.block_copy_size(None).unwrap());
-    (0..texture.mip_level_count()).map(|level| {
-        let size = texture.size().mip_level_size(level, texture.dimension()).physical_size(format);
+    (0..mip_level_count).map(|level| {
+        let size = size.mip_level_size(level, dimension).physical_size(format);
         u64::from(size.width / block_width)
             * u64::from(size.height / block_height)
             * u64::from(size.depth_or_array_layers)
             * block_bytes
     }).sum()
+}
+fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    texture_bytes_for(texture.size(), texture.mip_level_count(), texture.dimension(), texture.format())
 }
 impl resident::Storage for PageSurface {fn storage_bytes(&self)->u64 {self.storage_bytes()}}
 impl resident::TextureStorage for PageSurface {
@@ -982,11 +989,13 @@ impl LayerPage {
 struct MaskAsset {
     id: AssetId,
     identity: u64,
+    format: PixelFormat,
     source: std::sync::Arc<[u8]>,
     extent: [u32; 3],
     l_tip_euc: f32,
     rim_max: f32,
     coverage: f32,
+    mean_pigment: [f32; 3],
     bounds: layer_render::TipBounds,
     outline: std::sync::OnceLock<std::sync::Arc<layer_render::TipOutline>>,
     _texture: wgpu::Texture,
@@ -995,10 +1004,17 @@ struct MaskAsset {
 }
 
 impl MaskAsset {
+    fn picture_kind(&self) -> layer_core::tip_masks::PictureKind {
+        self.format.picture_kind()
+    }
+
     fn outline(&self) -> &std::sync::Arc<layer_render::TipOutline> {
         self.outline.get_or_init(|| {
             let [width, height, stride] = self.extent;
-            std::sync::Arc::new(layer_render::mask_outline(width, height, stride, &self.source))
+            let kind = self.picture_kind();
+            let alpha = layer_core::tip_masks::alpha_plane(kind, width, height, &self.source);
+            let alpha_stride = if kind == layer_core::tip_masks::PictureKind::Gray { stride } else { width };
+            std::sync::Arc::new(layer_render::mask_outline(width, height, alpha_stride, &alpha))
         })
     }
 
@@ -1006,7 +1022,7 @@ impl MaskAsset {
         layer_render::BrushSource {
             image: layer_core::ProjectAsset {
                 extent: [self.extent[0], self.extent[1]],
-                format: PixelFormat::R8Unorm,
+                format: self.format,
                 bytes: self.source.clone(),
             },
             outline: std::sync::Arc::clone(self.outline()),
@@ -1021,10 +1037,22 @@ fn publishes_brush_outline(id: &AssetId) -> bool {
         && !layer_core::tip_masks::is_builtin_stroke_texture(&id.0)
 }
 
+const TIP_ARRAY_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn wgpu_tip_format(kind: layer_core::tip_masks::PictureKind) -> wgpu::TextureFormat {
+    match kind {
+        layer_core::tip_masks::PictureKind::Gray => wgpu::TextureFormat::R8Unorm,
+        layer_core::tip_masks::PictureKind::GrayAlpha => wgpu::TextureFormat::Rg8Unorm,
+        layer_core::tip_masks::PictureKind::Rgba => wgpu::TextureFormat::Rgba8Unorm,
+    }
+}
+
 struct TipArrayAsset {
     key: Vec<(AssetId, u64)>,
+    format: layer_core::tip_masks::PictureKind,
     side: u32,
     identity: u64,
+    bytes: u64,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -2014,66 +2042,45 @@ impl WgpuRasterizer {
         precomputed_outline: Option<std::sync::Arc<layer_render::TipOutline>>,
     ) {
         let [width, height] = source.extent;
-        let levels = 32 - width.max(height).leading_zeros();
+        let kind = source.format.picture_kind();
+        let bpp = kind.channels() as u32;
+        let mips = layer_core::tip_masks::build_tip_mip_chain(
+            kind, width, height, &source.bytes, kind, width, height,
+        );
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("layer R8 brush tip"),
+            label: Some("layer brush tip"),
             size: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: levels,
+            mip_level_count: mips.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu_tip_format(kind),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut cur_w = width;
-        let mut cur_h = height;
-        let mut owned: Option<Vec<u8>> = None;
-        for mip in 0..levels {
-            let cur: &[u8] = owned.as_deref().unwrap_or(&source.bytes);
+        for (mip, (cur_w, cur_h, cur)) in mips.iter().enumerate() {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
-                    mip_level: mip,
+                    mip_level: mip as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 cur,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(cur_w),
-                    rows_per_image: Some(cur_h),
+                    bytes_per_row: Some(cur_w * bpp),
+                    rows_per_image: Some(*cur_h),
                 },
                 wgpu::Extent3d {
-                    width: cur_w,
-                    height: cur_h,
+                    width: *cur_w,
+                    height: *cur_h,
                     depth_or_array_layers: 1,
                 },
             );
-            if mip + 1 < levels {
-                let next_w = (cur_w / 2).max(1);
-                let next_h = (cur_h / 2).max(1);
-                let mut next = vec![0u8; (next_w * next_h) as usize];
-                for y in 0..next_h {
-                    let sy0 = (y * 2).min(cur_h - 1);
-                    let sy1 = (sy0 + 1).min(cur_h - 1);
-                    for x in 0..next_w {
-                        let sx0 = (x * 2).min(cur_w - 1);
-                        let sx1 = (sx0 + 1).min(cur_w - 1);
-                        let sum = u32::from(cur[(sy0 * cur_w + sx0) as usize])
-                            + u32::from(cur[(sy0 * cur_w + sx1) as usize])
-                            + u32::from(cur[(sy1 * cur_w + sx0) as usize])
-                            + u32::from(cur[(sy1 * cur_w + sx1) as usize]);
-                        next[(y * next_w + x) as usize] = ((sum + 2) >> 2) as u8;
-                    }
-                }
-                owned = Some(next);
-                cur_w = next_w;
-                cur_h = next_h;
-            }
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -2082,8 +2089,9 @@ impl WgpuRasterizer {
             array_layer_count: Some(1),
             ..Default::default()
         });
+        let alpha = layer_core::tip_masks::alpha_plane(kind, width, height, &source.bytes);
         let (l_tip_euc, rim_max) =
-            stamp::qualify::compute_mask_gradient_and_rim(&source.bytes, width, height);
+            stamp::qualify::compute_mask_gradient_and_rim(&alpha, width, height);
         let identity = self.next_mask_identity;
         self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
         let outline = std::sync::OnceLock::new();
@@ -2093,12 +2101,14 @@ impl WgpuRasterizer {
         let asset = MaskAsset {
             id: id.clone(),
             identity,
+            format: source.format,
             source: source.bytes.clone(),
-            extent: [width, height, width],
+            extent: [width, height, width * bpp],
             l_tip_euc,
             rim_max,
-            coverage: stamp::qualify::mask_coverage(&source.bytes),
-            bounds: layer_render::TipBounds::of_bytes(&source.bytes, width, height),
+            coverage: stamp::qualify::mask_coverage(&alpha),
+            mean_pigment: layer_core::tip_masks::tip_alpha_weighted_mean(kind, &source.bytes),
+            bounds: layer_render::TipBounds::of_bytes(&alpha, width, height),
             outline,
             _texture: texture,
             view,
@@ -2128,6 +2138,8 @@ impl WgpuRasterizer {
     fn resolve_tip_array(
         &mut self,
         assets: &[AssetId],
+        dst_kind: layer_core::tip_masks::PictureKind,
+        max_limit: u32,
     ) -> Result<(wgpu::TextureView, u32, u64), GpuRasterError> {
         let mut key = Vec::with_capacity(assets.len());
         let mut max_side = 1u32;
@@ -2136,72 +2148,70 @@ impl WgpuRasterizer {
             key.push((id.clone(), mask.identity));
             max_side = max_side.max(mask.extent[0].max(mask.extent[1]));
         }
-        if let Some(pos) = self.tip_arrays.iter().position(|entry| entry.key == key) {
+        let side = max_side.clamp(1, max_limit.max(1));
+        if let Some(pos) = self.tip_arrays.iter().position(|entry| entry.format == dst_kind && entry.side == side && entry.key == key) {
             let entry = self.tip_arrays.remove(pos);
             let out = (entry.view.clone(), entry.side, entry.identity);
             self.tip_arrays.push(entry);
             return Ok(out);
         }
-        let side = max_side.clamp(1, layer_core::tip_masks::MAX_STORED_TIP_SIDE);
         let levels = 32 - side.leading_zeros();
         let layers = assets.len() as u32;
+        let bpp = dst_kind.channels() as u32;
+        let size = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layers,
+        };
+        let format = wgpu_tip_format(dst_kind);
+        let bytes = texture_bytes_for(size, levels, wgpu::TextureDimension::D2, format);
+        let mut total: u64 = self.tip_arrays.iter().map(|entry| entry.bytes).sum();
+        while self.tip_arrays.len() >= 8
+            || (!self.tip_arrays.is_empty() && total.saturating_add(bytes) > TIP_ARRAY_CACHE_BYTES)
+        {
+            total = total.saturating_sub(self.tip_arrays.remove(0).bytes);
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("layer R8 brush tip array"),
-            size: wgpu::Extent3d {
-                width: side,
-                height: side,
-                depth_or_array_layers: layers,
-            },
+            label: Some("layer brush tip array"),
+            size,
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         for (layer_idx, id) in assets.iter().enumerate() {
             let mask = self.mask(id)?;
-            let mut cur = resample_r8_square(&mask.source, mask.extent[0], mask.extent[1], side);
-            let mut cur_side = side;
-            for mip in 0..levels {
+            let mips = layer_core::tip_masks::build_tip_mip_chain(
+                mask.picture_kind(),
+                mask.extent[0],
+                mask.extent[1],
+                &mask.source,
+                dst_kind,
+                side,
+                side,
+            );
+            for (mip, (cur_w, cur_h, cur)) in mips.iter().enumerate() {
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &texture,
-                        mip_level: mip,
+                        mip_level: mip as u32,
                         origin: wgpu::Origin3d { x: 0, y: 0, z: layer_idx as u32 },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &cur,
+                    cur,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(cur_side),
-                        rows_per_image: Some(cur_side),
+                        bytes_per_row: Some(cur_w * bpp),
+                        rows_per_image: Some(*cur_h),
                     },
                     wgpu::Extent3d {
-                        width: cur_side,
-                        height: cur_side,
+                        width: *cur_w,
+                        height: *cur_h,
                         depth_or_array_layers: 1,
                     },
                 );
-                if mip + 1 < levels {
-                    let next_side = (cur_side / 2).max(1);
-                    let mut next = vec![0u8; (next_side * next_side) as usize];
-                    for y in 0..next_side {
-                        let sy0 = (y * 2).min(cur_side - 1);
-                        let sy1 = (sy0 + 1).min(cur_side - 1);
-                        for x in 0..next_side {
-                            let sx0 = (x * 2).min(cur_side - 1);
-                            let sx1 = (sx0 + 1).min(cur_side - 1);
-                            let sum = u32::from(cur[(sy0 * cur_side + sx0) as usize])
-                                + u32::from(cur[(sy0 * cur_side + sx1) as usize])
-                                + u32::from(cur[(sy1 * cur_side + sx0) as usize])
-                                + u32::from(cur[(sy1 * cur_side + sx1) as usize]);
-                            next[(y * next_side + x) as usize] = ((sum + 2) >> 2) as u8;
-                        }
-                    }
-                    cur = next;
-                    cur_side = next_side;
-                }
             }
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -2213,13 +2223,12 @@ impl WgpuRasterizer {
         let identity = self.next_mask_identity;
         self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
         let out = (view.clone(), side, identity);
-        if self.tip_arrays.len() >= 8 {
-            self.tip_arrays.remove(0);
-        }
         self.tip_arrays.push(TipArrayAsset {
             key,
+            format: dst_kind,
             side,
             identity,
+            bytes,
             _texture: texture,
             view,
         });
@@ -7251,39 +7260,6 @@ fn preview_block(document_to_surface: [f32; 6]) -> u32 {
 fn dab_bytes(dabs: &[DabGpu]) -> &[u8] {
     // SAFETY: DabGpu is repr(C), has no padding, and contains only f32 fields.
     unsafe { std::slice::from_raw_parts(dabs.as_ptr().cast::<u8>(), mem::size_of_val(dabs)) }
-}
-
-fn resample_r8_square(src: &[u8], src_w: u32, src_h: u32, side: u32) -> Vec<u8> {
-    if src_w == side && src_h == side && src.len() == (side as usize) * (side as usize) {
-        return src.to_vec();
-    }
-    let mut out = vec![0u8; (side as usize) * (side as usize)];
-    if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) {
-        return out;
-    }
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dst = side as usize;
-    for y in 0..dst {
-        let fy = ((y as f32 + 0.5) / dst as f32 * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        for x in 0..dst {
-            let fx = ((x as f32 + 0.5) / dst as f32 * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-            let v00 = f32::from(src[y0 * sw + x0]);
-            let v10 = f32::from(src[y0 * sw + x1]);
-            let v01 = f32::from(src[y1 * sw + x0]);
-            let v11 = f32::from(src[y1 * sw + x1]);
-            let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
-                + (v01 * (1.0 - wx) + v11 * wx) * wy;
-            out[y * dst + x] = v.round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

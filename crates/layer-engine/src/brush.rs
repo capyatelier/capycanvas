@@ -284,6 +284,7 @@ pub struct DabGenerator {
     dab_budget: Option<usize>,
     budget_emitted: usize,
     budget_exceeded: bool,
+    allow_tip_colors: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +389,7 @@ impl Default for DabGenerator {
             dab_budget: None,
             budget_emitted: 0,
             budget_exceeded: false,
+            allow_tip_colors: true,
         }
     }
 }
@@ -1205,6 +1207,7 @@ impl DabGenerator {
     pub fn reset_for_replay(&mut self, stroke: &Stroke) {
         let ctx = stroke.ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, stroke.brush.stabilization.input_scale, 1.0));
         self.reset_for_stroke_with_context(stroke.id, &stroke.brush, ctx);
+        self.allow_tip_colors = stroke.tool == layer_core::StrokeTool::Brush;
         self.set_barrel_twist(stroke.barrel_twist);
         self.begin_taper(&stroke.brush);
     }
@@ -2500,7 +2503,7 @@ impl DabGenerator {
             }
             let own = self.printed(evaluated, brush, image, variant, None);
             let evaluated = own.as_ref().unwrap_or(evaluated);
-            let (mut dab, size_s, spread, unthinned_center) = self.copy_contact(evaluated, brush, variant);
+            let (mut dab, size_s, spread, unthinned_center) = self.copy_contact(evaluated, brush, image, variant);
             if stamp {
                 pack_native_stamp_grain(evaluated, image, brush.diameter, &mut dab);
                 if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
@@ -2624,7 +2627,7 @@ impl DabGenerator {
         self.interval_peak = 0.;
     }
 
-    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> (Dab, f32, f32, Point) {
+    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, image: u32, variant: u32) -> (Dab, f32, f32, Point) {
         let mut dab = evaluated.dab;
         let (mut size_s, mut spread) = (1.0_f32, 0.0_f32);
         let stamp = brush.is_stamp();
@@ -2741,13 +2744,31 @@ impl DabGenerator {
         } else {
             [1.0, 1.0]
         };
-        dab.color_rgba_linear = if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
-            resolve_one_sided_color(
-                self.space, brush, evaluated.pose, self.ordered_context().has_tilt(),
-                brush.color_rgba_linear[3] * evaluated.values.opacity.clamp(0.0, 1.0), variant, self.stroke_seed,
-            )
+        let active_tip_color = if self.allow_tip_colors && brush.active_tip_colors() {
+            brush.tip_color(image as usize).filter(|color| color.is_active())
         } else {
-            resolve_color(self.space, brush.color_rgba_linear, &evaluated.values, evaluated.values.opacity, brush, variant, self.stroke_seed)
+            None
+        };
+        dab.color_rgba_linear = match active_tip_color {
+            Some(layer_core::PictureColor::Picture) => [1.0, 1.0, 1.0, evaluated.values.opacity.clamp(0.0, 1.0)],
+            Some(layer_core::PictureColor::SecondColor) => {
+                let mut color = resolve_color(
+                    self.space, brush.color_rgba_linear, &evaluated.values, evaluated.values.opacity,
+                    brush, variant, self.stroke_seed,
+                );
+                color[3] = brush.color_rgba_linear[3] * evaluated.values.opacity.clamp(0.0, 1.0);
+                color
+            }
+            _ if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided => {
+                resolve_one_sided_color(
+                    self.space, brush, evaluated.pose, self.ordered_context().has_tilt(),
+                    brush.color_rgba_linear[3] * evaluated.values.opacity.clamp(0.0, 1.0), variant, self.stroke_seed,
+                )
+            }
+            _ => resolve_color(
+                self.space, brush.color_rgba_linear, &evaluated.values, evaluated.values.opacity,
+                brush, variant, self.stroke_seed,
+            ),
         };
         (dab, size_s, spread, unthinned_center)
     }

@@ -765,10 +765,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(crate::regions::BRUSH, false))
     }
 
-    fn try_upload_tip_mask(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
+    fn try_upload_tip_mask(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
         let Ok(source) = layer_core::ProjectAsset::from_packed(
             [width, height],
-            layer_render::PixelFormat::R8Unorm,
+            layer_core::ProjectAssetFormat::from_picture_kind(kind),
             pixels,
         ) else {
             return false;
@@ -842,7 +842,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.evict_excess_brush_masks();
         let (pinned_tips, pinned_textures) = self.pinned_brush_masks();
         self.papers.uploaded_tips.clear();
-        for (id, w, h, pixels) in self.papers.cached_tips() { if pinned_tips.contains(&id) { self.try_upload_tip_mask(&id, w, h, pixels); } }
+        for (id, (kind, w, h, pixels)) in self.papers.cached_tips() { if pinned_tips.contains(&id) { self.try_upload_tip_mask(&id, kind, w, h, pixels); } }
         self.papers.uploaded_textures.clear();
         for (id, w, h, pixels) in self.papers.cached_textures() { if pinned_textures.contains(&id) { self.try_upload_texture_mask(&id, w, h, pixels); } }
     }
@@ -891,8 +891,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (mut ready_assets, mut any_missing) = (Vec::with_capacity(assets.len()), false);
         for asset in assets {
             if let Some(tip_id) = layer_core::tip_masks::tip_id_from_asset(&asset.0) {
-                if let Some((w, h, pixels)) = self.papers.tip_pixels(tip_id) {
-                    if self.papers.uploaded_tips.contains(tip_id) || self.try_upload_tip_mask(tip_id, w, h, pixels) || !backend_ready {
+                if let Some((kind, w, h, pixels)) = self.papers.tip_pixels(tip_id) {
+                    if self.papers.uploaded_tips.contains(tip_id) || self.try_upload_tip_mask(tip_id, kind, w, h, pixels) || !backend_ready {
                         ready_assets.push(asset);
                     } else {
                         any_missing = true;
@@ -1003,8 +1003,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_texture(&id);
             }
             PaperSync::MergeTipEntries(entries) => self.papers.merge_tip_entries(entries),
-            PaperSync::TipLoaded { id, width, height, pixels } => {
-                let _ = self.papers.keep_tip(&id, width, height, pixels);
+            PaperSync::TipLoaded { id, kind, width, height, pixels } => {
+                let _ = self.papers.keep_tip_picture(&id, kind, width, height, pixels);
                 active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint && self.selected_brush_uses_tip(&id);
             }
             PaperSync::TipImported { entry, id, width, height, pixels } => {
@@ -1025,8 +1025,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn tip_loaded(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
-        let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, width, height, shared);
+        self.tip_picture_loaded(id, layer_core::tip_masks::PictureKind::Gray, width, height, pixels)
+    }
+
+    pub fn tip_picture_loaded(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
+        let (kind, width, height, shared) = self.papers.keep_tip_picture(id, kind, width, height, pixels).ok_or("Invalid tip image")?;
+        let _ = self.try_upload_tip_mask(id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         if !self.selected_brush_uses_tip(id) {
             return Ok(self.changed(crate::regions::BRUSH, true));
@@ -1070,8 +1074,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         pixels: std::sync::Arc<[u8]>,
     ) -> Result<UiChange, String> {
         self.papers.set_tip_entries(entries);
-        let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, width, height, shared);
+        let (kind, width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
+        let _ = self.try_upload_tip_mask(id, kind, width, height, shared);
         self.evict_excess_brush_masks();
         self.brush_stamps.invalidate();
         let asset = layer_core::tip_masks::tip_asset_id(id);
@@ -1462,6 +1466,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.papers.swatch_brush = Some(id);
         let mut brush = authored.clone();
+        if brush.active_tip_colors() {
+            let _ = self.state.colors.load_paint(&mut brush, space);
+        }
         self.prepare_brush_tips(&mut brush, false)?;
         if self.loading_brush_masks().any(|(kind, id)| match kind {
             BrushAssetKind::Tip => tip_ids(&authored).any(|tip| tip == id),
@@ -1892,8 +1899,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             document_paper_key,
             paper_tooth_fallback: self.engine.document().nearest_paper_binding(self.engine.document().working.target).is_none(),
             pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush)
-                && self.shown_brush().mixes_stamp_paint()
-                && !self.shown_brush().blends_wet_at_stroke(),
+                && (self.shown_brush().active_tip_colors()
+                    || (self.shown_brush().mixes_stamp_paint()
+                        && !self.shown_brush().blends_wet_at_stroke())),
             pad_ground: self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {
                 crate::toolbar_preview::pad_mixes_paint(self.state.brush.tool, &self.shown_brush(), &preview)
             }),

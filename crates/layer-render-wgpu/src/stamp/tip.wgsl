@@ -12,6 +12,18 @@ fn eval_tip_flags(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
     return eval_tip_ordered(local, lod, edge, flags);
 }
 
+fn tip_layer(edge: f32) -> u32 {
+    let layers = max(textureNumLayers(tip_tex), 1u);
+    return min(u32(max(edge, 0.0) + 0.5), layers - 1u);
+}
+
+fn apply_tip_no_aa(cov: f32, lod: f32, no_aa: bool) -> f32 {
+    if lod >= 0.0 && no_aa {
+        return select(0.0, 1.0, cov >= 0.5);
+    }
+    return cov;
+}
+
 fn eval_tip_ordered(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
     let no_aa = (flags & 8u) != 0u;
     if lod < 0.0 {
@@ -37,8 +49,7 @@ fn eval_tip_ordered(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
         return 0.0;
     }
-    let layers = max(textureNumLayers(tip_tex), 1u);
-    let layer = min(u32(max(edge, 0.0) + 0.5), layers - 1u);
+    let layer = tip_layer(edge);
     if no_aa {
         let dims = vec2<f32>(textureDimensions(tip_tex, 0));
         let tc = clamp(vec2<i32>(floor(uv * dims)), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
@@ -47,31 +58,29 @@ fn eval_tip_ordered(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
     return textureSampleLevel(tip_tex, tip_sampler, uv, layer, lod).r;
 }
 
-fn eval_tip(local: vec2<f32>, lod: f32, edge: f32, no_aa: bool) -> f32 {
+fn eval_tip_texel(local: vec2<f32>, lod: f32, edge: f32) -> vec4<f32> {
     if lod < 0.0 {
         let r2 = dot(local, local);
         if r2 >= 1.0 {
-            return 0.0;
+            return vec4<f32>(0.0);
         }
         let solid = max(1.0 - edge, 0.0);
         if r2 <= solid * solid {
-            return 1.0;
+            return vec4<f32>(1.0, 0.0, 0.0, 0.0);
         }
-        return round_fade(clamp((1.0 - sqrt(r2)) / edge, 0.0, 1.0), -lod * edge);
+        return vec4<f32>(round_fade(clamp((1.0 - sqrt(r2)) / edge, 0.0, 1.0), -lod * edge), 0.0, 0.0, 0.0);
     }
     if abs(local.x) >= 1.0 || abs(local.y) >= 1.0 {
-        return 0.0;
+        return vec4<f32>(0.0);
     }
     if edge < 0.0 && dot(local, local) >= 1.0 {
-        return 0.0;
+        return vec4<f32>(0.0);
     }
-    let layers = max(textureNumLayers(tip_tex), 1u);
-    let layer = min(u32(max(edge, 0.0) + 0.5), layers - 1u);
-    let cov = textureSampleLevel(tip_tex, tip_sampler, local * 0.5 + vec2<f32>(0.5), layer, lod).r;
-    if no_aa {
-        return select(0.0, 1.0, cov >= 0.5);
-    }
-    return cov;
+    return textureSampleLevel(tip_tex, tip_sampler, local * 0.5 + vec2<f32>(0.5), tip_layer(edge), lod);
+}
+
+fn eval_tip(local: vec2<f32>, lod: f32, edge: f32, no_aa: bool) -> f32 {
+    return apply_tip_no_aa(eval_tip_texel(local, lod, edge).r, lod, no_aa);
 }
 
 fn step_rule(rule: u32, s: f32, w_in: f32, cap: f32) -> f32 {

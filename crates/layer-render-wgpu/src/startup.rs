@@ -325,7 +325,7 @@ impl Needs {
         if style.is_stamp() {
             let variants = r.dispatched_accum_variants(style, mask);
             let include_half = crate::stamp::draws_half_pages(r.document_color.depth, mask);
-            let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.depth);
+            let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.space, r.document_color.depth);
             let paper = style.grain_eligibility().paper_tooth;
             if crate::stamp::wet_edge(style, mask) {
                 self.compute.extend(r.pipelines.stamp.edge_depth_pipelines().cloned());
@@ -486,16 +486,16 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
 impl ShaderBrushKey {
     pub fn new(document: &Document, brush: &BrushSnapshot) -> Self {
         let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
-        let depth = document.composition().color.depth;
+        let color = document.composition().color;
         let stamp_of = |s: &layer_render::DabStyle| if s.is_stamp() {
-            (crate::stamp::binning::style_storage(s, mask, depth) as u8, crate::stamp::accum_variants(s, mask))
+            (crate::stamp::binning::style_storage(s, mask, color.space, color.depth) as u8, crate::stamp::accum_variants(s, mask))
         } else {
             (0, 0)
         };
         let mut style = brush_style(document, brush, StrokeTool::Brush);
         let paint = BrushPassPlan::for_style(&style);
         let paint_stamp = stamp_of(&style);
-        let wet_f32 = crate::stamp::binning::style_storage(&style, mask, depth) == crate::stamp::pool::StorageMode::ColorF32;
+        let wet_f32 = crate::stamp::binning::style_storage(&style, mask, color.space, color.depth) == crate::stamp::pool::StorageMode::ColorF32;
         let wet = (style.stamp_wet_mix() && !mask)
             .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, crate::stamp::load_spread(&style)));
         let paper_tooth = WgpuRasterizer::tooth_paper_binding(&style).as_ref().and_then(paper::PaperTile::id_for);

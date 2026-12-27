@@ -321,7 +321,14 @@ impl StampGeometry {
         (fitted > 0.).then(|| [fitted, (band[0] + band[1] - fitted * (low + high)) * 0.5])
     }
 }
-pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<StampGeometry>);
+pub(crate) type PreviewKey = (
+    StampPurpose,
+    BrushSnapshot,
+    Option<std::sync::Arc<layer_core::paper::PaperSurface>>,
+    Option<StampGeometry>,
+    layer_core::color::RgbSpace,
+    layer_core::BlendSpace,
+);
 
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];
 const PAD_TEXT_GAP: f32 = 2.;
@@ -485,14 +492,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             std::sync::Arc::new(surface)
         });
-        (purpose, brush, paper, geometry)
+        (purpose, brush, paper, geometry, document.composition().color.space, document.composition().blend)
     }
     #[cfg(test)]
     pub(crate) fn stamp_request(&self) -> Result<(BrushStampRequest, f32), String> {
         self.stamp_request_for(self.preview_key(), self.state().brush.tool)
     }
     fn stamp_request_for(&self, key: PreviewKey, tool: Tool) -> Result<(BrushStampRequest, f32), String> {
-        let (purpose, mut brush, paper, geometry) = key;
+        let (purpose, mut brush, paper, geometry, _, blend_space) = key;
         let ground = geometry.as_ref().and_then(|g| g.ground);
         let tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) {
             layer_core::BrushDryMedia::WRITING_TILT_RADIANS
@@ -617,6 +624,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let shape_strength = shape_only(tool, &brush).then(|| if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
             else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) });
         let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        if style.has_active_tip_colors() {
+            style.blend_space = blend_space;
+        }
         style.paper = paper.map(|surface| layer_core::paper::PaperBinding { surface, target_offset: [0; 2] });
         let (extent, size) = match purpose {
             StampPurpose::Dab => ((bounds.max.x - bounds.min.x)/brush.diameter.max(0.01), [STAMP_ROWS; 2]),

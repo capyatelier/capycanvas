@@ -940,6 +940,7 @@ fn hand_built_rain_ink() -> BrushSnapshot {
                 rules: Arc::from([]),
             },
         ]),
+        tip_ids: Arc::from([Arc::from("split"), Arc::from("hairs")]),
         mappings: Arc::from([
             BrushMapping {
                 sensor: BrushSensor::Pressure,
@@ -1049,6 +1050,7 @@ fn hand_built_rain_ink() -> BrushSnapshot {
                 }]),
             },
         ]),
+        tip_ids: Arc::from([Arc::from("landing"), Arc::from("drops")]),
         mappings: Arc::from([
             BrushMapping {
                 sensor: BrushSensor::Pressure,
@@ -1110,6 +1112,7 @@ fn hand_built_pastel_salt() -> BrushSnapshot {
         flow: 1.0,
         opacity: 0.6,
         tip: BrushTip::Mask(AssetId::from("builtin:brush-tip/wax-stick-natural-v1")),
+        tip_ids: Arc::from([Arc::from("flat")]),
         mappings: Arc::from([
             BrushMapping {
                 sensor: BrushSensor::Pressure,
@@ -1192,6 +1195,7 @@ fn hand_built_pastel_salt() -> BrushSnapshot {
                 rules: Arc::from([]),
             },
         ]),
+        tip_ids: Arc::from([Arc::from("coarse"), Arc::from("fine")]),
         mappings: Arc::from([
             BrushMapping {
                 sensor: BrushSensor::Pressure,

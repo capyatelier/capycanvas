@@ -476,7 +476,11 @@ pub fn builtin_stroke_texture_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)>
 
 fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, Vec<u8>)> {
     let (_, png) = images.iter().find(|(id, _)| *id == asset)?;
-    Some(decode_gray_png(png, u32::MAX).expect("built-in image"))
+    let pic = decode_picture_png(png, PngLimits {
+        allow_gray: true, allow_color: false, max_gray_side: u32::MAX, max_color_side: 0, max_texels: u64::MAX,
+        bad_msg: "Not a stored tip image",
+    }).expect("built-in image");
+    Some((pic.width, pic.height, pic.pixels))
 }
 
 static BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
@@ -784,78 +788,363 @@ fn encode_picture_png(
     Ok(bytes)
 }
 
+pub(crate) struct PngLimits {
+    pub allow_gray: bool,
+    pub allow_color: bool,
+    pub max_gray_side: u32,
+    pub max_color_side: u32,
+    pub max_texels: u64,
+    pub bad_msg: &'static str,
+}
+
 pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    decode_gray_png(bytes, MAX_STORED_TIP_SIDE)
+    let pic = decode_picture_png(bytes, PngLimits {
+        allow_gray: true, allow_color: false, max_gray_side: MAX_STORED_TIP_SIDE, max_color_side: 0,
+        max_texels: u64::MAX, bad_msg: "Not a stored tip image",
+    })?;
+    Ok((pic.width, pic.height, pic.pixels))
 }
 
 pub fn decode_tip_picture_png(bytes: &[u8]) -> Result<TipPicture, String> {
-    decode_picture_png(bytes, true)
+    decode_picture_png(bytes, PngLimits {
+        allow_gray: true, allow_color: true, max_gray_side: MAX_STORED_TIP_SIDE, max_color_side: MAX_TIP_SIDE,
+        max_texels: u64::MAX, bad_msg: "Not a stored tip image",
+    })
 }
 
 pub fn decode_strip_picture_png(bytes: &[u8]) -> Result<TipPicture, String> {
-    decode_picture_png(bytes, false)
+    decode_picture_png(bytes, PngLimits {
+        allow_gray: false, allow_color: true, max_gray_side: 0, max_color_side: crate::MAX_PAPER_IMAGE_EXTENT,
+        max_texels: MAX_COLOR_STRIP_TEXELS, bad_msg: "Not a stored tip image",
+    })
 }
 
-fn decode_picture_png(bytes: &[u8], is_tip: bool) -> Result<TipPicture, String> {
+pub(crate) fn decode_png_rows(
+    bytes: &[u8],
+    limits: PngLimits,
+    mut on_row: impl FnMut(PictureKind, u32, u32, &[u8]) -> Result<(), String>,
+) -> Result<(PictureKind, u32, u32, Option<png::PixelDimensions>), String> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let info = reader.info();
-    let kind = match (info.color_type, is_tip) {
-        (png::ColorType::Grayscale, true) => PictureKind::Gray,
-        (png::ColorType::GrayscaleAlpha, _) => PictureKind::GrayAlpha,
-        (png::ColorType::Rgba, _) => PictureKind::Rgba,
-        _ => return Err("Not a stored tip image".into()),
+    let kind = match info.color_type {
+        png::ColorType::Grayscale if limits.allow_gray => PictureKind::Gray,
+        png::ColorType::GrayscaleAlpha if limits.allow_color => PictureKind::GrayAlpha,
+        png::ColorType::Rgba if limits.allow_color => PictureKind::Rgba,
+        _ => return Err(limits.bad_msg.into()),
     };
-    let (max_side, max_texels) = if is_tip {
-        let side = if kind == PictureKind::Gray { MAX_STORED_TIP_SIDE } else { MAX_TIP_SIDE };
-        (side, u64::from(side) * u64::from(side))
-    } else {
-        (crate::MAX_PAPER_IMAGE_EXTENT, MAX_COLOR_STRIP_TEXELS)
-    };
+    let max_side = if kind == PictureKind::Gray { limits.max_gray_side } else { limits.max_color_side };
     let texels = u64::from(info.width).saturating_mul(u64::from(info.height));
     if info.bit_depth != png::BitDepth::Eight
         || info.width == 0
         || info.height == 0
         || info.width > max_side
         || info.height > max_side
-        || texels > max_texels
+        || texels > limits.max_texels
     {
-        return Err("Not a stored tip image".into());
+        return Err(limits.bad_msg.into());
     }
-    let (width, height) = (info.width, info.height);
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(kind.channels());
-    let mut pixels = Vec::with_capacity(expected);
+    let (width, height, pixel_dims) = (info.width, info.height, info.pixel_dims);
+    let row_bytes = (width as usize).saturating_mul(kind.channels());
+    let mut rows = 0u32;
     while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
-        pixels.extend_from_slice(row.data());
+        if row.data().len() != row_bytes {
+            return Err("Stored tip image is truncated".into());
+        }
+        on_row(kind, width, height, row.data())?;
+        rows += 1;
     }
-    if pixels.len() != expected {
+    if rows != height {
         return Err("Stored tip image is truncated".into());
     }
+    Ok((kind, width, height, pixel_dims))
+}
+
+fn decode_picture_png(bytes: &[u8], limits: PngLimits) -> Result<TipPicture, String> {
+    let mut pixels = Vec::new();
+    let (kind, width, height, _) = decode_png_rows(
+        bytes, limits,
+        |kind, width, height, row| {
+            if pixels.is_empty() {
+                pixels.reserve((width as usize).saturating_mul(height as usize).saturating_mul(kind.channels()));
+            }
+            pixels.extend_from_slice(row);
+            Ok(())
+        },
+    )?;
     Ok(TipPicture { kind, width, height, pixels })
 }
 
-fn decode_gray_png(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let info = reader.info();
-    if info.color_type != png::ColorType::Grayscale
-        || info.bit_depth != png::BitDepth::Eight
-        || info.width == 0
-        || info.height == 0
-        || info.width > max_side
-        || info.height > max_side
-    {
-        return Err("Not a stored tip image".into());
+pub fn alpha_plane(kind: PictureKind, width: u32, height: u32, pixels: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let count = (width as usize).saturating_mul(height as usize);
+    match kind {
+        PictureKind::Gray => std::borrow::Cow::Borrowed(&pixels[..count.min(pixels.len())]),
+        PictureKind::GrayAlpha => std::borrow::Cow::Owned(pixels.as_chunks::<2>().0.iter().take(count).map(|px| px[1]).collect()),
+        PictureKind::Rgba => std::borrow::Cow::Owned(pixels.as_chunks::<4>().0.iter().take(count).map(|px| px[3]).collect()),
     }
-    let (width, height) = (info.width, info.height);
-    let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-    while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
-        pixels.extend_from_slice(row.data());
+}
+
+pub fn tip_alpha_weighted_mean(kind: PictureKind, pixels: &[u8]) -> [f32; 3] {
+    match kind {
+        PictureKind::Gray => [0.0; 3],
+        PictureKind::GrayAlpha => {
+            let (mut sum_a, mut sum_g) = (0.0_f64, 0.0_f64);
+            for px in pixels.as_chunks::<2>().0 {
+                let a = f64::from(px[1]);
+                if a > 0.0 {
+                    sum_a += a;
+                    sum_g += a * f64::from(px[0]) / 255.0;
+                }
+            }
+            if sum_a > 0.0 { [(sum_g / sum_a) as f32, 0.0, 0.0] } else { [0.0; 3] }
+        }
+        PictureKind::Rgba => {
+            let (mut sum_a, mut sum_rgb) = (0.0_f64, [0.0_f64; 3]);
+            for px in pixels.as_chunks::<4>().0 {
+                let a = f64::from(px[3]);
+                if a > 0.0 {
+                    sum_a += a;
+                    for c in 0..3 {
+                        sum_rgb[c] += a * f64::from(px[c]) / 255.0;
+                    }
+                }
+            }
+            if sum_a > 0.0 { sum_rgb.map(|v| (v / sum_a) as f32) } else { [0.0; 3] }
+        }
     }
-    if pixels.len() != (width as usize) * (height as usize) {
-        return Err("Stored tip image is truncated".into());
+}
+
+fn premul_u8(channel: u8, alpha: u8) -> u8 {
+    let t = u32::from(channel) * u32::from(alpha) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+fn halve_even_u8<const CH: usize>(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut down = vec![0u8; (nw * nh) as usize * CH];
+    let (w_us, h_us, nw_us, nh_us) = (w as usize, h as usize, nw as usize, nh as usize);
+    for y in 0..nh_us {
+        let sy0 = (y * 2).min(h_us - 1);
+        let sy1 = (sy0 + 1).min(h_us - 1);
+        let r0 = &src[sy0 * w_us * CH..(sy0 + 1) * w_us * CH];
+        let r1 = &src[sy1 * w_us * CH..(sy1 + 1) * w_us * CH];
+        let dst_row = &mut down[y * nw_us * CH..(y + 1) * nw_us * CH];
+        for x in 0..nw_us {
+            let sx0 = (x * 2).min(w_us - 1) * CH;
+            let sx1 = (x * 2 + 1).min(w_us - 1) * CH;
+            let d = x * CH;
+            for c in 0..CH {
+                let sum = u32::from(r0[sx0 + c]) + u32::from(r0[sx1 + c])
+                    + u32::from(r1[sx0 + c]) + u32::from(r1[sx1 + c]);
+                dst_row[d + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
     }
-    Ok((width, height, pixels))
+    (nw, nh, down)
+}
+
+fn resample_axis_weights_f32(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f32>)> {
+    if src_len > dst_len {
+        let scale = src_len as f32 / dst_len as f32;
+        (0..dst_len).map(|d| {
+            let (a, b) = (d as f32 * scale, (d + 1) as f32 * scale);
+            let i0 = (a.floor() as usize).min(src_len - 1);
+            let i1 = (b.ceil() as usize).clamp(i0 + 1, src_len);
+            let inv = 1.0 / (b - a);
+            let w = (i0..i1).map(|i| ((i as f32 + 1.0).min(b) - (i as f32).max(a)).max(0.0) * inv).collect();
+            (i0, w)
+        }).collect()
+    } else {
+        (0..dst_len).map(|d| {
+            let f = ((d as f32 + 0.5) / dst_len as f32 * src_len as f32 - 0.5).clamp(0.0, (src_len - 1) as f32);
+            let i0 = f.floor() as usize;
+            let i1 = (i0 + 1).min(src_len - 1);
+            let w1 = f - i0 as f32;
+            if i0 == i1 { (i0, vec![1.0]) } else { (i0, vec![1.0 - w1, w1]) }
+        }).collect()
+    }
+}
+
+fn resample_u8<const CH: usize>(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    area_down: bool,
+) -> Vec<u8> {
+    let dst_len = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(CH);
+    let src_len = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(CH);
+    if src_w == 0 || src_h == 0 || src.len() < src_len {
+        return vec![0u8; dst_len];
+    }
+    if src_w == dst_w && src_h == dst_h && src.len() == dst_len {
+        return src.to_vec();
+    }
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        return halve_even_u8::<CH>(src, src_w, src_h).2;
+    }
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    if !area_down || (sw <= dw && sh <= dh) {
+        let mut out = vec![0u8; dst_len];
+        for y in 0..dh {
+            let fy = ((y as f32 + 0.5) / dh as f32 * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = fy - y0 as f32;
+            for x in 0..dw {
+                let fx = ((x as f32 + 0.5) / dw as f32 * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = fx - x0 as f32;
+                let d = (y * dw + x) * CH;
+                let i00 = (y0 * sw + x0) * CH;
+                let i10 = (y0 * sw + x1) * CH;
+                let i01 = (y1 * sw + x0) * CH;
+                let i11 = (y1 * sw + x1) * CH;
+                for c in 0..CH {
+                    let v00 = f32::from(src[i00 + c]);
+                    let v10 = f32::from(src[i10 + c]);
+                    let v01 = f32::from(src[i01 + c]);
+                    let v11 = f32::from(src[i11 + c]);
+                    let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                        + (v01 * (1.0 - wx) + v11 * wx) * wy;
+                    out[d + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        return out;
+    }
+    let wx = resample_axis_weights_f32(sw, dw);
+    let wy = resample_axis_weights_f32(sh, dh);
+    let mut mid = vec![0.0_f32; sh * dw * CH];
+    for y in 0..sh {
+        let srow = y * sw * CH;
+        let mrow = y * dw * CH;
+        for (dx, (x0, weights)) in wx.iter().enumerate() {
+            let dst = mrow + dx * CH;
+            for (k, &w) in weights.iter().enumerate() {
+                let s = srow + (x0 + k) * CH;
+                for c in 0..CH { mid[dst + c] += f32::from(src[s + c]) * w; }
+            }
+        }
+    }
+    let mut out = vec![0u8; dst_len];
+    let mut row_acc = vec![0.0_f32; dw * CH];
+    for (dy, (y0, weights)) in wy.iter().enumerate() {
+        row_acc.fill(0.0);
+        for (k, &w) in weights.iter().enumerate() {
+            let mrow = (y0 + k) * dw * CH;
+            for i in 0..dw * CH { row_acc[i] += mid[mrow + i] * w; }
+        }
+        let orow = dy * dw * CH;
+        for i in 0..dw * CH {
+            out[orow + i] = row_acc[i].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+fn build_u8_mip_chain<const CH: usize>(
+    base: std::borrow::Cow<'_, [u8]>,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    area_odd: bool,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let levels = 32 - dst_w.max(dst_h).max(1).leading_zeros();
+    let expected = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(CH);
+    let mut cur = if src_w == dst_w && src_h == dst_h && base.len() == expected {
+        base.into_owned()
+    } else {
+        resample_u8::<CH>(&base, src_w, src_h, dst_w, dst_h, area_odd)
+    };
+    let (mut cur_w, mut cur_h) = (dst_w, dst_h);
+    let mut out = Vec::with_capacity(levels as usize);
+    for mip in 0..levels {
+        let next = if mip + 1 < levels {
+            let (nw, nh) = ((cur_w / 2).max(1), (cur_h / 2).max(1));
+            let down = if area_odd && ((cur_w > 1 && cur_w % 2 == 1) || (cur_h > 1 && cur_h % 2 == 1)) {
+                resample_u8::<CH>(&cur, cur_w, cur_h, nw, nh, true)
+            } else {
+                halve_even_u8::<CH>(&cur, cur_w, cur_h).2
+            };
+            Some((nw, nh, down))
+        } else {
+            None
+        };
+        out.push((cur_w, cur_h, cur));
+        let Some((nw, nh, down)) = next else { break };
+        cur = down;
+        cur_w = nw;
+        cur_h = nh;
+    }
+    out
+}
+
+fn widen_mip_chain<const SRC: usize, const DST: usize>(
+    mips: Vec<(u32, u32, Vec<u8>)>,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    mips.into_iter()
+        .map(|(w, h, bytes)| {
+            let mut dst = vec![0u8; (w as usize) * (h as usize) * DST];
+            for (d, s) in dst.as_chunks_mut::<DST>().0.iter_mut().zip(bytes.as_chunks::<SRC>().0) {
+                d[..SRC].copy_from_slice(s);
+            }
+            (w, h, dst)
+        })
+        .collect()
+}
+
+pub fn build_tip_mip_chain(
+    src_kind: PictureKind,
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_kind: PictureKind,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let count = (src_w as usize).saturating_mul(src_h as usize);
+    if dst_kind == PictureKind::Gray {
+        let base = alpha_plane(src_kind, src_w, src_h, src);
+        return build_u8_mip_chain::<1>(base, src_w, src_h, dst_w, dst_h, false);
+    }
+    match (src_kind, dst_kind) {
+        (PictureKind::Gray, PictureKind::GrayAlpha) => {
+            let base = alpha_plane(src_kind, src_w, src_h, src);
+            widen_mip_chain::<1, 2>(build_u8_mip_chain::<1>(base, src_w, src_h, dst_w, dst_h, true))
+        }
+        (PictureKind::Gray, PictureKind::Rgba) => {
+            let base = alpha_plane(src_kind, src_w, src_h, src);
+            widen_mip_chain::<1, 4>(build_u8_mip_chain::<1>(base, src_w, src_h, dst_w, dst_h, true))
+        }
+        (PictureKind::GrayAlpha, PictureKind::GrayAlpha | PictureKind::Rgba) => {
+            let mut base = vec![0u8; count * 2];
+            for (dst, &[g, a]) in base.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+                if a > 0 {
+                    *dst = [a, premul_u8(g, a)];
+                }
+            }
+            let mips = build_u8_mip_chain::<2>(std::borrow::Cow::Owned(base), src_w, src_h, dst_w, dst_h, true);
+            if dst_kind == PictureKind::Rgba { widen_mip_chain::<2, 4>(mips) } else { mips }
+        }
+        (PictureKind::Rgba, PictureKind::Rgba) => {
+            let mut base = vec![0u8; count * 4];
+            for (dst, &[r, g, b, a]) in base.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                if a > 0 {
+                    *dst = [a, premul_u8(r, a), premul_u8(g, a), premul_u8(b, a)];
+                }
+            }
+            build_u8_mip_chain::<4>(std::borrow::Cow::Owned(base), src_w, src_h, dst_w, dst_h, true)
+        }
+        (PictureKind::Rgba, PictureKind::GrayAlpha) => {
+            let base = alpha_plane(src_kind, src_w, src_h, src);
+            widen_mip_chain::<1, 2>(build_u8_mip_chain::<1>(base, src_w, src_h, dst_w, dst_h, true))
+        }
+        (_, PictureKind::Gray) => unreachable!(),
+    }
 }
 
 fn procedural_mask(mut sample: impl FnMut(f32, f32) -> f32) -> Vec<u8> {
@@ -1247,6 +1536,262 @@ mod tests {
                         | (PictureKind::Rgba, Some(crate::PictureColor::Picture | crate::PictureColor::Main))
                 );
                 assert_eq!(kind.matches_color(color), expected, "{kind:?} {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn premultiplied_tip_mips_avoid_dark_fringes_zero_unused_lanes_and_preserve_gray_bits() {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let i = (y * 16 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let mips = build_tip_mip_chain(PictureKind::Rgba, 16, 16, &rgba, PictureKind::Rgba, 16, 16);
+        assert_eq!(mips.len(), 5);
+        for (level, (_, _, bytes)) in mips.iter().enumerate() {
+            for &[a, r, g, b] in bytes.as_chunks::<4>().0 {
+                if a == 0 {
+                    assert_eq!([r, g, b], [0, 0, 0], "level {level} transparent pixel must be zero");
+                } else {
+                    assert_eq!(r, a, "level {level} saturated red beside transparent black lost purity");
+                    assert_eq!([g, b], [0, 0], "level {level} leaked non-red channel");
+                }
+            }
+        }
+        let shrunk = build_tip_mip_chain(PictureKind::Rgba, 16, 16, &rgba, PictureKind::Rgba, 6, 6);
+        for px in shrunk[0].2.as_chunks::<4>().0 {
+            if px[0] > 0 {
+                assert_eq!(px[1], px[0]);
+                assert_eq!([px[2], px[3]], [0, 0]);
+            }
+        }
+        assert_eq!(tip_alpha_weighted_mean(PictureKind::Rgba, &rgba), [1.0, 0.0, 0.0]);
+
+        let ga = vec![200u8, 12, 255, 0, 100, 200, 50, 255];
+        let ga_in_rgba = build_tip_mip_chain(PictureKind::GrayAlpha, 2, 2, &ga, PictureKind::Rgba, 2, 2);
+        for px in ga_in_rgba[0].2.as_chunks::<4>().0 {
+            assert_eq!([px[2], px[3]], [0, 0]);
+            assert!(px[1] <= px[0]);
+        }
+        assert_eq!(&ga_in_rgba[0].2[4..8], &[0, 0, 0, 0]);
+
+        let gray = vec![0u8, 63, 128, 255, 17, 99, 201, 240, 1, 2, 3, 4, 250, 251, 252, 253];
+        let gray_mips = build_tip_mip_chain(PictureKind::Gray, 4, 4, &gray, PictureKind::Gray, 4, 4);
+        assert_eq!(gray_mips[0].2, gray);
+        let expected_mip1 = [
+            ((63u32 + 17 + 99 + 2) >> 2) as u8,
+            ((128u32 + 255 + 201 + 240 + 2) >> 2) as u8,
+            ((1u32 + 2 + 250 + 251 + 2) >> 2) as u8,
+            ((3u32 + 4 + 252 + 253 + 2) >> 2) as u8,
+        ];
+        assert_eq!(gray_mips[1].2, expected_mip1);
+        let gray_in_rgba = build_tip_mip_chain(PictureKind::Gray, 4, 4, &gray, PictureKind::Rgba, 4, 4);
+        for (i, &px) in gray_in_rgba[0].2.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px, [gray[i], 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn odd_sized_color_mips_preserve_last_row_and_column_down_to_one_by_one() {
+        let mut right_col = vec![0u8; 9 * 9 * 4];
+        for y in 0..9 {
+            let i = (y * 9 + 8) * 4;
+            right_col[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let mips = build_tip_mip_chain(PictureKind::Rgba, 9, 9, &right_col, PictureKind::Rgba, 9, 9);
+        assert_eq!(mips.len(), 4);
+        assert_eq!((mips[1].0, mips[1].1), (4, 4));
+        for y in 0..4 {
+            let px = &mips[1].2[(y * 4 + 3) * 4..(y * 4 + 4) * 4];
+            assert_eq!(px, &[113, 113, 0, 0], "4x4 right column row {y}");
+        }
+        assert_eq!((mips[3].0, mips[3].1), (1, 1));
+        assert!(mips[3].2[0] > 0 && mips[3].2[1] == mips[3].2[0], "1x1 mip lost right edge: {:?}", mips[3].2);
+
+        let mut bottom_row = vec![0u8; 9 * 9 * 4];
+        for x in 0..9 {
+            let i = (8 * 9 + x) * 4;
+            bottom_row[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let row_mips = build_tip_mip_chain(PictureKind::Rgba, 9, 9, &bottom_row, PictureKind::Rgba, 9, 9);
+        assert_eq!((row_mips[1].0, row_mips[1].1), (4, 4));
+        for x in 0..4 {
+            let px = &row_mips[1].2[(3 * 4 + x) * 4..(3 * 4 + x + 1) * 4];
+            assert_eq!(px, &[113, 113, 0, 0], "4x4 bottom row col {x}");
+        }
+        assert!(row_mips[3].2[0] > 0 && row_mips[3].2[1] == row_mips[3].2[0], "1x1 mip lost bottom edge: {:?}", row_mips[3].2);
+
+        let mut ga_edge = vec![0u8; 9 * 9 * 2];
+        for y in 0..9 {
+            let i = (y * 9 + 8) * 2;
+            ga_edge[i..i + 2].copy_from_slice(&[255, 255]);
+        }
+        let ga_mips = build_tip_mip_chain(PictureKind::GrayAlpha, 9, 9, &ga_edge, PictureKind::GrayAlpha, 9, 9);
+        for y in 0..4 {
+            let px = &ga_mips[1].2[(y * 4 + 3) * 2..(y * 4 + 4) * 2];
+            assert_eq!(px, &[113, 113], "4x4 GrayAlpha right col row {y}");
+        }
+        assert!(ga_mips[3].2[0] > 0 && ga_mips[3].2[1] == ga_mips[3].2[0]);
+
+        let mut gray_edge = vec![0u8; 9 * 9];
+        for y in 0..9 {
+            gray_edge[y * 9 + 8] = 255;
+        }
+        let gray_mips = build_tip_mip_chain(PictureKind::Gray, 9, 9, &gray_edge, PictureKind::Gray, 9, 9);
+        assert_eq!(gray_mips[1].2, vec![0u8; 16]);
+    }
+
+    #[test]
+    fn u8_color_mip_chain_matches_f64_reference_within_two_codes_on_every_level() {
+        fn f64_axis(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f64>)> {
+            if src_len > dst_len {
+                let scale = src_len as f64 / dst_len as f64;
+                (0..dst_len).map(|d| {
+                    let (a, b) = (d as f64 * scale, (d + 1) as f64 * scale);
+                    let i0 = (a.floor() as usize).min(src_len - 1);
+                    let i1 = (b.ceil() as usize).clamp(i0 + 1, src_len);
+                    let inv = 1.0 / (b - a);
+                    (i0, (i0..i1).map(|i| ((i as f64 + 1.0).min(b) - (i as f64).max(a)).max(0.0) * inv).collect())
+                }).collect()
+            } else {
+                (0..dst_len).map(|d| {
+                    let f = ((d as f64 + 0.5) / dst_len as f64 * src_len as f64 - 0.5).clamp(0.0, (src_len - 1) as f64);
+                    let i0 = f.floor() as usize;
+                    let i1 = (i0 + 1).min(src_len - 1);
+                    let w1 = f - i0 as f64;
+                    if i0 == i1 { (i0, vec![1.0]) } else { (i0, vec![1.0 - w1, w1]) }
+                }).collect()
+            }
+        }
+        fn f64_resample(src: &[f64], sw: usize, sh: usize, dw: usize, dh: usize, ch: usize) -> Vec<f64> {
+            if sw == dw && sh == dh { return src.to_vec(); }
+            let (wx, wy) = (f64_axis(sw, dw), f64_axis(sh, dh));
+            let mut mid = vec![0.0_f64; sh * dw * ch];
+            for y in 0..sh {
+                for (dx, (x0, ws)) in wx.iter().enumerate() {
+                    for (k, &w) in ws.iter().enumerate() {
+                        for c in 0..ch { mid[(y * dw + dx) * ch + c] += src[(y * sw + x0 + k) * ch + c] * w; }
+                    }
+                }
+            }
+            let mut out = vec![0.0_f64; dh * dw * ch];
+            for (dy, (y0, ws)) in wy.iter().enumerate() {
+                for (k, &w) in ws.iter().enumerate() {
+                    for i in 0..dw * ch { out[dy * dw * ch + i] += mid[(y0 + k) * dw * ch + i] * w; }
+                }
+            }
+            out
+        }
+        fn f64_ref_chain(kind: PictureKind, w: u32, h: u32, src: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+            let ch = kind.channels();
+            let count = (w * h) as usize;
+            let mut cur = vec![0.0_f64; count * ch];
+            match kind {
+                PictureKind::GrayAlpha => {
+                    for (i, &[g, a]) in src.as_chunks::<2>().0.iter().enumerate() {
+                        if a > 0 {
+                            let af = f64::from(a) / 255.0;
+                            cur[i * 2] = af;
+                            cur[i * 2 + 1] = af * (f64::from(g) / 255.0);
+                        }
+                    }
+                }
+                PictureKind::Rgba => {
+                    for (i, &[r, g, b, a]) in src.as_chunks::<4>().0.iter().enumerate() {
+                        if a > 0 {
+                            let af = f64::from(a) / 255.0;
+                            cur[i * 4] = af;
+                            cur[i * 4 + 1] = af * (f64::from(r) / 255.0);
+                            cur[i * 4 + 2] = af * (f64::from(g) / 255.0);
+                            cur[i * 4 + 3] = af * (f64::from(b) / 255.0);
+                        }
+                    }
+                }
+                PictureKind::Gray => unreachable!(),
+            }
+            let levels = 32 - w.max(h).max(1).leading_zeros();
+            let (mut cw, mut ch_dim) = (w, h);
+            let mut out = Vec::with_capacity(levels as usize);
+            for mip in 0..levels {
+                let mut bytes = Vec::with_capacity((cw * ch_dim) as usize * ch);
+                for px in cur.chunks_exact(ch) {
+                    let a = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    bytes.push(a);
+                    if a == 0 {
+                        bytes.extend(std::iter::repeat_n(0u8, ch - 1));
+                    } else {
+                        for &v in &px[1..] {
+                            bytes.push(((v.clamp(0.0, px[0]) * 255.0).round() as u8).min(a));
+                        }
+                    }
+                }
+                out.push((cw, ch_dim, bytes));
+                if mip + 1 < levels {
+                    let (nw, nh) = ((cw / 2).max(1), (ch_dim / 2).max(1));
+                    cur = f64_resample(&cur, cw as usize, ch_dim as usize, nw as usize, nh as usize, ch);
+                    cw = nw;
+                    ch_dim = nh;
+                }
+            }
+            out
+        }
+
+        let make_cases = |w: u32, h: u32| -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+            let mut soft_rgba = Vec::with_capacity((w * h * 4) as usize);
+            let mut soft_ga = Vec::with_capacity((w * h * 2) as usize);
+            let mut hard_rgba = Vec::with_capacity((w * h * 4) as usize);
+            let mut hard_ga = Vec::with_capacity((w * h * 2) as usize);
+            let mut low_rgba = Vec::with_capacity((w * h * 4) as usize);
+            let mut low_ga = Vec::with_capacity((w * h * 2) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                    let dy = (y as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+                    let d = dx.hypot(dy);
+                    let a_soft = ((1.0 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let r = ((x * 255) / w.max(1)) as u8;
+                    let g = ((y * 255) / h.max(1)) as u8;
+                    let b = (((x + y) * 127) / (w + h).max(1)) as u8;
+                    soft_rgba.extend_from_slice(&[r, g, b, a_soft]);
+                    soft_ga.extend_from_slice(&[r, a_soft]);
+
+                    let a_hard = if d < 0.72 { 255 } else { 0 };
+                    hard_rgba.extend_from_slice(&[240, 40, 180, a_hard]);
+                    hard_ga.extend_from_slice(&[210, a_hard]);
+
+                    let a_low = (((x * 13 + y * 7) % 19) + 1) as u8;
+                    low_rgba.extend_from_slice(&[255, 128, 32, a_low]);
+                    low_ga.extend_from_slice(&[190, a_low]);
+                }
+            }
+            vec![
+                ("soft", soft_rgba, soft_ga),
+                ("hard", hard_rgba, hard_ga),
+                ("low_alpha", low_rgba, low_ga),
+            ]
+        };
+
+        for (w, h) in [(64, 64), (27, 19)] {
+            for (name, rgba, ga) in make_cases(w, h) {
+                for (kind, src) in [(PictureKind::Rgba, &rgba), (PictureKind::GrayAlpha, &ga)] {
+                    let actual = build_tip_mip_chain(kind, w, h, src, kind, w, h);
+                    let expected = f64_ref_chain(kind, w, h, src);
+                    assert_eq!(actual.len(), expected.len());
+                    let ch = kind.channels();
+                    for (lvl, ((aw, ah, ab), (ew, eh, eb))) in actual.iter().zip(expected.iter()).enumerate() {
+                        assert_eq!((aw, ah), (ew, eh));
+                        for px in ab.chunks_exact(ch) {
+                            for &c in &px[1..] {
+                                assert!(c <= px[0], "{name} {kind:?} {w}x{h} L{lvl}: color {c} > alpha {}", px[0]);
+                            }
+                        }
+                        let max_diff = ab.iter().zip(eb.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+                        assert!(max_diff <= 2, "{name} {kind:?} {w}x{h} L{lvl}: max_diff {max_diff} > 2");
+                    }
+                }
             }
         }
     }

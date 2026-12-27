@@ -759,10 +759,11 @@ const ASSET_AND_PIPELINE_SCOPE: [&str; 10] = [
     "layer-core", "layer-host", "layer-render", "layer-render-wgpu", "ctk-render",
 ];
 
-const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 12] = [
+const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 13] = [
     ("layer-ui/src/paper_library.rs", 3, "stored_tip, stored_tip_picture and stored_strip_picture host storage helpers"),
     ("layer-ui/src/proof_workflow.rs", 1, "native ProofPreparation::build and web worker proof_lut_worker_job"),
-    ("layer-core/src/tip_masks.rs", 4, "embedded_pixels decodes built-in tip and texture PNGs; tip and strip PNG decoders apply stored size limits"),
+    ("layer-core/src/paper/import.rs", 1, "paper PNG decoder applies paper size limits"),
+    ("layer-core/src/tip_masks.rs", 1, "shared PNG row decoder for built-in, tip and strip PNGs"),
     ("layer-host/src/papers.rs", 1, "host storage worker decodes stored tip PNGs"),
     ("layer-host/src/brush_files/abr.rs", 1, "host ABR export worker decodes tip PNGs"),
     ("layer-render-wgpu/src/builtin_masks.rs", 1, "builtin tip preparation traces mask_outline once"),
@@ -785,7 +786,7 @@ fn non_test_cfg(predicate: &str) -> bool {
 fn asset_or_sync_pipeline_calls(line: &str) -> usize {
     let code = line.split("//").next().unwrap_or(line).trim_start();
     if code.starts_with("pub fn ") || code.starts_with("fn ") || code.starts_with("pub(crate) fn ") || code.starts_with("pub(super) fn ") { 0 }
-    else { count(code, &["decode_tip_png(", "decode_tip_picture_png(", "decode_strip_picture_png(", "decode_picture_png(", "decode_gray_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline(", "ProofLut::build(", "proof_lut_worker_job("]) }
+    else { count(code, &["decode_tip_png(", "decode_tip_picture_png(", "decode_strip_picture_png(", "decode_png_rows(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline(", "ProofLut::build(", "proof_lut_worker_job("]) }
 }
 
 #[test]
@@ -819,7 +820,7 @@ fn g23_ui_owner_and_proxy_never_run_asset_cpu_work_or_sync_pipelines() {
             assert!(!(dep_section && (line.starts_with("wgpu") || line.starts_with("layer-render-wgpu"))), "G23 {krate} must not depend on wgpu or layer-render-wgpu in {section}");
         }
     }
-    for planted in ["layer_core::tip_masks::decode_tip_png(b)?;", "decode_gray_png(b, u32::MAX)?;", "layer_render::mask_outline(w, h, w, &p);", "ProjectAsset::copy_rows([w, h], fmt, w, b)?;", "device.create_compute_pipeline(&desc);", "device.create_render_pipeline(&desc);", "layer_color::ProofLut::build(space, &recipe, cancelled)?;", "proof_lut_worker_job(request)?;"] {
+    for planted in ["layer_core::tip_masks::decode_tip_png(b)?;", "decode_png_rows(b, true, false, u32::MAX, 0, u64::MAX, \"\", |_, _, _, _| Ok(()))?;", "layer_render::mask_outline(w, h, w, &p);", "ProjectAsset::copy_rows([w, h], fmt, w, b)?;", "device.create_compute_pipeline(&desc);", "device.create_render_pipeline(&desc);", "layer_color::ProofLut::build(space, &recipe, cancelled)?;", "proof_lut_worker_job(request)?;"] {
         assert_eq!(asset_or_sync_pipeline_calls(planted), 1, "{planted}");
     }
     for allowed in ["device.create_compute_pipeline_async(&desc);", "device.create_render_pipeline_async(&desc);", "ProjectAsset::from_packed([w, h], fmt, pixels)?;", "pub fn decode_tip_png(bytes: &[u8]) -> Result<(), String> {", "layer_color::ProofLut::from_worker_samples(space, edge, dark, samples)?;", "lane.request(cancelled, proof_lut_worker_job, request, done);"] {

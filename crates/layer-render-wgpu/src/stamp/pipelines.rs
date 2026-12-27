@@ -473,6 +473,7 @@ struct AccumUniform {
     blend_params: vec4<u32>,
     grain_sharp: vec4<u32>,
     contact_params: vec4<f32>,
+    tip_second_color: vec4<f32>,
 }
 
 const FLAG_HAS_GRAIN: u32 = 1u;
@@ -488,6 +489,7 @@ const FLAG_DIRECT_FEEDBACK: u32 = 512u;
 const FLAG_DIRECT_SEPARATE: u32 = 1024u;
 const FLAG_ALPHA_LOCKED: u32 = 2048u;
 const FLAG_FRACTIONAL_CEILING: u32 = 4096u;
+const FLAG_PERCEPTUAL: u32 = 8192u;
 "#;
 
 const PAPER_TOOTH_OFF_WGSL: &str = r#"

@@ -270,10 +270,111 @@ fn tip_set_ink_covers_every_resampled_tip() {
         let bounds = TipBounds::of_tip(&BrushTip::Masks { assets: assets.clone(), order: Default::default() }, |id| r.tip_bounds(id));
         for (bounds, id) in bounds.iter().zip(assets.iter()) {
             let mask = r.mask(id).unwrap();
-            let exact = TipBounds::of_bytes(&crate::resample_r8_square(&mask.source, mask.extent[0], mask.extent[1], 211), 211, 211);
+            let mips = layer_core::tip_masks::build_tip_mip_chain(
+                mask.picture_kind(), mask.extent[0], mask.extent[1], &mask.source,
+                layer_core::tip_masks::PictureKind::Gray, 211, 211,
+            );
+            let exact = TipBounds::of_bytes(&mips[0].2, 211, 211);
             assert_eq!(bounds.extent, [211; 2]);
             assert!((0..2).all(|a| exact.min[a] >= exact.max[a] || (bounds.min[a] <= exact.min[a] && exact.max[a] <= bounds.max[a])), "{extent:?}: {bounds:?} must cover {exact:?}");
             assert_eq!(bounds.min[0] >= bounds.max[0], ink == [0; 4] && id == &assets[0]);
         }
     }
+    let big = blob(&mut r, "ink:downscale-1023", [1023, 1023], [511, 0, 512, 1023]);
+    let small = blob(&mut r, "ink:downscale-64", [64, 64], [10, 10, 20, 20]);
+    let pair: Arc<[AssetId]> = [big.clone(), small].into();
+    let down_bounds = TipBounds::of_tip_within(
+        &BrushTip::Masks { assets: pair, order: Default::default() },
+        layer_core::tip_masks::MAX_TIP_SIDE,
+        |id| r.tip_bounds(id),
+    );
+    let mask = r.mask(&big).unwrap();
+    let mips = layer_core::tip_masks::build_tip_mip_chain(
+        mask.picture_kind(), mask.extent[0], mask.extent[1], &mask.source,
+        layer_core::tip_masks::PictureKind::Rgba, 512, 512,
+    );
+    let alpha: Vec<u8> = mips[0].2.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+    let exact = TipBounds::of_bytes(&alpha, 512, 512);
+    assert_eq!(down_bounds[0].extent, [512; 2]);
+    assert!(down_bounds[0].min[0] <= exact.min[0] && exact.max[0] <= down_bounds[0].max[0], "{:?} must cover {:?}", down_bounds[0], exact);
+}
+
+#[test]
+fn mixed_color_array_bounds_match_uncropped_rendering_at_tile_boundary() {
+    let extent = [512u32, 512];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let doc = paint_document(extent, "mixed-bounds");
+    let tid = target(&doc);
+
+    let mut gray_cropped = vec![0u8; 1023 * 1023];
+    for y in 0..1023 {
+        gray_cropped[y * 1023 + 511] = 255;
+    }
+    let mut gray_uncropped = gray_cropped.clone();
+    gray_uncropped[1022 * 1023 + 1022] = 255;
+
+    let g_crop = AssetId::from("ink:gray-1023-col511");
+    let g_full = AssetId::from("ink:gray-1023-col511-full");
+    let rgba_id = AssetId::from("ink:rgba-active");
+    r.prepare_project_asset(
+        &g_crop,
+        layer_core::ProjectAsset::from_packed([1023, 1023], PixelFormat::R8Unorm, gray_cropped.into()).unwrap(),
+    ).unwrap();
+    r.prepare_project_asset(
+        &g_full,
+        layer_core::ProjectAsset::from_packed([1023, 1023], PixelFormat::R8Unorm, gray_uncropped.into()).unwrap(),
+    ).unwrap();
+    r.prepare_project_asset(
+        &rgba_id,
+        layer_core::ProjectAsset::from_packed([64, 64], PixelFormat::Rgba8Unorm, [255u8, 0, 0, 255].repeat(64 * 64).into()).unwrap(),
+    ).unwrap();
+
+    let render_slot0 = |r: &mut WgpuRasterizer, gray_id: AssetId, stroke_id: u64| -> Vec<[f32; 4]> {
+        let mut b = default_brush(DefaultBrushPreset::Paintbrush);
+        b.diameter = 2000.0;
+        b.flow = 1.0;
+        b.opacity = 1.0;
+        b.rendering = BrushRendering { accumulation: BrushAccumulation::Flow, anti_aliasing: true, ..Default::default() };
+        b.tip = BrushTip::Masks { assets: Arc::from([gray_id, rgba_id.clone()]), order: Default::default() };
+        b.tip_colors = Arc::from([None, Some(layer_core::PictureColor::Picture)]);
+        b.grain = None;
+        b.wet_mix = BrushWetMix::default();
+        b.second_brush = None;
+        b.second_color = None;
+        let mut style = DabStyle::for_brush(&b, StrokeTool::Brush);
+        style.blend_space = BlendSpace::Perceptual;
+        style.tip_bounds = style.ink_bounds(|id| r.tip_bounds(id));
+        let dab = Dab {
+            center: Point { x: 251.0, y: 256.0 },
+            radii: [1000.0, 1000.0],
+            rotation: [1.0, 0.0],
+            motion: [0.0, 0.0],
+            color_rgba_linear: [1.0, 1.0, 1.0, 1.0],
+            flow: 1.0,
+            hardness: 1.0,
+            dilution: 0.0,
+            previous: [0.0; 4],
+            previous_contact: [0.0; 4],
+            contact: [0.0; 4],
+            material: [0.0; 4],
+            texture_sign: [1.0, 1.0],
+        };
+        let mut batch = make_batch(tid, stroke_id, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent);
+        batch.damage = style.damage(&[dab]);
+        submit_settled(r, FramePacket { reset_layers: true, dabs: &[dab], dab_batches: &[batch], ..packet(doc.scene(), extent) });
+        canonical_pixels(r)
+    };
+
+    let cropped = render_slot0(&mut r, g_crop, 1);
+    let uncropped = render_slot0(&mut r, g_full, 2);
+    let px256 = uncropped[256 * 512 + 256];
+    assert!(px256[3] > 0.01, "expected bilinear paint past tile boundary x=256: {px256:?}");
+    assert_eq!(
+        cropped[256 * 512 + 256].map(f32::to_bits),
+        px256.map(f32::to_bits),
+        "mixed array cropped tile boundary at x=256: cropped={:?} uncropped={px256:?}",
+        cropped[256 * 512 + 256],
+    );
+    let diffs = cropped.iter().zip(&uncropped).filter(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits)).count();
+    assert_eq!(diffs, 0, "cropped mixed array differed from uncropped in {diffs} pixels");
 }

@@ -307,9 +307,15 @@ fn f16_at(data: &[u8], off: usize) -> f32 {
     layer_core::color::f16::from_bits(u16::from_le_bytes([data[off], data[off + 1]])).to_f32()
 }
 
-fn push_binned_bounded(binned: BinnedBatch, pairs: u64, limit: u64, out: &mut VecDeque<(BinnedBatch, u64)>) {
+fn push_binned_bounded<T: Copy>(
+    pass: T,
+    binned: BinnedBatch,
+    pairs: u64,
+    limit: u64,
+    out: &mut VecDeque<(T, BinnedBatch, u64)>,
+) {
     if binned.sub_tiles.is_empty() { return; }
-    if pairs <= limit { out.push_back((binned, pairs)); return; }
+    if pairs <= limit { out.push_back((pass, binned, pairs)); return; }
     let tile_area = u64::from(binned.tile_size).pow(2);
     let mut i = 0;
     while i < binned.sub_tiles.len() {
@@ -330,7 +336,7 @@ fn push_binned_bounded(binned: BinnedBatch, pairs: u64, limit: u64, out: &mut Ve
         let sub_tiles = binned.sub_tiles[start_i..i].iter()
             .map(|(s, o, r)| (*s, *o, (r.start - base)..(r.end - base)))
             .collect();
-        out.push_back((BinnedBatch {
+        out.push_back((pass, BinnedBatch {
             dabs: binned.dabs[base as usize..end as usize].to_vec(),
             extras: binned.extras.clone(), radii: binned.radii.clone(), encoded: Vec::new(), sources: Vec::new(),
             touched_slots: touched, sub_tiles, ..binned
@@ -338,19 +344,113 @@ fn push_binned_bounded(binned: BinnedBatch, pairs: u64, limit: u64, out: &mut Ve
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bin_dabs_bounded<T: Copy>(
+    pass: T,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    tip: binning::TipMetrics,
+    space: layer_core::color::RgbSpace,
+    storage: StorageMode,
+    relief: f32,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    grain_extent: [u32; 2],
+    stroke_scale: Option<[f32; 2]>,
+    limit: u64,
+    out: &mut VecDeque<(T, BinnedBatch, u64)>,
+) {
+    if dabs.is_empty() { return; }
+    let ts = binning::choose_tile_size(style, dabs, extent, 0);
+    let mut start = 0usize;
+    while start < dabs.len() {
+        let (mut end, mut est) = (start, 0u64);
+        while end < dabs.len() {
+            let p = layer_render::stamp_dab_pixel_bounds_for_style(&dabs[end], style, extent, 0)
+                .map_or(0, |(x0, y0, x1, y1)| {
+                    u64::from(x1.div_ceil(ts) - x0 / ts) * u64::from(y1.div_ceil(ts) - y0 / ts) * u64::from(ts * ts)
+                });
+            if end > start && est + p > limit * 3 / 4 { break; }
+            est += p;
+            end += 1;
+        }
+        loop {
+            let binned = bin_dabs_shifted(
+                style, &dabs[start..end], extent, tip, space, storage, relief,
+                grain_tile, grain_axes, grain_extent, None, 0, stroke_scale, start as u64, None, None,
+            );
+            let visits: u64 = binned.sub_tiles.iter().map(|(_, _, s)| u64::from(s.end - s.start)).sum();
+            let pairs = visits * u64::from(binned.tile_size).pow(2);
+            if pairs > limit && end - start > 1 { end = start + (end - start) / 2; continue; }
+            push_binned_bounded(pass, binned, pairs, limit, out);
+            break;
+        }
+        start = end;
+    }
+}
+
+fn second_resolve_uniforms(
+    style: &DabStyle,
+    fallback_rgb: [f32; 3],
+    space: layer_core::color::RgbSpace,
+    second: Option<&layer_render::SecondBrushStyle>,
+) -> ([f32; 4], [f32; 4]) {
+    let rgb = style.stroke_color.map_or(fallback_rgb, |rgb| {
+        encode_dab_rgb(rgb, space, style.blend_space, style.mode)
+    });
+    let color = [rgb[0], rgb[1], rgb[2], style.recursive_opacity.clamp(0.0, 1.0)];
+    let params = second.map_or([0.0; 4], |sec| {
+        [sec.strength.clamp(0.0, 1.0), f32::from_bits(sec.join as u32), 0.0, 0.0]
+    });
+    (color, params)
+}
+
 fn fit_swatch_rgba16f(
-    data: &[u8], src_w: usize, src_h: usize, row_bytes: usize, dst_w: usize, dst_h: usize, id: u64,
+    data: &[u8], [src_w, src_h]: [usize; 2], row_bytes: usize, [dst_w, dst_h]: [usize; 2],
+    id: u64, force_rgba: bool, space: layer_core::color::RgbSpace,
 ) -> ReadbackImage {
+    let to_srgb = (force_rgba && space != layer_core::color::RgbSpace::Srgb)
+        .then(|| space.linear_transform(layer_core::color::RgbSpace::Srgb));
     let mut max_diff = 0u8;
     let src: Vec<[u8; 4]> = (0..src_h).flat_map(|y| {
         let row = &data[y * row_bytes..];
-        (0..src_w).map(move |x| std::array::from_fn::<u8, 4, _>(|c| {
-            let v = f16_at(row, x * 8 + c * 2);
-            if v.is_finite() { (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8 } else { 0 }
-        }))
+        (0..src_w).map(move |x| {
+            if let Some(m) = to_srgb {
+                let raw = std::array::from_fn::<f32, 4, _>(|c| {
+                    let v = f16_at(row, x * 8 + c * 2);
+                    if v.is_finite() { v } else { 0.0 }
+                });
+                let a = raw[3].clamp(0.0, 1.0);
+                if a <= 1e-5 {
+                    return [0, 0, 0, (a * 255.0).round() as u8];
+                }
+                let lin = layer_core::color::rgb::apply(
+                    m,
+                    [f64::from(raw[0] / a), f64::from(raw[1] / a), f64::from(raw[2] / a)],
+                );
+                let mut px = [0u8; 4];
+                for c in 0..3 {
+                    let s = layer_core::color::RgbSpace::Srgb.encode(lin[c].clamp(0.0, 1.0)) as f32;
+                    px[c] = (s * a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                px[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                px
+            } else {
+                std::array::from_fn::<u8, 4, _>(|c| {
+                    let v = f16_at(row, x * 8 + c * 2);
+                    if v.is_finite() { (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8 } else { 0 }
+                })
+            }
+        })
     }).inspect(|px| {
         max_diff = max_diff.max(px[0].abs_diff(px[3])).max(px[1].abs_diff(px[3])).max(px[2].abs_diff(px[3]));
     }).collect();
+    if force_rgba && src_w == dst_w && src_h == dst_h {
+        let mut bytes = Vec::with_capacity(dst_w * dst_h * 4);
+        for px in src { bytes.extend_from_slice(&px); }
+        return ReadbackImage { request_id: id, width: dst_w as u32, height: dst_h as u32, stride: (dst_w * 4) as u32, bytes };
+    }
     let k = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
     let axis = |dst_len: usize, src_len: usize| -> Vec<(usize, Vec<f64>)> {
         let off = 0.5 * (dst_len as f64 - src_len as f64 * k);
@@ -361,7 +461,7 @@ fn fit_swatch_rgba16f(
             (i0, (i0..i1).map(|i| k * ((i as f64 + 1.0).min(b) - (i as f64).max(a)).max(0.0)).collect())
         }).collect()
     };
-    let (wx, wy, mono) = (axis(dst_w, src_w), axis(dst_h, src_h), max_diff <= 2);
+    let (wx, wy, mono) = (axis(dst_w, src_w), axis(dst_h, src_h), !force_rgba && max_diff <= 2);
     let stride = if mono { dst_w } else { dst_w * 4 };
     let mut bytes = vec![0u8; stride * dst_h];
     for (dy, (sy0, row_w)) in wy.iter().enumerate() {
@@ -1068,7 +1168,7 @@ fn step_done(step: &Option<submission::Submission>) -> bool {
 
 pub(crate) enum StampPreview {
     Stepping(Box<WetStampPreview>),
-    Ordered(Box<OrderedSwatchPreview>),
+    Swatch(Box<SwatchPreview>),
     Contact(Box<crate::brush_stamp::ContactStamp>),
     Reading(crate::frame_demand::Delivery<ReadbackImage>),
 }
@@ -1077,25 +1177,62 @@ impl StampPreview {
     pub(crate) fn ready(&self) -> bool {
         match self {
             Self::Stepping(wet) => step_done(&wet.step),
-            Self::Ordered(swatch) => step_done(&swatch.step),
+            Self::Swatch(swatch) => step_done(&swatch.step),
             Self::Contact(contact) => contact.step_done(),
             Self::Reading(delivery) => delivery.arrived(),
         }
     }
 }
 
-pub(crate) struct OrderedSwatchPreview {
+type SwatchGrain = (wgpu::TextureView, [f32; 4], [f32; 4], f32, f32);
+
+struct SwatchPassSources {
+    tip: TipSource,
+    grain: SwatchGrain,
+    grain_extent: [u32; 2],
+    relief: f32,
+    paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
+}
+
+#[derive(Clone, Copy)]
+enum SwatchPass { Primary, Edge, Second }
+
+pub(crate) struct SwatchEdgePass {
+    style: DabStyle,
+    tip: wgpu::TextureView,
+    base: u32,
+    touched: Vec<bool>,
+}
+
+pub(crate) struct SwatchSecondPass {
+    style: DabStyle,
+    grain: SwatchGrain,
+    paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
+    tip: wgpu::TextureView,
+    hits_base: u32,
+    finished_base: Option<u32>,
+    touched: Vec<bool>,
+}
+
+pub(crate) struct SwatchPreview {
     id: u64,
     style: DabStyle,
     storage: StorageMode,
     extents: [[u32; 2]; 2],
-    grain: (wgpu::TextureView, [f32; 4], [f32; 4], f32, f32),
+    grain: SwatchGrain,
+    paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
     tip: wgpu::TextureView,
+    tip_slot_modes: u32,
     pool_buf: wgpu::Buffer,
+    field_buf: Option<wgpu::Buffer>,
     transfer: wgpu::Buffer,
     touched: Vec<bool>,
-    chunks: VecDeque<(BinnedBatch, u64)>,
+    chunks: VecDeque<(SwatchPass, BinnedBatch, u64)>,
+    edge: Option<SwatchEdgePass>,
+    second: Option<SwatchSecondPass>,
     rgb: [f32; 3],
+    force_rgba: bool,
+    space: layer_core::color::RgbSpace,
     step: Option<submission::Submission>,
 }
 
@@ -3275,18 +3412,9 @@ impl StampEngine {
         } else {
             [[-1; 4]; 9]
         };
-        let second_rgb = stroke.style.stroke_color.map_or(stroke.constant_rgb, |rgb| {
-            encode_dab_rgb(rgb, doc_color.space, stroke.style.blend_space, stroke.style.mode)
-        });
-        let second_color = [
-            second_rgb[0],
-            second_rgb[1],
-            second_rgb[2],
-            stroke.style.recursive_opacity.clamp(0.0, 1.0),
-        ];
-        let second_params = second.map_or([0.0; 4], |sec| {
-            [sec.strength.clamp(0.0, 1.0), f32::from_bits(sec.join as u32), 0.0, 0.0]
-        });
+        let (second_color, second_params) = second_resolve_uniforms(
+            &stroke.style, stroke.constant_rgb, doc_color.space, second,
+        );
         let (grain_sharp, grain_lod) = sharp_grain_host(&stroke.grain_view, stroke.style.grain_eligibility().sharp, stroke.grain_lod);
         let edge_code = brush_blend_code(stroke.style.burnt_edge_blend, &stroke.style, doc_color);
         let conv = if stroke.is_mask { 0 } else { convert_mode };
@@ -3454,6 +3582,17 @@ fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSou
     Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true))
 }
 
+fn tip_slot_mode(style: &DabStyle, index: usize, kind: layer_core::tip_masks::PictureKind) -> u32 {
+    if !style.has_active_tip_colors() {
+        return 0;
+    }
+    match (style.tip_colors.get(index).copied().flatten(), kind) {
+        (Some(layer_core::PictureColor::SecondColor), layer_core::tip_masks::PictureKind::GrayAlpha) => 1,
+        (Some(layer_core::PictureColor::Picture), layer_core::tip_masks::PictureKind::Rgba) => 2,
+        _ => 0,
+    }
+}
+
 fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSource, GpuRasterError> {
     let assets = style.tip.assets();
     let bounds = style.ink_bounds(|id| r.tip_bounds(id));
@@ -3466,10 +3605,13 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
             l_tip_euc: f32::INFINITY,
             rim_max: 1.0,
             coverage: vec![1.0],
+            mean_pigment: vec![[0.0; 3]],
+            slot_modes: 0,
             bounds,
         }),
         [id] => {
             let mask = r.mask(id)?;
+            let slot_modes = tip_slot_mode(style, 0, mask.picture_kind());
             Ok(TipSource {
                 view: mask.array_view.clone(),
                 side: mask.extent[0].max(mask.extent[1]).max(1),
@@ -3478,12 +3620,31 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 l_tip_euc: mask.l_tip_euc,
                 rim_max: mask.rim_max,
                 coverage: vec![mask.coverage],
+                mean_pigment: vec![mask.mean_pigment],
+                slot_modes,
                 bounds,
             })
         }
         many => {
-            let (view, side, identity) = r.resolve_tip_array(many)?;
-            let coverage = many.iter().map(|id| r.mask(id).map(|mask| mask.coverage)).collect::<Result<Vec<_>, _>>()?;
+            let mut slot_modes = 0u32;
+            let mut dst_kind = layer_core::tip_masks::PictureKind::Gray;
+            let mut coverage = Vec::with_capacity(many.len());
+            let mut mean_pigment = Vec::with_capacity(many.len());
+            for (i, id) in many.iter().enumerate() {
+                let mask = r.mask(id)?;
+                coverage.push(mask.coverage);
+                mean_pigment.push(mask.mean_pigment);
+                if i < 16 {
+                    let mode = tip_slot_mode(style, i, mask.picture_kind());
+                    slot_modes |= mode << (i * 2);
+                    if mode == 2 {
+                        dst_kind = layer_core::tip_masks::PictureKind::Rgba;
+                    } else if mode == 1 && dst_kind == layer_core::tip_masks::PictureKind::Gray {
+                        dst_kind = layer_core::tip_masks::PictureKind::GrayAlpha;
+                    }
+                }
+            }
+            let (view, side, identity) = r.resolve_tip_array(many, dst_kind, style.tip_array_max_side())?;
             Ok(TipSource {
                 view,
                 side,
@@ -3492,6 +3653,8 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 l_tip_euc: f32::INFINITY,
                 rim_max: 1.0,
                 coverage,
+                mean_pigment,
+                slot_modes,
                 bounds,
             })
         }
@@ -3944,6 +4107,7 @@ impl WgpuRasterizer {
         grain_lod: f32,
         grain_view: &wgpu::TextureView,
         tip_view: &wgpu::TextureView,
+        tip_slot_modes: u32,
         pitch: u32,
         binned: &binning::BinnedBatch,
         slot_fresh: &IdMap<[u32; 2], (SlotRef, bool)>,
@@ -3985,11 +4149,25 @@ impl WgpuRasterizer {
             by_block.entry(slot_ref.block).or_default().push(job);
         }
         let mut accum_flags = accum_flags(style, binned);
+        if !is_mask && style.blend_space == BlendSpace::Perceptual {
+            accum_flags |= binning::FLAG_PERCEPTUAL;
+        }
         if style.stamp_direct_feedback(is_mask) {
             accum_flags |= FLAG_DIRECT_FEEDBACK;
             if style.stamp_direct_separate() { accum_flags |= FLAG_DIRECT_SEPARATE; }
             if style.alpha_locked { accum_flags |= FLAG_ALPHA_LOCKED; }
         }
+        let tip_modes = if !is_mask && !edge_depth && storage != StorageMode::Scalar {
+            tip_slot_modes
+        } else {
+            0
+        };
+        let tip_second_color = if tip_modes != 0 {
+            let s = crate::dry_material::encode_perceptual_rgb(style.second_color, self.device.working_space());
+            [s[0], s[1], s[2], 0.0]
+        } else {
+            [0.0; 4]
+        };
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let blend_code = if needs_per_dab_blend(style, is_mask) {
             resolve_blend_code(style, self.document_color)
@@ -4003,9 +4181,10 @@ impl WgpuRasterizer {
             grain_tile,
             grain_axes,
             grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
-            blend_params: [blend_code, grain_mode, pitch, 0],
+            blend_params: [blend_code, grain_mode, pitch, tip_modes],
             grain_sharp,
             contact_params: contact_uniform(style),
+            tip_second_color,
         };
         let dab_bytes = [as_bytes(&binned.dabs), as_bytes(&binned.extras)].concat();
         let dabs_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4023,6 +4202,7 @@ impl WgpuRasterizer {
             paper_tooth.zip(pt_buf.as_ref()).map(|((v, _), b)| (v, b.as_entire_binding())),
         );
         let use_fast_color = allow_fast_color
+            && tip_modes == 0
             && paper_tooth.is_none()
             && storage == StorageMode::ColorSdr
             && !(style.ordered_stamp && style.selection.is_some())
@@ -4286,7 +4466,7 @@ impl WgpuRasterizer {
         self.dispatch_slot_ops(encoder, storage, true, &clear_pairs);
         self.dispatch_binned_accum(
             encoder, storage, true, &batch.style, is_mask, display_extent, display_grain_tile,
-            grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, 0, &binned,
+            grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, tip.slot_modes, 0, &binned,
             &slot_fresh, pt, None, false,
         );
 
@@ -5247,7 +5427,7 @@ impl WgpuRasterizer {
             self.dispatch_binned_accum(
                 encoder, storage, preview, &style, active_is_mask, extent, active_grain_tile,
                 active_grain_axes, active_grain_depth, active_grain_lod, &grain_view, &tip.view,
-                pitch, &binned, &slot_fresh, pt, None, false,
+                tip.slot_modes, pitch, &binned, &slot_fresh, pt, None, false,
             );
         }
 
@@ -5457,6 +5637,32 @@ impl WgpuRasterizer {
         if by_block.is_empty() {
             return Ok(true);
         }
+        let groups: Vec<(&wgpu::Buffer, &[FinishSecondJob])> = by_block
+            .iter()
+            .map(|(&block_idx, jobs)| (self.stamp.work_buffer(StorageMode::Scalar, preview, block_idx), jobs.as_slice()))
+            .collect();
+        self.dispatch_finish_second(
+            encoder, style, extent, grain_view, grain_tile, grain_axes, grain_depth, grain_lod, &groups,
+        );
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_finish_second(
+        &self,
+        encoder: &mut submission::CommandEncoder,
+        style: &DabStyle,
+        extent: [u32; 2],
+        grain_view: &wgpu::TextureView,
+        grain_tile: [f32; 4],
+        grain_axes: [f32; 4],
+        grain_depth: f32,
+        grain_lod: f32,
+        groups: &[(&wgpu::Buffer, &[FinishSecondJob])],
+    ) {
+        if groups.iter().all(|(_, jobs)| jobs.is_empty()) {
+            return;
+        }
         let per_stroke_grain = style.grain_eligibility().per_stroke() && grain_depth > 0.0;
         let (gb, gc, gm, invert) = grain_tone_mode(style, false);
         let (g_sharp, f_lod) = sharp_grain_host(grain_view, style.grain_eligibility().sharp, grain_lod);
@@ -5484,8 +5690,7 @@ impl WgpuRasterizer {
         let max_wg = self.device.limits().max_compute_workgroups_per_dimension.max(1);
         let pass = encoder.compute_pass();
         pass.set_pipeline(&self.pipelines.stamp.finish_second);
-        for (block_idx, jobs) in by_block {
-            let field_buf = self.stamp.work_buffer(StorageMode::Scalar, preview, block_idx);
+        for &(field_buf, jobs) in groups {
             for range in dispatch_chunks(jobs.len(), max_wg) {
                 let chunk = &jobs[range];
                 let jobs_buf = init_buf(&self.device, "stamp finish second jobs", chunk, wgpu::BufferUsages::STORAGE);
@@ -5494,13 +5699,12 @@ impl WgpuRasterizer {
                     jobs_buf.as_entire_binding(),
                     params_buf.as_entire_binding(),
                     wgpu::BindingResource::TextureView(grain_view),
-                    wgpu::BindingResource::Sampler(&self.brush_sampler),
+                    wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
                 ]);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(chunk.len() as u32, 4, 1);
             }
         }
-        Ok(true)
     }
 
     fn encode_edge_depth(
@@ -5519,7 +5723,7 @@ impl WgpuRasterizer {
         let view = tip.view.texture().create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array), base_mip_level: level, ..Default::default()
         });
-        let metrics = binning::TipMetrics { side: tip.side >> level, ..tip.metrics() };
+        let metrics = binning::TipMetrics { side: tip.side >> level, slot_modes: 0, ..tip.metrics() };
         let (grain_tile, grain_axes, grain_extent, grain_view) = {
             let a = self.stamp.active.as_ref().unwrap();
             (a.grain_tile, a.grain_axes, a.grain_extent, a.grain_view.clone())
@@ -5613,7 +5817,7 @@ impl WgpuRasterizer {
             self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &copy_pairs);
             self.dispatch_binned_accum(
                 encoder, StorageMode::Scalar, preview, style, false, extent, grain_tile, grain_axes,
-                grain_depth, grain_lod, grain_view, tip_view, 0, &binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,
+                grain_depth, grain_lod, grain_view, tip_view, 0, 0, &binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,
             );
         }
         Ok(Some(StampFieldTouched {
@@ -5771,6 +5975,7 @@ impl WgpuRasterizer {
                         blend_params: [blend_code, grain_mode, u32::from(is_behind), mix_space | transparency],
                         grain_sharp,
                         contact_params: contact_uniform(style),
+                        tip_second_color: [0.0; 4],
                     };
                     let slice = uniform_arena.push_pod(std::slice::from_ref(&uniform));
                     tex_slices.push((chunk.accum_flags, slice));
@@ -6939,93 +7144,252 @@ impl WgpuRasterizer {
         Ok(Some(self.step_stamp_preview(StampPreview::Stepping(Box::new(preview)))))
     }
 
-    fn request_ordered_swatch_preview(
+    fn swatch_pass_sources(
+        &mut self, style: &mut DabStyle, request: &BrushStampRequest,
+        stroke_scale: Option<[f32; 2]>, use_paper: bool,
+    ) -> Result<SwatchPassSources, GpuRasterError> {
+        let (tip, grain_view, grain_extent, relief, mut tile, mut axes, raw_lod, depth) = self.preview_sources(style)?;
+        let lod = if let Some([sx, sy]) = stroke_scale {
+            let out_lod = preview_grain_lod(tile, axes, grain_extent, request.bounds, request.size);
+            let eg = style.grain_eligibility();
+            if matches!(eg.placement, layer_core::ResolvedGrainPlacement::CanvasFixed | layer_core::ResolvedGrainPlacement::PerStroke) {
+                axes = [axes[0] / sx, axes[1] / sx, axes[2] / sy, axes[3] / sy];
+                tile[2] = (f64::from(sx) * (f64::from(request.bounds.min.x) + f64::from(tile[2]))) as f32;
+                tile[3] = (f64::from(sy) * (f64::from(request.bounds.min.y) + f64::from(tile[3]))) as f32;
+            } else if !eg.follows_stroke() {
+                tile[0] *= sx;
+                tile[1] *= sy;
+            }
+            out_lod
+        } else {
+            raw_lod
+        };
+        let paper_src = if use_paper { resolve_paper_tooth_source(self, style)? } else { None };
+        let [sx, sy] = stroke_scale.unwrap_or([1.0, 1.0]);
+        let paper_tooth = paper_tooth_binding(&paper_src, style, [1.0 / sx, 1.0 / sy, request.bounds.min.x, request.bounds.min.y])
+            .map(|(v, u)| (v.clone(), u));
+        Ok(SwatchPassSources { tip, grain: (grain_view, tile, axes, depth, lod), grain_extent, relief, paper_tooth })
+    }
+
+    fn request_swatch_preview(
         &mut self, id: u64, request: &BrushStampRequest,
     ) -> Result<Option<StampPreview>, GpuRasterError> {
         let mut style = request.style.clone();
-        style.rendering.burnt_edge = 0.0;
+        let (src_extent, stroke_scale, force_rgba, allow_effects) = if request.is_ordered_swatch_preview() {
+            style.rendering.burnt_edge = 0.0;
+            let w = (request.bounds.max.x - request.bounds.min.x).round().clamp(16.0, 2048.0) as u32;
+            let h = (request.bounds.max.y - request.bounds.min.y).round().clamp(16.0, 1024.0) as u32;
+            ([w, h], None, false, false)
+        } else {
+            let [w, h] = request.size;
+            let sx = w as f32 / (request.bounds.max.x - request.bounds.min.x).max(1e-4);
+            let sy = h as f32 / (request.bounds.max.y - request.bounds.min.y).max(1e-4);
+            ([w, h], Some([sx, sy]), true, true)
+        };
         style.alpha_locked = false;
         style.selection = None;
         let direct = style.stamp_direct_feedback(false);
         if direct { style.rendering.wet_edge = 0.0; }
-        let src_w = (request.bounds.max.x - request.bounds.min.x).round().clamp(16.0, 2048.0) as u32;
-        let src_h = (request.bounds.max.y - request.bounds.min.y).round().clamp(16.0, 1024.0) as u32;
-        let (src_extent, space) = ([src_w, src_h], self.device.working_space());
-        let active_dabs = (!direct).then(|| binning::filter_active_dabs(&style, &request.dabs, src_extent));
-        let dabs_src: &[Dab] = active_dabs.as_deref().unwrap_or(&request.dabs);
+        let ([src_w, src_h], space) = (src_extent, self.device.working_space());
+        let scale_dab = |mut dab: Dab, st: &DabStyle| -> Dab {
+            if let Some([sx, sy]) = stroke_scale {
+                dab.center.x = (dab.center.x - request.bounds.min.x) * sx;
+                dab.center.y = (dab.center.y - request.bounds.min.y) * sy;
+                dab.radii[0] *= sx;
+                dab.radii[1] *= sy;
+                dab = hairline(dab, st, 0);
+            }
+            dab
+        };
+        let (raw_primaries, raw_hits): (Vec<Dab>, Vec<Dab>) = if allow_effects {
+            request.dabs.iter().copied().partition(|dab| !dab.is_second_tip())
+        } else {
+            (request.dabs.clone(), Vec::new())
+        };
+        let primaries: Vec<Dab> = raw_primaries.into_iter().map(|d| scale_dab(d, &style)).collect();
+        let active_dabs = (!direct).then(|| binning::filter_active_dabs(&style, &primaries, src_extent));
+        let dabs_src: &[Dab] = active_dabs.as_deref().unwrap_or(&primaries);
         let storage = classify_storage(&style, dabs_src, false, space, layer_core::color::SampleDepth::U8);
-        let accum_pl: Vec<_> = self.pipelines.stamp.accum_pipelines(storage, self.dispatched_accum_variants(&style, false)).cloned().collect();
-        let resolve_pl = self.pipelines.stamp.color_resolve(storage, true, style_resolve_route(&style, false)).clone();
-        if !accum_pl.iter().all(|pipeline| self.background_pipeline_ready(pipeline)) || !self.background_pipeline_ready(&resolve_pl)
-            || !self.paper_ready(&style, crate::startup::OTHER)? || self.missing_brush_texture(&style).is_some()
+        let edged = allow_effects && wet_edge(&style, false);
+        let second_cfg = allow_effects.then(|| second_field(&style, false).cloned()).flatten();
+        let use_paper = allow_effects && style.grain_eligibility().paper_tooth;
+        let variants = self.dispatched_accum_variants(&style, false);
+        let accum_pl: Vec<_> = if use_paper {
+            self.pipelines.stamp.accum_paper_pipelines(storage, variants).cloned().collect()
+        } else {
+            self.pipelines.stamp.accum_pipelines(storage, variants).cloned().collect()
+        };
+        let route = style_resolve_route(&style, false);
+        let resolve_pl = self.pipelines.stamp.color_resolve_with_second(storage, true, route, second_cfg.is_some()).clone();
+        let edge_ready = !edged || self.pipelines.stamp.edge_depth_pipelines().all(|pl| self.background_pipeline_ready(pl));
+        let second_ready = match second_cfg.as_ref() {
+            None => true,
+            Some(sec) => {
+                let st = second_accum_style(&style, sec);
+                let sec_paper = st.grain_eligibility().paper_tooth;
+                let sec_variants = 1 << accum_variant(&st, false);
+                let pl_ok = self.pipelines.stamp.second_pipelines(
+                    storage, sec_variants, true, route, sec_paper, second_may_need_finish(&st),
+                ).cloned().collect::<Vec<_>>().into_iter().all(|pl| self.background_pipeline_ready(&pl));
+                pl_ok && self.paper_ready(&st, crate::startup::OTHER)? && self.missing_brush_texture(&st).is_none()
+            }
+        };
+        if !accum_pl.iter().all(|pipeline| self.background_pipeline_ready(pipeline))
+            || !self.background_pipeline_ready(&resolve_pl)
+            || !edge_ready || !second_ready
+            || !self.paper_ready(&style, crate::startup::OTHER)?
+            || self.missing_brush_texture(&style).is_some()
         {
             return Ok(None);
         }
-        let (tip, grain_view, grain_extent, relief, grain_tile, grain_axes, grain_lod, grain_depth) =
-            self.preview_sources(&mut style)?;
+        let SwatchPassSources { tip, grain, grain_extent, relief, paper_tooth } =
+            self.swatch_pass_sources(&mut style, request, stroke_scale, use_paper)?;
         let transfer = self.prepare_native_transfer(space)?.table;
         let (nx, ny) = (src_w.div_ceil(SLOT_SIDE), src_h.div_ceil(SLOT_SIDE));
+        let n_slots = nx * ny;
         let pool_buf = self.preview_buf(
-            "stamp swatch pool", (u64::from(nx * ny) * storage.slot_bytes()).max(16), wgpu::BufferUsages::STORAGE,
+            "stamp swatch pool", (u64::from(n_slots) * storage.slot_bytes()).max(16), wgpu::BufferUsages::STORAGE,
         );
-        let ts = binning::choose_tile_size(&style, &request.dabs, src_extent, 0);
         let limit = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION;
-        let (mut chunks, mut start) = (VecDeque::new(), 0usize);
-        while start < request.dabs.len() {
-            let (mut end, mut est) = (start, 0u64);
-            while end < request.dabs.len() {
-                let p = layer_render::stamp_dab_pixel_bounds_for_style(&request.dabs[end], &style, src_extent, 0)
-                    .map_or(0, |(x0, y0, x1, y1)| {
-                        u64::from(x1.div_ceil(ts) - x0 / ts) * u64::from(y1.div_ceil(ts) - y0 / ts) * u64::from(ts * ts)
-                    });
-                if end > start && est + p > limit * 3 / 4 { break; }
-                est += p;
-                end += 1;
-            }
-            loop {
-                let binned = bin_dabs_shifted(
-                    &style, &request.dabs[start..end], src_extent, tip.metrics(), space, storage, relief,
-                    grain_tile, grain_axes, grain_extent, None, 0, None, start as u64, None, None,
-                );
-                let visits: u64 = binned.sub_tiles.iter().map(|(_, _, s)| u64::from(s.end - s.start)).sum();
-                let pairs = visits * u64::from(binned.tile_size).pow(2);
-                if pairs > limit && end - start > 1 { end = start + (end - start) / 2; continue; }
-                push_binned_bounded(binned, pairs, limit, &mut chunks);
-                break;
-            }
-            start = end;
-        }
-        let rgb = first_fed_rgb(&style, dabs_src, space).unwrap_or([1.0; 3]);
-        Ok(Some(self.step_stamp_preview(StampPreview::Ordered(Box::new(OrderedSwatchPreview {
-            id, style, storage, extents: [src_extent, request.size],
-            grain: (grain_view, grain_tile, grain_axes, grain_depth, grain_lod),
-            tip: tip.view, pool_buf, transfer, touched: vec![false; (nx * ny) as usize], chunks, rgb, step: None,
+        let mut chunks = VecDeque::new();
+        bin_dabs_bounded(
+            SwatchPass::Primary, &style, &primaries, src_extent, tip.metrics(), space, storage, relief,
+            grain.1, grain.2, grain_extent, stroke_scale, limit, &mut chunks,
+        );
+        let mut next_field_slot = 0u32;
+        let edge = if edged {
+            let depth_style = layer_render::stamp_depth_style(&style);
+            let depth_dabs: Vec<Dab> = primaries.iter().filter_map(|dab| layer_render::stamp_depth_dab(&style, dab, false)).collect();
+            let level = (tip.side / EDGE_IMAGE_SIDE).max(1).ilog2();
+            let depth_tip = tip.view.texture().create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array), base_mip_level: level, ..Default::default()
+            });
+            let metrics = binning::TipMetrics { side: tip.side >> level, slot_modes: 0, ..tip.metrics() };
+            bin_dabs_bounded(
+                SwatchPass::Edge, &depth_style, &depth_dabs, src_extent, metrics, space, StorageMode::Scalar, 0.0,
+                grain.1, grain.2, grain_extent, stroke_scale, limit, &mut chunks,
+            );
+            let base = next_field_slot;
+            next_field_slot += n_slots;
+            Some(SwatchEdgePass { style: depth_style, tip: depth_tip, base, touched: vec![false; n_slots as usize] })
+        } else {
+            None
+        };
+        let second = if let Some(sec) = second_cfg.as_ref() {
+            let mut st = second_accum_style(&style, sec);
+            let use_sec_paper = st.grain_eligibility().paper_tooth;
+            let SwatchPassSources { tip: stip, grain: sgrain, grain_extent: sgrain_extent, relief: srelief, paper_tooth: spt } =
+                self.swatch_pass_sources(&mut st, request, stroke_scale, use_sec_paper)?;
+            let hd: Vec<Dab> = raw_hits.iter().map(|d| scale_dab(second_hit_dab(d), &st)).collect();
+            bin_dabs_bounded(
+                SwatchPass::Second, &st, &hd, src_extent, stip.metrics(), space, StorageMode::Scalar, srelief,
+                sgrain.1, sgrain.2, sgrain_extent, stroke_scale, limit, &mut chunks,
+            );
+            let hits_base = next_field_slot;
+            next_field_slot += n_slots;
+            let finished_base = second_needs_finish(&st, sgrain.3).then(|| {
+                let base = next_field_slot;
+                next_field_slot += n_slots;
+                base
+            });
+            Some(SwatchSecondPass {
+                style: st, grain: sgrain, paper_tooth: spt, tip: stip.view,
+                hits_base, finished_base, touched: vec![false; n_slots as usize],
+            })
+        } else {
+            None
+        };
+        let field_buf = (next_field_slot > 0).then(|| self.preview_buf(
+            "stamp swatch fields", (u64::from(next_field_slot) * StorageMode::Scalar.slot_bytes()).max(16), wgpu::BufferUsages::STORAGE,
+        ));
+        let rgb = first_fed_rgb(&style, dabs_src, space)
+            .or_else(|| stroke_fallback_rgb(&style, space))
+            .unwrap_or([1.0; 3]);
+        Ok(Some(self.step_stamp_preview(StampPreview::Swatch(Box::new(SwatchPreview {
+            id, style, storage, extents: [src_extent, request.size], grain, paper_tooth,
+            tip: tip.view, tip_slot_modes: tip.slot_modes, pool_buf, field_buf, transfer,
+            touched: vec![false; n_slots as usize], chunks, edge, second, rgb, force_rgba, space, step: None,
         })))))
     }
 
-    fn step_ordered_swatch_preview(&mut self, mut sw: Box<OrderedSwatchPreview>) -> StampPreview {
-        if !step_done(&sw.step) { return StampPreview::Ordered(sw); }
+    fn step_swatch_preview(&mut self, mut sw: Box<SwatchPreview>) -> StampPreview {
+        if !step_done(&sw.step) { return StampPreview::Swatch(sw); }
         let mut encoder = self.preview_encoder("stamp swatch preview");
         let ([src_w, src_h], [width, height]) = (sw.extents[0], sw.extents[1]);
         let (nx, ny) = (src_w.div_ceil(SLOT_SIDE), src_h.div_ceil(SLOT_SIDE));
-        if let Some((binned, pairs)) = sw.chunks.pop_front() {
-            let _ = pairs;
-            #[cfg(test)] crate::test_support::record_brush_stamp_pairs(pairs);
-            let slot_fresh: IdMap<[u32; 2], (SlotRef, bool)> = binned.touched_slots.iter().map(|&c| {
-                let idx = c[1] * nx + c[0];
-                (c, (SlotRef { block: 0, slot: idx }, !std::mem::replace(&mut sw.touched[idx as usize], true)))
-            }).collect();
-            let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &sw.grain;
-            self.dispatch_binned_accum(
-                &mut encoder, sw.storage, false, &sw.style, false, [src_w, src_h], *grain_tile, *grain_axes,
-                *grain_depth, *grain_lod, grain_view, &sw.tip, 1, &binned, &slot_fresh, None,
-                Some((&sw.pool_buf, &self.target_bind_group)), false,
-            );
-            if !sw.chunks.is_empty() {
-                sw.step = Some(encoder.submission());
-                self.last_submission = encoder.submit(&self.queue);
-                return StampPreview::Ordered(sw);
+        let limit = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION;
+        let mut used = 0u64;
+        while let Some(&(_, _, pairs)) = sw.chunks.front() {
+            if used > 0 && used + pairs > limit { break; }
+            let (pass, binned, pairs) = sw.chunks.pop_front().unwrap();
+            used += pairs;
+            let make_slots = |touched: &mut [bool], base: u32| -> IdMap<[u32; 2], (SlotRef, bool)> {
+                binned.touched_slots.iter().map(|&c| {
+                    let idx = c[1] * nx + c[0];
+                    (c, (SlotRef { block: 0, slot: base + idx }, !std::mem::replace(&mut touched[idx as usize], true)))
+                }).collect()
+            };
+            match pass {
+                SwatchPass::Primary => {
+                    let slot_fresh = make_slots(&mut sw.touched, 0);
+                    let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &sw.grain;
+                    let pt = sw.paper_tooth.as_ref().map(|(v, u)| (v, *u));
+                    self.dispatch_binned_accum(
+                        &mut encoder, sw.storage, false, &sw.style, false, [src_w, src_h], *grain_tile, *grain_axes,
+                        *grain_depth, *grain_lod, grain_view, &sw.tip, sw.tip_slot_modes, 1, &binned, &slot_fresh, pt,
+                        Some((&sw.pool_buf, &self.target_bind_group)), false,
+                    );
+                }
+                SwatchPass::Edge => {
+                    let (Some(field_buf), Some(edge)) = (sw.field_buf.as_ref(), sw.edge.as_mut()) else { continue };
+                    let slot_fresh = make_slots(&mut edge.touched, edge.base);
+                    let (grain_view, grain_tile, grain_axes, _, _) = &sw.grain;
+                    self.dispatch_binned_accum(
+                        &mut encoder, StorageMode::Scalar, false, &edge.style, false, [src_w, src_h],
+                        *grain_tile, *grain_axes, 0.0, 0.0, grain_view, &edge.tip, 0, 0, &binned, &slot_fresh,
+                        None, Some((field_buf, &self.target_bind_group)), true,
+                    );
+                }
+                SwatchPass::Second => {
+                    let (Some(field_buf), Some(sec)) = (sw.field_buf.as_ref(), sw.second.as_mut()) else { continue };
+                    let slot_fresh = make_slots(&mut sec.touched, sec.hits_base);
+                    let (sgrain_view, sgrain_tile, sgrain_axes, sgrain_depth, sgrain_lod) = &sec.grain;
+                    let spt = sec.paper_tooth.as_ref().map(|(v, u)| (v, *u));
+                    self.dispatch_binned_accum(
+                        &mut encoder, StorageMode::Scalar, false, &sec.style, false, [src_w, src_h],
+                        *sgrain_tile, *sgrain_axes, *sgrain_depth, *sgrain_lod, sgrain_view, &sec.tip, 0, 0,
+                        &binned, &slot_fresh, spt, Some((field_buf, &self.target_bind_group)), false,
+                    );
+                }
             }
+        }
+        #[cfg(test)]
+        if used > 0 { crate::test_support::record_brush_stamp_pairs(used); }
+        if !sw.chunks.is_empty() {
+            sw.step = Some(encoder.submission());
+            self.last_submission = encoder.submit(&self.queue);
+            return StampPreview::Swatch(sw);
+        }
+        if let (Some(field_buf), Some(sec)) = (sw.field_buf.as_ref(), sw.second.as_ref())
+            && let Some(fin_base) = sec.finished_base
+        {
+            let jobs: Vec<FinishSecondJob> = (0..ny).flat_map(|sy| (0..nx).map(move |sx| (sx, sy)))
+                .filter(|&(sx, sy)| sec.touched[(sy * nx + sx) as usize])
+                .map(|(sx, sy)| {
+                    let idx = sy * nx + sx;
+                    FinishSecondJob {
+                        src_slot: sec.hits_base + idx,
+                        dst_slot: fin_base + idx,
+                        origin_x: sx * SLOT_SIDE,
+                        origin_y: sy * SLOT_SIDE,
+                    }
+                })
+                .collect();
+            let (sgrain_view, sgrain_tile, sgrain_axes, sgrain_depth, sgrain_lod) = &sec.grain;
+            self.dispatch_finish_second(
+                &mut encoder, &sec.style, [src_w, src_h], sgrain_view, *sgrain_tile, *sgrain_axes,
+                *sgrain_depth, *sgrain_lod, &[(field_buf, &jobs)],
+            );
         }
         let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = sw.grain;
         let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -7036,7 +7400,7 @@ impl WgpuRasterizer {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let doc_color = DocumentColor { space: self.device.working_space(), depth: layer_core::color::SampleDepth::U8 };
+        let doc_color = DocumentColor { space: sw.space, depth: layer_core::color::SampleDepth::U8 };
         let sw_eg = sw.style.grain_eligibility();
         let per_stroke = sw_eg.per_stroke() && grain_depth > 0.0;
         let direct = sw.style.stamp_direct_feedback(false);
@@ -7045,24 +7409,38 @@ impl WgpuRasterizer {
         let (g_sharp, r_lod) = sharp_grain_host(&grain_view, sw_eg.sharp, grain_lod);
         let bcode = resolve_blend_code(&sw.style, doc_color);
         let ecode = brush_blend_code(sw.style.burnt_edge_blend, &sw.style, doc_color);
+        let second_cfg = sw.second.as_ref().and_then(|_| second_field(&sw.style, false));
+        let (second_color, second_params) = second_resolve_uniforms(&sw.style, sw.rgb, sw.space, second_cfg);
+        let sec_outside = second_cfg.is_some_and(|sec| sec.join.paints_outside_main());
+        let slot_at = |touched: &[bool], base: u32, c: [u32; 2]| -> i32 {
+            if c[0] < nx && c[1] < ny {
+                let idx = c[1] * nx + c[0];
+                if touched[idx as usize] { return (base + idx) as i32; }
+            }
+            -1
+        };
         let mut arena = PackedArena::new(self.device.limits().min_uniform_buffer_offset_alignment);
         let mut dispatches = Vec::new();
         for py in 0..src_h.div_ceil(PAGE_SIZE) {
             for px in 0..src_w.div_ceil(PAGE_SIZE) {
-                let (mut slots, mut any) = ([[-1i32; 4]; 9], false);
-                for dy in 0..4u32 {
-                    for dx in 0..4u32 {
-                        let (sx, sy) = (px * 4 + dx, py * 4 + dy);
-                        if sx < nx && sy < ny && sw.touched[(sy * nx + sx) as usize] {
-                            let i = ((dy + 1) * 6 + (dx + 1)) as usize;
-                            slots[i >> 2][i & 3] = (sy * nx + sx) as i32;
-                            any = true;
-                        }
-                    }
-                }
+                let slots = page_slot_grid([px, py], |c| slot_at(&sw.touched, 0, c));
+                let second_slots = sw.second.as_ref().map_or([[-1; 4]; 9], |sec| {
+                    let base = sec.finished_base.unwrap_or(sec.hits_base);
+                    page_slot_grid([px, py], |c| slot_at(&sec.touched, base, c))
+                });
+                let any = slots.iter().flatten().any(|&s| s >= 0)
+                    || (sec_outside && second_slots.iter().flatten().any(|&s| s >= 0));
                 if !any { continue; }
+                let depth_slots = sw.edge.as_ref().map_or([[-1; 4]; 9], |edge| {
+                    std::array::from_fn(|i| std::array::from_fn(|j| {
+                        let sx = px as i32 * 4 + ((i * 4 + j) % 6) as i32 - 1;
+                        let sy = py as i32 * 4 + ((i * 4 + j) / 6) as i32 - 1;
+                        if sx >= 0 && sy >= 0 { slot_at(&edge.touched, edge.base, [sx as u32, sy as u32]) } else { -1 }
+                    }))
+                });
                 let (pw, ph) = ((src_w - px * PAGE_SIZE).min(PAGE_SIZE), (src_h - py * PAGE_SIZE).min(PAGE_SIZE));
                 let r = sw.style.rendering;
+                let conv = u32::from(!sw.force_rgba || sw.space == layer_core::color::RgbSpace::Srgb);
                 let rp = ResolveParams {
                     page_origin_extent: [px * PAGE_SIZE, py * PAGE_SIZE, src_w, src_h],
                     constant_color: [sw.rgb[0], sw.rgb[1], sw.rgb[2], sw.style.opacity.clamp(0.0, 1.0)],
@@ -7070,20 +7448,23 @@ impl WgpuRasterizer {
                     grain_edge: [grain_depth, r.wet_edge.clamp(0.0, 1.0), 0.0, 0.0],
                     grain_tone: [gb, gc, g_sharp[0] as f32, g_sharp[1] as f32],
                     alpha_threshold_grain_lod: [r.alpha_threshold.clamp(0.0, 1.0), r_lod, 0.0, 0.0],
-                    flags: [bcode, mode_flags, 1 | (ecode << 8), 0xffff | (gm << 16)],
+                    flags: [bcode, mode_flags, conv | (ecode << 8), 0xffff | (gm << 16)],
                     native_quant: [0; 4], dirty_origin_size: [0, 0, pw, ph],
                     out_origin_reduce: [px * PAGE_SIZE, py * PAGE_SIZE, 0, pw | (ph << 16)],
-                    slots, amount_slots: [[-1; 4]; 9], depth_slots: [[-1; 4]; 9],
-                    second_slots: [[-1; 4]; 9], preview_slots: [-1; 4],
-                    second_color: [0.0; 4], second_params: [0.0; 4],
+                    slots, amount_slots: [[-1; 4]; 9], depth_slots,
+                    second_slots, preview_slots: [-1; 4],
+                    second_color, second_params,
                 };
                 dispatches.push((arena.push_pod(std::slice::from_ref(&rp)).0 as u32, [pw.div_ceil(8), ph.div_ceil(8)]));
             }
         }
         if !dispatches.is_empty() {
-            let resolve_pl = self.pipelines.stamp.color_resolve(sw.storage, true, style_resolve_route(&sw.style, false)).clone();
+            let resolve_pl = self.pipelines.stamp.color_resolve_with_second(
+                sw.storage, true, style_resolve_route(&sw.style, false), sw.second.is_some(),
+            ).clone();
             let pbuf = arena.into_buffer(&self.device, "stamp swatch resolve", wgpu::BufferUsages::UNIFORM);
             let psize = std::num::NonZeroU64::new(std::mem::size_of::<ResolveParams>() as u64);
+            let field_binding = sw.field_buf.as_ref().unwrap_or(&sw.pool_buf).as_entire_binding();
             let g0 = bindings::group(&self.device, "stamp swatch resolve", &self.pipelines.stamp.resolve_half_layout, [
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &pbuf, offset: 0, size: psize }),
                 wgpu::BindingResource::TextureView(&self.empty_view),
@@ -7092,7 +7473,7 @@ impl WgpuRasterizer {
                 wgpu::BindingResource::TextureView(&grain_view),
                 wgpu::BindingResource::Sampler(&self.brush_sampler),
                 sw.transfer.as_entire_binding(),
-                sw.pool_buf.as_entire_binding(),
+                field_binding,
             ]);
             let pass = encoder.compute_pass();
             pass.set_pipeline(&resolve_pl);
@@ -7114,10 +7495,11 @@ impl WgpuRasterizer {
             out_tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &readback, layout },
             wgpu::Extent3d { width: src_w, height: src_h, depth_or_array_layers: 1 },
         );
-        let id = sw.id;
+        let (id, force_rgba, space) = (sw.id, sw.force_rgba, sw.space);
         self.submit_preview_readback(encoder, readback, readback_bytes, Box::new(move |data| {
             Ok(fit_swatch_rgba16f(
-                data, src_w as usize, src_h as usize, row_bytes as usize, width as usize, height as usize, id,
+                data, [src_w as usize, src_h as usize], row_bytes as usize, [width as usize, height as usize],
+                id, force_rgba, space,
             ))
         }))
     }
@@ -7125,7 +7507,7 @@ impl WgpuRasterizer {
     pub(crate) fn step_stamp_preview(&mut self, preview: StampPreview) -> StampPreview {
         let mut wet = match preview {
             StampPreview::Stepping(wet) => wet,
-            StampPreview::Ordered(sw) => return self.step_ordered_swatch_preview(sw),
+            StampPreview::Swatch(sw) => return self.step_swatch_preview(sw),
             other => return other,
         };
         if !step_done(&wet.step) { return StampPreview::Stepping(wet); }
@@ -7166,8 +7548,10 @@ impl WgpuRasterizer {
         if request.style.stamp_wet_mix() && request.shape_strength.is_none() {
             return self.request_wet_stamp_preview(id, request);
         }
-        if request.is_ordered_swatch_preview() {
-            return self.request_ordered_swatch_preview(id, request);
+        if request.is_ordered_swatch_preview()
+            || (request.style.has_active_tip_colors() && request.shape_strength.is_none())
+        {
+            return self.request_swatch_preview(id, request);
         }
         let second = second_field(&request.style, false);
         let use_paper = request.style.grain_eligibility().paper_tooth && request.shape_strength.is_none();
