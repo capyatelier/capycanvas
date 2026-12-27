@@ -246,6 +246,8 @@ impl PlacementSet {
         if !Arc::ptr_eq(&self.frame,&kept.frame) {self.frame=Arc::new(self.frame.iter().filter(|(id,_)|kept.get(id).is_some()).map(|(id,placement)|(*id,placement.clone())).collect());}
     }
 }
+#[derive(PartialEq)]
+pub(crate) enum Requested {Held,Decoding,Refused}
 #[derive(Clone,Default)]
 pub(crate) struct Inputs {
     unit:Option<InputUnit>,
@@ -451,15 +453,15 @@ impl Inputs {
         self.decisions.insert((id,plane,coordinate),false,[input,None])
     }
     pub(crate) fn stored(&self)->usize {self.tiles.iter().filter(|(_,_,pixels,_)|pixels.is_some()).count()}
-    pub(crate) fn request(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<bool,GpuRasterError> {
-        let mut held=true;
+    pub(crate) fn request(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<Requested,GpuRasterError> {
+        let mut requested=Requested::Held;
         for (key,_,pixels,use_) in &self.tiles {
             let Some(pixels)=pixels else {continue;};
             if r.source_tiles.borrow().prepared_slot(key).is_some() || liquify_pixels(r,pixels).is_some() {continue;}
-            held=false;
-            if !(class.required() || r.decode_queue_has_room()) || !pixels.request(r,*use_==SourceUse::Exact,class)? {break;}
+            if !(class.required() || r.decode_queue_has_room()) || !pixels.request(r,*use_==SourceUse::Exact,class)? {return Ok(Requested::Refused);}
+            requested=Requested::Decoding;
         }
-        Ok(held)
+        Ok(requested)
     }
     pub(crate) fn additional_bytes(&self,cache:&DecodedTiles)->u64 {
         let (setup,slots)=self.additional_cost(cache);
@@ -1135,10 +1137,9 @@ impl WgpuRasterizer {
                 room-=bytes;warm.push(input);
             }
         }
-        self.source_tiles.get_mut().warmed=true;
-        for input in warm {
-            if input.request(self,crate::residency::Class::Prefetch).is_err() || !self.decode_queue_has_room() {break;}
-        }
+        let mut refused=false;
+        for input in warm {refused|=matches!(input.request(self,crate::residency::Class::Prefetch),Ok(Requested::Refused));}
+        self.source_tiles.get_mut().warmed=!refused || self.moving_decode.as_ref().is_none_or(|(_,queue)|!queue.pending());
     }
 }
 struct Read {key:Key,tile:RawTile,pending:Vec<Arc<PendingTile>>,assembly:Option<Arc<PaintBaseAssembly>>}

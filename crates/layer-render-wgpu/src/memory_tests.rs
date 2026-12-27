@@ -2739,7 +2739,8 @@ fn a_settled_reduced_view_keeps_no_decoded_layer_tiles_after_its_units_commit() 
 
 #[test]
 fn a_pen_down_after_idle_frames_composes_its_cell_from_the_tiles_the_visible_cells_decoded() {
-    struct Row {layers:u8,tiles:u32,photo:Option<[u32;2]>,surface:[u32;2],from:Option<[f32;6]>,shown:[f32;6],at:[f32;2]}
+    use layer_core::color::SampleDepth;
+    struct Row {layers:u8,tiles:u32,photo:Option<([u32;2],SampleDepth)>,surface:[u32;2],from:Option<[f32;6]>,shown:[f32;6],at:[f32;2]}
     let actual=[1.,0.,0.,1.,-1024.,-1024.];
     let fit=|tiles:u32|{let scale=768./(PAGE_SIZE*tiles) as f32;[scale,0.,0.,scale,128.,0.]};
     let raster=|layers,tiles,from,shown,at|Row {layers,tiles,photo:None,surface:[1024,768],from,shown,at};
@@ -2747,14 +2748,15 @@ fn a_pen_down_after_idle_frames_composes_its_cell_from_the_tiles_the_visible_cel
     let photo=1600./2832.;
     let rows=[raster(1,8,None,actual,dab),raster(2,8,None,actual,dab),raster(1,12,None,actual,dab),raster(4,8,None,actual,dab),
         raster(1,8,None,[0.5,0.,0.,0.5,0.,-128.],dab),raster(1,8,None,fit(8),dab),raster(2,8,Some([1.,0.,0.,1.,0.,0.]),actual,dab),raster(1,31,None,fit(31),[3968.,3968.]),
-        Row {layers:1,tiles:0,photo:Some([4248,2832]),surface:[2560,1600],from:None,shown:[photo,0.,0.,photo,(2560.-4248.*photo)/2.,0.],at:[2124.,1416.]}];
+        Row {layers:1,tiles:0,photo:Some(([4248,2832],SampleDepth::U8)),surface:[2560,1600],from:None,shown:[photo,0.,0.,photo,(2560.-4248.*photo)/2.,0.],at:[2124.,1416.]},
+        Row {layers:1,tiles:0,photo:Some(([PAGE_SIZE*8;2],SampleDepth::F32)),surface:[1024,768],from:None,shown:fit(8),at:dab}];
     let (mut table,mut failed)=(Vec::new(),false);
     for Row {layers,tiles,photo,surface,from,shown,at} in rows {
-        let doc=photo.map_or_else(||layered_raster_document(layers,tiles),|extent| {
+        let doc=photo.map_or_else(||layered_raster_document(layers,tiles),|(extent,depth)| {
             let mut doc=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
             let layer_core::SourceTarget::Paint(paint)=doc.working.target.unwrap() else {unreachable!()};
-            doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(layer_core::color::source::rgba8_source(extent,|x,y|
-                [(x/7) as u8,(y/5) as u8,((x+y)/3) as u8,255]).into()));
+            doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(crate::test_support::depth_source(extent,depth,layer_core::color::RgbSpace::Srgb,128<<20,|x,y|
+                [(x/7) as u8,(y/5) as u8,((x+y)/3) as u8,255].map(|value|f32::from(value)/255.)).into()));
             doc
         });
         let mut r=renderer(doc.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(8<<30),..Default::default()}).unwrap();

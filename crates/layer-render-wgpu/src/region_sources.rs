@@ -380,7 +380,7 @@ impl RawRegions {
                 if stored.stored()>limit {return Ok(());}
             }
         }
-        if stored.request(r,class)? {Ok(())}else {Err(GpuRasterError::NotReady)}
+        if stored.request(r,class)?==scene::sources::Requested::Held {Ok(())}else {Err(GpuRasterError::NotReady)}
     }
     fn encode_source(&mut self, r: &mut WgpuRasterizer, request: &layer_render::RegionRequest,
         encoder: &mut crate::submission::CommandEncoder, combine: bool, sampling:Sampling, (class,allowance):Admission,

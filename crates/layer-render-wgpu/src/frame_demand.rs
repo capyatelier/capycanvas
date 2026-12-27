@@ -363,7 +363,7 @@ impl WgpuRasterizer {
             emit("paper shade", self.paper_work_outstanding())?;
             emit("startup", self.startup_outstanding())?;
             emit("regions", self.regions_outstanding())?;
-            emit("pen-down tiles", self.pen_down_warm_due().then_some(Runnable))?;
+            emit("pen-down tiles", gated(self.pen_down_warm_due()))?;
             emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
             emit("watercolor", self.wet.demand())?;
             emit("stamp display", self.stamp.display_dirty().then_some(Runnable))?;
