@@ -372,6 +372,7 @@ pub struct UiSession<R: CanvasRenderer> {
     discarded_contacts: Vec<u64>,
     rendering_suspended: bool,
     frame_clock: Option<(u64, web_time::Instant)>,
+    input_until_ns: Option<u64>,
     storage_activity:layer_core::package::session_store::CompactionActivity,
     drawing_switch_pending: bool,
     launch_finished: bool,
@@ -713,6 +714,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             discarded_contacts: Vec::new(),
             rendering_suspended: false,
             frame_clock: None,
+            input_until_ns: None,
             storage_activity:Default::default(),
             drawing_switch_pending: false,
             launch_finished: false,
@@ -7115,7 +7117,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_publication(change);
         Ok(())
     }
+    pub fn input_complete_until(&mut self, time_ns: u64) { self.input_until_ns = Some(time_ns); }
     pub fn frame(&mut self, now_ns: u64, presentation_ns: u64) -> Result<UiChange, String> {
+        let held_until_ns = self.input_until_ns.map_or(now_ns, |until_ns| until_ns.min(now_ns));
         self.frame_clock = Some((now_ns, web_time::Instant::now()));
         self.release_switch_contacts();
         let commands_pending = std::mem::replace(&mut self.frame_commands_pending, true);
@@ -7157,6 +7161,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active_ruler = self.active_ruler_constraint();
         let rechoose_advanced = self.advance_perspective_rechoose(now_ns);
         if rechoose_advanced { changed |= regions::DOCUMENT; }
+        self.snap_held_vector_line(held_until_ns);
         self.sync_vector_line_preview(now_ns, presentation_ns);
         let (preview, trial_preview) = self.sync_previews(now_ns, presentation_ns);
         if trial_preview { changed |= regions::SETTINGS_BAR; }
@@ -7313,9 +7318,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= settled.regions;
         changed |= std::mem::take(&mut self.interaction.hold_regions);
         changed |= self.advance_axes(now_ns)?;
-        let gestured = self.advance_touch_gestures(now_ns)?;
+        let gestured = self.advance_touch_gestures(held_until_ns)?;
         changed |= gestured.regions;
-        changed |= self.advance_layer_touches(now_ns)?;
+        changed |= self.advance_layer_touches(held_until_ns)?;
         let tonal_changed = std::mem::take(&mut self.tonal_tools.changed)
             | std::mem::take(&mut self.selection_masks.refine_changed);
         if tonal_changed {self.refresh_tools();changed |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;}

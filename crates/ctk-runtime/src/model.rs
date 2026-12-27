@@ -104,6 +104,7 @@ fn merge_or_push<M: ModelMsg>(
 }
 
 pub struct Batch<M> {
+    pub complete_until_ns: Option<u64>,
     pub before_input: Vec<M>,
     pub input: Vec<M>,
     pub queued: Vec<M>,
@@ -142,7 +143,7 @@ impl<M> Inbox<M> {
 }
 
 impl<M: ModelMsg> Inbox<M> {
-    fn next_batch(&mut self) -> Option<Batch<M>> {
+    fn next_batch(&mut self, now_ns: u64) -> Option<Batch<M>> {
         let mut before_input = Vec::new();
         let mut input = Vec::new();
         let mut queued = Vec::new();
@@ -179,7 +180,8 @@ impl<M: ModelMsg> Inbox<M> {
             self.carried = rest;
             return None;
         }
-        Some(Batch { before_input, input, queued: coalesce(queued) })
+        let complete_until_ns = self.carried.is_empty().then_some(now_ns);
+        Some(Batch { complete_until_ns, before_input, input, queued: coalesce(queued) })
     }
 }
 
@@ -244,7 +246,7 @@ impl<A: ModelApp> ModelLoop<A> {
 impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {
     fn handle(&mut self) -> Handled {
         if self.closing.is_none() {
-            let flow = match self.inbox.next_batch() {
+            let flow = match self.inbox.next_batch(self.app.now_ns()) {
                 Some(batch) => self.app.handle(batch, &mut self.inbox),
                 None => ControlFlow::Break(()),
             };
@@ -681,14 +683,16 @@ mod tests {
         ] {
             tx.send(msg).unwrap();
         }
-        let first = inbox.next_batch().unwrap();
+        let first = inbox.next_batch(10).unwrap();
+        assert_eq!(first.complete_until_ns, None, "input is left for the next batch");
         assert_eq!(first.before_input, vec![SplitMsg::Move(2), SplitMsg::Up(3)]);
         assert_eq!(first.input, vec![SplitMsg::Down(4)]);
         assert_eq!(first.queued, vec![SplitMsg::Step(5), SplitMsg::Move(6)]);
         assert!(inbox.has_carried());
         assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 
-        let second = inbox.next_batch().unwrap();
+        let second = inbox.next_batch(20).unwrap();
+        assert_eq!(second.complete_until_ns, Some(20));
         assert!(second.before_input.is_empty());
         assert_eq!(second.input, vec![SplitMsg::Down(7)]);
         assert_eq!(second.queued, vec![SplitMsg::Move(8)]);

@@ -468,6 +468,13 @@ impl HeadlessController {
         self.shell.step_idle()
     }
 
+    fn advance(&self, step: impl FnOnce(&SyntheticClock) -> u64) -> u64 {
+        self.sync_shell();
+        let next = step(self.clock());
+        self.wake_wakers();
+        next
+    }
+
     pub fn settle(&self) -> Option<u64> {
         self.shell.settle()
     }
@@ -612,7 +619,7 @@ impl InputDriver for HeadlessInputDriver {
                     }
                 }
                 DriverInput::WaitMs { ms } => {
-                    self.controller.clock().advance_ms(*ms);
+                    self.controller.advance(|clock| clock.advance_ms(*ms));
                 }
                 DriverInput::Capture { .. } => {}
             }
@@ -731,21 +738,15 @@ impl HeadlessApp {
     }
 
     pub fn advance_ns(&self, delta_ns: u64) -> u64 {
-        let next = self.controller.clock().advance_ns(delta_ns);
-        self.controller.wake_wakers();
-        next
+        self.controller.advance(|clock| clock.advance_ns(delta_ns))
     }
 
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
-        let next = self.controller.clock().advance_ms(delta_ms);
-        self.controller.wake_wakers();
-        next
+        self.controller.advance(|clock| clock.advance_ms(delta_ms))
     }
 
     pub fn advance_frame(&self) -> u64 {
-        let next = self.controller.clock().advance_frame();
-        self.controller.wake_wakers();
-        next
+        self.controller.advance(SyntheticClock::advance_frame)
     }
 
     pub fn tick_vblank(&self) -> u64 {

@@ -4348,7 +4348,11 @@ fn holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits() 
     s.frame(t + 200_000_000, t + 200_000_000).unwrap();
     assert!(s.renderer_mut().vector_preview.as_ref().is_some_and(|p| p.paths[0].shape.is_none()), "short pause does not snap yet");
 
+    s.input_complete_until(t);
     t += 550_000_000;
+    s.frame(t, t).unwrap();
+    assert!(s.renderer_mut().vector_preview.as_ref().is_some_and(|p| p.paths[0].shape.is_none()), "a late frame does not know yet whether the pen moved on");
+    s.input_complete_until(t);
     s.frame(t, t).unwrap();
     let preview = s.renderer_mut().vector_preview.as_ref().expect("snapped shape previews before pen-up");
     assert!(matches!(preview.paths[0].shape.as_deref().map(|sh| sh.kind), Some(ShapeKind::Ellipse)));

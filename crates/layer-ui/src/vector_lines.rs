@@ -491,17 +491,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().set_vector_preview(Some(preview));
         true
     }
-    pub(super) fn sync_vector_line_preview(&mut self, now_ns: u64, presentation_ns: u64) {
+    pub(super) fn snap_held_vector_line(&mut self, held_until_ns: u64) {
         let should_snap = self.vector_lines.line.as_mut().is_some_and(|line| {
             if !line.allows_shape_snap() {
                 return false;
             }
-            let since = *line.still_frame_ns.get_or_insert(now_ns);
-            now_ns.saturating_sub(since) >= SNAP_HOLD_NS
+            let since = *line.still_frame_ns.get_or_insert(held_until_ns);
+            held_until_ns.saturating_sub(since) >= SNAP_HOLD_NS
         });
-        if should_snap && self.try_snap_active_line() {
-            return;
-        }
+        if should_snap { self.try_snap_active_line(); }
+    }
+    pub(super) fn sync_vector_line_preview(&mut self, now_ns: u64, presentation_ns: u64) {
         let Some(line) = &mut self.vector_lines.line else { return };
         if line.snapped.is_some() {
             return;

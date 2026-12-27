@@ -4905,7 +4905,7 @@ impl OwnerLoopState {
 
 trait TurnHandler {
     fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>);
-    fn input_frame(&mut self);
+    fn input_frame(&mut self, complete_until_ns: Option<u64>);
     fn other(&mut self, msg: OwnerMsg);
 }
 
@@ -4917,7 +4917,7 @@ fn run_turn(handler: &mut impl TurnHandler, batch: Batch<OwnerMsg>, signals: &Ow
     while let Some(msg) = input.next() {
         handler.input(msg, input.peek());
     }
-    handler.input_frame();
+    handler.input_frame(batch.complete_until_ns);
     for msg in batch.queued.into_iter().chain(signals.take()) {
         handler.other(msg);
     }
@@ -4956,7 +4956,10 @@ impl TurnHandler for OwnerTurn<'_> {
         }
     }
 
-    fn input_frame(&mut self) {
+    fn input_frame(&mut self, complete_until_ns: Option<u64>) {
+        if let Some(until_ns) = complete_until_ns {
+            self.state.rt.session.input_complete_until(until_ns);
+        }
         if !self.state.rt.stroke_pacing() || self.state.rt.host_frame().is_some() {
             return;
         }
@@ -6018,7 +6021,7 @@ mod tests {
         struct Recorder(Vec<&'static str>);
         impl TurnHandler for Recorder {
             fn input(&mut self, _msg: OwnerMsg, _next: Option<&OwnerMsg>) { self.0.push("input"); }
-            fn input_frame(&mut self) { self.0.push("frame"); }
+            fn input_frame(&mut self, _: Option<u64>) { self.0.push("frame"); }
             fn other(&mut self, msg: OwnerMsg) {
                 self.0.push(match msg {
                     OwnerMsg::LocalWork(_) => "local",
@@ -6031,7 +6034,7 @@ mod tests {
         signals.workspace_due();
         signals.push(OwnerSignal::Local(Box::new(|| {})));
         let mut recorder = Recorder(Vec::new());
-        run_turn(&mut recorder, Batch { before_input: Vec::new(), input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
+        run_turn(&mut recorder, Batch { complete_until_ns: None, before_input: Vec::new(), input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
         assert_eq!(recorder.0, ["input", "input", "frame", "local", "workspace"]);
     }
 
@@ -18995,6 +18998,44 @@ mod tests {
                     drain_canvas(&mut h, &tag);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_finger_that_moved_while_the_owner_was_busy_paints_instead_of_opening_the_color_glass() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        for moved in [true, false] {
+            let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.turn();
+            assert!(owner.worker.complete_launch_frame());
+            owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(layer_ui::FingerDrawing::ALL.iter().position(|mode| *mode == layer_ui::FingerDrawing::On).unwrap() as u32),
+            } });
+            owner.settle(64);
+            let touch = |phase, x: f32, t| OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id: 1, phase, position_physical: [x, 400.], time: InputTimestamp { event_ns: t, receipt_ns: t }, route: ContactRoute::Direct,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+            }]);
+            let hold_ms = u64::from(owner.session().touch_policy().hold_ms);
+            owner.send(touch(ContactPhase::Down, 600., owner.clock.now_ns()));
+            owner.turn();
+            let (clock, sender) = (owner.clock.clone(), owner.owner.clone());
+            owner.send(OwnerMsg::LocalWork(Box::new(move || {
+                for step in 1..=12u8 {
+                    clock.advance_ms(8);
+                    if moved { sender.send(touch(ContactPhase::Move, 600. + 6. * f32::from(step), clock.now_ns())); }
+                }
+                clock.advance_ms(hold_ms);
+            })));
+            owner.turn();
+            assert!(owner.session().color_picker_overlay().is_none(), "moved {moved}: the owner has not read what the finger did meanwhile");
+            for _ in 0..3 { owner.turn(); }
+            assert_eq!(owner.session().color_picker_overlay().is_none(), moved, "only a finger held still opens the color glass");
+            assert_eq!(owner.session().engine().has_active_stroke(), moved);
         }
     }
 

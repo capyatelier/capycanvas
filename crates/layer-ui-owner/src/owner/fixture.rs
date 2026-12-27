@@ -428,7 +428,7 @@ impl HostServices for FixtureServices {
 
 pub(super) struct OwnerFixture {
     body: Box<ModelLoop<OwnerLoopState>>,
-    owner: OwnerSender,
+    pub(super) owner: OwnerSender,
     dispatched: u64,
     storage: Arc<StorageGate>,
     platform: Arc<dyn PlatformServices>,
