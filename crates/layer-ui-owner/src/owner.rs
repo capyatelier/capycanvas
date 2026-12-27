@@ -19070,8 +19070,9 @@ mod tests {
         finish_startup(&mut owner);
         owner.settle(32);
 
-        let strong_guides = |owner: &super::fixture::OwnerFixture| {
-            owner.session().engine().backend().cursor.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) >= 62).count()
+        let guide_and_held_lines = |owner: &super::fixture::OwnerFixture| {
+            let cursor = &owner.session().engine().backend().cursor;
+            [cursor.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) >= 62).count(), cursor.iter().filter(|seg| seg.marker == 0. && (seg.to[0] - seg.from[0]).hypot(seg.to[1] - seg.from[1]) > 200.).count()]
         };
         let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
             owner.clock.advance_ms(dt_ms);
@@ -19089,14 +19090,14 @@ mod tests {
         let check_cleared = |owner: &mut super::fixture::OwnerFixture, label: &str| {
             owner.worker.take_frames();
             owner.turn();
-            assert_eq!(strong_guides(owner), 1, "{label}: cursor drops held line on the very next frame without hover");
+            assert_eq!(guide_and_held_lines(owner), [1, 0], "{label}: cursor drops held line on the very next frame without hover");
             assert!(owner.session().engine().active_ruler_constraint().is_none(), "{label}: engine dropped constraint");
             if owner.runtime().needs_present {
                 owner.worker.take_frames();
                 owner.turn();
             }
             assert!(owner.worker.take_frames() > 0, "{label}: cleared cursor frame went out with no event");
-            assert_eq!(strong_guides(owner), 1, "{label}: held line stays gone");
+            assert_eq!(guide_and_held_lines(owner), [1, 0], "{label}: held line stays gone");
             assert!(!owner.runtime().needs_present, "{label}: no extra present left pending");
         };
 
@@ -19111,7 +19112,7 @@ mod tests {
         owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_core::RulerKind::Perspective } } });
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush });
         finish_startup(&mut owner);
-        assert_eq!(strong_guides(&owner), 1, "idle 1-point guide shows horizon only");
+        assert_eq!(guide_and_held_lines(&owner), [1, 0], "idle 1-point guide shows horizon only");
 
         let [wx, wy, ww, wh] = owner.state().camera.work_area;
         let start = [wx + ww * 0.45, wy + wh * 0.6];
@@ -19125,7 +19126,7 @@ mod tests {
         for _ in 0..3 { owner.turn(); }
         assert!(owner.session().engine().has_active_stroke(), "touch drag starts an active stroke");
         assert!(owner.session().engine().active_ruler_constraint().is_some(), "stroke holds a ruler direction");
-        assert_eq!(strong_guides(&owner), 2, "drawing along a direction shows the held line");
+        assert_eq!(guide_and_held_lines(&owner), [1, 1], "drawing along a direction shows the held line");
         let undo = owner.session().engine().undo_len();
         touch(&mut owner, 1, ContactPhase::Move, near, 16);
         touch(&mut owner, 1, ContactPhase::Up, near, 16);
@@ -19138,7 +19139,7 @@ mod tests {
         owner.turn();
         touch(&mut owner, 2, ContactPhase::Move, far, 16);
         for _ in 0..3 { owner.turn(); }
-        assert_eq!(strong_guides(&owner), 2, "stroke 2 holds line before Escape");
+        assert_eq!(guide_and_held_lines(&owner), [1, 1], "stroke 2 holds line before Escape");
         owner.clock.advance_ms(16);
         let esc = ctk::KeyPress { keysym: 0xff1b, utf8: String::new(), modifiers: Default::default() };
         owner.send(OwnerMsg::Key { key: esc, pressed: true, input_ns: owner.clock.now_ns(), divider: None });
@@ -19151,7 +19152,7 @@ mod tests {
         owner.turn();
         touch(&mut owner, 3, ContactPhase::Move, far, 16);
         owner.turn();
-        assert_eq!(strong_guides(&owner), 2, "stroke 3 holds line before second finger");
+        assert_eq!(guide_and_held_lines(&owner), [1, 1], "stroke 3 holds line before second finger");
         touch(&mut owner, 4, ContactPhase::Down, other, 16);
         check_cleared(&mut owner, "second finger on perspective guide");
         touch(&mut owner, 3, ContactPhase::Up, far, 16);
@@ -19169,13 +19170,13 @@ mod tests {
         touch(&mut owner, 5, ContactPhase::Up, [start[0] + 180., start[1]], 16);
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush });
         finish_startup(&mut owner);
-        assert_eq!(strong_guides(&owner), 1, "idle straight ruler shows one line");
+        assert_eq!(guide_and_held_lines(&owner), [1, 0], "idle straight ruler shows one line");
         owner.clock.advance_ms(500);
         touch(&mut owner, 6, ContactPhase::Down, start, 16);
         owner.turn();
         touch(&mut owner, 6, ContactPhase::Move, far, 16);
         owner.turn();
-        assert_eq!(strong_guides(&owner), 2, "active straight ruler stroke holds its line");
+        assert_eq!(guide_and_held_lines(&owner), [1, 1], "active straight ruler stroke holds its line");
         touch(&mut owner, 7, ContactPhase::Down, other, 16);
         check_cleared(&mut owner, "second finger on straight ruler");
     }
