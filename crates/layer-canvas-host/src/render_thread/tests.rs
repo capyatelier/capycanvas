@@ -2601,6 +2601,34 @@ fn worker_completes_photo_thumbnail_without_polling() {
 }
 
 #[test]
+fn a_frame_drawn_in_a_hidden_window_keeps_its_slot_until_the_gpu_finishes_it() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let slots = |harness: &QuietWorker| harness.worker.in_flight.load(Ordering::Acquire);
+    while slots(&harness) != 0 || !harness.worker.drawing_presented() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    harness.worker.set_hidden(true);
+    let (finish, unfinished) = mpsc::channel::<()>();
+    harness.worker.snapshot_gpu().unwrap().on_gpu_done(move || { let _ = unfinished.recv(); });
+    harness.canvas_frames.lock().unwrap().clear();
+    harness.submit_doc(&[], true);
+    while !harness.canvas_frames.lock().unwrap().iter().any(|&frames| frames < 0) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(slots(&harness), 1, "nothing shows a hidden window's frame, so only the GPU can free its slot");
+    drop(finish);
+    while slots(&harness) != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    harness.stop();
+}
+
+#[test]
 fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.worker.in_flight.fetch_add(1, Ordering::AcqRel);

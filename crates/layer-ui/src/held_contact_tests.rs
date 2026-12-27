@@ -776,10 +776,6 @@ fn a_deferred_edit_wakes_on_the_first_poll_when_the_backend_scan_publishes_its_r
     s.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.5 }).unwrap();
     assert_eq!(s.deferred_edits.len(), 1);
     assert_eq!(s.engine.document().scene().occurrence(layer).unwrap().opacity, before);
-    s.set_window_hidden(true);
-    assert_eq!(s.frame_demand(), FrameDemand::Wait, "a hidden window skips both checks");
-    assert!(s.renderer_mut().pending_root_publishes_on_scan.get(), "a hidden window does not scan the backend");
-    s.set_window_hidden(false);
     assert_eq!(s.frame_demand(), FrameDemand::Work, "a deferred edit whose raster root publishes during next_frame must request Work on the first poll");
     assert!(!s.renderer_mut().pending_root_publishes_on_scan.get());
     s.frame(2, 2).unwrap();

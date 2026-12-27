@@ -344,6 +344,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     animation_origin_ns: Option<u64>,
     animation_time: f32,
     animation_seed: f32,
+    effects_paused: bool,
     evaluation_context: layer_core::authored::EvaluationContext,
     metrics: EngineMetrics,
     #[cfg(any(test, feature = "bench"))]
@@ -492,6 +493,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             animation_origin_ns: None,
             animation_time: evaluation_context.elapsed,
             animation_seed: evaluation_context.elapsed,
+            effects_paused: false,
             evaluation_context,
             metrics: EngineMetrics::default(),
             #[cfg(any(test, feature = "bench"))]
@@ -547,7 +549,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
-            animation_seed:_,evaluation_context:_,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
+            animation_seed:_,effects_paused:_,evaluation_context:_,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
         if self.session_capture_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
         }
@@ -1820,7 +1822,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 backend
             };
         }
-        let engine = if self.has_pending_input() || self.has_active_stroke() || self.presented_scene().has_animated_effects() || self.wet.flowing() {
+        let engine = if self.has_pending_input() || self.has_active_stroke() || self.plays_effects() || self.wet.flowing() {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
             FrameDemand::Work
@@ -1829,8 +1831,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         };
         engine.sooner(backend)
     }
+    fn plays_effects(&self) -> bool {
+        !self.effects_paused && self.presented_scene().has_animated_effects()
+    }
+    pub fn pause_effects(&mut self, paused: bool) {
+        if self.effects_paused != paused {
+            self.effects_paused = paused;
+            self.animation_origin_ns = None;
+            self.animation_seed = self.animation_time;
+        }
+    }
     pub fn only_moving_effects(&self) -> bool {
-        self.presented_scene().has_animated_effects() && !self.has_pending_input() && !self.has_active_stroke()
+        self.plays_effects() && !self.has_pending_input() && !self.has_active_stroke()
             && !self.wet.flowing() && !self.document_edits_queued() && !self.waits_on_backend()
     }
     fn waits_on_backend(&self) -> bool {
@@ -3469,7 +3481,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.composite_all |= rebuilt;
         crate::symmetry::place_copies(&mut self.batches, &mut self.dabs);
 
-        let time = timestamp_ns.filter(|now| *now != 0).map_or(self.animation_time, |now| {
+        let time = timestamp_ns.filter(|now| *now != 0 && !self.effects_paused).map_or(self.animation_time, |now| {
             self.animation_seed + now.saturating_sub(*self.animation_origin_ns.get_or_insert(now)) as f32 * 1e-9
         });
         let (steps, live_work) = self.plan_frame_steps();

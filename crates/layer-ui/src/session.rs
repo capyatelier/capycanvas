@@ -363,7 +363,6 @@ pub struct UiSession<R: CanvasRenderer> {
     pen_contact: bool,
     discarded_contacts: Vec<u64>,
     rendering_suspended: bool,
-    window_hidden: bool,
     frame_clock: Option<(u64, web_time::Instant)>,
     storage_activity:layer_core::package::session_store::CompactionActivity,
     drawing_switch_pending: bool,
@@ -702,7 +701,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             finger: finger_input::FingerInput::new(platform),
             discarded_contacts: Vec::new(),
             rendering_suspended: false,
-            window_hidden: false,
             frame_clock: None,
             storage_activity:Default::default(),
             drawing_switch_pending: false,
@@ -6746,13 +6744,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.animating_view() || self.paper_preview.active()
     }
     pub fn frame_demand(&self) -> FrameDemand {
-        if self.window_hidden { return FrameDemand::Wait; }
         let demand = self.frame_demand_raw();
         self.sync_shader_idle(demand);
         demand
     }
     pub(crate) fn frame_demand_raw(&self) -> FrameDemand {
-        if self.window_hidden { return FrameDemand::Wait; }
         if self.ui_animating() { return FrameDemand::Animate; }
         let engine = self.engine.frame_demand();
         engine.sooner(self.ui_work_demand())
@@ -6780,7 +6776,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let nanos = |duration: std::time::Duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         anchor_ns.saturating_add(nanos(deadline.saturating_duration_since(anchor))).saturating_sub(nanos(anchor.saturating_duration_since(deadline)))
     }
-    pub fn set_window_hidden(&mut self, hidden: bool) { self.window_hidden = hidden; }
+    pub fn set_window_hidden(&mut self, hidden: bool) { self.engine.pause_effects(hidden); }
     fn ui_work_pending(&self) -> bool {
         self.input_ui_pending() || self.effect_analyses.busy() || (self.histogram.demand && !self.histogram.settled) || (self.tonal_histogram.demand && !self.tonal_histogram.settled)
             || (!self.rendering_suspended && self.papers.pending.as_ref().is_some_and(|pending| pending.image.is_some()))

@@ -4435,7 +4435,7 @@ impl Worker {
     }
     fn release_frames(&self, report: &Arc<FrameReport>, count: &Arc<AtomicUsize>, admitted: usize) {
         self.wake.canvas_frames_submitted(admitted);
-        if self.platform.release_after_gpu || !self.drawing_presented() {
+        if self.platform.release_after_gpu || self.hidden || !self.drawing_presented() {
             let count = Arc::clone(count);
             let wake = Arc::clone(&self.wake);
             let presented_chrome = Arc::clone(&self.presented_chrome);

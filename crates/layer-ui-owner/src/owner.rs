@@ -2741,6 +2741,7 @@ impl OwnerRuntime {
 
     fn lifecycle(&mut self, state: Lifecycle) {
         self.session.renderer_mut().set_hidden(!state.presents());
+        self.session.set_window_hidden(!state.presents());
         self.needs_present |= state.presents();
         if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {
             self.on_gallery_watched();
@@ -9172,6 +9173,37 @@ mod tests {
             owner.turn();
             assert_eq!(owner.worker.hidden(), hidden);
         }
+    }
+
+    #[test]
+    fn a_playing_filter_rests_while_its_window_is_hidden_and_goes_on_from_there() {
+        use layer_render::FrameDemand;
+        let mut owner = super::fixture::OwnerFixture::new([1280, 800]);
+        let play_ready = |owner: &mut super::fixture::OwnerFixture| {
+            owner.turn();
+            owner.worker.show_drawing();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            for _ in 0..8 { owner.turn(); }
+        };
+        play_ready(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Histogram });
+        owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "vhs".into() } });
+        play_ready(&mut owner);
+        assert!(owner.session().engine().animation_time() > 0.0);
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate);
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        play_ready(&mut owner);
+        assert!(!owner.runtime().waiting_for_worker && !owner.session().engine().has_pending_document_edits());
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Wait, "a hidden window draws the edit and asks for no more frames");
+        let rested = owner.session().engine().animation_time();
+        owner.settle(64);
+        assert_eq!(owner.session().engine().animation_time(), rested);
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        for _ in 0..8 { owner.turn(); }
+        let resumed = owner.session().engine().animation_time() - rested;
+        assert!((0.0..0.5).contains(&resumed) && resumed > 0.0, "the filter goes on where it rested: {resumed}");
+        assert_eq!(owner.session().frame_demand(), FrameDemand::Animate);
     }
 
     #[test]

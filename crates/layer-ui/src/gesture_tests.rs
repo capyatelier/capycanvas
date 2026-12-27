@@ -1607,7 +1607,7 @@ fn row_alpha_lock_toggle_preserves_target_and_has_one_undo_step() {
 }
 
 #[test]
-fn held_fingers_wait_for_their_repeat_deadline_and_a_hidden_window_waits() {
+fn held_fingers_wait_for_their_repeat_deadline() {
     let mut s = session(Platform::Android);
     finger(&mut s, 10, ContactPhase::Down, [300., 400.], 0);
     finger(&mut s, 11, ContactPhase::Down, [400., 400.], 10);
@@ -1615,10 +1615,6 @@ fn held_fingers_wait_for_their_repeat_deadline_and_a_hidden_window_waits() {
     let demand = s.frame_demand();
     let layer_render::FrameDemand::WaitUntil(deadline) = demand else { panic!("held fingers must wait for their repeat, not poll: {demand:?}") };
     assert_eq!(s.clock_deadline_ns(deadline, 1_020_000_000), 1_410_000_000);
-    s.set_window_hidden(true);
-    assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
-    s.set_window_hidden(false);
-    assert_eq!(s.frame_demand(), demand);
 }
 
 #[test]

@@ -150,6 +150,8 @@ impl WgpuRasterizer {
 impl SnapshotGpu {
     pub fn memory_snapshot(&self) -> Option<layer_render::MemorySnapshot> { self.factory.memory_snapshot() }
     pub fn budget_snapshot(&self) -> Option<std::sync::Arc<layer_render::MemoryBudgetSummary>> { self.factory.budget_snapshot() }
+    #[cfg(feature = "test-support")]
+    pub fn on_gpu_done(&self, callback: impl FnOnce() + Send + 'static) { self.device.on_queue_done(&self.queue, callback); }
     /// A host observation for stale asynchronous candidates; policy lives in
     /// the shared workflow, while surface/device lifetime remains host-owned.
     pub fn same_device(&self, other: &Self) -> bool {
