@@ -2832,6 +2832,33 @@ fn r4_dabs(brush: &BrushSnapshot, target: layer_core::SourceTarget, points: impl
 }
 
 #[test]
+fn live_edit_previews_a_wide_mixing_brush_with_a_second_tip() {
+    let extent = [2048u32, 1024];
+    let doc = Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (mut producer, consumer) = input_queue(256);
+    let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+
+    let mut brush = default_brush(DefaultBrushPreset::HogFlat);
+    brush.diameter = 110.0;
+    brush.stabilization.strength = 0.0;
+    let mut second = layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, ..Default::default() };
+    second.brush.tip = BrushTip::AnalyticEllipse;
+    brush.second_brush = Some(second);
+    set_brush_with_contact(&mut engine, brush.clone(), DefaultBrushPreset::HogFlat as u32);
+    let points: Vec<[f32; 2]> = (0..=16).map(|i| [500.0 + i as f32 * 60.0, 512.0]).collect();
+    push_captured_stroke(&mut producer, &mut engine, 100, &points);
+    now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+
+    brush.diameter = 512.0;
+    assert_eq!(engine.preview_last_stroke(1, LiveBrushEdit::replace(brush)), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut engine);
+    drive_until_settled(&mut engine, now);
+    assert!(engine.backend().stamp.has_preview(), "the wider stroke is on screen before the edit is let go");
+}
+
+#[test]
 fn live_edit_r4_second_tip_streams_share_the_grid_within_both_limits() {
     let extent = [256u32, 256];
     let target = Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
@@ -3259,8 +3286,12 @@ fn live_edit_r3_release_during_split_pan_and_timing_feedback() {
         assert!(held_settle_job.is_settle);
 
         e.set_view(panned_view(11.0), ViewTransform::IDENTITY);
-        e.render_frame_at(now).unwrap();
-        e.backend_mut().wait_idle().unwrap();
+        for _ in 0..8 {
+            e.render_frame_at(now).unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            if e.backend().frame_demand() != layer_render::FrameDemand::Work { break; }
+            now += 16_000_000;
+        }
         assert_display_eq(
             &display_at(&e, &mut pres, panned_view(11.0)),
             &ctrl_orig_pan11,

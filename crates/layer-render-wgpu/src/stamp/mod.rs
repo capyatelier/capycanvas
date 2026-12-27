@@ -1951,8 +1951,8 @@ impl StampEngine {
         }
     }
 
-    fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, modes: &[StorageMode], count: usize) -> bool {
-        let Some(total) = modes.iter().try_fold(0u64, |sum, &mode| {
+    fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, demand: &[(StorageMode, usize)]) -> bool {
+        let Some(total) = demand.iter().try_fold(0u64, |sum, &(mode, count)| {
             let reclaimed = self.active.as_ref().filter(|a| {
                 a.last_preview_submission.as_ref().is_none_or(|sub| sub.complete())
             }).map_or(0, |a| {
@@ -4525,22 +4525,20 @@ impl WgpuRasterizer {
                 }
             }
         }
-        let needed = (slots.len() * (1 + usize::from(edged))).saturating_add(second_needed);
-        let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
         let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
-        if needed as u32 > max_slots
-            || !preview_request_fits(planned_storage, needed, packed, raw_slice.len())
-            || (wet_mix && needed as u32 > preview_max_slots(&self.device, StorageMode::Scalar).max(1))
+        let fields = slots.len() * (usize::from(wet_mix) + usize::from(edged)) + second_needed;
+        let apart = wet_mix || planned_storage != StorageMode::Scalar;
+        let demand = if apart { [(planned_storage, slots.len()), (StorageMode::Scalar, fields)] } else { [(planned_storage, slots.len() + fields), (StorageMode::Scalar, 0)] };
+        if demand.iter().any(|&(mode, count)| count as u32 > preview_max_slots(&self.device, mode).max(1))
+            || !preview_request_fits(planned_storage, demand[0].1, packed, raw_slice.len())
         {
             return StampPreviewPreflight::Refused;
         }
-        let apart = wet_mix || (planned_storage != StorageMode::Scalar && (edged || second.is_some()));
-        let modes: &[StorageMode] = if apart { &[planned_storage, StorageMode::Scalar] } else { &[planned_storage] };
-        if self.stamp.can_alloc_preview_modes(&self.device, modes, needed) {
+        if self.stamp.can_alloc_preview_modes(&self.device, &demand) {
             return StampPreviewPreflight::Ready;
         }
-        let needed_bytes = modes.iter().fold(0u64, |sum, &mode| {
-            sum.saturating_add(u64::from(preview_initial_cap(&self.device, mode, needed)) * mode.slot_bytes())
+        let needed_bytes = demand.iter().filter(|(_, count)| *count > 0).fold(0u64, |sum, &(mode, count)| {
+            sum.saturating_add(u64::from(preview_initial_cap(&self.device, mode, count)) * mode.slot_bytes())
         });
         if self.stamp.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
             StampPreviewPreflight::Refused
