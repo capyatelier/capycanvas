@@ -97,7 +97,7 @@ fn rust_avif_export_checks_admission_cancellation_and_pixel_errors() {
             read,
         )
     };
-    assert!(attempt(1024, rows).unwrap_err().contains("memory budget"));
+    assert_eq!(attempt(1024, rows).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
     cancel.store(true, Ordering::Release);
     assert!(
         attempt(128 * 1024 * 1024, rows)

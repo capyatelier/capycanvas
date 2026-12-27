@@ -274,7 +274,7 @@ fn baseline_60mp_jpeg_checks_full_image_memory_before_decoding() {
         },
     )
     .unwrap_err();
-    assert!(error.contains("codec memory budget"), "{error}");
+    assert_eq!(error, layer_core::DRAWING_MEMORY_EXCEEDED);
     let source = read_photo(
         Cursor::new(bytes),
         DecodeLimits {
@@ -366,7 +366,7 @@ fn external_progressive_and_oriented_jpeg_match_reference_samples_and_budget() {
             },
         )
         .unwrap_err();
-        assert!(error.contains("codec memory budget"), "{name}: {error}");
+        assert_eq!(error, layer_core::DRAWING_MEMORY_EXCEEDED, "{name}");
     }
     let file =
         || std::io::BufReader::new(std::fs::File::open(dir.join("progressive-60mp.jpg")).unwrap());
@@ -378,7 +378,7 @@ fn external_progressive_and_oriented_jpeg_match_reference_samples_and_budget() {
         },
     )
     .unwrap_err();
-    assert!(error.contains("codec memory budget"), "{error}");
+    assert_eq!(error, layer_core::DRAWING_MEMORY_EXCEEDED);
     let source = read_photo(
         file(),
         DecodeLimits {
@@ -416,14 +416,10 @@ fn export_budget_rejects_before_requesting_rows_or_writing_output() {
         |_, _| panic!("over-budget export requested pixels"),
     )
     .unwrap_err();
-    assert!(error.contains("codec memory budget"));
+    assert_eq!(error, layer_core::DRAWING_MEMORY_EXCEEDED);
     assert!(output.is_empty());
     jpeg_codec::admit([8, 8], 3, 0, 3 * 1024 * 1024).unwrap();
-    assert!(
-        jpeg_codec::admit([8, 8], 3, 512 * 1024, 3 * 1024 * 1024)
-            .unwrap_err()
-            .contains("codec memory budget")
-    );
+    assert_eq!(jpeg_codec::admit([8, 8], 3, 512 * 1024, 3 * 1024 * 1024).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
 }
 
 fn encoded_jpeg(extent: [u32; 2], settings: impl FnOnce(libjpeg_turbo_rs::Encoder<'_>) -> libjpeg_turbo_rs::Encoder<'_>) -> Vec<u8> {
@@ -495,7 +491,7 @@ fn a_jpeg_beyond_the_headroom_is_refused_before_decoding() {
     });
     let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(12 << 20));
     let error = admit_decode(&mut Cursor::new(&bytes), limits, &budget).err().unwrap();
-    assert!(error.contains("codec memory budget"), "{error}");
+    assert_eq!(error, layer_core::DRAWING_MEMORY_EXCEEDED);
 }
 
 #[test]

@@ -23,7 +23,7 @@ pub(super) fn encode(
     }
     let pixels = u64::from(extent[0].div_ceil(64) * 64) * u64::from(extent[1].div_ceil(64) * 64);
     if pixels * 192 + 16 * 1024 * 1024 > budget as u64 {
-        return Err("AVIF encoder exceeds the codec budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     if quality == 100 {
         use oxideav_av1::encoder::{

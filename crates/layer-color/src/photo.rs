@@ -262,7 +262,7 @@ pub fn admit_decode(
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
     let (limits, bytes) = match need? {
         Some(need) if need > limits.codec_bytes => {
-            return Err(format!("{}: estimated decode memory {need} exceeds limit {}", jpeg_codec::MEMORY_ERROR, limits.codec_bytes));
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         Some(need) => (DecodeLimits { codec_bytes: need, source_bytes: limits.source_bytes.min(need), ..limits }, need),
         None => {
@@ -480,8 +480,14 @@ fn swap_u16(bytes: &mut [u8]) {
         code.swap(0, 1);
     }
 }
-fn err(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn err(error: impl std::fmt::Display + 'static) -> String {
+    let codec: &dyn std::any::Any = &error;
+    let out_of_memory = matches!(codec.downcast_ref(), Some(tiff::TiffError::LimitsExceeded))
+        || matches!(codec.downcast_ref(), Some(png::DecodingError::LimitsExceeded))
+        || matches!(codec.downcast_ref(), Some(gif::DecodingError::OutOfMemory))
+        || matches!(codec.downcast_ref(), Some(image_webp::DecodingError::MemoryLimitExceeded))
+        || matches!(codec.downcast_ref(), Some(libjpeg_turbo_rs::JpegError::AllocationFailed { .. }));
+    if out_of_memory { layer_core::DRAWING_MEMORY_EXCEEDED.into() } else { error.to_string() }
 }
 /// Delivered ICC bytes; built-in spaces describe gray samples with a gray profile.
 fn delivery_icc(interpretation: &SourceInterpretation) -> Result<Vec<u8>, String> {

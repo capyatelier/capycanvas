@@ -13864,7 +13864,7 @@ mod tests {
             let err = layer_color::photo::read_photo_detailed_with_cancel(std::io::Cursor::new(drawing.webp), limits, &cancel)
                 .err()
                 .expect("header-only budget stops before pixel decode");
-            assert_eq!(err, "The decoded image exceeds the codec budget", "{expected_name}");
+            assert_eq!(err, layer_core::DRAWING_MEMORY_EXCEEDED, "{expected_name}");
         }
     }
 

@@ -373,7 +373,7 @@ pub(super) fn assemble(
             .ok_or("AVIF file size overflow")?;
     }
     if at > budget || at > u32::MAX as usize {
-        return Err("AVIF output exceeds its memory budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let mut output = Writer::new(at)?;
     output.put(&ftyp.bytes)?;

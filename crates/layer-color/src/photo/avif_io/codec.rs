@@ -179,7 +179,7 @@ pub(super) fn decode(
         .and_then(|n| n.checked_add(packet_size))
         .ok_or("AV1 workspace size overflow")?;
     if required > budget {
-        return Err("AV1 decoder exceeds the codec budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
     // SAFETY: output points to writable storage of the settings type.

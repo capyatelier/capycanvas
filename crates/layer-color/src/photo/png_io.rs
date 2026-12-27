@@ -65,7 +65,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
     let mut builder = sink.start(extent, interpretation, limits.source_bytes)?;
     if reader.info().interlaced {
         let size = reader.output_buffer_size().filter(|n| *n <= limits.codec_bytes)
-            .ok_or("Interlaced PNG exceeds the decoded-image budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let mut frame = allocate_cancellable(size, cancelled)?;
         reader.next_frame(&mut frame).map_err(io_err)?;
         for (y, row) in frame.chunks_exact_mut(row_bytes).enumerate() {
@@ -299,9 +299,9 @@ fn read_apng(
     };
     let band_bytes = extent_w.checked_mul(pixel_bytes).and_then(|n| n.checked_mul(layer_core::raster::TILE_SIZE as usize)).ok_or("Image size overflow")?;
     let working_bytes = [canvas_bytes, frame_buf_bytes, prev_buf_bytes, band_bytes, tile_scratch_bytes(&meta.interpretation)?, 65536]
-        .into_iter().try_fold(0usize, usize::checked_add).ok_or("The decoded image exceeds the codec budget")?;
+        .into_iter().try_fold(0usize, usize::checked_add).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     if working_bytes > working_limit {
-        return Err("The decoded image exceeds the codec budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let mut retained_bytes = match &meta.interpretation.profile { ColorProfile::Icc(bytes) => bytes.len(), _ => 0 };
     if retained_bytes > limits.source_bytes {
@@ -437,7 +437,7 @@ fn inspect_png(
             scanned = scanned
                 .checked_add(size + 12)
                 .filter(|n| *n <= limits.codec_bytes as u64)
-                .ok_or("PNG metadata exceeds the codec budget")?;
+                .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         }
         match &kind {
             b"IHDR" if extent.is_none() && size == 13 => {

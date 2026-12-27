@@ -4,15 +4,14 @@
 use super::*;
 use libjpeg_turbo_rs::{ColorSpace, Decoder, Encoder, JpegError, PixelFormat, Subsampling};
 
-pub(super) const MEMORY_ERROR: &str = "JPEG exceeds the codec memory budget; use a smaller image";
 const SCRATCH_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const ROW_DECODER_BYTES_PER_COLUMN: usize = 64;
 
 pub(super) fn read_bounded(mut input: impl Read + Seek, budget: usize) -> Result<Vec<u8>, String> {
     let length = remaining(&mut input)?;
-    let length = usize::try_from(length).ok().filter(|n| *n <= budget).ok_or(MEMORY_ERROR)?;
+    let length = usize::try_from(length).ok().filter(|n| *n <= budget).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| MEMORY_ERROR)?;
+    bytes.try_reserve_exact(length).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     bytes.resize(length, 0);
     input.read_exact(&mut bytes).map_err(err)?;
     Ok(bytes)
@@ -170,7 +169,7 @@ pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>
     let interpretation = SourceInterpretation { channels, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
     let tile = layer_core::raster::TILE_SIZE as u64;
     let tiles = width.div_ceil(tile) * height.div_ceil(tile)
-        * layer_core::raster::TileBlob::max_compressed_len(interpretation.descriptor()).ok_or(MEMORY_ERROR)? as u64;
+        * layer_core::raster::TileBlob::max_compressed_len(interpretation.descriptor()).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)? as u64;
     let decoding = if in_rows {
         width * ROW_DECODER_BYTES_PER_COLUMN as u64 + tiles * (1 + u64::from(turned))
     } else {
@@ -178,7 +177,7 @@ pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>
         (pixels * (output + components) + coefficients).max(pixels * output + tiles).max(2 * tiles)
     };
     let need = length + 3 * metadata + SCRATCH_BYTES as u64 + width * output * tile + decoding;
-    usize::try_from(need).map(Some).map_err(|_| MEMORY_ERROR.into())
+    usize::try_from(need).map(Some).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED.into())
 }
 
 pub(super) fn decoder(
@@ -193,7 +192,7 @@ pub(super) fn decoder(
             held.saturating_add(metadata.saturating_mul(3))
                 .saturating_add(SCRATCH_BYTES),
         )
-        .ok_or(MEMORY_ERROR)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let mut decoder = Decoder::new_with_limits(
         bytes,
         libjpeg_turbo_rs::DecodeLimits {
@@ -239,14 +238,14 @@ pub(super) fn admit(
     let len = (extent[0] as usize)
         .checked_mul(extent[1] as usize)
         .and_then(|n| n.checked_mul(channels))
-        .ok_or(MEMORY_ERROR)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let working = len
         .checked_mul(8)
         .and_then(|v| v.checked_add(SCRATCH_BYTES))
-        .ok_or(MEMORY_ERROR)?
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?
         .saturating_add(metadata.saturating_mul(4));
     if working > budget {
-        return Err(MEMORY_ERROR.into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     Ok(len)
 }

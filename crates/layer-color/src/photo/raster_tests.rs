@@ -371,10 +371,10 @@ fn new_raster_formats_reject_corruption_budgets_and_cancelled_io() {
             codec_bytes: 100,
             ..limits()
         };
-        assert!(
+        assert_eq!(
             read_photo(Cursor::new(&file), budget)
-                .unwrap_err()
-                .contains("budget")
+                .unwrap_err(),
+            layer_core::DRAWING_MEMORY_EXCEEDED,
         );
         let budget = DecodeLimits {
             source_bytes: 1,
@@ -419,10 +419,10 @@ fn new_raster_formats_reject_corruption_budgets_and_cancelled_io() {
     let mut bmp = bmp_v5(&[]);
     put32(&mut bmp, 18, 32768);
     put32(&mut bmp, 22, 32768);
-    assert!(
+    assert_eq!(
         read_photo(Cursor::new(bmp), limits())
-            .unwrap_err()
-            .contains("budget")
+            .unwrap_err(),
+        layer_core::DRAWING_MEMORY_EXCEEDED,
     );
     let mut webp = animated_webp();
     webp[20] |= 0x20;
@@ -695,7 +695,7 @@ fn gif_multiframe_admission_caps_budgets_corruption_and_cancellation() {
     assert_eq!(read_photo_layers(Cursor::new(&lone_keep), prev_tight, &cancel).unwrap().frames.len(), 1);
     assert_eq!(read_photo_layers(Cursor::new(&lone_prev), prev_tight, &cancel).unwrap().frames.len(), 1);
     assert_eq!(read_photo_layers(Cursor::new(&trailing_prev), prev_tight, &cancel).unwrap().frames.len(), 2);
-    assert!(read_photo_layers(Cursor::new(&active_prev), prev_tight, &cancel).err().unwrap().contains("budget"));
+    assert_eq!(read_photo_layers(Cursor::new(&active_prev), prev_tight, &cancel).err().unwrap(), layer_core::DRAWING_MEMORY_EXCEEDED);
 
     let thumb_limits = DecodeLimits { source_bytes: 256 << 20, codec_bytes: 256 << 20, dimension: 16_384 };
     let wide_3200 = encode_gif_frames(3200, 3200, &[0, 0, 255, 255, 0, 0], None, &[(0, 0, 3200, 3200, None, None, D::Keep, false, vec![1; 3200 * 3200])]);

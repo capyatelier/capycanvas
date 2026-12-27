@@ -13,7 +13,6 @@ pub const WEBP_MAX_DIMENSION: u32 = 16384;
 pub const WEBP_SIZE_LIMIT: &str = "WebP export is limited to 16,384 pixels per side";
 /// Gathered rows, the encoder's RGBA working copy and its buffered frame.
 const WEBP_ENCODE_BYTES_PER_PIXEL: usize = 12;
-const MEMORY_ERROR: &str = "WebP exceeds the codec memory budget; use a smaller image";
 
 /// Encodes straight 8-bit RGB or RGBA rows as lossless VP8L, with ICC, Exif and
 /// XMP chunks. The encoder needs the whole frame: rows are gathered
@@ -56,11 +55,11 @@ pub async fn write_webp_rows_async(
         .checked_mul(WEBP_ENCODE_BYTES_PER_PIXEL)
         .and_then(|bytes| bytes.checked_add(icc.len() + exif.len() + xmp.len()));
     if admission.is_none_or(|bytes| bytes > codec_bytes) {
-        return Err(MEMORY_ERROR.into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let len = row_bytes * extent[1] as usize;
     let mut pixels = Vec::new();
-    pixels.try_reserve_exact(len).map_err(|_| MEMORY_ERROR)?;
+    pixels.try_reserve_exact(len).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     pixels.resize(len, 0);
     for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
         read_row.read_row(y as u32, row).await?;
@@ -75,7 +74,7 @@ pub async fn write_webp_rows_async(
 pub fn decode_rgba8_webp(bytes: &[u8]) -> Result<([u32; 2], Vec<u8>), String> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(err)?;
     let (width, height) = decoder.dimensions();
-    let mut pixels = vec![0; decoder.output_buffer_size().ok_or(MEMORY_ERROR)?];
+    let mut pixels = vec![0; decoder.output_buffer_size().ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?];
     decoder.read_image(&mut pixels).map_err(err)?;
     if !decoder.has_alpha() {
         pixels = pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
@@ -266,7 +265,7 @@ fn read_animated(
         .ok_or("Image size overflow")?;
     let tile_scratch = tile_scratch_bytes(&interpretation)?;
     let encoded_work = usize::try_from(encoded.saturating_mul(2))
-        .map_err(|_| "The decoded image exceeds the codec budget")?;
+        .map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let entropy_budget = working_limit / 4;
     let margin = (1024 * 1024).min(working_limit / 4).max(65536);
     let working_bytes = [
@@ -281,9 +280,9 @@ fn read_animated(
     ]
     .into_iter()
     .try_fold(0usize, usize::checked_add)
-    .ok_or("The decoded image exceeds the codec budget")?;
+    .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     if working_bytes > working_limit {
-        return Err("The decoded image exceeds the codec budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     if retained_bytes > limits.source_bytes {
         return Err(layer_core::MEMORY_BUDGET_EXCEEDED.into());

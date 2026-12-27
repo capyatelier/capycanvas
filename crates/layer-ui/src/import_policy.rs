@@ -205,7 +205,7 @@ impl ImportSource {
         if length <= self.input_bytes_limit(project, photo) { return Ok(()); }
         Err(match self {
             Self::Master => "Package stream exceeds admission limit",
-            Self::Photo => "The encoded image exceeds the codec budget",
+            Self::Photo => layer_core::DRAWING_MEMORY_EXCEEDED,
             Self::Psd => crate::import_report::PSD_ERROR_TOO_LARGE,
         }.into())
     }
@@ -1398,7 +1398,7 @@ mod tests {
         assert!(result.is_err());assert_eq!(calls.load(Ordering::Relaxed),0);
         let limits=layer_color::photo::DecodeLimits {codec_bytes:1000,..photo_limits()};
         let result=read_import_backing(backing,ImportIntent::Open,Default::default(),name,Default::default(),limits,&Default::default());
-        assert!(result.err().unwrap().contains("encoded image exceeds"));
+        assert_eq!(result.err().unwrap(),layer_core::DRAWING_MEMORY_EXCEEDED);
         assert_eq!(calls.load(Ordering::Relaxed),1);
     }
     fn native_with_preview(document: &Document, preview: layer_core::package::preview::Preview) -> Vec<u8> {

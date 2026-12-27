@@ -174,7 +174,7 @@ pub(super) fn read_source(bytes: &[u8]) -> Result<Metadata, String> {
             }
             retained += segment.len() - 14;
             if retained > crate::MAX_ICC_BYTES {
-                return Err("JPEG ICC profile exceeds the memory budget".into());
+                return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
             }
             total = Some(count);
             chunks.insert(sequence, &segment[14..]);

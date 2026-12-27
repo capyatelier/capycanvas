@@ -33,7 +33,7 @@ async fn rasterize_using(source:&SourceImage,color:DocumentColor,max_bytes:usize
         && source.interpretation.profile == target.profile
     {
         if source.resident_bytes() > max_bytes {
-            return Err("Rasterized image exceeds the memory budget".into());
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         let mut result = source.clone();
 

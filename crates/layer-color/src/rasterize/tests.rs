@@ -151,10 +151,10 @@ fn conversion_clipping_cancellation_and_limits_leave_original_intact() {
     );
     assert_eq!(checks, 4);
     assert_eq!(original, snapshot);
-    assert!(
+    assert_eq!(
         rasterize_source(&original, color, 1, || false)
-            .unwrap_err()
-            .contains("budget")
+            .unwrap_err(),
+        layer_core::DRAWING_MEMORY_EXCEEDED,
     );
     assert_eq!(original, snapshot);
     let (result, stats) = rasterize_source(&original, color, 4 * 1024 * 1024, || false).unwrap();

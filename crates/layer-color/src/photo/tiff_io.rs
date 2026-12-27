@@ -237,7 +237,7 @@ pub(super) fn read_tiff(
         let size = row_bytes
             .checked_mul(height as usize)
             .filter(|n| *n <= limits.codec_bytes)
-            .ok_or("TIFF chunk band exceeds the codec memory budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let mut band = vec![0; size];
         for cx in 0..columns {
             let index = cy * columns + cx;

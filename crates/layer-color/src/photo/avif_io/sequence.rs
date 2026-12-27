@@ -88,7 +88,7 @@ impl<'a> Sequence<'a> {
         if let Some(alpha) = &self.alpha {
             let remaining = budget
                 .checked_sub(image.pixels.len() * 8)
-                .ok_or("AVIF alpha track exceeds the codec budget")?;
+                .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
             let alpha_image = super::decode_coded(
                 alpha.sample,
                 &alpha.properties,

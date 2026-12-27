@@ -242,9 +242,9 @@ fn exr_rgb_white_scaling_lossless_codecs_and_unsupported_metadata() {
     let mut malformed = Vec::from([0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]);
     malformed.extend_from_slice(b"oversized\0string\0");
     malformed.extend_from_slice(&u32::MAX.to_le_bytes());
-    assert!(
+    assert_eq!(
         read_photo(Cursor::new(malformed), crate::photo::DecodeLimits::from_memory_budget(crate::photo::PhotoMemoryBudget::from_limit(1 << 30)))
-            .unwrap_err()
-            .contains("budget")
+            .unwrap_err(),
+        layer_core::DRAWING_MEMORY_EXCEEDED,
     );
 }

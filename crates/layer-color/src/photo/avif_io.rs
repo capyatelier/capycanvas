@@ -84,7 +84,7 @@ fn pixels(extent: [u32; 2], budget: usize) -> Result<Vec<[u16; 4]>, String> {
         .checked_mul(extent[1] as usize)
         .ok_or("AVIF image size overflow")?;
     if count.checked_mul(8).is_none_or(|n| n > budget) {
-        return Err("AVIF image exceeds the codec budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let mut out = Vec::new();
     out.try_reserve_exact(count)
@@ -134,7 +134,7 @@ fn decode_coded(
     let mut output = pixels(extent, budget)?;
     let remaining = budget
         .checked_sub(output.len() * 8)
-        .ok_or("AVIF codec budget is too small")?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let plane = codec::decode(payload, &config[4..], extent, remaining, cancel)?;
     if config_depth(config)? != plane.depth || p.bits.is_some_and(|v| v != plane.depth) {
         return Err("AVIF precision disagrees with its AV1 data".into());
@@ -219,7 +219,7 @@ fn decode_item(
                 };
                 let budget = budget
                     .checked_sub(owned)
-                    .ok_or("AVIF item exceeds the codec budget")?;
+                    .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
                 if &item.kind == b"hvc1" {
                     if p.channels == Some(4) && alpha_item(container, id)?.is_none() {
                         return Err("HEIF declares alpha without an auxiliary image".into());
@@ -257,7 +257,7 @@ fn decode_item(
                 let mut characteristics = None;
                 let remaining = budget
                     .checked_sub(output.len() * 8)
-                    .ok_or("AVIF grid exceeds the codec budget")?;
+                    .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
                 for (i, &tile) in tiles.iter().enumerate() {
                     let tile_p = Properties::read(container, tile)?;
                     if tile_p.geometry != Geometry::default() {
@@ -338,7 +338,7 @@ fn decode_item(
                 }
                 let remaining = budget
                     .checked_sub(image.pixels.len() * 8)
-                    .ok_or("AVIF alpha exceeds the codec budget")?;
+                    .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
                 let alpha = decode_item(container, alpha_id, None, true, stack, remaining, cancel)?;
                 image.merge_alpha(&alpha, cancel)?;
                 image.premultiplied = container.targets(id, b"prem")?.contains(&alpha_id);
@@ -422,7 +422,7 @@ fn read_rendition(
         .and_then(|n| n.checked_sub(container.metadata_bytes))
         .and_then(|n| n.checked_sub(band))
         .and_then(|n| n.checked_sub(properties.icc.map_or(0, |v| v.len())))
-        .ok_or("AVIF exceeds the codec budget")?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     if properties
         .color
         .is_some_and(|c| matches!(c.cicp[1], 16 | 18))

@@ -129,7 +129,7 @@ impl Budget<'_> {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or("AVIF metadata exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         self.used += bytes;
         self.records += count;
         let mut out = Vec::new();
@@ -146,7 +146,7 @@ impl Budget<'_> {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or("AVIF metadata exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         self.used += bytes;
         self.records += 1;
         out.try_reserve_exact(1)
@@ -652,7 +652,7 @@ impl<'a> Container<'a> {
             size = size
                 .checked_add(part(extent)?.len())
                 .filter(|&v| v <= budget)
-                .ok_or("AVIF item exceeds the codec budget")?;
+                .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         }
         if loc.extents.len() == 1 {
             return Ok(Cow::Borrowed(part(loc.extents[0])?));

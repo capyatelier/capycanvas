@@ -143,7 +143,7 @@ pub enum SetupProblem {
     Side(u32),
     Memory,
 }
-pub const DRAWING_MEMORY_EXCEEDED: &str = "drawing_memory_exceeded";
+pub use layer_core::DRAWING_MEMORY_EXCEEDED;
 impl SetupProblem {
     pub(crate) fn error(self, l: &Localizer) -> String {
         if self == Self::Memory { DRAWING_MEMORY_EXCEEDED.into() } else { self.message(l) }

@@ -44,7 +44,7 @@ fn preflight(input: &mut (impl Read + Seek), budget: usize) -> Result<(), String
             Read::read_exact(input, &mut b).map_err(err)?;
             *used += 1;
             if *used > limit {
-                return Err("OpenEXR header exceeds the memory budget".into());
+                return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
             }
             if b[0] == 0 {
                 return Ok(n);
@@ -62,7 +62,7 @@ fn preflight(input: &mut (impl Read + Seek), budget: usize) -> Result<(), String
             .and_then(|v| v.checked_add(size))
             .ok_or("Invalid OpenEXR header")?;
         if used > limit {
-            return Err("OpenEXR header exceeds the memory budget".into());
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         std::io::copy(&mut input.take(size as u64), &mut std::io::sink()).map_err(err)?;
     }
@@ -149,7 +149,7 @@ pub(super) fn read_exr(
         .and_then(|n| n.checked_add(1024 * 1024))
         .ok_or("OpenEXR size overflow")?;
     if scratch > limits.codec_bytes {
-        return Err("OpenEXR decoding exceeds the memory budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let mut builder = SourceBuilder::new(
         extent,

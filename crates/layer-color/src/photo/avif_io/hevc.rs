@@ -102,7 +102,7 @@ pub(super) fn decode(
     }
     let record = properties.hevc.ok_or("Missing HEIF HEVC configuration")?;
     if record.len().saturating_add(64 * 24) > budget {
-        return Err("HEVC configuration exceeds the codec memory budget".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     let (length_size, parameter_sets) = configuration(record)?;
     // Validate every length/header before rebuilding Annex B. This also bounds
@@ -149,7 +149,7 @@ pub(super) fn decode(
         + 1024 * 1024;
     let remaining = (budget as u64)
         .checked_sub(scratch)
-        .ok_or("HEVC exceeds the codec memory budget")?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let mut annex = Vec::new();
     annex.try_reserve_exact(annex_size).map_err(err)?;
     for ps in parameter_sets {

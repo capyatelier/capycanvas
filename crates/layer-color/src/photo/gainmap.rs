@@ -265,7 +265,7 @@ mod tests {
                 &cancel,
                 |_, row| { reads += 1; row.fill([2., 0.5, 0.25, 1.]); Ok(()) },
             );
-            assert!(result.unwrap_err().contains("memory budget"));
+            assert_eq!(result.unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
             assert_eq!(reads, 0, "Reject before consuming the captured image");
             let options = GainMapEncodeOptions::from_memory_budget(90,
                 PhotoMemoryBudget { encode_bytes: 128 * 1024 * 1024, ..memory });
@@ -277,7 +277,7 @@ mod tests {
                 &cancel,
                 |_, row| { row.fill([2., 0.5, 0.25, 1.]); Ok(()) },
             );
-            assert!(result.unwrap_err().contains("memory budget"),
+            assert_eq!(result.err().unwrap(), layer_core::DRAWING_MEMORY_EXCEEDED,
                 "Preview decoding must not replace the host's zero allowance with a default");
             let options = GainMapEncodeOptions::from_memory_budget(90,
                 PhotoMemoryBudget::from_limit(512 * 1024 * 1024));

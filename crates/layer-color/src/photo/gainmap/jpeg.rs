@@ -12,7 +12,7 @@ fn admit(extent: [u32; 2], compressed: usize, budget: usize) -> Result<usize, St
         + 8 * 1024 * 1024
         + (compressed as u64).saturating_mul(4);
     if needed > (budget as u64).min(16 * 1024 * 1024 * 1024) {
-        return Err("HDR gain-map output exceeds the available memory budget. Choose a smaller export size.".into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
     Ok(extent[0] as usize * extent[1] as usize)
 }
@@ -89,7 +89,7 @@ pub(super) fn encode(
     limits.codec_bytes = budget
         .encode_bytes
         .checked_sub(master.capacity() * 4)
-        .ok_or(jpeg_codec::MEMORY_ERROR)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let decoded_base = decode(&encoded_base, encoded_base.capacity(), limits, cancel)?;
     let mut gains = LogGain::default();
     for (logs, codes) in master
@@ -182,7 +182,7 @@ impl Pair {
         gain_limits.codec_bytes = limits
             .codec_bytes
             .checked_sub(base.data.capacity())
-            .ok_or(jpeg_codec::MEMORY_ERROR)?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let gain = decode(images.gain, retained, gain_limits, cancel)?;
         Ok(Self {
             base,
@@ -274,7 +274,7 @@ pub(super) fn preview(
     // decoded pair. Reserve their bounded storage before admitting that pair.
     let scratch = u64::from(bounds[0]) * u64::from(bounds[1]) * 128 + 4 * 1024 * 1024;
     limits.codec_bytes = limits.codec_bytes.checked_sub(usize::try_from(scratch).map_err(err)?)
-        .ok_or(jpeg_codec::MEMORY_ERROR)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let pair = Pair::new(&bytes, bytes.capacity(), limits, cancel)?;
     let mut hdr_preview = crate::AreaPreview::new(extent, bounds)?;
     let mut sdr_preview = crate::AreaPreview::new(extent, bounds)?;

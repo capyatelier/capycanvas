@@ -313,7 +313,7 @@ impl SourceBuilder {
             let blob = TileBlob::encode(descriptor, &tile)?;
             self.retained_bytes += blob.resident_bytes();
             if self.retained_bytes > self.max_bytes {
-                return Err("Decoded source exceeds the memory budget".into());
+                return Err(crate::DRAWING_MEMORY_EXCEEDED.into());
             }
             reserve_retained(self.retained_bytes)?;
             self.image

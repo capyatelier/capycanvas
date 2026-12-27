@@ -151,7 +151,7 @@ fn run_job(mut input: impl Read, limits: DecodeLimits, operation: PhotoOperation
         active(cancelled)?;
         let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
         if count == 0 { break; }
-        length = length.checked_add(count).filter(|length| *length <= limits.codec_bytes).ok_or("The encoded image exceeds the codec budget")?;
+        length = length.checked_add(count).filter(|length| *length <= limits.codec_bytes).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         job.input.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
     }
     job.input.rewind().map_err(|e| e.to_string())?;
@@ -325,7 +325,7 @@ mod tests {
         let preview = |bytes| thumbnail(&mut std::io::Cursor::new(frame), admit,
             DecodeLimits { source_bytes: bytes, codec_bytes: bytes, dimension: 16384 }, &AtomicBool::new(false));
         preview(640 << 20).unwrap();
-        assert!(preview(256 << 20).unwrap_err().contains("estimated decode memory"));
+        assert_eq!(preview(256 << 20).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
     }
 
     #[test]

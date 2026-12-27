@@ -55,7 +55,7 @@ impl<R: Read + Seek> Input<R> {
         let end = reader.seek(SeekFrom::End(0)).map_err(err)?;
         let length = end.checked_sub(start).ok_or("Invalid image stream")?;
         if length > limits.codec_bytes as u64 {
-            return Err("The encoded image exceeds the codec budget".into());
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         reader.seek(SeekFrom::Start(start)).map_err(err)?;
         Ok(Self {
@@ -141,7 +141,7 @@ pub(super) fn frame_bytes(
                 .and_then(|v| n.checked_add(v))
         })
         .filter(|n| *n <= limits.codec_bytes)
-        .ok_or("The decoded image exceeds the codec budget")?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     Ok(bytes)
 }
 

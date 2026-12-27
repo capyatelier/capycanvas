@@ -131,7 +131,7 @@ fn webp_refuses_oversize_unsupported_over_budget_and_cancelled_output() {
         ([1, 16385], rgba.clone(), 1 << 30, "16,384"),
         ([4, 4], webp_interpretation(SourceChannels::Rgba, SampleDepth::U16), 1 << 30, "8-bit"),
         ([4, 4], webp_interpretation(SourceChannels::GrayAlpha, SampleDepth::U8), 1 << 30, "RGB"),
-        ([64, 64], rgba.clone(), 1024, "memory budget"),
+        ([64, 64], rgba.clone(), 1024, layer_core::DRAWING_MEMORY_EXCEEDED),
     ] {
         let mut output = Vec::new();
         let error = write_webp_rows(&mut output, extent, &interpretation, &Default::default(), PhotoMemoryBudget::from_limit(available).encode_bytes, |_, _| {
@@ -149,7 +149,7 @@ fn webp_refuses_oversize_unsupported_over_budget_and_cancelled_output() {
         })
     };
     assert!(fits(admitted).is_ok());
-    assert!(fits(admitted - 1).unwrap_err().contains("memory budget"));
+    assert_eq!(fits(admitted - 1).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED);
     let mut output = Vec::new();
     super::test_support::assert_provider_failure("Export cancelled", |provider| {
         write_webp_rows(&mut output, [513, 257], &rgba, &Default::default(), PhotoMemoryBudget::from_limit(1 << 30).encode_bytes, provider)

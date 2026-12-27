@@ -232,19 +232,18 @@ fn interrupted_output_and_tiny_source_budget_return_errors() {
             .unwrap_err()
             .contains("disk full")
     );
-    let mut encoded = Vec::new();
-    write_png(&mut encoded, &source).unwrap();
-    assert!(
-        read_photo(
-            Cursor::new(encoded),
-            DecodeLimits {
-                source_bytes: 1,
-                ..crate::photo::DecodeLimits::from_memory_budget(crate::photo::PhotoMemoryBudget::from_limit(1 << 30))
-            }
-        )
-        .unwrap_err()
-        .contains("memory budget")
-    );
+    let [mut png, mut tiff, mut jpeg] = [const { Vec::new() }; 3];
+    write_png(&mut png, &source).unwrap();
+    write_tiff(Cursor::new(&mut tiff), &source).unwrap();
+    let budget = PhotoMemoryBudget::from_limit(1 << 30);
+    let opaque = SourceInterpretation { channels: SourceChannels::Rgb, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: false };
+    write_jpeg_rows(&mut jpeg, [64, 64], &opaque, &Default::default(), JpegEncodeOptions::from_memory_budget(90, budget), |_, _| Ok(())).unwrap();
+    let limits = DecodeLimits::from_memory_budget(budget);
+    for (format, file) in [("PNG", png), ("TIFF", tiff), ("JPEG", jpeg)] {
+        for limits in [DecodeLimits { source_bytes: 1, ..limits }, DecodeLimits { codec_bytes: 100, ..limits }] {
+            assert_eq!(read_photo(Cursor::new(&file), limits).unwrap_err(), layer_core::DRAWING_MEMORY_EXCEEDED, "{format} {limits:?}");
+        }
+    }
 }
 
 #[test]

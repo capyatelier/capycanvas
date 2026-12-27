@@ -2,9 +2,6 @@
 use super::*;
 use crate::photo::gainmap::{GainMapPreview, LogGain, render_pair};
 
-const MEMORY: &str =
-    "HDR AVIF output exceeds the available memory budget. Choose a smaller export size.";
-
 #[cfg(test)]
 #[path = "output_tests.rs"]
 mod tests;
@@ -65,13 +62,13 @@ fn admit(layout: Layout, budget: usize) -> Result<usize, String> {
     // copy, and one encoder working set. Use u64 before converting for Wasm.
     let needed = count * 96 + u64::from(cell[0]) * u64::from(cell[1]) * 192 + 24 * 1024 * 1024;
     if needed > budget as u64 {
-        return Err(MEMORY.into());
+        return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
     }
-    usize::try_from(count).map_err(|_| MEMORY.into())
+    usize::try_from(count).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED.into())
 }
 fn buffer<T>(count: usize) -> Result<Vec<T>, String> {
     let mut v = Vec::new();
-    v.try_reserve_exact(count).map_err(|_| MEMORY)?;
+    v.try_reserve_exact(count).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     Ok(v)
 }
 fn grid_bytes(grid: &mux::Grid) -> usize {
@@ -100,7 +97,7 @@ fn grid(
     for index in 0..layout.columns as usize * layout.rows as usize {
         check_cancel(cancel)?;
         let origin = layout.origin(index);
-        let remaining = budget.checked_sub(grid_bytes(&output)).ok_or(MEMORY)?;
+        let remaining = budget.checked_sub(grid_bytes(&output)).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let coded = encode::encode(layout.tile, color, quality, remaining, cancel, |x, y| {
             pixel(layout.index(origin, x, y))
         })?;
@@ -144,13 +141,13 @@ pub(in crate::photo) fn encode(
     // Reserve container metadata and row/guide scratch independently of each
     // packet's actual retained capacity. Compressed sizes are checked at every
     // cell, including before assembling the second copy in the final file.
-    let budget = budget.checked_sub(8 * 1024 * 1024).ok_or(MEMORY)?;
+    let budget = budget.checked_sub(8 * 1024 * 1024).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let retained = master.capacity() * 12 + base.capacity() * 8;
     let base_grid = grid(
         layout,
         Some(mux::BASE),
         quality,
-        budget.checked_sub(retained).ok_or(MEMORY)?,
+        budget.checked_sub(retained).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
         cancel,
         |i| {
             let [r, g, b, _] = base[i];
@@ -166,7 +163,7 @@ pub(in crate::photo) fn encode(
             coded.extent,
             budget
                 .checked_sub(retained + grid_bytes(&base_grid))
-                .ok_or(MEMORY)?,
+                .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
             cancel,
         )?;
         if plane.depth != 12 || plane.layout != 3 {
@@ -194,7 +191,7 @@ pub(in crate::photo) fn encode(
             100,
             budget
                 .checked_sub(retained + grid_bytes(&base_grid))
-                .ok_or(MEMORY)?,
+                .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
             cancel,
             |i| [base[i][3]; 3],
         )?)
@@ -211,7 +208,7 @@ pub(in crate::photo) fn encode(
         layout,
         Some(mux::GAIN),
         100 - (100 - quality).div_ceil(4),
-        budget.checked_sub(retained).ok_or(MEMORY)?,
+        budget.checked_sub(retained).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
         cancel,
         |i| {
             let [r, g, b] =
@@ -228,7 +225,7 @@ pub(in crate::photo) fn encode(
         &gain_grid,
         metadata,
         delivery,
-        budget.checked_sub(retained).ok_or(MEMORY)?,
+        budget.checked_sub(retained).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
         cancel,
     )?;
     check_cancel(cancel)?;
@@ -251,7 +248,7 @@ fn preview_rendition(
         .codec_bytes
         .checked_sub(retained)
         .and_then(|n| n.checked_sub(usize::try_from(scratch).ok()?))
-        .ok_or(MEMORY)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let source = read_rendition(std::io::Cursor::new(bytes), limits, cancel, hdr)?.source;
     let mut rows = source.rows();
     crate::preview_encoded_rows(source.extent, bounds, RgbSpace::Srgb, &source.interpretation, |y, row| {

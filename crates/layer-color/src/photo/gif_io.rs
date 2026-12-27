@@ -54,11 +54,11 @@ pub(super) fn layered_working_bytes(
     let canvas_bytes = extent_w.checked_mul(extent_h).and_then(|n| n.checked_mul(4)).ok_or("Image size overflow")?;
     let prev_buf_bytes = max_prev_area.checked_mul(4).ok_or("Image size overflow")?;
     let band_bytes = extent_w.checked_mul(4).and_then(|n| n.checked_mul(layer_core::raster::TILE_SIZE as usize)).ok_or("Image size overflow")?;
-    let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| "The decoded image exceeds the codec budget")?;
+    let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     [canvas_bytes, max_frame_area, prev_buf_bytes, band_bytes, rgba8_tile_scratch()?, encoded_work, 65536]
         .into_iter()
         .try_fold(0usize, usize::checked_add)
-        .ok_or_else(|| "The decoded image exceeds the codec budget".into())
+        .ok_or_else(|| layer_core::DRAWING_MEMORY_EXCEEDED.into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,7 +148,7 @@ fn read_gif(
     };
     let band_bytes = extent_w.checked_mul(4).and_then(|n| n.checked_mul(layer_core::raster::TILE_SIZE as usize)).ok_or("Image size overflow")?;
     let tile_scratch = rgba8_tile_scratch()?;
-    let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| "The decoded image exceeds the codec budget")?;
+    let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let source_overhead = layer_core::color::source::source_index_bytes(tiles_per_frame);
     let combined_limit = working_limit.saturating_add(limits.source_bytes);
     let mut single_pack_base = 0usize;
@@ -156,19 +156,19 @@ fn read_gif(
         let decode_work = [canvas_bytes, index_buf_bytes, encoded_work, 65536]
             .into_iter()
             .try_fold(0usize, usize::checked_add)
-            .ok_or("The decoded image exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         single_pack_base = [canvas_bytes, band_bytes, tile_scratch, source_overhead]
             .into_iter()
             .try_fold(0usize, usize::checked_add)
-            .ok_or("The decoded image exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         if decode_work > working_limit || single_pack_base > combined_limit {
-            return Err("The decoded image exceeds the codec budget".into());
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         decode_work
     } else {
         let work = layered_working_bytes(extent, index_buf_bytes, summary.max_prev_area, encoded)?;
         if work > working_limit {
-            return Err("The decoded image exceeds the codec budget".into());
+            return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into());
         }
         work
     };
@@ -181,7 +181,7 @@ fn read_gif(
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::Indexed);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
-        std::num::NonZeroU64::new(working_limit as u64).ok_or("The GIF codec budget is empty")?,
+        std::num::NonZeroU64::new(working_limit as u64).ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?,
     ));
     let mut decoder = options.read_info(input).map_err(io_err)?;
     check_cancel(cancelled)?;
@@ -194,7 +194,7 @@ fn read_gif(
         single_pack_base = single_pack_base
             .checked_add(retained_bytes)
             .filter(|n| *n <= combined_limit)
-            .ok_or("The decoded image exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     } else {
         if retained_bytes > limits.source_bytes {
             return Err(layer_core::MEMORY_BUDGET_EXCEEDED.into());
@@ -357,7 +357,7 @@ fn blocks(input: &mut (impl Read + Seek), cap: u64, cancelled: &AtomicBool) -> R
         let count = byte(input)?;
         if count == 0 { return Ok(()); }
         length += u64::from(count);
-        if length > cap { return Err("GIF metadata exceeds the codec budget".into()); }
+        if length > cap { return Err(layer_core::DRAWING_MEMORY_EXCEEDED.into()); }
         input.seek(SeekFrom::Current(i64::from(count))).map_err(err)?;
     }
 }

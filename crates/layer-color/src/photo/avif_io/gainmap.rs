@@ -116,7 +116,7 @@ impl Descriptor {
         }
         let budget = budget
             .checked_sub(alternate.icc.map_or(0, |v| v.len()))
-            .ok_or("AVIF gain-map profile exceeds the codec budget")?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let application = if self.metadata.use_base_space {
             None
         } else {

@@ -354,7 +354,7 @@ fn decode_csp_ink(png: &[u8], headroom: u64, full_headroom: u64, cancelled: &Ato
     let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes, dimension: layer_core::MAX_EXTENT };
     let source = match read_photo_detailed_with_cancel(Cursor::new(png), limits, cancelled) {
         Ok(decoded) => decoded.source,
-        Err(msg) if !fits_main && full_headroom > headroom && (msg.contains("limit") || msg.contains("budget")) => {
+        Err(msg) if !fits_main && full_headroom > headroom && (msg == layer_core::DRAWING_MEMORY_EXCEEDED || msg.contains("limit")) => {
             return Err(BrushImportRefusal::MemoryBudget);
         }
         Err(_) => return Ok(None),

@@ -36,13 +36,13 @@ pub(super) fn read<S: super::sink::PhotoSink>(
     let row_bytes = extent[0].div_ceil(reduction) as usize * channels.count();
     let budget = budget
         .checked_sub(row_bytes * layer_core::raster::TILE_SIZE as usize)
-        .ok_or(jpeg_codec::MEMORY_ERROR)?;
+        .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let interpretation = interpretation(channels, SampleDepth::U8, metadata.profile)?;
     let finish = |rows| Ok((sink.finish(rows, metadata.resolution, orientation, |resident| retained(limits, bytes.capacity(), resident))?, photo));
     if reduction == 1 && jpeg_codec::decodes_in_rows(&bytes) {
         let budget = budget
             .checked_sub(extent[0] as usize * jpeg_codec::ROW_DECODER_BYTES_PER_COLUMN)
-            .ok_or(jpeg_codec::MEMORY_ERROR)?;
+            .ok_or(layer_core::DRAWING_MEMORY_EXCEEDED)?;
         let mut rows = sink.start(extent, interpretation, limits.source_bytes.min(budget))?;
         jpeg_codec::rgb_rows(&bytes, |row| {
             check_cancel(cancelled)?;
@@ -54,7 +54,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
     decoder.set_max_memory(budget.saturating_mul(shrink));
     let output = decoder
         .output_buffer_size()
-        .map_err(|e| format!("{}: {e}", jpeg_codec::MEMORY_ERROR))?;
+        .map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     let image = decoder.decode_image().map_err(err)?;
     let extent = [u32::try_from(image.width).map_err(err)?, u32::try_from(image.height).map_err(err)?];
     let mut builder = sink.start(
@@ -163,7 +163,7 @@ pub async fn write_jpeg_rows_async(
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(len)
-        .map_err(|_| jpeg_codec::MEMORY_ERROR)?;
+        .map_err(|_| layer_core::DRAWING_MEMORY_EXCEEDED)?;
     pixels.resize(len, 0);
     for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
         read_row.read_row(y as u32, row).await?;
