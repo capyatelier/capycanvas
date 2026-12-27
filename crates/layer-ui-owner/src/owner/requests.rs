@@ -3873,6 +3873,29 @@ mod tests {
     }
 
     #[test]
+    fn pasted_brush_files_import_like_dropped_ones() {
+        let dir = std::env::temp_dir().join(format!("capy-pasted-brushes-{}", layer_core::PortableId::random()));
+        let services = Arc::new(ctk_headless::HeadlessServices::default());
+        let mut owner = Fixture::web_with_services(layer_host::StorageRoots::within(&dir), Arc::clone(&services) as Arc<dyn PlatformServices>, false);
+        owner.report_launch_presented();
+        settle(&mut owner, "workspace ready", |o| !o.runtime().session.workspace_read_only());
+        let files = [("Pasted One", 61), ("Pasted Two", 191)].map(|(set, shade)| FileHandle::new(MemoryFile {
+            uri: format!("memory:{set}.capybrushes"),
+            name: format!("{set}.capybrushes"),
+            bytes: Arc::from(sample_tip_pack(set, shade).0),
+        }));
+        services.write_clipboard(ctk_runtime::services::ClipboardSource::Clipboard,
+            ctk_runtime::services::DataPayload { files: files.into(), ..Default::default() }, Box::new(|_| {}));
+        let layers = owner.session().state().layers.len();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::PasteImage });
+        settle(&mut owner, "both pasted files arrive in one set", |o| own_set_names(o) == ["Imported brushes"]);
+        assert_eq!(owner.host_error(), None);
+        assert_eq!(owner.session().state().layers.len(), layers);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dropped_brushes_keep_read_only_and_regaining_ownership_behavior() {
         use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
         let (pack_checking, _) = sample_tip_pack("Regained Pack", 81);

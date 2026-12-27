@@ -2,7 +2,7 @@ use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, RequestId, Resu
 use crate::OwnerMsg;
 use ctk_runtime::platform::{MaybeSend, Outcome, TurnYielder, WorkerLane};
 use ctk_runtime::services::{AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileHandle, ServiceError};
-use layer_ui::{DocumentDeliveryMessage, DocumentRequest, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
+use layer_ui::{DocumentDeliveryMessage, DocumentRequest, DropFileKind, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use layer_render_wgpu::snapshot::CaptureControl;
 
@@ -231,7 +231,13 @@ impl HostRequests {
     fn paste(&mut self, session: &mut Session, id: RequestId, mode: PasteMode, payload: DataPayload) -> Result<Option<bool>, String> {
         let retained = payload.app.as_ref().and_then(|app| RetainedClipboard.get().filter(|clip| *app.bytes == *clip.nonce.as_bytes()));
         let Some(mut clip) = retained else {
-            let sources: Vec<_> = payload.files.into_iter().map(ImageSource::File).chain(payload.png.map(ImageSource::Png)).collect();
+            let (files, packages): (Vec<_>, Vec<_>) = payload.files.into_iter()
+                .partition(|file| matches!(DropFileKind::from_path(std::path::Path::new(file.name())), DropFileKind::Image | DropFileKind::Drawing));
+            let sources: Vec<_> = files.into_iter().map(ImageSource::File).chain(payload.png.map(ImageSource::Png)).collect();
+            if !packages.is_empty() {
+                self.classify_files(packages, None);
+                if sources.is_empty() { return Ok(Some(true)); }
+            }
             if sources.is_empty() { return Err(unsupported_clipboard(session.localization())); }
             let context = session.image_placement_context(None, None)?;
             self.import_images(id, sources, session, context);
