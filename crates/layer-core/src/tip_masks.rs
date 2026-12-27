@@ -266,6 +266,9 @@ image_tips! {
     DUSTY_CORE_TIP_ASSET = "dusty-core";
     FLYING_INK_TIP_ASSET = "flying-ink";
     SPLIT_SUMI_TIP_ASSET = "split-sumi";
+    FRAYED_FLAT_TIP_ASSET = "frayed-flat";
+    TORN_BLOOM_TIP_ASSET = "torn-bloom";
+    SPLIT_FELT_TIP_ASSET = "split-felt";
 }
 
 macro_rules! stroke_textures {
@@ -307,6 +310,8 @@ stroke_textures! {
     FINE_DRAG_STROKE_TEXTURE = "fine-drag";
     GRANULAR_WASH_STROKE_TEXTURE = "granular-wash";
     BROKEN_SCREEN_STROKE_TEXTURE = "broken-screen";
+    WORN_PATCHES_STROKE_TEXTURE = "worn-patches";
+    SALT_WASH_STROKE_TEXTURE = "salt-wash";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

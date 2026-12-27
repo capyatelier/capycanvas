@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 242] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 245] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1137,6 +1137,9 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 242] = [
     (layer_core::tip_masks::DUSTY_CORE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
     (layer_core::tip_masks::FLYING_INK_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_PAINT_DROPS),
     (layer_core::tip_masks::SPLIT_SUMI_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_INK_HAIRS),
+    (layer_core::tip_masks::FRAYED_FLAT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CLOTH_PAD),
+    (layer_core::tip_masks::TORN_BLOOM_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
+    (layer_core::tip_masks::SPLIT_FELT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

@@ -56,7 +56,7 @@ texture	Inveresk_Secondary_Grain.png	builtin:stroke-texture/fading-wash-v1
 texture	Ironstone_Grain.png	builtin:stroke-texture/fading-wash-v1
 texture	Jukes_Secondary_Grain.png	paper://coarse_sanded
 texture	Kestrel_Grain.png	paper://drawing_paper
-texture	Kindred_Grain.png	builtin:stroke-texture/worn-linen-v1
+texture	Kindred_Grain.png	builtin:stroke-texture/worn-patches-v1
 texture	Kuni_Grain.png	paper://cold_press
 texture	Lake_Echo_Grain.png	builtin:stroke-texture/thrumpton-v1
 texture	Lichen_Grain.png	builtin:stroke-texture/fading-wash-v1
@@ -116,7 +116,7 @@ texture	Stone-Wall-2.png	builtin:stroke-texture/fading-wash-v1
 texture	Swansea_Grain.png	paper://coarse_sanded
 texture	Takila_Grain.png	paper://asphalt
 texture	Tidewalker_Grain.png	paper://handmade_paper
-texture	Tidewalker_Secondary_Grain.png	builtin:stroke-texture/granular-wash-v1
+texture	Tidewalker_Secondary_Grain.png	builtin:stroke-texture/salt-wash-v1
 texture	Tiralina_Grain.png	paper://rough
 texture	Trevallyn_Grain.png	builtin:stroke-texture/thrumpton-v1
 texture	Trevallyn_Secondary_Grain.png	paper://handmade_paper
@@ -191,7 +191,7 @@ tip	Inveresk_Shape.png	builtin:brush-tip/gouache-flat-v1
 tip	Jaegar_Shape.png	builtin:brush-tip/loaded-bristles-v1
 tip	Kestrel_Shape.png	builtin:brush-tip/soot-v1
 tip	Kettering_Shape.png	builtin:brush-tip/spott-blot-04-v1
-tip	Kindred_Shape.png	builtin:brush-tip/flat-weave-v1
+tip	Kindred_Shape.png	builtin:brush-tip/frayed-flat-v1
 tip	Kombu_Secondary_Shape.png	builtin:brush-tip/sea-sponge-natural-07-v1
 tip	Kombu_Shape.png	builtin:brush-tip/flicks-flecks-natural-03-v1
 tip	Kuni_Secondary_Shape.png	builtin:brush-tip/flicks-flecks-natural-02-v1
@@ -279,7 +279,7 @@ tip	Takila_Shape.png	builtin:brush-tip/split-edge-sumi-v1
 tip	Tanglefoot_Secondary_Shape.png	builtin:brush-tip/smarden-crumb-03-v1
 tip	Tansy_Secondary_Shape.png	builtin:brush-tip/smarden-crumb-01-v1
 tip	Tansy_Shape.png	builtin:brush-tip/small-dab-natural-v1
-tip	Tidewalker_Shape.png	builtin:brush-tip/c5-natural-grain-01-v1
+tip	Tidewalker_Shape.png	builtin:brush-tip/torn-bloom-v1
 tip	Tiger_Shape.png	builtin:brush-tip/chisel-bristles-v1
 tip	Velleia_Secondary_Shape.png	builtin:brush-tip/mungrisdale-r3v1-03-v1
 tip	Velleia_Shape.png	builtin:brush-tip/torn-paper-v1
@@ -289,7 +289,7 @@ tip	Wapping_Secondary_Shape.png	builtin:brush-tip/pa5-natural-grain-05-v1
 tip	Wapping_Shape.png	builtin:brush-tip/spray-mist-v1
 tip	Waratah_Shape.png	builtin:brush-tip/split-lead-natural-v1
 tip	Waverley_Shape.png	builtin:brush-tip/leaf-v1
-tip	Westerway_Shape.png	builtin:brush-tip/rounded-marker-v1
+tip	Westerway_Shape.png	builtin:brush-tip/split-felt-v1
 tip	Whistler_Shape.png	builtin:brush-tip/streaked-ink-v1
 tip	Wide_Awake_Shape.png	builtin:brush-tip/painting-knife-r3v2-01-v1
 tip	Winkleigh_Secondary_Shape.png	builtin:brush-tip/flicks-flecks-natural-04-v1
