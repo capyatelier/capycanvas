@@ -5,10 +5,6 @@ pub const SCROLLING_EDGE_REACH: f32 = 24.0;
 pub const EDGE_GRAB_DISTANCE: f32 = EDGE_REACH / 3.0;
 pub const EDGE_GRAB_CATCH_UP_MS: f32 = 150.0;
 
-pub const fn outward_edge_reach(touch: bool, finger_drawing: bool) -> f32 {
-    if touch && !finger_drawing { EDGE_REACH } else { 0.0 }
-}
-
 pub const fn inward_edge_reach(scrolls_along: bool) -> f32 {
     if scrolls_along { SCROLLING_EDGE_REACH } else { EDGE_REACH }
 }
@@ -69,6 +65,7 @@ pub struct EdgeGrab<T> {
     pub origin: [f32; 2],
     pub edges: [Option<EdgeReach<T>>; 2],
     pub corner: Option<EdgeReach<T>>,
+    pub must_cross: bool,
     pub claimed: Option<EdgeReach<T>>,
     pub heading: [f32; 2],
     pub caught: [bool; 2],
@@ -84,7 +81,7 @@ pub enum EdgeGrabProgress<T> {
 impl<T: EdgeAxes> EdgeGrab<T> {
     pub fn new(origin: [f32; 2], edges: [Option<EdgeReach<T>>; 2], corner: Option<EdgeReach<T>>) -> Option<Self> {
         (edges.iter().any(Option::is_some) || corner.is_some())
-            .then_some(Self { origin, edges, corner, claimed: None, heading: [0.; 2], caught: [false; 2] })
+            .then_some(Self { origin, edges, corner, must_cross: false, claimed: None, heading: [0.; 2], caught: [false; 2] })
     }
 
     pub fn origin(&self) -> [f32; 2] { self.origin }
@@ -92,7 +89,7 @@ impl<T: EdgeAxes> EdgeGrab<T> {
     pub fn source_revision(&self, revision: u64) -> u64 where T: Hash {
         let mut state = std::collections::hash_map::DefaultHasher::new();
         let stamp = |r: EdgeReach<T>| (r.target, r.line.map(f32::to_bits), r.distance.to_bits());
-        (revision, self.edges.map(|r| r.map(stamp)), self.corner.map(stamp)).hash(&mut state);
+        (revision, self.must_cross, self.edges.map(|r| r.map(stamp)), self.corner.map(stamp)).hash(&mut state);
         state.finish()
     }
 
@@ -101,21 +98,20 @@ impl<T: EdgeAxes> EdgeGrab<T> {
     }
 
     pub fn track(&mut self, point: [f32; 2]) -> EdgeGrabProgress<T> {
+        if let Some(reach) = self.claimed { return EdgeGrabProgress::Claimed(reach.target); }
         let delta = [0, 1].map(|i| point[i] - self.origin[i]);
-        let travel = delta.map(f32::abs);
-        let along = usize::from(travel[1] > travel[0]);
-        if self.claimed.is_none() {
-            self.claimed = match self.corner {
-                Some(corner) => (travel[0].hypot(travel[1]) >= EDGE_GRAB_DISTANCE).then_some(corner),
-                None => self.edges[along].filter(|_| edge_claim(delta, along, None, EDGE_GRAB_DISTANCE) == Some(true)),
-            };
-            self.heading = delta.map(f32::signum);
-        }
-        match self.claimed {
-            Some(reach) => EdgeGrabProgress::Claimed(reach.target),
-            None if travel[along] >= EDGE_GRAB_DISTANCE => EdgeGrabProgress::Abandoned,
-            None => EdgeGrabProgress::Pending,
-        }
+        let along = usize::from(delta[1].abs() > delta[0].abs());
+        let to_cross = self.edges[along].filter(|_| self.must_cross).map(|edge| edge.line[along] - self.origin[along]);
+        let aligned = match self.corner {
+            Some(_) => (delta[0].hypot(delta[1]) >= EDGE_GRAB_DISTANCE).then_some(true),
+            None => edge_claim(delta, along, to_cross, EDGE_GRAB_DISTANCE),
+        };
+        let Some(aligned) = aligned else { return EdgeGrabProgress::Pending };
+        let Some(reach) = self.corner.or(self.edges[along]).filter(|_| aligned) else { return EdgeGrabProgress::Abandoned };
+        if to_cross.is_some_and(|gap| delta[along].abs() < gap.abs()) { return EdgeGrabProgress::Pending; }
+        self.claimed = Some(reach);
+        self.heading = delta.map(f32::signum);
+        EdgeGrabProgress::Claimed(reach.target)
     }
 
     pub fn anchor(self, point: [f32; 2]) -> [f32; 2] {

@@ -155,6 +155,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(cmd)
     }
 
+    pub(super) fn advance_due_touch(&mut self, time_ns: u64) -> Result<UiChange, String> {
+        match self.touch.contacts.repeat_deadline() {
+            Some(due) if due <= time_ns => self.advance_touch_gestures(time_ns),
+            _ => Ok(UiChange::default()),
+        }
+    }
+
     pub(super) fn advance_touch_gestures(&mut self, now_ns: u64) -> Result<UiChange, String> {
         if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some()
             || self.workspace_transition || self.workspace_read_only() || (!self.touch_canvas_idle() && !self.finger.recognizing()) {

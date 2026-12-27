@@ -363,7 +363,7 @@ impl WorkspaceController {
         let rail = matches!(ws, Some(W::CollapsedColumnIcon { .. }));
         let pressed = leaf.clone();
         let revision = snapshot.edge_workspace_revision;
-        let mut edge = resolved.edge_grab_at(origin, kind, contact, snapshot.finger_drawing());
+        let mut edge = resolved.edge_grab_at(origin, kind, contact, snapshot.finger_drawing()).filter(|grab| !grab.must_cross);
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
         let (down_device_ns, down_ns) = (ev.device_ns, ev.now_ns);
@@ -3204,7 +3204,7 @@ mod tests {
     }
 
     #[test]
-    fn tablet_paint_omits_top_toolbar_divider_hit_and_gates_canvas_touch_reach_on_finger_drawing() {
+    fn tablet_paint_omits_top_toolbar_divider_hit_and_reaches_over_the_canvas_for_every_finger_mode() {
         use super::WorkspacePart;
         use ctk::pointer::ContentGestureRegion;
         use layer_ui::Axis;
@@ -3234,7 +3234,8 @@ mod tests {
         let layers_mid = [layers_div.bounds.x + layers_div.bounds.width * 0.5, layers_div.bounds.y + layers_div.bounds.height * 0.5];
         let near_layers = [layers_div.bounds.x - 20., 400.];
         assert!(resolved.work_area.contains(near_layers[0], near_layers[1]));
-        assert_eq!(layout_tree.content_revision(near_layers), None, "drawing finger gets zero canvas edge reach");
+        let drawing = layout_tree.content_revision(near_layers);
+        assert!(drawing.is_some(), "a drawing finger can start a swipe beside the Layers column");
         assert!(layout_tree.content_revision([layers.x + 12., 400.]).is_some(), "panel side still reaches the Layers column edge while finger drawing");
 
         host.pointer_hover(Some(top_mid), 10_000_000);
@@ -3254,7 +3255,8 @@ mod tests {
         assert!(!s2.finger_drawing());
         host.update_snapshot(s2, 2);
         host.build_scene(vp, 1.0, Some(false), 2);
-        assert!(host.latest_layout().content_revision(near_layers).is_some(), "navigating finger keeps 36 dp canvas reach");
+        let navigating = host.latest_layout().content_revision(near_layers);
+        assert!(navigating.is_some() && navigating != drawing, "a grab shown under one finger mode is stale under another");
         assert_eq!(host.latest_layout().content_revision([772., 90.]), None, "top toolbar band remains fixed even when navigating");
     }
 

@@ -1808,7 +1808,7 @@ pub(crate) fn presented_edge_candidate(
         sheet_rect: edge.rect,
         axis: axis as u8,
         closing_sign: -open_sign,
-        reach: ctk::outward_edge_reach(true, false),
+        reach: ctk::EDGE_REACH,
         closing_only: snap.finger_drawing(),
         grip_binding: grip_binding_id(&hit),
         touch_slop: policy.slop,

@@ -1884,7 +1884,7 @@ impl InputRouter {
                                     return;
                                 }
                             }
-                            let revision = presentation.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos));
+                            let revision = presentation.content_gesture.as_ref().filter(|_| single && !self.arbiter.controls_ignored()).and_then(|region| region.content_revision(pos));
                             let edge_back = single.then(|| {
                                 let cfg = presentation.editor_edge_back.as_ref()?;
                                 let viewport = presentation.viewport.map_or_else(
@@ -7188,6 +7188,20 @@ mod tests {
             assert!(content(&f.send(touch(1, PointerPhase::Move, [1120.0, 500.0], 40))).is_empty(),
                 "suppressed EdgeBack slot must never return its original Down to content");
             assert!(content(&f.send(touch(1, PointerPhase::Up, [1120.0, 500.0], 50))).is_empty());
+        }
+
+        for ignored in [false, true] {
+            let mut f = RouterFixture::new();
+            let mut hits = (*f.shared.ui.presented_hits.load_full()).clone();
+            hits.content_gesture = Some(Arc::new(Band));
+            f.shared.ui.presented_hits.store(Arc::new(hits));
+            f.shared.ui.set_palm(PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: ignored },
+                pen_seen: true,
+            });
+            let down = content(&f.send(touch(1, PointerPhase::Down, [400.0, 260.0], 10)));
+            let expected = if ignored { ContactRoute::Direct } else { ContactRoute::SingleGesture(77) };
+            assert_eq!(down[0].route, expected, "a finger ignored on panels is never offered a panel edge");
         }
 
         let mut solo = RouterFixture::new();

@@ -1404,10 +1404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if *phase != ContactPhase::Cancel => Some(*time_ns),
             _ => None,
         };
-        let held = match touch_time.zip(self.touch.contacts.repeat_deadline()) {
-            Some((time_ns, due)) if due <= time_ns => self.advance_touch_gestures(time_ns)?,
-            _ => UiChange::default(),
-        };
+        let held = touch_time.map_or(Ok(UiChange::default()), |time_ns| self.advance_due_touch(time_ns))?;
         let mut reply = match self.hold_switch_input(&input, cancel_reason) {
             Some(reply) => reply,
             None => self.route_input(input, cancel_reason)?,

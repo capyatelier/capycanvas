@@ -516,7 +516,7 @@ Each side of an edge reaches by ownership:
 | Its owner: a column | 36 logical pixels, or a closed strip's whole width except member grips |
 | Its owner: a panel or toolbar, for vertical resizing | 24 pixels when it scrolls, 36 when it fits |
 | Its owner: a tab strip, for vertical resizing | The strip's top 6 pixels, except the trailing tile with the group grip |
-| Not its owner: the canvas | 36 pixels for touch; pen and mouse draw or navigate there |
+| Not its owner: the canvas | 36 pixels for touch, column edges only when fingers draw; pen and mouse draw or navigate there |
 | Not its owner: other chrome | None beyond the 6-pixel handle |
 
 A floating panel reaches 36 pixels inside its left and right edges and 24 or 36
@@ -527,7 +527,11 @@ Its tab strip stays the place to move it, and outside it pen and mouse keep the
 A contact in an edge's reach grabs it after travelling a third of a tile (12
 logical pixels) along the resize axis and at least twice as far as across it; a
 floating corner takes any 12 pixels. Near two edges, the direction chooses.
-Other first movements leave the contact to the control beneath it. Once grabbed
+Other first movements leave the contact to the control beneath it. On the canvas
+a drawing finger paints at once and a column edge takes it only when it crosses
+that edge, straight and within the same limits; the stroke is then withdrawn.
+Strokes that first move clearly away, or meet a closed strip or a column that cannot narrow,
+stay strokes. Once grabbed
 the edge never moves against the contact: moving away from it, the edge eases
 after the contact over 150 ms; moving toward it, the edge waits until the
 contact arrives. The drag is then the handle's own drag, with one undo step,

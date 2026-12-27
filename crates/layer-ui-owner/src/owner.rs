@@ -16844,6 +16844,40 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_starting_beside_a_column_closes_it_through_the_router_in_every_finger_mode() {
+        use ctk::PointerPhase::{Down, Move, Up};
+        use layer_ui::{Axis, Edge, FingerDrawing};
+        for (choice, mode) in FingerDrawing::ALL.into_iter().enumerate() {
+            for side in [Edge::Left, Edge::Right] {
+                let size = [1600, 1000];
+                let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::new(size));
+                h.set_finger_drawing(choice as u32);
+                let before = h.owner.session().layout([1600., 1000.]);
+                let canvas = before.work_area;
+                let (edge, outward) = if side == Edge::Left { (canvas.x, -1.) } else { (canvas.x + canvas.width, 1.) };
+                assert!(before.dividers.iter().any(|d| d.axis == Axis::Horizontal && d.owner_side == Some(side) && d.bounds.distance_to([edge, 500.]) < 1.));
+                let column = before.groups.iter().find(|g| !g.floating && g.bounds.distance_to([edge + outward * 12., 500.]) < 1.).unwrap().id;
+                let send = |h: &mut PhoneRouterHarness, phase, past: f32| {
+                    h.owner.clock.advance_ms(16);
+                    let now = h.owner.clock.now_ns();
+                    h.send_touch_at(&[(1, phase, [edge + outward * past, 500.])], now, false);
+                    h.owner.turn();
+                };
+                send(&mut h, Down, -20.);
+                send(&mut h, Move, -6.);
+                let painting = h.owner.session().engine().has_active_stroke();
+                assert_eq!(painting, h.owner.session().finger_drawing(), "{mode:?} {side:?}: ink starts before the finger reaches the edge");
+                for past in [12., 120., 300.] { send(&mut h, Move, past); }
+                send(&mut h, Up, 300.);
+                h.owner.settle(32);
+                let session = h.owner.session();
+                assert!(!session.layout([1600., 1000.]).groups.iter().any(|g| g.id == column), "{mode:?} {side:?}: the column closes");
+                assert_eq!(session.engine().metrics().committed_strokes, 0, "{mode:?} {side:?}");
+            }
+        }
+    }
+
+    #[test]
     fn phone_outside_press_above_a_shrunk_properties_drawer_closes_it_without_painting() {
         use layer_ui::Panel;
         use layer_ui_app::TargetQuery;

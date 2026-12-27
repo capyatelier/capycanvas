@@ -29,7 +29,7 @@ fn divider(id: u32, axis: Axis, line: f32) -> Option<Reach> {
 }
 
 fn grab_with(edges: [Option<Reach>; 2]) -> EdgeGrab {
-    EdgeGrab { origin: [100., 100.], edges, corner: None, claimed: None, heading: [0.; 2], caught: [false; 2] }
+    EdgeGrab { origin: [100., 100.], edges, corner: None, must_cross: false, claimed: None, heading: [0.; 2], caught: [false; 2] }
 }
 
 fn body_point(r: &ResolvedLayout, x: f32) -> [f32; 2] {
@@ -74,8 +74,10 @@ fn a_closed_strip_and_one_strip_width_of_canvas_grab_its_canvas_edge() {
     let canvas = [edge + toward_canvas * (strip.bounds.width - 1.), tile[1]];
     assert!(r.work_area.contains(canvas[0], canvas[1]));
     assert_eq!(grab(&r, canvas, PointerKind::Touch), Some(canvas_edge.id));
-    assert!(r.edge_grab_at(canvas, PointerKind::Touch, EdgeContact::Free, true).is_none());
-    assert_eq!(r.edge_grab_at(tile, PointerKind::Touch, EdgeContact::Free, true).and_then(|g| g.edges[0]).map(|e| e.target), Some(EdgeTarget::Divider { id: canvas_edge.id, axis: Axis::Horizontal }));
+    assert!(r.edge_grab_at(canvas, PointerKind::Touch, EdgeContact::Free, true).is_some_and(|grab| grab.must_cross));
+    assert!(r.edge_reset_at(canvas, PointerKind::Touch, EdgeContact::Free, false).is_some());
+    assert!(r.edge_reset_at(canvas, PointerKind::Touch, EdgeContact::Free, true).is_none(), "two taps with a drawing finger are dots");
+    assert_eq!(r.edge_grab_at(tile, PointerKind::Touch, EdgeContact::Free, true), r.edge_grab_at(tile, PointerKind::Touch, EdgeContact::Free, false));
     assert_eq!(grab(&r, canvas, PointerKind::Pen), None, "the canvas accepts the pen");
     assert_eq!(grab(&r, canvas, PointerKind::Mouse), None, "the canvas accepts the mouse");
     assert_eq!(grab(&r, [edge + toward_canvas * (strip.bounds.width + 1.), tile[1]], PointerKind::Touch), None);
@@ -199,7 +201,7 @@ fn floating_panels_resize_from_their_sides_and_bottom_but_move_from_their_tabs()
     }
     let outside = [b.x - TILE_SIZE + 1., middle];
     assert_eq!(floating_target(&r, outside, PointerKind::Touch, EdgeContact::Free), target(ResizeEdge::Left));
-    assert!(r.edge_grab_at(outside, PointerKind::Touch, EdgeContact::Free, true).is_none());
+    assert!(r.edge_grab_at(outside, PointerKind::Touch, EdgeContact::Free, true).is_none(), "a drawing finger paints up to a floating panel");
     assert_eq!(floating_target(&r, outside, PointerKind::Pen, EdgeContact::Free), None, "the canvas accepts the pen");
     assert_eq!(floating_target(&r, [b.x - 10., b.y + b.height + 10.], PointerKind::Touch, EdgeContact::Free), target(ResizeEdge::BottomLeft));
     assert_eq!(floating_target(&r, [b.x - 10., b.y + 4.], PointerKind::Touch, EdgeContact::Free), None, "beside the tabs stays canvas");

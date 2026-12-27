@@ -41,6 +41,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.object_touch_hit(point.map(|n| n * scale))
     }
 
+    fn pending_grab(&self, layout: &ResolvedLayout, point: [f32; 2], kind: PointerKind, contact: EdgeContact) -> Option<EdgeGrab> {
+        if self.canvas_owns_edge(layout, point, kind) { return None; }
+        let docks = &self.state.workspace.layout;
+        let narrows = |edge: contact_gestures::EdgeReach<EdgeTarget>| layout.dividers.iter()
+            .find(|d| edge.target == EdgeTarget::Divider { id: d.id, axis: d.axis })
+            .and_then(|d| docks.owner_resize(d, layout, point[1]))
+            .is_some_and(|owner| docks.owner_open(owner.owner) && owner.narrows());
+        layout.edge_grab_at(point, kind, contact, self.finger_drawing())
+            .filter(|grab| !grab.must_cross || grab.edges[0].is_some_and(narrows))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
         viewport: [f32; 2], gesture_candidate: bool, time_ns: u64,
@@ -58,7 +69,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let gesture_candidate = gesture_candidate && !self.touch.navigation_only;
         let pointer = |phase| UiInput::Pointer { id, phase, kind: PointerKind::Touch, button: PointerButton::Primary, position, time_ns };
         let active = self.edge_contacts.active.is_some_and(|edge| edge.id == id);
-        if !gesture_candidate && self.edge_contacts.pending.is_some_and(|edge| edge.id == id) {
+        let held = if phase == ContactPhase::Cancel { UiChange::default() } else { self.advance_due_touch(time_ns)? };
+        let canvas_holds = !gesture_candidate || self.eyedropper.picking.touch == Some(id) || self.operation.dragging();
+        if canvas_holds && self.edge_contacts.pending.is_some_and(|edge| edge.id == id) {
             self.edge_contacts.pending = None;
         }
         let pending = self.edge_contacts.pending.is_some_and(|edge| edge.id == id);
@@ -74,10 +87,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 edge.paint_cancelled = cancelled.paint_cancelled;
             }
             if active || edge.handled || edge.edge_hold {
+                edge.change = held.merged(edge.change);
                 return Ok(edge);
             }
         }
-        self.input_inner(pointer(phase), cancel_reason)
+        let mut reply = self.input_inner(pointer(phase), cancel_reason)?;
+        reply.change = held.merged(reply.change);
+        Ok(reply)
     }
 
     pub fn phone_sheet_edge_revision(&self) -> Option<u64> {
@@ -141,9 +157,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.edge_contacts.active.is_none() {
                     let layout = self.layout(viewport);
-                    let canvas_owns = self.canvas_owns_edge(&layout, position, kind);
-                    let finger_drawing = self.finger_drawing();
-                    self.edge_contacts.pending = if canvas_owns { None } else { layout.edge_grab_at(position, kind, contact, finger_drawing).map(|grab| PendingEdge { id, kind, contact, grab, revision: self.edge_workspace_revision() }) };
+                    self.edge_contacts.pending = self.pending_grab(&layout, position, kind, contact)
+                        .map(|grab| PendingEdge { id, kind, contact, grab, revision: self.edge_workspace_revision() });
                 }
                 reply.edge_pending = self.edge_contacts.pending.is_some_and(|pending| pending.id == id);
                 reply.edge_select_on_release = reply.edge_pending && self.edge_contacts.pending.is_some_and(|pending| pending.grab.resizes(Axis::Vertical));

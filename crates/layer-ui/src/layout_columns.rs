@@ -79,6 +79,9 @@ impl OwnerResize {
     pub fn closes(self, x: f32) -> bool {
         if self.caught { self.width(x) <= self.close_at } else { (x - self.closed_edge) * self.sign < TILE_SIZE }
     }
+    pub fn narrows(self) -> bool {
+        self.close_at.is_finite() || self.reopen_width - self.min_width >= 0.5
+    }
     pub fn catches(self, x: f32) -> bool {
         self.width(x) >= self.hold
     }

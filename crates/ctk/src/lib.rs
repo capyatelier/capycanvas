@@ -40,7 +40,7 @@ pub use contact_gestures::{
     EDGE_GRAB_DISTANCE, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
     Phase as GesturePhase, Policy as GesturePolicy,
 };
-pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach, outward_edge_reach};
+pub use contact_gestures::{EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach};
 pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SCROLL_FLING_MAX, SettleSpec, SnapPoints, SwipeStep};

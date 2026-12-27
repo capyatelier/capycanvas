@@ -338,49 +338,178 @@ fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
         let top = before.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
         assert!(before.work_area.contains(772., 90.));
 
-        let touch_stroke = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
-            let time_ns = ms * 1_000_000;
-            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, time_ns, TouchCancelReason::Rollback).unwrap();
-            if reply.paint {
-                let pen = PenEvent {
-                    device_id: 1000 + id,
-                    sequence: ms,
-                    timestamp_ns: time_ns,
-                    surface_position: layer_core::Point { x: pos[0], y: pos[1] },
-                    tool: layer_engine::ToolKind::Finger,
-                    phase: pen_phase(phase),
-                    ..event(s, ms, pen_phase(phase), 1.)
-                };
-                s.pen(pen);
-            }
-            reply
-        };
-
-        let down = touch_stroke(&mut s, 1, ContactPhase::Down, [772., 90.], 10);
+        let down = finger(&mut s, 1, ContactPhase::Down, [772., 90.], 10);
         assert!(down.paint && s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: finger Down at (772, 90) must start Lasso, not edge grab");
-        let mv1 = touch_stroke(&mut s, 1, ContactPhase::Move, [772., 180.], 20);
+        let mv1 = finger(&mut s, 1, ContactPhase::Move, [772., 180.], 20);
         assert!(mv1.paint && mv1.edge_cursor.is_none() && !mv1.edge_hold, "{mode:?}: downward drag must not grab top band");
-        let mv2 = touch_stroke(&mut s, 1, ContactPhase::Move, [830., 180.], 30);
+        let mv2 = finger(&mut s, 1, ContactPhase::Move, [830., 180.], 30);
         assert!(mv2.paint && mv2.edge_cursor.is_none());
-        touch_stroke(&mut s, 1, ContactPhase::Up, [830., 180.], 40);
+        finger(&mut s, 1, ContactPhase::Up, [830., 180.], 40);
         s.frame(50_000_000, 50_000_000).unwrap();
 
         let after = s.layout(TABLET_VIEW);
         let after_top = after.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
         assert_eq!(after_top.height, top.height, "{mode:?}: top toolbar height must not change");
         assert!(s.engine.document().working.selection.is_some(), "{mode:?}: finger drag at (772, 90) must commit Lasso");
+    }
+}
 
-        let layers_div = layers_column_divider(&s, TABLET_VIEW);
-        let layers_before = after.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
-        let near_layers = [layers_div.bounds.x - 20., 400.];
-        assert!(after.work_area.contains(near_layers[0], near_layers[1]));
-        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, 50_000_000, TouchCancelReason::Rollback).unwrap();
-        assert!(s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: drawing finger 20 dp inside canvas must not grab Layers edge");
-        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, 60_000_000, TouchCancelReason::Rollback).unwrap();
-        assert!(mv.edge_cursor.is_none(), "{mode:?}: drawing finger swipe from canvas must not resize Layers");
-        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
-        let layers_after = s.layout(TABLET_VIEW).groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
-        assert_eq!(layers_after, layers_before, "{mode:?}: Layers width must not change");
+fn finger(s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64) -> InputReply {
+    let time_ns = ms * 1_000_000;
+    let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, time_ns, TouchCancelReason::Rollback).unwrap();
+    if reply.paint {
+        s.pen(PenEvent {
+            device_id: 1000 + id,
+            sequence: ms,
+            timestamp_ns: time_ns,
+            surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+            tool: layer_engine::ToolKind::Finger,
+            phase: pen_phase(phase),
+            ..event(s, ms, pen_phase(phase), 1.)
+        });
+    }
+    reply
+}
+
+fn finger_path(s: &mut UiSession<Recorder>, points: &[[f32; 2]], ms: u64) -> Vec<InputReply> {
+    let last = points.len();
+    let mut replies: Vec<_> = points.iter().enumerate().map(|(i, point)| {
+        finger(s, 1, if i == 0 { ContactPhase::Down } else { ContactPhase::Move }, *point, ms + i as u64 * 16)
+    }).collect();
+    let up = ms + last as u64 * 16;
+    replies.push(finger(s, 1, ContactPhase::Up, points[last - 1], up));
+    for tick in 1..=16 { s.frame((up + tick * 16) * 1_000_000, (up + tick * 16) * 1_000_000).unwrap(); }
+    replies
+}
+
+fn drawing_tablet() -> UiSession<Recorder> {
+    let mut s = tablet_paint();
+    assert!(s.finger_drawing());
+    invoke(&mut s, CommandId::Pen);
+    s
+}
+
+fn layers_width(s: &UiSession<Recorder>) -> f32 {
+    s.layout(TABLET_VIEW).groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width
+}
+
+fn center_x(divider: &Divider) -> f32 { divider.bounds.x + divider.bounds.width * 0.5 }
+
+fn collapsed(s: &UiSession<Recorder>, panel: Panel) -> bool {
+    !s.layout(TABLET_VIEW).groups.iter().any(|g| g.panels.contains(&panel))
+}
+
+#[test]
+fn a_drawing_finger_closes_a_column_by_crossing_its_edge_and_leaves_no_ink() {
+    for reach in [1., 20., 35.] {
+        let mut s = drawing_tablet();
+        let checkpoint = s.engine.checkpoint();
+        let line = center_x(&layers_column_divider(&s, TABLET_VIEW));
+        let start = [line - WORKSPACE_SPACING * 0.5 - reach, 400.];
+        assert!(s.layout(TABLET_VIEW).work_area.contains(start[0], start[1]));
+        let short = start[0] + (line - start[0]) * 0.8;
+        let replies = finger_path(&mut s, &[start, [short, 401.], [line + 13., 402.], [line + 120., 402.], [line + 260., 402.]], 1000);
+        assert!(replies[0].paint && replies[1].paint && replies[1].edge_cursor.is_none(), "{reach}: ink flows until the finger crosses the edge");
+        assert!(replies[2].cancel_paint && replies[2].edge_cursor == Some("col-resize"), "{reach}: crossing hands the finger to the edge");
+        assert!(replies[2..].iter().all(|reply| !reply.paint), "{reach}");
+        assert!(collapsed(&s, Panel::Layers), "{reach}: the swipe closes the column");
+        assert_eq!((s.engine.metrics().committed_strokes, s.engine.checkpoint()), (0, checkpoint), "{reach}: no ink or undo step remains");
+    }
+}
+
+#[test]
+fn a_drawing_finger_beside_a_column_keeps_every_stroke_that_stays_on_the_canvas() {
+    let line = center_x(&layers_column_divider(&drawing_tablet(), TABLET_VIEW));
+    let x = line - 23.;
+    for (name, path) in [
+        ("short toward the edge", vec![[x, 400.], [x + 14., 400.]]),
+        ("away", vec![[x, 400.], [x - 14., 400.], [x - 200., 400.]]),
+        ("toward, then back", vec![[x, 400.], [x + 14., 400.], [x - 60., 400.], [line + 40., 400.]]),
+        ("along the edge", vec![[x, 400.], [x, 440.], [x, 600.]]),
+        ("diagonal across the edge", vec![[x, 400.], [x + 14., 414.], [line + 40., 463.]]),
+        ("from beyond the reach", vec![[line - WORKSPACE_SPACING * 0.5 - 37., 400.], [line - 10., 400.], [line + 60., 400.]]),
+    ] {
+        let mut s = drawing_tablet();
+        let width = layers_width(&s);
+        let replies = finger_path(&mut s, &path, 1000);
+        assert!(replies.iter().all(|reply| reply.paint && !reply.edge_hold && reply.edge_cursor.is_none()), "{name}: every sample reaches the brush");
+        assert_eq!((s.engine.metrics().committed_strokes, layers_width(&s)), (1, width), "{name}");
+    }
+}
+
+#[test]
+fn a_drawing_finger_paints_into_edges_that_cannot_close() {
+    let mut s = drawing_tablet();
+    s.dispatch(UiAction::MovePanel { panel: Panel::Toolbar, target: DockTarget::Edge { edge: Edge::Left, outer: false }, viewport: TABLET_VIEW }).unwrap();
+    let r = s.layout(TABLET_VIEW);
+    let tools = r.groups.iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
+    let tools_line = center_x(r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && (d.bounds.x - tools.x - tools.width).abs() < 0.5).unwrap());
+    let line = center_x(&layers_column_divider(&s, TABLET_VIEW));
+    finger_path(&mut s, &[[line - 23., 400.], [line + 40., 400.], [line + 260., 400.]], 100);
+    assert!(collapsed(&s, Panel::Layers));
+    let r = s.layout(TABLET_VIEW);
+    let strip = r.collapsed.iter().find(|c| c.open.is_none() && c.bounds.x > r.work_area.x).unwrap().bounds;
+    let before = crate::durable_layout(&s.state.workspace.layout);
+    for (strokes, from, to) in [(1, strip.x - 24., strip.x + 60.), (2, tools_line + 23., tools_line - 40.)] {
+        assert!(r.work_area.contains(from, 400.), "{from}");
+        let replies = finger_path(&mut s, &[[from, 400.], [(from + to) * 0.5, 400.], [to, 400.]], strokes * 1000);
+        assert!(replies.iter().all(|reply| reply.paint && reply.edge_cursor.is_none()), "stroke {strokes}");
+        assert_eq!(s.engine.metrics().committed_strokes, strokes);
+    }
+    assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
+}
+
+#[test]
+fn a_drawing_finger_paints_under_a_floating_panel_it_approaches() {
+    let mut s = drawing_tablet();
+    let area = s.layout(TABLET_VIEW).work_area;
+    s.dispatch(UiAction::MovePanel {
+        panel: Panel::Layers, target: DockTarget::Float { position: [area.x + 300., area.y + 80.] }, viewport: TABLET_VIEW,
+    }).unwrap();
+    let floating = |s: &UiSession<Recorder>| s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.floating).unwrap().bounds;
+    let b = floating(&s);
+    let (middle, bottom) = ([b.x + b.width * 0.5, b.y + b.height * 0.5], b.y + b.height);
+    for (strokes, [x, y], [dx, dy]) in [(1, [b.x - 20., middle[1]], [1., 0.]), (2, [middle[0], bottom + 20.], [0., -1.]), (3, [b.x - 20., bottom + 20.], [1., -1.])] {
+        let replies = finger_path(&mut s, &[0., 14., 30., 50.].map(|d| [x + dx * d, y + dy * d]), strokes * 1000);
+        assert!(replies.iter().all(|reply| reply.paint && !reply.edge_hold), "stroke {strokes}");
+        assert_eq!((s.engine.metrics().committed_strokes, floating(&s)), (strokes, b));
+    }
+}
+
+#[test]
+fn a_held_eyedropper_beside_a_column_keeps_the_finger() {
+    for (mode, timer) in [(FingerDrawing::On, true), (FingerDrawing::On, false), (FingerDrawing::Off, true), (FingerDrawing::Off, false)] {
+        let mut s = drawing_tablet();
+        s.state.settings.finger_drawing = mode;
+        let width = layers_width(&s);
+        let line = center_x(&layers_column_divider(&s, TABLET_VIEW));
+        finger(&mut s, 1, ContactPhase::Down, [line - 23., 400.], 1000);
+        if timer { for ms in (1016..2200).step_by(16) { s.frame(ms * 1_000_000, ms * 1_000_000).unwrap(); } }
+        let moved = finger(&mut s, 1, ContactPhase::Move, [line + 40., 400.], 2216);
+        assert!(moved.edge_cursor.is_none() && s.eyedropper.picking.touch == Some(1),
+            "{mode:?}, timer frame {timer}: the edge never takes a finger that is picking a color");
+        finger(&mut s, 1, ContactPhase::Up, [line + 40., 400.], 2232);
+        assert_eq!(layers_width(&s), width, "{mode:?}, timer frame {timer}");
+    }
+}
+
+#[test]
+fn a_drawing_finger_moving_the_crop_across_a_column_edge_keeps_the_crop() {
+    for steps in [&[14., 40., 80.][..], &[60., 80.]] {
+        let mut s = drawing_tablet();
+        invoke(&mut s, CommandId::Crop);
+        let area = s.layout(TABLET_VIEW).work_area;
+        s.multi_touch_gesture([area.x + area.width * 0.5, 400.], [0., 0.], 6., 0.).unwrap();
+        let (width, line) = (layers_width(&s), center_x(&layers_column_divider(&s, TABLET_VIEW)));
+        let frame = s.operation.crop.as_ref().unwrap().frame();
+        finger(&mut s, 1, ContactPhase::Down, [line - 23., 400.], 1000);
+        for (i, step) in steps.iter().enumerate() {
+            let moved = finger(&mut s, 1, ContactPhase::Move, [line - 23. + step, 400.], 1016 + i as u64 * 16);
+            assert!(moved.edge_cursor.is_none() && s.operation.dragging(), "{steps:?} at {step}");
+        }
+        finger(&mut s, 1, ContactPhase::Up, [line - 23. + 80., 400.], 1100);
+        assert_eq!(layers_width(&s), width);
+        assert_ne!(s.operation.crop.as_ref().unwrap().frame(), frame);
     }
 }
 
@@ -446,9 +575,6 @@ fn layers_column_resizes_by_mouse_and_panel_side_finger_and_side_toolbar_keeps_w
 
     let d = layers_column_divider(&s, TABLET_VIEW);
     assert!(!d.fixed);
-    let layers_width = |s: &UiSession<Recorder>| {
-        s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width
-    };
     let before = layers_width(&s);
     let mid = [d.bounds.x + d.bounds.width * 0.5, 400.];
     s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Down, position: mid, viewport: TABLET_VIEW }).unwrap();
