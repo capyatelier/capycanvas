@@ -548,7 +548,7 @@ fn settled_photo_pages_survive_warm_zoom_and_pan() {
     }
     let work=r.metrics.composited_pixels;
     let reads=r.source_cache_work();
-    let overview=overview_plan(display_mips::Plan::at(extent,1)).size.into_iter().map(u64::from).product::<u64>();
+    let overview=overview_plan(display_mips::Plan::at(extent,1),r.memory.display_limit()).size.into_iter().map(u64::from).product::<u64>();
     for (zoom,x,y) in views {
         frame.view.document_to_surface = [zoom, 0., 0., zoom, x, y];
         crate::test_support::submit_settled(&mut r, frame);
@@ -1243,6 +1243,51 @@ fn a_pasted_photo_is_drawn_whole_while_it_waits_to_be_moved() {
         let overview=r.scale_display.as_ref().unwrap().overview.as_deref();
         assert_eq!(overview.map(|overview|overview.current_picture().is_some()),(zoom==1.).then_some(true),
             "zoom {zoom}: the picture that fills in while the view scrolls shows the photo too");
+    }
+}
+
+#[test]
+fn the_overview_is_as_fine_as_the_widest_view_while_it_stays_small() {
+    let level_in=|extent:[u32;2],view:i32,limit:u64|overview_plan(display_mips::Plan::at(extent,view),limit).level;
+    let level=|extent,view|level_in(extent,view,u64::MAX);
+    for (extent,expected) in [([1,1],0),([2048,1536],2),([4248,2832],4),([8192,8192],4),([16384,16384],4),([35690,28030],4),([65536,65536],5),([65536,16384],4),([layer_core::MAX_EXTENT,16],5),([layer_core::MAX_EXTENT;2],6)] {
+        assert_eq!(level(extent,-1),expected,"{extent:?}");
+        assert_eq!(level(extent,expected),expected+1,"{extent:?}: the overview is coarser than its view");
+    }
+    for (limit,expected) in [(256<<20,4),(200<<20,5),(16<<20,6),(8<<20,7)] {assert_eq!(level_in([35690,28030],0,limit),expected,"{limit} bytes for the display");}
+}
+
+#[test]
+fn zooming_out_fills_in_with_pixels_no_smaller_than_the_screens() {
+    let extent=[65536,1024];
+    let doc=Document::new(PortableId::random(),extent[0],extent[1],layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;
+    for (step,expected) in [(8,4),(16,5),(32,5),(64,6)] {
+        let zoom=1./step as f32;
+        frame.view=layer_render::ViewState {width_px:512,height_px:16,document_to_surface:[zoom,0.,0.,zoom,256.-32768.*zoom,8.-512.*zoom]};
+        crate::test_support::submit_settled(&mut r,frame);
+        let filled_in=r.scale_display.as_ref().unwrap().stand_in(PixelRect::full(extent)).unwrap().image().plan.level;
+        assert_eq!(filled_in,expected,"at 1/{step}");
+    }
+}
+
+#[test]
+fn zooming_from_the_whole_picture_to_full_size_fills_in_with_the_widest_views_pixels() {
+    let extent=[16384,1024];
+    let mut doc=document_at(extent);let paint=primary_paint(&doc);
+    doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(rgba8_source(extent,|x,y|[(x%251) as u8,(y%239) as u8,((x/64+y/64)%2*200) as u8,255]).into()));
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;
+    for level in (0..=4).rev() {
+        let zoom=1./(1u32<<level) as f32;
+        frame.view=layer_render::ViewState {width_px:1024,height_px:64,document_to_surface:[zoom,0.,0.,zoom,512.-8192.*zoom,32.-512.*zoom]};
+        if level==4 {crate::test_support::submit_settled(&mut r,frame);continue;}
+        crate::test_support::submit_ready(&mut r,frame).unwrap();
+        let cache=r.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level,level);
+        let filled_in=cache.stand_in(display_mips::view_bounds(frame.view,extent,0).unwrap()).expect("a zoomed view has a picture behind it").image().plan.level;
+        assert!(filled_in<=4,"at level {level} the gaps show level {filled_in}");
     }
 }
 

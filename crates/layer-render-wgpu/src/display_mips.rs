@@ -10,6 +10,10 @@ pub(super) const MAX_LEVEL: u32 = PAGE_SIZE.ilog2();
 pub(super) const MAX_FINE_LEVEL: i32 = 7;
 const MIP_COUNT: u32 = MAX_LEVEL + 1;
 pub(super) const MAX_SIDE: u32 = 512;
+pub(super) const MAX_VIEW_LEVEL: i32 = 4;
+pub(super) const MAX_OVERVIEW_SIDE: u32 = 4096;
+pub(super) const MAX_OVERVIEW_TEXELS: u64 = 1 << 22;
+pub(super) const OVERVIEW_SHARE_OF_DISPLAY: u64 = 4;
 
 pub(crate) fn doc_per_texel(level: i32) -> f32 { 2f32.powi(level) }
 pub(crate) fn texels_per_doc(level: i32) -> f64 { 2f64.powi(-level) }

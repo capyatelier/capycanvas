@@ -371,7 +371,7 @@ pub(crate) fn request(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Result<Req
     } else {
         0
     };
-    let level = display_mips::view_level_signed(packet.view.document_to_surface, min_level, 4).ok_or(GpuRasterError::InvalidExtent)?;
+    let level = display_mips::view_level_signed(packet.view.document_to_surface, min_level, display_mips::MAX_VIEW_LEVEL).ok_or(GpuRasterError::InvalidExtent)?;
     let coarsest = display_mips::Plan::new(packet.document_extent)?.level;
     let limit = r.memory.display_limit();
     let mut sharpest = Err(GpuRasterError::ExtentUnsupported);
@@ -385,8 +385,9 @@ pub(crate) fn request(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Result<Req
 
 fn window_bytes(r: &WgpuRasterizer, packet: FramePacket<'_>, plan: display_mips::Plan) -> u64 {
     let next = display_mips::Plan::window(plan.extent, plan.level + 1, plan.bounds);
+    let overview = needs_overview(plan).then(|| overview_plan(plan, r.memory.display_limit()).size);
     let texel = u64::from(r.display_precision(packet.scene).format().block_copy_size(None).unwrap());
-    [plan.size, next.size].into_iter().map(|size| size.map(u64::from).into_iter().product::<u64>() * texel).sum()
+    [plan.size, next.size].into_iter().chain(overview).map(|size| size.map(u64::from).into_iter().product::<u64>() * texel).sum()
 }
 
 /// The display request at `level`, or ExtentUnsupported when its native
@@ -540,8 +541,17 @@ fn unit_plan(input: display_mips::Plan, scene: SceneView<'_>, region: PixelRect,
     result
 }
 
-fn overview_plan(plan: display_mips::Plan) -> display_mips::Plan {
-    display_mips::Plan::at(plan.extent, display_mips::Plan::new(plan.extent).unwrap().level.max(plan.level + 1))
+fn needs_overview(plan: display_mips::Plan) -> bool { plan.bounds != PixelRect::full(plan.extent) || plan.level < 0 }
+
+fn overview_plan(plan: display_mips::Plan, display_limit: u64) -> display_mips::Plan {
+    let coarsest = display_mips::Plan::new(plan.extent).unwrap().level;
+    let texel = u64::from(crate::display_precision::DisplayPrecision::Full.format().block_copy_size(None).unwrap());
+    let texels = display_mips::MAX_OVERVIEW_TEXELS.min(display_limit / display_mips::OVERVIEW_SHARE_OF_DISPLAY / texel);
+    let level = (display_mips::MAX_VIEW_LEVEL..coarsest).find(|level| {
+        let size = display_mips::texel_size(plan.extent, *level);
+        size.iter().all(|side| *side <= display_mips::MAX_OVERVIEW_SIDE) && size.map(u64::from).into_iter().product::<u64>() <= texels
+    }).unwrap_or(coarsest);
+    display_mips::Plan::at(plan.extent, level.max(plan.level + 1))
 }
 
 fn target_eligible(r: &WgpuRasterizer, packet: FramePacket<'_>, handle: OccurrenceHandle, target: SourceTarget) -> bool {
@@ -830,8 +840,8 @@ impl Cache {
     pub fn new(r: &WgpuRasterizer, request: Request, layers: usize) -> Self {
         let Request { plan, evaluation } = request;
         let pages=r.scene.as_ref().map(|scene|scene.scale_pages.clone()).unwrap_or_default();
-        let overview_plan=overview_plan(plan);
-        let mut overview = (plan.bounds != PixelRect::full(plan.extent) || plan.level < 0)
+        let overview_plan=overview_plan(plan,r.memory.display_limit());
+        let mut overview = needs_overview(plan)
             .then(|| Box::new(Self::new(r, Request { plan: overview_plan, evaluation:Evaluation::Display }, layers)));
         let window=pages::WindowId::new();
         if let Some(overview)=&mut overview {overview.pages=pages.clone();overview.window=window;}
@@ -999,8 +1009,11 @@ impl Cache {
             .filter(|root|root.covers(visible))
             .or_else(||self.picture())
     }
+    fn whole_picture_in_view(&self)->Option<&pages::CommittedImage> {
+        self.pixels.committed_next().filter(|_|self.samples_next).into_iter().chain(self.pixels.committed_root()).find(|image|image.whole().is_some())
+    }
     fn stand_in(&self,visible:PixelRect)->Option<&pages::CommittedImage> {
-        self.overview.as_deref().and_then(Self::picture).into_iter()
+        self.overview.as_deref().and_then(Self::whole_picture_in_view).into_iter()
             .chain(self.previous.as_deref().and_then(|previous|previous.cover(visible)))
             .min_by_key(|image|image.image().plan.level)
     }

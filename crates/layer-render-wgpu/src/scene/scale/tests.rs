@@ -3394,15 +3394,18 @@ fn a_refused_display_window_sleeps_until_its_room_returns_instead_of_spinning() 
 
 fn cold_photo_at_fit(display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer,layer_render::FrameDemand)->bool)->Option<u32> {
     let extent=[12000,8000];
-    let doc=document_at(extent);
+    let zoom=0.14505f32;
+    let view=layer_render::ViewState {width_px:(extent[0] as f32*zoom).ceil() as u32,height_px:(extent[1] as f32*zoom).ceil() as u32,document_to_surface:[zoom,0.,0.,zoom,0.,0.]};
+    cold_view(&document_at(extent),view,display_grant,frames,done)
+}
+
+fn cold_view(doc:&Document,view:layer_render::ViewState,display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer,layer_render::FrameDemand)->bool)->Option<u32> {
     let ram=2<<30;
     let budget=layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {host_default_bytes:Some(ram),override_bytes:Some(ram),..Default::default()});
     let mut r=crate::memory::memory_tests::renderer_in_budget(doc.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(4<<30),..Default::default()},budget).unwrap();
     let (send,wakes)=std::sync::mpsc::channel();
     r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
-    let zoom=0.14505f32;
-    let view=layer_render::ViewState {width_px:(extent[0] as f32*zoom).ceil() as u32,height_px:(extent[1] as f32*zoom).ceil() as u32,document_to_surface:[zoom,0.,0.,zoom,0.,0.]};
-    let frame=FramePacket {view,..packet(doc.scene(),extent)};
+    let frame=FramePacket {view,..packet(doc.scene(),doc.composition().size)};
     let _pressure=crate::memory::memory_tests::display_frame_with_budget(&mut r,frame,display_grant);
     (1..=frames).find(|&submitted| {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
@@ -3425,6 +3428,16 @@ fn cold_photo_at_fit(display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer,l
 }
 
 fn display_written(r:&WgpuRasterizer)->bool {r.scale_display.as_ref().is_some_and(|cache|cache.coverage_complete() && cache.output_complete())}
+
+#[test]
+fn a_cold_view_into_a_huge_drawing_is_written_across_display_grants() {
+    let doc=Document::new(PortableId::random(),32768,32768,layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let view=layer_render::ViewState {width_px:1920,height_px:1200,document_to_surface:[1.,0.,0.,1.,-15000.,-15000.]};
+    for grant in [96,160,256,400] {
+        let settled=cold_view(&doc,view,grant<<20,300,|r,demand|demand==layer_render::FrameDemand::Wait && r.scale_display.as_ref().is_some_and(|cache|cache.coverage_complete()));
+        assert!(settled.is_some(),"a 1:1 view is written on a {grant} MiB display grant");
+    }
+}
 
 #[test]
 fn a_cold_photo_at_fit_settles_across_display_grants() {

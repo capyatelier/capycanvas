@@ -3967,7 +3967,7 @@ pub(super) mod query_tests {
             (cache,_)=Cache::select(Some(cache),&renderer,frame,Request {plan:display_mips::Plan::window(extent,level as i32,half),evaluation});
             crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
             cache.prepare_graph(&renderer,frame,&scene).unwrap();
-            let global=if cache.plan==overview_plan(cache.plan) {&cache}else {cache.overview.as_deref().unwrap()};
+            let global=if cache.plan==overview_plan(cache.plan,u64::MAX) {&cache}else {cache.overview.as_deref().unwrap()};
             assert!(global.page_key(global.graph.root.clone().unwrap(),global.plan.bounds)==key);
             assert_eq!(Arc::strong_count(&owner),2,"camera/evaluation changes cannot cancel accepted overview inputs");
         }
@@ -3975,7 +3975,7 @@ pub(super) mod query_tests {
 
     fn regional_object_overview<'a>(renderer:&WgpuRasterizer,document:&'a layer_core::Document,owner:OccurrenceHandle)
         ->(display_mips::Plan,FramePacket<'a>,Box<Scene>,crate::scene::objects::CollectionJob) {
-        let plan=overview_plan(display_mips::Plan::at(document.composition().size,0));
+        let plan=overview_plan(display_mips::Plan::at(document.composition().size,0),u64::MAX);
         let mut frame=display_frame(document,plan.level as u32);frame.view.width_px=PAGE_SIZE;frame.view.height_px=PAGE_SIZE;
         let mut scene=Scene::new(renderer).unwrap();scene.scale_sources.prepare(renderer,frame,&[]);
         let content=scene.object_spatial.content(frame.scene,owner).unwrap();
@@ -4975,7 +4975,7 @@ mod required_window_publication_tests {
         crate::scene::scale::tests::prepare_fixture_frame(&r,frame,&scene);
         cache.prepare_graph(&r,frame,&scene).unwrap();
         pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.scale.output(cache.precision.format()).reduce_pair])).unwrap();
-        assert_ne!(cache.plan.level,overview_plan(cache.plan).level);
+        assert_ne!(cache.plan.level,overview_plan(cache.plan,u64::MAX).level);
         let mut required=Vec::new();
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         for current in std::iter::once(&cache).chain(cache.overview.as_deref()) {

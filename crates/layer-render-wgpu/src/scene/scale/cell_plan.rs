@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(plan.size, [2560, 2048]);
         let view = worksheet(&doc, plan);
         assert_eq!((view.cells, view.coordinates.len(), view.writes.len()), (80, 80, 80 * 28));
-        let overview_plan = overview_plan(plan);
+        let overview_plan = overview_plan(plan, u64::MAX);
         assert_eq!((overview_plan.level, overview_plan.size), (3, [384; 2]));
         let overview = worksheet(&doc, overview_plan);
         assert_eq!((overview.cells, overview.coordinates.len(), overview.writes.len()), (4, 144, 144 * 28));
