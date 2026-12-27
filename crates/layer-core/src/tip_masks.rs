@@ -276,6 +276,15 @@ image_tips! {
     CRUMBLED_DISC_TIP_ASSET = "crumbled-disc";
     UNEVEN_TUFTS_TIP_ASSET = "uneven-tufts";
     SOFT_CHARCOAL_TIP_ASSET = "soft-charcoal";
+    CHALK_END_01_TIP_ASSET = "chalk-end-01";
+    CHALK_END_02_TIP_ASSET = "chalk-end-02";
+    INK_SPIT_01_TIP_ASSET = "ink-spit-01";
+    INK_SPIT_02_TIP_ASSET = "ink-spit-02";
+    INK_SPIT_03_TIP_ASSET = "ink-spit-03";
+    PEN_STROKE_01_TIP_ASSET = "pen-stroke-01";
+    PEN_STROKE_02_TIP_ASSET = "pen-stroke-02";
+    ROLLER_PRINT_01_TIP_ASSET = "roller-print-01";
+    ROLLER_PRINT_02_TIP_ASSET = "roller-print-02";
 }
 
 macro_rules! stroke_textures {
@@ -321,6 +330,8 @@ stroke_textures! {
     SALT_WASH_STROKE_TEXTURE = "salt-wash";
     SLATE_GRAIN_STROKE_TEXTURE = "slate-grain";
     PASTEL_GRIT_STROKE_TEXTURE = "pastel-grit";
+    RULED_LINES_STROKE_TEXTURE = "ruled-lines";
+    WORN_NAP_STROKE_TEXTURE = "worn-nap";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

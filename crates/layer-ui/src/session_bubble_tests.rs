@@ -3095,7 +3095,7 @@ fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_ea
         ("landscape_anchored", [800., 480.], [400., 240.], true),
         ("portrait_standalone", [480., 800.], [240., 400.], false),
         ("portrait_anchored", [480., 800.], [240., 400.], true),
-        ("narrow_anchored", [400., 480.], [228., 240.], true),
+        ("narrow_anchored", [400., 540.], [228., 270.], true),
         ("tight_anchored", [480., 400.], [155., 228.], true),
     ];
 

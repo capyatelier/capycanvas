@@ -3100,10 +3100,10 @@ fn paint_brush_captions_use_the_native_label_allocation() {
 
 #[test]
 fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in_a_short_dock() {
-    let viewport = [1440., 900.];
     for preset in [WorkspacePreset::Photographer, WorkspacePreset::Illustrator] {
         let (mut session, mut host, mut inv) = drawing_panel_fixture(preset);
         let drawer = preset == WorkspacePreset::Photographer;
+        let viewport = [1440., if drawer { 1036. } else { 900. }];
         if drawer {
             let group = session.state().workspace.layout.panel_group(Panel::Brushes).unwrap();
             session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: Panel::Brushes } }).unwrap();
@@ -3117,8 +3117,8 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
         if drawer {
-            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 807.]);
-            assert_eq!(rows.len(), 11);
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 943.]);
+            assert_eq!(rows.len(), 13);
             assert_eq!(rows.last().unwrap().text.as_deref(), Some("New vector layer"));
             assert_eq!(rows.last().unwrap().rect[3], 44.);
             assert_eq!(rows.last().unwrap().rect[1] + rows.last().unwrap().rect[3] + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);

@@ -66,7 +66,7 @@ fn tool_group_commands_publish_medium_choices_and_remember_dynamic_icons() {
         for (command, groups) in [
             (CommandId::Pencil, &[ToolGroup::Pencil, ToolGroup::Charcoal, ToolGroup::Pastel][..]),
             (CommandId::Pen, &[ToolGroup::Pen, ToolGroup::Ink, ToolGroup::Marker][..]),
-            (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil][..]),
+            (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil, ToolGroup::Texture][..]),
         ] {
             let control = ToolbarControl::Command { command };
             assert!(control.has_variants());
@@ -132,7 +132,7 @@ fn paint_workspace_brush_button_lists_watercolor_before_paint_and_opens_watercol
             Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushGroup { group }, .. }) => Some(group),
             _ => None,
         }).collect();
-        assert_eq!(groups, [ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil], "{platform:?}");
+        assert_eq!(groups, [ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil, ToolGroup::Texture], "{platform:?}");
         assert_eq!(selected_slot_variant(&s, anchor), ToolVariant::BrushGroup { group: ToolGroup::Watercolor }, "{platform:?}");
         activate_slot(&mut s, anchor);
         assert_eq!(tools::group(s.state().brush.preset), ToolGroup::Watercolor, "{platform:?}");
@@ -291,7 +291,7 @@ fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
         let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[control]);
         let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
         let menu = slot_menu(&s, anchor);
-        let count = match command { CommandId::Airbrush => 9, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
+        let count = match command { CommandId::Airbrush => 10, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
         assert_eq!(menu.len(), count);
         for item in menu {
             let Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushPreset { id }, .. }) = item.action else { panic!("single-medium groups publish brush presets") };

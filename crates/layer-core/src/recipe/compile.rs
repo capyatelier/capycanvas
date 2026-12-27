@@ -25,7 +25,7 @@ pub fn compile(recipe: &Recipe, picture: &dyn Fn(PictureUse, &str) -> Option<Ass
         let diameter = BrushSecond::diameter_for(main_size, second.size_ratio, second.size_offset_px);
         part.settings.insert("size", Value::Number(f64::from(diameter)));
         let mut sub = Compiler { view: View { recipe, part: &part }, place: "$.parts[1]", picture, refused: &mut refused }.brush();
-        sub.seed = key(&[&part.id]);
+        sub.seed = part_seed(&part.id);
         let join = second.combine.as_brush_join();
         brush.second_brush = Some(BrushSecond {
             brush: Box::new(sub),
@@ -295,6 +295,8 @@ fn key(ids: &[&str]) -> u32 {
     let bytes = ids.iter().flat_map(|id| id.bytes().chain([0]));
     bytes.fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
 }
+
+pub(crate) fn part_seed(id: &str) -> u32 { key(&[id]) }
 
 fn in_engine_units(input: Input, v: f64) -> f32 {
     (match input {

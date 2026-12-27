@@ -23,7 +23,9 @@ fn through_text(brush: &BrushSnapshot, tool: Tool) -> (Converted, BrushSnapshot)
         pictures.insert(name.clone(), id.clone());
         name
     };
-    let made = from_snapshot(brush, &"0".repeat(32), "Test", tool, &named);
+    let mut made = from_snapshot(brush, &"0".repeat(32), "Test", tool, &named);
+    let curves = smooth_curves(brush);
+    draw_curves(&mut made.recipe, curves.iter().map(Vec::as_slice));
     let text = write(&made.recipe);
     let Reading::Recipe(read) = read(text.as_bytes()) else { panic!("{:?}\n{text}", read(text.as_bytes())) };
     assert_eq!(*read, made.recipe);
@@ -47,6 +49,10 @@ fn without_what_the_engine_ignores(mut b: BrushSnapshot, recipe: &Recipe) -> Bru
     b.fixed_auto_taper &= b.taper.mode == TaperMode::Auto;
     one_picture(&mut b.tip);
     if let Some(second) = &mut b.second_color { one_picture(&mut second.tip); }
+    if let Some(second) = &mut b.second_brush {
+        one_picture(&mut second.brush.tip);
+        second.brush.stabilization = still.stabilization;
+    }
     if b.color_dynamics.secondary_color_source == SecondColorSource::ColorPanel {
         b.color_dynamics.secondary_color_rgba_linear = still.color_dynamics.secondary_color_rgba_linear;
     }

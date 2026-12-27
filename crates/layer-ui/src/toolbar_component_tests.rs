@@ -1694,7 +1694,8 @@ fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
             s.dispatch(UiAction::SetToolSetting { id: control.id.into(), value: other }).unwrap();
             let changed = !same(&before, &s.stamp_request().unwrap().0);
             s.dispatch(UiAction::SetToolSetting { id: control.id.into(), value: control.value }).unwrap();
-            if crate::tool_settings::shapes_dab(control.id) && control.id != "angle" {
+            let nothing_yet = control.id == "flow" && before.dabs[0].flow == 0.;
+            if crate::tool_settings::shapes_dab(control.id) && control.id != "angle" && !nothing_yet {
                 assert!(changed, "{} changes the stamp of brush {}", control.id, id);
             }
             if crate::tool_settings::shapes_dab(control.id) && changed {

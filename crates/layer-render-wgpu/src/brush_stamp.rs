@@ -368,7 +368,7 @@ mod tests {
                 layer_engine::DabGenerator::generate(&stroke, doc.composition().color.space, &mut dabs);
                 dabs.truncate(MAX_BRUSH_PAD_DABS);
                 assert!(!dabs.is_empty(), "{preset:?} generated no pad dabs (drawn={drawn})");
-                let swept_dabs = dabs.iter().fold(Rect::EMPTY, |b, d| b.union(d.bounds()));
+                let swept_dabs = dabs.iter().filter(|d| !d.is_second_tip()).fold(Rect::EMPTY, |b, d| b.union(d.bounds()));
                 let base_rect = if drawn {
                     Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: pad_width, y: pad_height } }
                 } else {

@@ -376,6 +376,13 @@ fn resolved_library_appends_new_builtins_places_unlisted_own_and_checks_moves() 
     assert_eq!(&pen_brushes[..2], &[pen_defaults[1], pen_defaults[0]]);
     assert_eq!(&pen_brushes[2..], &pen_defaults[2..]);
 
+    let texture = SetKey::Builtin(ToolGroup::Texture);
+    mem.set_order = resolved.all_sets.iter().rev().copied().filter(|&set| set != texture).collect();
+    let resolved = ResolvedLibrary::of(&mem);
+    assert_eq!(resolved.all_sets, [&mem.set_order[..], &[texture]].concat());
+    assert_eq!(resolved.brushes_of(SetKey::Builtin(ToolGroup::Pen)), pen_brushes);
+    assert!(resolved.brushes_of(texture).iter().copied().eq(tools::group_presets(ToolGroup::Texture)));
+
     let own_copy = mem.duplicate(pen_defaults[1], &english).unwrap();
     mem.members.remove(&SetKey::Builtin(ToolGroup::Pen));
     let resolved = ResolvedLibrary::of(&mem);
@@ -1511,7 +1518,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
     assert_eq!(bs.family, Some(BrushSetFamily::Drawing));
     let lib = bs.library.as_ref().expect("library page");
     assert_eq!(lib.family, Some(BrushSetFamily::Drawing));
-    assert_eq!(lib.sets.len(), 10);
+    assert_eq!(lib.sets.len(), 11);
     let expected_width = crate::DrawerScale::from_tile_height(crate::HeaderSize::Medium.tile()).brush_drawer_width();
     let initial_bounds = drawer.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
     assert_eq!(initial_bounds.width, expected_width);

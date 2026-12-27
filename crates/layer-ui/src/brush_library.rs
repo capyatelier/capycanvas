@@ -72,6 +72,7 @@ impl BrushSetFamily {
                 ToolGroup::Paint,
                 ToolGroup::Oil,
                 ToolGroup::Airbrush,
+                ToolGroup::Texture,
             ],
             Self::Sculpt => &[
                 ToolGroup::Blend,

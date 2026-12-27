@@ -9,7 +9,7 @@ use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{
     self, Compiled, Converted, Engine, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
-    from_snapshot, pressure_curves, rule_shapes, updated,
+    from_snapshot, pressure_curves, rule_shapes, smooth_curves, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
 use layer_core::{AssetId, BrushSecond, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
@@ -301,7 +301,7 @@ impl OwnBrush {
 
     fn as_the_beta_painted(&self, unsaved: &BrushFields) -> Result<(BrushFields, [BrushSnapshot; 2]), String> {
         let base = preset(self.base)?;
-        let (swept, stamp) = (frozen(base, false).expect("a frozen brush"), frozen(base, true));
+        let (swept, stamp) = (frozen(base, false).ok_or("This brush has no recipe")?, frozen(base, true));
         let typed = |brush: BrushSnapshot, target: Option<BrushType>| match target {
             Some(target) => rebase_brush_onto(&brush, target, || frozen(target.template_preset(), false).expect("a frozen template")),
             None => brush,
@@ -434,7 +434,8 @@ impl ToolMemory {
             }
             None => from_snapshot(&after, &PortableId::random().to_string(), "", recipe_tool(tool(base)), &picture_name).recipe,
         };
-        draw_curves(&mut recipe, self.curves.get(&id).into_iter().flat_map(BTreeMap::values).filter_map(CurveChoice::points));
+        let own = smooth_curves(&after);
+        draw_curves(&mut recipe, self.curves.get(&id).into_iter().flat_map(BTreeMap::values).filter_map(CurveChoice::points).chain(own.iter().map(Vec::as_slice)));
         Ok(recipe)
     }
 

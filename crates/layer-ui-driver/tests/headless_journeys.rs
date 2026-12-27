@@ -4189,6 +4189,9 @@ fn brush_library_journey_light_and_dark() {
         let loc = snap().settings.localization.clone();
         let new_set_label = loc.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string();
         let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+        let first_set = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().sets[0].key;
+        let first_set_rect = wait_rect("first set row", &|n| n.author_id() == Some(format!("brush-library-set-{first_set}").as_str()));
+        headless.scroll(rect_center(first_set_rect), [0.0, 400.0]);
         let new_set_rect = wait_rect("New Set button", &|n| {
             n.role() == Role::Button && n.label() == Some(new_set_label.as_str()) && in_panel(n, panel_bounds)
         });
@@ -4216,7 +4219,7 @@ fn brush_library_journey_light_and_dark() {
         let source_set = {
             let s = snap();
             let l = s.brush_settings.as_deref().unwrap().library.as_ref().unwrap();
-            l.sets.iter().find(|set| !set.key.is_own() && set.count >= 2).expect("built-in set with 2 brushes").key
+            l.sets.iter().rfind(|set| !set.key.is_own() && set.count >= 2).expect("built-in set with 2 brushes").key
         };
         let source_set_author = format!("brush-library-set-{source_set}");
         let new_set_author = format!("brush-library-set-{new_set}");

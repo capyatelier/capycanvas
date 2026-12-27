@@ -4472,6 +4472,7 @@ mod tests {
             P::Sumi, P::FlyingWhite, P::HogFlat, P::GouacheFlat, P::AcrylicRound, P::PaperTowel,
             P::AcrylicFan, P::BristleDab, P::ScatteredGouache, P::OilFineRound,
             P::WetSumi, P::SplitEdgeSumi, P::GrainySumi, P::SplinterSumi, P::SplayedSumi, P::FadingWash, P::SplitLiner, P::BandedInk,
+            P::Halftone, P::Crosshatch, P::PaintRoller, P::Inkpen, P::BlackboardChalk, P::PavementChalk, P::ParallelLines,
         ] {
             let mut brush = layer_core::default_brush(preset);
             let contrast = brush.grain.as_ref().unwrap().contact_contrast;

@@ -9,7 +9,7 @@ use super::{
 use crate::paper::paper_id_from_asset;
 use crate::{
     AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSensor,
-    BrushSnapshot, BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, TaperClock, combine,
+    BrushSnapshot, BrushTarget, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, TaperClock, combine,
     curve_value,
 };
 use std::f32::consts::TAU;
@@ -77,8 +77,8 @@ fn part_of(
     }
     let mut part = Part {
         id: id.into(), engine, settings, procreate: Settings::new(), curves: Default::default(),
-        tip: tip(&b.tip, b.contact.is_some_and(|contact| contact.rectangular), engine, left_out, picture), texture: texture(&b, picture),
-        rules: rules(&b, engine, on_main, left_out),
+        tip: tip(&b, engine, on_main, left_out, picture), texture: texture(&b, picture),
+        rules: rules(&b, &b.mappings, engine, on_main, left_out),
     };
     if engine == Engine::Procreate {
         for setting in table::procreate_settings().filter(|s| on_main || s.main_only.is_none()) {
@@ -189,21 +189,30 @@ fn amount(b: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     })
 }
 
-fn tip(tip: &BrushTip, rectangular: bool, engine: Engine, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {
-    let (assets, more) = tip.assets().split_at(tip.assets().len().min(engine.tip_images()));
+fn tip(b: &BrushSnapshot, engine: Engine, on_main: bool, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {
+    let (assets, more) = b.tip.assets().split_at(b.tip.assets().len().min(engine.tip_images()));
     if !more.is_empty() { left_out.push(format!("{} tip images", more.len())); }
     let several = assets.len() > 1;
-    let image = |(i, asset): (usize, &AssetId)| TipImage {
-        id: if several { format!("tip-{}", i + 1) } else { "tip".into() }, image: picture(asset), when: When::new(), weight: None, rules: Vec::new(),
-    };
-    let order = match tip.order() {
+    let order = several.then_some(match b.tip.order() {
         BrushTipOrder::Repeat => TipOrder::Repeat,
         BrushTipOrder::Reverse => TipOrder::BackAndForth,
         BrushTipOrder::Random => TipOrder::Random,
         BrushTipOrder::Once => TipOrder::Once,
-    };
-    let shape = if tip.is_mask() { Shape::Images } else if rectangular { Shape::Rectangle } else { Shape::Round };
-    Tip { shape, order: several.then_some(order), images: assets.iter().enumerate().map(image).collect(), second_color: None }
+    });
+    let fade = Fade::of(b);
+    let images = assets.iter().enumerate().map(|(i, asset)| {
+        let own = b.tip_images.get(i);
+        TipImage {
+            id: if several { format!("tip-{}", i + 1) } else { "tip".into() },
+            image: picture(asset),
+            when: own.iter().flat_map(|own| &own.when).filter_map(|when| condition(when, fade)).collect(),
+            weight: own.filter(|_| order == Some(TipOrder::Random)).map(|own| shortest(own.weight)),
+            rules: own.map(|own| rules(b, &own.rules, engine, on_main, left_out)).unwrap_or_default(),
+        }
+    }).collect();
+    let rectangular = b.contact.is_some_and(|contact| contact.rectangular);
+    let shape = if b.tip.is_mask() { Shape::Images } else if rectangular { Shape::Rectangle } else { Shape::Round };
+    Tip { shape, order, images, second_color: None }
 }
 
 fn texture(b: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Option<Texture> {
@@ -217,11 +226,11 @@ fn texture(b: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Option<Te
     Some(Texture { id: id.into(), picture })
 }
 
-fn rules(b: &BrushSnapshot, engine: Engine, on_main: bool, left_out: &mut Vec<String>) -> Vec<Rule> {
+fn rules(b: &BrushSnapshot, mappings: &[BrushMapping], engine: Engine, on_main: bool, left_out: &mut Vec<String>) -> Vec<Rule> {
     let mut rules = Vec::new();
     let mut added = Vec::new();
     let fade = Fade::of(b);
-    for (i, mapping) in b.mappings.iter().enumerate() {
+    for (i, mapping) in mappings.iter().enumerate() {
         let still = if fade.steps == 0 { on_a_still_count(mapping) } else { Some(mapping.clone()) };
         let Some(mapping) = still.as_ref().filter(|mapping| mapping.when().iter().all(|when| ever_holds(when, fade.steps))) else { continue };
         let name = format!("{:?} by {:?}", mapping.target, mapping.sensor);
@@ -350,6 +359,10 @@ pub fn draw_curves<'a>(recipe: &mut Recipe, drawn: impl IntoIterator<Item = &'a 
         let Some((_, points)) = drawn.iter().find(|(samples, _)| places.map(|x| line.sample(x)) == *samples) else { continue };
         *curve = Curve { points: points.iter().map(|point| point.map(shortest)).collect(), straight: false };
     }
+}
+
+pub fn smooth_curves(brush: &BrushSnapshot) -> Vec<Vec<[f32; 2]>> {
+    brush.mappings.iter().filter_map(own_curve).filter_map(RuleCurve::smooth_points).collect()
 }
 
 pub struct RuleShape {

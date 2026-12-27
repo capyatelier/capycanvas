@@ -51,9 +51,17 @@ impl RuleCurve {
         segment_value(segment, (x - segment[0][0]) / (segment[0][1] - segment[0][0]))
     }
 
+    fn points(&self) -> Vec<[f32; 2]> {
+        self.0.first().map(|[[x, ..], [y, ..]]| [*x, *y]).into_iter().chain(self.0.iter().map(|[[_, x, y, _], _]| [*x, *y])).collect()
+    }
+
     pub(crate) fn straight_points(&self) -> Option<Vec<[f32; 2]>> {
         let line = |[[_, _, end, cubic], [_, slope, square, last]]: &[[f32; 4]; 2]| [*cubic, *square, *last] == [0.0; 3] && slope.is_finite() && end.is_finite();
-        self.0.iter().all(line).then(|| self.0.first().map(|[[x, ..], [y, ..]]| [*x, *y]).into_iter().chain(self.0.iter().map(|[[_, x, y, _], _]| [*x, *y])).collect())
+        self.0.iter().all(line).then(|| self.points())
+    }
+
+    pub(crate) fn smooth_points(&self) -> Option<Vec<[f32; 2]>> {
+        self.straight_points().is_none().then(|| self.points())
     }
 
     pub fn heights(&self) -> impl Iterator<Item = f32> {

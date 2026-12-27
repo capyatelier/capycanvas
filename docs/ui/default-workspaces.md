@@ -114,7 +114,7 @@ Spot Healing Brush directly. Operation contains Move, Scale/rotate,
 Edit points and Crop, and shows Move on a vector layer. Figure, Ruler and Gradient expose their variations in the
 same positions. Pen and Pencil remain separate. Pen includes Marker in its
 preset list; Pencil exposes Pencil and Pastel; Brush exposes Paint,
-Watercolor and Oil, with Dual Texture in Paint. Airbrush lists Airbrush and
+Watercolor, Oil and Texture, with Dual Texture in Paint. Airbrush lists Airbrush and
 Spray directly. Marker, Spray and Dual Texture retain their own preset icons in
 tool rows, remembered toolbar buttons and canvas cursors. The other brush categories expose their presets. Hand groups
 Rotate View; Zoom is a separate button beside it.
@@ -152,7 +152,7 @@ opener, hosting the shared Brushes and Brush Settings pages scaled to the
 opener tile (`DrawerScale`: `k = tile height / 36`, widening from 560 px by
 scaled icon and padding deltas, clamped to the window, full usable height). The
 Brushes page lists every drawing set (Pen, Pencil, Pastel, Paint, Watercolor,
-Oil, Airbrush and custom sets) on the left and the chosen set's brushes with
+Oil, Airbrush, Texture and custom sets) on the left and the chosen set's brushes with
 full-width stroke previews above their names on the right; tapping the chosen
 brush again opens its Settings page inside the same drawer, starting on
 **Main** (Size, Strength and eye-marked controls). **Sculpt** opens the same

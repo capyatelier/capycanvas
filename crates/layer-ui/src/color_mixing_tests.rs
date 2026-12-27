@@ -315,16 +315,16 @@ fn auto_taper_starts_on_only_for_tools_that_come_to_a_point() {
     let auto = |preset| crate::tools::defaults(preset).taper.mode == TaperMode::Auto;
     let blunt: Vec<_> = DefaultBrushPreset::ALL.into_iter().filter(|&preset| auto(preset)).filter(|&preset| {
         match crate::tools::group(preset as u32) {
-            ToolGroup::Marker | ToolGroup::Eraser | ToolGroup::Oil => true,
+            ToolGroup::Marker | ToolGroup::Eraser | ToolGroup::Oil | ToolGroup::Texture => true,
             ToolGroup::Airbrush => preset != DefaultBrushPreset::FineDaggerAirbrush,
             _ => false,
         }
     }).collect();
     assert_eq!(blunt, [], "these ends stay full width");
-    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::FlyingWhite, DefaultBrushPreset::WetSumi, DefaultBrushPreset::SplitEdgeSumi, DefaultBrushPreset::GrainySumi, DefaultBrushPreset::SplinterSumi, DefaultBrushPreset::SplayedSumi, DefaultBrushPreset::FadingWash, DefaultBrushPreset::SplitLiner, DefaultBrushPreset::BandedInk, DefaultBrushPreset::CalligraphyPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::Marker, DefaultBrushPreset::Monoline] {
+    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::FlyingWhite, DefaultBrushPreset::WetSumi, DefaultBrushPreset::SplitEdgeSumi, DefaultBrushPreset::GrainySumi, DefaultBrushPreset::SplinterSumi, DefaultBrushPreset::SplayedSumi, DefaultBrushPreset::FadingWash, DefaultBrushPreset::SplitLiner, DefaultBrushPreset::BandedInk, DefaultBrushPreset::Hatching, DefaultBrushPreset::ParallelLines, DefaultBrushPreset::CrumblingCharcoal, DefaultBrushPreset::BlackboardChalk, DefaultBrushPreset::PavementChalk, DefaultBrushPreset::CalligraphyPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::Marker, DefaultBrushPreset::Monoline] {
         assert!(!auto(preset), "{preset:?}");
     }
-    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Fude, DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal, DefaultBrushPreset::Paintbrush] {
+    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Fude, DefaultBrushPreset::Inkpen, DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal, DefaultBrushPreset::Paintbrush] {
         assert!(auto(preset), "{preset:?}");
     }
 }

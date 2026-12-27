@@ -185,12 +185,24 @@ pub enum DefaultBrushPreset {
     FadingWash = 154,
     SplitLiner = 155,
     BandedInk = 156,
+    Halftone = 157,
+    Flint = 158,
+    CrumblingCharcoal = 159,
+    Crosshatch = 160,
+    Hatching = 161,
+    PaintRoller = 162,
+    Mistley = 163,
+    Inkpen = 164,
+    BlackboardChalk = 165,
+    FlakySpray = 166,
+    PavementChalk = 167,
+    ParallelLines = 168,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 157] = [
+    pub const ALL: [Self; 169] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -221,6 +233,8 @@ impl DefaultBrushPreset {
         Self::Drafting4H, Self::KneadedEraser, Self::Chamois, Self::Scrape, Self::TornPaper, Self::PaperTowel,
         Self::Sumi, Self::WatercolorBlender, Self::WetSumi, Self::SplitEdgeSumi, Self::GrainySumi, Self::SplinterSumi,
         Self::SplayedSumi, Self::FadingWash, Self::SplitLiner, Self::BandedInk,
+        Self::Halftone, Self::Flint, Self::CrumblingCharcoal, Self::Crosshatch, Self::Hatching, Self::PaintRoller, Self::Mistley,
+        Self::Inkpen, Self::BlackboardChalk, Self::FlakySpray, Self::PavementChalk, Self::ParallelLines,
     ];
 }
 
@@ -274,6 +288,10 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::WetSumi | DefaultBrushPreset::SplitEdgeSumi | DefaultBrushPreset::GrainySumi
         | DefaultBrushPreset::SplinterSumi | DefaultBrushPreset::SplayedSumi | DefaultBrushPreset::FadingWash
         | DefaultBrushPreset::SplitLiner | DefaultBrushPreset::BandedInk
+        | DefaultBrushPreset::Halftone | DefaultBrushPreset::Flint | DefaultBrushPreset::CrumblingCharcoal
+        | DefaultBrushPreset::Crosshatch | DefaultBrushPreset::Hatching | DefaultBrushPreset::PaintRoller
+        | DefaultBrushPreset::Mistley | DefaultBrushPreset::Inkpen | DefaultBrushPreset::BlackboardChalk
+        | DefaultBrushPreset::FlakySpray | DefaultBrushPreset::PavementChalk | DefaultBrushPreset::ParallelLines
         | DefaultBrushPreset::BristlePaintbrush => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
@@ -1289,9 +1307,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 157);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 169);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 157);
+        assert_eq!(unique.len(), 169);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1469,6 +1487,18 @@ mod tests {
             P::Chamois,
             P::SplitPickup,
             P::CharcoalPalmRub,
+            P::Halftone,
+            P::Flint,
+            P::CrumblingCharcoal,
+            P::Crosshatch,
+            P::Hatching,
+            P::PaintRoller,
+            P::Mistley,
+            P::Inkpen,
+            P::BlackboardChalk,
+            P::FlakySpray,
+            P::PavementChalk,
+            P::ParallelLines,
         ];
         let oklab = [
             P::Blur,

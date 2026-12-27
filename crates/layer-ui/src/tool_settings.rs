@@ -899,10 +899,11 @@ fn get_second_size(brush: &BrushSnapshot) -> Option<f32> {
 }
 
 fn set_second_size(brush: &mut BrushSnapshot, value: f32) -> bool {
-    if !(0.05..=4.0).contains(&value) {
+    if !(0.05..=10.0).contains(&value) {
         return false;
     }
-    second_brush(brush).map(|second| second.size_ratio = f64::from(value)).is_some()
+    let shown = get_second_size(brush);
+    second_brush(brush).map(|second| if shown != Some(value) { second.size_ratio = value.into() }).is_some()
 }
 
 fn get_second_count(brush: &BrushSnapshot) -> Option<f32> {
@@ -940,7 +941,8 @@ fn set_second_rotation_jitter(brush: &mut BrushSnapshot, value: f32) -> bool {
     if !(0.0..=1.0).contains(&value) {
         return false;
     }
-    second_brush(brush).map(|second| second.brush.shape.rotation_jitter = value * 0.5).is_some()
+    let shown = get_second_rotation_jitter(brush);
+    second_brush(brush).map(|second| if shown != Some(value) { second.brush.shape.rotation_jitter = value * 0.5 }).is_some()
 }
 
 const OVERLAPS: [(BrushAccumulation, MessageId); 4] = [(BrushAccumulation::Flow, MessageId::BRUSH_SETTINGS_OVERLAP_BUILD_UP),
@@ -2392,7 +2394,7 @@ const DEFINITIONS: &[Definition] = &[
         "second_size",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SIZE,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.05, soft_min: 0.05, max: 4.0, soft_max: 2.0, ..NumericControl::percent() },
+        || NumericControl { min: 0.05, soft_min: 0.05, max: 10.0, soft_max: 2.0, ..NumericControl::percent() },
         get_second_size,
         set_second_size,
     ).editor(),
@@ -2800,7 +2802,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 62);
+        assert_eq!(tapering, 68);
         assert_eq!(
             sharpened,
             [

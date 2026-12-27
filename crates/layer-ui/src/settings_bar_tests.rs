@@ -3552,6 +3552,15 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[LiquifyTwirl, LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyCrystals, LiquifyEdge], &["hardness"], &["distortion", "momentum", "timed_emission"]),
         (&[LiquifyReconstruct], &["hardness"], &["timed_emission"]),
         (&[SpotHealingBrush, CloneStamp], &["hardness"], &[]),
+        (&[Halftone, BlackboardChalk, PavementChalk], &["grain_fill_gaps", "grain_scale"], &["opacity"]),
+        (&[Crosshatch], &["grain_fill_gaps"], &["opacity"]),
+        (&[ParallelLines], &["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
+        (&[CrumblingCharcoal, PaintRoller], &["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
+        (&[Flint], &["spacing", "grain_fill_gaps"], &["size_jitter", "opacity"]),
+        (&[Hatching], &["spacing", "angle"], &["size_jitter", "opacity", "taper"]),
+        (&[Mistley], &["second_strength", "second_size"], &["opacity"]),
+        (&[FlakySpray], &["second_strength", "second_size"], &["grain_scale", "timed_emission", "opacity"]),
+        (&[Inkpen], &["second_spacing", "second_strength"], &["opacity", "taper"]),
     ];
     let mut table = std::collections::BTreeMap::new();
     for &(presets, primary, extra) in groups {

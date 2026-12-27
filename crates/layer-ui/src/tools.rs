@@ -129,6 +129,7 @@ tool_groups! {
     Oil: Brush, TOOL_GROUP_OIL, "oil-paint";
     Eraser: Eraser, TOOL_GROUP_ERASER, "eraser";
     Airbrush: Airbrush, TOOL_GROUP_AIRBRUSH, "airbrush";
+    Texture: Brush, TOOL_GROUP_TEXTURE, "crosshatch";
     Blend: Blend, TOOL_GROUP_BLEND, "blend";
     WetPaint: Blend, TOOL_GROUP_WET_PAINT, "water";
     Effects: Blend, TOOL_GROUP_EFFECTS, "star";
@@ -215,6 +216,8 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Pen,
     ),
     (DefaultBrushPreset::FloodedReedPen, MessageId::BRUSH_PRESET_FLOODED_REED_PEN, ToolGroup::Pen),
+    (DefaultBrushPreset::Hatching, MessageId::BRUSH_PRESET_HATCHING, ToolGroup::Pen),
+    (DefaultBrushPreset::ParallelLines, MessageId::BRUSH_PRESET_PARALLEL_LINES, ToolGroup::Pen),
     (
         DefaultBrushPreset::RealisticPen,
         MessageId::BRUSH_PRESET_REALISTIC_PEN,
@@ -238,6 +241,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::FadingWash, MessageId::BRUSH_PRESET_FADING_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::InkSplash, MessageId::BRUSH_PRESET_INK_SPLASH, ToolGroup::Ink),
     (DefaultBrushPreset::Fude, MessageId::BRUSH_PRESET_FUDE, ToolGroup::Ink),
+    (DefaultBrushPreset::Inkpen, MessageId::BRUSH_PRESET_INKPEN, ToolGroup::Ink),
     (DefaultBrushPreset::SplitLiner, MessageId::BRUSH_PRESET_SPLIT_LINER, ToolGroup::Ink),
     (DefaultBrushPreset::BandedInk, MessageId::BRUSH_PRESET_BANDED_INK, ToolGroup::Ink),
     (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
@@ -252,6 +256,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::DeepCharcoal, MessageId::BRUSH_PRESET_DEEP_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::LightCharcoal, MessageId::BRUSH_PRESET_LIGHT_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::Smoky, MessageId::BRUSH_PRESET_SMOKY, ToolGroup::Charcoal),
+    (DefaultBrushPreset::CrumblingCharcoal, MessageId::BRUSH_PRESET_CRUMBLING_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalDust, MessageId::BRUSH_PRESET_CHARCOAL_DUST, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalPalmRub, MessageId::BRUSH_PRESET_CHARCOAL_PALM_RUB, ToolGroup::Charcoal),
     (DefaultBrushPreset::CharcoalPencil, MessageId::BRUSH_PRESET_CHARCOAL_PENCIL, ToolGroup::Charcoal),
@@ -261,6 +266,8 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Pastel,
     ),
     (DefaultBrushPreset::Chalk, MessageId::BRUSH_PRESET_CHALK, ToolGroup::Pastel),
+    (DefaultBrushPreset::BlackboardChalk, MessageId::BRUSH_PRESET_BLACKBOARD_CHALK, ToolGroup::Pastel),
+    (DefaultBrushPreset::PavementChalk, MessageId::BRUSH_PRESET_PAVEMENT_CHALK, ToolGroup::Pastel),
     (DefaultBrushPreset::PowderPastel, MessageId::BRUSH_PRESET_POWDER_PASTEL, ToolGroup::Pastel),
     (DefaultBrushPreset::OilStick, MessageId::BRUSH_PRESET_OIL_STICK, ToolGroup::Pastel),
     (DefaultBrushPreset::Crayon, MessageId::BRUSH_PRESET_CRAYON, ToolGroup::Pastel),
@@ -365,6 +372,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Airbrush,
     ),
     (DefaultBrushPreset::SprayCan, MessageId::BRUSH_PRESET_SPRAY_CAN, ToolGroup::Airbrush),
+    (DefaultBrushPreset::FlakySpray, MessageId::BRUSH_PRESET_FLAKY_SPRAY, ToolGroup::Airbrush),
     (DefaultBrushPreset::Spatter, MessageId::BRUSH_PRESET_SPATTER, ToolGroup::Airbrush),
     (DefaultBrushPreset::Spray, MessageId::BRUSH_PRESET_SPRAY, ToolGroup::Airbrush),
     (DefaultBrushPreset::HeavySplash, MessageId::BRUSH_PRESET_HEAVY_SPLASH, ToolGroup::Airbrush),
@@ -373,6 +381,11 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::ToothbrushSpray, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY, ToolGroup::Airbrush),
     (DefaultBrushPreset::MistyGrain, MessageId::BRUSH_PRESET_MISTY_GRAIN, ToolGroup::Airbrush),
     (DefaultBrushPreset::FineDaggerAirbrush, MessageId::BRUSH_PRESET_FINE_DAGGER_AIRBRUSH, ToolGroup::Airbrush),
+    (DefaultBrushPreset::Halftone, MessageId::BRUSH_PRESET_HALFTONE, ToolGroup::Texture),
+    (DefaultBrushPreset::Crosshatch, MessageId::BRUSH_PRESET_CROSSHATCH, ToolGroup::Texture),
+    (DefaultBrushPreset::PaintRoller, MessageId::BRUSH_PRESET_PAINT_ROLLER, ToolGroup::Texture),
+    (DefaultBrushPreset::Mistley, MessageId::BRUSH_PRESET_MISTLEY, ToolGroup::Texture),
+    (DefaultBrushPreset::Flint, MessageId::BRUSH_PRESET_FLINT, ToolGroup::Texture),
     (DefaultBrushPreset::Smudge, MessageId::BRUSH_PRESET_SMUDGE, ToolGroup::Blend),
     (DefaultBrushPreset::SoftBlender, MessageId::BRUSH_PRESET_SOFT_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::Blur, MessageId::BRUSH_PRESET_BLUR, ToolGroup::Blend),
@@ -544,6 +557,15 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             SeaSponge => p!(&["spacing", "size_jitter"], &["scatter_across", "grain_depth", "rotation_jitter"]),
             MistyGrain => p!(&["grain_depth"], &["timed_emission", "opacity", "grain_scale", T, "spacing"]),
             FineDaggerAirbrush => p!(&["hardness"], &["opacity", T]),
+            Halftone | BlackboardChalk | PavementChalk => p!(&["grain_fill_gaps", "grain_scale"], &["opacity"]),
+            Crosshatch => p!(&["grain_fill_gaps"], &["opacity"]),
+            ParallelLines => p!(&["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
+            CrumblingCharcoal | PaintRoller => p!(&["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
+            Flint => p!(&["spacing", "grain_fill_gaps"], &["size_jitter", "opacity"]),
+            Hatching => p!(&["spacing", "angle"], &["size_jitter", "opacity", T]),
+            Mistley => p!(&["second_strength", "second_size"], &["opacity"]),
+            FlakySpray => p!(&["second_strength", "second_size"], &["grain_scale", "timed_emission", "opacity"]),
+            Inkpen => p!(&["second_spacing", "second_strength"], &["opacity", T]),
             TexturedSmear => p!(&["pull", "grain_depth"], &["grain_scale", "spacing"]),
             CanvasSmear => p!(&["grain_depth", "pull"], &["grain_scale", "hardness"]),
             StreakySmear => p!(&["pull"], &["roundness", "spacing", "angle"]),
@@ -638,7 +660,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 37] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 48] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::BlockEraser,
@@ -662,6 +684,17 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 37] = [
     DefaultBrushPreset::FadingWash,
     DefaultBrushPreset::SplitLiner,
     DefaultBrushPreset::BandedInk,
+    DefaultBrushPreset::Halftone,
+    DefaultBrushPreset::Flint,
+    DefaultBrushPreset::CrumblingCharcoal,
+    DefaultBrushPreset::Crosshatch,
+    DefaultBrushPreset::Hatching,
+    DefaultBrushPreset::PaintRoller,
+    DefaultBrushPreset::Mistley,
+    DefaultBrushPreset::BlackboardChalk,
+    DefaultBrushPreset::FlakySpray,
+    DefaultBrushPreset::PavementChalk,
+    DefaultBrushPreset::ParallelLines,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::PaintMarkerChisel,
@@ -2685,8 +2718,8 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 157);
-        assert_eq!(ToolGroup::ALL.len(), 16);
+        assert_eq!(PRESETS.len(), 169);
+        assert_eq!(ToolGroup::ALL.len(), 17);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
             assert!(ids.insert(preset as u32));
@@ -2801,6 +2834,8 @@ mod tests {
                 DefaultBrushPreset::CalligraphyPen,
                 DefaultBrushPreset::AntiquePen,
                 DefaultBrushPreset::FloodedReedPen,
+                DefaultBrushPreset::Hatching,
+                DefaultBrushPreset::ParallelLines,
             ]
             .map(|p| p as u32)
         );
@@ -2819,6 +2854,7 @@ mod tests {
                 DefaultBrushPreset::FadingWash,
                 DefaultBrushPreset::InkSplash,
                 DefaultBrushPreset::Fude,
+                DefaultBrushPreset::Inkpen,
                 DefaultBrushPreset::SplitLiner,
                 DefaultBrushPreset::BandedInk,
                 DefaultBrushPreset::WetInk,
@@ -2832,6 +2868,7 @@ mod tests {
                 DefaultBrushPreset::DeepCharcoal,
                 DefaultBrushPreset::LightCharcoal,
                 DefaultBrushPreset::Smoky,
+                DefaultBrushPreset::CrumblingCharcoal,
                 DefaultBrushPreset::CharcoalDust,
                 DefaultBrushPreset::CharcoalPalmRub,
                 DefaultBrushPreset::CharcoalPencil,
@@ -2843,6 +2880,8 @@ mod tests {
             [
                 DefaultBrushPreset::PastelBlock,
                 DefaultBrushPreset::Chalk,
+                DefaultBrushPreset::BlackboardChalk,
+                DefaultBrushPreset::PavementChalk,
                 DefaultBrushPreset::PowderPastel,
                 DefaultBrushPreset::OilStick,
                 DefaultBrushPreset::Crayon,
@@ -2888,6 +2927,7 @@ mod tests {
             (ToolGroup::Airbrush, &[
                 DefaultBrushPreset::Airbrush,
                 DefaultBrushPreset::SprayCan,
+                DefaultBrushPreset::FlakySpray,
                 DefaultBrushPreset::Spatter,
                 DefaultBrushPreset::HeavySplash,
                 DefaultBrushPreset::FlicksFlecks,
@@ -2895,6 +2935,13 @@ mod tests {
                 DefaultBrushPreset::ToothbrushSpray,
                 DefaultBrushPreset::MistyGrain,
                 DefaultBrushPreset::FineDaggerAirbrush,
+            ]),
+            (ToolGroup::Texture, &[
+                DefaultBrushPreset::Halftone,
+                DefaultBrushPreset::Crosshatch,
+                DefaultBrushPreset::PaintRoller,
+                DefaultBrushPreset::Mistley,
+                DefaultBrushPreset::Flint,
             ]),
             (ToolGroup::WetPaint, &[
                 DefaultBrushPreset::NaturalBlender,

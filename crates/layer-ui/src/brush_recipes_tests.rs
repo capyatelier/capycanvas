@@ -4,29 +4,9 @@ use crate::tools::{OWN_BRUSH_FIRST, defaults, stamp_defaults};
 use layer_core::recipe::{Reading, compile, write};
 use layer_core::{BrushSensor, PaintHandle, Point, SourceTarget, Stroke, StrokeId, StrokePoint, StrokeTool};
 use crate::{Localizer, UiLanguage};
-use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
-
-#[derive(Serialize)]
-struct FrozenWrite {
-    base: u32,
-    stamp: bool,
-    brush: BrushSnapshot,
-}
-
-#[test]
-fn the_frozen_brushes_are_todays_built_in_ones() {
-    let bases = DefaultBrushPreset::ALL.into_iter().flat_map(|base| [(base, false, Some(defaults(base))), (base, true, stamp_defaults(base))]);
-    let bases: Vec<_> = bases.filter_map(|(base, stamp, brush)| Some((base, stamp, brush?))).collect();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/beta-built-ins.jsonl");
-    if std::env::var_os("CAPY_BLESS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let lines = bases.iter().cloned().map(|(base, stamp, brush)| FrozenWrite { base: base as u32, stamp, brush });
-        std::fs::write(&path, lines.map(|line| serde_json::to_string(&line).unwrap() + "\n").collect::<String>()).unwrap();
-    }
-    assert_eq!(FROZEN.lines().count(), bases.len());
-    for (base, stamp, brush) in bases { assert!(frozen(base, stamp) == Some(brush), "{base:?} differs from its frozen form; CAPY_BLESS=1 writes it again"); }
-}
 
 const OWN: u32 = OWN_BRUSH_FIRST;
 const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -126,6 +106,24 @@ fn saved_settings_make_the_same_brush_as_a_recipe() {
         wrong
     });
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn copies_made_in_the_beta_keep_the_built_in_brush_the_beta_had() {
+    use DefaultBrushPreset::{Halftone, HardEraser, SoftEraser};
+    let checksum: String = Sha256::digest(FROZEN).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(checksum, "3cacb72148152474315ca313bc8a43a796f62b0b9d6b8780fa0fdb0bf9aa8ac7");
+    let (of_the_beta, later): (Vec<_>, Vec<_>) = DefaultBrushPreset::ALL.into_iter().partition(|&base| (base as u32) < Halftone as u32 || matches!(base, HardEraser | SoftEraser));
+    let mut lines = 0;
+    for base in of_the_beta {
+        let (swept, stamp) = (frozen(base, false).unwrap(), frozen(base, true));
+        assert_eq!(stamp.is_some(), stamp_defaults(base).is_some(), "{base:?}");
+        let copy = own_brush(base, json!({})).brush(OWN).unwrap();
+        assert_eq!(difference("", &painted(base, &copy), &painted(base, &swept)), None, "{base:?}");
+        lines += 1 + usize::from(stamp.is_some());
+    }
+    assert_eq!(FROZEN.lines().count(), lines);
+    assert!(later.into_iter().all(|base| [false, true].into_iter().all(|stamp| frozen(base, stamp).is_none())));
 }
 
 fn image_tip(names: &[&str]) -> Value {

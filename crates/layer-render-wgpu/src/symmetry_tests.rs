@@ -38,6 +38,7 @@ fn plain(preset: DefaultBrushPreset, diameter: f32) -> BrushSnapshot {
     brush.stabilization = BrushStabilization { strength: 0., ..brush.stabilization };
     brush.taper = BrushTaper::default();
     brush.grain = None;
+    if let Some(second) = &mut brush.second_brush { second.brush.grain = None; }
     if let Some(contact) = &mut brush.contact {
         (contact.paper, contact.edge_roughness) = (0., 0.);
     }
