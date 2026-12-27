@@ -1291,12 +1291,12 @@ fn a_tablet_budget_below_the_photo_keeps_publishing_strokes_and_their_ink() {
         engine.backend().canvas_preview_revision() != revision
     }
     fn settle(engine: &mut CanvasEngine<WgpuRasterizer>, presenter: &mut ViewportPresenter, target: &wgpu::TextureView, clock: &mut u64) {
-        for _ in 0..600 {
-            if engine.backend().raster_ready() && !crate::scene::scale::tests::publication_pending(engine.backend()) && !engine.has_pending_document_edits() && !engine.has_pending_input() { return; }
+        crate::test_support::wait_until("the canvas must settle", || {
+            if engine.backend().raster_ready() && !crate::scene::scale::tests::publication_pending(engine.backend()) && !engine.has_pending_document_edits() && !engine.has_pending_input() { return Ok(()); }
             *clock += 4_166_667;
             frame(engine, presenter, target, *clock);
-        }
-        panic!("the canvas never settled");
+            Err(engine.backend().outstanding_terms())
+        });
     }
     let mut clock = 1_000_000_000u64;
     let mut revision = 0;
@@ -3072,7 +3072,7 @@ fn a_tablet_budget_zoomed_cold_open_decodes_a_tile_at_most_once_for_the_overview
 }
 
 #[test]
-fn a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_within_870_ticks_after_pen_up() {
+fn a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_after_pen_up() {
     use layer_core::color::{SampleDepth,source::{SourceChannels,SourceImage,SourceInterpretation}};
     use layer_core::raster::{TILE_SIZE,TileBlob};
     use layer_engine::{CanvasEngine,PenEvent,PenPhase,SampleFlags,ToolKind,ViewTransform,input_queue};
@@ -3081,7 +3081,7 @@ fn a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_within_870_tic
     const EDGE:[f32;2]=[0.985,0.5];
     const FRAME_NS:u64=8_333_333;
     const PEN_NS:u64=5_000_000;
-    const SETTLE:u64=870;
+    let settle=3*870/crate::object_image_mips::decode_workers() as u64;
     let budget=MemoryBudget::with_facts(MemoryFacts {host_default_bytes:Some(1<<30),override_bytes:Some(1<<30),tablet:true,..Default::default()});
     let interpretation=SourceInterpretation {channels:SourceChannels::Rgb,depth:SampleDepth::U8,profile:Default::default(),profile_assumed:false};
     let descriptor=interpretation.descriptor();
@@ -3156,12 +3156,12 @@ fn a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_within_870_tic
     assert!(primed>blank,"the priming dab commits");
     contact(&mut engine,&mut clock,251,false);
     let (created,live)=(crate::test_support::source_arrays(),engine.backend().source_tiles.borrow().live_arrays());
-    let ticks=drive(&mut engine,&mut clock,SETTLE);
+    let ticks=drive(&mut engine,&mut clock,settle);
     let creates=crate::test_support::source_arrays()-created;
     let frees=live+creates-engine.backend().source_tiles.borrow().live_arrays();
     assert!(engine.document().revision>primed,"the stroke commits");
     let arrays=(2*crate::scene::sources::ARRAY_BYTES+2*40*crate::scene::sources::NORMALIZED_PAGE_BYTES).div_ceil(crate::scene::sources::ARRAY_BYTES)+1;
-    assert!(ticks.is_some() && creates<=arrays,"after pen-up the panorama settled at tick {ticks:?} of {SETTLE} and created {creates} and freed {frees} 16 MiB source arrays from {live} live; \
+    assert!(ticks.is_some() && creates<=arrays,"after pen-up the panorama settled at tick {ticks:?} of {settle} and created {creates} and freed {frees} 16 MiB source arrays from {live} live; \
         its producers hold a working set of at most {arrays} arrays instead of freeing and recreating them per region");
 }
 

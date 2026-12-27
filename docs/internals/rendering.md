@@ -338,7 +338,7 @@ only as optional retention, a cell that lacks room takes those pages over
 instead of asking for fresh room, and the Navigator inherits a full-document view
 that is still producing instead of reading the layers again
 (`a_tablet_budget_cold_open_at_fit_grants_each_cell_once_and_writes_each_present_tile_once`,
-`a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_within_870_ticks_after_pen_up`).
+`a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_after_pen_up`).
 
 When the view is reduced, each screen pixel spans one to two texels of the
 display level and reads only that level, bilinearly. A bilinear sample of the
