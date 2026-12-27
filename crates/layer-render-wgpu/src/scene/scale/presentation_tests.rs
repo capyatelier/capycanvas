@@ -847,8 +847,6 @@ fn precision_change_preserves_a_settled_61mp_picture_until_new_pages_commit() {
     let owner=doc.scene().order().iter().copied().find(|&owner|doc.scene().paint_source(owner).is_some()).unwrap();
     set_root_entries(&mut doc,vec![owner]);
     let camera=fit_view(extent,viewport,1.,0.);
-    let store=crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(),false);
-    store.gate.release();
     let mut r=bounded_renderer(doc.composition().color).unwrap();
     submit(&mut r,&doc,camera,true,true);
     assert!(r.next_frame()!=layer_render::FrameDemand::Work);
@@ -867,7 +865,7 @@ fn precision_change_preserves_a_settled_61mp_picture_until_new_pages_commit() {
     doc.artwork.occurrences.get_mut(effect).unwrap().attachment=Attachment::Effect;
     insert_occurrence(&mut doc,effect,0);
     let frame=FramePacket {view:camera,composite_all:false,..packet(doc.scene(),extent)};
-    store.gate.close();
+    let store=crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(),false);
     crate::test_support::evict_decoded_sources(&mut r);
     let mut replacing=false;
     crate::test_support::submit_settled_with(&mut r,frame,|_|{},|r| {
@@ -1635,13 +1633,11 @@ fn a_missing_or_stale_floor_demands_the_frames_that_publish_it() {
 fn a_floor_publish_under_visible_holes_damages_exactly_those_holes() {
     let extent = [4096, 2048];
     let doc = patterned(extent);
-    let [fit, near] = [[0.390625, 0., 0., 0.390625, 0., 200.], [1., 0., 0., 1., -1248., -424.]]
+    let [fit, left, near] = [[0.390625, 0., 0., 0.390625, 0., 200.], [1., 0., 0., 1., -448., -424.], [1., 0., 0., 1., -1248., -424.]]
         .map(|document_to_surface| ViewState { width_px: 1600, height_px: 1200, document_to_surface });
-    let store = crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(), false);
-    store.gate.release();
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    settle_at(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
-    store.gate.close();
+    for view in [fit, left] { settle_at(&mut r, FramePacket { view, ..packet(doc.scene(), extent) }); }
+    let _store = crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(), false);
     crate::test_support::evict_decoded_sources(&mut r);
     let frame = FramePacket { view: near, composite_all: false, ..packet(doc.scene(), extent) };
     crate::test_support::submit_ready(&mut r, frame).unwrap();
@@ -1654,7 +1650,7 @@ fn a_floor_publish_under_visible_holes_damages_exactly_those_holes() {
         assert!(std::time::Instant::now() < deadline, "the settled overview publishes the floor");
     }
     let holes = r.selected_display_cache().unwrap().hole_area(display_mips::view_bounds(near, extent, 0).unwrap());
-    assert!(!holes.is_empty(), "the closed store leaves the zoomed view with holes");
+    assert!(!holes.is_empty(), "the closed store leaves the half the pan reached with holes");
     assert_eq!(r.composite_damage_since(r.composite_revision.wrapping_sub(1)), Some(holes), "the publish damages the visible holes");
 }
 

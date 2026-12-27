@@ -15,12 +15,14 @@ fn stacked_photos_reuse_canonical_regions_within_the_retained_budget() {
     let frame=FramePacket {view,..packet(doc.scene(),extent)};
     let mut r=crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
     crate::memory::memory_tests::legacy_scene_frame(&mut r,frame);
-    for _ in 0..4000 {
+    let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
+    loop {
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
         r.drain_image_decodes(&mut encoder).unwrap();
         r.prepare_moving_images(frame,&mut encoder,&mut crate::test_support::work(false)).unwrap();
         r.uploads.finish(&encoder);encoder.submit(&r.queue);r.wait_idle().unwrap();
         if !r.moving_images_pending() {break;}
+        assert!(std::time::Instant::now()<deadline,"every photo's reduced copy is built");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(r.moving_images.completed_images,owners);
