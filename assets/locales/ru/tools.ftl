@@ -63,6 +63,7 @@ brush-preset-dry-brush = Сухая кисть
 tool-action-group-color-mixing = Смешивание цветов
 tool-action-group-crop-overlay = Перекрытие
 tool-action-group-crop-ratio = Пропорции
+tool-action-group-edge-stroke = Кисть
 tool-action-group-selection-mode = Режим
 tool-action-group-selection-source = Источник
 tool-action-group-lines-from = Линии из
@@ -392,6 +393,7 @@ tool-control-liquify-amount = Степень
 tool-family-fill = Инструменты заливки
 tool-control-close-gaps = Замыкать зазоры
 tool-control-edge-offset = Расстояние
+tool-control-edge-width = Ширина края
 
 tool-action-group-fill-areas = Области заливки
 

@@ -1514,6 +1514,13 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::FrequencySeparation => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FREQUENCY_SEPARATION).to_string(),
                 CommandId::CanvasSize => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CANVAS_SIZE).to_string(),
                 CommandId::CropCanvasToSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CROP_CANVAS_TO_SELECTION).to_string(),
+                CommandId::RefineEdge => localization.text(MessageId::COMMANDS_HELP_REFINE_EDGE).to_string(),
+                CommandId::EdgeRefine => localization.text(MessageId::COMMANDS_HELP_EDGE_REFINE).to_string(),
+                CommandId::EdgeKeep => localization.text(MessageId::COMMANDS_HELP_EDGE_KEEP).to_string(),
+                CommandId::EdgeRemove => localization.text(MessageId::COMMANDS_HELP_EDGE_REMOVE).to_string(),
+                CommandId::EdgeRemoveFringe => localization.text(MessageId::COMMANDS_HELP_EDGE_REMOVE_FRINGE).to_string(),
+                CommandId::EdgeViewOriginal | CommandId::EdgeViewOverlay | CommandId::EdgeViewBelow | CommandId::EdgeViewBlack
+                | CommandId::EdgeViewWhite | CommandId::EdgeViewMask => label.to_string(),
                 CommandId::GrowSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_GROW_SELECTION).to_string(),
                 CommandId::ShrinkSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHRINK_SELECTION).to_string(),
                 CommandId::FeatherSelection => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FEATHER_SELECTION).to_string(),

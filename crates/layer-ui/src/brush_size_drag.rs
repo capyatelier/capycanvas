@@ -10,7 +10,7 @@ pub(crate) struct BrushSizeDrag {
 
 impl<R: CanvasRenderer> UiSession<R> {
     fn brush_size_setting(&self) -> Option<&ToolSetting> {
-        self.state.tool_settings.iter().find(|field| matches!(field.id, "size" | "selection_brush_size" | "unfilled_size"))
+        self.state.tool_settings.iter().find(|field| matches!(field.id, "size" | "selection_brush_size" | "unfilled_size" | refine_edge::EDGE_SIZE))
     }
 
     pub(super) fn can_drag_brush_size(&self) -> bool {
@@ -20,7 +20,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let trims = tool == LayerCanvasTool::Paint && erasing && self.editing_vector_layer().is_some()
             && self.state.settings.vector_eraser == VectorEraser::ToIntersection;
-        Self::draws_with_brush(tool) && !trims && !self.cropping() && !self.operation.active()
+        Self::draws_with_brush(tool) && !trims && !self.cropping() && (!self.operation.active() || self.refining_edge())
     }
 
     pub(super) fn begin_brush_size_drag(&mut self) -> Option<BrushSizeDrag> {

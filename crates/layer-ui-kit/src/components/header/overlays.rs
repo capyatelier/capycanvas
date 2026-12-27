@@ -1,4 +1,4 @@
-use super::{CanvasBarTarget, NoticeActionSpec, StatusBanner, canvas_bar_controls, paint_canvas_action_bar, paint_status_banner};
+use super::{CanvasBarTarget, NoticeActionSpec, StatusBanner, canvas_bar_controls, fitted_canvas_bar_caption, measure_canvas_action_bar, paint_canvas_action_bar, paint_status_banner};
 use super::ids as a11y;
 use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
@@ -2159,12 +2159,14 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     let more = view.has_more.then(|| loc.text(MessageId::COMMON_MORE));
     let specs = canvas_bar_controls(bar, layout.items, more.as_deref());
     if specs.is_empty() { return None; }
-
+    let caption = bar.label.as_deref().map(|label| if layout.items == 0 { label.into() } else {
+        fitted_canvas_bar_caption(theme, label, bar_rect.width - measure_canvas_action_bar(theme, None, &specs)[0])
+    });
 
     let declare = out.declares_a11y();
     let mut bar_children = if declare { Vec::with_capacity(specs.len()) } else { Vec::new() };
     let mut bar_a11y_bounds = Rect::ZERO;
-    paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, |out, idx, r| {
+    paint_canvas_action_bar(out, theme, bar_rect, caption.as_deref(), &specs, |out, idx, r| {
         let entry = &specs[idx];
         let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(view.open_menu == Some(id)), _ => None };
         let part = bind(bar.context, entry.target, entry.enabled);

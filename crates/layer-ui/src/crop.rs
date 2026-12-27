@@ -222,7 +222,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Why a command that edits the document waits on the open canvas operation.
     pub(super) fn operation_refusal(&self) -> std::sync::Arc<str> {
         let l = self.localization();
-        if self.cropping() { l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_CROP_FIRST) } else { l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST) }
+        if self.cropping() { l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_CROP_FIRST) }
+        else if self.refining_edge() { l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_REFINE_EDGE_FIRST) }
+        else { l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST) }
+    }
+
+    pub(super) fn show_mode_tool(&mut self, tool: LayerCanvasTool) {
+        self.layer_interaction.tool = tool;
+        self.state.layer_tools.tool = tool;
+        self.layer_interaction.changed = true;
+        let _ = self.invalidate_controls(
+            control_offers::SurfaceMask::CANVAS_BAR
+                | control_offers::SurfaceMask::PHONE_RAILS
+                | control_offers::SurfaceMask::TOOLBAR
+                | control_offers::SurfaceMask::TOOL_PANEL,
+        );
     }
 
     /// Width over height of the chosen ratio in the frame's orientation.
@@ -247,12 +261,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canvas = self.engine.document().composition().size;
         self.operation.serial = self.operation.serial.wrapping_add(1);
         self.controls.bump_crop_serial();
-        let _ = self.invalidate_controls(
-            control_offers::SurfaceMask::CANVAS_BAR
-                | control_offers::SurfaceMask::PHONE_RAILS
-                | control_offers::SurfaceMask::TOOLBAR
-                | control_offers::SurfaceMask::TOOL_PANEL,
-        );
         self.operation.crop = Some(CropSession {
             frame: CropFrame::canvas(canvas),
             portrait: canvas[1] > canvas[0],
@@ -262,9 +270,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             previous,
             steps: super::transform_steps::Steps::default(),
         });
-        self.layer_interaction.tool = LayerCanvasTool::Crop;
-        self.state.layer_tools.tool = LayerCanvasTool::Crop;
-        self.layer_interaction.changed = true;
+        self.show_mode_tool(LayerCanvasTool::Crop);
         if let Some(aspect) = self.crop_aspect() {
             self.operation.crop.as_mut().unwrap().frame = CropFrame::largest(aspect, 0., canvas);
         }
@@ -335,16 +341,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let previous = self.operation.crop.take().map_or(LayerCanvasTool::Move, |s| s.previous);
         self.layer_interaction.path.clear();
-        self.layer_interaction.tool = previous;
-        self.state.layer_tools.tool = previous;
-        self.layer_interaction.changed = true;
+        self.show_mode_tool(previous);
         self.operation.changed = true;
-        let _ = self.invalidate_controls(
-            control_offers::SurfaceMask::CANVAS_BAR
-                | control_offers::SurfaceMask::PHONE_RAILS
-                | control_offers::SurfaceMask::TOOLBAR
-                | control_offers::SurfaceMask::TOOL_PANEL,
-        );
         self.sync_crop_overlay();
         self.refresh_tools();
         Ok(())

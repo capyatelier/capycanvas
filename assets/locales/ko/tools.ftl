@@ -63,6 +63,7 @@ brush-preset-dry-brush = 드라이 브러시
 tool-action-group-color-mixing = 혼색
 tool-action-group-crop-overlay = 오버레이
 tool-action-group-crop-ratio = 비율
+tool-action-group-edge-stroke = 브러시
 tool-action-group-selection-mode = 모드
 tool-action-group-selection-source = 샘플링 대상
 tool-action-group-lines-from = 선 참조
@@ -383,6 +384,7 @@ tool-control-liquify-amount = 양
 tool-family-fill = 채우기 도구
 tool-control-close-gaps = 틈 닫기
 tool-control-edge-offset = 거리
+tool-control-edge-width = 가장자리 너비
 
 tool-action-group-fill-areas = 채울 영역
 

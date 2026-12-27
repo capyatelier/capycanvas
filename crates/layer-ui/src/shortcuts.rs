@@ -866,7 +866,9 @@ fn command_section(command: CommandId) -> ShortcutSection {
         | C::CancelSelection | C::FinishPath | C::CancelPath | C::SelectionVisible | C::SelectionEditing | C::SelectionReference | C::SelectAll
         | C::Deselect | C::InvertSelection | C::RemoveSelectionPoint | C::MaskSelection | C::LoadSelectionLayer
         | C::InvertSelectionLayer | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection | C::BorderSelection
-        | C::SmoothSelection | C::TransformSelectionOutline => ShortcutSection::Select,
+        | C::SmoothSelection | C::TransformSelectionOutline | C::RefineEdge | C::EdgeRefine | C::EdgeKeep | C::EdgeRemove
+        | C::EdgeViewOriginal | C::EdgeViewOverlay | C::EdgeViewBelow | C::EdgeViewBlack | C::EdgeViewWhite | C::EdgeViewMask
+        | C::EdgeRemoveFringe => ShortcutSection::Select,
         C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath | C::MakeCompoundPath | C::ReleaseCompoundPath
         | C::SimplifyPaths | C::DuplicateVectorPaths | C::SmoothPoints | C::CornerPoints
         | C::AddLayer | C::NewVectorLayer | C::DeleteLayer | C::RaiseLayer | C::LowerLayer | C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::RasterizeSource | C::RasterizeLayer | C::ConvertToObject | C::RepairSourceProfile

@@ -1073,6 +1073,7 @@ pub(crate) fn view_in(
             LayerCanvasTool::Zoom => (MessageId::COMMAND_ZOOM, "search"),
             LayerCanvasTool::RotateView => (MessageId::COMMAND_ROTATE_VIEW, "rotate-right"),
             LayerCanvasTool::Crop => (MessageId::TOOL_MODE_CROP, "crop"),
+            LayerCanvasTool::RefineEdge => (MessageId::TOOLBAR_REFINE_EDGE, "edge-detect"),
             _ => return ToolSetView::default(),
         };
         let item = ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
@@ -1086,10 +1087,7 @@ pub(crate) fn view_in(
             },
             tap_action: None,
         };
-        return ToolSetView { edit: None,
-            groups: vec![item.clone()],
-            subtools: vec![item],
-        };
+        return ToolSetView { edit: None, groups: Vec::new(), subtools: vec![item] };
     }
     let active_set = resolved.set_of(brush.preset).unwrap_or_else(|| crate::brush_library::SetKey::Builtin(group(brush.base)));
     let active_tool = crate::brush_library::library_tool(brush.tool);

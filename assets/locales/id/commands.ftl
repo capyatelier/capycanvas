@@ -361,6 +361,17 @@ command-canvas-size = Ukuran Kanvas…
 
 command-crop-canvas-to-selection = Pangkas Kanvas ke Seleksi
 
+command-refine-edge = Perbaiki Tepi…
+command-edge-refine = Perbaiki Tepi: Perbaiki
+command-edge-keep = Perbaiki Tepi: Pertahankan
+command-edge-remove = Perbaiki Tepi: Hapus
+command-edge-view-original = Perbaiki Tepi: Asli
+command-edge-view-overlay = Perbaiki Tepi: Hamparan
+command-edge-view-below = Perbaiki Tepi: Di Atas Lapisan Bawah
+command-edge-view-black = Perbaiki Tepi: Di Atas Hitam
+command-edge-view-white = Perbaiki Tepi: Di Atas Putih
+command-edge-view-mask = Perbaiki Tepi: Hanya Mask
+command-edge-remove-fringe = Hapus Sisa Warna Tepi
 command-grow-selection = Perluas Seleksi…
 
 command-shrink-selection = Perkecil Seleksi…
@@ -662,6 +673,11 @@ commands-help-canvas-size = Atur ukuran kanvas dari jangkar, dalam piksel atau p
 
 commands-help-crop-canvas-to-selection = Perkecil kanvas ke batas seleksi. Piksel di luar tetap tersembunyi di lapisannya hingga kanvas diperbesar kembali.
 
+commands-help-refine-edge = Lukis di atas rambut, bulu, atau tepi lembut untuk menyeleksinya dengan lebih tepat.
+commands-help-edge-refine = Lukis di atas tepi untuk mendeteksinya lagi. Tahan Alt atau gunakan penghapus pena untuk mengembalikan tepi semula.
+commands-help-edge-keep = Lukis bagian yang harus tetap terseleksi.
+commands-help-edge-remove = Lukis bagian yang tidak boleh terseleksi.
+commands-help-edge-remove-fringe = Hapus warna latar belakang lama dari tepi. Terapkan kemudian membuat salinan lapisan dengan mask.
 commands-help-grow-selection = Perluas seleksi, Mask Cepat, atau Lapisan Seleksi yang diedit sejauh jarak tertentu, dengan mempertahankan nilai lembut.
 
 commands-help-shrink-selection = Perkecil seleksi, Mask Cepat, atau Lapisan Seleksi yang diedit sejauh jarak tertentu, dengan mempertahankan nilai lembut.
@@ -790,6 +806,10 @@ commands-painting-is-unavailable-save-the-drawing-and-reopen-it = Melukis tidak 
 commands-nothing-to-undo = Tidak ada yang dapat diurungkan
 
 commands-apply-or-cancel-the-crop-first = Terapkan atau batalkan pangkasan terlebih dahulu
+commands-apply-or-cancel-refine-edge-first = Terapkan atau batalkan Perbaiki Tepi terlebih dahulu
+commands-refine-edge-first = Buka Perbaiki Tepi terlebih dahulu
+commands-refine-edge-fringe-layer = Hapus Sisa Warna Tepi memerlukan satu lapisan gambar atau cat yang terlihat dan tidak dikunci
+commands-refine-edge-picture-changed = Perbaiki Tepi ditutup karena lapisan atau seleksi berubah
 
 commands-nothing-to-redo = Tidak ada yang dapat diulangi
 
@@ -965,6 +985,10 @@ command-apply-crop = Terapkan pangkasan
 command-cancel-crop = Batalkan pangkasan
 
 command-reset-crop = Atur ulang pangkasan
+command-apply-refine-edge = Terapkan Perbaiki Tepi
+command-cancel-refine-edge = Batalkan Perbaiki Tepi
+command-reset-refine-edge = Atur ulang Perbaiki Tepi
+command-make-masked-copy = Buat Salinan Ber-mask
 
 command-soft-proof-toggle = Simulasi Cetak
 
@@ -982,6 +1006,7 @@ commands-alias-deselect = bersihkan hapus seleksi batalkan
 
 commands-alias-toggle-theme = tampilan tema terang gelap
 
+commands-alias-refine-edge = seleksi dan mask perbaiki seleksi kuas rambut bulu potong
 commands-alias-grow-selection = perluas ubah seleksi
 
 commands-alias-shrink-selection = perkecil ubah seleksi
@@ -1187,6 +1212,7 @@ commands-refusal-blending-float-documents-blend-in-linear-light = Dokumen pecaha
 
 
 transform-applying = Menerapkan transformasi…
+refine-edge-applying = Menerapkan Perbaiki Tepi…
 
 
 commands-wait-for-transform = Tunggu hingga transformasi selesai, atau batalkan

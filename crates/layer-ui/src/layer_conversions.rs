@@ -9,7 +9,7 @@ use layer_core::authored::{Image, OccurrenceHandle};
 
 enum Publish {
     Object(OccurrenceHandle),
-    Bake { plan: Box<MergePlan>, reselect: Option<layer_core::Selection> },
+    Bake { plan: Box<MergePlan>, reselect: Option<layer_core::Selection>, operations: Vec<(layer_core::SourceTarget, layer_core::RasterOperation)> },
     ClipboardCut {
         plan: Box<MergePlan>, remaining: std::collections::VecDeque<MergePlan>, edits: Vec<layer_core::Edit>,
         operations: Vec<(layer_core::SourceTarget, layer_core::RasterOperation)>, working: Box<layer_core::WorkingState>,
@@ -67,12 +67,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         refused(self.conversion_refusal(if apply_mask { CommandId::ApplyLayerMask } else { CommandId::RasterizeLayer }))?;
         let plan = self.engine.document().rasterize_plan(layer, apply_mask)
             .map_err(|refusal| conversion_refusal_text(refusal, self.localization()).to_string())?;
-        self.insert_bake(plan, None, None)
+        self.insert_bake(plan, None, None, Vec::new())
     }
 
     /// Insert a merge-like plan: directly when the renderer can bake it in a
     /// frame, otherwise after the snapshot worker has captured its pixels.
-    pub(super) fn insert_bake(&mut self, plan: MergePlan, coverage: Option<layer_core::Selection>, reselect: Option<layer_core::Selection>) -> Result<(), String> {
+    pub(super) fn insert_bake(&mut self, plan: MergePlan, coverage: Option<layer_core::Selection>, reselect: Option<layer_core::Selection>,
+        operations: Vec<(layer_core::SourceTarget, layer_core::RasterOperation)>) -> Result<(), String> {
         let extent = self.engine.document().target_extent(plan.target);
         let extent = plan.edits.iter().find_map(|edit| match edit {
             layer_core::Edit::Paint(change) if layer_core::SourceTarget::Paint(change.handle) == plan.target => change.value.as_ref().map(|paint| paint.domain),
@@ -80,10 +81,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).unwrap_or(extent);
         if let Some(capture) = plan.image_capture(extent, coverage.map(std::sync::Arc::new)) {
             self.engine.validate_edit(&layer_core::Edit::Batch(plan.edits.clone())).map_err(error)?;
-            return self.start_capture(capture, Publish::Bake { plan: Box::new(plan), reselect });
+            return self.start_capture(capture, Publish::Bake { plan: Box::new(plan), reselect, operations });
         }
         let selection_after = reselect.as_ref().map(|_| None);
-        self.engine.insert_with_operations(plan.edits, vec![(plan.target, plan.operation)], selection_after).map_err(error)?;
+        self.engine.insert_with_operations(plan.edits, [(plan.target, plan.operation)].into_iter().chain(operations).collect(), selection_after).map_err(error)?;
         if reselect.is_some() { self.selection_masks.reselect = reselect; }
         self.layer_interaction.changed = true;
         Ok(())
@@ -168,16 +169,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return self.start_clipboard_cut(remaining, edits, operations, *working);
                     }
                 }
-                Publish::Bake { plan, reselect } => {
-                    self.engine.insert_with_operations(plan.with_image(image)?, Vec::new(), reselect.as_ref().map(|_| None)).map_err(error)?;
+                Publish::Bake { plan, reselect, operations } => {
+                    self.engine.insert_with_operations(plan.with_image(image)?, operations, reselect.as_ref().map(|_| None)).map_err(error)?;
                     if reselect.is_some() { self.selection_masks.reselect = reselect; }
                 }
             }
+            self.close_refine_edge();
             self.layer_interaction.changed = true;
             self.refresh_document();
             Ok(())
         });
-        if let Err(message) = result { self.notify(message); }
+        if let Err(message) = result { self.keep_refine_edge(); self.notify(message); }
         self.refresh_commands();
         regions::DOCUMENT | regions::COMMANDS
     }

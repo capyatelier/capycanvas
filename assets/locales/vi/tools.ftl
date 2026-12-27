@@ -63,6 +63,7 @@ brush-preset-dry-brush = Cọ khô
 tool-action-group-color-mixing = Hòa màu
 tool-action-group-crop-overlay = Lớp phủ
 tool-action-group-crop-ratio = Tỷ lệ
+tool-action-group-edge-stroke = Cọ
 tool-action-group-selection-mode = Chế độ
 tool-action-group-selection-source = Nguồn
 tool-action-group-lines-from = Lấy nét từ
@@ -383,6 +384,7 @@ tool-control-liquify-amount = Mức độ
 tool-family-fill = Công cụ tô màu
 tool-control-close-gaps = Khép khe hở
 tool-control-edge-offset = Khoảng cách
+tool-control-edge-width = Độ rộng cạnh
 
 tool-action-group-fill-areas = Vùng cần tô
 

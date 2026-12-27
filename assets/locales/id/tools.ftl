@@ -107,6 +107,7 @@ tool-action-group-color-mixing = Pencampuran warna
 tool-action-group-crop-overlay = Hamparan
 
 tool-action-group-crop-ratio = Rasio
+tool-action-group-edge-stroke = Kuas
 
 tool-action-group-selection-mode = Mode
 
@@ -545,6 +546,7 @@ tool-control-liquify-amount = Jumlah
 tool-family-fill = Alat isi
 tool-control-close-gaps = Tutup celah
 tool-control-edge-offset = Jarak
+tool-control-edge-width = Lebar tepi
 
 tool-action-group-fill-areas = Area yang diisi
 

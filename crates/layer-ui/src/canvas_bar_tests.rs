@@ -586,6 +586,7 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
         [
             (Some(CommandId::ScaleRotate), "", None, true, false),
             (Some(CommandId::CopySelectionToLayer), "Copy", Some(CanvasBarMenu::Copy), true, false),
+            (Some(CommandId::RefineEdge), "Refine Edge", None, false, false),
             (Some(CommandId::FillSelection), "", None, true, false),
             (Some(CommandId::ClearSelected), "", None, true, false),
             (None, "Adjust", Some(CanvasBarMenu::Adjust), true, false),
@@ -1227,6 +1228,7 @@ fn quick_mask_bar_offers_its_actions_and_exit_under_painting_tools() {
     assert_eq!(
         bar_items(&bar.items),
         [
+            (CommandId::RefineEdge, "Refine Edge", false),
             (CommandId::InvertSelection, "", false),
             (CommandId::FillSelectionMask, "", false),
             (CommandId::ClearSelectionMask, "", false),
@@ -1234,7 +1236,7 @@ fn quick_mask_bar_offers_its_actions_and_exit_under_painting_tools() {
             (CommandId::SaveSelectionLayer, "", false),
         ]
     );
-    assert_eq!(bar.items[3].menu, Some(CanvasBarMenu::Refine));
+    assert_eq!(bar.items[4].menu, Some(CanvasBarMenu::Refine));
     assert_eq!(bar_items(&bar.completion), [(CommandId::ReturnToArtwork, "Exit", false)]);
     assert!(bar.completion[0].accent, "the exit finishes the mode");
     assert!(!bar.completion[0].separated, "a worded exit follows no divider");
@@ -1301,7 +1303,7 @@ fn selection_layer_bar_inverts_loads_and_returns_to_artwork() {
     assert_eq!(renamed.context, bar.context);
     assert_eq!(
         bar_items(&bar.items),
-        [(CommandId::LoadSelectionLayer, "Load", false), (CommandId::InvertSelectionLayer, "", false)]
+        [(CommandId::RefineEdge, "Refine Edge", false), (CommandId::LoadSelectionLayer, "Load", false), (CommandId::InvertSelectionLayer, "", false)]
     );
     assert_eq!(bar_items(&bar.completion), [(CommandId::ReturnToArtwork, "Return to Artwork", false)]);
     let menu = s.layer_menu(occurrence_token(id), false).unwrap();
@@ -1986,6 +1988,15 @@ fn canvas_bar_presentation_is_published_without_rebuilding_content() {
     let packet = serde_json::to_value(s.workspace_update()).unwrap();
     assert_eq!(packet["canvas_bar"]["context"], serde_json::to_value(bar.context).unwrap());
     assert!(packet["canvas_bar"]["layout"].is_null());
+}
+
+#[test]
+fn a_caption_shortens_and_then_leaves_so_that_the_first_action_stays_on_the_bar() {
+    let context = CanvasBarContext { generation: 1, kind: CanvasBarKind::QuickMask };
+    let measure = |label| CanvasBarMeasure { context, label, items: vec![160., 100.], completion: vec![60.], more: 36., height: 36., gap: 2., padding: 0. };
+    for (label, width, fitted) in [(120., 600., (2, 484.)), (120., 400., (1, 382.)), (120., 340., (1, 340.)), (120., 300., (1, 260.)), (0., 300., (1, 260.)), (120., 200., (0, 220.))] {
+        assert_eq!(super::canvas_bar::fitted_bar(&measure(label), width), fitted, "{label} in {width}");
+    }
 }
 
 fn admit_canvas_bar(s: &mut UiSession<Recorder>) -> CanvasBarMeasure {

@@ -37,6 +37,13 @@ impl<T> Steps<T> {
         self.cursor = self.states.len() - 1;
         true
     }
+    pub(crate) fn keep_newest_within(&mut self, budget: usize, added: impl Fn(&T, &T) -> usize) {
+        let mut spent = 0;
+        let kept = (1..self.states.len()).rev().take_while(|&i| { spent += added(&self.states[i - 1], &self.states[i]); spent <= budget }).count().max(1);
+        let dropped = self.states.len().saturating_sub(kept + 1);
+        self.states.drain(..dropped);
+        self.cursor = self.cursor.saturating_sub(dropped);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +58,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn is_step_setting(&self, setting_id: &str) -> bool {
         (self.operation.transforming() && setting_id.starts_with("transform_"))
             || (self.cropping() && setting_id.starts_with("crop_"))
+            || (self.refining_edge() && setting_id == super::refine_edge::EDGE_WIDTH)
     }
     pub(super) fn step_setting_held(&self) -> bool {
         self.controls.active_setting.as_ref().is_some_and(|e| self.is_step_setting(&e.setting_id))
@@ -63,18 +71,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let recorded = if self.operation.transforming() { self.operation.settle_transform_step() }
             else if self.cropping() { self.settle_crop_step() }
+            else if self.refining_edge() { self.settle_edge_width() }
             else if self.objects.placing() { self.settle_placement_step() }
             else { return 0 };
         if recorded && self.refresh_commands() { regions::COMMANDS } else { 0 }
     }
     pub(super) fn local_transform_history(&self, redo: bool) -> Option<LocalStepHistory> {
-        if self.mode_apply_pending() { return None; }
+        if self.mode_apply_pending() && !self.refining_edge() { return None; }
         if self.content_bounds.opening_transform() { return Some(LocalStepHistory::Disabled); }
         let (can_undo, can_redo, differs) = if self.operation.transforming() { self.operation.transform_step_state() }
             else if self.cropping() { self.crop_step_state() }
+            else if self.refining_edge() { self.edge_step_state() }
             else if self.objects.placing() { self.objects.placement_step_state() }
             else { return None };
-        if self.operation.dragging() || self.operation.nudging() || self.objects.busy() || self.has_pending_preview_input() {
+        if self.operation.dragging() || self.operation.nudging() || self.objects.busy() || !self.refining_edge() && self.has_pending_preview_input() {
             return Some(LocalStepHistory::Disabled);
         }
         if self.step_setting_held() {
@@ -94,12 +104,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn restore_step_cursor(&mut self) -> Result<(), String> {
         if self.operation.transforming() { self.restore_transform_cursor() }
         else if self.cropping() { self.restore_crop_cursor(); Ok(()) }
+        else if self.refining_edge() { self.restore_edge_cursor(); Ok(()) }
         else { Ok(()) }
     }
     pub(super) fn invoke_local_step_history(&mut self, local: LocalStepHistory) -> Result<(u32, bool), String> {
         use regions::{BRUSH, COMMANDS, DOCUMENT};
         let step = |this: &mut Self, redo: bool| if this.operation.transforming() { this.step_transform_history(redo) }
             else if this.cropping() { this.step_crop_history(redo); Ok(()) }
+            else if this.refining_edge() { this.step_edge_history(redo); Ok(()) }
             else if this.objects.placing() { this.step_placement_history(redo) }
             else { Ok(()) };
         match local {

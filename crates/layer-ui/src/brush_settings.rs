@@ -1879,7 +1879,9 @@ impl crate::ToolSetView {
 }
 
 pub fn tool_action_label(command: &crate::CommandState, localizer: &Localizer) -> Arc<str> {
-    if command.id == crate::CommandId::ResetBrush { localizer.text(MessageId::BRUSH_SETTINGS_RESET) } else { command.label.clone() }
+    if command.id == crate::CommandId::ResetBrush { localizer.text(MessageId::BRUSH_SETTINGS_RESET) }
+    else if crate::ToolActionGroup::EdgeView.commands().contains(&command.id) { crate::short_label(command.id, localizer) }
+    else { command.label.clone() }
 }
 
 pub(crate) fn valid_curve_points(points: &[[f32; 2]]) -> bool {

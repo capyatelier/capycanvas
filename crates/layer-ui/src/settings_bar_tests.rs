@@ -976,6 +976,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         LayerCanvasTool::EditPoints,
         LayerCanvasTool::Transform,
         LayerCanvasTool::Crop,
+        LayerCanvasTool::RefineEdge,
         LayerCanvasTool::Select,
         LayerCanvasTool::Selection { kind: SelectionTool::Rectangle },
         LayerCanvasTool::Selection { kind: SelectionTool::Ellipse },
@@ -1108,6 +1109,13 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                         let mut s = make_sketch(phone, vector);
                         invoke(&mut s, CommandId::Crop);
                         assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Crop), "{tag}");
+                        assert_options_reachable(&mut s, &tag, false);
+                    }
+                    LayerCanvasTool::RefineEdge => {
+                        let mut s = make_sketch(phone, vector);
+                        s.layer_edit(canvas_bar_selection_edit(s.engine.document(), Some(rectangle([100., 100., 300., 300.])))).unwrap();
+                        invoke(&mut s, CommandId::RefineEdge);
+                        assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::RefineEdge), "{tag}");
                         assert_options_reachable(&mut s, &tag, false);
                     }
                     LayerCanvasTool::Select

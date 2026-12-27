@@ -75,6 +75,13 @@ impl ControlInput {
     pub fn contact_id(&self) -> Option<ContactId> {
         match self { Self::Down { id, .. } | Self::Move { id, .. } | Self::Up { id, .. } | Self::Cancel { id } => Some(*id), _ => None }
     }
+    fn source(&self) -> Option<ControlRef> {
+        match self {
+            Self::Activate { source, .. } | Self::Tap { source } | Self::DoubleTap { source, .. } | Self::DoubleTapReset { source, .. }
+                | Self::OpenEditor { source } | Self::Down { source, .. } => Some(*source),
+            Self::Move { .. } | Self::Up { .. } | Self::Cancel { .. } => None,
+        }
+    }
     pub fn inner_action(&self) -> Option<&UiAction> {
         match self {
             Self::Activate { action, .. } | Self::DoubleTap { action, .. } | Self::Down { action, .. } | Self::Move { action, .. } | Self::Up { action, .. } => Some(action),
@@ -480,6 +487,7 @@ impl LastTap { fn at(key: u64) -> Self { Self { presented: key, left: key } } }
 pub(crate) struct ControlOfferStore {
     pub adoption_serial: u64, pub brush_settings_serial: u64, pub crop_serial: u64,
     pub surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
+    pressed: Vec<Arc<Offers>>,
     revocations: [u64; ControlSurface::COUNT],
     revoked_mask: u32,
     last_serial_by_stream: Vec<(u64, u64)>,
@@ -492,7 +500,7 @@ pub(crate) struct ControlOfferStore {
 impl Default for ControlOfferStore {
     fn default() -> Self {
         Self {
-            adoption_serial: 1, brush_settings_serial: 0, crop_serial: 0, surfaces: Default::default(),
+            adoption_serial: 1, brush_settings_serial: 0, crop_serial: 0, surfaces: Default::default(), pressed: Vec::new(),
             revocations: [0; ControlSurface::COUNT],
             revoked_mask: u32::MAX, last_serial_by_stream: Vec::new(), last_tap: None, active_setting: None, active_effect: None, active_brush_curve: None,
         }
@@ -515,6 +523,13 @@ impl ControlOfferStore {
         else { self.last_serial_by_stream.push((id.stream, id.serial.get())); }
     }
     pub fn offers(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
+    fn presented(&self, source: ControlRef) -> Option<&Arc<Offers>> {
+        self.surfaces.iter().flatten().chain(&self.pressed).find(|o| o.revision == source.revision && o.surface == source.surface)
+    }
+    pub(crate) fn keep_pressed(&mut self, input: &ControlInput) {
+        let offers = input.source().filter(|source| source.surface != ControlSurface::LayerProperties as u32).and_then(|source| self.presented(source).cloned());
+        self.pressed.extend(offers);
+    }
     fn commit_surface(&mut self, surface: ControlSurface, builder: Option<OfferBuilder>) -> Option<Arc<Offers>> {
         let (idx, bit) = (surface.index(), surface.bit());
         let Some(builder) = builder else { self.surfaces[idx] = None; self.revoked_mask |= bit; return None; };
@@ -637,7 +652,7 @@ fn wrap_tool_menu_items(items: &mut [ContextMenuItem], controls: &ControlOffers)
 
 impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn resolve_slider_field(&self, binding: ToolbarNumericBinding) -> Option<ToolSetting> {
-        (!self.state.toolbar_context().operation && !self.cropping()).then(|| binding.field(&self.state)).flatten()
+        (self.refining_edge() || !self.state.toolbar_context().operation && !self.cropping()).then(|| binding.field(&self.state)).flatten()
     }
     pub(crate) fn phone_sliders_suppressed(&self) -> bool {
         let filter_trial = self.state.settings_bar.as_ref().is_some_and(CanvasBarView::is_trial);
@@ -663,6 +678,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for s in ControlSurface::ALL {
             if mask & s.bit() != 0 {
                 self.controls.surfaces[s.index()] = None;
+                self.controls.pressed.retain(|o| o.surface != s as u32);
                 self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1);
             }
         }
@@ -1031,6 +1047,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn publish_controls(&mut self, next: &mut UiSnapshot) {
         self.sync_phone_bound_sliders();
+        if !self.has_deferred_edits() { self.controls.pressed.clear(); }
         let bind = |offers: &Option<Arc<Offers>>, [s, k]: [Option<ToolSetting>; 2], bm: bool| match offers {
             Some(o) => [s.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushSize, f, bm)), k.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushStrength, f, bm))],
             None => [None, None],
@@ -1096,7 +1113,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn presented_offer(&self, source: ControlRef) -> Option<(ControlSurface, &Offer, &ControlTarget)> {
         let surface = ControlSurface::from_u32(source.surface)?;
-        let offers = self.controls.surfaces[surface.index()].as_deref().filter(|o| o.revision == source.revision)?;
+        let offers = self.controls.presented(source)?;
         let offer = offers.entries.get(source.slot as usize)?;
         Some((surface, offer, offers.targets.get(offer.target as usize).filter(|t| self.target_is_live(t))?))
     }
@@ -1348,6 +1365,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 };
                 if self.rendering_suspended && !Self::action_without_renderer(&action) { return Err(renderer_lifecycle::PAINTING_UNAVAILABLE.into()); }
                 if self.workspace_read_only() && !action.admitted_while_workspace_busy() { return Err(self.workspace_read_only_error().into()); }
+                if self.edge_apply_pending() && deferred_edits::sets_edge_width(&action) { return Ok(UiChange::default()); }
                 self.note_admitted_control();
                 if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? { return Self::mark_admitted(Ok(deferred)); }
                 self.end_holds_for_tool_choice(&action);

@@ -63,6 +63,7 @@ brush-preset-dry-brush = Pennello asciutto
 tool-action-group-color-mixing = Mescolanza dei colori
 tool-action-group-crop-overlay = Sovrapposizione
 tool-action-group-crop-ratio = Proporzioni
+tool-action-group-edge-stroke = Pennello
 tool-action-group-selection-mode = Modalità
 tool-action-group-selection-source = Sorgente
 tool-action-group-lines-from = Linee da
@@ -385,6 +386,7 @@ tool-control-liquify-amount = Intensità
 tool-family-fill = Strumenti di riempimento
 tool-control-close-gaps = Chiudi spazi
 tool-control-edge-offset = Distanza
+tool-control-edge-width = Larghezza bordo
 
 tool-action-group-fill-areas = Aree da riempire
 

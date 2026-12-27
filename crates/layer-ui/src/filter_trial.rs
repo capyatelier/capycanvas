@@ -13,6 +13,7 @@ pub(crate) enum ScenePreviewOwner {
     FilterTrial,
     FrequencySeparation,
     ImportCompare,
+    RefineEdge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

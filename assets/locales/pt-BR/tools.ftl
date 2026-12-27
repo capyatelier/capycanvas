@@ -63,6 +63,7 @@ brush-preset-dry-brush = Pincel seco
 tool-action-group-color-mixing = Mistura de cores
 tool-action-group-crop-overlay = Sobreposição
 tool-action-group-crop-ratio = Proporção
+tool-action-group-edge-stroke = Pincel
 tool-action-group-selection-mode = Modo
 tool-action-group-selection-source = Origem
 tool-action-group-lines-from = Linhas de
@@ -386,6 +387,7 @@ tool-control-liquify-amount = Intensidade
 tool-family-fill = Ferramentas de preenchimento
 tool-control-close-gaps = Fechar lacunas
 tool-control-edge-offset = Distância
+tool-control-edge-width = Largura da borda
 
 tool-action-group-fill-areas = Áreas a preencher
 

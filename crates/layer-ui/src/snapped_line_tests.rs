@@ -400,6 +400,53 @@ mod snapped_line_checks {
     }
 
     #[test]
+    fn refine_edge_opens_after_a_closed_lasso_and_escape_drops_the_newest_of_both() {
+        for tool in [CommandId::Lasso, CommandId::PolygonSelect] {
+            for escapes in 0..4 {
+                let mut s = snapping(Platform::Gtk, tool);
+                invoke(&mut s, CommandId::SelectAll);
+                let before = selection(&s);
+                close(&mut s, tool);
+                invoke(&mut s, CommandId::RefineEdge);
+                for at in [[500., 300.], [700., 500.]] { click(&mut s, at); }
+                assert!(!s.refining_edge() && s.region_tools.lines.waiting());
+                for _ in 0..escapes { escape(&mut s); }
+                land_all(&mut s);
+                let mut strokes = 0;
+                for _ in 0..8 {
+                    if let Some(request_id) = s.engine.backend().selection_updates.iter().filter(|update| update.finish).map(|update| update.id).nth(strokes) {
+                        let pixels = Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0; 4], vec![0; 2]).unwrap());
+                        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult { changed: false, request_id, pixels });
+                        strokes += 1;
+                    }
+                    frame(&mut s);
+                }
+                assert_eq!((s.refining_edge(), strokes, selection(&s) != before), (true, 2_usize.saturating_sub(escapes), escapes < 3), "{tool:?}, {escapes} escapes");
+                assert!(no_lines(&s) && s.deferred_edits.is_empty() && !s.painting_selection());
+            }
+        }
+    }
+
+    #[test]
+    fn escape_and_undo_reach_the_strokes_that_wait_when_refine_edge_has_just_opened() {
+        for escapes in [true, false] {
+            let mut s = snapping(Platform::Gtk, CommandId::Lasso);
+            close(&mut s, CommandId::Lasso);
+            invoke(&mut s, CommandId::RefineEdge);
+            for at in [[500., 300.], [700., 500.]] { click(&mut s, at); }
+            while !s.refining_edge() { assert!(answer(&mut s).is_some()); }
+            assert!(s.holding_input() && !s.painting_selection());
+            if escapes { escape(&mut s); } else { invoke(&mut s, CommandId::Undo); }
+            for _ in 0..2 { frame(&mut s); }
+            assert!(s.refining_edge());
+            assert_eq!((s.painted_selections.busy(), s.has_deferred_edits()), (true, !escapes));
+            assert_eq!(s.engine.backend().selection_updates.iter().map(|update| update.id).collect::<std::collections::BTreeSet<_>>().len(), 1);
+            if escapes { escape(&mut s); }
+            assert_eq!(s.painting_selection(), !escapes);
+        }
+    }
+
+    #[test]
     fn two_undos_take_back_two_lassos_even_when_the_first_changed_nothing() {
         let mut s = snapping(Platform::Gtk, CommandId::PolygonSelect);
         invoke(&mut s, CommandId::SelectAll);

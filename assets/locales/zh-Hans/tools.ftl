@@ -63,6 +63,7 @@ brush-preset-dry-brush = 干笔
 tool-action-group-color-mixing = 混色
 tool-action-group-crop-overlay = 辅助线
 tool-action-group-crop-ratio = 比例
+tool-action-group-edge-stroke = 画笔
 tool-action-group-selection-mode = 模式
 tool-action-group-selection-source = 来源
 tool-action-group-lines-from = 线稿来源
@@ -383,6 +384,7 @@ tool-control-liquify-amount = 程度
 tool-family-fill = 填充工具
 tool-control-close-gaps = 闭合间隙
 tool-control-edge-offset = 距离
+tool-control-edge-width = 边缘宽度
 
 tool-action-group-fill-areas = 填充区域
 

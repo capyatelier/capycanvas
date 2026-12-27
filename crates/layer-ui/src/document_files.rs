@@ -26,13 +26,14 @@ impl FileFailure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DocumentIdleReason { CanvasInteraction, WaitTransform, ApplyCrop, ApplyTransform, CanvasOperation }
+pub enum DocumentIdleReason { CanvasInteraction, WaitTransform, ApplyCrop, ApplyRefineEdge, ApplyTransform, CanvasOperation }
 impl DocumentIdleReason {
     pub fn message(self, localizer: &Localizer) -> std::sync::Arc<str> {
         localizer.text(match self {
             Self::CanvasInteraction => MessageId::COLOR_PROOF_FINISH_CANVAS_INTERACTION,
             Self::WaitTransform => MessageId::COMMANDS_WAIT_FOR_TRANSFORM,
             Self::ApplyCrop => MessageId::COMMANDS_APPLY_OR_CANCEL_THE_CROP_FIRST,
+            Self::ApplyRefineEdge => MessageId::COMMANDS_APPLY_OR_CANCEL_REFINE_EDGE_FIRST,
             Self::ApplyTransform => MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST,
             Self::CanvasOperation => MessageId::DOCUMENTS_ERROR_CANVAS_OPERATION,
         })
@@ -1795,7 +1796,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.effect_gesture.is_some()
             || self.targeted_curve_busy() || self.auto_levels.is_some()
             || self.eyedropper.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some())
-            || self.operation.active()
+            || (self.operation.active() && !self.applying_edge())
             || self.objects.placing()
             || self.objects.dragging()
             || (self.region_tools.busy() && !self.refine_previewing())
@@ -1819,8 +1820,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         else if self.content_bounds.baking() && !allow_mode { Some(DocumentIdleReason::WaitTransform) }
         else if self.conversion_busy() { Some(DocumentIdleReason::CanvasOperation) }
         else if !allow_mode && (self.operation.active() || self.objects.placing()) {
-            Some(if self.cropping() { DocumentIdleReason::ApplyCrop } else { DocumentIdleReason::ApplyTransform })
-        } else if (self.region_tools.busy() && !self.refine_previewing() && !(allow_mode && self.region_tools.applying_transform()))
+            Some(if self.cropping() { DocumentIdleReason::ApplyCrop } else if self.refining_edge() { DocumentIdleReason::ApplyRefineEdge } else { DocumentIdleReason::ApplyTransform })
+        } else if (self.region_tools.busy() && !self.refine_previewing() && !(allow_mode && (self.region_tools.applying_transform() || self.refining_edge())))
             || self.targeted_curve_busy() || self.auto_levels.is_some()
             || self.eyedropper.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some()) {
             Some(DocumentIdleReason::CanvasOperation)

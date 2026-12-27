@@ -77,6 +77,18 @@ toolbar-quick-mask = Mask Cepat
 toolbar-range-in-stops-relative-to-reference-white-0 = Rentang dalam stop relatif terhadap putih acuan (0)
 
 toolbar-refine = Perbaiki
+toolbar-refine-edge = Perbaiki Tepi
+toolbar-edge-refine = Perbaiki
+toolbar-edge-keep = Pertahankan
+toolbar-edge-remove = Hapus
+toolbar-edge-view-original = Asli
+toolbar-edge-view-overlay = Hamparan
+toolbar-edge-view-below = Di Atas Lapisan Bawah
+toolbar-edge-view-black = Di Atas Hitam
+toolbar-edge-view-white = Di Atas Putih
+toolbar-edge-view-mask = Hanya Mask
+toolbar-masked-copy = Salinan Ber-mask
+toolbar-view = Tampilan
 
 
 

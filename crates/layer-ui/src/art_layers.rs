@@ -89,6 +89,7 @@ pub enum LayerCanvasTool {
     Ruler {
         kind: RulerKind,
     },
+    RefineEdge,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,7 +111,7 @@ impl std::hash::Hash for LayerCanvasTool {
             Self::Figure { shape, paint } => { shape.hash(state); std::mem::discriminant(&paint).hash(state); }
             Self::Ruler { kind } => kind.hash(state),
             Self::Paint | Self::Move | Self::EditPoints | Self::Transform | Self::Crop | Self::Select
-            | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer => {}
+            | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer | Self::RefineEdge => {}
         }
     }
 }
@@ -1542,6 +1543,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if tool == LayerCanvasTool::Crop {
                     return self.begin_crop(None);
                 }
+                if tool == LayerCanvasTool::RefineEdge {
+                    return self.begin_refine_edge();
+                }
                 if let LayerCanvasTool::Ruler { kind } = tool {
                     self.choose_ruler_kind(kind);
                 }
@@ -2284,6 +2288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if self.tonal_active() {return self.tonal_pen(event,p);}
+        if self.refining_edge() {return self.selection_brush_pen(event);}
         if let LayerCanvasTool::Selection { kind } = self.layer_interaction.tool {
             return self.selection_pen(event, p, kind);
         }

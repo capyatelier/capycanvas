@@ -6,6 +6,31 @@ use std::{collections::BTreeSet,sync::Arc};
 
 const NO_SELECTION: MessageId = MessageId::COMMANDS_MAKE_A_SELECTION_FIRST;
 
+struct LayerCopy {
+    paint:RecordChange<PaintSource>,
+    occurrence:Occurrence,
+    snapshot:Arc<layer_core::SceneSnapshot>,
+    members:Vec<OccurrenceHandle>,
+    origin:Point,
+    extent:[u32;2],
+    revealed:layer_core::authored::CoverageHandle,
+}
+impl LayerCopy {
+    fn local(&self,selection:&Selection)->Selection {selection.translated(Point{x:-self.origin.x,y:-self.origin.y})}
+}
+pub(super) fn clipped_colors(artwork:&mut layer_core::authored::Artwork,colors:&layer_core::raster::RasterRevision,size:[u32;2],parent_origin:[i64;2])->Result<OccurrenceHandle,String> {
+    let id=layer_core::authored::PortableId::random;
+    let paint=artwork.paint.insert(id(),PaintSource {domain:size,raster:colors.clone(),base:None,operations:Arc::default()})?;
+    let mut occurrence=Occurrence::new(OccurrenceContent::Paint(paint),"");
+    occurrence.attachment=layer_core::Attachment::Clip;occurrence.offset=parent_origin.map(|v|-v);
+    Ok(artwork.occurrences.insert(id(),occurrence)?)
+}
+pub(super) fn derived_document(doc:&Document,artwork:layer_core::authored::Artwork)->Result<Document,String> {
+    let mut derived=Document::from_artwork(artwork).map_err(error)?.with_memory(doc.memory().clone());
+    derived.owner=doc.owner;derived.revision=doc.revision;
+    Ok(derived)
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     fn clear_targets(&self) -> Result<Vec<OccurrenceHandle>, layer_core::DrawingRefusal> {
         let doc=self.engine.document();
@@ -120,43 +145,77 @@ impl<R: CanvasRenderer> UiSession<R> {
         refused(self.selection_to_layer_refusal(cut))?;
         if cut && self.refuse_object_content() {return Ok(());}
         let Some(selection)=self.engine.document().working.selection.clone() else {return self.layer_action(LayerAction::DuplicateSelected);};
-        let doc=self.engine.document();let scene=doc.scene();let source_id=doc.working.occurrence.ok_or("Select a layer first")?;
-        let source=scene.occurrence(source_id).ok_or("Select a layer first")?.clone();
-        let source_target=scene.source_target(source_id);
-        let top=doc.clipping_stack_top(source_id).ok_or("Unknown layer")?;
-        let stack_handle=scene.stack(top).ok_or("Missing containing stack")?;
-        let mut stack=doc.artwork.stacks.get(stack_handle).ok_or("Missing stack")?.clone();
-        let index=stack.entries.iter().position(|h|*h==top).ok_or("Unknown layer")?;
+        let source=self.engine.document().working.occurrence.ok_or("Select a layer first")?;
+        let copy=self.layer_copy(source,None)?;let local=copy.local(&selection);
+        let top=self.engine.document().clipping_stack_top(source).ok_or("Unknown layer")?;
+        let plan=self.copy_plan(copy,top,Some(&selection))?;
+        if !cut {return self.insert_bake(plan,Some(local),Some(selection),Vec::new());}
+        let scene=self.engine.document().scene();
+        let target=scene.source_target(source).ok_or("Missing paint source")?;
+        let alpha_locked=scene.occurrence(source).is_some_and(|o|o.alpha_locked);
+        let operations=vec![(plan.target,plan.operation),(target,self.erase_operation(target,&selection,alpha_locked)?)];
+        self.engine.insert_with_operations(plan.edits,operations,Some(None)).map_err(error)?;
+        self.selection_masks.reselect=Some(selection);self.layer_interaction.changed=true;Ok(())
+    }
+    pub(super) fn masked_copy(&mut self,source:OccurrenceHandle,coverage:&Selection,colors:Option<&layer_core::raster::RasterRevision>)->Result<(),String> {
+        let mut copy=self.layer_copy(source,colors)?;
+        let doc=self.engine.document();
+        let (mask,mask_use,operation)=selection_mask_for(doc,Some(coverage),&copy.occurrence,false,doc.scene().parent(source),copy.extent)?;
+        copy.occurrence.mask=Some(mask_use);
+        let mut original=doc.scene().occurrence(source).ok_or("Unknown layer")?.clone();original.visible=false;
+        copy.occurrence.attachment=original.attachment;
+        let edits=[Edit::Coverage(mask.clone()),Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences,source,Some(original))?)];
+        let mut plan=self.copy_plan(copy,source,None)?;plan.edits.splice(0..0,edits);
+        self.insert_bake(plan,None,Some(coverage.clone()),operation.map(|operation|(SourceTarget::Coverage(mask.handle),operation)).into_iter().collect())
+    }
+    fn layer_copy(&mut self,source_id:OccurrenceHandle,colors:Option<&layer_core::raster::RasterRevision>)->Result<LayerCopy,String> {
+        let revealed=self.engine.allocate_coverage_handle();
+        let doc=self.engine.document();let scene=doc.scene();
+        let source=scene.occurrence(source_id).ok_or("Select a layer first")?;
         let parent_origin=scene.layer_origin(scene.parent(source_id));
         let (origin,extent)=doc.bake_extent(&BTreeSet::from([source_id])).map_err(|_|self.localization().text(MessageId::COMMANDS_COPY_PIXELS_TOO_LARGE).to_string())?;
-        let mut snapshot=doc.snapshot();let mut members=vec![source_id];let mut ancestor=scene.parent(source_id);
-        while let Some(h)=ancestor {members.push(h);ancestor=scene.parent(h);}
-        for &h in &members {
-            let o=Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(h).ok_or("Missing capture occurrence")?;
+        let mut artwork=doc.artwork.clone();let mut members=vec![source_id];
+        let mut within=Some(source_id);
+        while let Some(h)=within {
+            let o=artwork.occurrences.get_mut(h).ok_or("Missing capture occurrence")?;
             o.visible=true;o.opacity=1.;o.blend=layer_core::LayerBlend::Normal;o.attachment=layer_core::Attachment::None;o.color_reduction=None;
-            if h!=source_id {o.mask=None;}
+            if h!=source_id {o.mask=None;members.push(h);}
+            within=scene.parent(h);
         }
+        if let Some(colors)=colors {
+            let stack=scene.stack(source_id).ok_or("Missing containing stack")?;
+            let above=clipped_colors(&mut artwork,colors,doc.composition().size,parent_origin)?;
+            let entries=&mut artwork.stacks.get_mut(stack).ok_or("Missing stack")?.entries;
+            let index=entries.iter().position(|h|*h==source_id).ok_or("Unknown layer")?;entries.insert(index,above);
+            members.insert(0,above);
+        }
+        let snapshot=derived_document(doc,artwork)?.snapshot();
         let paint=RecordChange::insert(&doc.artwork.paint,PaintSource { domain:extent,raster:Default::default(),base:None,operations:Arc::default()});
-        let target=SourceTarget::Paint(paint.handle);
-        let mut copy=Occurrence::new(OccurrenceContent::Paint(paint.handle),format!("{} copy",source.name));
-        copy.opacity=source.opacity;copy.visible=source.visible;copy.blend=source.blend;copy.color_reduction=source.color_reduction;
-        copy.offset=layer_core::offsets::exact(origin).and_then(|origin|layer_core::offsets::checked_sub(origin,parent_origin)).ok_or("The copied pixels exceed the editor's range")?;
-        let occurrence=RecordChange::insert(&doc.artwork.occurrences,copy);let id=occurrence.handle;
-        stack.entries.insert(index,id);
-        let mut working=doc.working.clone();working.occurrence=Some(id);working.target=Some(target);working.inspect_mask=None;
-        working.layer_selection=BTreeSet::from([id]);working.layer_anchor=Some(id);
-        let edits=vec![Edit::Paint(paint),Edit::Occurrence(occurrence),Edit::Stack(RecordChange::replace(&doc.artwork.stacks,stack_handle,Some(stack)).map_err(error)?),Edit::Working(working)];
-        let mut coverage=CoverageSnapshot::reveal_all(self.engine.allocate_coverage_handle(),extent,[0;2]);
-        coverage.source.default_coverage=f32::from(selection.inverted);
-        coverage.selection=Some(selection.transformed(Affine::translation(Point{x:-origin.x,y:-origin.y})).map_err(error)?);
-        let local=selection.translated(Point{x:-origin.x,y:-origin.y});
+        let mut occurrence=Occurrence::new(OccurrenceContent::Paint(paint.handle),format!("{} copy",source.name));
+        occurrence.opacity=source.opacity;occurrence.visible=source.visible;occurrence.blend=source.blend;occurrence.color_reduction=source.color_reduction;
+        occurrence.offset=layer_core::offsets::exact(origin).and_then(|origin|layer_core::offsets::checked_sub(origin,parent_origin)).ok_or("The copied pixels exceed the editor's range")?;
+        Ok(LayerCopy {paint,occurrence,snapshot,members,origin,extent,revealed})
+    }
+    fn copy_plan(&self,copy:LayerCopy,below:OccurrenceHandle,selection:Option<&Selection>)->Result<layer_core::MergePlan,String> {
+        let offset=Point{x:-copy.origin.x,y:-copy.origin.y};
+        let mut coverage=CoverageSnapshot::reveal_all(copy.revealed,copy.extent,[0;2]);
+        if let Some(selection)=selection {
+            coverage.source.default_coverage=f32::from(selection.inverted);
+            coverage.selection=Some(selection.transformed(Affine::translation(offset)).map_err(error)?);
+        }
+        let doc=self.engine.document();
+        let stack_handle=doc.scene().stack(below).ok_or("Missing containing stack")?;
+        let mut stack=doc.artwork.stacks.get(stack_handle).ok_or("Missing stack")?.clone();
+        let index=stack.entries.iter().position(|h|*h==below).ok_or("Unknown layer")?;
+        let target=SourceTarget::Paint(copy.paint.handle);
+        let occurrence=RecordChange::insert(&doc.artwork.occurrences,copy.occurrence);let result=occurrence.handle;
+        stack.entries.insert(index,result);
+        let mut working=doc.working.clone();working.occurrence=Some(result);working.target=Some(target);working.inspect_mask=None;
+        working.layer_selection=BTreeSet::from([result]);working.layer_anchor=Some(result);
+        let edits=vec![Edit::Paint(copy.paint),Edit::Occurrence(occurrence),Edit::Stack(RecordChange::replace(&doc.artwork.stacks,stack_handle,Some(stack)).map_err(error)?),Edit::Working(working)];
         let operation=RasterOperation {placement:Affine::IDENTITY,coverage,
-            kind:RasterOperationKind::Bake {scene:snapshot,scope:SceneScope::Members(members.into()),offset:Point{x:-origin.x,y:-origin.y}}};
-        if !cut {return self.insert_bake(layer_core::MergePlan {edits,result:id,target,operation},Some(local),Some(selection));}
-        let source_target=source_target.ok_or("Missing paint source")?;
-        let operations=vec![(target,operation),(source_target,self.erase_operation(source_target,&selection,source.alpha_locked)?)];
-        self.engine.insert_with_operations(edits,operations,Some(None)).map_err(error)?;
-        self.selection_masks.reselect=Some(selection);self.layer_interaction.changed=true;Ok(())
+            kind:RasterOperationKind::Bake {scene:copy.snapshot,scope:SceneScope::Members(copy.members.into()),offset}};
+        Ok(layer_core::MergePlan {edits,result,target,operation})
     }
     /// A new mask for `owner`. With a selection, the returned operation
     /// stores the selection's coverage in the mask.

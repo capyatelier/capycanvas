@@ -119,7 +119,7 @@ impl ToolbarNumericBinding {
     }
     pub fn bound_setting<'a>(&self, settings: &'a [ToolSetting]) -> Option<&'a ToolSetting> {
         settings.iter().find(|field| match self {
-            Self::BrushSize => matches!(field.id, "size" | "selection_brush_size" | "unfilled_size"),
+            Self::BrushSize => matches!(field.id, "size" | "selection_brush_size" | "unfilled_size" | "refine_edge_size"),
             Self::BrushStrength => matches!(field.id, "flow" | "strength" | "watercolor_strength"),
         })
     }
@@ -364,7 +364,7 @@ impl UiState {
         for &(action, state) in joined {
             if action.group() != Some(group) { continue; }
             if action.reset_default { default_item = Some(items.len()); }
-            items.push(state.choice_item(state.label.clone()));
+            items.push(state.choice_item(crate::tool_action_label(state, &self.localization)));
         }
         Self::choice_option(group.id(), group.localized_label(&self.localization), group.segmented(), items)
             .map(|opt| opt.with_choice_reset(default_item.map(ChoiceReset::Item)))
@@ -814,7 +814,8 @@ pub fn toolbar_slider_styled_layout(width: f32, height: f32, axis: Axis, tile: T
 /// Icons belong to the shared field schema, including compact native hosts.
 pub fn tool_setting_icon(id: &str) -> &'static str {
     match id {
-        "size" | "selection_brush_size" => "brush-size",
+        "size" | "selection_brush_size" | "refine_edge_size" => "brush-size",
+        "refine_edge_width" => "edge-width",
         "unfilled_size" => "size",
         "figure_corner_radius" | "corner_sharpness" => "corner-points",
         "figure_corners" => "polygon",

@@ -221,7 +221,7 @@ mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
 pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
 pub use session::{BRUSH_GUIDES_SETTING_ID, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon, COMMAND_SEARCH_RESULT_LIMIT, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
-pub(crate) use session::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
+pub(crate) use session::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, short_label};
 pub mod keymaps;
 pub mod credits;
 pub use credits::{CREDITS_FILE_NAME, CREDITS_SCHEMA, CreditDetailView, CreditEntry, CreditRowView, CreditSection, CreditsDocument, CreditsPageView, CreditsStatus, parse_credits};
@@ -892,6 +892,17 @@ command_ids! {
     NewDodgeBurnLayer,
     FrequencySeparation,
     EditLastStroke,
+    RefineEdge,
+    EdgeRefine,
+    EdgeKeep,
+    EdgeRemove,
+    EdgeViewOriginal,
+    EdgeViewOverlay,
+    EdgeViewBelow,
+    EdgeViewBlack,
+    EdgeViewWhite,
+    EdgeViewMask,
+    EdgeRemoveFringe,
 }
 impl CommandId {
     pub fn available_on(self, platform: Platform) -> bool {
@@ -917,6 +928,8 @@ impl CommandId {
                 | Self::CropRatioTwoThree | Self::CropRatioFiveSeven | Self::CropRatioSixteenNine
                 | Self::CropOverlayThirds | Self::CropOverlayGrid | Self::CropOverlayDiagonal | Self::CropOverlayGolden
                 | Self::CropStraighten | Self::CropDeleteCroppedPixels
+                | Self::EdgeRefine | Self::EdgeKeep | Self::EdgeRemove | Self::EdgeRemoveFringe
+                | Self::EdgeViewOriginal | Self::EdgeViewOverlay | Self::EdgeViewBelow | Self::EdgeViewBlack | Self::EdgeViewWhite | Self::EdgeViewMask
                 | Self::TransformSnapping | Self::AlignToCanvas | Self::TransformFree | Self::TransformUniform | Self::TransformDistort | Self::TransformPerspective
                 | Self::TransformNearest | Self::TransformBilinear | Self::TransformBicubic | Self::TransformLanczos
                 | Self::ColorMixOklab | Self::ColorMixLinear | Self::ColorMixClassic | Self::ColorMixPaint
@@ -1226,6 +1239,16 @@ impl CommandId {
             Self::NewDodgeBurnLayer => "dodge-burn",
             Self::FrequencySeparation => "frequency-separation",
             Self::EditLastStroke => "brush-stroke",
+            Self::RefineEdge => "edge-detect",
+            Self::EdgeRefine => "selection-brush",
+            Self::EdgeKeep => "selection-add",
+            Self::EdgeRemove => "selection-subtract",
+            Self::EdgeViewOriginal => "image",
+            Self::EdgeViewOverlay => "over-paint",
+            Self::EdgeViewBelow => "layers",
+            Self::EdgeViewBlack | Self::EdgeViewWhite => "rectangle",
+            Self::EdgeViewMask => "mask",
+            Self::EdgeRemoveFringe => "edge-keeping",
         })
     }
     pub const TOOLS: [Self; 36] = [
@@ -1588,6 +1611,17 @@ impl CommandId {
             Self::NewDodgeBurnLayer => MessageId::COMMAND_NEW_DODGE_BURN_LAYER,
             Self::FrequencySeparation => MessageId::COMMAND_FREQUENCY_SEPARATION,
             Self::EditLastStroke => MessageId::COMMAND_EDIT_LAST_STROKE,
+            Self::RefineEdge => MessageId::COMMAND_REFINE_EDGE,
+            Self::EdgeRefine => MessageId::COMMAND_EDGE_REFINE,
+            Self::EdgeKeep => MessageId::COMMAND_EDGE_KEEP,
+            Self::EdgeRemove => MessageId::COMMAND_EDGE_REMOVE,
+            Self::EdgeViewOriginal => MessageId::COMMAND_EDGE_VIEW_ORIGINAL,
+            Self::EdgeViewOverlay => MessageId::COMMAND_EDGE_VIEW_OVERLAY,
+            Self::EdgeViewBelow => MessageId::COMMAND_EDGE_VIEW_BELOW,
+            Self::EdgeViewBlack => MessageId::COMMAND_EDGE_VIEW_BLACK,
+            Self::EdgeViewWhite => MessageId::COMMAND_EDGE_VIEW_WHITE,
+            Self::EdgeViewMask => MessageId::COMMAND_EDGE_VIEW_MASK,
+            Self::EdgeRemoveFringe => MessageId::COMMAND_EDGE_REMOVE_FRINGE,
         }
     }
 

@@ -63,6 +63,7 @@ brush-preset-dry-brush = Dry Brush
 tool-action-group-color-mixing = Color mixing
 tool-action-group-crop-overlay = Overlay
 tool-action-group-crop-ratio = Ratio
+tool-action-group-edge-stroke = Brush
 tool-action-group-selection-mode = Mode
 tool-action-group-selection-source = Source
 tool-action-group-lines-from = Lines from
@@ -386,6 +387,7 @@ tool-control-liquify-amount = Amount
 tool-family-fill = Fill tools
 tool-control-close-gaps = Close gaps
 tool-control-edge-offset = Distance
+tool-control-edge-width = Edge width
 
 tool-action-group-fill-areas = Fill areas
 

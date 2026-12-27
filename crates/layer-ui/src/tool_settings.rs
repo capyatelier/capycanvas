@@ -158,6 +158,10 @@ tool_action_groups! {
         [CropRatioFree, CropRatioOriginal, CropRatioSquare, CropRatioFourFive, CropRatioTwoThree, CropRatioFiveSeven, CropRatioSixteenNine];
     CropOverlay: "crop-overlay", TOOL_ACTION_GROUP_CROP_OVERLAY, false,
         [CropOverlayThirds, CropOverlayGrid, CropOverlayDiagonal, CropOverlayGolden];
+    EdgeStroke: "edge-stroke", TOOL_ACTION_GROUP_EDGE_STROKE, true,
+        [EdgeRefine, EdgeKeep, EdgeRemove];
+    EdgeView: "edge-view", TOOLBAR_VIEW, false,
+        [EdgeViewOriginal, EdgeViewOverlay, EdgeViewBelow, EdgeViewBlack, EdgeViewWhite, EdgeViewMask];
     ColorMixing: "color-mixing", TOOL_ACTION_GROUP_COLOR_MIXING, true,
         [ColorMixPaint, ColorMixOklab, ColorMixLinear, ColorMixClassic];
 }

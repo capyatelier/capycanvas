@@ -1019,7 +1019,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             SettingEditKind::Setting { brush_preset: None, before_value, .. } => {
                 let preference = self.preference_setting(&edit.setting_id);
                 if self.is_step_setting(&edit.setting_id) {
-                    let _ = self.restore_step_cursor();
+                    if self.refining_edge() { let _ = self.apply_tool_setting(edit.setting_id, before_value, false); } else { let _ = self.restore_step_cursor(); }
                     let mut r = regions::BRUSH | regions::DOCUMENT;
                     if self.refresh_commands() { r |= regions::COMMANDS; }
                     r

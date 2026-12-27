@@ -271,7 +271,7 @@ impl UiState {
                     if !dropdowns.contains(&group) {
                         dropdowns.push(group);
                         let items = joined.iter().filter(|(a, _)| a.checkable && a.group() == Some(group))
-                            .map(|(a, c)| command(a, c, c.label.clone())).collect();
+                            .map(|(a, c)| command(a, c, crate::tool_action_label(c, l))).collect();
                         let reset = (group == ToolActionGroup::ColorMixing).then(|| self.choice_reset(group.id())).flatten();
                         rows.push(if group.segmented() {
                             ToolPanelRow::Segmented { id: group.id(), label: group.localized_label(l), items, reset }

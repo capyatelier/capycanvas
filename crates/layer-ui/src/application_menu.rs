@@ -242,6 +242,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 [CommandId::SelectAll, CommandId::Deselect, CommandId::Reselect, CommandId::InvertSelection].into_iter().map(command).collect(),
                 [CommandId::QuickMask, CommandId::NewSelectionLayer, CommandId::SaveSelectionLayer].into_iter().map(command).collect(),
                 [
+                    CommandId::RefineEdge,
                     CommandId::GrowSelection,
                     CommandId::ShrinkSelection,
                     CommandId::FeatherSelection,

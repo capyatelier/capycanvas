@@ -63,6 +63,7 @@ brush-preset-dry-brush = Kuru fırça
 tool-action-group-color-mixing = Renk karıştırma
 tool-action-group-crop-overlay = Kaplama
 tool-action-group-crop-ratio = Oran
+tool-action-group-edge-stroke = Fırça
 tool-action-group-selection-mode = Mod
 tool-action-group-selection-source = Kaynak
 tool-action-group-lines-from = Çizgi kaynağı
@@ -385,6 +386,7 @@ tool-control-liquify-amount = Miktar
 tool-family-fill = Dolgu araçları
 tool-control-close-gaps = Boşlukları kapat
 tool-control-edge-offset = Uzaklık
+tool-control-edge-width = Kenar genişliği
 
 tool-action-group-fill-areas = Doldurulacak alanlar
 

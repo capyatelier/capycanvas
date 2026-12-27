@@ -987,6 +987,12 @@ fn canvas_bar_caption_width(theme: &CapyTheme, caption: Option<&str>) -> f32 {
         + CANVAS_BAR_CAPTION_LEADING + CANVAS_BAR_CAPTION_TRAILING)
 }
 
+pub fn fitted_canvas_bar_caption<'a>(theme: &CapyTheme, caption: &'a str, width: f32) -> std::borrow::Cow<'a, str> {
+    let fits = |text: &str| canvas_bar_caption_width(theme, Some(text)) <= width;
+    if fits(caption) { return caption.into(); }
+    caption.char_indices().skip(1).map(|(end, _)| format!("{}…", caption[..end].trim_end())).take_while(|text| fits(text)).last().unwrap_or_default().into()
+}
+
 pub fn canvas_bar_tile_rect(slot: Rect, index: usize) -> Rect {
     let side = slot.height;
     Rect::new(slot.x + index as f32 * (side + CANVAS_BAR_GAP), slot.y, side, side)
@@ -2679,6 +2685,10 @@ mod tests {
         let size = measure_canvas_action_bar(&theme, Some("Transform"), &items);
         assert_eq!(size[1], 36.0);
         assert!(size[0] > 100.0);
+        let caption = |width| fitted_canvas_bar_caption(&theme, "Selection 3", width);
+        assert_eq!([caption(400.0), caption(20.0)], ["Selection 3", ""]);
+        let short = caption(70.0);
+        assert!(short.starts_with("Se") && short.ends_with('…') && canvas_bar_caption_width(&theme, Some(&short)) <= 70.0, "{short}");
         let bar_rect = Rect::new(200.0, 500.0, size[0], size[1]);
         let mut notice_r = Rect::ZERO;
         let mut err_r = Rect::ZERO;

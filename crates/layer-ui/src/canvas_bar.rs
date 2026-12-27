@@ -36,11 +36,15 @@ pub enum CanvasBarKind {
     VectorPoints,
     VectorSnap,
     Settings,
+    RefineEdge,
 }
 impl CanvasBarKind {
     /// Kinds that keep their completion at the bottom edge while the bar is turned off.
     fn essential(self) -> bool {
-        matches!(self, Self::Placement | Self::Transform | Self::Polygon | Self::Crop | Self::Picker)
+        matches!(self, Self::Placement | Self::Transform | Self::Polygon | Self::Crop | Self::Picker | Self::RefineEdge)
+    }
+    pub(super) fn shortens(self) -> bool {
+        matches!(self, Self::Transform | Self::Placement | Self::RefineEdge)
     }
     pub fn is_settings(self) -> bool {
         self == Self::Settings
@@ -91,6 +95,7 @@ pub enum CanvasBarMenu {
     Symmetry,
     Perspective,
     Guides,
+    EdgeView,
 }
 impl CanvasBarMenu {
     pub fn id(self) -> &'static str {
@@ -104,6 +109,7 @@ impl CanvasBarMenu {
             Self::Symmetry => "symmetry",
             Self::Perspective => "perspective",
             Self::Guides => "guides",
+            Self::EdgeView => "edge_view",
         }
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
@@ -117,6 +123,7 @@ impl CanvasBarMenu {
             Self::Symmetry => MessageId::TOOL_RULERS_SYMMETRY,
             Self::Perspective => MessageId::TOOL_RULERS_PERSPECTIVE,
             Self::Guides => MessageId::TOOL_RULER_GUIDES,
+            Self::EdgeView => MessageId::TOOLBAR_VIEW,
         })
     }
     pub fn icon(self) -> Option<&'static str> {
@@ -127,6 +134,7 @@ impl CanvasBarMenu {
             Self::Refine => Some("feather"),
             Self::WarpGrid => Some("warp"),
             Self::Guides => Some("ruler-snap"),
+            Self::EdgeView => Some("eye"),
             Self::EditShape | Self::Symmetry | Self::Perspective => None,
         }
     }
@@ -137,14 +145,14 @@ impl CanvasBarMenu {
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
             Self::Guides => Some(CommandId::SnapRulers),
-            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective => None,
+            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective | Self::EdgeView => None,
         }
     }
     /// Commands whose state the menu button shows.
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective | Self::Guides => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective | Self::Guides | Self::EdgeView => &[],
         }
     }
 }
@@ -197,6 +205,8 @@ pub enum CanvasBarEditorGroup {
     GuideGrid,
     GuideAngle,
     GuideLook,
+    EdgeSize,
+    EdgeWidth,
 }
 
 impl CanvasBarEditorGroup {
@@ -212,6 +222,8 @@ impl CanvasBarEditorGroup {
             Self::GuideGrid => MessageId::TOOL_PERSPECTIVE_GRID,
             Self::GuideAngle => MessageId::TOOL_CONTROL_TRANSFORM_ANGLE,
             Self::GuideLook => MessageId::SETTINGS_PAGE_APPEARANCE,
+            Self::EdgeSize => MessageId::TOOL_CONTROL_SELECTION_BRUSH_SIZE,
+            Self::EdgeWidth => MessageId::TOOL_CONTROL_EDGE_WIDTH,
         })
     }
 
@@ -235,6 +247,8 @@ impl CanvasBarEditorGroup {
             Self::GuideGrid => &["ruler_grid_size"],
             Self::GuideAngle => &["ruler_angle", "ruler_lens", "ruler_turn", "ruler_bend"],
             Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS, super::rulers::GUIDE_LINES],
+            Self::EdgeSize => &[super::refine_edge::EDGE_SIZE],
+            Self::EdgeWidth => &[super::refine_edge::EDGE_WIDTH],
         }
     }
 
@@ -256,6 +270,7 @@ impl CanvasBarEditorGroup {
                 Self::TransformSkew,
             ],
             CanvasBarKind::Crop => &[Self::CropSize, Self::CropAngle],
+            CanvasBarKind::RefineEdge => &[Self::EdgeSize, Self::EdgeWidth],
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => &[Self::PathWidth],
             CanvasBarKind::Guide => &[Self::GuideGrid, Self::GuideAngle, Self::GuideLook],
             _ => &[],
@@ -505,6 +520,16 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         CommandId::CropSwapOrientation => return "".into(),
         CommandId::CropFitContent => MessageId::TOOLBAR_FIT_CONTENT,
         CommandId::StraightenToGuide => MessageId::TOOLBAR_STRAIGHTEN,
+        CommandId::RefineEdge => MessageId::TOOLBAR_REFINE_EDGE,
+        CommandId::EdgeRefine => MessageId::TOOLBAR_EDGE_REFINE,
+        CommandId::EdgeKeep => MessageId::TOOLBAR_EDGE_KEEP,
+        CommandId::EdgeRemove => MessageId::TOOLBAR_EDGE_REMOVE,
+        CommandId::EdgeViewOriginal => MessageId::TOOLBAR_EDGE_VIEW_ORIGINAL,
+        CommandId::EdgeViewOverlay => MessageId::TOOLBAR_EDGE_VIEW_OVERLAY,
+        CommandId::EdgeViewBelow => MessageId::TOOLBAR_EDGE_VIEW_BELOW,
+        CommandId::EdgeViewBlack => MessageId::TOOLBAR_EDGE_VIEW_BLACK,
+        CommandId::EdgeViewWhite => MessageId::TOOLBAR_EDGE_VIEW_WHITE,
+        CommandId::EdgeViewMask => MessageId::TOOLBAR_EDGE_VIEW_MASK,
         CommandId::CloneAligned => MessageId::TOOLBAR_ALIGNED,
         CommandId::CloneFlipHorizontal | CommandId::CloneFlipVertical => return "".into(),
         _ => return command.localized_label(localizer),
@@ -516,12 +541,14 @@ enum CanvasBarCaption {
     Message(MessageId),
     Editing { message: MessageId, name: std::sync::Arc<str> },
     Layers(usize),
+    Name(std::sync::Arc<str>),
 }
 impl CanvasBarCaption {
     fn resolve(&self, localizer: &Localizer) -> String {
         let mut args = crate::localization::FluentArgs::new();
         let message = match self {
             Self::Message(message) => return localizer.text(*message).to_string(),
+            Self::Name(name) => return name.to_string(),
             Self::Editing { message, name } => {
                 args.set("name", name.as_ref());
                 *message
@@ -822,6 +849,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             items: vec![
                 command(CommandId::ScaleRotate),
                 PlanItem::Menu(CanvasBarMenu::Copy),
+                command(CommandId::RefineEdge),
                 command(CommandId::FillSelection),
                 command(CommandId::ClearSelected),
                 PlanItem::Menu(CanvasBarMenu::Adjust),
@@ -840,11 +868,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn mode_plan(&self) -> Option<Plan> {
         let doc = self.engine.document();
         let command = PlanItem::Command;
+        let short = self.logical_viewport.is_some_and(|[width, _]| width < CANVAS_BAR_NARROW_WIDTH);
         let (kind, label, items, exit) = match self.selection_masks.target() {
             Some(layer_core::SelectionTarget::Current) => (
                 CanvasBarKind::QuickMask,
-                CanvasBarCaption::Message(MessageId::TOOLBAR_QUICK_MASK),
+                CanvasBarCaption::Message(if short { MessageId::TOOLBAR_MASK } else { MessageId::TOOLBAR_QUICK_MASK }),
                 vec![
+                    command(CommandId::RefineEdge),
                     command(CommandId::InvertSelection),
                     command(CommandId::FillSelectionMask),
                     command(CommandId::ClearSelectionMask),
@@ -855,9 +885,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             ),
             Some(layer_core::SelectionTarget::Saved(id)) => (
                 CanvasBarKind::SelectionLayer,
-                CanvasBarCaption::Editing { message: MessageId::TOOLBAR_EDITING_LAYER, name: doc.scene().occurrence(id)?.name.clone() },
-                vec![command(CommandId::LoadSelectionLayer), command(CommandId::InvertSelectionLayer)],
-                PlanItem::Button(CommandId::ReturnToArtwork, MessageId::TOOLBAR_RETURN_TO_ARTWORK),
+                if short { CanvasBarCaption::Name(doc.scene().occurrence(id)?.name.clone()) }
+                else { CanvasBarCaption::Editing { message: MessageId::TOOLBAR_EDITING_LAYER, name: doc.scene().occurrence(id)?.name.clone() } },
+                vec![command(CommandId::RefineEdge), command(CommandId::LoadSelectionLayer), command(CommandId::InvertSelectionLayer)],
+                PlanItem::Button(CommandId::ReturnToArtwork, if short { MessageId::TOOLBAR_EXIT } else { MessageId::TOOLBAR_RETURN_TO_ARTWORK }),
             ),
             None if matches!(doc.working.target, Some(SourceTarget::Coverage(_))) => {
                 let layer = doc.scene().occurrence(doc.working.occurrence?)?;
@@ -1042,6 +1073,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                 placement: Some(CanvasBarPlacement::BottomEdge),
             });
         }
+        if let Some(edge) = &self.operation.edge {
+            let narrow = self.canvas_bar_narrow(CanvasBarKind::RefineEdge);
+            let outcome = match (edge.fringe, narrow) {
+                (false, _) => MessageId::COMMON_APPLY,
+                (true, true) => MessageId::TOOLBAR_MASKED_COPY,
+                (true, false) => MessageId::COMMAND_MAKE_MASKED_COPY,
+            };
+            return Some(Plan {
+                kind: CanvasBarKind::RefineEdge,
+                label: None,
+                items: ToolActionGroup::EdgeStroke.commands().iter().map(|&id| PlanItem::Command(id))
+                    .chain((!narrow).then_some(PlanItem::Divider))
+                    .chain([PlanItem::Menu(CanvasBarMenu::EdgeView), PlanItem::Command(CommandId::EdgeRemoveFringe)]).collect(),
+                completion: vec![
+                    if narrow { PlanItem::Command(CommandId::CancelTransform) } else { PlanItem::Button(CommandId::CancelTransform, MessageId::TOOLBAR_CANCEL) },
+                    PlanItem::Button(CommandId::ApplyTransform, outcome),
+                ],
+                placement: Some(CanvasBarPlacement::BottomEdge),
+            });
+        }
         if let Some(plan) = self.object_plan(completion) {
             return Some(plan);
         }
@@ -1130,6 +1181,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.bar_submenu(ToolActionGroup::CropOverlay, ToolActionGroup::CropOverlay.commands().iter().map(item).collect()),
                 [CommandId::CropDeleteCroppedPixels, CommandId::ResetTransform].iter().map(item).collect(),
             ],
+            CanvasBarKind::RefineEdge => vec![vec![item(&CommandId::ResetTransform)]],
             CanvasBarKind::Guide => {
                 let centered = self.selected_ruler().is_some_and(|r| r.geometry.center().is_some());
                 let ruler_tool = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
@@ -1312,6 +1364,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
             | CanvasBarKind::Crop
+            | CanvasBarKind::RefineEdge
             | CanvasBarKind::Guide
             | CanvasBarKind::Settings => None,
             CanvasBarKind::Selection => self.canvas_bar.selection.as_ref().and_then(|s| s.1),
@@ -1471,6 +1524,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 (Some(group), _) => items.push(CanvasBarItem {
                     separated: std::mem::take(&mut separated),
+                    icon_only: key.narrow && group == ToolActionGroup::EdgeStroke,
                     ..CanvasBarItem::plain(
                         ToolOption::Choice {
                             id: group.id(),
@@ -1767,7 +1821,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return self.canvas_bar.key.as_ref().is_some_and(|key| key.narrow);
         }
-        matches!(kind, CanvasBarKind::Transform | CanvasBarKind::Placement)
+        kind.shortens()
             && self.logical_viewport.is_some_and(|viewport| self.layout(viewport).work_area.width < CANVAS_BAR_NARROW_WIDTH)
     }
 
@@ -1798,7 +1852,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
         let mut state = self.published_command(id).into_owned();
-        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)) {
+        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE) | PlanItem::Button(_, MessageId::TOOLBAR_MASKED_COPY)) {
             state.icon = None;
         }
         CanvasBarItem {
@@ -1819,6 +1873,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current = match (menu, self.selected_ruler().map(|r| r.geometry)) {
             (CanvasBarMenu::Symmetry, Some(layer_core::RulerGeometry::Symmetry { mode, sections, .. })) => Some(self.symmetry_label(mode, sections)),
             (CanvasBarMenu::Perspective, Some(layer_core::RulerGeometry::Perspective(guide))) => Some(self.perspective_label(guide.active_preset())),
+            (CanvasBarMenu::EdgeView, _) => (!self.canvas_bar_narrow(CanvasBarKind::RefineEdge)).then(|| menu.label(self.localization())),
             _ => menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id)),
         };
         CanvasBarItem {
@@ -1933,6 +1988,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }],
             ],
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
+            CanvasBarMenu::EdgeView => vec![self.edge_views().into_iter().map(|id| ContextMenuItem { label: self.bar_label(id).to_string(), ..self.bar_command_item(id) }).collect()],
             CanvasBarMenu::Symmetry => self.symmetry_menu(),
             CanvasBarMenu::Perspective => self.perspective_menu(),
             CanvasBarMenu::Guides => self.brush_guides_menu_sections(),
@@ -2008,6 +2064,7 @@ pub struct CanvasBarLayout {
 
 pub const CANVAS_BAR_MARGIN: f32 = 12.;
 pub const CANVAS_BAR_NARROW_WIDTH: f32 = 600.;
+const CANVAS_BAR_CAPTION_MIN: f32 = 60.;
 /// Share of the free area an object may cover before the bar moves to the bottom edge.
 pub const CANVAS_BAR_COVERAGE_LIMIT: f32 = 0.6;
 /// Idle time after a contact or camera change before a hidden bar returns.
@@ -2073,6 +2130,14 @@ fn fitted_items(measure: &CanvasBarMeasure, width: f32) -> usize {
     (1..=measure.items.len()).take_while(|&shown| bar_width(measure, shown) <= width).count()
 }
 
+pub(super) fn fitted_bar(measure: &CanvasBarMeasure, width: f32) -> (usize, f32) {
+    let shown = fitted_items(measure, width);
+    let bare = CanvasBarMeasure { label: 0., ..measure.clone() };
+    if shown > 0 || measure.label == 0. || fitted_items(&bare, width) == 0 { return (shown, bar_width(measure, shown)); }
+    let first = bar_width(&bare, 1);
+    (1, if width - first >= CANVAS_BAR_CAPTION_MIN { width } else { first })
+}
+
 fn bar_width(measure: &CanvasBarMeasure, shown: usize) -> f32 {
     let gap = measure.gap;
     let label = if measure.label > 0. { measure.label + gap } else { 0. };
@@ -2117,6 +2182,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
             | CanvasBarKind::Crop
+            | CanvasBarKind::RefineEdge
             | CanvasBarKind::Guide
             | CanvasBarKind::Settings => Vec::new(),
             CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints | CanvasBarKind::VectorSnap => {
@@ -2263,22 +2329,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (layout.bounds, layout.items, layout.side, Some(fit))
                 } else if at_settings {
                     let measure = &geometry.measure;
-                    let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let (shown, width) = fitted_bar(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
                     let resolved = match resolved {
                         Some(layout) => layout,
                         None => computed.get_or_insert_with(|| self.layout(geometry.viewport)),
                     };
-                    (place_settings_bar_box([bar_width(measure, shown), measure.height], resolved), shown, CanvasBarSide::BottomEdge, None)
+                    (place_settings_bar_box([width, measure.height], resolved), shown, CanvasBarSide::BottomEdge, None)
                 } else {
                     let measure = &geometry.measure;
-                    let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let (shown, width) = fitted_bar(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
                     let mut obstacles = geometry.obstacles.clone();
                     obstacles.extend(geometry.settings_rect);
                     let (mut bounds, side) = place_canvas_bar(
                         geometry.area,
                         &obstacles,
                         Self::canvas_bar_protected_bounds(&geometry.protected),
-                        [bar_width(measure, shown), measure.height],
+                        [width, measure.height],
                         geometry.placement,
                     );
                     if side == CanvasBarSide::BottomEdge

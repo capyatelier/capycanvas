@@ -63,6 +63,7 @@ brush-preset-dry-brush = ドライブラシ
 tool-action-group-color-mixing = 混色
 tool-action-group-crop-overlay = オーバーレイ
 tool-action-group-crop-ratio = 比率
+tool-action-group-edge-stroke = ブラシ
 tool-action-group-selection-mode = モード
 tool-action-group-selection-source = 参照対象
 tool-action-group-lines-from = 線の参照元
@@ -383,6 +384,7 @@ tool-control-liquify-amount = 適用量
 tool-family-fill = 塗りつぶしツール
 tool-control-close-gaps = 隙間を閉じる
 tool-control-edge-offset = 距離
+tool-control-edge-width = 縁の幅
 
 tool-action-group-fill-areas = 塗る領域
 

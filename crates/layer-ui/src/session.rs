@@ -103,6 +103,8 @@ mod transform_steps;
 mod liquify;
 #[path = "crop.rs"]
 mod crop;
+#[path = "refine_edge.rs"]
+mod refine_edge;
 #[path = "clone_source.rs"]
 mod clone_source;
 #[path = "tonal_selection.rs"]
@@ -204,7 +206,7 @@ pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{BRUSH_GUIDES_SETTING_ID, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
-pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
+pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, short_label};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
@@ -3199,6 +3201,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 CommandId::CancelTransform => self.state.localization.text(MessageId::COMMAND_CANCEL_CROP),
                 _ => self.state.localization.text(MessageId::COMMAND_RESET_CROP),
             }
+        } else if let Some(edge) = self.operation.edge.as_ref().filter(|_| matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform)) {
+            self.state.localization.text(match id {
+                CommandId::ApplyTransform if edge.fringe => MessageId::COMMAND_MAKE_MASKED_COPY,
+                CommandId::ApplyTransform => MessageId::COMMAND_APPLY_REFINE_EDGE,
+                CommandId::CancelTransform => MessageId::COMMAND_CANCEL_REFINE_EDGE,
+                _ => MessageId::COMMAND_RESET_REFINE_EDGE,
+            })
         } else if id == CommandId::SoftProof {
             self.state.localization.text(MessageId::COMMAND_SOFT_PROOF_TOGGLE)
         } else if id == CommandId::SaveDocumentAs && self.state.document_file.origin.is_gallery() {
@@ -3597,16 +3606,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::CropStraighten
             | CommandId::CropDeleteCroppedPixels
             | CommandId::CropFitContent => idle && self.cropping(),
+            CommandId::EdgeRefine
+            | CommandId::EdgeKeep
+            | CommandId::EdgeRemove
+            | CommandId::EdgeViewOriginal
+            | CommandId::EdgeViewOverlay
+            | CommandId::EdgeViewBelow
+            | CommandId::EdgeViewBlack
+            | CommandId::EdgeViewWhite
+            | CommandId::EdgeViewMask => idle && self.refining_edge() && !self.edge_apply_pending() && (id != CommandId::EdgeViewBelow || self.edge_views().contains(&id)),
+            CommandId::EdgeRemoveFringe => idle && !self.edge_apply_pending() && self.edge_fringe_refusal().is_none(),
             CommandId::StraightenToGuide => {
                 idle && self.straighten_to_guide_refusal().is_none()
                     && (self.cropping() || self.require_action_idle().is_ok())
             }
             CommandId::PlacementOriginalSize => false,
             CommandId::ApplyTransform => {
-                idle && ((self.operation.active() && !self.region_tools.applying_transform() && !self.content_bounds.baking()) || self.match_can_done())
+                idle && ((self.operation.active() && !self.applying_mode() && !self.edge_apply_pending()) || self.match_can_done())
             }
             CommandId::CancelTransform => idle && (self.operation.active() || self.content_bounds.busy() || self.rulers.matching.is_some() || self.rulers.prompt.is_some()),
-            CommandId::ResetTransform => idle && self.operation.active(),
+            CommandId::ResetTransform => idle && self.operation.active() && !self.edge_apply_pending(),
             CommandId::TransformFlipHorizontal
             | CommandId::TransformFlipVertical
             | CommandId::TransformRotateLeft
@@ -3753,7 +3772,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::ShrinkSelection
             | CommandId::FeatherSelection
             | CommandId::BorderSelection
-            | CommandId::SmoothSelection => self.require_action_idle().is_ok() && self.refine_refusal().is_none(),
+            | CommandId::SmoothSelection
+            | CommandId::RefineEdge => self.require_action_idle().is_ok() && self.refine_refusal().is_none(),
             CommandId::TransformSelectionOutline => {
                 self.require_action_idle().is_ok() && self.outline_refusal().is_none()
             }
@@ -3900,6 +3920,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     )
             )
             || self.crop_selected(id)
+            || self.edge_selected(id)
             || (id == CommandId::ZenMode && self.phone_layout().map_or(self.state.workspace.zen_mode, |_| self.state.phone.hidden))
             || (id == CommandId::ShowCanvasActionBar && self.state.workspace.layout.canvas_bar)
             || (id == CommandId::ShowToolSettingsBar && self.tool_settings_bar_shown())
@@ -5659,6 +5680,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::SelectLibrarySet { set } => self.activate_library_set(set, false)?,
+            UiAction::SetBrushSize { value } if self.refining_edge() => {
+                self.set_edge_control(refine_edge::EDGE_SIZE, value)?;
+                (BRUSH, true)
+            }
             UiAction::SetBrushSize {value} if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) => {
                 self.edit_region_setting("unfilled_size", value)?;self.refresh_tools();(BRUSH,true)
             }
@@ -7052,7 +7077,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline()),
             self.brush_asset_hold_deadline(),
             self.last_stroke_outline_deadline().map(Some),
-            self.perspective_rechoose_deadline()];
+            self.perspective_rechoose_deadline(),
+            self.rough_edge_deadline().map(Some)];
         timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
     fn deadline(&self, deadline_ns: Option<u64>) -> FrameDemand {
@@ -7202,6 +7228,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let simplified = self.advance_simplify_paths();
         changed |= simplified;
         changed |= self.poll_region_tool()?;
+        changed |= self.advance_refine_edge();
+        self.sync_edge_view();
         changed |= self.poll_deferred_edits(false);
         self.settle_straight_line_history();
         if std::mem::take(&mut self.operation.changed) {
@@ -7537,6 +7565,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.begin_refine(kind, self.refine_layer())?;
                 self.refresh_document();
                 Ok((DOCUMENT | BRUSH | COMMANDS, true))
+            }
+            CommandId::RefineEdge => {
+                self.begin_refine_edge()?;
+                Ok((BRUSH | DOCUMENT | COMMANDS, true))
+            }
+            CommandId::EdgeRefine
+            | CommandId::EdgeKeep
+            | CommandId::EdgeRemove
+            | CommandId::EdgeViewOriginal
+            | CommandId::EdgeViewOverlay
+            | CommandId::EdgeViewBelow
+            | CommandId::EdgeViewBlack
+            | CommandId::EdgeViewWhite
+            | CommandId::EdgeViewMask
+            | CommandId::EdgeRemoveFringe => {
+                self.edge_command(command)?;
+                Ok((BRUSH | DOCUMENT | COMMANDS, true))
             }
             CommandId::ApplyTransform | CommandId::CancelTransform => {
                 let cropping = self.cropping();
@@ -7915,7 +7960,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok((BRUSH | DOCUMENT | COMMANDS, true));
                 }
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
-                if !redo && self.undo_ruler_preview() { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if !redo && (self.undo_ruler_preview() || self.stop_edge_apply()) { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if let Some(local) = self.local_transform_history(redo) {
                     return Ok(self.invoke_local_step_history(local)?);
                 }
@@ -8625,6 +8670,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn tool_numeric_default(&self, id: &str) -> Option<f32> {
         if let Some(value) = brush_settings::special_setting_default(id) { return Some(value); }
         if id.starts_with("crop_") { return self.crop_default_value(id); }
+        if id == refine_edge::EDGE_WIDTH { return Some(0.); }
+        if id == refine_edge::EDGE_SIZE { return region_tools::RegionTools::default_value(id); }
         if id.starts_with("transform_") { return self.transform_default_value(id); }
         if id.starts_with("tonal_") { return self.selection_tools.options.tonal.reset_value(id).ok(); }
         if let Some(value) = figures::FigureOptions::default_value(id) { return Some(value); }
@@ -8762,6 +8809,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if id.starts_with("crop_") {
             self.set_crop_control(&id, value)?;
+            return Ok((BRUSH | DOCUMENT, true, false));
+        }
+        if self.refining_edge() {
+            self.set_edge_control(&id, value)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
         if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS, rulers::GUIDE_LINES].contains(&id.as_str()) {
@@ -9073,6 +9124,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             vec![ToolSettingAction::new(CommandId::CancelTransform, false)]
         } else if self.cropping() {
             self.crop_actions()
+        } else if self.refining_edge() {
+            self.edge_actions()
         } else if self.operation.active() {
             let start_mode = self.operation.start_mode();
             [
@@ -9212,6 +9265,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_tool_set();
         self.state.tool_settings = if self.cropping() {
             self.crop_controls()
+        } else if self.refining_edge() {
+            self.edge_controls()
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
@@ -9240,7 +9295,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             else if kind.geometric() { self.selection_tools.options.controls(&self.state.localization) } else { Vec::new() }
         } else if let Some((fill, _, _)) = self.layer_interaction.tool.region() {
             let mut controls = self.region_tools.controls(&self.state.localization);
-            controls.retain(|c|c.id!="unfilled_size" || matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}));
+            controls.retain(|c|c.id!=refine_edge::EDGE_SIZE && (c.id!="unfilled_size" || matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..})));
             if !fill { controls.retain(|c| c.id != "grain_depth"); }
             if fill {
                 controls.extend(
@@ -9537,7 +9592,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             regions |= self.sync_brush_drawer();
         }
         let narrow = resolved_bar.as_ref().and_then(|layout| self.state.canvas_bar.as_ref().map(|bar|
-            (bar.context.kind, matches!(bar.context.kind, CanvasBarKind::Transform | CanvasBarKind::Placement) && layout.work_area.width < canvas_bar::CANVAS_BAR_NARROW_WIDTH)))
+            (bar.context.kind, bar.context.kind.shortens() && layout.work_area.width < canvas_bar::CANVAS_BAR_NARROW_WIDTH)))
             .or_else(|| if regions == 0 { self.canvas_bar_retained_narrow() } else { None });
         let bar_changed = (regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0)
             && self.update_canvas_bar(narrow);
@@ -10986,6 +11041,7 @@ mod tests {
     include!("view_tests.rs");
     include!("canvas_size_tests.rs");
     include!("crop_tests.rs");
+    include!("refine_edge_tests.rs");
     include!("image_size_tests.rs");
     include!("image_geometry_tests.rs");
     include!("align_tests.rs");

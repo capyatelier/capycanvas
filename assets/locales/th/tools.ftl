@@ -63,6 +63,7 @@ brush-preset-dry-brush = พู่กันแห้ง
 tool-action-group-color-mixing = การผสมสี
 tool-action-group-crop-overlay = เส้นซ้อนทับ
 tool-action-group-crop-ratio = อัตราส่วน
+tool-action-group-edge-stroke = แปรง
 tool-action-group-selection-mode = โหมด
 tool-action-group-selection-source = แหล่งที่มา
 tool-action-group-lines-from = ใช้เส้นจาก
@@ -382,6 +383,7 @@ tool-control-liquify-amount = ปริมาณ
 tool-family-fill = เครื่องมือเติมสี
 tool-control-close-gaps = ปิดช่องว่าง
 tool-control-edge-offset = ระยะ
+tool-control-edge-width = ความกว้างขอบ
 
 tool-action-group-fill-areas = พื้นที่ที่จะเติมสี
 

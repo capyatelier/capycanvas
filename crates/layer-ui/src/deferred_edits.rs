@@ -120,22 +120,29 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
     }
 }
 
+pub(super) fn sets_edge_width(action: &UiAction) -> bool {
+    matches!(action, UiAction::SetToolSetting { id, .. } | UiAction::StepToolSetting { id, .. } | UiAction::ToolSettingContact { id, .. }
+        | UiAction::ResetToolSetting { id } if id == refine_edge::EDGE_WIDTH)
+}
+
 pub(super) fn configures_brush(action: &UiAction) -> bool {
-    matches!(
+    !sets_edge_width(action) && matches!(
         action,
         UiAction::SetBrushSize { .. } | UiAction::SetBrushOpacity { .. } | UiAction::SetBrushStrength { .. }
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }
             | UiAction::ResetToolSetting { .. }
             | UiAction::Invoke { command: CommandId::SelectionNew | CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionIntersect
-                | CommandId::SelectionSnap | CommandId::SelectionBrushPressure }
+                | CommandId::SelectionSnap | CommandId::SelectionBrushPressure
+                | CommandId::EdgeRefine | CommandId::EdgeKeep | CommandId::EdgeRemove | CommandId::EdgeViewOriginal | CommandId::EdgeViewOverlay
+                | CommandId::EdgeViewBelow | CommandId::EdgeViewBlack | CommandId::EdgeViewWhite | CommandId::EdgeViewMask }
     )
 }
 
 fn configures_selection(action: &UiAction) -> bool {
     configures_brush(action) || held_actions::selects_tool(action)
         || matches!(mode_command(action), Some(CommandId::SelectionVisible | CommandId::SelectionEditing | CommandId::SelectionReference
-            | CommandId::SelectionAntialias | CommandId::SelectionConstrainAngles))
+            | CommandId::SelectionAntialias | CommandId::SelectionConstrainAngles | CommandId::EdgeRemoveFringe))
 }
 
 fn edits_layers(action: &UiAction) -> bool {
@@ -163,7 +170,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             || super::command_catalog::document_action(*command) && !matches!(command, SdrRendition | PreviewSdr | SoftProofSetup | SoftProof
                 | DocumentProperties | ImportReport | ImportImage | PasteImage | PasteAsNewImage | PasteInPlace | PasteAtView | PasteAtCursor | PasteInto
                 | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
-                | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline
+                | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline | RefineEdge
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
                 | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
@@ -249,7 +256,7 @@ fn picks_polygon(action: &UiAction) -> Option<bool> {
     if let UiAction::ChooseToolVariant { variant, .. } = action { return Some(variant.command() == CommandId::PolygonSelect); }
     let polygon = matches!(action, UiAction::Invoke { command: CommandId::PolygonSelect } | UiAction::Selection { action: SelectionAction::MagneticLasso }
         | UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Polygon } } });
-    (polygon || held_actions::selects_tool(action) || matches!(action, UiAction::Selection { action: SelectionAction::QuickSelection })).then_some(polygon)
+    (polygon || held_actions::selects_tool(action) || matches!(action, UiAction::Selection { action: SelectionAction::QuickSelection } | UiAction::Invoke { command: CommandId::RefineEdge })).then_some(polygon)
 }
 
 struct WaitingOutline { start: Option<usize>, live: bool, corners: usize }
@@ -333,6 +340,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>) {
         let is_action = matches!(input, EditInput::Action(_));
         let action_seq = is_action.then(|| self.active_dispatch_seq.take()).flatten();
+        if let EditInput::Action(UiAction::Control { input }) = &input { self.controls.keep_pressed(input); }
         self.deferred_edits.push_back(DeferredEdit {
             drawing: (self.engine.document().owner, self.state.document_file.epoch),
             input,
@@ -460,7 +468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if event.phase != PenPhase::Down || !real(&event) { return; }
         }
-        if starts_contact(&event) && self.state.document_file.close_ready {
+        if starts_contact(&event) && (self.state.document_file.close_ready || self.edge_apply_pending()) {
             self.discarded_contacts.push(event.device_id);
             return;
         }
@@ -519,6 +527,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))
+    }
+    pub(super) fn edge_width_waits(&self) -> bool {
+        self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(action)
+            if self.deferred_action_preview(action).is_some_and(sets_edge_width)))
     }
     pub fn held_input_waits(&self) -> bool {
         self.holding_input() && !self.deferred_edits_runnable()
@@ -671,8 +683,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(action)
                 if self.deferred_action_preview(action).and_then(mode_command) == Some(CommandId::ApplyTransform)))
     }
+    pub(super) fn queued_edge_apply(&self) -> Option<usize> {
+        let mut open = self.refining_edge();
+        self.deferred_edits.iter().position(|edit| {
+            let command = self.deferred_command(edit);
+            open |= command == Some(CommandId::RefineEdge);
+            open && command == Some(CommandId::ApplyTransform)
+        })
+    }
     pub(super) fn discard_mode_actions(&mut self) {
-        for edit in std::mem::take(&mut self.deferred_edits) { self.release_deferred(&edit); }
+        self.discard_deferred_from(0);
+    }
+    pub(super) fn discard_deferred_from(&mut self, start: usize) {
+        for edit in self.deferred_edits.split_off(start) { self.release_deferred(&edit); }
     }
     pub(super) fn has_pending_preview_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| {
@@ -690,12 +713,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn deferrable(&self, action: &UiAction) -> bool {
         if let Some(cmd @ (CommandId::Undo | CommandId::Redo)) = self.deferred_action_preview(action).and_then(mode_command)
+            && !self.edge_history_waits()
             && self.local_transform_history(cmd == CommandId::Redo).is_some()
         {
             return false;
         }
         let action = action.unscoped();
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
+        if self.refining_edge() && mode_command(action) == Some(CommandId::CancelTransform) { return false; }
+        if self.edge_apply_pending() && (sets_edge_width(action) || mode_command(action) == Some(CommandId::ApplyTransform)) { return false; }
         let configures_brush = configures_brush(action);
         let detaches_live = self.engine.live_edit_settle_pending()
             && detaches_live_edit(action, self.edit_last_stroke.enabled);
@@ -710,7 +736,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && !edits_layers(action))
             || self.state.document_file.close_ready
             || matches!(action, UiAction::Invoke { command } if Self::command_without_document(*command) || NAVIGATOR_COMMANDS.contains(command) || matches!(command, CommandId::FitCanvas | CommandId::ActualPixels | CommandId::EditLastStroke))
-            || !(configures_brush || held_actions::selects_tool(action) || detaches_live || waits_workspace || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
+            || !(configures_brush || sets_edge_width(action) || held_actions::selects_tool(action) || detaches_live || waits_workspace || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
                 | UiAction::Layer { .. } | UiAction::SelectLayer { .. }
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
@@ -1003,6 +1029,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             match edit.input {
                 EditInput::Action(action) => {
                     if let Some(cmd @ (CommandId::Undo | CommandId::Redo)) = self.deferred_action_preview(&action).and_then(mode_command)
+                        && !self.refining_edge()
                         && self.local_transform_history(cmd == CommandId::Redo).is_some()
                     {
                         if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }

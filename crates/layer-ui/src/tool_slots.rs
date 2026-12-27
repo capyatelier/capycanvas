@@ -297,7 +297,7 @@ impl ToolControlGroup {
                 || (state.layer_tools.tool == LayerCanvasTool::Move && !state.layer_tools.vector_transform_active)
                 || matches!(
                     state.layer_tools.tool,
-                    LayerCanvasTool::EditPoints | LayerCanvasTool::Crop
+                    LayerCanvasTool::EditPoints | LayerCanvasTool::Crop | LayerCanvasTool::RefineEdge
                 ),
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),

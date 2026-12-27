@@ -1643,10 +1643,10 @@ mod tests {
         let tree = host.build_accessibility_tree();
         let node = |author: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).unwrap();
         let toolbar = node("canvas-action-bar").1.bounds().unwrap();
-        assert_eq!(toolbar.x1 - toolbar.x0, 398.0);
+        assert_eq!(toolbar.x1 - toolbar.x0, 537.0);
         let (id, adjust) = node("canvas-bar-menu-adjust");
         let r = adjust.bounds().unwrap();
-        assert_eq!([r.x0 - toolbar.x0, r.x1 - r.x0, r.y1 - r.y0], [152.0, 36.0, 36.0]);
+        assert_eq!([r.x0 - toolbar.x0, r.x1 - r.x0, r.y1 - r.y0], [291.0, 36.0, 36.0]);
         let pt = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 2_000));
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 3_000));
@@ -1663,6 +1663,57 @@ mod tests {
         assert!(out.popup_changed);
         assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu {menu: AppPopupKey::CanvasBarMenu { id, .. }, ..}) if *id == CanvasBarMenuId::More));
         assert_ne!(id, more);
+    }
+
+    #[test]
+    fn refine_edge_is_on_the_bar_by_name_and_its_outcome_always_fits() {
+        use layer_ui::{CanvasBarMenu, ToolOption, UiLanguage};
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        let mut crowded = Vec::new();
+        for language in UiLanguage::ALL {
+            for width in [2000_u32, 500, 360] {
+                let mut session = make_session();
+                let localizer = layer_ui::Localizer::shared(language);
+                session.set_localization(localizer.clone());
+                session.set_viewport([width as f32, 800.0], [width, 800]).unwrap();
+                let fit = |session: &mut UiSession<DummyRenderer>| {
+                    for _ in 0..3 {
+                        let shown = *session.canvas_bar_presentation().unwrap();
+                        session.dispatch(UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold }).unwrap();
+                        let measure = layer_ui_kit::components::header::canvas_bar_measure(session.state().canvas_bar.as_ref().unwrap(), &theme, &localizer);
+                        session.dispatch(UiAction::MeasureCanvasBar { measure }).unwrap();
+                    }
+                    let layout = session.canvas_bar_presentation().unwrap().layout.expect("a fitted bar");
+                    assert!(layout.bounds.x >= 0.0 && layout.bounds.x + layout.bounds.width <= width as f32, "{language:?} {width} {layout:?}");
+                    layout.items
+                };
+                for command in [CommandId::QuickMask, CommandId::SaveSelectionLayer] {
+                    session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+                    session.dispatch(UiAction::Invoke { command }).unwrap();
+                    let shown = fit(&mut session);
+                    let bar = session.state().canvas_bar.as_ref().unwrap();
+                    assert!(matches!(&bar.items[0].option, ToolOption::Action { state, .. } if state.id == CommandId::RefineEdge) && !bar.items[0].icon_only);
+                    if shown == 0 { crowded.push(format!("{language:?} {width} {command:?}")); }
+                    session.dispatch(UiAction::Invoke { command: CommandId::ReturnToArtwork }).unwrap();
+                }
+                session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+                session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+                let shown = fit(&mut session);
+                let bar = session.state().canvas_bar.as_ref().unwrap();
+                let at = bar.items.iter().position(|item| matches!(&item.option, ToolOption::Action { state, .. } if state.id == CommandId::RefineEdge)).unwrap();
+                assert!(at == 2 && !bar.items[at].icon_only);
+                if shown <= at { crowded.push(format!("{language:?} {width} selection shows {shown}")); }
+                session.dispatch(UiAction::Invoke { command: CommandId::RefineEdge }).unwrap();
+                for fringe in [false, true] {
+                    if fringe { session.dispatch(UiAction::Invoke { command: CommandId::EdgeRemoveFringe }).unwrap(); }
+                    let shown = fit(&mut session);
+                    let bar = session.state().canvas_bar.as_ref().unwrap();
+                    assert!(bar.items[0].icon_only == (width < 600) && bar.items[1].menu == Some(CanvasBarMenu::EdgeView));
+                    if shown < if width < 600 { 2 } else { bar.items.len() } { crowded.push(format!("{language:?} {width} fringe {fringe} shows {shown}")); }
+                }
+            }
+        }
+        assert!(crowded.is_empty(), "{crowded:#?}");
     }
 
     #[test]

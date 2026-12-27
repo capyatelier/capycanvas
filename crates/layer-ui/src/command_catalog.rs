@@ -17,7 +17,7 @@ pub(super) fn document_action(command: CommandId) -> bool {
         | CommandId::InvertSelectionLayer | CommandId::InvertLayerMask | CommandId::LayerMaskEnabled | CommandId::ApplyLayerMask
         | CommandId::CanvasSize | CommandId::CropCanvasToSelection | CommandId::GrowSelection | CommandId::ShrinkSelection
         | CommandId::FeatherSelection | CommandId::BorderSelection | CommandId::SmoothSelection | CommandId::TransformSelectionOutline
-        | CommandId::ImageSize | CommandId::RotateImageLeft | CommandId::RotateImageRight | CommandId::RotateImage180
+        | CommandId::RefineEdge | CommandId::ImageSize | CommandId::RotateImageLeft | CommandId::RotateImageRight | CommandId::RotateImage180
         | CommandId::FlipImageHorizontal | CommandId::FlipImageVertical | CommandId::Trim | CommandId::RevealAll)
 }
 
@@ -309,6 +309,9 @@ fn entry(
             command: CommandId::GrowSelection,
         } => Some(MessageId::COMMANDS_ALIAS_GROW_SELECTION),
         UiAction::Invoke {
+            command: CommandId::RefineEdge,
+        } => Some(MessageId::COMMANDS_ALIAS_REFINE_EDGE),
+        UiAction::Invoke {
             command: CommandId::ShrinkSelection,
         } => Some(MessageId::COMMANDS_ALIAS_SHRINK_SELECTION),
         UiAction::Invoke {
@@ -494,6 +497,11 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             PaintUnfilled => l.text(MessageId::COMMANDS_HELP_PAINT_UNFILLED).to_string(),
             CanvasSize => l.text(MessageId::COMMANDS_HELP_CANVAS_SIZE).to_string(),
             CropCanvasToSelection => l.text(MessageId::COMMANDS_HELP_CROP_CANVAS_TO_SELECTION).to_string(),
+            RefineEdge => l.text(MessageId::COMMANDS_HELP_REFINE_EDGE).to_string(),
+            EdgeRefine => l.text(MessageId::COMMANDS_HELP_EDGE_REFINE).to_string(),
+            EdgeKeep => l.text(MessageId::COMMANDS_HELP_EDGE_KEEP).to_string(),
+            EdgeRemove => l.text(MessageId::COMMANDS_HELP_EDGE_REMOVE).to_string(),
+            EdgeRemoveFringe => l.text(MessageId::COMMANDS_HELP_EDGE_REMOVE_FRINGE).to_string(),
             GrowSelection => l.text(MessageId::COMMANDS_HELP_GROW_SELECTION).to_string(),
             ShrinkSelection => l.text(MessageId::COMMANDS_HELP_SHRINK_SELECTION).to_string(),
             FeatherSelection => l.text(MessageId::COMMANDS_HELP_FEATHER_SELECTION).to_string(),
@@ -1264,6 +1272,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 target.and_then(|t| self.source_lock_refusal(t)).unwrap_or_else(|| l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_PHOTO_OR_IMAGE))
             }
             C::RasterizeLayer | C::ConvertToObject => self.conversion_refusal(command).unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
+            C::ApplyTransform | C::ResetTransform | C::EdgeRefine | C::EdgeKeep | C::EdgeRemove | C::EdgeRemoveFringe | C::EdgeViewOriginal
+            | C::EdgeViewOverlay | C::EdgeViewBelow | C::EdgeViewBlack | C::EdgeViewWhite | C::EdgeViewMask if self.edge_apply_pending() => l.text(MessageId::REFINE_EDGE_APPLYING),
             C::ApplyTransform if self.region_tools.applying_transform() || self.content_bounds.baking() => l.text(MessageId::COMMANDS_APPLYING_THE_TRANSFORM),
             C::TransformPerspective if self.operation.transforming() => l.text(MessageId::COMMANDS_CHOOSE_DISTORT_FIRST),
             C::TransformUniform if self.operation.transforming() => l.text(MessageId::COMMANDS_CHOOSE_SCALE_FIRST),
@@ -1344,7 +1354,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             | C::CropFitContent => l.text(MessageId::COMMANDS_CHOOSE_THE_CROP_TOOL_FIRST),
             C::StraightenToGuide => self.straighten_to_guide_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
             C::CropCanvasToSelection => self.crop_to_selection_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
-            C::GrowSelection | C::ShrinkSelection | C::FeatherSelection | C::BorderSelection | C::SmoothSelection => {
+            C::EdgeRemoveFringe => self.edge_fringe_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
+            C::EdgeRefine | C::EdgeKeep | C::EdgeRemove | C::EdgeViewOriginal | C::EdgeViewOverlay | C::EdgeViewBelow | C::EdgeViewBlack
+            | C::EdgeViewWhite | C::EdgeViewMask => l.text(MessageId::COMMANDS_REFINE_EDGE_FIRST),
+            C::GrowSelection | C::ShrinkSelection | C::FeatherSelection | C::BorderSelection | C::SmoothSelection | C::RefineEdge => {
                 self.refine_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET))
             }
             C::TransformSelectionOutline => self.outline_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),

@@ -362,7 +362,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn withdraw_snapped_line(&mut self) -> bool {
         if !self.layer_interaction.path.is_empty() { return false; }
         let Some(line) = self.region_tools.lines.lines.pop_back_if(|line| line.ended.is_some()) else { return false; };
-        if line.landing.is_some() { self.abandon_region(); }
+        if line.landing.is_some() || self.region_tools.reading_edges() { self.abandon_region(); }
         self.layer_interaction.changed = true;
         true
     }

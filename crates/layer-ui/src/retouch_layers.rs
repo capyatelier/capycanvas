@@ -106,9 +106,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let stack = artwork.stacks.get_mut(containing).ok_or("The preview group was removed")?;
             let index = stack.entries.iter().position(|h| *h == draft.target).ok_or("The preview layer was removed")?;
             stack.entries.insert(index, handle);
-            let mut preview = Document::from_artwork(artwork).map_err(error)?.with_memory(doc.memory().clone());
-            preview.owner = doc.owner;
-            preview.revision = doc.revision;
+            let preview = super::selection_pixels::derived_document(doc, artwork)?;
             #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
             let scene = std::sync::Arc::new(preview.scene().snapshot());
             self.claim_scene_preview(

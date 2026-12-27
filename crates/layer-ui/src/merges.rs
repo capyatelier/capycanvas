@@ -87,7 +87,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         refused(self.merge_refusal(kind))?;
         let doc = self.engine.document();
         let plan = doc.merge_plan(kind).map_err(|refusal| refusal_text(doc, refusal, self.localization()).to_string())?;
-        self.insert_bake(plan, None, None)
+        self.insert_bake(plan, None, None, Vec::new())
     }
 
     /// Merge commands for a layer's menu: Merge Down, or Merge Group for a

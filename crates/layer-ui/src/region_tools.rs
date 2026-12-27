@@ -21,6 +21,7 @@ pub(super) struct RegionTools {
     pub scope: FillScope,
     pub fill_areas: layer_core::FillAreas,
     pub unfilled_size:f32,
+    pub edge_size:f32,
     pub stop_at_colors: bool,
     pub tolerance: f32,
     pub texture_strength: f32,
@@ -101,13 +102,14 @@ enum Purpose {
     Refine,
     Snap { marks: painted_selections::SnapMarks },
     EdgeStrip(snapped_lines::EdgeAsk),
+    RefineEdge,
 }
 impl Default for RegionTools {
     fn default() -> Self {
         Self {
             saved_values: Default::default(),
             scope: FillScope::Connected,
-            fill_areas:Default::default(),unfilled_size:32.,
+            fill_areas:Default::default(),unfilled_size:32.,edge_size:32.,
             stop_at_colors: true,
             tolerance: 0.1,
             texture_strength: 0.,
@@ -136,10 +138,11 @@ impl Default for RegionTools {
     }
 }
 impl RegionTools {
-    pub(super) fn fields(&self) -> [(&'static str, MessageId, Option<MessageId>, NumericControl, f32); 4] {
+    pub(super) fn fields(&self) -> [(&'static str, MessageId, Option<MessageId>, NumericControl, f32); 5] {
         let distance = layer_render::RegionRefinement::MAX_EDGE_OFFSET as f64;
         [
             ("unfilled_size",MessageId::TOOL_CONTROL_SELECTION_BRUSH_SIZE,None,NumericControl::brush_size(),self.unfilled_size),
+            (super::refine_edge::EDGE_SIZE,MessageId::TOOL_CONTROL_SELECTION_BRUSH_SIZE,None,NumericControl::brush_size(),self.edge_size),
             ("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, None, tool_settings::texture_strength_control(), self.texture_strength),
             (
                 "tolerance",
@@ -211,6 +214,7 @@ impl RegionTools {
         }
         match id {
             "unfilled_size" => self.unfilled_size=value,
+            super::refine_edge::EDGE_SIZE => self.edge_size=value,
             "tolerance" => self.tolerance = value,
             "grain_depth" => self.texture_strength = value,
             "edge_offset" => self.refinement.edges = layer_render::RegionEdges::GrowShrink(value as i32),
@@ -219,7 +223,7 @@ impl RegionTools {
         Ok(())
     }
     pub(super) fn should_reconfigure(&self) -> bool {
-        self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..}) && !matches!(target.purpose, Purpose::Snap { .. }))
+        self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..}) && !matches!(target.purpose, Purpose::Snap { .. } | Purpose::RefineEdge))
     }
     fn cancel(&mut self) {
         if let Some(gesture)=self.gesture.take() {
@@ -258,6 +262,9 @@ impl RegionTools {
     }
     pub fn snapping(&self) -> bool {
         self.target.as_ref().is_some_and(Target::snaps)
+    }
+    pub fn reading_edges(&self) -> bool {
+        self.target.as_ref().is_some_and(Target::reads_edges)
     }
     pub fn applying_transform(&self) -> bool {
         self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform))
@@ -964,6 +971,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         self.region_tools.queued = Some(task);
     }
+    pub(super) fn queue_edge_task(&mut self, task: RegionTask) {
+        self.queue_region_task(task, Purpose::RefineEdge);
+    }
     pub(super) fn queue_selection(&mut self, selection: Selection, options: layer_render::SelectionRefinement) {
         let request = RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, request_id: 0, contiguous: false, selection: Some(options),
@@ -1009,6 +1019,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(result) => result,
                 Err(cause) => {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform)) { self.discard_mode_actions(); }
+                    if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::RefineEdge)) { self.edge_job_failed(); }
                     let dropped = self.region_tools.lines.refused(target.as_ref().is_some_and(Target::reads_edges));
                     if target.is_some() {self.abandon_region();}
                     if dropped || target.is_some_and(|t| t.snaps()) { self.selection_stroke_left_nothing(); }
@@ -1029,7 +1040,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.answer_edge_ask(ask, &colors);
                         return self.poll_region_tool();
                     }
-                    RegionOutput::RefineEdge(_)=>return Err("Unexpected region result".into()),
+                    RegionOutput::RefineEdge(result)=> {
+                        if !result.finished {self.region_tools.pending=true;self.region_tools.target=Some(target);}
+                        self.edge_solved(result);return Ok(0);
+                    }
                     RegionOutput::Mask(result)=>result,
                 };
                 if self.region_tools.gesture.is_none() && let Some(next)=result.next && let Some(mut request)=target.repeats {
@@ -1048,6 +1062,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     Purpose::Refine => {
                         self.refine_result(result)?;
+                        return Ok(0);
+                    }
+                    Purpose::RefineEdge => {
+                        self.edge_area_found(result.pixels);
                         return Ok(0);
                     }
                     Purpose::Snap { marks } => {
@@ -1099,9 +1117,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(false) => {}
                 Err(cause) => {
                     if self.region_tools.applying_transform() { self.discard_mode_actions(); }
-                    let dropped = self.region_tools.lines.refused(self.region_tools.target.as_ref().is_some_and(Target::reads_edges));
+                    let dropped = self.region_tools.lines.refused(self.region_tools.reading_edges());
                     self.abandon_region();
                     if dropped { self.selection_stroke_left_nothing(); }
+                    self.edge_job_failed();
                     if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
                     self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
                     return Ok(changed | regions::COMMANDS);

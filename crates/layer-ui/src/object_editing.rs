@@ -93,7 +93,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(doc.working.target, Some(SourceTarget::Coverage(_)))
             && !self.objects.layer_move
             && tool.selection_tool().is_none()
-            && !matches!(tool, LayerCanvasTool::Crop | LayerCanvasTool::Ruler { .. })
+            && !matches!(tool, LayerCanvasTool::Crop | LayerCanvasTool::RefineEdge | LayerCanvasTool::Ruler { .. })
     }
     pub(super) fn object_picking_enabled(&self) -> bool {
         let tool = self.layer_interaction.tool;

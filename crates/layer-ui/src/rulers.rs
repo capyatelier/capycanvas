@@ -779,7 +779,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         use LayerCanvasTool as Tool;
         match self.layer_interaction.tool {
             Tool::Paint => self.engine.configured_brush().execution.mirrors(),
-            Tool::LassoFill | Tool::Figure { .. } | Tool::Region { .. } | Tool::EncloseFill { .. } | Tool::PaintUnfilled { .. } | Tool::Select => true,
+            Tool::LassoFill | Tool::Figure { .. } | Tool::Region { .. } | Tool::EncloseFill { .. } | Tool::PaintUnfilled { .. } | Tool::Select | Tool::RefineEdge => true,
             Tool::Selection { kind } => kind != SelectionTool::Tonal,
             _ => false,
         }

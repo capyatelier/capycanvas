@@ -210,6 +210,7 @@ pub(super) struct Operation {
     current: Option<Transaction>,
     /// An open crop is a canvas operation too, so idle checks wait on it.
     pub crop: Option<super::crop::CropSession>,
+    pub edge: Option<super::refine_edge::EdgeSession>,
     pub crop_options: super::crop::CropOptions,
     pub(super) serial: u64,
     pub aspect: bool,
@@ -230,7 +231,7 @@ impl Operation {
     /// A transform or crop session is open. A Move drag of selected pixels
     /// is part of its contact instead.
     pub fn active(&self) -> bool {
-        self.transforming() || self.crop.is_some()
+        self.transforming() || self.crop.is_some() || self.edge.is_some()
     }
     pub fn transforming(&self) -> bool {
         self.current.as_ref().is_some_and(|t| !t.pixel_move && !t.layer_move)
@@ -363,14 +364,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.operation.transforming() || self.objects.placing() => false,
             UiAction::Invoke { command: CommandId::Crop } | UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Crop } }
                 if self.cropping() => false,
+            UiAction::Invoke { command: CommandId::RefineEdge } if self.refining_edge() => false,
             UiAction::Layer { action: LayerAction::Tool { tool } } if *tool == self.layer_interaction.tool => false,
             action if super::held_actions::selects_tool(action) => true,
             UiAction::Invoke { command } => self.command_flags(*command).0 && (super::command_catalog::document_action(*command)
                 || matches!(command, CommandId::SaveDocument | CommandId::SaveDocumentAs | CommandId::CloseDocument | CommandId::QuickMask | CommandId::NewSelectionLayer | CommandId::MaskSelection)),
             UiAction::Selection { action } => !matches!(action, SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. }),
             UiAction::FileDrop { .. } | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. } => true,
-            UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } => self.operation.transforming() || self.objects.placing() || self.vector_paths.drafting(),
-            UiAction::Layer { action } => (self.operation.transforming() || self.objects.placing() || self.vector_paths.drafting()) && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
+            UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } => self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting(),
+            UiAction::Layer { action } => (self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting()) && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::SelectAllLayers { .. }
                 | LayerAction::GroupSelected | LayerAction::Ungroup { .. } | LayerAction::Flatten | LayerAction::DeleteSelected | LayerAction::DuplicateSelected
                 | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::Solo { .. } | LayerAction::Clear { .. } | LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. }
@@ -380,7 +382,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::ApplyMask { .. }
                 | LayerAction::FillSelection | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. } | LayerAction::MoveLayer { .. }
                 | LayerAction::Deselect | LayerAction::InvertSelection | LayerAction::Reparent { .. } | LayerAction::Drop { .. }),
-            UiAction::Effect { action } => self.operation.placing() || self.objects.placing() || (self.operation.transforming()
+            UiAction::Effect { action } => self.operation.placing() || self.objects.placing() || ((self.operation.transforming() || self.refining_edge())
                 && matches!(action, EffectAction::Insert { .. } | EffectAction::InsertAttached { .. } | EffectAction::Set { .. }
                     | EffectAction::LayerOpacity { .. } | EffectAction::Reset { .. } | EffectAction::Number { .. } | EffectAction::UseCurrentColor { .. }
                     | EffectAction::CurvePoint { .. } | EffectAction::CurveNumber { .. } | EffectAction::CurveRemoveAt { .. } | EffectAction::Gesture { .. })),
@@ -388,7 +390,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn applying_mode(&self) -> bool {
-        self.content_bounds.baking() || self.region_tools.applying_transform()
+        self.content_bounds.baking() || self.region_tools.applying_transform() || self.applying_edge()
     }
     pub(super) fn mode_open(&self) -> bool {
         self.operation.active() || self.objects.placing() || self.vector_paths.drafting()
@@ -671,6 +673,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cropping() {
             return self.finish_crop(apply);
         }
+        if self.refining_edge() {
+            return self.finish_refine_edge(apply);
+        }
         if self.operation.placing() {
             return self.finish_layer_placement(apply);
         }
@@ -767,6 +772,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.finish_crop(false)?;
             return Ok(true);
         }
+        if self.refining_edge() {
+            self.finish_refine_edge(false)?;
+            return Ok(true);
+        }
         if self.operation.placing() {
             self.finish_layer_placement(false)?;
             return Ok(true);
@@ -796,6 +805,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn reconcile_transform(&mut self) {
         self.reconcile_crop();
+        self.reconcile_refine_edge();
         if self
             .operation
             .current
@@ -1091,7 +1101,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.operation.nudging = None;
             return Ok(false);
         }
-        if !allowed || modifiers.command || modifiers.alt || self.operation.dragging() || self.cropping() { return Ok(false); }
+        if !allowed || modifiers.command || modifiers.alt || self.operation.dragging() || self.cropping() || self.refining_edge() { return Ok(false); }
         let step = if modifiers.shift { 10. } else { 1. };
         let delta = match key {
             "arrowleft" => Point { x: -step, y: 0. }, "arrowright" => Point { x: step, y: 0. },
@@ -1262,6 +1272,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn reorient_transform(&mut self, command: CommandId) -> Result<(), String> {
         self.require_idle()?;
         self.retire_held_step_slider();
+        if command == CommandId::ResetTransform && self.refining_edge() {
+            self.reset_refine_edge();
+            return Ok(());
+        }
         if command == CommandId::ResetTransform && self.cropping() {
             return self.reset_crop();
         }

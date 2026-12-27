@@ -1876,7 +1876,7 @@ mod tests {
 
         for opener in [PhoneOpener::MenuTile, PhoneOpener::OneFingerDragTile, PhoneOpener::CanvasBarMenu, PhoneOpener::SettingsBarMenu] {
             let vp = if matches!(opener, PhoneOpener::CanvasBarMenu | PhoneOpener::SettingsBarMenu) {
-                [1200.0_f32, 390.0_f32]
+                [1400.0_f32, 390.0_f32]
             } else {
                 [844.0_f32, 390.0_f32]
             };

@@ -191,6 +191,7 @@ pub(super) fn snap_keep_points(
 }
 struct Gesture {
     unfilled:Option<region_tools::EnclosurePaint>,
+    edge:Option<refine_edge::EdgeStroke>,
     snap: Option<SnapCapture>,
     id: u64,
     owner: u64,
@@ -246,7 +247,11 @@ impl PaintedSelections {
 impl<R: CanvasRenderer> UiSession<R> {
     fn selection_paint_brush(&self) -> BrushSnapshot {
         if let Some(distance) = self.lasso_snap_distance() { return SelectionBrushOptions { size: 2. * distance, ..Default::default() }.brush(); }
-        if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) {return SelectionBrushOptions {size:self.region_tools.unfilled_size,..Default::default()}.brush();}
+        match self.layer_interaction.tool {
+            LayerCanvasTool::PaintUnfilled {..}=>return SelectionBrushOptions {size:self.region_tools.unfilled_size,..Default::default()}.brush(),
+            LayerCanvasTool::RefineEdge=>return SelectionBrushOptions {size:self.region_tools.edge_size,..Default::default()}.brush(),
+            _=>{}
+        }
         if self.selection_masks.target().is_some() {
             let mut brush = self.engine.configured_brush().clone();
             brush.color_rgba_linear = [1.; 4];
@@ -272,6 +277,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let id = self.painted_selections.next_id;
         self.painted_selections.gestures.push_back(Gesture {
             unfilled:None,
+            edge:None,
             snap: None,
             id,
             owner:self.engine.document().owner,
@@ -347,7 +353,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn draws_with_brush(tool: LayerCanvasTool) -> bool { tool == LayerCanvasTool::Paint || Self::strokes_selection(tool) }
     fn strokes_selection(tool: LayerCanvasTool) -> bool {
-        tool.selection_tool() == Some(SelectionTool::Brush) || matches!(tool, LayerCanvasTool::PaintUnfilled {..})
+        tool.selection_tool() == Some(SelectionTool::Brush) || matches!(tool, LayerCanvasTool::PaintUnfilled {..} | LayerCanvasTool::RefineEdge)
     }
     pub(super) fn selection_stroke_active(&self) -> bool { Self::strokes_selection(self.layer_interaction.tool) }
     pub(super) fn selection_brush_active(&self) -> bool {
@@ -367,8 +373,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => true,
         };
         let unfilled=matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..});
-        let footprint=unfilled && !self.painted_selections.gestures.is_empty();
-        let active = visible && (target.is_some() || self.selection_brush_active() || footprint);
+        let edge=self.refining_edge();
+        let footprint=(unfilled || edge) && !self.painted_selections.gestures.is_empty();
+        let active = if edge {footprint} else {visible && (target.is_some() || self.selection_brush_active() || footprint)};
         let overlay = (display.overlay || footprint).then_some(SelectionOverlay {
             active,
             editing: match target {
@@ -379,11 +386,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut color = properties.color.encoded_in(layer_core::color::RgbSpace::Srgb).unwrap_or(properties.color.rgba);
                 color[3] *= properties.opacity; color
             } else { display.color },
-            protected: target.is_some() && self.grayscale_masks(),
+            protected: target.is_some() && !edge && self.grayscale_masks(),
             saved_protected: self.grayscale_masks(),
         });
         let refined = self.selection_masks.refine.as_ref().and_then(|d| d.preview(target)).cloned();
-        let selection = if let Some(target) = target {
+        let selection = if edge {
+            Some(None)
+        } else if let Some(target) = target {
             Some(if display.overlay && active {
                 refined.or_else(|| self.mask_coverage(target).ok())
             } else {
@@ -414,8 +423,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn withdraw_selection_stroke(&mut self) -> bool {
+        if self.stop_edge_apply() { return true; }
         let lassos = self.region_tools.lines.waiting();
-        if !lassos && !self.region_tools.snapping() && self.painted_selections.gestures.iter().all(|g| g.snap.is_none()) { return false; }
+        if !lassos && !self.region_tools.snapping() && !self.refining_edge() && self.painted_selections.gestures.iter().all(|g| g.snap.is_none()) { return false; }
         if !self.withdraw_waiting_contact() {
             match self.painted_selections.gestures.back() {
                 Some(g) if g.ended => {
@@ -427,14 +437,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if !self.withdraw_snapped_line() { return false; }
                     self.spend_stroke_undo(0);
                 }
+                None if self.edge_strokes_waiting() > 0 => {
+                    self.withdraw_edge_stroke();
+                    self.spend_stroke_undo(0);
+                }
+                None if self.refining_edge() => return false,
                 None => self.abandon_region(),
             }
         }
         true
     }
     pub(super) fn selection_stroke_left_nothing(&mut self) {
-        let pending = self.painted_selections.gestures.len() + usize::from(self.region_tools.snapping()) + self.region_tools.lines.closed();
-        self.spend_stroke_undo(pending);
+        self.spend_stroke_undo(self.painted_selections.gestures.len() + self.region_tools.lines.closed());
     }
     fn drop_last_selection_stroke(&mut self) {
         self.painted_selections.gestures.pop_back();
@@ -443,7 +457,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn painting_selection(&self) -> bool {
-        self.painted_selections.busy() || self.region_tools.snapping() || self.region_tools.lines.waiting()
+        self.painted_selections.busy() || self.region_tools.snapping() || self.region_tools.lines.waiting() || self.edge_strokes_waiting() > 0
     }
     pub(super) fn selection_brush_pen(&mut self, event: PenEvent) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED)
@@ -463,17 +477,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if unfilled {
                 if self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() {self.notify_drawing_refusal();return Ok(());}
-            }else{refused(self.mask_brush_reason())?;}
+            }else if !self.refining_edge() {refused(self.mask_brush_reason())?;}
             let physical_eraser =
                 event.tool == ToolKind::Eraser || event.flags.contains(SampleFlags::INVERTED);
-            let mut subtract = !unfilled && (physical_eraser
+            let edge = self.edge_stroke_for(physical_eraser);
+            let footprint = unfilled || edge.is_some();
+            let mut subtract = !footprint && (physical_eraser
                 || (self.effective_selection_mode() == SelectionMode::Subtract));
             let target = self
                 .selection_masks
                 .target()
                 .unwrap_or(SelectionTarget::Current);
-            let mask = self.selection_masks.target().is_some();
-            let snap = !unfilled && !mask && self.snap_selection_active();
+            let mask = edge.is_none() && self.selection_masks.target().is_some();
+            let snap = !footprint && !mask && self.snap_selection_active();
             if !mask
                 && subtract
                 && self.engine.document().working.selection.is_none()
@@ -496,7 +512,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 brush,
                 self.state.camera.input_transform(),
                 self.engine.configured_pressure_curve().clone(),
-                (!mask && !unfilled && !snap).then_some(
+                (!mask && !footprint && !snap).then_some(
                     6. * self
                         .logical_viewport
                         .map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]),
@@ -515,6 +531,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
             self.painted_selections.gestures.push_back(Gesture {
                 unfilled:paint,
+                edge,
                 snap: snap_capture,
                 id,
                 owner:self.engine.document().owner,
@@ -528,7 +545,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     SelectionPaintMode::Add
                 },
-                opacity: if mask || unfilled || snap {
+                opacity: if mask || footprint || snap {
                     1.
                 } else {
                     self.selection_tools.options.brush.opacity
@@ -666,7 +683,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             if result.request_id != gesture.id {
                 return Err("Unexpected selection capture".into());
             }
-            if let Some(paint)=gesture.unfilled {
+            if let Some(stroke) = gesture.edge {
+                self.engine.backend_mut().cancel_selection_paint();
+                if result.changed { self.push_edge_stroke(stroke, Selection::pixels(result.pixels)); } else { self.selection_stroke_left_nothing(); }
+            } else if let Some(paint)=gesture.unfilled {
                 self.engine.backend_mut().cancel_selection_paint();
                 if result.changed {self.enclose_painted_footprint(Selection::pixels(result.pixels),paint);}
             } else if result.changed && gesture.snap.is_none() {
@@ -692,7 +712,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|g| g.target)
         {
             let front = self.painted_selections.gestures.front().unwrap();
-            let before = Arc::new(if front.unfilled.is_some() || front.snap.is_some() {Selection::empty()}else{self.mask_coverage(target)?});
+            let before = Arc::new(if front.unfilled.is_some() || front.snap.is_some() || front.edge.is_some() {Selection::empty()}else{self.mask_coverage(target)?});
             self.painted_selections.gestures.front_mut().unwrap().before = Some(before);
         }
         if let Some(gesture) = self
