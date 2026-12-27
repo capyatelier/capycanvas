@@ -54,6 +54,18 @@ mod tests {
     }
 
     #[test]
+    fn shown_frames_never_push_a_live_clock_ahead_of_the_wall_clock() {
+        let clock = SyntheticClock::new(1_000_000_000, 60.0).live();
+        let started = std::time::Instant::now();
+        for _ in 0..600 {
+            clock.advance_frame();
+        }
+        clock.advance_to(9_000_000_000);
+        let now = clock.now_ns();
+        assert!(now <= 1_000_000_000 + started.elapsed().as_nanos() as u64 + 1_000_000, "{now}");
+    }
+
+    #[test]
     fn presentation_driver_handles_auto_and_manual_modes() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

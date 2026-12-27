@@ -32,7 +32,7 @@ impl SyntheticClock {
 
     pub fn now_ns(&self) -> u64 {
         match self.live {
-            Some((started, initial_ns)) => self.advance_to(initial_ns + started.elapsed().as_nanos() as u64),
+            Some((started, initial_ns)) => initial_ns + started.elapsed().as_nanos() as u64,
             None => self.now_ns.load(Ordering::Acquire),
         }
     }
@@ -53,12 +53,14 @@ impl SyntheticClock {
     }
 
     pub fn advance_ns(&self, delta_ns: u64) -> u64 {
+        if self.live.is_some() { return self.now_ns(); }
         self.now_ns
             .fetch_add(delta_ns, Ordering::AcqRel)
             .saturating_add(delta_ns)
     }
 
     pub(crate) fn advance_to(&self, target_ns: u64) -> u64 {
+        if self.live.is_some() { return self.now_ns(); }
         let clamped = target_ns.max(1);
         self.now_ns
             .fetch_max(clamped, Ordering::AcqRel)
