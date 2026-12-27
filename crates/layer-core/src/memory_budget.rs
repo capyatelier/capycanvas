@@ -28,7 +28,7 @@ pub struct DeviceMemoryFacts {
     pub heap_bytes: Option<u64>,
     pub usage_bytes: Option<u64>,
     pub fixed_bytes: u64,
-    pub slack_bytes: u64,
+    pub allocated_bytes: u64,
     pub unified: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -140,7 +140,7 @@ struct State {
     sample_count: usize,
     pressure_trip: bool,
     next: u64,
-    devices: BTreeMap<MemoryDevice, DeviceMemoryFacts>,
+    devices: BTreeMap<MemoryDevice, SampledDevice>,
     retired_devices: BTreeSet<MemoryDevice>,
     owners: BTreeMap<u64, OwnerRecord>,
     reservations: BTreeMap<u64, Reserved>,
@@ -481,13 +481,16 @@ impl MemoryBudget {
         let mut state = self.0.state.lock().unwrap();
         state.next = state.next.checked_add(1).expect("Memory owner identity exhausted");
         let id = MemoryDevice(state.next);
-        state.devices.insert(id, facts);
+        let sampled = state.sampled(id, facts);
+        state.devices.insert(id, sampled);
         self.rebalance(state);
         id
     }
     pub fn update_device(&self, device: MemoryDevice, facts: DeviceMemoryFacts) {
         let mut state = self.0.state.lock().unwrap();
-        if let Some(current) = state.devices.get_mut(&device) { *current = facts; }
+        state.apply_reports();
+        let sampled = state.sampled(device, facts);
+        if let Some(current) = state.devices.get_mut(&device) { *current = sampled; }
         self.rebalance(state);
     }
     pub fn unregister_device(&self, device: MemoryDevice) {
@@ -578,15 +581,16 @@ impl MemoryBudget {
         snapshot.ram_granted_bytes = snapshot.ram_granted_bytes.saturating_add(state.import_reserved);
         snapshot.pinned_debt_bytes = snapshot.ram_pinned_bytes.saturating_sub(state.ram_limit);
         let (mut unified_debt, mut discrete_debt) = (0u64, 0u64);
-        for (&device, facts) in &state.devices {
+        for (&device, sampled) in &state.devices {
+            let facts = sampled.facts;
             let physical = state.device_physical(device);
             let (pinned, granted) = state.owners.values().filter(|owner| owner.device == Some(device)).fold((0u64,0u64), |(pinned,granted),owner| (
                 pinned.saturating_add(owner.report.pinned_gpu_bytes), granted.saturating_add(owner.grants.gpu.load(Ordering::Acquire))));
-            let limit = device_limit(*facts, physical).min(if facts.unified { state.ram_limit } else { u64::MAX });
+            let limit = sampled.limit_bytes.min(if facts.unified { state.ram_limit } else { u64::MAX });
             let debt = pinned.saturating_sub(limit);
             if facts.unified { unified_debt = unified_debt.saturating_add(debt); } else { discrete_debt = discrete_debt.saturating_add(debt); }
             snapshot.devices.push(MemoryDeviceSnapshot { device, unified: facts.unified, heap_bytes: facts.heap_bytes, limit_bytes: limit,
-                physical_bytes: physical, slack_bytes: facts.slack_bytes, pinned_bytes: pinned, granted_bytes: granted, pinned_debt_bytes: debt });
+                physical_bytes: physical, slack_bytes: sampled.slack_bytes, pinned_bytes: pinned, granted_bytes: granted, pinned_debt_bytes: debt });
         }
         snapshot.pinned_debt_bytes = snapshot.pinned_debt_bytes.max(unified_debt).saturating_add(discrete_debt);
         snapshot
@@ -596,6 +600,8 @@ fn fraction(bytes: u64, numerator: u64, denominator: u64) -> u64 { (u128::from(b
 fn reserve(facts: MemoryFacts) -> u64 {
     facts.low_memory_bytes.unwrap_or_else(|| fraction(facts.total_bytes.unwrap_or(0), if facts.tablet {15} else {10},100).max(if facts.tablet {768 * MIB} else {1024 * MIB}))
 }
+#[derive(Clone, Copy)]
+struct SampledDevice { facts: DeviceMemoryFacts, limit_bytes: u64, slack_bytes: u64 }
 fn device_limit(facts: DeviceMemoryFacts, ours: u64) -> u64 {
     let ceiling = facts.budget_bytes.map_or_else(|| facts.heap_bytes.map_or(u64::MAX, |bytes| bytes / 2), |bytes| fraction(bytes,80,100));
     ceiling.saturating_sub(facts.fixed_bytes.max(facts.usage_bytes.unwrap_or(0).saturating_sub(ours)))
@@ -661,21 +667,25 @@ impl State {
         let limit=self.gpu_working_limit(waiter.owner);
         limit<waiter.limit || waiter.gpu_bytes>self.gpu_ceiling(waiter.owner) || self.fits_working(waiter.owner,waiter.gpu_bytes)
     }
+    fn sampled(&self,device:MemoryDevice,facts:DeviceMemoryFacts)->SampledDevice {
+        let owned=self.owned_gpu(device);
+        SampledDevice {facts,limit_bytes:device_limit(facts,owned.max(facts.allocated_bytes)),slack_bytes:facts.allocated_bytes.saturating_sub(owned)}
+    }
     fn gpu_ceiling(&self,id:u64)->u64 {
-        let Some((device,facts))=self.owners[&id].device.and_then(|device|self.devices.get(&device).map(|facts|(device,facts))) else {return 0;};
-        let limit=device_limit(*facts,self.device_physical(device));
-        if facts.unified {limit.min(self.ram_limit)} else {limit}
+        let Some(device)=self.owners[&id].device.and_then(|device|self.devices.get(&device)) else {return 0;};
+        if device.facts.unified {device.limit_bytes.min(self.ram_limit)} else {device.limit_bytes}
     }
-    fn device_physical(&self,device:MemoryDevice)->u64 {
-        self.owners.values().filter(|owner|owner.device==Some(device)).fold(self.devices[&device].slack_bytes,|sum,owner|sum.saturating_add(owner.report.gpu_bytes))
+    fn owned_gpu(&self,device:MemoryDevice)->u64 {
+        self.owners.values().filter(|owner|owner.device==Some(device)).fold(0,|sum,owner|sum.saturating_add(owner.report.gpu_bytes))
     }
-    fn unified_slack(&self)->u64 {self.devices.values().filter(|facts|facts.unified).fold(0u64,|sum,facts|sum.saturating_add(facts.slack_bytes))}
+    fn device_physical(&self,device:MemoryDevice)->u64 {self.owned_gpu(device).saturating_add(self.devices[&device].slack_bytes)}
+    fn unified_slack(&self)->u64 {self.devices.values().filter(|device|device.facts.unified).fold(0u64,|sum,device|sum.saturating_add(device.slack_bytes))}
     fn gpu_working_limit(&self,id:u64)->u64 {
-        let Some((device,facts))=self.owners[&id].device.and_then(|device|self.devices.get(&device).map(|facts|(device,facts))) else {return 0;};
+        let Some((device,sampled))=self.owners[&id].device.and_then(|device|self.devices.get(&device).map(|sampled|(device,sampled))) else {return 0;};
         let occupied=|owner:&OwnerRecord|owner.held_gpu().max(owner.report.gpu_bytes);
         let held=self.owners.iter().filter(|(other,owner)|owner.device==Some(device) && **other!=id).fold(0u64,|held,(_,owner)|held.saturating_add(occupied(owner)));
-        let limit=device_limit(*facts,self.device_physical(device)).saturating_sub(held);
-        let limit=if facts.unified {limit.min(self.free_ram(facts.slack_bytes).saturating_add(occupied(&self.owners[&id])))} else {limit};
+        let limit=sampled.limit_bytes.saturating_sub(held);
+        let limit=if sampled.facts.unified {limit.min(self.free_ram(sampled.slack_bytes).saturating_add(occupied(&self.owners[&id])))} else {limit};
         limit.max(self.owners[&id].held_gpu())
     }
     fn fits_working(&self,id:u64,gpu_bytes:u64)->bool {
@@ -706,7 +716,7 @@ impl State {
         self.devices.retain(|device,_| !self.retired_devices.contains(device) || self.owners.values().any(|owner|owner.device == Some(*device)));
         self.retired_devices.retain(|device| self.devices.contains_key(device));
     }
-    fn unified(&self, device: Option<MemoryDevice>) -> bool { device.and_then(|device| self.devices.get(&device)).is_some_and(|facts| facts.unified) }
+    fn unified(&self, device: Option<MemoryDevice>) -> bool { device.and_then(|device| self.devices.get(&device)).is_some_and(|device| device.facts.unified) }
     fn ram_physical(&self, pinned: bool) -> u64 {
         self.owners.values().fold(if pinned {0}else {self.unified_slack()}, |bytes,owner| bytes.saturating_add(if pinned {owner.report.pinned_ram_bytes}else {owner.report.ram_bytes})
             .saturating_add(if self.unified(owner.device) {if pinned {owner.report.pinned_gpu_bytes}else {owner.report.gpu_bytes}}else {0}))
@@ -718,9 +728,9 @@ impl State {
         let owners: Vec<_> = self.owners.values().collect();
         let held: Vec<_> = owners.iter().map(|owner|owner.held_gpu()).collect();
         let mut gpu = held.clone();let mut required = held.clone();
-        for (&device, facts) in &self.devices {
+        for (&device, sampled) in &self.devices {
             let on = |owner: &OwnerRecord| owner.device == Some(device);
-            let limit = device_limit(*facts,self.device_physical(device));
+            let limit = sampled.limit_bytes;
             let mut remaining = limit.saturating_sub(owners.iter().enumerate().filter(|(_,owner)|on(owner)).fold(0u64, |sum,(i,_)|sum.saturating_add(held[i])));
             for level in 0..=MEMORY_CLASSES {
                 if level==MEMORY_CLASSES { for (i,_) in owners.iter().enumerate().filter(|(_,owner)|on(owner)) { required[i]=gpu[i]; } }
@@ -729,7 +739,7 @@ impl State {
                 for (i,grant) in distribute(remaining,&requests) { gpu[i]=gpu[i].saturating_add(grant); remaining-=grant; }
             }
             let occupied = |i: usize| held[i].max(owners[i].report.gpu_bytes);
-            let free = limit.saturating_sub(owners.iter().enumerate().filter(|(_,owner)|on(owner)).fold(facts.slack_bytes, |sum,(i,_)|sum.saturating_add(occupied(i))));
+            let free = limit.saturating_sub(owners.iter().enumerate().filter(|(_,owner)|on(owner)).fold(sampled.slack_bytes, |sum,(i,_)|sum.saturating_add(occupied(i))));
             for (i,cap) in resident_caps(free, owners.iter().enumerate().filter(|(_,owner)|on(owner)).map(|(i,owner)|(i,owner.class as usize,occupied(i),[required[i],gpu[i]]))) {
                 gpu[i]=gpu[i].min(cap);required[i]=required[i].min(gpu[i]);
             }
@@ -863,7 +873,7 @@ mod tests {
             let display=owner(&budget,MemoryClass::Visible,Some(device),0,4*GIB);
             let held=|resident:u64,slack:u64| {
                 display.report(MemoryReport {gpu_bytes:resident,pinned_gpu_bytes:256*MIB,demand_gpu_bytes:4*GIB,..Default::default()});
-                budget.update_device(device,DeviceMemoryFacts {slack_bytes:slack,..facts});
+                budget.update_device(device,DeviceMemoryFacts {allocated_bytes:resident+slack,..facts});
                 let snapshot=budget.snapshot();
                 assert_eq!([snapshot.devices[0].physical_bytes,snapshot.ram_physical_bytes],[GIB,if unified {GIB}else {0}],"unified={unified}: slack stays counted as the app's own");
                 (display.gpu_working_limit(),display.grant().gpu_bytes,budget.admit_covered_import(512*MIB).is_some())
@@ -874,6 +884,40 @@ mod tests {
             assert_eq!(evicted.1,256*MIB,"unified={unified}: a cache does not grow into slack");
             assert_eq!((full.2,evicted.2),(!unified,!unified),"unified={unified}: slack holds no room for an import");
         }
+    }
+    #[test]
+    fn a_device_limit_holds_between_samples_whatever_the_app_releases_or_allocates() {
+        for unified in [false,true] {
+            let budget=MemoryBudget::with_facts(MemoryFacts {override_bytes:Some(16*GIB),..facts()});
+            let others=GIB/2;
+            let sampled=|ours:u64|DeviceMemoryFacts {budget_bytes:Some(10*GIB),usage_bytes:Some(ours+others),allocated_bytes:ours,unified,..Default::default()};
+            let device=budget.register_device(sampled(0));
+            let (raster,shown)=(owner(&budget,MemoryClass::Visible,Some(device),0,0),owner(&budget,MemoryClass::Visible,Some(device),0,0));
+            let hold=|owner:&MemoryOwner,bytes:u64|owner.report(MemoryReport {gpu_bytes:bytes,demand_gpu_bytes:bytes,..Default::default()});
+            hold(&raster,6*GIB);hold(&shown,GIB);
+            budget.update_device(device,sampled(7*GIB));
+            let limit=8*GIB-others;
+            assert_eq!(budget.snapshot().devices[0].limit_bytes,limit,"unified={unified}");
+            assert!(!raster.fits_working_through(limit),"unified={unified}: the other owner still holds its bytes");
+            for (held,event) in [(0,"releasing"),(2*GIB,"allocating")] {
+                hold(&shown,held);
+                assert_eq!(budget.snapshot().devices[0].limit_bytes,limit,"unified={unified}: {event} moved the limit");
+                assert_eq!(raster.gpu_working_limit(),limit-held,"unified={unified}: {event} gives and takes exactly its bytes");
+            }
+            hold(&shown,0);
+            assert!(raster.fits_working_through(limit),"unified={unified}: released bytes are room for required work");
+        }
+    }
+    #[test]
+    fn a_device_sample_counts_published_bytes_as_the_apps_own() {
+        let budget=MemoryBudget::with_facts(facts());
+        let sampled=|usage:u64|DeviceMemoryFacts {budget_bytes:Some(1000*MIB),usage_bytes:Some(usage),..Default::default()};
+        let device=budget.register_device(sampled(0));
+        let raster=owner(&budget,MemoryClass::Visible,Some(device),0,0);
+        assert!(raster.publish(MemoryReport {gpu_bytes:300*MIB,demand_gpu_bytes:300*MIB,..Default::default()}));
+        budget.update_device(device,sampled(300*MIB));
+        budget.flush_reports();
+        assert_eq!(raster.gpu_working_limit(),800*MIB);
     }
     #[test]
     fn an_exhausted_device_limit_keeps_each_owners_pinned_floor_for_required_work() {

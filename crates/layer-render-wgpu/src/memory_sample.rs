@@ -40,6 +40,7 @@ impl MemorySampler {
                 peak = peak.max(memory.bytes);
                 if matches!(memory.peak, MemoryPeak::Sampled(_)) { memory.peak = MemoryPeak::Sampled(peak); }
             }
+            let capacity = device.generate_allocator_report().map(|report| report.total_reserved_bytes);
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_vendor = "apple"))]
             let gpu = crate::display_memory::usage(&device);
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_vendor = "apple")))]
@@ -48,7 +49,6 @@ impl MemorySampler {
             let facts = crate::display_memory::facts(&device, gpu);
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_vendor = "apple")))]
             let facts = DeviceMemoryFacts::default();
-            let capacity = device.generate_allocator_report().map(|report| report.total_reserved_bytes);
             (MemorySnapshot { sampled_at: Instant::now(), process, gpu },
                 layer_core::memory_budget::system_facts(), facts, capacity)
         }, move |reading| publish(&budget, id, reading), move |sample| {
@@ -91,8 +91,7 @@ type Reading = (MemorySnapshot, MemoryFacts, DeviceMemoryFacts, Option<u64>);
 fn publish(budget: &MemoryBudget, id: MemoryDevice, (memory, ram, mut gpu, capacity): Reading) -> Sample {
     budget.flush_reports();
     budget.update_ram(ram, MemoryBudget::now_ms());
-    let owners = budget.snapshot().devices.into_iter().find(|device| device.device == id).map_or(0, |device| device.physical_bytes - device.slack_bytes);
-    gpu.slack_bytes = capacity.map_or(0, |capacity| capacity.saturating_sub(owners));
+    gpu.allocated_bytes = capacity.unwrap_or(0);
     budget.update_device(id, gpu);
     let snapshot = budget.snapshot();
     Sample { memory, budget: Arc::new(MemoryBudgetSummary::new(&snapshot, id)) }
@@ -294,6 +293,7 @@ mod tests {
             publish(&budget, id, reading(1536 * MIB));
             let (before, working) = (limit(), scene.gpu_working_limit());
             scene.report(MemoryReport { gpu_bytes: 768 * MIB, demand_gpu_bytes: 8192 * MIB, ..Default::default() });
+            assert_eq!((limit(), scene.gpu_working_limit()), (before, working), "reported usage: {reported}: before the next sample");
             publish(&budget, id, reading(1536 * MIB));
             assert_eq!((limit(), scene.gpu_working_limit()), (before, working), "reported usage: {reported}");
             assert_eq!(slack(), 768 * MIB, "reported usage: {reported}");
