@@ -2329,9 +2329,9 @@ dependencies = [
 
 [[package]]
 name = "libjpeg-turbo-rs"
-version = "0.8.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0d8a1c652b51dbb85c3c3164b1da63b88dafcc3fc12ecceb52f7577738c21f1"
+checksum = "88a85588171f164ac78f59a0c5edecdbdd7353c7ce5ddd6696d56d1fe83d905a"
 dependencies = [
  "thiserror 2.0.20",
 ]

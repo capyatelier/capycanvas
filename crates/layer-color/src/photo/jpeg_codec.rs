@@ -1,10 +1,12 @@
-//! Pure Rust JPEG codec. This backend buffers full images; enforce admission
-//! limits before allocating pixels, and account for retained compressed input.
+//! Pure Rust JPEG codec. Common baseline files decode in rows; every other
+//! layout buffers the full image, so enforce admission limits before allocating
+//! pixels, and account for retained compressed input.
 use super::*;
-use libjpeg_turbo_rs::{ColorSpace, Decoder, Encoder, PixelFormat, Subsampling};
+use libjpeg_turbo_rs::{ColorSpace, Decoder, Encoder, JpegError, PixelFormat, Subsampling};
 
 pub(super) const MEMORY_ERROR: &str = "JPEG exceeds the codec memory budget; use a smaller image";
 const SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const ROW_DECODER_BYTES_PER_COLUMN: usize = 64;
 
 pub(super) fn read_bounded(mut input: impl Read + Seek, budget: usize) -> Result<Vec<u8>, String> {
     let length = remaining(&mut input)?;
@@ -105,14 +107,35 @@ fn secondary_has_gain_map(
     Ok(found)
 }
 
+pub(super) fn decodes_in_rows(header: &[u8]) -> bool {
+    !matches!(libjpeg_turbo_rs::for_each_rgb_row(header, |_| Err(JpegError::UnexpectedEof)), Err(JpegError::Unsupported(_)))
+}
+
+pub(super) fn rgb_rows(bytes: &[u8], mut push: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    let mut refused = None;
+    let limits = libjpeg_turbo_rs::DecodeLimits { max_width: JPEG_MAX_DIMENSION as usize, max_height: JPEG_MAX_DIMENSION as usize, ..Default::default() };
+    let decoded = libjpeg_turbo_rs::for_each_rgb_row_with_limits(bytes, limits, |row| push(row).map_err(|error| {
+        refused = Some(error);
+        JpegError::UnexpectedEof
+    }));
+    refused.map_or(decoded.map_err(err), Err)
+}
+
 pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>, String> {
     let length = remaining(input)?;
-    let mut byte = [0u8; 2];
-    input.read_exact(&mut byte).map_err(err)?;
+    let mut header = vec![0u8; 2];
+    input.read_exact(&mut header).map_err(err)?;
     let mut metadata = 0u64;
-    loop {
+    let mut turned = false;
+    let mut baseline = None;
+    let ((code, width, height, components), in_rows) = loop {
         let (code, segment) = segment(input)?;
         let size = segment.len();
+        if !matches!(code, 0xe1..=0xed | 0xef | 0xfe) {
+            header.extend([0xff, code]);
+            header.extend((size as u16 + 2).to_be_bytes());
+            header.extend(&segment);
+        }
         match code {
             0xe0..=0xef if super::jpeg_markers::gain_map(code, &segment) => return Ok(None),
             0xe2 if segment.starts_with(b"MPF\0") => {
@@ -124,28 +147,38 @@ pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>
                     return Ok(None);
                 }
             }
-            0xe0..=0xef => metadata += size as u64,
+            0xe0..=0xef => {
+                metadata += size as u64;
+                turned |= segment.starts_with(b"Exif\0\0") && super::metadata::exif(&segment).is_ok_and(|exif| exif.orientation != 1);
+            }
             0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => {
                 let [_, height, height_low, width, width_low, components] =
                     segment.get(..6).ok_or("Invalid JPEG frame")?.try_into().unwrap();
                 let [width, height] = [[width, width_low], [height, height_low]].map(|v| u64::from(u16::from_be_bytes(v)));
-                let (pixels, components) = (width * height, u64::from(components));
-                let channels = match components { 1 => SourceChannels::Gray, 4 => SourceChannels::Cmyk, _ => SourceChannels::Rgb };
-                let output = channels.count() as u64;
-                let estimate = pixels * (output + components)
-                    + if matches!(code, 0xc2 | 0xca) { pixels * 2 * components + pixels * components / 64 } else { 0 };
-                let interpretation = SourceInterpretation { channels, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
-                let tile = layer_core::raster::TILE_SIZE as u64;
-                let tiles = width.div_ceil(tile) * height.div_ceil(tile)
-                    * layer_core::raster::TileBlob::max_compressed_len(interpretation.descriptor()).ok_or(MEMORY_ERROR)? as u64;
-                let decoding = estimate.max(pixels * output + tiles).max(2 * tiles);
-                let need = length + 3 * metadata + SCRATCH_BYTES as u64 + width * output * tile + decoding;
-                return usize::try_from(need).map(Some).map_err(|_| MEMORY_ERROR.into());
+                let frame = (code, width, height, u64::from(components));
+                if !matches!(code, 0xc0 | 0xc1) { break (frame, false); }
+                baseline = Some(frame);
             }
-            0xd9 | 0xda => return Err("Invalid JPEG frame".into()),
+            0xda => break (baseline.ok_or("Invalid JPEG frame")?, decodes_in_rows(&header)),
+            0xd9 => return Err("Invalid JPEG frame".into()),
             _ => {}
         }
-    }
+    };
+    let pixels = width * height;
+    let channels = match components { 1 => SourceChannels::Gray, 4 => SourceChannels::Cmyk, _ => SourceChannels::Rgb };
+    let output = channels.count() as u64;
+    let interpretation = SourceInterpretation { channels, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
+    let tile = layer_core::raster::TILE_SIZE as u64;
+    let tiles = width.div_ceil(tile) * height.div_ceil(tile)
+        * layer_core::raster::TileBlob::max_compressed_len(interpretation.descriptor()).ok_or(MEMORY_ERROR)? as u64;
+    let decoding = if in_rows {
+        width * ROW_DECODER_BYTES_PER_COLUMN as u64 + tiles * (1 + u64::from(turned))
+    } else {
+        let coefficients = if matches!(code, 0xc2 | 0xca) { pixels * 2 * components + pixels * components / 64 } else { 0 };
+        (pixels * (output + components) + coefficients).max(pixels * output + tiles).max(2 * tiles)
+    };
+    let need = length + 3 * metadata + SCRATCH_BYTES as u64 + width * output * tile + decoding;
+    usize::try_from(need).map(Some).map_err(|_| MEMORY_ERROR.into())
 }
 
 pub(super) fn decoder(

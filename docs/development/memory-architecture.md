@@ -345,8 +345,8 @@ everything else; parked tabs follow.
   decoder's transient peak; it never compares against a per-document constant.
   The 512 MiB asset limit becomes a disk check.
 - Decoders stream rows into tiles where the codec allows (JPEG, PNG, TIFF, WebP),
-  so their peak is a band, not the whole image. Today the JPEG path decodes the
-  whole image first.
+  so their peak is a band, not the whole image. Progressive JPEGs and the layouts
+  the row decoder does not read still decode the whole image first.
 
 ### Hidden windows give memory back
 

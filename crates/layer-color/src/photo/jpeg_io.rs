@@ -31,17 +31,30 @@ pub(super) fn read<S: super::sink::PhotoSink>(
     decoder.set_output_format(format);
     let reduction = sink.reduction(extent);
     if reduction > 1 {
-        decoder.set_scale(libjpeg_turbo_rs::ScalingFactor::new(1, reduction));
+        decoder.set_scale(libjpeg_turbo_rs::ScalingFactor::try_new(1, reduction).map_err(err)?);
     }
     let row_bytes = extent[0].div_ceil(reduction) as usize * channels.count();
     let budget = budget
         .checked_sub(row_bytes * layer_core::raster::TILE_SIZE as usize)
         .ok_or(jpeg_codec::MEMORY_ERROR)?;
-    decoder.set_max_memory(budget);
+    let interpretation = interpretation(channels, SampleDepth::U8, metadata.profile)?;
+    let finish = |rows| Ok((sink.finish(rows, metadata.resolution, orientation, |resident| retained(limits, bytes.capacity(), resident))?, photo));
+    if reduction == 1 && jpeg_codec::decodes_in_rows(&bytes) {
+        let budget = budget
+            .checked_sub(extent[0] as usize * jpeg_codec::ROW_DECODER_BYTES_PER_COLUMN)
+            .ok_or(jpeg_codec::MEMORY_ERROR)?;
+        let mut rows = sink.start(extent, interpretation, limits.source_bytes.min(budget))?;
+        jpeg_codec::rgb_rows(&bytes, |row| {
+            check_cancel(cancelled)?;
+            sink.push(&mut rows, row)
+        })?;
+        return finish(rows);
+    }
+    let shrink = if decoder.header().is_progressive { 1 } else { (reduction * reduction) as usize };
+    decoder.set_max_memory(budget.saturating_mul(shrink));
     let output = decoder
         .output_buffer_size()
         .map_err(|e| format!("{}: {e}", jpeg_codec::MEMORY_ERROR))?;
-    let interpretation = interpretation(channels, SampleDepth::U8, metadata.profile)?;
     let image = decoder.decode_image().map_err(err)?;
     let extent = [u32::try_from(image.width).map_err(err)?, u32::try_from(image.height).map_err(err)?];
     let mut builder = sink.start(
@@ -62,7 +75,7 @@ pub(super) fn read<S: super::sink::PhotoSink>(
         sink.push(&mut builder, &row)?;
     }
     drop(image);
-    Ok((sink.finish(builder, metadata.resolution, orientation, |resident| retained(limits, bytes.capacity(), resident))?, photo))
+    finish(builder)
 }
 
 fn retained(limits: DecodeLimits, encoded: usize, resident: usize) -> usize {

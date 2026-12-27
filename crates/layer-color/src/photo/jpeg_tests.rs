@@ -426,45 +426,75 @@ fn export_budget_rejects_before_requesting_rows_or_writing_output() {
     );
 }
 
-fn subsampled_jpeg(extent: [u32; 2]) -> Vec<u8> {
+fn encoded_jpeg(extent: [u32; 2], settings: impl FnOnce(libjpeg_turbo_rs::Encoder<'_>) -> libjpeg_turbo_rs::Encoder<'_>) -> Vec<u8> {
     let pixels: Vec<u8> = (0..extent[1])
-        .flat_map(|y| (0..extent[0]).flat_map(move |x| [(x / 8) as u8, (y / 8) as u8, ((x + y) / 16) as u8]))
+        .flat_map(|y| (0..extent[0]).flat_map(move |x| [(x / 8) as u8, (y / 8) as u8, ((x * 7) ^ (y * 5)) as u8]))
         .collect();
-    libjpeg_turbo_rs::Encoder::new(&pixels, extent[0] as usize, extent[1] as usize, libjpeg_turbo_rs::PixelFormat::Rgb)
-        .quality(90)
-        .subsampling(libjpeg_turbo_rs::Subsampling::S420)
-        .encode()
-        .unwrap()
+    let encoder = libjpeg_turbo_rs::Encoder::new(&pixels, extent[0] as usize, extent[1] as usize, libjpeg_turbo_rs::PixelFormat::Rgb).quality(90);
+    settings(encoder).encode().unwrap()
+}
+
+fn working_set(bytes: &[u8]) -> DecodeLimits {
+    let need = jpeg_codec::plain_need(&mut Cursor::new(bytes)).unwrap().unwrap();
+    DecodeLimits { source_bytes: need, codec_bytes: need, dimension: JPEG_MAX_DIMENSION }
 }
 
 #[test]
-fn import_total_admits_a_jpeg_whose_true_working_set_fits_the_headroom() {
+fn every_jpeg_layout_opens_and_previews_in_the_memory_it_asks_for() {
+    use libjpeg_turbo_rs::Subsampling::{S420, S422, S444};
+    const SIDEWAYS: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let extent = [1100, 700];
+    for bytes in [
+        encoded_jpeg(extent, |encoder| encoder.subsampling(S420)),
+        encoded_jpeg(extent, |encoder| encoder.subsampling(S422)),
+        encoded_jpeg(extent, |encoder| encoder.subsampling(S444)),
+        encoded_jpeg(extent, |encoder| encoder.subsampling(S420).exif_data(SIDEWAYS)),
+        encoded_jpeg(extent, |encoder| encoder.subsampling(S420).progressive(true)),
+        encoded_jpeg(extent, |encoder| encoder.grayscale_from_color(true)),
+    ] {
+        let limits = working_set(&bytes);
+        read_photo(Cursor::new(&bytes), limits).unwrap();
+        for bound in [128, 512, 1024] {
+            read_photo_preview(Cursor::new(&bytes), limits, bound, &Default::default()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn row_decoding_gives_the_samples_of_a_whole_decode() {
+    use libjpeg_turbo_rs::Subsampling::{S420, S444};
+    for extent in [[1, 1], [5, 3], [17, 33], [519, 259]] {
+        for subsampling in [S420, S444] {
+            let bytes = encoded_jpeg(extent, |encoder| encoder.subsampling(subsampling));
+            assert!(jpeg_codec::decodes_in_rows(&bytes));
+            let source = read_photo(Cursor::new(&bytes), working_set(&bytes)).unwrap();
+            assert_eq!(rows(&source).concat(), libjpeg_turbo_rs::decompress(&bytes).unwrap().data, "{extent:?} {subsampling:?}");
+        }
+    }
+}
+
+#[test]
+fn a_large_baseline_jpeg_opens_without_room_for_two_copies_of_its_pixels() {
     let extent = [2048, 2048];
-    let headroom = 40 << 20;
-    let bytes = subsampled_jpeg(extent);
+    let bytes = encoded_jpeg(extent, |encoder| encoder.subsampling(libjpeg_turbo_rs::Subsampling::S420));
+    let pixels = extent[0] as usize * extent[1] as usize * 3;
+    let headroom = bytes.len() + pixels * 4 / 3;
     let source = read_photo(
         Cursor::new(&bytes),
-        DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(headroom)),
+        DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(headroom as u64)),
     )
     .unwrap();
     assert_eq!(source.extent, extent);
-    let pixels = extent[0] as usize * extent[1] as usize;
-    let working = bytes.len() + pixels * 3 / 2 + pixels * 3 + source.resident_bytes();
-    assert!(working as u64 <= headroom, "{working}");
 }
 
 #[test]
-fn jpeg_whose_true_working_set_exceeds_the_headroom_is_refused_before_decoding() {
-    let extent = [2048, 2048];
-    let headroom = 16 << 20;
-    let bytes = subsampled_jpeg(extent);
-    let pixels = extent[0] as usize * extent[1] as usize;
-    assert!((bytes.len() + pixels * 3 / 2 + pixels * 3) as u64 > headroom);
-    let error = read_photo(
-        Cursor::new(&bytes),
-        DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(headroom)),
-    )
-    .unwrap_err();
+fn a_jpeg_beyond_the_headroom_is_refused_before_decoding() {
+    let bytes = encoded_jpeg([2048, 2048], |encoder| encoder.subsampling(libjpeg_turbo_rs::Subsampling::S420));
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        total_bytes: Some(4 << 30), available_bytes: Some(2 << 30), ..Default::default()
+    });
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(12 << 20));
+    let error = admit_decode(&mut Cursor::new(&bytes), limits, &budget).err().unwrap();
     assert!(error.contains("codec memory budget"), "{error}");
 }
 

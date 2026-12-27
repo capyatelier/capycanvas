@@ -19,9 +19,9 @@ AVIF import are not supported. Large AVIF export is slow, especially on Android.
 
 JPEG import/export supports RGB, gray and explicitly profiled Adobe CMYK/YCCK
 input. Original ICC bytes, integer source samples, alpha, orientation and print
-density retain their existing interpretation. The JPEG decoder buffers a whole
-image; its scanline facade does not provide bounded-memory streaming. PNG/TIFF
-delivery continues to consume rows. JPEG-compressed TIFF with gray and alpha is
+density retain their existing interpretation. Single-scan baseline 4:2:0 and
+4:4:4 color JPEGs decode in rows straight into tiles; every other layout buffers
+the whole image. PNG/TIFF delivery continues to consume rows. JPEG-compressed TIFF with gray and alpha is
 refused because the TIFF decoder cannot read two-component JPEG.
 
 Camera JPEGs with an MPF directory containing a baseline primary photograph and
