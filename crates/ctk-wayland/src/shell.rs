@@ -1565,7 +1565,7 @@ struct WaylandCompositorPlatform {
 impl CompositorPlatform for WaylandCompositorPlatform {
     fn srgb_description(&self, slot: Option<PopupSlot>) -> Option<ctk_runtime::platform::DescribeSurface> {
         let slot @ PopupSlot::Tooltip = slot?;
-        self.colors.prepare(slot, &self.tooltip_surface, &self.conn, &self.qh)
+        self.colors.prepare(slot, &self.tooltip_surface, &self.qh)
     }
 
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
@@ -2585,6 +2585,7 @@ fn run_shell(
     };
 
     let _ = event_queue.roundtrip(&mut state);
+    while state.color_feedback.srgb_request.is_some() && event_queue.blocking_dispatch(&mut state).is_ok() {}
     let screen_extent = state.output_extent;
     let screen_ppi = screen_extent.and_then(|extent| {
         (state.output_width_mm > 0).then(|| {

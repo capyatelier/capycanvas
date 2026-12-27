@@ -1,8 +1,8 @@
 use super::*;
 use ctk_runtime::platform::ChromeWorkingSpace::{Rec2100Pq, Srgb};
 use wayland_protocols::wp::color_management::v1::client::{
-    wp_color_management_surface_feedback_v1 as feedback, wp_color_manager_v1 as manager,
-    wp_image_description_info_v1 as info, wp_image_description_v1 as description,
+    wp_color_management_surface_feedback_v1 as feedback, wp_color_management_surface_v1 as surface, wp_color_manager_v1 as manager,
+    wp_image_description_creator_params_v1 as params, wp_image_description_info_v1 as info, wp_image_description_v1 as description,
 };
 
 struct IgnoreContent;
@@ -52,6 +52,16 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             watches.push(args[0]);
             images.push(server.wait_request(args[0], preferred)[0]);
         }
+        let fallback_image = (version == 3).then(|| {
+            let creator = server.wait_request(manager, manager::REQ_CREATE_PARAMETRIC_CREATOR_OPCODE)[0];
+            assert_eq!(server.wait_request(creator, params::REQ_SET_PRIMARIES_NAMED_OPCODE), [P::Srgb as u32]);
+            assert_eq!(server.wait_request(creator, params::REQ_SET_TF_NAMED_OPCODE), [T::Srgb as u32]);
+            let image = server.wait_request(creator, params::REQ_CREATE_OPCODE)[0];
+            assert!(shell.ready_rx.try_recv().is_err(), "other threads wait for the connection until the shell has its sRGB description");
+            server.event(image, description::EVT_READY2_OPCODE, &[8, 21]);
+            server.flush();
+            image
+        });
         let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         let open_info = |server: &mut SeatServer, image, identity| {
             if version == 1 {
@@ -105,23 +115,10 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
         assert_eq!(updates(), []);
         assert!(ready.compositor.srgb_description(None).is_none());
         if version == 3 {
-            use wayland_protocols::wp::color_management::v1::client::{
-                wp_color_management_surface_v1 as surface, wp_image_description_creator_params_v1 as params,
-            };
             let compositor = ready.compositor;
             let slot = Some(PopupSlot::Tooltip);
-            let init = std::thread::spawn(move || {
-                let fallback = compositor.srgb_description(slot).unwrap();
-                compositor.flush();
-                (compositor, fallback)
-            });
-            let creator = server.wait_request(manager, manager::REQ_CREATE_PARAMETRIC_CREATOR_OPCODE)[0];
-            assert_eq!(server.wait_request(creator, params::REQ_SET_PRIMARIES_NAMED_OPCODE), [P::Srgb as u32]);
-            assert_eq!(server.wait_request(creator, params::REQ_SET_TF_NAMED_OPCODE), [T::Srgb as u32]);
-            let fallback_image = server.wait_request(creator, params::REQ_CREATE_OPCODE)[0];
-            server.event(fallback_image, description::EVT_READY2_OPCODE, &[8, 21]);
-            server.flush();
-            let (compositor, popup_fallback) = init.join().unwrap();
+            let popup_fallback = compositor.srgb_description(slot).unwrap();
+            compositor.flush();
             let popup_setter = server.wait_request(manager, manager::REQ_GET_SURFACE_OPCODE);
             assert_eq!(popup_setter[1], surfaces[1]);
             let next = change(&mut server, 0, 29);
@@ -142,7 +139,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             compositor.flush();
             let intent = manager::RenderIntent::Perceptual as u32;
             assert_eq!(server.wait_request(popup_setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [next, intent]);
-            assert_eq!(server.wait_request(popup_setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [fallback_image, intent]);
+            assert_eq!(server.wait_request(popup_setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [fallback_image.unwrap(), intent]);
         }
         ready.shell.send(ShellCmd::CloseWindow);
         shell.shell.join().unwrap().unwrap();

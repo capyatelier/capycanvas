@@ -15,8 +15,7 @@ impl Drop for ReadyImage {
 
 #[derive(Default)]
 pub(super) struct ColorOutputs {
-    pub support: OnceLock<(manager::WpColorManagerV1, manager::TransferFunction)>,
-    fallback: OnceLock<Option<Arc<ReadyImage>>>,
+    srgb: OnceLock<(manager::WpColorManagerV1, Arc<ReadyImage>)>,
     tooltip: OnceLock<Surface>,
 }
 
@@ -26,13 +25,10 @@ impl ColorOutputs {
         &self.tooltip
     }
 
-    pub(super) fn prepare(self: &Arc<Self>, slot: PopupSlot, wl_surface: &WlSurface,
-        conn: &Connection, qh: &QueueHandle<ShellState>,
-    ) -> Option<DescribeSurface> {
-        let (manager, tf) = self.support.get()?;
-        let fallback = self.fallback.get_or_init(|| default_image(conn, manager, *tf)).clone()?;
+    pub(super) fn prepare(self: &Arc<Self>, slot: PopupSlot, wl_surface: &WlSurface, qh: &QueueHandle<ShellState>) -> Option<DescribeSurface> {
+        let (manager, image) = self.srgb.get()?;
         self.surface(slot).get_or_init(|| manager.get_surface(wl_surface, qh, ()));
-        Some(self.publisher(slot, fallback))
+        Some(self.publisher(slot, image.clone()))
     }
 
     pub(super) fn publisher(self: &Arc<Self>, slot: PopupSlot, image: Arc<ReadyImage>) -> DescribeSurface {
@@ -48,34 +44,41 @@ impl ColorOutputs {
 impl Drop for ColorOutputs {
     fn drop(&mut self) {
         if let Some(surface) = self.tooltip.take() { surface.destroy(); }
-        if let Some((manager, _)) = self.support.take() { manager.destroy(); }
+        if let Some((manager, _)) = self.srgb.take() { manager.destroy(); }
     }
 }
 
-#[derive(Default)]
-struct InitialDescription { ready: Option<bool> }
-
-fn default_image(conn: &Connection, manager: &manager::WpColorManagerV1, tf: manager::TransferFunction) -> Option<Arc<ReadyImage>> {
-    let mut queue = conn.new_event_queue();
-    let qh = queue.handle();
-    let params = manager.create_parametric_creator(&qh, ());
-    params.set_primaries_named(manager::Primaries::Srgb);
-    params.set_tf_named(tf);
-    let image = Arc::new(ReadyImage(params.create(&qh, ())));
-    let mut state = InitialDescription::default();
-    while state.ready.is_none() { queue.blocking_dispatch(&mut state).ok()?; }
-    state.ready.unwrap_or(false).then_some(image)
+pub(super) struct SrgbRequest {
+    manager: manager::WpColorManagerV1,
+    image: ReadyImage,
 }
 
-wayland_client::delegate_noop!(InitialDescription: ignore Parameters);
+impl SrgbRequest {
+    pub(super) fn new(manager: &manager::WpColorManagerV1, tf: manager::TransferFunction, qh: &QueueHandle<ShellState>) -> Self {
+        let params = manager.create_parametric_creator(qh, ());
+        params.set_primaries_named(manager::Primaries::Srgb);
+        params.set_tf_named(tf);
+        Self { manager: manager.clone(), image: ReadyImage(params.create(qh, SrgbImage)) }
+    }
+}
+
+pub(super) struct SrgbImage;
+
+wayland_client::delegate_noop!(ShellState: ignore Parameters);
 wayland_client::delegate_noop!(ShellState: ignore Surface);
 
-impl Dispatch<description::WpImageDescriptionV1, ()> for InitialDescription {
-    fn event(state: &mut Self, _: &description::WpImageDescriptionV1, event: description::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match event {
-            description::Event::Ready { .. } | description::Event::Ready2 { .. } => state.ready = Some(true),
-            description::Event::Failed { .. } => state.ready = Some(false),
-            _ => {}
+impl Dispatch<description::WpImageDescriptionV1, SrgbImage> for ShellState {
+    fn event(state: &mut Self, _: &description::WpImageDescriptionV1, event: description::Event, _: &SrgbImage, _: &Connection, _: &QueueHandle<Self>) {
+        let ready = match event {
+            description::Event::Ready { .. } | description::Event::Ready2 { .. } => true,
+            description::Event::Failed { .. } => false,
+            _ => return,
+        };
+        let Some(SrgbRequest { manager, image }) = state.color_feedback.srgb_request.take() else { return };
+        if ready {
+            let _ = state.color_feedback.outputs.srgb.set((manager, Arc::new(image)));
+        } else {
+            manager.destroy();
         }
     }
 }

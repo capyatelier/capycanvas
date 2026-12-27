@@ -1,7 +1,7 @@
 use super::{CompMsg, CompSender, Connection, Dispatch, ObjectId, PopupSlot, Proxy, QueueHandle, ShellState, WEnum};
 use ctk_runtime::platform::{ChromeWorkingSpace, ChromeOutput, OutputPrimaries, OutputTransfer, PreferredOutput};
 use std::sync::Arc;
-use super::color_output::{ColorOutputs, ReadyImage};
+use super::color_output::{ColorOutputs, ReadyImage, SrgbRequest};
 use std::collections::HashMap;
 use wayland_protocols::wp::color_management::v1::client::{
     wp_color_management_surface_feedback_v1 as feedback, wp_color_manager_v1 as manager,
@@ -16,6 +16,7 @@ pub(super) use manager::WpColorManagerV1 as ColorManager;
 #[derive(Default)]
 pub(super) struct ColorFeedback {
     pub outputs: Arc<ColorOutputs>,
+    pub srgb_request: Option<SrgbRequest>,
     srgb: Option<manager::TransferFunction>,
     srgb_primaries: bool,
     perceptual: bool,
@@ -134,7 +135,7 @@ impl Dispatch<ColorManager, ()> for ShellState {
                 watch.request(slot, color.parametric, qh);
                 color.surfaces.insert(slot, watch);
                 if color.parametric && color.perceptual && color.srgb_primaries && let Some(tf) = color.srgb {
-                    let _ = color.outputs.support.set((manager.clone(), tf));
+                    color.srgb_request = Some(SrgbRequest::new(manager, tf, qh));
                 } else { manager.destroy(); }
             }
             _ => {}
