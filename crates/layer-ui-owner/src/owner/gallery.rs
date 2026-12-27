@@ -1719,6 +1719,7 @@ impl OwnerRuntime {
             }
             DocumentOrigin::GalleryPending => {
                 let pending_import = session.is_pending_import();
+                let has_unsaved = has_unsaved || (!pending_import && session.state().document_file.modified);
                 let schedule = if has_unsaved {
                     GallerySaveSchedule::for_recovered_dirty(None, cp, now_ms)
                 } else if pending_import {
@@ -12849,6 +12850,41 @@ mod tests {
         );
         assert!(revealed.iter().all(|snapshot| snapshot.gallery.screen == ScreenMode::Canvas));
         assert_eq!(owner.session().engine().document().artwork.paint.iter().count(), 2);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_opened_picture_restored_at_launch_stays_behind_the_painters_drawing_and_is_saved_like_a_fresh_one() {
+        let (dir, roots) = temp_roots("launch-opened-picture");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let picture = dir.join("Beach.png");
+        let mut png = Vec::new();
+        layer_color::photo::write_png(&mut png, &layer_core::color::source::rgba8_source([32, 24], |_, _| [40, 120, 200, 255])).unwrap();
+        std::fs::write(&picture, png).unwrap();
+        {
+            let mut stopped = launch_with_recovery(&roots, &primary, false);
+            create_named_drawing(&mut stopped, "First", None);
+            let (tx, rx) = std::sync::mpsc::channel();
+            stopped.send(OwnerMsg::OpenPath(picture, tx));
+            assert!(settle_until(&mut stopped, |owner| owner.runtime().drawing_tabs.order().len() == 2));
+            rx.try_recv().unwrap().unwrap();
+            create_named_drawing(&mut stopped, "Front", None);
+            wait_recovery_current(&mut stopped, &roots, 3);
+        }
+
+        let mut owner = launch_with_recovery(&roots, &primary, false);
+        reveal_launch(&mut owner);
+        let titles: Vec<_> = revealed_snapshots(&owner).iter().map(|snapshot| active_tab_title(snapshot).unwrap().to_owned()).collect();
+        assert!(!titles.is_empty() && titles.iter().all(|title| title.starts_with("Front")), "{titles:?}");
+
+        for title in ["Beach", "Front"] {
+            let tab = owner.runtime().snapshot.document.tabs.iter().find(|tab| tab.title.starts_with(title)).unwrap().id.clone();
+            owner.send(OwnerMsg::SelectDrawingTab(tab));
+            assert!(settle_until(&mut owner, |owner| active_tab_title(&owner.runtime().snapshot).is_some_and(|shown| shown.starts_with(title))));
+        }
+        assert!(settle_until(&mut owner, |_| primary.join("Beach.capy").exists()), "{:?}", capy_files_in(&primary));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
