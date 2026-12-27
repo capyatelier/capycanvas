@@ -1170,11 +1170,10 @@ fn prepare_wet_microbatch(
     for (((&source, encoded), extra), radii) in binned.sources.iter().zip(&binned.encoded).zip(&binned.extras).zip(&binned.radii) {
         let dab = &chunk[source as usize];
         let (contact, copy) = (source as usize / copies, source as usize % copies);
-        let reloads = dab.reloads_paint();
         let (factors, evened) = match exchange {
             Some((exchanged, step)) if exchanged == contact => step,
             _ => {
-                let travelled = if cursor.exchanged == 0 || reloads {
+                let travelled = if cursor.exchanged == 0 {
                     f32::INFINITY
                 } else {
                     (dab.contact[2] - cursor.distance).max(0.0)
@@ -1203,7 +1202,7 @@ fn prepare_wet_microbatch(
         });
         pickups[copy].push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
-            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, if reloads { -1.0 - factors.kept } else { factors.kept }],
+            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
             fg_hold: [r, g, b, factors.hold],
             tip_fade: [extra.params[0], extra.params[1], extra.fade_grain_lod[0], extra.fade_grain_lod[1]],
             evened: [evened[0], evened[1], x / rx, y / ry],

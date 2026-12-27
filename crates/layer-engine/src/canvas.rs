@@ -6470,7 +6470,7 @@ mod tests {
         engine.render_frame().unwrap();
         input.push(event(1, PenPhase::Down, 32.)).unwrap();
         engine.render_frame_at(1_000_000_000).unwrap();
-        for (sequence, x) in [(2, 48.), (3, 64.), (4, 80.), (5, 96.)] {
+        for (sequence, x) in [(10, 48.), (20, 64.), (30, 80.), (40, 96.)] {
             input.push(event(sequence, PenPhase::Move, x)).unwrap();
             engine.render_frame_at(sequence * 1_000_000_000).unwrap();
         }
@@ -6914,17 +6914,18 @@ mod tests {
             canvas.render_frame().unwrap();
             let checkpoint = canvas.checkpoint();
             input.push(event(1, PenPhase::Down, 20.)).unwrap();
-            input.push(event(2, PenPhase::Move, 40.)).unwrap();
+            input.push(event(2, PenPhase::Move, 30.)).unwrap();
+            input.push(event(12, PenPhase::Move, 40.)).unwrap();
             canvas.render_frame_at(1_000_000_000).unwrap();
             let (drawn, stroke) = (canvas.backend().persistent_dabs, canvas.backend().persistent_batches[0].0);
             assert!(drawn > 0 && canvas.has_active_stroke(), "lifted {lifted}: the contact's first dabs are drawn");
-            input.push(event(3, PenPhase::Move, 60.)).unwrap();
-            if lifted { input.push(event(4, PenPhase::Up, 90.)).unwrap(); }
+            input.push(event(13, PenPhase::Move, 60.)).unwrap();
+            if lifted { input.push(event(14, PenPhase::Up, 90.)).unwrap(); }
             canvas.backend_mut().refuse_memory = true;
             canvas.render_frame_at(2_000_000_000).unwrap();
             canvas.backend_mut().refuse_memory = false;
             assert!(!canvas.has_active_stroke(), "lifted {lifted}: the refused stroke ends where it was drawn");
-            if !lifted { for (sequence, phase, x) in [(4, PenPhase::Move, 80.), (5, PenPhase::Up, 90.)] { input.push(event(sequence, phase, x)).unwrap(); } }
+            if !lifted { for (sequence, phase, x) in [(14, PenPhase::Move, 80.), (15, PenPhase::Up, 90.)] { input.push(event(sequence, phase, x)).unwrap(); } }
             for frame in 3..8 { canvas.render_frame_at(frame * 1_000_000_000).unwrap(); }
             assert!(!canvas.has_pending_input() && !canvas.has_pending_document_edits() && !canvas.has_active_stroke(), "lifted {lifted}: the rest of the contact is consumed");
             assert_eq!(canvas.backend().persistent_dabs, drawn, "lifted {lifted}: the close adds no dabs");
@@ -6941,15 +6942,16 @@ mod tests {
         canvas.render_frame().unwrap();
         let checkpoint = canvas.checkpoint();
         input.push(event(1, PenPhase::Down, 20.)).unwrap();
-        input.push(event(2, PenPhase::Move, 40.)).unwrap();
+        input.push(event(2, PenPhase::Move, 30.)).unwrap();
+        input.push(event(12, PenPhase::Move, 40.)).unwrap();
         canvas.render_frame_at(1_000_000_000).unwrap();
-        input.push(event(3, PenPhase::Move, 60.)).unwrap();
-        input.push(event(4, PenPhase::Up, 90.)).unwrap();
+        input.push(event(13, PenPhase::Move, 60.)).unwrap();
+        input.push(event(14, PenPhase::Up, 90.)).unwrap();
         canvas.backend_mut().refuse_memory = true;
         canvas.render_frame_at(2_000_000_000).unwrap();
         canvas.backend_mut().refuse_memory = false;
         let drawn = canvas.backend().persistent_dabs;
-        for (sequence, phase, x) in [(5, PenPhase::Down, 30.), (6, PenPhase::Move, 50.), (7, PenPhase::Up, 70.)] { input.push(event(sequence, phase, x)).unwrap(); }
+        for (sequence, phase, x) in [(15, PenPhase::Down, 30.), (16, PenPhase::Move, 50.), (17, PenPhase::Up, 70.)] { input.push(event(sequence, phase, x)).unwrap(); }
         for frame in 3..10 { canvas.render_frame_at(frame * 1_000_000_000).unwrap(); }
         assert!(!canvas.backend().mixed_stroke_end, "the closing stroke end is admitted without the next contact's dabs");
         assert!(canvas.backend().persistent_dabs > drawn && !canvas.has_pending_document_edits(), "the next contact draws in full");
@@ -7595,7 +7597,8 @@ mod tests {
             let empty = engine.document().target_raster(target).unwrap().identity();
             input.push(event(1, PenPhase::Down, 8.)).unwrap();
             engine.render_frame().unwrap();
-            input.push(event(2, PenPhase::Move, 20.)).unwrap();
+            input.push(event(2, PenPhase::Move, 14.)).unwrap();
+            input.push(event(12, PenPhase::Move, 20.)).unwrap();
             engine.render_frame().unwrap();
             let stroke = engine.active_stroke.as_ref().unwrap().id;
             if !late {
@@ -7604,7 +7607,7 @@ mod tests {
             engine.render_frame().unwrap();
             assert!(!engine.backend().saw_reset, "contact is never replayed while the pen is down");
             let live: Vec<_> = engine.backend().persistent.clone();
-            input.push(event(3, PenPhase::Up, 30.)).unwrap();
+            input.push(event(22, PenPhase::Up, 30.)).unwrap();
             engine.render_frame().unwrap();
             if late {
                 assert!(!engine.backend().saw_reset);
@@ -10026,6 +10029,7 @@ mod tests {
     #[test]
     fn capture_backpressure_allows_live_moves_and_defers_only_the_commit_boundary() {
         let (mut input, mut engine) = engine("backpressure", 64, 64);
+        engine.set_brush(BrushSnapshot { mappings: std::sync::Arc::from([]), ..Default::default() }).unwrap();
         engine.render_frame().unwrap();
         engine.backend_mut().capture_blocked = true;
         for (sequence, phase, x) in [
@@ -11665,11 +11669,12 @@ mod tests {
             .unwrap();
 
         producer.push(event(1, PenPhase::Down, 8.0)).unwrap();
+        producer.push(event(2, PenPhase::Move, 20.0)).unwrap();
         engine.render_frame().unwrap();
-        producer.push(event(2, PenPhase::Up, 32.0)).unwrap();
+        producer.push(event(3, PenPhase::Up, 32.0)).unwrap();
         engine.render_frame().unwrap();
-        producer.push(event(3, PenPhase::Down, 12.0)).unwrap();
-        producer.push(event(4, PenPhase::Up, 40.0)).unwrap();
+        producer.push(event(4, PenPhase::Down, 12.0)).unwrap();
+        producer.push(event(5, PenPhase::Up, 40.0)).unwrap();
         engine.render_frame().unwrap();
 
         let batches = &engine.backend().persistent_batches;
@@ -13567,7 +13572,8 @@ mod tests {
             })
             .unwrap();
         producer.push(event(1, PenPhase::Down, 8.0)).unwrap();
-        let mut predicted = event(2, PenPhase::Move, 24.0);
+        producer.push(event(2, PenPhase::Move, 20.0)).unwrap();
+        let mut predicted = event(3, PenPhase::Move, 32.0);
         predicted.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0);
         producer.push(predicted).unwrap();
         engine.render_frame().unwrap();
@@ -16066,7 +16072,8 @@ mod tests {
                 e
             };
             input.push(ev(1, PenPhase::Down, 20.)).unwrap();
-            input.push(ev(2, PenPhase::Move, 40.)).unwrap();
+            input.push(ev(2, PenPhase::Move, 30.)).unwrap();
+            input.push(ev(12, PenPhase::Move, 40.)).unwrap();
             canvas.render_frame_at(1_000_000_000).unwrap();
             assert!(
                 canvas.backend().persistent_dabs > 0 && canvas.has_active_stroke(),
@@ -16074,15 +16081,15 @@ mod tests {
                 canvas.backend().persistent_dabs,
                 canvas.has_active_stroke()
             );
-            input.push(ev(3, PenPhase::Move, 60.)).unwrap();
+            input.push(ev(13, PenPhase::Move, 60.)).unwrap();
             if lifted {
-                input.push(ev(4, PenPhase::Up, 90.)).unwrap();
+                input.push(ev(14, PenPhase::Up, 90.)).unwrap();
             }
             canvas.backend_mut().refuse_memory = true;
             canvas.render_frame_at(2_000_000_000).unwrap();
             canvas.backend_mut().refuse_memory = false;
             if !lifted {
-                for (sequence, phase, x) in [(4, PenPhase::Move, 80.), (5, PenPhase::Up, 90.)] {
+                for (sequence, phase, x) in [(14, PenPhase::Move, 80.), (15, PenPhase::Up, 90.)] {
                     input.push(ev(sequence, phase, x)).unwrap();
                 }
             }
@@ -19483,5 +19490,68 @@ mod tests {
         let sym_corners: Vec<Dab> = eng.backend().persistent.iter().copied().filter(is_corner_dab).collect();
         assert_eq!(sym_corners.len(), 6);
         assert!(sym_corners.iter().any(|d| d.center.x < 256.0) && sym_corners.iter().any(|d| d.center.x > 256.0));
+    }
+
+    #[test]
+    fn drifting_tap_preview_grows_matches_lift_updates_undoes_and_cancels() {
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::BrushNib);
+        brush.stabilization.strength = 0.25;
+        let (mut p, mut eng) = engine("Drifting tap", 512, 512);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
+        eng.render_frame_at(1).unwrap();
+
+        let bell = [0.05_f32, 0.2, 0.5, 0.8, 1.0, 1.0, 0.85, 0.6, 0.3, 0.08];
+        let mut previews = Vec::new();
+        for (i, &pressure) in bell.iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == bell.len() { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i as u64 + 1, phase, 200.0 + 2.0 * (i as f32 / 9.0));
+            ev.surface_position.y = 200.0;
+            ev.pressure = pressure;
+            ev.timestamp_ns = 1_000_000_000 + i as u64 * 8_000_000;
+            p.push(ev).unwrap();
+            eng.render_frame_at(ev.timestamp_ns).unwrap();
+            if phase != PenPhase::Up {
+                assert!(!eng.backend().preview.is_empty(), "frame {i} shows the held preview at once");
+                assert!(eng.backend().persistent.is_empty(), "frame {i} stays held inside landing");
+                previews.push(eng.backend().preview.clone());
+            }
+        }
+        let mut ts = 1_000_000_000 + bell.len() as u64 * 8_000_000;
+        for _ in 0..40 {
+            if !eng.has_active_stroke() && !eng.has_pending_input() { break; }
+            eng.render_frame_at(ts).unwrap();
+            ts += 8_000_000;
+        }
+        assert!(!eng.has_active_stroke());
+        let paint = |dabs: &[Dab]| -> f32 { dabs.iter().map(|d| d.flow * std::f32::consts::PI * d.radii[0] * d.radii[1]).sum() };
+        assert!(paint(&previews[5]) > paint(&previews[0]) * 5.0, "preview grows as pressure rises");
+        assert_eq!(previews.last().unwrap().as_slice(), eng.backend().persistent.as_slice(), "preview matches laid print");
+        let mut replayed = Vec::new();
+        DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), layer_core::color::RgbSpace::Srgb, &mut replayed);
+        assert_eq!(eng.backend().persistent, replayed, "live edit replay matches committed print");
+
+        assert!(eng.undo().unwrap());
+        assert!(eng.redo().unwrap());
+
+        let before_cancel = eng.backend().persistent.len();
+        for (i, &pressure) in bell[..5].iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+            let mut ev = event(100 + i as u64, phase, 300.0 + 1.5 * (i as f32 / 9.0));
+            ev.surface_position.y = 200.0;
+            ev.pressure = pressure;
+            ev.timestamp_ns = ts + i as u64 * 8_000_000;
+            p.push(ev).unwrap();
+            eng.render_frame_at(ev.timestamp_ns).unwrap();
+            assert!(!eng.backend().preview.is_empty());
+        }
+        let mut cancel = event(200, PenPhase::Cancel, 301.5);
+        cancel.surface_position.y = 200.0;
+        cancel.timestamp_ns = ts + 48_000_000;
+        p.push(cancel).unwrap();
+        eng.render_frame_at(cancel.timestamp_ns).unwrap();
+        assert!(!eng.has_active_stroke());
+        assert_eq!(eng.backend().persistent.len(), before_cancel);
+        assert!(eng.backend().preview.is_empty());
     }
 }

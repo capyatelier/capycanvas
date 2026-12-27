@@ -87,16 +87,16 @@ fn only_cancel_restores_a_submitted_watercolor_stroke_root() {
         engine.render_frame().unwrap();
         let target = engine.document().working.target.unwrap();
         let before = root(&engine, target);
-        for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Move, 30.)] {
+        for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (10, PenPhase::Move, 20.), (20, PenPhase::Move, 30.)] {
             input.push(event(sequence, phase, x)).unwrap();
             engine.render_frame().unwrap();
         }
         assert!(engine.backend().persistent_dabs > 0, "watercolor {watercolor}");
         engine.rebuild_all = true;
-        input.push(event(4, PenPhase::Move, 40.)).unwrap();
+        input.push(event(30, PenPhase::Move, 40.)).unwrap();
         engine.render_frame().unwrap();
         assert!(engine.backend().saw_reset && engine.backend().restored_rasters.is_empty(), "a display rebuild keeps the live wash");
-        input.push(event(5, PenPhase::Cancel, 40.)).unwrap();
+        input.push(event(40, PenPhase::Cancel, 40.)).unwrap();
         engine.render_frame().unwrap();
         let restored = engine.backend().restored_rasters.clone();
         if watercolor {

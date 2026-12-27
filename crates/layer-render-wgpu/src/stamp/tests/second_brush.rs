@@ -362,7 +362,9 @@ fn second_brush_live_finished_undo_redo_and_edit_last_stroke_match_with_second_o
     let sub = second_sub_brush();
     let tap_brush = with_second(main, sub, SecondBrushJoin::Normal, 1.0, 0.5, 6.0);
     let doc = doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear);
-    let (mut input, mut eng) = engine(doc, tap_brush.clone(), extent, false);
+    let doc_warm = doc.clone();
+    let (mut input, mut eng) = engine(doc, tap_brush.clone(), extent, true);
+    crate::test_support::start_up(eng.backend_mut(), &doc_warm, &tap_brush, false);
     eng.set_live_contact(Some(LiveContactMetadata {
         preset_id: 78,
         contact_generation: 1,
@@ -373,16 +375,15 @@ fn second_brush_live_finished_undo_redo_and_edit_last_stroke_match_with_second_o
     eng.capture_queued_contact(down);
     render_ready_at(&mut eng, 10_000_000);
     let live_tap = canonical_pixels(eng.backend_mut());
-    assert!(live_tap.iter().any(|p| p[3] > 0.2), "second-only first frame while main waits for heading must paint live");
+    assert!(live_tap.iter().any(|p| p[3] > 0.2), "held tap preview must paint both tips on the first frame");
     let up = PenEvent { timestamp_ns: 20_000_000, pressure: 0.8, ..pen(11, PenPhase::Up, [96.0, 64.0], SampleFlags::PRIMARY) };
     input.push(up).unwrap();
     eng.capture_queued_contact(up);
     render_ready_at(&mut eng, 20_000_000);
     settle_live(&mut eng);
     let finished_tap = canonical_pixels(eng.backend_mut());
-    let live_sum: f32 = live_tap.iter().map(|p| p[3]).sum();
-    let fin_sum: f32 = finished_tap.iter().map(|p| p[3]).sum();
-    assert!(fin_sum > live_sum + 10.0, "PenUp releases main's held heading imprint onto the second-only live frame: live={live_sum} finished={fin_sum}");
+    let tap_diff = max_pixel_diff(&live_tap, &finished_tap);
+    assert!(tap_diff <= 1e-6, "PenUp releases the same two-tip print the live tap previewed: diff={tap_diff}");
     assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(tap_brush)), LiveEditSubmitResult::Accepted);
     settle_live(&mut eng);
     assert_eq!(canonical_pixels(eng.backend_mut()), finished_tap, "Edit Last Stroke on second-only tap must match");

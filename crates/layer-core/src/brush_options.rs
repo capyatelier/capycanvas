@@ -246,6 +246,7 @@ impl CompiledCurveSet {
         self.tables.iter().zip(seen).all(|(slot, present)| slot.is_some() == present)
     }
     pub fn table(&self, channel: ResponseChannel) -> Option<&NaturalCurveTable> { self.tables[channel as usize].as_ref() }
+    pub fn any(&self) -> bool { self.tables.iter().any(Option::is_some) }
     pub fn sample_opt(set: Option<&Self>, channel: ResponseChannel, p: f32) -> f32 {
         set.and_then(|s| s.table(channel)).map_or(if channel.is_through() { p } else { 1.0 }, |t| t.sample(p))
     }

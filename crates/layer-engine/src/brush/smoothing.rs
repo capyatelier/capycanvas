@@ -24,8 +24,8 @@ impl PositionSmoother {
     pub(super) fn lift(&self, point: StrokePoint) -> StrokePoint {
         self.previous.map_or(point, |last| StrokePoint { pressure: last.pressure, ..point })
     }
-    pub(super) fn preview_model(&self, settings: &BrushStabilization, real: &[StrokePoint], ending: bool) -> Option<CurveModel> {
-        CurveModel::from_smoother(self.clone(), settings, real, ending)
+    pub(super) fn preview_model(&self, settings: &BrushStabilization, real: &[StrokePoint], ending: bool, landing: Option<(Point, f32)>) -> Option<CurveModel> {
+        CurveModel::from_smoother(self.clone(), settings, real, ending, landing)
     }
     pub(super) fn append(&mut self, point: StrokePoint, settings: &BrushStabilization) -> (Point, f32) {
         let previous = self.previous.replace(point);

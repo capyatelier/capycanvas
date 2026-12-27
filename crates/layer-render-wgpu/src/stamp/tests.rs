@@ -10998,38 +10998,97 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
 
 #[test]
 fn a_wet_stamp_drops_what_it_picked_up_when_the_pen_turns_as_it_lands() {
-    let brush = wet_test_brush(layer_core::BrushWetMix { dilution: 0.0, pull: 0.9, attack: 0.3, charge: 0.5, ..Default::default() }, BrushAccumulation::Flow);
+    let mut brush = wet_test_brush(
+        layer_core::BrushWetMix { dilution: 0.0, pull: 0.9, attack: 0.3, charge: 0.5, ..Default::default() },
+        BrushAccumulation::Flow,
+    );
+    brush.diameter = 32.0;
+    brush.aspect = 0.25;
+    brush.spacing = 0.25;
+    brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    brush.shape.follow_direction = 1.0;
+    brush.stabilization.strength = 0.0;
+    brush.mappings = std::sync::Arc::from([]);
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
-    let blue = make_dab([24.0, 32.0], 24.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
-    let first = wet_test_dab(24.0, 0.0, 0.9, 1.0);
-    let next = wet_test_dab(100.0, 1.5, 0.9, 1.0);
-    let turned = Dab { previous: [-1.0, 0.0, 0.0, 0.0], ..next };
-    let laid = |dabs: &[Dab]| wet_stamp_over_base(blue, style.clone(), dabs)[32 * 128 + 100];
-    let (fresh, carried, reloaded) = (laid(&[next]), laid(&[first, next]), laid(&[first, turned]));
+    let blue = make_dab([24.0, 14.0], 8.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
+    let generate = |wobble: &[[f32; 2]]| {
+        let points: Vec<_> = wobble
+            .iter()
+            .copied()
+            .chain((1..=12).map(|k| [24.0 + 6.0 * k as f32, 32.0]))
+            .enumerate()
+            .map(|(i, [x, y])| layer_core::StrokePoint {
+                position: Point { x, y },
+                pressure: 0.9,
+                tilt: [0.0, 0.0],
+                twist: 0.0,
+                elapsed_micros: i as u32 * 4_000,
+            })
+            .collect();
+        let stroke = layer_core::Stroke::new(
+            StrokeId(41),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            brush.clone(),
+            points,
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        dabs
+    };
+    let steady_dabs = generate(&[[24.0, 32.0]]);
+    let wobbled_dabs = generate(&[[24.0, 32.0], [24.0, 33.0], [24.0, 34.0]]);
+    let mut crossed_dabs = steady_dabs.clone();
+    crossed_dabs[0].rotation = [0.0, 1.0];
+    crossed_dabs[0].motion = [0.0, 1.0];
+    let laid = |dabs: &[Dab]| wet_stamp_over_base(blue, style.clone(), dabs)[32 * 128 + 60];
+    let (steady, carried, wobbled) = (laid(&steady_dabs), laid(&crossed_dabs), laid(&wobbled_dabs));
     let apart = |a: [f32; 4], b: [f32; 4]| (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
-    assert!(apart(carried, fresh) > 0.1, "the crossed blue carries over: {carried:?} beside {fresh:?}");
-    assert!(apart(reloaded, fresh) < 2e-3, "a turned landing starts with clean paint: {reloaded:?} beside {fresh:?}");
+    assert!(apart(carried, steady) > 0.1, "a crosswise landing carries blue over: {carried:?} beside {steady:?}");
+    assert!(apart(wobbled, steady) < 2e-3, "a wobbled landing never turns crosswise: {wobbled:?} beside {steady:?}");
 }
 
 #[test]
-fn a_turned_landing_reloads_once_and_lays_every_step_along_the_stroke() {
-    let mut style = DabStyle::for_brush(&default_brush(DefaultBrushPreset::Paintbrush), StrokeTool::Brush);
-    style.wet_mix.pull = 0.5;
-    style.native_grain = true;
-    style.grain = Some(layer_core::BrushGrain {
+fn a_turned_landing_lays_every_step_along_the_stroke() {
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 32.0;
+    brush.aspect = 0.25;
+    brush.spacing = 0.2;
+    brush.shape.follow_direction = 1.0;
+    brush.stabilization.strength = 0.0;
+    brush.mappings = std::sync::Arc::from([]);
+    brush.wet_mix.pull = 0.5;
+    brush.grain = Some(layer_core::BrushGrain {
         texture: Some("test:grain".into()),
         placement: layer_core::GrainPlacement::FollowsStroke,
         ..Default::default()
     });
-    let first = make_dab([32.0, 32.0], 16.0, [1.0; 4], 1.0, 1.0);
-    let turned = Dab {
-        rotation: [0.0, 1.0], previous: [-1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 1.0, 16.0],
-        ..make_dab([48.0, 32.0], 16.0, [1.0; 4], 1.0, 1.0)
-    };
-    let steps = layer_render::stamp_expand_wet_dabs(&style, &[first, turned], &mut None);
-    assert!(steps.len() > 2, "the gap is filled: {}", steps.len());
-    assert!(steps[1..].iter().all(|dab| dab.rotation == [0.0, 1.0] && dab.previous_contact[2] == 1.0));
-    assert_eq!(steps.iter().map(|dab| dab.reloads_paint()).collect::<Vec<_>>(), (0..steps.len()).map(|i| i == 1).collect::<Vec<_>>());
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let points: Vec<_> = [[32.0, 32.0], [32.0, 33.0], [32.0, 34.0], [48.0, 32.0], [64.0, 32.0]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, [x, y])| layer_core::StrokePoint {
+            position: Point { x, y },
+            pressure: 0.9,
+            tilt: [0.0, 0.0],
+            twist: 0.0,
+            elapsed_micros: i as u32 * 4_000,
+        })
+        .collect();
+    let stroke = layer_core::Stroke::new(
+        StrokeId(42),
+        layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+        StrokeTool::Brush,
+        brush,
+        points,
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    let steps = layer_render::stamp_expand_wet_dabs(&style, &dabs, &mut None);
+    assert!(steps.len() > dabs.len(), "the gap is filled: {} vs {}", steps.len(), dabs.len());
+    assert!(steps.iter().all(|dab| (dab.rotation[0] - 1.0).abs() < 1e-3 && dab.rotation[1].abs() < 1e-3 && dab.previous_contact[2].abs() < 1e-3));
 }
 
 #[test]

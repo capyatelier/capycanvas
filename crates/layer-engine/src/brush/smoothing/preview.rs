@@ -10,11 +10,15 @@ pub(crate) trait PositionField {
 #[derive(Clone, Debug)]
 pub(crate) struct CurveModel { curve: Curve, real_through: u32 }
 impl CurveModel {
-    pub(super) fn from_smoother(mut smoother: PositionSmoother, settings: &BrushStabilization, real: &[StrokePoint], ending: bool) -> Option<Self> {
+    pub(super) fn from_smoother(mut smoother: PositionSmoother, settings: &BrushStabilization, real: &[StrokePoint], ending: bool, mut landing: Option<(Point, f32)>) -> Option<Self> {
         if settings.strength <= 0. || real.last().is_none_or(|point| point.elapsed_micros == 0) { return None; }
         let begin = smoother.previous().map_or(0, |last| real.partition_point(|point| point.elapsed_micros <= last.elapsed_micros));
         for (index, &point) in real.iter().enumerate().skip(begin) {
-            let point = if ending && index + 1 == real.len() { smoother.lift(point) } else { point };
+            let mut point = if ending && index + 1 == real.len() { smoother.lift(point) } else { point };
+            if let Some((origin, radius)) = landing {
+                if (point.position.x - origin.x).hypot(point.position.y - origin.y) >= radius { landing = None; }
+                else { point.position = origin; }
+            }
             smoother.append(point, settings);
         }
         Some(Self { curve: smoother.curve?, real_through: real.last()?.elapsed_micros })
@@ -152,7 +156,7 @@ mod tests {
         for strength in [0.06,0.5,1.] {
             let settings=BrushStabilization { strength,..Default::default() };
             let real:Vec<_>=(0..=100).map(|i| point(i as f32*2., (i as f32*0.04).sin()*30.,1.,i*4000)).collect();
-            let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false).unwrap();
+            let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false,None).unwrap();
             let mut preview=CurvePreview::default();
             preview.observe(400000,model.clone(),&settings,&[point(204.,-24.,1.,408000)]);
             let end=preview.endpoint(*real.last().unwrap()).unwrap();
@@ -173,7 +177,7 @@ mod tests {
         let forecast=point(216., 0., 1., 416000);
         for (strength, whole) in [(0.06, true), (0.1, true), (0.12, false)] {
             let settings=BrushStabilization { strength,..Default::default() };
-            let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false).unwrap();
+            let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false,None).unwrap();
             let mut preview=CurvePreview::default();
             preview.observe(400000,model,&settings,&[forecast]);
             let tip=preview.endpoint(*real.last().unwrap()).unwrap().position.x;
@@ -184,7 +188,7 @@ mod tests {
     fn preview_join_preserves_position_tangent_and_curvature() {
         let settings=BrushStabilization { strength:0.06,..Default::default() };
         let real:Vec<_>=(0..=100).map(|i| point(i as f32*2.,(i as f32*0.05).sin()*20.,1.,i*4000)).collect();
-        let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false).unwrap();
+        let model=CurveModel::from_smoother(PositionSmoother::default(),&settings,&real,false,None).unwrap();
         let mut preview=CurvePreview::default();preview.observe(400000,model,&settings,&[point(204.,-15.,1.,408000)]);
         let display=preview.current.as_ref().unwrap();
         let a=super::super::curve::tests::jet_at(&display.canonical.curve,0.4);let b=super::super::curve::tests::jet_at(&display.continuation,0.4);
