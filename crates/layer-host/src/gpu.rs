@@ -333,14 +333,14 @@ impl DeviceWatch {
         }));
         watch
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_released(&self) -> bool {
-        const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-        self.0.released.as_ref().is_none_or(|released| released.lock().unwrap().recv_timeout(LIMIT)
-            == Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+        self.0.released.as_ref().is_none_or(|released| {
+            let released = released.lock().unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = released.recv_timeout(std::time::Duration::from_secs(2));
+            released.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected)
+        })
     }
-    #[cfg(target_arch = "wasm32")]
-    pub fn wait_released(&self) -> bool { true }
     pub fn lost(&self) -> Option<&str> {
         self.0.lost.get().map(String::as_str)
     }
