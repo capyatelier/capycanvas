@@ -906,6 +906,7 @@ impl HeadlessApp {
 
     pub fn wait_ready(&self, quiet_timeout: Duration) -> Result<OwnerQuery, String> {
         let start = Instant::now();
+        let mut quiet_since = None;
         loop {
             if self.presentation().mode() == PresentationMode::Manual {
                 self.tick_vblank();
@@ -938,7 +939,8 @@ impl HeadlessApp {
                 quiet = (query.frames_idle && !query.compiling_shaders && !query.workspace_busy && !query.pending_document_edits)
                     .then_some(query);
             }
-            if let Some(query) = quiet.filter(|_| start.elapsed() >= quiet_timeout) {
+            quiet_since = quiet.as_ref().map(|_| quiet_since.unwrap_or_else(Instant::now));
+            if let Some(query) = quiet.filter(|_| quiet_since.is_some_and(|since| since.elapsed() >= quiet_timeout)) {
                 return Err(format!("The headless app went idle with no shader compile outstanding but never became ready: \
                     startup_complete={} paint_ready={} frames_rendered={} workspace_ready={} main_menu={} launch_cover={}",
                     query.startup_complete, query.paint_ready, query.frames_rendered, query.workspace_ready,

@@ -932,7 +932,6 @@ fn accesskit_updates_and_action_roundtrip_journey() {
     assert_eq!(nodes[&ROOT_NODE_ID].role(), Role::Window);
     assert_eq!(nodes[&ZEN_NODE_ID].toggled(), Some(Toggled::False));
 
-    let updates_before = headless.accessibility().update_count();
     assert!(headless.accessibility().send_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
@@ -942,18 +941,12 @@ fn accesskit_updates_and_action_roundtrip_journey() {
 
     assert!(
         headless.wait_until(Duration::from_secs(10), || {
+            let tree = headless.accessibility().latest_tree().expect("an AccessKit tree");
             headless.app().query_owner().is_ok_and(|q| q.zen_mode)
-                && headless.accessibility().update_count() > updates_before
+                && tree.nodes.iter().any(|(id, node)| *id == ZEN_NODE_ID && node.toggled() == Some(Toggled::True))
         }),
         "AccessKit Click on ZEN_NODE_ID did not toggle Zen mode and publish updated tree"
     );
-
-    let updated = headless
-        .accessibility()
-        .latest_tree()
-        .expect("updated AccessKit tree");
-    let updated_nodes: std::collections::HashMap<_, _> = updated.nodes.into_iter().collect();
-    assert_eq!(updated_nodes[&ZEN_NODE_ID].toggled(), Some(Toggled::True));
 
     headless.inject(HeadlessEvent::WindowFocus(false));
     headless.sync_shell();
@@ -2752,11 +2745,7 @@ fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
         headless.wait_idle(timeout).unwrap();
         let (width, edge) = geometry();
         let x = edge + inset;
-        let send = |phase, x| {
-            headless.inject(HeadlessEvent::Touch { slot: 0, phase, position_logical: [x, y] });
-            headless.sync_shell();
-            headless.advance_frame();
-        };
+        let send = |phase, x| touch(&headless, 0, phase, [x, y]);
         send(InputPhase::Down, x);
         for dx in [-18., -40., -72., -110.] { send(InputPhase::Move, x + dx); }
         headless.advance_ms(300);
@@ -3121,8 +3110,10 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     };
     let mut spread = 60.0_f32;
     let mut vblank = headless.tick_vblank();
-    fingers(InputPhase::Down, spread);
     let stats = quiesce(&headless).stats;
+    let without_camera = headless.canvas().presents() as usize - stats.lock().unwrap().camera_views.len();
+    fingers(InputPhase::Down, spread);
+    quiesce(&headless);
     let mut rendered = Vec::new();
     let mut poses = Vec::new();
     for _ in 0..40 {
@@ -3150,7 +3141,7 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
         });
         headless.app().ui_settled()
             && chrome_committed
-            && stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize
+            && stats.lock().unwrap().camera_views.len() + without_camera >= headless.canvas().presents() as usize
     }), "canvas feedback never arrived");
     let (views, chromes): (Vec<[f32; 6]>, Vec<u64>) = {
         let stats = stats.lock().unwrap();
