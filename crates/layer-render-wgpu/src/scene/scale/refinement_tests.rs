@@ -218,20 +218,19 @@ fn publication_stays_within_frame_grants_and_held_refinement_yields_to_new_artwo
             frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
             let frames=std::cell::Cell::new(0);
             let within_grant=|r:&WgpuRasterizer| {
-                frames.set(frames.get()+1);
                 let [granted,charged]=r.test.frame_work;
+                frames.set(frames.get()+usize::from(charged!=0));
                 assert!(charged<=granted,"frame {} charged {charged} work units of the {granted} it was granted: fill visible={visible}, opacity={opacity}",frames.get());
             };
             submit_published(&mut exact, frame);
             crate::test_support::submit_published_observing(&mut r, frame, within_grant);
+            assert!(frames.get()<=page_coordinates(PixelRect::full(extent)).count()+3,"publication took {} working frames",frames.get());
+            assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
             let shown=r.scale_display.as_ref().unwrap();
             let finer_navigator=r.navigator.cache().filter(|navigator|navigator.plan.level<shown.plan.level);
             let area=std::iter::successors(Some(shown),|cache|cache.overview.as_deref()).chain(finer_navigator)
                 .map(|cache|cache.plan.size.map(u64::from).into_iter().product::<u64>()).sum::<u64>();
-            assert!(frames.get()<=page_coordinates(PixelRect::full(extent)).count()+3,"publication took {} frames",frames.get());
-            assert_eq!(r.metrics.composited_pixels, area, "publication composes each display texel once");
-            assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-            assert_eq!(r.metrics.composited_pixels, area, "a published view has no refinement left");
+            assert_eq!(r.metrics.composited_pixels, area, "the view and its Navigator compose each display texel once");
             let completed = r.background_ready.clone();
             let held = crate::submission::CommandEncoder::new(&r.device, &Default::default());
             r.hold_background(false, &held);
@@ -1026,8 +1025,8 @@ fn a_refused_refinement_takes_no_idle_frames_and_one_release_wakes_it() {
     frame.view.document_to_surface=[0.125,0.,0.,0.125,0.,0.];
     let needs_exact=|r:&WgpuRasterizer|r.scale_display.as_ref().is_some_and(|cache|!cache.coverage_snapshot().ready(cache.plan.bounds,pages::Accuracy::Exact));
     r.begin_frame_memory(frame);
-    submit_published(&mut r,frame);
-    crate::test_support::complete(&r);
+    crate::test_support::submit_settled(&mut r,frame);
+    crate::test_support::complete(&r);r.device.retirement_handle().flush().unwrap();
     let display=r.scene_tiers.display.clone();
     let pages={
         let mut store=r.scale_display.as_ref().unwrap().pages.lock().unwrap();

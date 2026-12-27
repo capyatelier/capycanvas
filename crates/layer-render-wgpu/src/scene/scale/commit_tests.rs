@@ -359,6 +359,7 @@ impl Attempt {
         let before_pages=committed_composite_pages(cache);
         crate::scene::scale::tests::prepare_fixture_frame(r,frame,scene);
         let prepared=cache.prepare_graph(r,frame,scene);
+        if prepared.is_ok() {cache.retain_shared_work(r,frame,scene,&r.navigator);}
         let before_branches=cache.commit_state();
         let result={let mut work=crate::test_support::work(false);prepared.and_then(|()|
             cache.render_graph(scene,r,frame,&mut Encoding {encoder:&mut encoder,commands, retained:0, budget:&mut work},Destination::View))};
@@ -706,7 +707,7 @@ fn wanted_page_inputs_release_cancelled_leases_and_preserve_source_working_capac
         let accepted=store.accepted_coordinates(&key,cache.required_input_level()).any(|coordinate|!page_rect(coordinate).intersect(region).is_empty());
         assert!(accepted || displayed || store.get(&key,region,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),"step {step}: a current-view unit must keep getting accepted or committed");
         drop(store);
-        if step%17==16 {gate.gate.release();crate::test_support::settle_decodes(&mut r);for _ in wakes.try_iter() {}}
+        if step%17==16 {gate.gate.release();crate::test_support::settle_decodes(&mut r);crate::test_support::complete(&r);for _ in wakes.try_iter() {}}
     }
 }
 

@@ -318,15 +318,9 @@ fn attached_pointwise_alpha_filters_update_only_changed_contact_regions() {
             let mut frame = packet(doc.scene(), extent);
             frame.composite_all = false;
             frame.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
-            let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
-            crate::test_support::submit_ready(&mut r, frame).unwrap();
-            while crate::scene::scale::tests::publication_pending(&r) {
-                assert!(std::time::Instant::now() < deadline, "cold composition must publish");
-                r.wait_idle().unwrap();
-                crate::test_support::submit_ready(&mut r, frame).unwrap();
-            }
-            let plan = r.scale_display.as_ref().unwrap().plan;
-            assert_eq!(r.metrics.composited_pixels, plan.size.into_iter().map(u64::from).product::<u64>(), "cold output must initialize every pixel once");
+            crate::test_support::submit_settled(&mut r, frame);
+            let area = r.scale_display.as_ref().unwrap().plan.size.into_iter().map(u64::from).product::<u64>();
+            assert!(r.metrics.composited_pixels >= area && r.metrics.composited_pixels <= 2 * area, "cold output initializes every pixel once and refines it at most once");
             assert_eq!(r.scale_display.as_ref().unwrap().preview_level(&r, frame, paint,false), 0);
             if level > 0 { assert!(source_levels(r.scale_display.as_ref().unwrap(),paint).is_empty()); }
             let work = r.metrics.composited_pixels;

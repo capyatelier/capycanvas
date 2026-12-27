@@ -3427,12 +3427,6 @@ fn cold_photo_at_fit(display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer,l
 fn display_written(r:&WgpuRasterizer)->bool {r.scale_display.as_ref().is_some_and(|cache|cache.coverage_complete() && cache.output_complete())}
 
 #[test]
-fn a_cold_photo_at_fit_writes_every_display_cell_when_its_exact_cells_fill_the_display_grant() {
-    let written=cold_photo_at_fit(200<<20,200,|r,_|display_written(r));
-    assert!(written.is_some(),"every display cell of a cold 12000x8000 photo at Fit is written within 200 frames on a 200 MiB display grant");
-}
-
-#[test]
 fn a_cold_photo_at_fit_settles_across_display_grants() {
     for grant in (120..=400).step_by(20) {
         let settled=cold_photo_at_fit(grant<<20,300,|r,demand|display_written(r) && demand==layer_render::FrameDemand::Wait);

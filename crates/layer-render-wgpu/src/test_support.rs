@@ -825,6 +825,12 @@ pub(crate) fn submit_settled_with(
     match installed { Some(wake) => r.set_preparation_wake(wake), None => r.preparation_wake = None }
 }
 
+pub(crate) fn land_decodes(r: &WgpuRasterizer) {
+    wait_until("requested decodes must land", || {
+        if r.moving_decode.as_ref().is_none_or(|(_, queue)| queue.landed()) { Ok(()) } else { Err(()) }
+    });
+}
+
 /// Upload every requested worker decode into the decoded-tile cache.
 pub(crate) fn settle_decodes(r: &mut WgpuRasterizer) {
     wait_until("requested decodes must arrive", || {

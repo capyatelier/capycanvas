@@ -2430,6 +2430,11 @@ fn large_photo_ellipse_stamp_stroke_presents_live_and_never_truncates() {
                 engine.backend_mut().wait_idle().unwrap();
                 assert!(Instant::now() < deadline);
             }
+            if engine.backend().composite_revision == rev_before {
+                crate::test_support::land_decodes(engine.backend());
+                engine.render_frame_at(ev.timestamp_ns).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
             if step < steps && engine.backend().composite_revision != rev_before {
                 rev_increments += 1;
             }

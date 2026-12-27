@@ -53,8 +53,10 @@ fn p21_hue_nondefault_ranges_and_colorize_meet_existing_reduced_graph_quality_or
             let error = quality(&display_pixels(&window), &pixels(&exact, crate::test_support::document_texture(&exact)), cache.plan, cache.texture().format());
             assert!(error[0] < 0.002 && error[1] < 0.015, "state={state} level={level} {resolution:?} error={error:?}");
             crate::test_support::assert_same_canonical(&mut window, &mut exact);
+            let idle = FramePacket { composite_all: false, reset_layers: false, ..frame };
+            crate::test_support::submit_settled(&mut window, idle);
             let updates = window.scene.as_ref().unwrap().scale_sources.entries[&paint].updates;
-            crate::test_support::submit_ready(&mut window, FramePacket { composite_all: false, reset_layers: false, ..frame }).unwrap();
+            crate::test_support::submit_ready(&mut window, idle).unwrap();
             assert_eq!(updates, window.scene.as_ref().unwrap().scale_sources.entries[&paint].updates);
             assert_presentation_mip(&window);
         }

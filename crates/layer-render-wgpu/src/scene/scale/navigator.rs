@@ -749,7 +749,7 @@ mod tests {
         let mut twins=[(),()].map(|()| {
             let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
             layer_render::CanvasRenderer::set_working_layer(&mut r,doc.working.occurrence);
-            submit_settled(&mut r,frame);r
+            submit_settled(&mut r,frame);r.navigator.clear_inherited();r
         });
         let (mut reduced,mut published,mut contacts)=(Vec::new(),Vec::new(),Vec::new());
         for step in 0..=CONTACT_FRAMES {
@@ -1337,6 +1337,7 @@ mod tests {
         while woken.try_recv().is_ok() {}
         store.gate.release();
         woken.recv_timeout(std::time::Duration::from_secs(10)).expect("the decode's completion wakes the host");
+        crate::test_support::land_decodes(&r);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);let mut woke=0;let mut approximate=false;
         while r.next_frame()==FrameDemand::Work {
             woke+=1;crate::test_support::submit_ready(&mut r,next).unwrap();crate::test_support::complete(&r);
