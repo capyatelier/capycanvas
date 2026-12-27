@@ -228,13 +228,13 @@ fn second_mode_entries(s: &UiSession<Recorder>) -> Option<Vec<(String, bool, boo
     Some(items.iter().map(|item| (item.label.to_string(), item.selected, item.enabled, item.disabled_reason.is_none())).collect())
 }
 
-const SECOND_BRUSH_MODE_NAMES: [&str; 14] = [
+const SECOND_BRUSH_MODE_NAMES: [&str; 15] = [
     "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
-    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height", "Linear Light",
 ];
-const ALL_SECOND_MODE_NAMES: [&str; 15] = [
+const ALL_SECOND_MODE_NAMES: [&str; 16] = [
     "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
-    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height", "Two colors",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height", "Linear Light", "Two colors",
 ];
 
 fn second_mode_items(s: &UiSession<Recorder>) -> Option<Vec<(String, bool)>> {

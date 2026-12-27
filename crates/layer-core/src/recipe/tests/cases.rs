@@ -266,15 +266,18 @@ fn linear_height_join_needs_version_2_and_leaves_wash_at_version_1() {
     let wash_json: Json = serde_json::from_str(&write(&wash)).unwrap();
     assert_eq!((&wash_json["version"], &wash_json["parts"][1]["combine"]), (&json!(1), &json!("wash")));
 
-    pair["parts"][1]["combine"] = json!("linear_height");
-    assert_eq!(mistakes(&pair), ["$.parts[1].combine: \"linear_height\" is not one of the words here"]);
+    for word in ["linear_height", "linear_light"] {
+        pair["version"] = json!(1);
+        pair["parts"][1]["combine"] = json!(word);
+        assert_eq!(mistakes(&pair), [format!("$.parts[1].combine: \"{word}\" is not one of the words here")]);
 
-    pair["version"] = json!(2);
-    let linear_height = opened(&pair.to_string());
-    let written = write(&linear_height);
-    let written_json: Json = serde_json::from_str(&written).unwrap();
-    assert_eq!((&written_json["version"], &written_json["parts"][1]["combine"]), (&json!(2), &json!("linear_height")));
-    assert_eq!(opened(&written), linear_height);
+        pair["version"] = json!(2);
+        let recipe = opened(&pair.to_string());
+        let written = write(&recipe);
+        let written_json: Json = serde_json::from_str(&written).unwrap();
+        assert_eq!((&written_json["version"], &written_json["parts"][1]["combine"]), (&json!(2), &json!(word)));
+        assert_eq!(opened(&written), recipe);
+    }
 }
 
 #[test]

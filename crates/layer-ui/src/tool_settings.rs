@@ -650,6 +650,7 @@ fn second_mode_label(join: SecondBrushJoin) -> MessageId {
         SecondBrushJoin::Difference => MessageId::RESOURCES_BLEND_DIFFERENCE,
         SecondBrushJoin::Divide => MessageId::RESOURCES_BLEND_DIVIDE,
         SecondBrushJoin::LinearHeight => MessageId::BRUSH_SETTINGS_SECOND_TIP_LINEAR_HEIGHT,
+        SecondBrushJoin::LinearLight => MessageId::RESOURCES_BLEND_LINEAR_LIGHT,
     }
 }
 

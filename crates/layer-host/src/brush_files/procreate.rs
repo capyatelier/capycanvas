@@ -296,16 +296,16 @@ const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 29] = {
     ]
 };
 
-const fn joins(darken: i64) -> [(i64, Join); 12] {
+const fn joins(darken: i64) -> [(i64, Join); 13] {
     use Join::*;
     [
         (0, Normal), (1, Multiply), (darken, Darken), (4, Lighten), (8, LinearBurn), (10, ColorBurn),
-        (9, ColorDodge), (11, Overlay), (20, HardMix), (6, Difference), (26, Divide), (28, LinearHeight),
+        (9, ColorDodge), (11, Overlay), (20, HardMix), (6, Difference), (22, LinearLight), (26, Divide), (28, LinearHeight),
     ]
 }
 
-const EXTENDED_JOINS: [(i64, Join); 12] = joins(34);
-const OLDER_JOINS: [(i64, Join); 12] = joins(19);
+const EXTENDED_JOINS: [(i64, Join); 13] = joins(34);
+const OLDER_JOINS: [(i64, Join); 13] = joins(19);
 
 fn join_in(values: &Values) -> Result<Join, String> {
     let (known, saved) = match number_in(values, "dualBlendModeExtended") {

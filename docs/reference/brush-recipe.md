@@ -279,6 +279,7 @@ These settings are the main brush's only.
 | `divide` | `min(1, m ÷ max(s, 1/16384))` * | Where the second brush is faint, the main one gets denser. |  |
 | `wash` | `min(m, s, clamp(3 × m + s − 1, 0, 1))` | The second brush shows in faint paint and fades as the main one gets dense. |  |
 | `linear_height` | `min(1, m × (2 − s))` | Where the second brush is faint, the main one gets denser, up to twice as dense. | version 2 |
+| `linear_light` | `clamp(m + 2 × s − 1, 0, 1)` * | Where the second brush is faint, the main one gets fainter; where dense, it gets denser. | version 2 |
 
 ## Rules
 

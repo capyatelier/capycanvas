@@ -20,7 +20,7 @@ says.
 | Source | Today | What import needs |
 | --- | --- | --- |
 | Photoshop Dual Brush | Both brushes, joined in one of the eight modes. The second has its own image or round tip, size, spacing, angle, scatter and count, and its stamps build up. **Silent:** Flip mirrors half of the stamps, which is a guess. An unknown mode or a missing second tip keeps the main brush; reported | A check of Flip against Photoshop |
-| Procreate dual brushes | Both brushes, joined in one of the twelve modes, each with its own images, pressure curves and dynamics. The older Normal becomes Normal. The second brush's color, mixing, smoothing, blend mode and burnt edges are left off. An unknown mode or a damaged second brush keeps the main brush. All reported | A check of each mode against a reference stroke |
+| Procreate dual brushes | Both brushes, joined in one of the thirteen modes, each with its own images, pressure curves and dynamics. The older Normal becomes Normal. The second brush's color, mixing, smoothing, blend mode and burnt edges are left off. An unknown mode or a damaged second brush keeps the main brush. All reported | A check of each mode against a reference stroke |
 | Clip Studio 2nd brush tip | Main brush only; reported. The second tip's values stay in `source` | Files with the second tip on, to map its settings and blend mode |
 
 Exporting to `.abr` drops the second tip.

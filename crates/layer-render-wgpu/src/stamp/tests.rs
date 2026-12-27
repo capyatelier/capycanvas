@@ -12534,9 +12534,11 @@ fn paint_frames(r: &mut WgpuRasterizer, doc: &Document, extent: [u32; 2], style:
 }
 
 fn second_tip_expected(join: layer_core::SecondBrushJoin, p: f32, s: f32, k: f32) -> f32 {
+    let damp = |j: f32| p.min(j) + (p / (4.0 / 255.0)).clamp(0.0, 1.0) * (j - p).max(0.0);
     match join {
         layer_core::SecondBrushJoin::Multiply => p * (1.0 - k + k * s),
         layer_core::SecondBrushJoin::LinearHeight => p + ((p * (2.0 - s)).min(1.0) - p) * k,
+        layer_core::SecondBrushJoin::LinearLight => p + (damp((p + 2.0 * s - 1.0).clamp(0.0, 1.0)) - p) * k,
         _ => p + (p.min(s).min((3.0 * p + s - 1.0).clamp(0.0, 1.0)) - p) * k,
     }
 }
@@ -12566,7 +12568,15 @@ fn second_tip_multiply_and_linear_height_match_their_equations_on_scalar_and_col
     use layer_core::SecondBrushJoin::*;
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    for (join, p, byte, k) in [(Multiply, 0.8, 64u8, 0.5), (Multiply, 0.6, 200, 1.0), (Wash, 0.25, 102, 1.0), (Wash, 0.7, 128, 0.6)] {
+    for (join, p, byte, k) in [
+        (Multiply, 0.8, 64u8, 0.5),
+        (Multiply, 0.6, 200, 1.0),
+        (Wash, 0.25, 102, 1.0),
+        (Wash, 0.7, 128, 0.6),
+        (LinearLight, 0.8, 64, 1.0),
+        (LinearLight, 0.3, 200, 0.5),
+        (LinearLight, 2.0 / 255.0, 255, 1.0),
+    ] {
         for varied in [false, true] {
             let doc = doc_with_color(extent, color);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -12713,6 +12723,8 @@ fn second_tip_preview_strip_applies_the_field_like_the_canvas() {
         (3, layer_core::SecondBrushJoin::Wash, 0.5),
         (4, layer_core::SecondBrushJoin::LinearHeight, 1.0),
         (5, layer_core::SecondBrushJoin::LinearHeight, 0.5),
+        (6, layer_core::SecondBrushJoin::LinearLight, 1.0),
+        (7, layer_core::SecondBrushJoin::LinearLight, 0.5),
     ] {
         let style = second_tip_style(join, k, tip.clone());
         let dual = second_tip_strip(&mut r, id, style, primaries.iter().chain(&hits).copied().collect());
@@ -12725,17 +12737,23 @@ fn second_tip_preview_strip_applies_the_field_like_the_canvas() {
         }
     }
     let half: Vec<Dab> = (0..13).map(|i| make_dab([16.0 + 8.0 * i as f32, 64.0], 16.0, [0.2, 0.2, 0.2, 1.0], 0.4, 1.0)).collect();
-    let half_off = second_tip_strip(&mut r, 6, plain, half.clone());
-    let half_lh = second_tip_strip(
-        &mut r, 7, second_tip_style(layer_core::SecondBrushJoin::LinearHeight, 1.0, tip),
-        half.iter().chain(&hits).copied().collect(),
-    );
-    for x in [28u32, 100] {
-        let p = f32::from(half_off[(64 * 128 + x) as usize]) / 255.0;
-        let s = if x < 50 { 128.0 / 255.0 } else { 0.0 };
-        let expected = second_tip_expected(layer_core::SecondBrushJoin::LinearHeight, p, s, 1.0) * 255.0;
-        let got = f32::from(half_lh[(64 * 128 + x) as usize]);
-        assert!((got - expected).abs() <= 1.5, "LinearHeight half x={x}: {got} != {expected}");
+    let half_off = second_tip_strip(&mut r, 8, plain, half.clone());
+    let dense_tip = second_tip_image(&mut r, "test:second-strip-dense", |_| 200);
+    for (id, join, strip_tip, s_in) in [
+        (9, layer_core::SecondBrushJoin::LinearHeight, tip, 128.0 / 255.0),
+        (10, layer_core::SecondBrushJoin::LinearLight, dense_tip, 200.0 / 255.0),
+    ] {
+        let half_dual = second_tip_strip(
+            &mut r, id, second_tip_style(join, 1.0, strip_tip),
+            half.iter().chain(&hits).copied().collect(),
+        );
+        for x in [28u32, 100] {
+            let p = f32::from(half_off[(64 * 128 + x) as usize]) / 255.0;
+            let s = if x < 50 { s_in } else { 0.0 };
+            let expected = second_tip_expected(join, p, s, 1.0) * 255.0;
+            let got = f32::from(half_dual[(64 * 128 + x) as usize]);
+            assert!((got - expected).abs() <= 1.5, "{join:?} half x={x}: {got} != {expected}");
+        }
     }
 }
 

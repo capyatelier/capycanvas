@@ -62,7 +62,7 @@ fn imported_again(read: &ReadBrushArchive, recipe: &Recipe) -> Recipe {
 #[test]
 fn procreate_joins_have_one_list_for_new_brushes_and_one_for_older() {
     use Join::*;
-    let shared = [(0, Normal), (1, Multiply), (4, Lighten), (6, Difference), (8, LinearBurn), (9, ColorDodge), (10, ColorBurn), (11, Overlay), (20, HardMix), (26, Divide), (28, LinearHeight)];
+    let shared = [(0, Normal), (1, Multiply), (4, Lighten), (6, Difference), (8, LinearBurn), (9, ColorDodge), (10, ColorBurn), (11, Overlay), (20, HardMix), (22, LinearLight), (26, Divide), (28, LinearHeight)];
     let second = second_archive(&json!({ "name": "Second" }));
     for (key, own, other) in [("dualBlendModeExtended", 34, 19), ("dualBlendMode", 19, 34)] {
         for (code, join) in shared.into_iter().chain([(own, Darken)]) {
@@ -385,7 +385,7 @@ fn imported_procreate_and_photoshop_pairs_compile_save_reopen_and_paint() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200u8; 256]).unwrap();
     let grain = layer_core::tip_masks::encode_tip_png(16, 16, &(0..256u32).map(|i| ((i * 17) % 256) as u8).collect::<Vec<_>>()).unwrap();
     let second = second_archive(&json!({ "name": "Second", "maxSize": 0.25, "minSize": 0.0625, "plotSpacing": 0.2, "bundledGrainPath": "Grain.png" }));
-    for code in [0, 1, 4, 6, 8, 9, 10, 11, 20, 26, 28, 34] {
+    for code in [0, 1, 4, 6, 8, 9, 10, 11, 20, 22, 26, 28, 34] {
         let main = json!({ "name": format!("Procreate-{code}"), "dualBlendModeExtended": code, "maxSize": 0.4, "minSize": 0.1, "plotSpacing": 0.15, "dynamicsMix": if code == 1 { 0.4 } else { 0.0 } });
         let read = read_pair(&main, &second, &[("Shape.png", &shape), ("Sub01/Shape.png", &shape), ("Sub01/Grain.png", &grain)]);
         paint_recipes(&read, "procreate");

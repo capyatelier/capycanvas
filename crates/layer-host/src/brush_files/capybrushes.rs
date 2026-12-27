@@ -793,13 +793,28 @@ mod tests {
         let wash_manifest: Json = serde_json::from_slice(&wash.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap().manifest().unwrap()).unwrap();
         assert_eq!(wash_manifest["version"], json!(5));
 
-        let linear_height: ToolMemory = serde_json::from_value(json!({"overrides": {stamp.to_string(): {"second_mode": layer_core::SecondBrushJoin::LinearHeight as u8}}})).unwrap();
-        let linear_height_pack = linear_height.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
-        let linear_height_manifest: Json = serde_json::from_slice(&linear_height_pack.manifest().unwrap()).unwrap();
-        assert_eq!(linear_height_manifest["version"], json!(6));
-        let mut linear_height_bytes = Vec::new();
-        write_capybrushes(&mut linear_height_bytes, &linear_height_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
-        let linear_height_back = read(&linear_height_bytes).unwrap();
-        assert_eq!(restored(linear_height_back.pack).brush(stamp).unwrap().second_brush.unwrap().join, layer_core::SecondBrushJoin::LinearHeight);
+        for join in [layer_core::SecondBrushJoin::LinearHeight, layer_core::SecondBrushJoin::LinearLight] {
+            let tools: ToolMemory = serde_json::from_value(json!({"overrides": {stamp.to_string(): {"second_mode": join as u8, "size": 32.0}}})).unwrap();
+            let pack = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+            let manifest: Json = serde_json::from_slice(&pack.manifest().unwrap()).unwrap();
+            assert_eq!(manifest["version"], json!(6), "{join:?}");
+            let mut bytes = Vec::new();
+            write_capybrushes(&mut bytes, &pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+            let back = read(&bytes).unwrap();
+            assert_eq!(restored(back.pack).brush(stamp).unwrap().second_brush.unwrap().join, join, "{join:?}");
+        }
+
+        let unknown_mode_files: Vec<(String, Vec<u8>)> = unzip(&sharp_bytes).into_iter().map(|(name, mut data)| {
+            if name == "manifest.json" {
+                data = change_json(&mut data, |json| {
+                    json["library"]["brushes"]["builtin:Paintbrush"] = json!({"changes": {"settings": {"second_mode": 99.0, "size": 32.0}}});
+                });
+            }
+            (name, data)
+        }).collect();
+        let unknown_back = read(&zip(&unknown_mode_files)).unwrap();
+        let unknown_tools = restored(unknown_back.pack);
+        assert_eq!(unknown_tools.brush(stamp).unwrap().diameter, 32.0);
+        assert!(unknown_tools.brush(stamp).unwrap().active_second_brush().is_none());
     }
 }

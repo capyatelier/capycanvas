@@ -248,6 +248,7 @@ fn join_expected(join: SecondBrushJoin, m: f32, s: f32, k: f32) -> f32 {
         SecondBrushJoin::Difference => damp((m - s).abs()),
         SecondBrushJoin::Divide => damp((m / s.max(1.0 / 16384.0)).min(1.0)),
         SecondBrushJoin::LinearHeight => (m * (2.0 - s)).min(1.0),
+        SecondBrushJoin::LinearLight => damp((m + 2.0 * s - 1.0).clamp(0.0, 1.0)),
         SecondBrushJoin::Off | SecondBrushJoin::Normal => m,
     };
     m + (raw - m) * k
@@ -826,6 +827,20 @@ fn second_brush_every_join_finish_second_and_two_colors() {
         let got = eval_gpu(LinearHeight, m, s, k);
         assert!((got - want).abs() < 1e-3, "LinearHeight m={m} s={s} k={k}: got {got} expected {want}");
     }
+    for (m, s, k, want) in [
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, 1.0, 1.0, 0.0),
+        (1.0, 0.25, 1.0, 0.5),
+        (0.6, 0.5, 1.0, 0.6),
+        (0.4, 0.75, 1.0, 0.9),
+        (0.8, 0.9, 1.0, 1.0),
+        (0.5, 0.0, 1.0, 0.0),
+        (0.5, 0.0, 0.5, 0.25),
+        (0.4, 0.8, 0.5, 0.7),
+    ] {
+        let got = eval_gpu(LinearLight, m, s, k);
+        assert!((got - want).abs() < 1e-3, "LinearLight m={m} s={s} k={k}: got {got} expected {want}");
+    }
     assert_eq!(eval_gpu(Wash, 0.5, 0.0, 1.0), 0.0, "Wash keeps zero on empty second mask");
 
     assert_eq!(eval_gpu(ColorBurn, 65534.0 / 65535.0, 0.0, 1.0), 0.0, "ColorBurn at s=0, m<1 must be 0");
@@ -834,7 +849,7 @@ fn second_brush_every_join_finish_second_and_two_colors() {
     assert!((eval_gpu(HardMix, 0.5, 0.5, 1.0) - 1.0).abs() < 1e-4, "HardMix m+s==1 must be 1");
 
     let faint_m = 2.0 / 255.0;
-    for starred in [Lighten, ColorDodge, HardMix, Difference, Divide] {
+    for starred in [Lighten, ColorDodge, HardMix, Difference, Divide, LinearLight] {
         let got_inc = eval_gpu(starred, faint_m, 1.0, 1.0);
         let exp_inc = join_expected(starred, faint_m, 1.0, 1.0);
         assert!((got_inc - exp_inc).abs() < 2e-3, "starred {starred:?} damped increase: got {got_inc} expected {exp_inc}");

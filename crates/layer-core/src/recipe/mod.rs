@@ -71,7 +71,7 @@ closed_words! {
     pub enum Join {
         Normal "normal", Multiply "multiply", Darken "darken", Lighten "lighten", LinearBurn "linear_burn", ColorBurn "color_burn",
         ColorDodge "color_dodge", Overlay "overlay", HardMix "hard_mix", Difference "difference", Divide "divide", Wash "wash",
-        LinearHeight "linear_height",
+        LinearHeight "linear_height", LinearLight "linear_light",
     }
     pub enum ColorSpace { Srgb "srgb", SrgbLinear "srgb-linear", DisplayP3 "display-p3" }
 }
@@ -183,6 +183,7 @@ impl Join {
             Self::Divide => "min(1, m ÷ max(s, 1/16384))",
             Self::Wash => "min(m, s, clamp(3 × m + s − 1, 0, 1))",
             Self::LinearHeight => "min(1, m × (2 − s))",
+            Self::LinearLight => "clamp(m + 2 × s − 1, 0, 1)",
         }
     }
 
@@ -201,6 +202,7 @@ impl Join {
             Self::Divide => "Where the second brush is faint, the main one gets denser.",
             Self::Wash => "The second brush shows in faint paint and fades as the main one gets dense.",
             Self::LinearHeight => "Where the second brush is faint, the main one gets denser, up to twice as dense.",
+            Self::LinearLight => "Where the second brush is faint, the main one gets fainter; where dense, it gets denser.",
         }
     }
 
@@ -219,6 +221,7 @@ impl Join {
             Self::Divide => crate::SecondBrushJoin::Divide,
             Self::Wash => crate::SecondBrushJoin::Wash,
             Self::LinearHeight => crate::SecondBrushJoin::LinearHeight,
+            Self::LinearLight => crate::SecondBrushJoin::LinearLight,
         }
     }
 
@@ -238,6 +241,7 @@ impl Join {
             crate::SecondBrushJoin::Divide => Some(Self::Divide),
             crate::SecondBrushJoin::Wash => Some(Self::Wash),
             crate::SecondBrushJoin::LinearHeight => Some(Self::LinearHeight),
+            crate::SecondBrushJoin::LinearLight => Some(Self::LinearLight),
         }
     }
 }

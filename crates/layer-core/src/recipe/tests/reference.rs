@@ -98,7 +98,7 @@ fn page() -> String {
     out += "`m` is the paint of the main brush at a pixel, `s` that of the second one, both from 0 to 1. `result = m × (1 − strength) + join × strength`. \
         A join with * gives less where `m` is faint: with `j` from the table, `join = min(m, j) + min(1, m ÷ (4/255)) × max(j − m, 0)`.\n\n";
     out += &table_of(&["`combine`", "`join`", "What it does", "Needs"], Join::ALL.iter().map(|join| {
-        let faint = matches!(join, Join::Lighten | Join::ColorDodge | Join::HardMix | Join::Difference | Join::Divide);
+        let faint = matches!(join, Join::Lighten | Join::ColorDodge | Join::HardMix | Join::Difference | Join::Divide | Join::LinearLight);
         let needs = if join.version() > 1 { format!("version {}", join.version()) } else { String::new() };
         vec![format!("`{}`", join.id()), format!("`{}`{}", join.formula(), if faint { " *" } else { "" }), join.means().into(), needs]
     }));
