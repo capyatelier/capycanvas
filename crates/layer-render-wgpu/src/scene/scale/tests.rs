@@ -3076,8 +3076,8 @@ fn pan_behind_a_presentation(presentation_ms: f64, interval_ms: f64, steps: usiz
     crate::test_support::submit_published(&mut r, frame);
     frame.reset_layers = false;
     let mut presentations: Vec<_> = {
-        let (_, calibrated, raw) = crate::test_support::bounded_outstanding_gpu_work(&r);
-        let divisor = (calibrated() / presentation_ms).round().max(1.) as u32;
+        let (_, milliseconds, raw) = crate::test_support::bounded_outstanding_gpu_work(&r);
+        let divisor = (milliseconds / presentation_ms).round().max(1.) as u32;
         (0..256).map(|_| raw(divisor)).collect()
     };
     let mut presenter = crate::ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap();

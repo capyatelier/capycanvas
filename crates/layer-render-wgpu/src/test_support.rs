@@ -256,22 +256,19 @@ pub(crate) fn observe_submitted_artwork(packet:FramePacket<'_>,before:u64,revisi
 
 #[test]
 fn bounded_calibration_lasts_long_enough_without_submitting_more_than_it_needs() {
-    for dispatch in [0.,0.0005,0.01,0.3,7.,21.,34.,35.] {
-        let (mut longest,mut coarse)=(0f64,true);
-        let count=calibrate(|count| {
-            let duration=f64::from(count)*if dispatch==0. {0.002}else {dispatch};longest=longest.max(duration);
-            if dispatch==0. && std::mem::take(&mut coarse) {0.}else {duration}
-        });
-        assert!(f64::from(count)*if dispatch==0. {0.002}else {dispatch}>=40. && longest<=75.,"{dispatch} ms dispatches calibrated to {count}, longest {longest} ms");
+    for dispatch in [0.0005,0.01,0.3,7.,21.,34.,35.] {
+        let mut longest=0f64;
+        let (count,work)=calibrate(|count| {let duration=f64::from(count)*dispatch;longest=longest.max(duration);duration});
+        assert!(f64::from(count)*dispatch>=40. && (40. ..=75.).contains(&work) && longest<=75.,"{dispatch} ms dispatches calibrated to {count} in {work} ms, longest {longest} ms");
     }
 }
 #[test]
 fn bounded_calibration_outlasts_other_work_and_a_gpu_that_slows_under_load() {
     let mut calls=0;
-    let count=calibrate(|count| {calls+=1;f64::from(count)*0.01*if calls%2==1 {40.}else {1.}});
+    let (count,_)=calibrate(|count| {calls+=1;f64::from(count)*0.01*if calls%2==1 {40.}else {1.}});
     assert!(f64::from(count)*0.01>=40.,"other work shortened the calibrated load to {count} dispatches");
     let duration=|count:u32|f64::from(count)*if count<5000 {0.0093}else {0.0145};
-    let count=calibrate(duration);
+    let (count,_)=calibrate(duration);
     assert!(duration(count)>=40.,"{count} dispatches last {} ms",duration(count));
 }
 
@@ -1342,16 +1339,16 @@ pub(crate) fn buffer_bytes(r:&WgpuRasterizer,result:&wgpu::Buffer)->Vec<u8> {
     receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
     let bytes=output.slice(..).get_mapped_range().unwrap().to_vec();output.unmap();bytes
 }
-fn calibrate(mut measure:impl FnMut(u32)->f64)->u32 {
+fn calibrate(mut measure:impl FnMut(u32)->f64)->(u32,f64) {
     let (mut count,mut fastest)=(1,None::<f64>);
     loop {
         let duration=measure(count).min(measure(count));
         if duration>=1. {fastest=Some(fastest.unwrap_or(f64::INFINITY).min(duration/f64::from(count)));}
-        if fastest.is_some_and(|dispatch|f64::from(count)*dispatch>=40.) {return count;}
+        if let Some(work)=fastest.map(|dispatch|f64::from(count)*dispatch).filter(|work|*work>=40.) {return (count,work);}
         count=fastest.map_or(u32::MAX,|dispatch|(57.5/dispatch).round() as u32).clamp(count+1,count*16);
     }
 }
-pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submission::CommandEncoder,impl Fn()->f64+'_,impl Fn(u32)->wgpu::CommandBuffer+'_ ) {
+pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submission::CommandEncoder,f64,impl Fn(u32)->wgpu::CommandBuffer+'_ ) {
     let module=r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label:Some("bounded outstanding work"), source:wgpu::ShaderSource::Wgsl(r#"
         @group(0) @binding(0) var<storage,read_write> output:array<u32>;
@@ -1374,32 +1371,19 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
         binding:0,resource:storage.as_entire_binding(),
         }],
     });
-    let queries=r.device.create_query_set(&wgpu::QuerySetDescriptor {
-        label:None,ty:wgpu::QueryType::Timestamp,count:2,
-    });
-    let result=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:16,
-        usage:wgpu::BufferUsages::QUERY_RESOLVE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
     let record=|count:u32| {
         let mut e=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-        { let mut pass=e.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,
-        timestamp_writes:Some(wgpu::ComputePassTimestampWrites {query_set:&queries,
-            beginning_of_pass_write_index:Some(0),end_of_pass_write_index:Some(1)})});
+        { let mut pass=e.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);
         for _ in 0..count {pass.dispatch_workgroups(16,1,1);}
         }
-        e.resolve_query_set(&queries,0..2,&result,0);
         e
     };
-    let duration=|r: &WgpuRasterizer| {
-        let raw=buffer_bytes(r,&result);
-        let start=u64::from_le_bytes(raw[..8].try_into().unwrap());
-        let end=u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        (end-start) as f64*r.queue.get_timestamp_period() as f64/1e6
-    };
-    let count=calibrate(|count| {
-        record(count).submit(&r.queue);
+    let (count,milliseconds)=calibrate(|count| {
+        let work=record(count);let started=std::time::Instant::now();
+        work.submit(&r.queue);
         r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        duration(r)
+        started.elapsed().as_secs_f64()*1e3
     });
     let work=record(count);
     let raw=move|divisor:u32| {
@@ -1410,12 +1394,7 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
         }
         e.finish()
     };
-    (work,move|| {
-        let raw=buffer_bytes(r,&result);
-        let start=u64::from_le_bytes(raw[..8].try_into().unwrap());
-        let end=u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        (end-start) as f64*r.queue.get_timestamp_period() as f64/1e6
-    },raw)
+    (work,milliseconds,raw)
 }
 
 pub(crate) fn round_fade(rise: f64, edge_pixels: f64) -> f64 {

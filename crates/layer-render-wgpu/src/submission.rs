@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn bare_submit_and_destroy_do_not_wait_on_the_poll_owner() {
         let r=renderer();
-        let (outstanding,duration,_raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
+        let (outstanding,milliseconds,_raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
         let victim=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:4,
             usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let upload_buffer=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:4,
@@ -654,7 +654,7 @@ mod tests {
         let _submitted=r.queue.submit([upload.finish()]);
         let returned=start.elapsed();
         r.device.request_poll();
-        let busy=std::time::Duration::from_secs_f64(duration()/1e3);
+        let busy=std::time::Duration::from_secs_f64(milliseconds/1e3);
         assert!(returned<busy/4,"destroying a buffer and submitting took {returned:?} with {busy:?} of GPU work in flight");
     }
     #[test]

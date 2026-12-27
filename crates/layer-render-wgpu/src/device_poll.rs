@@ -525,10 +525,10 @@ mod tests {
                 let _=completed.send(());
             });r.device.request_poll();
         };
-        for _ in 0..3 {submit();}sustaining.store(true,Ordering::Release);
+        const QUEUED:usize=8;for _ in 0..QUEUED {submit();}sustaining.store(true,Ordering::Release);
         let start=Instant::now();let end=start+Duration::from_secs(2);
         let (reference,reference_done)=mpsc::channel();let (joined,join_done)=mpsc::channel();
-        let mut closing=None;let mut joined_at=None;let mut sent=3;let mut producer_error=None;
+        let mut closing=None;let mut joined_at=None;let mut sent=QUEUED;let mut producer_error=None;
         while Instant::now()<end && sent<1024 {
             if closing.is_none() && start.elapsed()>=Duration::from_millis(100) {
                 let binding=r.device.poll_binding();let queue=r.queue.clone();let reference=reference.clone();let joined=joined.clone();
