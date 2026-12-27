@@ -304,6 +304,7 @@ fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
+fn job_timer() -> u64 { ctk::hash_key("running-job") }
 
 fn brush_loading_key(snap: &UiSnapshot) -> u64 {
     ctk::hash_key((
@@ -336,27 +337,28 @@ pub(crate) fn sync_brush_loading_notice_in(
     let was_shown = state.brush_loading_notice.shown().is_some();
     let uncovered = canvas_uncovered(state, snap, now_ns);
     let loading = snap.brush_loading.filter(|_| uncovered);
-    let next = state.brush_loading_notice.step(brush_loading_key(snap), loading, uncovered, due, now_ns);
+    let complete = |loading: layer_ui::BrushLoadingView| layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) };
+    let next = state.brush_loading_notice.step(brush_loading_key(snap), loading, complete, uncovered, due, now_ns);
     components.schedule(brush_loading_timer(), next.map(|at| (at, ctk::Update::intent(AppIntent::BrushLoadingDue))));
     let changed = was_shown != state.brush_loading_notice.shown().is_some();
     state.pending_full_redraw |= changed;
     changed
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) enum BrushLoadingNotice {
+#[derive(Default)]
+pub(crate) enum LoadingNotice<T> {
     #[default]
     Idle,
     Pending { since_ns: u64, key: u64 },
-    Visible { since_ns: u64, key: u64, loading: layer_ui::BrushLoadingView, settled: bool },
+    Visible { since_ns: u64, key: u64, loading: T, settled: bool },
 }
 
-impl BrushLoadingNotice {
-    fn step(&mut self, key: u64, loading: Option<layer_ui::BrushLoadingView>, uncovered: bool, due: bool, now_ns: u64) -> Option<u64> {
+impl<T: Clone> LoadingNotice<T> {
+    fn step(&mut self, key: u64, loading: Option<T>, complete: impl FnOnce(T) -> T, uncovered: bool, due: bool, now_ns: u64) -> Option<u64> {
         *self = if !uncovered {
             Self::Idle
         } else {
-            match (*self, loading) {
+            match (std::mem::take(self), loading) {
                 (Self::Idle, Some(_)) => Self::Pending { since_ns: now_ns, key },
                 (Self::Pending { key: prev, .. }, Some(_)) if prev != key => Self::Pending { since_ns: now_ns, key },
                 (Self::Pending { .. }, Some(loading)) if due => Self::Visible { since_ns: now_ns, key, loading, settled: false },
@@ -365,21 +367,25 @@ impl BrushLoadingNotice {
                 (Self::Visible { key: prev, .. }, None) if prev != key => Self::Idle,
                 (Self::Visible { since_ns, settled, .. }, Some(loading)) => Self::Visible { since_ns, key, loading, settled: settled || due },
                 (Self::Visible { since_ns, loading, settled: false, .. }, None) if !due => {
-                    Self::Visible { since_ns, key, loading: layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) }, settled: false }
+                    Self::Visible { since_ns, key, loading: complete(loading), settled: false }
                 }
                 (_, None) => Self::Idle,
             }
         };
         match *self {
-            Self::Pending { since_ns, .. } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_SHOW_DELAY_NS)),
-            Self::Visible { since_ns, settled: false, .. } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_MIN_SHOWN_NS)),
+            Self::Pending { since_ns, .. } => Some(since_ns.saturating_add(layer_ui::LOADING_SHOW_DELAY_NS)),
+            Self::Visible { since_ns, settled: false, .. } => Some(since_ns.saturating_add(layer_ui::LOADING_MIN_SHOWN_NS)),
             _ => None,
         }
     }
 
-    pub(crate) fn shown(&self) -> Option<layer_ui::BrushLoadingView> {
-        match *self {
-            Self::Visible { loading, .. } => Some(loading),
+    fn settle(&mut self) {
+        if let Self::Visible { settled, .. } = self { *settled = true; }
+    }
+
+    pub(crate) fn shown(&self) -> Option<T> {
+        match self {
+            Self::Visible { loading, .. } => Some(loading.clone()),
             _ => None,
         }
     }
@@ -501,7 +507,9 @@ pub(crate) struct HostState {
     pub(crate) reports: SessionReports,
     pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) command_bar_settle: BarSettle,
-    pub(crate) brush_loading_notice: BrushLoadingNotice,
+    pub(crate) brush_loading_notice: LoadingNotice<layer_ui::BrushLoadingView>,
+    running_job: Option<Arc<layer_ui::snapshot::RequestProgress>>,
+    job_notice: LoadingNotice<Arc<layer_ui::snapshot::RequestProgress>>,
     pub(crate) settings_bar_morph: ctk::SurfaceMorph<SettingsBarFace>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
@@ -610,7 +618,9 @@ impl HostState {
             reports: SessionReports::default(),
             settings_bar_motion: SettingsBarMotion::default(),
             command_bar_settle: BarSettle::default(),
-            brush_loading_notice: BrushLoadingNotice::Idle,
+            brush_loading_notice: LoadingNotice::Idle,
+            running_job: None,
+            job_notice: LoadingNotice::Idle,
             settings_bar_morph: ctk::SurfaceMorph::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
@@ -2830,6 +2840,18 @@ impl WorkspaceHost {
     }
 
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
+        self.state.running_job = next.progress.clone();
+        self.present_snapshot(next, false, now_ns)
+    }
+
+    fn present_snapshot(&mut self, mut next: Arc<UiSnapshot>, job_due: bool, now_ns: u64) -> bool {
+        let asks = crate::dialogs::OpenDialog::of(&next).is_some() || pending_close_confirm(&next.host.requests).is_some();
+        let running = self.state.running_job.clone();
+        let may_show = running.is_some() || !asks;
+        let wake = self.state.job_notice.step(0, running, |job| job, may_show, job_due, now_ns);
+        self.components.schedule(job_timer(), wake.map(|at| (at, ctk::Update::intent(AppIntent::JobNoticeDue))));
+        let shown = self.state.job_notice.shown();
+        if next.progress != shown { Arc::make_mut(&mut next).progress = shown; }
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
         let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
         let (notice, shown) = (notice_id(&next), self.state.snapshot.as_deref().and_then(notice_id));
@@ -3253,7 +3275,10 @@ impl WorkspaceHost {
                             out.ops.push(ui(action));
                         }
                     }
-                    AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
+                    AppIntent::Session(command) => {
+                        if matches!(command, SessionCommand::CancelRequest(_)) { self.state.job_notice.settle(); }
+                        out.ops.push(AppOutputOp::Action(command));
+                    }
                     AppIntent::Copy { text, target } => {
                         out.ops.push(AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)));
                         self.state.copied = Some(target);
@@ -3270,6 +3295,13 @@ impl WorkspaceHost {
                     }
                     AppIntent::BrushLoadingDue => {
                         if let Some(snap) = self.state.snapshot.clone() && self.sync_brush_loading_notice(&snap, true, now_ns) {
+                            out.needs_rebuild = true;
+                            out.a11y_changed = true;
+                        }
+                    }
+                    AppIntent::JobNoticeDue => {
+                        let latest = self.state.closing_document.as_ref().map(|closing| closing.latest.clone()).or_else(|| self.state.snapshot.clone());
+                        if let Some(snap) = latest && self.present_snapshot(snap, true, now_ns) {
                             out.needs_rebuild = true;
                             out.a11y_changed = true;
                         }

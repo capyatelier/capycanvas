@@ -59,6 +59,7 @@ pub(crate) enum AppIntent {
     Copy { text: String, target: CopyTarget },
     CopyEnded,
     BrushLoadingDue,
+    JobNoticeDue,
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem>, button: bool },

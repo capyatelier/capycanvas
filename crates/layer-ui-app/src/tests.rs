@@ -13266,13 +13266,73 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
 
     let mut saving = (*snap).clone();
     saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
-    host.update_snapshot(Arc::new(saving), 7_000_000);
-    host.build_scene([1200.0, 900.0], 1.0, Some(true), 7_000_000);
+    show_job(&mut host, &Arc::new(saving), 1_000_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 1_000_000_000);
     let cancel = node_center(&mut host, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID);
-    let pressed = host.pointer_click(cancel, [1200.0, 900.0], 8_000_000);
+    let pressed = host.pointer_click(cancel, [1200.0, 900.0], 1_001_000_000);
     assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
-    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 1_002_000_000);
     assert!(matches!(escaped.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
+}
+
+fn show_job(host: &mut WorkspaceHost, running: &Arc<UiSnapshot>, shown_at: u64) {
+    host.update_snapshot(running.clone(), shown_at - layer_ui::LOADING_SHOW_DELAY_NS);
+    assert!(host.tick_timers(shown_at).needs_rebuild, "the job's window opens once the job has lasted a while");
+}
+
+#[test]
+fn a_quick_job_never_dims_the_app_and_a_slower_one_stays_up_long_enough_to_read() {
+    use layer_ui_kit::components::header::ids::{PROGRESS_CANCEL_NODE_ID, PROGRESS_DIALOG_NODE_ID};
+    let (ms, viewport) = (1_000_000, [1200.0, 900.0]);
+    let (delay, held) = (layer_ui::LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.set_reduced_motion(true);
+    let idle = snap_from(&mut session, None, 1);
+    let mut importing = (*idle).clone();
+    importing.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Importing brushes".into(), cancellable: true }));
+    let importing = Arc::new(importing);
+    let open = |host: &mut WorkspaceHost, t: u64| {
+        host.build_scene(viewport, 1.0, Some(true), t);
+        let shown = host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == PROGRESS_DIALOG_NODE_ID);
+        assert_eq!(shown, crate::overlays::modal_open(host.snapshot().unwrap()), "only a visible window holds back input");
+        shown
+    };
+    host.update_snapshot(idle.clone(), 0);
+
+    host.update_snapshot(importing.clone(), 10 * ms);
+    assert!(!open(&mut host, 10 * ms), "a job that just started leaves the app as it is");
+    host.update_snapshot(importing.clone(), 200 * ms);
+    host.update_snapshot(idle.clone(), 10 * ms + delay - ms);
+    host.tick_timers(10 * ms + delay);
+    assert!(!open(&mut host, 10 * ms + delay), "a quick job never opens its window");
+
+    let shown_at = 1_000 * ms;
+    show_job(&mut host, &importing, shown_at);
+    assert!(open(&mut host, shown_at));
+    host.update_snapshot(idle.clone(), shown_at + 20 * ms);
+    assert!(open(&mut host, shown_at + 20 * ms), "a window that opened stays up long enough to read");
+    host.tick_timers(shown_at + held);
+    assert!(!open(&mut host, shown_at + held));
+
+    let shown_at = 2_000 * ms;
+    show_job(&mut host, &importing, shown_at);
+    assert!(open(&mut host, shown_at));
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&idle), 2), shown_at + 20 * ms);
+    host.build_scene(viewport, 1.0, Some(true), shown_at + 20 * ms);
+    assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID), "a dialog that follows the job is never covered");
+    host.update_snapshot(idle.clone(), shown_at + 40 * ms);
+
+    let shown_at = 3_000 * ms;
+    show_job(&mut host, &importing, shown_at);
+    assert!(open(&mut host, shown_at));
+    let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
+    let pressed = host.pointer_click(cancel, viewport, shown_at + 50 * ms);
+    assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
+    host.update_snapshot(idle.clone(), shown_at + 60 * ms);
+    assert!(!open(&mut host, shown_at + 60 * ms), "Cancel closes the window as soon as the job stops");
 }
 
 fn surface_motion(host: &WorkspaceHost, built: &crate::BuiltScene, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {
@@ -13315,22 +13375,25 @@ fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_unde
     };
     show(&mut host, &idle, 0);
     let dialog = PropertyTarget::Surface(PROGRESS_DIALOG_NODE_ID);
-    let opened = show(&mut host, &saving, 10 * ms);
+    let at = 1_000 * ms;
+    show_job(&mut host, &saving, at);
+    let opened = host.build_scene(viewport, 1.0, Some(true), at);
     assert!(opened.animating);
     assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.floating_sheet_scale)));
     let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, 10 * ms + 1);
-    let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, cancel, viewport, 10 * ms + 2);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, at + 1);
+    let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, cancel, viewport, at + 2);
     assert!(matches!(released.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
     let emphasized = motion.emphasized.as_nanos() as u64;
-    let (opacity, scale, _) = surface_motion_at(&mut host, 10 * ms + emphasized / 2, &dialog).unwrap();
+    let (opacity, scale, _) = surface_motion_at(&mut host, at + emphasized / 2, &dialog).unwrap();
     assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.floating_sheet_scale && scale < 1.0, "{opacity} {scale}");
-    assert_eq!(surface_motion_at(&mut host, 10 * ms + dialog_spring_ns(true), &dialog), None);
-    let closed = show(&mut host, &idle, 20 * ms);
+    assert_eq!(surface_motion_at(&mut host, at + dialog_spring_ns(true), &dialog), None);
+    let closed = show(&mut host, &idle, at + 10 * ms);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
     assert_eq!(surface_motion(&host, &closed, &dialog), None);
     host.set_reduced_motion(true);
-    let reduced = show(&mut host, &saving, 30 * ms);
+    show_job(&mut host, &saving, 2 * at);
+    let reduced = host.build_scene(viewport, 1.0, Some(true), 2 * at);
     assert_eq!(surface_motion(&host, &reduced, &dialog), None);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == PROGRESS_DIALOG_NODE_ID));
 }
@@ -13339,7 +13402,7 @@ fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_unde
 fn alerts_rise_as_bottom_sheets_at_450_px_wide_or_360_px_tall_and_open_as_floating_dialogs_beyond() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui_kit::components::header::ids::PROGRESS_DIALOG_NODE_ID;
-    let (motion, ms) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000);
+    let (motion, ms, at) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, 1_000_000_000);
     let spring = ctk::Transition::spring(ctk::AnimProp::Translation, motion.bottom_sheet.curve());
     let dialog = PropertyTarget::Surface(PROGRESS_DIALOG_NODE_ID);
     for (viewport, sheet) in [([450.0, 800.0], true), ([451.0, 800.0], false), ([900.0, 360.0], true), ([900.0, 361.0], false)] {
@@ -13350,8 +13413,8 @@ fn alerts_rise_as_bottom_sheets_at_450_px_wide_or_360_px_tall_and_open_as_floati
         saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
         host.update_snapshot(idle, 0);
         host.build_scene(viewport, 1.0, Some(true), 0);
-        host.update_snapshot(Arc::new(saving), 10 * ms);
-        let opened = host.build_scene(viewport, 1.0, Some(true), 10 * ms);
+        show_job(&mut host, &Arc::new(saving), at);
+        let opened = host.build_scene(viewport, 1.0, Some(true), at);
         let (opacity, scale, offset) = surface_motion(&host, &opened, &dialog).expect("the alert opens with motion");
         if !sheet {
             assert_eq!((opacity, scale), (0.0, motion.floating_sheet_scale), "{viewport:?} floats");
@@ -13361,7 +13424,7 @@ fn alerts_rise_as_bottom_sheets_at_450_px_wide_or_360_px_tall_and_open_as_floati
         let travel = offset[1];
         assert!(travel > 100.0, "from below the window: {travel}");
         for sampled in [30, 60, 120] {
-            let (_, _, offset) = surface_motion_at(&mut host, 10 * ms + sampled * ms, &dialog).expect("still rising");
+            let (_, _, offset) = surface_motion_at(&mut host, at + sampled * ms, &dialog).expect("still rising");
             let expected = travel * (1.0 - spring.progress(sampled * ms).unwrap());
             assert!((offset[1] - expected).abs() < travel * 0.03, "{viewport:?} at {sampled} ms: {} vs {expected}", offset[1]);
         }
@@ -14113,20 +14176,27 @@ fn closed_dialogs_spring_out_while_input_reaches_what_is_beneath_and_close_insta
         host.build_scene(viewport, 1.0, Some(true), t)
     };
     let close = dialog_spring_ns(false);
+    let read = |host: &mut WorkspaceHost, shown_at: u64| {
+        show_job(host, &saving, shown_at);
+        host.build_scene(viewport, 1.0, Some(true), shown_at);
+        host.tick_timers(shown_at + layer_ui::LOADING_MIN_SHOWN_NS);
+        host.build_scene(viewport, 1.0, Some(true), shown_at + dialog_spring_ns(true).max(layer_ui::LOADING_MIN_SHOWN_NS));
+    };
     host.set_reduced_motion(true);
-    show(&mut host, &saving, 0);
+    show(&mut host, &idle, 0);
+    read(&mut host, 1_000 * ms);
     let card = node_bounds(&host, PROGRESS_DIALOG_NODE_ID);
-    assert!(!fading_over(&show(&mut host, &idle, ms), card), "reduced motion closes at once");
+    assert!(!fading_over(&show(&mut host, &idle, 3_000 * ms), card), "reduced motion closes at once");
     host.set_reduced_motion(false);
-    show(&mut host, &saving, 10 * ms);
-    host.build_scene(viewport, 1.0, Some(true), 10 * ms + dialog_spring_ns(true));
+    read(&mut host, 4_000 * ms);
     let menu = host.target_rect(TargetQuery::MainMenu).unwrap();
-    show(&mut host, &idle, 20 * ms);
+    let closed = 6_000 * ms;
+    show(&mut host, &idle, closed);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
-    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + close / 4), card));
-    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5], viewport, 20 * ms + close / 4 + 1);
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), closed + close / 4), card));
+    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5], viewport, closed + close / 4 + 1);
     assert!(pressed.popup_changed && host.active_menu_popup().is_some(), "the closing dialog never takes input");
-    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + close), card));
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), closed + close), card));
 }
 
 #[test]
