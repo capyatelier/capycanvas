@@ -699,6 +699,7 @@ struct Workarounds {
     // On WARP 1.0.13+, debug information in shaders in certain situations causes the device
     // to hang. https://github.com/gfx-rs/wgpu/issues/8368
     avoid_shader_debug_info: bool,
+    dedicated_textures: bool,
 }
 
 pub struct Adapter {

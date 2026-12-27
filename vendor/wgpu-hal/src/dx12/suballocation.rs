@@ -207,7 +207,15 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
+        let private_caps = &self.shared.private_caps;
+        let dedicated = private_caps.workarounds.dedicated_textures
+            && desc.dimension == wgt::TextureDimension::D2
+            && desc.usage.intersects(
+                wgt::TextureUses::COPY_DST
+                    | wgt::TextureUses::COLOR_TARGET
+                    | wgt::TextureUses::DEPTH_STENCIL_WRITE,
+            );
+        let (resource, allocation) = if private_caps.suballocation_supported && !dedicated {
             self.create_placed_texture(desc, raw_desc, allocation_info, location)?
         } else {
             self.create_committed_texture(desc, raw_desc)?
@@ -471,10 +479,11 @@ impl<'a> DeviceAllocationContext<'a> {
 
         let mut resource = None;
 
+        let private_caps = &self.shared.private_caps;
         unsafe {
             self.raw.CreateCommittedResource(
                 &heap_properties,
-                if self.shared.private_caps.heap_create_not_zeroed {
+                if private_caps.heap_create_not_zeroed && !private_caps.workarounds.dedicated_textures {
                     Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
                 } else {
                     Direct3D12::D3D12_HEAP_FLAG_NONE

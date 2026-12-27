@@ -184,6 +184,14 @@ storage dispatches need that barrier just as read/write dispatches do; dropping
 it lets a page clear overwrite later vector coverage. Native vector capture and
 Merge Down pixel checks cover trimmed crossings across raster pages on WARP.
 
+`wgpu-dx12-intel-dedicated-textures.patch` gives every 2D texture that is copied
+into or drawn into its own zeroed memory on Intel Gen9.5 and Gen11 graphics.
+Their Direct3D 12 driver reads compression data that an earlier texture left in
+reused memory, and blocks of the new texture come out empty. The device list and
+both conditions follow Dawn ([1237175](https://crbug.com/1237175),
+[484](https://crbug.com/dawn/484)). On such a chip the renderer test
+`washes_over_a_photo_change_only_the_pixels_they_reach` fails without the patch.
+
 The Wayland patch exposes `SurfaceColorSpace::PassThrough` and its capability bit,
 maps them to `VK_COLOR_SPACE_PASS_THROUGH_EXT`, and rejects the new choice on
 backends that cannot provide it. `Auto` behavior is unchanged. The Vulkan mapping

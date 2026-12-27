@@ -1391,6 +1391,40 @@ fn fill_saved_tiles(layer: &mut Document, count: usize) -> layer_core::authored:
 }
 
 #[test]
+fn washes_over_a_photo_change_only_the_pixels_they_reach() {
+    use layer_core::raster::{RasterData, RasterTile, TileBlob, TileKey, TILE_SIZE};
+    const PHOTO: [u32; 2] = [2048, 1024];
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    let mut layer = paint_document(PHOTO, "washes over a photo");
+    let descriptor = layer.composition().color.paint_descriptor();
+    let samples: Vec<u8> = (0..TILE_SIZE * TILE_SIZE).flat_map(|i| [(i % TILE_SIZE) as u8, (i / TILE_SIZE) as u8, 200, 255]).collect();
+    assert_eq!(descriptor.byte_len([TILE_SIZE; 2]), Some(samples.len()));
+    let photo = RasterTile::backed(TileBlob::encode(descriptor, &samples).unwrap());
+    let tiles: Vec<[u32; 2]> = (0..32).map(|i| [i % 8, i / 8]).collect();
+    paint_mut(&mut layer).raster = RasterRevision::backed(RasterData {
+        tiles: tiles.iter().map(|&coordinate| (TileKey { plane: RasterPlane::Color, coordinate }, photo.clone())).collect(), watercolor: None });
+    submit_ready(&mut r, packet(layer.scene(), PHOTO)).unwrap();
+    let target = target(&layer);
+    let before = stored_pixels(&mut r, target, [0, 0]);
+    for id in 0..8u64 {
+        let y = 128. + 256. * (id % 4) as f32;
+        let points: Vec<_> = (0..64).map(|step| [96. + 29. * step as f32, y]).collect();
+        let (dabs, stroke) = trail(&layer, id + 1, &points, 32.);
+        submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[stroke], ..packet(layer.scene(), PHOTO) }).unwrap();
+        for _ in 0..4 { idle_in(&mut r, &layer, PHOTO); }
+        hand_off(&mut r, &mut layer);
+        idle_in(&mut r, &layer, PHOTO);
+    }
+    for tile in tiles {
+        let after = stored_pixels(&mut r, target, tile);
+        let changed = |rows: std::ops::Range<usize>| rows.flat_map(|y| y * 256..(y + 1) * 256)
+            .filter(|&i| after[i].iter().zip(before[i]).any(|(after, before)| (after - before).abs() > 0.01)).count();
+        assert!(changed(96..160) > 0, "the washes paint tile {tile:?}");
+        assert_eq!(changed(0..32) + changed(224..256), 0, "the washes change pixels they do not reach in tile {tile:?}");
+    }
+}
+
+#[test]
 fn growth_past_the_document_tile_limit_closes_its_link_and_keeps_the_wash() {
     let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "growth at the tile limit");

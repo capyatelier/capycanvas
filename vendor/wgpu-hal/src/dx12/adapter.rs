@@ -179,6 +179,11 @@ impl super::Adapter {
                 workarounds.avoid_shader_debug_info = true;
             }
         }
+        workarounds.dedicated_textures = desc.VendorId == auxil::db::intel::VENDOR
+            && matches!(
+                desc.DeviceId & 0xff00,
+                0x3100 | 0x3e00 | 0x4500 | 0x4e00 | 0x5900 | 0x5a00 | 0x8700 | 0x8a00 | 0x9800 | 0x9b00
+            );
 
         let driver_version_string = {
             let driver_version = driver_version.unwrap_or([0, 0, 0, 0]);

@@ -1,0 +1,62 @@
+diff --git a/wgpu-hal/src/dx12/adapter.rs b/wgpu-hal/src/dx12/adapter.rs
+index 108f276c19..a4948d9e0d 100644
+--- a/wgpu-hal/src/dx12/adapter.rs
++++ b/wgpu-hal/src/dx12/adapter.rs
+@@ -179,6 +179,11 @@ impl super::Adapter {
+                 workarounds.avoid_shader_debug_info = true;
+             }
+         }
++        workarounds.dedicated_textures = desc.VendorId == auxil::db::intel::VENDOR
++            && matches!(
++                desc.DeviceId & 0xff00,
++                0x3100 | 0x3e00 | 0x4500 | 0x4e00 | 0x5900 | 0x5a00 | 0x8700 | 0x8a00 | 0x9800 | 0x9b00
++            );
+ 
+         let driver_version_string = {
+             let driver_version = driver_version.unwrap_or([0, 0, 0, 0]);
+diff --git a/wgpu-hal/src/dx12/mod.rs b/wgpu-hal/src/dx12/mod.rs
+index b78cbcc368..afe2a8fa37 100644
+--- a/wgpu-hal/src/dx12/mod.rs
++++ b/wgpu-hal/src/dx12/mod.rs
+@@ -699,6 +699,7 @@ struct Workarounds {
+     // On WARP 1.0.13+, debug information in shaders in certain situations causes the device
+     // to hang. https://github.com/gfx-rs/wgpu/issues/8368
+     avoid_shader_debug_info: bool,
++    dedicated_textures: bool,
+ }
+ 
+ pub struct Adapter {
+diff --git a/wgpu-hal/src/dx12/suballocation.rs b/wgpu-hal/src/dx12/suballocation.rs
+index 89c7dc4797..e604240b6c 100644
+--- a/wgpu-hal/src/dx12/suballocation.rs
++++ b/wgpu-hal/src/dx12/suballocation.rs
+@@ -207,7 +207,15 @@ impl<'a> DeviceAllocationContext<'a> {
+         let allocation_info =
+             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
+ 
+-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
++        let private_caps = &self.shared.private_caps;
++        let dedicated = private_caps.workarounds.dedicated_textures
++            && desc.dimension == wgt::TextureDimension::D2
++            && desc.usage.intersects(
++                wgt::TextureUses::COPY_DST
++                    | wgt::TextureUses::COLOR_TARGET
++                    | wgt::TextureUses::DEPTH_STENCIL_WRITE,
++            );
++        let (resource, allocation) = if private_caps.suballocation_supported && !dedicated {
+             self.create_placed_texture(desc, raw_desc, allocation_info, location)?
+         } else {
+             self.create_committed_texture(desc, raw_desc)?
+@@ -471,10 +479,11 @@ impl<'a> DeviceAllocationContext<'a> {
+ 
+         let mut resource = None;
+ 
++        let private_caps = &self.shared.private_caps;
+         unsafe {
+             self.raw.CreateCommittedResource(
+                 &heap_properties,
+-                if self.shared.private_caps.heap_create_not_zeroed {
++                if private_caps.heap_create_not_zeroed && !private_caps.workarounds.dedicated_textures {
+                     Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+                 } else {
+                     Direct3D12::D3D12_HEAP_FLAG_NONE
