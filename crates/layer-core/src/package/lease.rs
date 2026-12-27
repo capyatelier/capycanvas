@@ -72,6 +72,7 @@ pub(crate) struct PackageIdentity {generation:crate::PortableId,offset:u64,origi
 impl PackageIdentity {
     pub(crate) fn backing_owner(&self)->(u64,usize) {(self.backing.0,if self.backing.2.strong_count()>0 {self.backing.1}else {0})}
     pub(crate) fn integrity(&self)->Option<EncodedIntegrity> {self.canonical.get().copied()}
+    pub(crate) fn filtered_integrity(&self)->Option<EncodedIntegrity> {self.filtered.then_some(self.original)}
     pub(crate) fn length(&self)->usize {self.integrity().unwrap_or(self.original).bytes as usize}
     pub(crate) fn identity(&self,id:crate::PortableId)->Result<crate::raster::TileContentIdentity,String> {
         if let Some(identity)=self.identity.get() {return Ok(*identity);}

@@ -47,6 +47,47 @@ impl Payload {
         (Self::Tile(a),Self::Tile(b)) => Arc::ptr_eq(&a.compressed,&b.compressed), (Self::Bytes(a),Self::Bytes(b)) | (Self::Encoded(a),Self::Encoded(b)) => a.same_owner(b),
         (Self::Code(a),Self::Code(b)) => a.same_owner(b), (Self::Vector(a),Self::Vector(b)) => a.same_owner(b), (Self::Opaque(a),Self::Opaque(b)) => Arc::ptr_eq(a,b), _ => false,
     } }
+    fn reconcile(&self, incoming: &Self, transfer: bool) -> Result<bool, &'static str> {
+        fn encoded_compatible(before: Option<&EncodedBytes>, after: Option<&EncodedBytes>, error: &'static str) -> Result<bool, &'static str> {
+            match (before, after) {
+                (Some(before), Some(after)) if before.encoding != after.encoding || before.bytes != after.bytes => Err(error),
+                (None, Some(_)) => Ok(true),
+                _ => Ok(false),
+            }
+        }
+        if self.same_owner(incoming) { return Ok(false); }
+        match (self, incoming) {
+            (Self::Tile(before), Self::Tile(after)) => {
+                if !before.same_content(after) { return Err("tile contents differ"); }
+                Ok(before.compressed.needs_preparation() && !after.compressed.needs_preparation())
+            }
+            (Self::Bytes(before), Self::Bytes(after)) => {
+                if before.as_ref() != after.as_ref() { return Err("resource bytes differ"); }
+                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded resource bytes differ")
+            }
+            (Self::Code(before), Self::Code(after)) => {
+                if before.as_ref() != after.as_ref() { return Err("shader bytes differ"); }
+                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded shader bytes differ")
+            }
+            (Self::Encoded(before), Self::Encoded(after)) => {
+                if transfer {
+                    if before.is_empty() { return Ok(!after.is_empty()); }
+                    if after.is_empty() { return Ok(false); }
+                }
+                if before.as_ref() != after.as_ref() { return Err("encoded bytes differ"); }
+                Ok(false)
+            }
+            (Self::Vector(before), Self::Vector(after)) => {
+                if before.as_ref() != after.as_ref() { return Err("vector records differ"); }
+                encoded_compatible(before.encoded_if_ready(), after.encoded_if_ready(), "encoded vector bytes differ")
+            }
+            (Self::Opaque(before), Self::Opaque(after)) => {
+                if !before.same_content(after) { return Err("opaque resource differs"); }
+                Ok(false)
+            }
+            _ => Err("payload kind differs"),
+        }
+    }
     pub(crate) fn weak_owner(&self)->std::sync::Weak<dyn Send+Sync> {
         match self {
             Self::Tile(tile)=>{let owner:Arc<dyn Send+Sync>=tile.compressed.clone();Arc::downgrade(&owner)},
@@ -159,6 +200,7 @@ pub struct ResourceInventory {
     pub(crate) private: bool,
     pub(crate) images: BTreeMap<PortableId, Value>,
     pub(crate) transfer_selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>,
+    pub(crate) selection_chunks: BTreeMap<PortableId, (usize, crate::SelectionPixels)>,
     pub(crate) opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
 }
 impl ResourceInventory {
@@ -166,25 +208,55 @@ impl ResourceInventory {
     pub fn insert(&mut self, entry: ResourceEntry) -> Result<Value, String> {
         let id = entry.payload.id();
         if self.images.contains_key(&id) || self.opaque.contains_key(&id) {return Err("Object and resource identities overlap".into());}
+        let conflict=|reason:&str|format!("Conflicting immutable resource identity {id} ({}): {reason}",entry.kind);
+        if let Some((index, pixels)) = self.selection_chunks.get(&id) {
+            let expected = super::selection_records::chunk_descriptor(pixels.extent(), pixels.bounds(), pixels.coverage_format() == 2, *index);
+            if entry.kind != "capy.selection-coverage/1" || entry.raw_encoding != "capy.lz4-coverage/1" || entry.data != expected {
+                return Err(conflict("descriptor differs"));
+            }
+        }
         if let Some(previous) = self.entries.get(&id) {
-            let conflict=|reason:&str|format!("Conflicting immutable resource identity {id} ({}): {reason}",entry.kind);
             if previous.kind != entry.kind || previous.data != entry.data || previous.raw_encoding != entry.raw_encoding {
                 return Err(conflict("descriptor differs"));
             }
-            if !previous.payload.same_owner(&entry.payload) {
-                let (Payload::Code(before),Payload::Code(after))=(&previous.payload,&entry.payload) else {return Err(conflict("owner differs"));};
-                if before.as_ref()!=after.as_ref() {return Err(conflict("shader bytes differ"));}
-                match (before.encoded_if_ready(),after.encoded_if_ready()) {
-                    (Some(before),Some(after)) if before.encoding!=after.encoding || before.bytes!=after.bytes=>return Err(conflict("encoded shader bytes differ")),
-                    (None,Some(_))=>{self.entries.insert(id,entry);},
-                    _=>{},
-                }
+            if previous.payload.reconcile(&entry.payload, self.transfer).map_err(conflict)? {
+                self.entries.insert(id, entry);
             }
         } else { self.stored_bytes=self.stored_bytes.saturating_add(entry.stored_record_bound());self.entries.insert(id, entry); }
         Ok(reference(id))
     }
+    pub(crate) fn selection_pixels(&mut self, pixels: &crate::SelectionPixels) -> Result<(), String> {
+        let chunks = pixels.transfer_chunks();
+        for (index, &id) in pixels.transfer_chunk_ids().iter().enumerate() {
+            if self.images.contains_key(&id) || self.opaque.contains_key(&id) {
+                return Err("Object and resource identities overlap".into());
+            }
+            let data = super::selection_records::chunk_descriptor(pixels.extent(), pixels.bounds(), pixels.coverage_format() == 2, index);
+            if let Some((previous_index, previous)) = self.selection_chunks.get_mut(&id) {
+                if *previous_index != index {
+                    return Err(format!("Conflicting immutable resource identity {id} (capy.selection-coverage/1): descriptor differs"));
+                }
+                if (chunks.is_none() || previous.transfer_chunks().is_none()) && !previous.same_chunk_words(pixels, index) {
+                    return Err(format!("Conflicting immutable resource identity {id} (capy.selection-coverage/1): selection words differ"));
+                }
+                if previous.transfer_chunks().is_none() && chunks.is_some() {
+                    *previous = pixels.clone();
+                }
+            } else {
+                self.selection_chunks.insert(id, (index, pixels.clone()));
+            }
+            if let Some(chunks) = chunks {
+                self.insert(ResourceEntry { kind: "capy.selection-coverage/1", data, raw_encoding: "capy.lz4-coverage/1", payload: Payload::Encoded(chunks[index].clone()) })?;
+            } else if let Some(entry) = self.entries.get(&id)
+                && (entry.kind != "capy.selection-coverage/1" || entry.raw_encoding != "capy.lz4-coverage/1" || entry.data != data)
+            {
+                return Err(format!("Conflicting immutable resource identity {id} (capy.selection-coverage/1): descriptor differs"));
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn image(&mut self,id:PortableId,record:Value)->Result<Value,String> {
-        if self.entries.contains_key(&id) || self.opaque.contains_key(&id) {return Err("Object and resource identities overlap".into());}
+        if self.entries.contains_key(&id) || self.selection_chunks.contains_key(&id) || self.opaque.contains_key(&id) {return Err("Object and resource identities overlap".into());}
         if let Some(previous)=self.images.get(&id) {
             if previous!=&record {return Err("Conflicting immutable image identity".into());}
         } else {self.images.insert(id,record);}
@@ -194,8 +266,12 @@ impl ResourceInventory {
         match slot {
             Slot::Image(image) => super::artwork_records::encode_image(image, self),
             Slot::Resource(resource) => {
-                if self.entries.contains_key(&resource.id) || self.images.contains_key(&resource.id) {return Err("Object and resource identities overlap".into());}
-                if self.opaque.insert(resource.id, resource.clone()).is_some_and(|previous| previous != *resource) {return Err("Conflicting slot resource identity".into());}
+                if self.entries.contains_key(&resource.id) || self.selection_chunks.contains_key(&resource.id) || self.images.contains_key(&resource.id) {return Err("Object and resource identities overlap".into());}
+                if let Some(previous) = self.opaque.get(&resource.id) {
+                    if !previous.same_content(resource) { return Err("Conflicting slot resource identity".into()); }
+                } else {
+                    self.opaque.insert(resource.id, resource.clone());
+                }
                 Ok(reference(resource.id))
             }
         }
@@ -203,8 +279,11 @@ impl ResourceInventory {
     pub(crate) fn with_opaque(&self, retained: impl IntoIterator<Item = Arc<OpaqueResource>>) -> Result<Vec<Arc<OpaqueResource>>, String> {
         let mut all = self.opaque.clone();
         for resource in retained {
-            if all.get(&resource.id).is_some_and(|previous| *previous != resource) { return Err("Conflicting opaque resource identity".into()); }
-            all.insert(resource.id, resource);
+            if let Some(previous) = all.get(&resource.id) {
+                if !previous.same_content(&resource) { return Err("Conflicting opaque resource identity".into()); }
+            } else {
+                all.insert(resource.id, resource);
+            }
         }
         Ok(all.into_values().collect())
     }
@@ -228,7 +307,10 @@ impl ResourceInventory {
         self.insert(ResourceEntry { kind:"capy.raster-tile/1", data, raw_encoding:"capy.lz4-tile/1", payload:Payload::Tile(tile) })
     }
     pub(crate) fn validate_opaque_alias(&self,resource:&crate::authored::OpaqueResource)->Result<bool,String> {
-        let Some(entry)=self.entries.get(&resource.id) else {return Ok(false)};
+        let Some(entry)=self.entries.get(&resource.id) else {
+            if self.selection_chunks.contains_key(&resource.id) {return Err("Conflicting immutable preserved resource identity".into());}
+            return Ok(false);
+        };
         let mut data=resource.data.clone();
         let wrapped=WRAPPERS.contains(&resource.encoding.as_ref());
         if wrapped {data.as_object_mut().ok_or("Invalid wrapped resource descriptor")?.remove("decoded_bytes");}
@@ -723,8 +805,16 @@ impl super::selection_records::SelectionResourceWriter for ResourceInventory {
     fn pixels(&mut self, pixels:&crate::SelectionPixels) -> Result<Value,String> {
         let ids = pixels.transfer_chunk_ids();
         let key = (pixels.extent(), pixels.bounds(), pixels.coverage_format() == 2, ids.to_vec());
+        self.selection_pixels(pixels)?;
         let refs = if self.transfer {
-            if !self.transfer_selections.contains_key(&key) {
+            if let Some(previous) = self.transfer_selections.get(&key) {
+                if (ids.is_empty() || previous.transfer_chunks().is_none() || pixels.transfer_chunks().is_none()) && previous.words() != pixels.words() {
+                    return Err("Conflicting immutable selection identity".into());
+                }
+                if previous.transfer_chunks().is_none() && pixels.transfer_chunks().is_some() {
+                    self.transfer_selections.insert(key, Arc::new(pixels.clone()));
+                }
+            } else {
                 for (index, id) in ids.iter().enumerate() {
                     let bytes = pixels.transfer_chunks().map(|chunks| chunks[index].clone())
                         .unwrap_or_else(||Resource::with_id(*id,Arc::from([])));

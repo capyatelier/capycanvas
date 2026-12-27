@@ -1783,4 +1783,420 @@ mod clipboard_checks {
             assert!(offered, "{platform:?}");
         }
     }
+
+    fn open_package_session(bytes: &[u8]) -> UiSession<Recorder> {
+        use layer_core::package::{ImmutableBacking, codec::{OpenOutcome, open}};
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let OpenOutcome::Candidate { artwork, .. } = open(backing, Default::default(), &cancelled).unwrap() else { panic!("editable artwork"); };
+        let document = Document::from_artwork(artwork).unwrap();
+        let mut s = launched(UiSession::from_project(
+            Recorder { tiled_sources: true, ..Default::default() },
+            document,
+            None,
+            [800, 600],
+            Platform::Gtk,
+        ).unwrap());
+        s.frame(1, 1).unwrap();
+        s
+    }
+
+    fn copy_selected_layer(s: &mut UiSession<Recorder>, nonce: &str) -> PixelClip {
+        invoke(s, CommandId::Copy);
+        let (id, _) = pending(s);
+        let capture = s.capture_clipboard(id).unwrap();
+        let extent = [capture.crop[2].max(1), capture.crop[3].max(1)];
+        let clip = capture.finish(nonce.into(), rgba8_source(extent, |_, _| [0; 4]), vec![]).unwrap();
+        s.complete_document_request(id, Ok(true)).unwrap();
+        clip
+    }
+
+    fn find_layer(doc: &Document, name: &str) -> OccurrenceHandle {
+        doc.scene().order().iter().copied().find(|&h| doc.scene().occurrence(h).is_some_and(|o| o.name.as_ref() == name)).unwrap()
+    }
+
+    fn same_lineage_master_session() -> UiSession<Recorder> {
+        use layer_core::{
+            EffectInstance, EffectValue, Lut3d, Selection, SelectionPixels,
+            authored::{MaskUse, Occurrence, OccurrenceContent, RecordChange, SavedSelection},
+            color::{ColorProfile, source::{SourceBuilder, SourceChannels, SourceInterpretation}},
+            raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey},
+        };
+        let mut doc = Document::new(PortableId::random(), 512, 256, layer_core::DocumentNames { paint: "Painted".into(), paper: "Paper".into() });
+        let color = doc.composition().color;
+        let paint_layer = doc.working.occurrence.unwrap();
+        let paint_target = doc.working.target.unwrap();
+        let paint_blob = TileBlob::encode(RasterPlane::Color.descriptor(color), &vec![90; 256 * 256 * 4]).unwrap();
+        doc.apply(Edit::SetRaster {
+            target: paint_target,
+            revision: RasterRevision::backed(RasterData {
+                tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(paint_blob))].into(),
+                watercolor: None,
+            }),
+        }).unwrap();
+
+        let mask_cov = RecordChange::insert(&doc.artwork.coverage, layer_core::authored::CoverageSource {
+            domain: [512, 256],
+            default_coverage: 1.,
+            raster: RasterRevision::backed(RasterData {
+                tiles: [(
+                    TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] },
+                    RasterTile::backed(TileBlob::encode(RasterPlane::Mask.descriptor(color), &vec![180; 256 * 256]).unwrap()),
+                )].into(),
+                watercolor: None,
+            }),
+            operations: Arc::default(),
+        });
+        let mask_paint = RecordChange::insert(&doc.artwork.paint, layer_core::authored::PaintSource {
+            domain: [512, 256], raster: Default::default(), base: None, operations: Arc::default(),
+        });
+        let mut masked_occ = Occurrence::new(OccurrenceContent::Paint(mask_paint.handle), "Masked");
+        masked_occ.mask = Some(MaskUse { source: mask_cov.handle, enabled: true, linked: true, inverted: false, offset: [0, 0] });
+        let masked_occ = RecordChange::insert(&doc.artwork.occurrences, masked_occ);
+        let stack = doc.composition().result;
+        let mut entries = doc.artwork.stacks.get(stack).unwrap().clone();
+        entries.entries.insert(0, masked_occ.handle);
+        doc.apply(Edit::Batch(vec![
+            Edit::Coverage(mask_cov),
+            Edit::Paint(mask_paint),
+            Edit::Occurrence(masked_occ),
+            Edit::Stack(RecordChange::replace(&doc.artwork.stacks, stack, Some(entries)).unwrap()),
+        ])).unwrap();
+
+        let words = vec![0x4444_4444u32; (512u32.div_ceil(8) * 256) as usize];
+        let selection = Selection::pixels(Arc::new(SelectionPixels::new([512, 256], [0, 0, 512, 256], words).unwrap()));
+        let saved_sel = RecordChange::insert(&doc.artwork.selections, SavedSelection { selection });
+        let sel_occ = RecordChange::insert(&doc.artwork.occurrences, Occurrence::new(OccurrenceContent::Selection(saved_sel.handle), "SavedMask"));
+        let mut entries = doc.artwork.stacks.get(stack).unwrap().clone();
+        entries.entries.insert(0, sel_occ.handle);
+        doc.apply(Edit::Batch(vec![
+            Edit::SavedSelection(saved_sel),
+            Edit::Occurrence(sel_occ),
+            Edit::Stack(RecordChange::replace(&doc.artwork.stacks, stack, Some(entries)).unwrap()),
+        ])).unwrap();
+
+        let lut = Arc::new(Lut3d::from_samples(2, [[0.; 3], [1.; 3]], "Warm".into(), vec![[0.25, 0.5, 0.75]; 8].into()).unwrap());
+        let mut lookup = EffectInstance::new(layer_core::bundled_effect_catalog().get("color_lookup").unwrap().program());
+        lookup.set("resource", EffectValue::Lut3d(Some(lut))).unwrap();
+        let (_, lut_edit) = effect_insertion(&doc, lookup, "Lookup");
+        doc.apply(lut_edit).unwrap();
+
+        let icc = layer_core::authored::Resource::<[u8]>::from(vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let mut builder = SourceBuilder::new([4, 4], SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: SampleDepth::U8,
+            profile: ColorProfile::Icc(icc),
+            profile_assumed: false,
+        }, 1024 * 1024).unwrap();
+        for _ in 0..4 { builder.push_row(&[40, 80, 120, 255].repeat(4)).unwrap(); }
+        let photo_source = Arc::new(builder.finish().unwrap());
+        let (_, photo_edit) = doc.create_object_layer_edit("Photo", layer_core::ImageObject::new(photo_source.into()), None, 0).unwrap();
+        doc.apply(photo_edit).unwrap();
+
+        let mut working = doc.working.clone();
+        working.occurrence = Some(paint_layer);
+        working.target = Some(paint_target);
+        working.layer_selection = [paint_layer].into();
+        working.layer_anchor = Some(paint_layer);
+        doc.apply(Edit::Working(working)).unwrap();
+
+        let mut s = launched(UiSession::from_project(
+            Recorder { tiled_sources: true, ..Default::default() },
+            doc,
+            None,
+            [800, 600],
+            Platform::Gtk,
+        ).unwrap());
+        s.frame(1, 1).unwrap();
+        s
+    }
+
+    fn select_for_layer_copy(s: &mut UiSession<Recorder>, handle: OccurrenceHandle) {
+        if s.engine.document().scene().occurrence(handle).is_some_and(|o| o.kind() == LayerKind::Selection) {
+            let previous = s.engine.document().working.layer_selection.clone();
+            layer(s, LayerAction::SelectRow { id: occurrence_token(handle), extend: false, toggle: true });
+            for old in previous {
+                if old != handle {
+                    layer(s, LayerAction::SelectRow { id: occurrence_token(old), extend: false, toggle: true });
+                }
+            }
+        } else {
+            layer(s, LayerAction::Select { id: occurrence_token(handle), mask: false });
+        }
+    }
+
+    #[test]
+    fn paste_layers_between_two_copies_of_one_drawing() {
+        use layer_core::raster::{RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+        let mut master = same_lineage_master_session();
+        let master_bytes = package_bytes(&master.engine.capture_artwork(0).unwrap());
+
+        let mut copy_a = open_package_session(&master_bytes);
+        let mut copy_b = open_package_session(&master_bytes);
+
+        let store_dir = std::env::temp_dir().join(format!("capy-paste-lineage-{}", PortableId::random()));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut store = pollster::block_on(layer_core::package::session_store::SessionStore::open(&store_dir)).unwrap();
+        pollster::block_on(copy_b.capture_session().unwrap().checkpoint(&mut store, &cancel)).unwrap();
+
+        let painted_a = find_layer(copy_a.engine.document(), "Painted");
+        let target_a = copy_a.engine.document().scene().source_target(painted_a).unwrap();
+        let mut painted_data = (*copy_a.engine.document().target_raster(target_a).unwrap().wait_data().unwrap()).clone();
+        let color = copy_a.engine.document().composition().color;
+        painted_data.tiles.insert(
+            TileKey { plane: RasterPlane::Color, coordinate: [1, 0] },
+            RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(color), &vec![200; 256 * 256 * 4]).unwrap()),
+        );
+        copy_a.layer_edit(Edit::SetRaster { target: target_a, revision: RasterRevision::backed(painted_data) }).unwrap();
+        let masked_a = find_layer(copy_a.engine.document(), "Masked");
+        let mask_target_a = SourceTarget::Coverage(copy_a.engine.document().scene().occurrence(masked_a).unwrap().mask.as_ref().unwrap().source);
+        let mut mask_data = (*copy_a.engine.document().target_raster(mask_target_a).unwrap().wait_data().unwrap()).clone();
+        mask_data.tiles.insert(
+            TileKey { plane: RasterPlane::Mask, coordinate: [1, 0] },
+            RasterTile::backed(TileBlob::encode(RasterPlane::Mask.descriptor(color), &vec![64; 256 * 256]).unwrap()),
+        );
+        copy_a.layer_edit(Edit::SetRaster { target: mask_target_a, revision: RasterRevision::backed(mask_data) }).unwrap();
+        copy_a.frame(2, 2).unwrap();
+
+        let before_b = copy_b.engine.document().clone();
+        let before_checkpoint = copy_b.engine.checkpoint();
+
+        for name in ["Painted", "Masked", "SavedMask", "Lookup", "Photo"] {
+            let handle = find_layer(copy_a.engine.document(), name);
+            select_for_layer_copy(&mut copy_a, handle);
+            let clip = copy_selected_layer(&mut copy_a, name);
+            copy_b.paste_clip(&clip, PasteMode::Paste).unwrap_or_else(|error| panic!("paste {name}: {error}"));
+            copy_b.frame(3, 3).unwrap();
+            if copy_b.selection_masks.target().is_some() {
+                invoke(&mut copy_b, CommandId::ReturnToArtwork);
+                copy_b.frame(3, 3).unwrap();
+            }
+        }
+
+        let pasted_order = copy_b.engine.document().scene().order().len();
+        assert_eq!(pasted_order, before_b.scene().order().len() + 5);
+
+        let pasted_capture = copy_b.engine.capture_artwork(0).unwrap();
+        let reopened = reopen_capture(&pasted_capture);
+        assert_eq!(reopened.scene().order().len(), pasted_order);
+        let painted_count = reopened.scene().order().iter().filter(|&&h| reopened.scene().occurrence(h).is_some_and(|o| o.name.as_ref() == "Painted")).count();
+        assert_eq!(painted_count, 2);
+        let pasted_painted = reopened.scene().order().iter().copied().find(|&h| reopened.scene().occurrence(h).is_some_and(|o| o.name.as_ref() == "Painted")).unwrap();
+        let pasted_tiles = reopened.target_raster(reopened.scene().source_target(pasted_painted).unwrap()).unwrap().wait_data().unwrap();
+        assert_eq!(pasted_tiles.tiles.len(), 2);
+
+        pollster::block_on(copy_b.capture_session().unwrap().checkpoint(&mut store, &cancel)).unwrap();
+        pollster::block_on(store.make_durable(&copy_b.engine.retained_tiles(), &cancel)).unwrap();
+        let restored = SessionRestore::from_core(pollster::block_on(store.load(layer_core::ProjectLimits::default(), &cancel)).unwrap().unwrap()).unwrap();
+        assert_eq!(restored.document().scene().order().len(), pasted_order);
+
+        for _ in 0..5 {
+            invoke(&mut copy_b, CommandId::Undo);
+            copy_b.frame(4, 4).unwrap();
+        }
+        assert_eq!(copy_b.engine.checkpoint(), before_checkpoint);
+        assert_live_artwork_eq(copy_b.engine.document(), &before_b);
+        pollster::block_on(copy_b.capture_session().unwrap().checkpoint(&mut store, &cancel)).unwrap();
+        let mut restored_undone = SessionRestore::from_core(pollster::block_on(store.load(layer_core::ProjectLimits::default(), &cancel)).unwrap().unwrap()).unwrap().editor;
+        assert_eq!(restored_undone.document().scene().order().len(), before_b.scene().order().len());
+        for _ in 0..5 { assert!(restored_undone.redo().unwrap()); }
+        assert_eq!(restored_undone.document().scene().order().len(), pasted_order);
+
+        let mut copy_c = open_package_session(&master_bytes);
+        for name in ["Painted", "Photo"] {
+            let handle = find_layer(master.engine.document(), name);
+            select_for_layer_copy(&mut master, handle);
+            let clip = copy_selected_layer(&mut master, name);
+            copy_c.paste_clip(&clip, PasteMode::Paste).unwrap_or_else(|error| panic!("memory-to-package paste {name}: {error}"));
+            copy_c.frame(5, 5).unwrap();
+            let handle = find_layer(copy_c.engine.document(), name);
+            select_for_layer_copy(&mut copy_c, handle);
+            let reverse_clip = copy_selected_layer(&mut copy_c, name);
+            master.paste_clip(&reverse_clip, PasteMode::Paste).unwrap_or_else(|error| panic!("package-to-memory paste {name}: {error}"));
+            master.frame(5, 5).unwrap();
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    fn rewrite_package_manifest(bytes: &[u8], mut mutate: impl FnMut(&mut serde_json::Value)) -> Vec<u8> {
+        use layer_core::package::archive::{Directory, InputMember, crc32, write_archive};
+        let mut cursor = std::io::Cursor::new(bytes);
+        let dir = Directory::read(&mut cursor, 64, 64 * 1024 * 1024).unwrap();
+        let parts: Vec<(String, Vec<u8>)> = dir.members.iter().map(|member| {
+            let mut data = dir.read_member(&mut cursor, member, 64 * 1024 * 1024).unwrap();
+            if member.name == "manifest.json" {
+                let mut value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                mutate(&mut value);
+                data = serde_json::to_vec(&value).unwrap();
+            }
+            (member.name.clone(), data)
+        }).collect();
+        let mut cursors: Vec<std::io::Cursor<&[u8]>> = parts.iter().map(|(_, data)| std::io::Cursor::new(data.as_slice())).collect();
+        let mut members: Vec<InputMember<'_>> = parts.iter().zip(&mut cursors).map(|((name, data), cursor)| InputMember {
+            name: name.as_str(),
+            length: data.len() as u64,
+            crc32: crc32(data),
+            input: cursor,
+        }).collect();
+        let mut out = Vec::new();
+        write_archive(&mut out, &mut members, 64 * 1024 * 1024).unwrap();
+        out
+    }
+
+    fn replace_json_string(value: &mut serde_json::Value, from: &str, to: &str) {
+        match value {
+            serde_json::Value::String(text) if text == from => *text = to.to_owned(),
+            serde_json::Value::Array(items) => for item in items { replace_json_string(item, from, to); },
+            serde_json::Value::Object(map) => for item in map.values_mut() { replace_json_string(item, from, to); },
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn paste_refuses_forged_file_reusing_resource_ids_with_different_contents() {
+        use layer_core::{
+            EffectInstance, EffectValue, Lut3d, Selection, SelectionPixels,
+            authored::{MaskUse, Occurrence, OccurrenceContent, RecordChange, Resource, SavedSelection},
+            color::{ColorProfile, source::{SourceBuilder, SourceChannels, SourceInterpretation}},
+            package::{ImmutableBacking, archive::Directory, codec::open},
+            raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey},
+        };
+        let master = same_lineage_master_session();
+        let master_bytes = package_bytes(&master.engine.capture_artwork(0).unwrap());
+        let mut target = open_package_session(&master_bytes);
+
+        let master_manifest: serde_json::Value = {
+            let mut cursor = std::io::Cursor::new(master_bytes.as_slice());
+            let dir = Directory::read(&mut cursor, 64, 64 * 1024 * 1024).unwrap();
+            serde_json::from_slice(&dir.read_member(&mut cursor, dir.member("manifest.json").unwrap(), 64 * 1024 * 1024).unwrap()).unwrap()
+        };
+        let master_sel_chunk_id = master_manifest["resources"].as_array().unwrap().iter()
+            .find(|r| r["type"] == "capy.selection-coverage/1").unwrap()["id"].as_str().unwrap().to_owned();
+
+        let duplicate_id_file = rewrite_package_manifest(&master_bytes, |manifest| {
+            let mut duplicate = manifest["resources"][0].clone();
+            duplicate["crc32"] = serde_json::json!("00000000");
+            manifest["resources"].as_array_mut().unwrap().push(duplicate);
+        });
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(duplicate_id_file))).unwrap();
+        assert!(matches!(
+            open(backing, Default::default(), &std::sync::atomic::AtomicBool::new(false)),
+            Ok(layer_core::package::codec::OpenOutcome::Failure { .. }) | Err(_)
+        ));
+
+        let target_doc = target.engine.document();
+        let color = target_doc.composition().color;
+        let paint_id = target_doc.target_raster(target_doc.scene().source_target(find_layer(target_doc, "Painted")).unwrap()).unwrap()
+            .wait_data().unwrap().tiles[&TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }].wait_backing().unwrap().resource_id();
+        let mask_cov_handle = target_doc.scene().occurrence(find_layer(target_doc, "Masked")).unwrap().mask.as_ref().unwrap().source;
+        let mask_id = target_doc.target_raster(SourceTarget::Coverage(mask_cov_handle)).unwrap()
+            .wait_data().unwrap().tiles[&TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] }].wait_backing().unwrap().resource_id();
+        let lut_id = target_doc.scene().effect(find_layer(target_doc, "Lookup")).unwrap().lut3d().unwrap().resource().unwrap().id();
+        let orig_photo = &target_doc.scene().object_layer(find_layer(target_doc, "Photo")).unwrap().image;
+        let photo_id = orig_photo.id();
+        let photo_tile_id = orig_photo.tiles[&[0, 0]].resource_id();
+        let ColorProfile::Icc(orig_icc) = &orig_photo.interpretation.profile else { panic!() };
+        let icc_id = orig_icc.id();
+
+        let mut forged = Document::new(PortableId::random(), 512, 256, layer_core::DocumentNames { paint: "Painted".into(), paper: "Paper".into() });
+        let forged_paint = TileBlob::encode(RasterPlane::Color.descriptor(color), &vec![12; 256 * 256 * 4]).unwrap();
+        let forged_paint = TileBlob::from_package(paint_id, forged_paint.descriptor, forged_paint.memory_compressed().unwrap().unwrap()).unwrap();
+        let forged_paint_target = forged.working.target.unwrap();
+        forged.apply(Edit::SetRaster {
+            target: forged_paint_target,
+            revision: RasterRevision::backed(RasterData {
+                tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(forged_paint))].into(),
+                watercolor: None,
+            }),
+        }).unwrap();
+
+        let forged_mask_blob = TileBlob::encode(RasterPlane::Mask.descriptor(color), &vec![33; 256 * 256]).unwrap();
+        let forged_mask_blob = TileBlob::from_package(mask_id, forged_mask_blob.descriptor, forged_mask_blob.memory_compressed().unwrap().unwrap()).unwrap();
+        let mask_cov = RecordChange::insert(&forged.artwork.coverage, layer_core::authored::CoverageSource {
+            domain: [512, 256], default_coverage: 1.,
+            raster: RasterRevision::backed(RasterData {
+                tiles: [(TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] }, RasterTile::backed(forged_mask_blob))].into(),
+                watercolor: None,
+            }),
+            operations: Arc::default(),
+        });
+        let mask_paint = RecordChange::insert(&forged.artwork.paint, layer_core::authored::PaintSource {
+            domain: [512, 256], raster: Default::default(), base: None, operations: Arc::default(),
+        });
+        let mut masked_occ = Occurrence::new(OccurrenceContent::Paint(mask_paint.handle), "Masked");
+        masked_occ.mask = Some(MaskUse { source: mask_cov.handle, enabled: true, linked: true, inverted: false, offset: [0, 0] });
+        let masked_occ = RecordChange::insert(&forged.artwork.occurrences, masked_occ);
+        let stack = forged.composition().result;
+        let mut entries = forged.artwork.stacks.get(stack).unwrap().clone();
+        entries.entries.insert(0, masked_occ.handle);
+        forged.apply(Edit::Batch(vec![
+            Edit::Coverage(mask_cov), Edit::Paint(mask_paint), Edit::Occurrence(masked_occ),
+            Edit::Stack(RecordChange::replace(&forged.artwork.stacks, stack, Some(entries)).unwrap()),
+        ])).unwrap();
+
+        let forged_words = vec![0x1111_1111u32; (512u32.div_ceil(8) * 256) as usize];
+        let forged_sel_pixels = SelectionPixels::new([512, 256], [0, 0, 512, 256], forged_words).unwrap();
+        let saved_sel = RecordChange::insert(&forged.artwork.selections, SavedSelection { selection: Selection::pixels(Arc::new(forged_sel_pixels)) });
+        let sel_occ = RecordChange::insert(&forged.artwork.occurrences, Occurrence::new(OccurrenceContent::Selection(saved_sel.handle), "SavedMask"));
+        let mut entries = forged.artwork.stacks.get(stack).unwrap().clone();
+        entries.entries.insert(0, sel_occ.handle);
+        forged.apply(Edit::Batch(vec![
+            Edit::SavedSelection(saved_sel), Edit::Occurrence(sel_occ),
+            Edit::Stack(RecordChange::replace(&forged.artwork.stacks, stack, Some(entries)).unwrap()),
+        ])).unwrap();
+
+        let raw_lut = Lut3d::from_samples(2, [[0.; 3], [1.; 3]], "Forged".into(), vec![[0.9, 0.1, 0.2]; 8].into()).unwrap();
+        let forged_lut = Arc::new(Lut3d::from_resource(2, [[0.; 3], [1.; 3]], "Forged".into(), Resource::with_id(lut_id, raw_lut.storage().unwrap().clone())).unwrap());
+        let mut lookup = EffectInstance::new(layer_core::bundled_effect_catalog().get("color_lookup").unwrap().program());
+        lookup.set("resource", EffectValue::Lut3d(Some(forged_lut))).unwrap();
+        let (_, lut_edit) = effect_insertion(&forged, lookup, "Lookup");
+        forged.apply(lut_edit).unwrap();
+
+        let forged_icc = Resource::<[u8]>::with_id(icc_id, Arc::from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11]));
+        let mut builder = SourceBuilder::new([4, 4], SourceInterpretation {
+            channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Icc(forged_icc), profile_assumed: false,
+        }, 1024 * 1024).unwrap();
+        for _ in 0..4 { builder.push_row(&[40, 80, 120, 255].repeat(4)).unwrap(); }
+        let mut bad_icc_source = builder.finish().unwrap();
+        let t = bad_icc_source.tiles.remove(&[0, 0]).unwrap();
+        bad_icc_source.tiles.insert([0, 0], Arc::new(TileBlob::from_package(photo_tile_id, t.descriptor, t.memory_compressed().unwrap().unwrap()).unwrap()));
+        let (_, photo_edit) = forged.create_object_layer_edit("PhotoBadIcc", layer_core::ImageObject::new(layer_core::Image::with_id(photo_id, Arc::new(bad_icc_source))), None, 0).unwrap();
+        forged.apply(photo_edit).unwrap();
+
+        let forged_bytes = package_bytes(&layer_core::Editor::new(forged).capture(0, Default::default()).unwrap());
+        let forged_bytes = rewrite_package_manifest(&forged_bytes, |manifest| {
+            let old_sel_id = manifest["resources"].as_array().unwrap().iter()
+                .find(|r| r["type"] == "capy.selection-coverage/1").unwrap()["id"].as_str().unwrap().to_owned();
+            replace_json_string(manifest, &old_sel_id, &master_sel_chunk_id);
+        });
+        let mut forged_session = open_package_session(&forged_bytes);
+
+        let mut forged_tile_doc = Document::new(PortableId::random(), 512, 256, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        let mut builder = SourceBuilder::new([4, 4], SourceInterpretation {
+            channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false,
+        }, 1024 * 1024).unwrap();
+        for _ in 0..4 { builder.push_row(&[1, 2, 3, 255].repeat(4)).unwrap(); }
+        let mut bad_tile_source = builder.finish().unwrap();
+        let t = bad_tile_source.tiles.remove(&[0, 0]).unwrap();
+        bad_tile_source.tiles.insert([0, 0], Arc::new(TileBlob::from_package(photo_tile_id, t.descriptor, t.memory_compressed().unwrap().unwrap()).unwrap()));
+        let (_, photo_edit) = forged_tile_doc.create_object_layer_edit("PhotoBadTile", layer_core::ImageObject::new(layer_core::Image::new(Arc::new(bad_tile_source))), None, 0).unwrap();
+        forged_tile_doc.apply(photo_edit).unwrap();
+        let forged_tile_bytes = package_bytes(&layer_core::Editor::new(forged_tile_doc).capture(0, Default::default()).unwrap());
+        let mut forged_tile_session = open_package_session(&forged_tile_bytes);
+
+        let before_target = target.engine.document().clone();
+        for name in ["Painted", "Masked", "SavedMask", "Lookup", "PhotoBadIcc"] {
+            let handle = find_layer(forged_session.engine.document(), name);
+            select_for_layer_copy(&mut forged_session, handle);
+            let clip = copy_selected_layer(&mut forged_session, name);
+            assert!(target.paste_clip(&clip, PasteMode::Paste).is_err(), "forged {name} must be refused");
+            assert_live_artwork_eq(target.engine.document(), &before_target);
+        }
+        let handle = find_layer(forged_tile_session.engine.document(), "PhotoBadTile");
+        select_for_layer_copy(&mut forged_tile_session, handle);
+        let clip = copy_selected_layer(&mut forged_tile_session, "PhotoBadTile");
+        assert!(target.paste_clip(&clip, PasteMode::Paste).is_err(), "forged PhotoBadTile must be refused");
+        assert_live_artwork_eq(target.engine.document(), &before_target);
+    }
 }

@@ -53,6 +53,19 @@ impl Bytes {
     pub(crate) fn package_identity(&self,id:crate::PortableId)->Result<Option<crate::raster::TileContentIdentity>,String> {
         self.package.as_ref().map(|package|package.identity(id)).transpose()
     }
+    pub(crate) fn known_integrity(&self)->Option<crate::authored::EncodedIntegrity> {
+        if let Some(value)=self.integrity.get() {return Some(value);}
+        if let Some(value)=self.package.as_ref().and_then(|package|package.integrity()) {
+            let _=self.integrity.seed(value);return Some(value);
+        }
+        let bytes=self.memory().ok().flatten()?;
+        let value=crate::authored::EncodedIntegrity {bytes:bytes.len() as u64,crc32:crc32fast::hash(&bytes)};
+        let _=self.integrity.seed(value);
+        Some(value)
+    }
+    pub(crate) fn filtered_integrity(&self)->Option<crate::authored::EncodedIntegrity> {
+        self.package.as_ref().and_then(|package|package.filtered_integrity())
+    }
     pub(crate) fn needs_preparation(&self)->bool {self.package.as_ref().is_some_and(|package|package.integrity().is_none())}
     pub(crate) fn needs_store(&self)->Result<bool,String> {Ok(!matches!(self.snapshot()?,Value::Store(_)))}
     pub(crate) fn package_origin(&self)->bool {self.package.is_some()}

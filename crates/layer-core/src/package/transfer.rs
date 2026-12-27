@@ -910,4 +910,25 @@ mod tests {
         let mut wrong=receive(&prepared);wrong.descriptor.checkpoint.document=PortableId::random();assert!(wrong.adopt_verified(ProjectLimits::default(),&cancel).is_err());
         cancel.store(true,Ordering::Relaxed);assert!(PreparedTransfer::capture(&original,&cancel).is_err());
     }
+    #[test]
+    fn worker_transfer_handles_same_lineage_duplicate_owners_under_one_id() {
+        let cancel=AtomicBool::new(false);
+        let original=capture();
+        let package=PreparedPackage::prepare(&original,None,&cancel).unwrap();
+        let mut bytes=Vec::new();package.write(&mut bytes,&cancel).unwrap();
+        let open_copy=|| {
+            let backing=ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes.clone()))).unwrap();
+            let OpenOutcome::Candidate {artwork,..}=crate::package::codec::open(backing,ProjectLimits::default(),&cancel).unwrap() else {panic!("editable")};
+            crate::Document::from_artwork(artwork).unwrap()
+        };
+        let copy_a=open_copy();
+        let mut copy_b=open_copy();
+        let roots:Vec<_>=copy_a.scene().children(None).iter().copied().filter(|&h|!crate::paper::is_paper_layer(copy_a.scene(),h)).collect();
+        let (edit,_)=copy_b.import_layers_edit(&copy_a.snapshot(),&roots,None,0,[0,0]).unwrap();
+        copy_b.apply(edit).unwrap();
+        let capture=crate::Editor::new(copy_b.clone()).capture(1,copy_b.output().context.clone()).unwrap();
+        let prepared=PreparedTransfer::capture(&capture,&cancel).unwrap();
+        let adopted=receive(&prepared).adopt_verified(ProjectLimits::default(),&cancel).unwrap();
+        assert_eq!(adopted.artwork.occurrences.iter().count(),copy_b.artwork.occurrences.iter().count());
+    }
 }

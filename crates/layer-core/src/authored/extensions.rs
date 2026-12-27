@@ -42,6 +42,15 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) { Err("Package operation cancelled".into()) } else { Ok(()) }
 }
 impl OpaqueResource {
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.data == other.data
+            && self.encoding == other.encoding
+            && self.extra_fields == other.extra_fields
+            && self.length == other.length
+            && self.crc32 == other.crc32
+    }
     pub(crate) fn from_record(id: PortableId, record: &Value, backing: ImmutableBacking, offset: u64, length: u64, crc32: u32) -> Result<Self, String> {
         let fields = record.as_object().ok_or("Invalid opaque resource record")?;
         let kind = fields.get("type").and_then(Value::as_str).ok_or("Missing opaque resource type")?;

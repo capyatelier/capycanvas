@@ -60,7 +60,7 @@ impl PartialEq for Image {fn eq(&self,other:&Self)->bool {self.id()==other.id() 
 impl Eq for Image {}
 
 #[derive(Default)]
-struct ImageResourceOwners {
+pub(super) struct ImageResourceOwners {
     tiles:BTreeMap<super::PortableId,Arc<crate::raster::TileBlob>>,
     profiles:BTreeMap<super::PortableId,super::Resource<[u8]>>,
 }
@@ -74,6 +74,10 @@ impl ImageResourceOwners {
     fn profile(&mut self,value:&super::Resource<[u8]>)->Result<super::Resource<[u8]>,String> {
         if let Some(original)=self.profiles.get(&value.id()) {
             if original!=value {return Err("Conflicting immutable image profile identity".into());}
+            if let (Some(before),Some(after))=(original.encoded_if_ready(),value.encoded_if_ready())
+                && (before.encoding!=after.encoding || before.bytes!=after.bytes) {
+                return Err("Conflicting immutable image profile identity".into());
+            }
             Ok(original.clone())
         }else {self.profiles.insert(value.id(),value.clone());Ok(value.clone())}
     }
@@ -89,7 +93,30 @@ impl ImageResourceOwners {
         }
         Ok(if changed {Arc::new(samples)}else {source})
     }
-    fn raster(&mut self,root:&crate::raster::RasterRevision)->Result<crate::raster::RasterRevision,String> {
+    pub(super) fn image(&mut self,previous:&BTreeMap<super::PortableId,&Image>,image:&Image)->Result<Image,String> {
+        let source=self.source(image.storage().clone())?;
+        let canonical=if Arc::ptr_eq(&source,image.storage()) {image.clone()}else {Image::with_id(image.id(),source)};
+        if let Some(original)=previous.get(&image.id()) {
+            if !original.identity_matches(&canonical) {return Err("Conflicting immutable image identity".into());}
+            return Ok((*original).clone());
+        }
+        Ok(canonical)
+    }
+    pub(super) fn slots(&mut self,previous:&BTreeMap<super::PortableId,&Image>,slots:&Arc<[super::vector::Slot]>)->Result<Option<Arc<[super::vector::Slot]>>,String> {
+        if !slots.iter().any(|slot|matches!(slot,super::vector::Slot::Image(_))) {return Ok(None);}
+        let mut changed=false;let mut updated=Vec::with_capacity(slots.len());
+        for slot in slots.iter() {
+            match slot {
+                super::vector::Slot::Image(image)=>{
+                    let canonical=self.image(previous,image)?;
+                    changed|=!canonical.same_owner(image);updated.push(super::vector::Slot::Image(canonical));
+                }
+                other=>updated.push(other.clone()),
+            }
+        }
+        Ok(changed.then(||Arc::from(updated)))
+    }
+    pub(super) fn raster(&mut self,root:&crate::raster::RasterRevision)->Result<crate::raster::RasterRevision,String> {
         let Some(data)=root.try_data() else {return Ok(root.clone());};
         let mut data=(*data?).clone();let mut replacements=Vec::new();
         for (&key,tile) in &data.tiles {
@@ -100,7 +127,7 @@ impl ImageResourceOwners {
         }
         Ok(if replacements.is_empty() {root.clone()}else {data.tiles.extend(replacements);crate::raster::RasterRevision::backed(data)})
     }
-    fn artwork(reference:&crate::Artwork)->Result<Self,String> {
+    pub(super) fn artwork(reference:&crate::Artwork)->Result<Self,String> {
         let mut inventory=crate::RootInventory::default();inventory.artwork(reference);
         let mut owners=Self::default();
         for source in inventory.sources {owners.source(source.clone())?;}
@@ -123,13 +150,7 @@ impl crate::Artwork {
         let mut owners=ImageResourceOwners::artwork(reference)?;
         let mut images=BTreeMap::new();
         for (id,image) in self.images()? {
-            let source=owners.source(image.storage().clone())?;
-            let canonical=if Arc::ptr_eq(&source,image.storage()) {image.clone()}else {Image::with_id(id,source)};
-            let canonical=if let Some(original)=previous.get(&id) {
-                if !original.identity_matches(&canonical) {return Err("Conflicting immutable image identity".into());}
-                (*original).clone()
-            }else{canonical};
-            images.insert(id,canonical);
+            images.insert(id,owners.image(&previous,image)?);
         }
         let mut roots=BTreeMap::new();
         for root in self.paint.iter().map(|(_,_,paint)|&paint.raster).chain(self.coverage.iter().map(|(_,_,coverage)|&coverage.raster)) {
@@ -580,21 +601,23 @@ mod tests {
         assert!(source.image.same_owner(&working.image));assert!(source.is_original());assert!(!working.is_original());
     }
     #[test]
-    fn native_image_admission_rejects_conflicting_resource_kinds_payloads_and_owners() {
+    fn native_image_admission_rejects_conflicting_resource_kinds_and_payloads_and_accepts_equal_tiles() {
         let mut doc=document();let first=image();
         let (_,edit)=doc.create_object_layer_edit("Original",ImageObject::new(first.clone()),None,0).unwrap();doc.apply(edit).unwrap();
         let tile=first.tiles[&[0,0]].clone();
         let mut cross_kind=(*first).clone();cross_kind.interpretation.profile=ColorProfile::Icc(crate::authored::Resource::with_id(tile.resource_id(),Arc::from([1,2,3])));
         let mut payload=(*rgba8_source(first.extent,|_,_|[71,29,13,255])).clone();
         payload.tiles.insert([0,0],Arc::new(payload.tiles[&[0,0]].alias(tile.resource_id())));
-        let mut owner=(*first).clone();owner.tiles.insert([0,0],Arc::new(crate::raster::TileBlob::from_package(tile.resource_id(),tile.descriptor,tile.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap()));
-        for source in [cross_kind,payload,owner] {
+        for source in [cross_kind,payload] {
             let image=Image::new(Arc::new(source));let before=doc.clone();
             assert!(doc.create_object_layer_edit("Imported",ImageObject::new(image.clone()),None,0).is_err());assert_eq!(doc,before);
             let mut artwork=doc.artwork.clone();let handle=artwork.objects.insert(PortableId::random(),ImageObject::new(image)).unwrap();
             artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(handle),"Invalid")).unwrap();
             assert!(Document::from_artwork(artwork).is_err());
         }
+        let mut equal_owner=(*first).clone();equal_owner.tiles.insert([0,0],Arc::new(crate::raster::TileBlob::from_package(tile.resource_id(),tile.descriptor,tile.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap()));
+        let (_,edit)=doc.create_object_layer_edit("Imported",ImageObject::new(Image::new(Arc::new(equal_owner))),None,0).unwrap();
+        doc.apply(edit).unwrap();
     }
     #[test]
     fn retained_tile_identity_rejects_new_payload_before_editor_commit() {

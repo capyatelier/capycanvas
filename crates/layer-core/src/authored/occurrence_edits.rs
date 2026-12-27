@@ -302,10 +302,41 @@ impl Document {
                 }
             }
         }
+        let previous_images = self.artwork.images().map_err(DocumentError::InvalidArtwork)?;
+        let mut owners = super::objects::ImageResourceOwners::artwork(&self.artwork).map_err(DocumentError::InvalidArtwork)?;
         for edit in &mut edits {
             match edit {
                 Edit::Occurrence(change) => change.value = artwork.occurrences.get(change.handle).cloned(),
                 Edit::SavedSelection(change) => change.value = artwork.selections.get(change.handle).cloned(),
+                Edit::Paint(change) => if let Some(paint) = &mut change.value {
+                    paint.raster = owners.raster(&paint.raster).map_err(DocumentError::InvalidArtwork)?;
+                    if let Some(base) = &mut paint.base {
+                        base.image = owners.image(&previous_images, &base.image).map_err(DocumentError::InvalidArtwork)?;
+                    }
+                },
+                Edit::Coverage(change) => if let Some(coverage) = &mut change.value {
+                    coverage.raster = owners.raster(&coverage.raster).map_err(DocumentError::InvalidArtwork)?;
+                },
+                Edit::ImageObject(change) => if let Some(object) = &mut change.value {
+                    object.image = owners.image(&previous_images, &object.image).map_err(DocumentError::InvalidArtwork)?;
+                    if let Some(preserved) = &mut object.vector
+                        && let Some(slots) = owners.slots(&previous_images, &preserved.1).map_err(DocumentError::InvalidArtwork)?
+                    {
+                        preserved.1 = slots;
+                    }
+                },
+                Edit::Effect(change) => if let Some(effect) = &mut change.value {
+                    for value in &mut effect.values {
+                        if let crate::EffectValue::Texture(Some(crate::TextureSource::Image(image))) = value {
+                            *image = owners.image(&previous_images, image).map_err(DocumentError::InvalidArtwork)?;
+                        }
+                    }
+                },
+                Edit::Vector(change) => if let Some(vector) = &mut change.value
+                    && let Some(slots) = owners.slots(&previous_images, vector.slots()).map_err(DocumentError::InvalidArtwork)?
+                {
+                    *vector = vector::VectorObject::with_slots(vector.chunks().to_vec(), slots).with_next_item(vector.next_item());
+                },
                 _ => {}
             }
         }
@@ -746,6 +777,81 @@ mod tests {
         let snapshot = source.snapshot();
         source.artwork.compositions.get_mut(source.artwork.root).unwrap().color.depth = crate::color::SampleDepth::U16;
         assert!(source.import_layers_edit(&snapshot, &[clip], None, 0, [0; 2]).is_err());
+    }
+
+    #[test]
+    fn imported_layers_reuse_destination_tile_and_image_owners() {
+        use crate::{
+            authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Record, Slot, Style, Subpath, VectorObject},
+            raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey},
+        };
+        let descriptor = RasterPlane::Color.descriptor(Default::default());
+        let encoded_paint = TileBlob::encode(descriptor, &vec![41; 256 * 256 * 4]).unwrap().memory_compressed().unwrap().unwrap();
+        let mask_descriptor = RasterPlane::Mask.descriptor(Default::default());
+        let encoded_mask = TileBlob::encode(mask_descriptor, &vec![83; 256 * 256]).unwrap().memory_compressed().unwrap().unwrap();
+        let tile_id = PortableId::random();
+        let mask_tile_id = PortableId::random();
+        let base_tile_id = PortableId::random();
+        let image_id = PortableId::random();
+        let make_image = || {
+            let mut source = (*crate::color::source::rgba8_source([16, 16], |_, _| [17, 29, 47, 255])).clone();
+            let raw = source.tiles.values().next().unwrap().memory_compressed().unwrap().unwrap();
+            let d = source.tiles.values().next().unwrap().descriptor;
+            let blob = Arc::new(TileBlob::from_verified_resource(base_tile_id, d, raw.to_vec().into()).unwrap());
+            source.tiles.insert([0, 0], blob);
+            Image::with_id(image_id, Arc::new(source))
+        };
+        let build_doc = || {
+            let mut doc = document();
+            let paint_occ = doc.working.occurrence.unwrap();
+            let paint_target = doc.working.target.unwrap();
+            let tile = TileBlob::from_verified_resource(tile_id, descriptor, encoded_paint.to_vec().into()).unwrap();
+            let data = RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(tile))].into(), watercolor: None };
+            doc.apply(Edit::SetRaster { target: paint_target, revision: RasterRevision::backed(data) }).unwrap();
+            let SourceTarget::Paint(p) = paint_target else { unreachable!() };
+            let image = make_image();
+            doc.artwork.paint.get_mut(p).unwrap().base = Some(PaintBase::new(image.clone()));
+            let mask_cov = mask(&mut doc, paint_occ, [0, 0]);
+            let mask_tile = TileBlob::from_verified_resource(mask_tile_id, mask_descriptor, encoded_mask.to_vec().into()).unwrap();
+            let mask_data = RasterData { tiles: [(TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] }, RasterTile::backed(mask_tile))].into(), watercolor: None };
+            doc.apply(Edit::SetRaster { target: SourceTarget::Coverage(mask_cov), revision: RasterRevision::backed(mask_data) }).unwrap();
+            let (obj_occ, obj_edit) = doc.create_object_layer_edit("Photo", ImageObject::new(image.clone()), None, 0).unwrap();
+            doc.apply(obj_edit).unwrap();
+            let path = PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([10., 10.])], false)]).unwrap()), Arc::new(Style::default()));
+            let vector = VectorObject::with_slots(VectorObject::from_records(vec![Record::Path(path)]).chunks().to_vec(), Arc::from([Slot::Image(image.clone())]));
+            let (vec_occ, vec_edit) = doc.create_vector_layer_edit("Vector", vector, None, 0).unwrap();
+            doc.apply(vec_edit).unwrap();
+            (doc, paint_occ, obj_occ, vec_occ)
+        };
+        let (src, src_paint, src_obj, src_vec) = build_doc();
+        let (mut dst, dst_paint, dst_obj, dst_vec) = build_doc();
+        let dst_paint_tile = dst.target_raster(dst.scene().source_target(dst_paint).unwrap()).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        let dst_mask_tile = dst.target_raster(SourceTarget::Coverage(dst.scene().mask(dst_paint).unwrap().0.source)).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        let dst_image = dst.artwork.objects.get(match dst.scene().occurrence(dst_obj).unwrap().content { OccurrenceContent::Objects(h) => h, _ => unreachable!() }).unwrap().image.clone();
+        let (edit, imported) = dst.import_layers_edit(&src.snapshot(), &[src_vec, src_obj, src_paint], None, 0, [0, 0]).unwrap();
+        dst.apply(edit).unwrap();
+        let (imp_vec, imp_obj, imp_paint) = (imported[0], imported[1], imported[2]);
+        let pasted_paint_tile = dst.target_raster(dst.scene().source_target(imp_paint).unwrap()).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        let pasted_mask_tile = dst.target_raster(SourceTarget::Coverage(dst.scene().mask(imp_paint).unwrap().0.source)).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
+        let SourceTarget::Paint(imp_p) = dst.scene().source_target(imp_paint).unwrap() else { unreachable!() };
+        let pasted_base_image = &dst.artwork.paint.get(imp_p).unwrap().base.as_ref().unwrap().image;
+        let pasted_obj_image = &dst.artwork.objects.get(match dst.scene().occurrence(imp_obj).unwrap().content { OccurrenceContent::Objects(h) => h, _ => unreachable!() }).unwrap().image;
+        let pasted_vec = dst.artwork.vectors.get(match dst.scene().occurrence(imp_vec).unwrap().content { OccurrenceContent::Vector(h) => h, _ => unreachable!() }).unwrap();
+        let [Slot::Image(pasted_vec_image)] = &pasted_vec.slots()[..] else { unreachable!() };
+        let _ = dst_vec;
+        assert!(Arc::ptr_eq(&dst_paint_tile, &pasted_paint_tile));
+        assert!(Arc::ptr_eq(&dst_mask_tile, &pasted_mask_tile));
+        assert!(dst_image.same_owner(pasted_base_image));
+        assert!(dst_image.same_owner(pasted_obj_image));
+        assert!(dst_image.same_owner(pasted_vec_image));
+
+        let mut forged = document();
+        let forged_tile = TileBlob::from_verified_resource(tile_id, descriptor, TileBlob::encode(descriptor, &vec![99; 256 * 256 * 4]).unwrap().memory_compressed().unwrap().unwrap()).unwrap();
+        let forged_data = RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(forged_tile))].into(), watercolor: None };
+        let forged_target = forged.working.target.unwrap();
+        let forged_occ = forged.working.occurrence.unwrap();
+        forged.apply(Edit::SetRaster { target: forged_target, revision: RasterRevision::backed(forged_data) }).unwrap();
+        assert!(dst.import_layers_edit(&forged.snapshot(), &[forged_occ], None, 0, [0, 0]).is_err());
     }
 
     #[test]

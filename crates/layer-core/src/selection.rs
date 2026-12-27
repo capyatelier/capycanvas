@@ -244,6 +244,29 @@ impl SelectionPixels {
         Ok(value)
     }
     pub(crate) fn transfer_words(&self) -> &Arc<[u32]> { self.words.storage() }
+    pub(crate) fn same_chunk_words(&self, other: &Self, index: usize) -> bool {
+        if self.extent != other.extent || self.bounds != other.bounds || self.byte_coverage != other.byte_coverage {
+            return false;
+        }
+        if Arc::ptr_eq(self.transfer_words(), other.transfer_words()) { return true; }
+        let window = PackageWindow::new(self.extent, self.bounds, self.byte_coverage);
+        let width = window.columns.len();
+        if width == 0 { return true; }
+        let chunk_words = SELECTION_CHUNK_BYTES / 4;
+        let offset = index.saturating_mul(chunk_words);
+        let mut remaining = window.words().saturating_sub(offset).min(chunk_words);
+        let mut row = window.rows.start + offset / width;
+        let mut col = offset % width;
+        while remaining > 0 {
+            let take = (width - col).min(remaining);
+            let at = row * window.stride + window.columns.start + col;
+            if self.words[at..at + take] != other.words[at..at + take] { return false; }
+            remaining -= take;
+            row += 1;
+            col = 0;
+        }
+        true
+    }
     pub(crate) fn transfer_chunks(&self) -> Option<&[Resource<[u8]>]> { self.package_chunks.get().map(|chunks| chunks.as_ref()) }
     pub(crate) fn transfer_chunk_ids(&self) -> &[crate::authored::PortableId] {
         self.package_chunk_ids.get_or_init(|| {

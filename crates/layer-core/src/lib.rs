@@ -3413,7 +3413,6 @@ impl<'a> RootInventory<'a> {
     }
     fn validate_resources(&self)->Result<(),String> {
         use package::effect_records::ResourceWriter;
-        use package::selection_records::SelectionResourceWriter;
         let mut resources=package::resources::ResourceInventory::default();
         let mut sources=BTreeSet::new();let mut rasters=BTreeSet::new();let mut programs=BTreeSet::new();
         for source in &self.sources {
@@ -3439,35 +3438,20 @@ impl<'a> RootInventory<'a> {
                 for source in shader.sources()? {resources.code(source)?;}
             }
         }
-        let mut selections=BTreeMap::new();
         for selection in &self.selections {
-            if let SelectionShape::Pixels(pixels)=&selection.shape {
-                let owner=pixels.transfer_words().as_ptr() as usize;
-                for (index,id) in pixels.transfer_chunk_ids().iter().enumerate() {
-                    let data=package::selection_records::chunk_descriptor(pixels.extent(),pixels.bounds(),pixels.coverage_format()==2,index);
-                    if let Some(previous)=selections.insert(*id,(owner,data.clone())) && previous!=(owner,data.clone()) {return Err("Conflicting immutable selection identity".into());}
-                    if let Some(chunks)=pixels.transfer_chunks() {resources.chunk(&chunks[index],data)?;}
-                }
-            }
+            if let SelectionShape::Pixels(pixels)=&selection.shape {resources.selection_pixels(pixels)?;}
         }
-        for (id,(_,data)) in &selections {
-            if resources.entries.get(id).is_some_and(|resource|resource.kind!="capy.selection-coverage/1" || resource.data!=*data) {return Err("Conflicting immutable selection resource kind".into());}
-        }
-        let mut chunks=BTreeMap::new();
         for object in &self.vectors {
-            for chunk in object.chunks() {
-                if chunks.insert(chunk.id(),chunk.owner_identity()).is_some_and(|previous|previous!=chunk.owner_identity()) {return Err("Conflicting immutable vector chunk identity".into());}
-            }
+            for chunk in object.chunks() {resources.vector_chunk(chunk)?;}
         }
-        if chunks.keys().any(|id|resources.entries.contains_key(id) || selections.contains_key(id)) {return Err("Conflicting immutable vector chunk identity".into());}
         let mut opaque=BTreeMap::new();
         for extension in &self.extensions {
             for (id,resource) in &extension.resources {
-                if !resources.validate_opaque_alias(resource)? && selections.contains_key(id) {return Err("Conflicting immutable preserved resource identity".into());}
-                if let Some(previous)=opaque.insert(*id,resource) && previous!=resource {return Err("Conflicting immutable preserved resource identity".into());}
+                resources.validate_opaque_alias(resource)?;
+                if let Some(previous)=opaque.insert(*id,resource) && !previous.same_content(resource) {return Err("Conflicting immutable preserved resource identity".into());}
             }
         }
-        if resources.entries.keys().chain(selections.keys()).chain(opaque.keys()).chain(chunks.keys()).any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
+        if resources.entries.keys().chain(resources.selection_chunks.keys()).chain(opaque.keys()).any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
         let mut images=BTreeMap::new();
         for image in &self.images {if images.insert(image.id(),*image).is_some_and(|previous|!previous.identity_matches(image)) {return Err("Conflicting immutable image identity".into());}}
         Ok(())

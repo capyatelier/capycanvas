@@ -112,14 +112,17 @@ fn tile_inventory() -> (ResourceInventory,[Value;2]) {
     (inventory,references)
 }
 #[test]
-fn reinserting_a_tile_keeps_its_entry_and_another_owner_of_its_id_still_conflicts() {
+fn reinserting_a_tile_keeps_its_entry_and_conflicting_contents_still_fail() {
     let blob=tile(7);let mut inventory=ResourceInventory::default();
     let reference=inventory.tile(blob.clone()).unwrap();let stored=inventory.stored_bytes;
     assert_eq!(inventory.tile(blob.clone()).unwrap(),reference);
     assert_eq!(inventory.stored_bytes,stored);assert_eq!(inventory.entries.len(),1);
     assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
-    let other=TileBlob::from_compressed_with_id(blob.resource_id(),blob.descriptor,blob.content_digest().unwrap(),blob.memory_compressed().unwrap().unwrap()).unwrap();
-    assert!(inventory.tile(Arc::new(other)).unwrap_err().contains("owner differs"));
+    let same=TileBlob::from_compressed_with_id(blob.resource_id(),blob.descriptor,blob.content_digest().unwrap(),blob.memory_compressed().unwrap().unwrap()).unwrap();
+    assert_eq!(inventory.tile(Arc::new(same)).unwrap(),reference);
+    assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
+    let different=Arc::new(tile(9).alias(blob.resource_id()));
+    assert!(inventory.tile(different).unwrap_err().contains("tile contents differ"));
     assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
 }
 #[test]
@@ -165,10 +168,16 @@ fn equal_tile_payloads_keep_ids_but_read_validate_and_charge_one_physical_range(
     assert!(first.same_content(&independent));
     let independent_read=independent.compressed_on_worker().unwrap();
     assert_eq!(first_read.as_ptr(),independent_read.as_ptr());assert_eq!(reads.load(Ordering::Relaxed),1);
-    let other_backing=ImmutableBacking::new(Arc::new(Counted {bytes:packed.into(),reads:reads.clone()})).unwrap();
+    let other_backing=ImmutableBacking::new(Arc::new(Counted {bytes:packed.clone().into(),reads:reads.clone()})).unwrap();
     let mut other_reader=ResourceReader::new(&manifest,&other_backing,&cancelled,limits);
     let other=other_reader.tile(&references[0]).unwrap();
-    assert_eq!(first.resource_id(),other.resource_id());assert!(!first.same_content(&other));
+    assert_eq!(first.resource_id(),other.resource_id());assert!(first.same_content(&other));
+    assert_eq!(reads.load(Ordering::Relaxed),1);
+    let (mut different_manifest,different_backing)=loaded(&prepared,packed.into());
+    different_manifest.resources.get_mut(&first.resource_id()).unwrap().crc32^=1;
+    let mut different_reader=ResourceReader::new(&different_manifest,&different_backing,&cancelled,limits);
+    let different=different_reader.tile(&references[0]).unwrap();
+    assert!(!first.same_content(&different));
     assert_eq!(reads.load(Ordering::Relaxed),1);
     let mut saved=ResourceInventory::default();saved.tile(first).unwrap();saved.tile(second).unwrap();
     let again=saved.prepare(&cancelled).unwrap();
@@ -401,7 +410,7 @@ fn reopened_catalog_shader_ids_reconcile_reinsertion_and_other_shared_programs()
     assert!(transfer.code(&changed).unwrap_err().contains("shader bytes differ"));
 }
 #[test]
-fn shader_reconciliation_preserves_stored_encoding_and_rejects_conflicting_descriptors_or_owners() {
+fn reconciliation_accepts_equal_contents_across_owners_and_rejects_conflicts() {
     let id=PortableId::random();let text:Arc<str>="fn exact_shader() {}".into();
     let unencoded=Resource::<str>::with_id(id,text.clone());
     let stored:Arc<[u8]>=text.as_bytes().into();
@@ -418,9 +427,144 @@ fn shader_reconciliation_preserves_stored_encoding_and_rejects_conflicting_descr
     }
     assert!(unencoded.encoded_if_ready().is_none(),"inventory reconciliation never encodes shader text");
     let first=Resource::<[u8]>::with_id(PortableId::random(),Arc::from([7,13]));
-    let unrelated=Resource::<[u8]>::with_id(first.id(),first.storage().clone());
+    let same=Resource::<[u8]>::with_id(first.id(),first.storage().clone());
+    let different=Resource::<[u8]>::with_id(first.id(),Arc::from([7,14]));
     let mut inventory=ResourceInventory::default();inventory.bytes("capy.icc/1",&first,json!({})).unwrap();
-    assert!(inventory.bytes("capy.icc/1",&unrelated,json!({})).unwrap_err().contains("owner differs"));
-    let first=tile(42);let unrelated=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,first.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
-    inventory.tile(first).unwrap();assert!(inventory.tile(unrelated).unwrap_err().contains("owner differs"));
+    inventory.bytes("capy.icc/1",&same,json!({})).unwrap();
+    assert!(inventory.bytes("capy.icc/1",&different,json!({})).unwrap_err().contains("resource bytes differ"));
+    let first=tile(42);
+    let same=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,first.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
+    let different=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,tile(99).compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
+    inventory.tile(first).unwrap();inventory.tile(same).unwrap();
+    assert!(inventory.tile(different).unwrap_err().contains("tile contents differ"));
+}
+#[test]
+fn tile_and_payload_content_rules_cover_all_kinds_without_reading_cold_files() {
+    use super::super::{ByteSource, PackageLease, selection_records::SelectionResourceWriter as _};
+    use crate::authored::vector::{PathItem, Record, VectorChunk};
+    use std::sync::atomic::AtomicUsize;
+    struct Unread {bytes:Arc<[u8]>,reads:Arc<AtomicUsize>}
+    impl ByteSource for Unread {
+        fn byte_len(&self)->u64 {self.bytes.len() as u64}
+        fn poll(&self,offset:u64,len:usize)->Result<RangeState,String> {
+            self.reads.fetch_add(1,Ordering::Relaxed);self.bytes.poll(offset,len)
+        }
+    }
+    let descriptor=crate::color::DocumentColor::default().paint_descriptor();
+    let mem=tile(51);
+    let raw_lz4=mem.memory_compressed().unwrap().unwrap();
+    let reads=Arc::new(AtomicUsize::new(0));
+    let backing_a=ImmutableBacking::new(Arc::new(Unread {bytes:raw_lz4.clone(),reads:reads.clone()})).unwrap();
+    let backing_b=ImmutableBacking::new(Arc::new(Unread {bytes:raw_lz4.clone(),reads:reads.clone()})).unwrap();
+    let crc=crc32fast::hash(&raw_lz4);
+    let pkg_a=Arc::new(TileBlob::from_backed_range(mem.resource_id(),descriptor,&PackageLease::new(backing_a.clone()),0,raw_lz4.len() as u64,crc,None).unwrap());
+    let pkg_b=Arc::new(TileBlob::from_backed_range(mem.resource_id(),descriptor,&PackageLease::new(backing_b.clone()),0,raw_lz4.len() as u64,crc,None).unwrap());
+    assert!(pkg_a.same_content(&pkg_b));
+    assert!(mem.same_content(&pkg_a));
+    assert!(pkg_a.same_content(&mem));
+    assert_eq!(reads.load(Ordering::Relaxed),0);
+
+    let filtered_bytes:Arc<[u8]>={
+        use std::io::Write;
+        let mut planes=vec![0u8;descriptor.byte_len([TILE_SIZE;2]).unwrap()];
+        for row in planes.chunks_mut(TILE_SIZE as usize) {row[0]=51;}
+        let mut encoder=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast());
+        encoder.write_all(&planes).unwrap();
+        encoder.finish().unwrap().into()
+    };
+    let f_crc=crc32fast::hash(&filtered_bytes);
+    let f_reads=Arc::new(AtomicUsize::new(0));
+    let f_a=ImmutableBacking::new(Arc::new(Unread {bytes:filtered_bytes.clone(),reads:f_reads.clone()})).unwrap();
+    let f_b=ImmutableBacking::new(Arc::new(Unread {bytes:filtered_bytes.clone(),reads:f_reads.clone()})).unwrap();
+    let filt_a=Arc::new(TileBlob::from_package_range(mem.resource_id(),descriptor,PackageLease::new(f_a).range(0,filtered_bytes.len() as u64,f_crc,descriptor,true).unwrap()).unwrap());
+    let filt_b=Arc::new(TileBlob::from_package_range(mem.resource_id(),descriptor,PackageLease::new(f_b).range(0,filtered_bytes.len() as u64,f_crc,descriptor,true).unwrap()).unwrap());
+    let filt_bad=Arc::new(TileBlob::from_package_range(mem.resource_id(),descriptor,PackageLease::new(ImmutableBacking::new(Arc::new(Unread {bytes:filtered_bytes.clone(),reads:f_reads.clone()})).unwrap()).range(0,filtered_bytes.len() as u64,f_crc^1,descriptor,true).unwrap()).unwrap());
+    assert!(filt_a.content_identity().is_none());
+    assert!(filt_a.same_content(&filt_b));
+    assert!(!filt_a.same_content(&filt_bad));
+    assert!(!filt_a.same_content(&mem));
+    assert!(!filt_a.same_content(&pkg_a));
+    assert_eq!(f_reads.load(Ordering::Relaxed),0);
+    filt_a.compressed_on_worker().unwrap();
+    assert_eq!(f_reads.load(Ordering::Relaxed),1);
+    assert!(filt_a.same_content(&filt_b));
+    assert_eq!(f_reads.load(Ordering::Relaxed),1);
+    let mut inv=ResourceInventory::default();
+    inv.tile(filt_b.clone()).unwrap();
+    inv.tile(filt_a.clone()).unwrap();
+    assert!(matches!(&inv.entries[&mem.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&filt_a)));
+
+    let ids=vec![PortableId::random()];
+    let sel_a=crate::SelectionPixels::from_verified_words([16,4],[0,0,16,4],false,Arc::from(vec![0x1111_1111u32;8]),ids.clone(),None).unwrap();
+    let sel_b=crate::SelectionPixels::from_verified_words([16,4],[0,0,16,4],false,Arc::from(vec![0x1111_1111u32;8]),ids.clone(),None).unwrap();
+    let sel_bad=crate::SelectionPixels::from_verified_words([16,4],[0,0,16,4],false,Arc::from(vec![0x2222_2222u32;8]),ids.clone(),None).unwrap();
+    let mut inv=ResourceInventory::default();
+    inv.selection_pixels(&sel_a).unwrap();
+    inv.selection_pixels(&sel_b).unwrap();
+    assert!(inv.selection_pixels(&sel_bad).unwrap_err().contains("selection words differ"));
+    assert!(inv.bytes("capy.icc/1",&Resource::with_id(ids[0],Arc::from([1,2])),json!({})).unwrap_err().contains("descriptor differs"));
+    let mut transfer=ResourceInventory::for_transfer();
+    transfer.pixels(&sel_a).unwrap();
+    transfer.pixels(&sel_b).unwrap();
+    assert!(transfer.pixels(&sel_bad).is_err());
+
+    let geometry=Arc::new(crate::authored::vector::PathGeometry::new(vec![crate::authored::vector::Subpath::new(&[crate::authored::vector::Anchor::corner([0.,0.]),crate::authored::vector::Anchor::corner([10.,10.])],false)]).unwrap());
+    let style=Arc::new(crate::authored::vector::Style::default());
+    let path=PathItem::new(crate::authored::vector::ItemId(1),geometry.clone(),style.clone());
+    let chunk_id=PortableId::random();
+    let vec_a=Resource::with_id(chunk_id,Arc::new(VectorChunk::new(vec![Record::Path(path.clone())])));
+    let vec_b=Resource::with_id(chunk_id,Arc::new(VectorChunk::new(vec![Record::Path(path)])));
+    let vec_bad=Resource::with_id(chunk_id,Arc::new(VectorChunk::new(vec![Record::Path(PathItem::new(crate::authored::vector::ItemId(2),geometry,style))])));
+    let mut inv=ResourceInventory::default();
+    inv.vector_chunk(&vec_a).unwrap();
+    inv.vector_chunk(&vec_b).unwrap();
+    assert!(inv.vector_chunk(&vec_bad).unwrap_err().contains("vector records differ"));
+
+    let op_id=PortableId::random();
+    let opaque_a=Arc::new(OpaqueResource {id:op_id,kind:"example.font/1".into(),data:json!({}),encoding:"raw".into(),extra_fields:Default::default(),backing:backing_a,offset:0,length:4,crc32:0x1234_5678});
+    let opaque_b=Arc::new(OpaqueResource {id:op_id,kind:"example.font/1".into(),data:json!({}),encoding:"raw".into(),extra_fields:Default::default(),backing:backing_b.clone(),offset:2,length:4,crc32:0x1234_5678});
+    let opaque_bad=Arc::new(OpaqueResource {id:op_id,kind:"example.font/1".into(),data:json!({}),encoding:"raw".into(),extra_fields:Default::default(),backing:backing_b,offset:0,length:4,crc32:0x8765_4321});
+    let mut inv=ResourceInventory::default();
+    inv.slot(&Slot::Resource(opaque_a.clone())).unwrap();
+    inv.slot(&Slot::Resource(opaque_b)).unwrap();
+    assert!(inv.slot(&Slot::Resource(opaque_bad.clone())).is_err());
+    assert!(inv.with_opaque([opaque_a]).is_ok());
+    assert!(inv.with_opaque([opaque_bad]).is_err());
+}
+#[test]
+fn selection_reconciliation_compares_compressed_chunks_when_both_owners_carry_them() {
+    use super::super::selection_records::SelectionResourceWriter as _;
+    let id = PortableId::random();
+    let words_a: Arc<[u32]> = Arc::from(vec![0x1111_1111u32; 8]);
+    let words_b: Arc<[u32]> = Arc::from(vec![0x2222_2222u32; 8]);
+    let chunk_a: Resource<[u8]> = Resource::with_id(id, Arc::from([1u8, 2, 3, 4]));
+    let chunk_a_copy: Resource<[u8]> = Resource::with_id(id, Arc::from([1u8, 2, 3, 4]));
+    let chunk_b: Resource<[u8]> = Resource::with_id(id, Arc::from([1u8, 2, 3, 5]));
+    let compressed_a = crate::SelectionPixels::from_verified_words([16, 4], [0, 0, 16, 4], false, words_a.clone(), vec![id], Some(vec![chunk_a])).unwrap();
+    let compressed_same_bytes_other_words = crate::SelectionPixels::from_verified_words([16, 4], [0, 0, 16, 4], false, words_b.clone(), vec![id], Some(vec![chunk_a_copy.clone()])).unwrap();
+    let compressed_other_bytes_same_words = crate::SelectionPixels::from_verified_words([16, 4], [0, 0, 16, 4], false, words_a.clone(), vec![id], Some(vec![chunk_b])).unwrap();
+    let unencoded_a = crate::SelectionPixels::from_verified_words([16, 4], [0, 0, 16, 4], false, words_a, vec![id], None).unwrap();
+    let unencoded_b = crate::SelectionPixels::from_verified_words([16, 4], [0, 0, 16, 4], false, words_b, vec![id], None).unwrap();
+
+    let mut inv = ResourceInventory::default();
+    inv.selection_pixels(&compressed_a).unwrap();
+    inv.selection_pixels(&compressed_same_bytes_other_words).unwrap();
+    assert!(inv.selection_pixels(&compressed_other_bytes_same_words).unwrap_err().contains("encoded bytes differ"));
+
+    let mut inv = ResourceInventory::default();
+    inv.selection_pixels(&compressed_a).unwrap();
+    inv.selection_pixels(&unencoded_a).unwrap();
+    assert!(inv.selection_pixels(&unencoded_b).unwrap_err().contains("selection words differ"));
+
+    let mut inv = ResourceInventory::default();
+    inv.selection_pixels(&unencoded_a).unwrap();
+    inv.selection_pixels(&compressed_a).unwrap();
+    inv.selection_pixels(&compressed_same_bytes_other_words).unwrap();
+
+    let mut transfer = ResourceInventory::for_transfer();
+    transfer.pixels(&unencoded_a).unwrap();
+    transfer.pixels(&compressed_a).unwrap();
+    transfer.pixels(&compressed_same_bytes_other_words).unwrap();
+    assert!(transfer.pixels(&compressed_other_bytes_same_words).is_err());
+    assert!(transfer.pixels(&unencoded_b).is_err());
 }

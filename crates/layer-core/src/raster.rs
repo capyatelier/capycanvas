@@ -372,7 +372,24 @@ impl TileBlob {
     pub fn encoded_fingerprint(&self) -> Option<[u8; 32]> { match self.content_identity {Some(TileContentIdentity::Encoded(hash))=>Some(hash),_=>None} }
     pub(crate) fn content_identity(&self)->Option<TileContentIdentity> {self.content_identity.or_else(||self.compressed.package_identity(self.resource_id).ok().flatten())}
     pub(crate) fn same_content(&self,other:&Self)->bool {
-        self.descriptor==other.descriptor && (self.owner_identity==other.owner_identity || self.content_identity().is_some_and(|identity|Some(identity)==other.content_identity()))
+        if self.descriptor!=other.descriptor {return false;}
+        if self.owner_identity==other.owner_identity || Arc::ptr_eq(&self.compressed,&other.compressed) {return true;}
+        if let (Some(a),Some(b))=(self.encoded_fingerprint(),other.encoded_fingerprint()) {
+            return self.compressed_len()==other.compressed_len() && a==b;
+        }
+        if let (Ok(Some(a)),Ok(Some(b)))=(self.compressed.memory(),other.compressed.memory()) {
+            return a.as_ref()==b.as_ref();
+        }
+        if !self.compressed.needs_preparation() && !other.compressed.needs_preparation() && self.compressed_len()!=other.compressed_len() {
+            return false;
+        }
+        if let (Some(a),Some(b))=(self.compressed.known_integrity(),other.compressed.known_integrity()) {
+            return a==b;
+        }
+        if let (Some(a),Some(b))=(self.compressed.filtered_integrity(),other.compressed.filtered_integrity()) {
+            return a==b;
+        }
+        false
     }
     pub fn resource_id(&self) -> crate::authored::PortableId { self.resource_id }
     pub(crate) fn alias(&self, resource_id: crate::authored::PortableId) -> Self {

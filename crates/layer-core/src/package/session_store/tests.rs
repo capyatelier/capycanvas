@@ -18,6 +18,7 @@
         HeadWrite(usize),
         StorageFull,
         Remove,
+        ReadPack(String),
     }
     #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
     pub(super) struct IoCounts {pub opens:u64,pub lists:u64,pub reads:u64,pub facts:u64}
@@ -35,6 +36,9 @@
         fn allocation_bytes(&self,offset:u64,length:usize)->usize {self.inner.allocation_bytes(offset,length)}
         fn read(&self,offset:u64,length:usize,crc:Option<u32>,completion:ReadCompletion) {
             let mut state=self.control.lock().unwrap();
+            if matches!(&state.fault,Some(Fault::ReadPack(target)) if *target==self.name) {
+                drop(state);completion.complete(Err("Injected pack read failure".into()));return;
+            }
             if state.hold_reads {state.reads.push_back((self.inner.clone(),offset,length,crc,completion));return;}
             drop(state);self.inner.read(offset,length,crc,completion)
         }
@@ -1564,4 +1568,115 @@
         assert_eq!(store.generation(),Some(first));assert_eq!(store.sequence,sequence);
         assert!(super::super::codec::PreparedPackage::prepare(capture.artwork(),None,&cancel).is_err());
         assert!(blob.read_compressed().wait().is_err());
+    }
+
+    #[test]
+    fn unreadable_stored_resource_rewrites_for_live_and_gone_owners_while_conflict_and_cancel_fail() {
+        use std::{future::Future,task::{Context,Poll,Waker}};
+        let cancel=AtomicBool::new(false);
+        let descriptor=RasterPlane::Color.descriptor(Default::default());
+        let tile_bytes=TileBlob::encode(descriptor,&vec![67;256*256*4]).unwrap().memory_compressed().unwrap().unwrap();
+        let make_capture=|id:PortableId,bytes:&Arc<[u8]>| {
+            let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+            let blob=Arc::new(TileBlob::from_verified_resource(id,descriptor,bytes.to_vec().into()).unwrap());
+            *document.target_raster_mut(document.working.target.unwrap()).unwrap()=RasterRevision::backed(RasterData {
+                tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},RasterTile::backed_shared(blob.clone()))].into(),
+                ..Default::default()
+            });
+            let editor=Editor::new(document);
+            let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
+            (editor,capture,blob)
+        };
+
+        for live_old_owner in [true,false] {
+            let directory=Directory::new();
+            let mut store=open_store(&directory.0).wait().unwrap();
+            let id=PortableId::random();
+            let (old_editor,first_capture,old_blob)=make_capture(id,&tile_bytes);
+            store.checkpoint(&first_capture,json!({"step":1}).into(),&cancel).wait().unwrap();
+            let old_location=store.index[&id].location.clone();
+            let old_pack=old_location.range().pack.id;
+            old_location.read_source().evict();
+            let _keep=if live_old_owner {Some((old_editor,first_capture,old_blob))}else {drop((old_editor,first_capture,old_blob));None};
+
+            let state=control(&store);
+            state.lock().unwrap().fault=Some(Fault::ReadPack(format!("packs/{old_pack}.bin")));
+            let (_new_editor,second_capture,_new_blob)=make_capture(id,&tile_bytes);
+            store.checkpoint(&second_capture,json!({"step":2}).into(),&cancel).wait().unwrap();
+            let new_location=store.index[&id].location.clone();
+            assert!(!Arc::ptr_eq(&old_location,&new_location));
+            assert_ne!(new_location.range().pack.id,old_pack);
+            let loaded=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+            let restored=loaded.editor.retained_tiles().blobs().unwrap().pop().unwrap();
+            assert_eq!(restored.resource_id(),id);
+            assert_eq!(&*restored.read_compressed().wait().unwrap(),&*tile_bytes);
+            if let Some((_,_,ref old_blob))=_keep {
+                let old_input=StoreInput::entry(&super::super::resources::ResourceEntry {
+                    kind:"capy.raster-tile/1",data:super::super::resources::encode_descriptor(descriptor).unwrap(),
+                    raw_encoding:"capy.lz4-tile/1",payload:Payload::Tile(old_blob.clone()),
+                },&cancel).unwrap();
+                store.store_inputs(vec![old_input],&cancel).wait().unwrap().commit().unwrap();
+                assert!(Arc::ptr_eq(&store.index[&id].location,&new_location));
+            }
+            state.lock().unwrap().fault=None;
+        }
+
+        let directory=Directory::new();
+        let mut store=open_store(&directory.0).wait().unwrap();
+        let shared_id=PortableId::random();
+        let a_bytes:Arc<[u8]>=Arc::from([78,56,72,77,180,220,248,124]);
+        let b_bytes:Arc<[u8]>=Arc::from([65,11,137,195,3,223,87,218]);
+        assert_eq!(crc32fast::hash(&a_bytes),crc32fast::hash(&b_bytes));
+        let make_input=|bytes:&Arc<[u8]>| {
+            let resource=crate::authored::Resource::<[u8]>::with_id(shared_id,Arc::from(bytes.as_ref()));
+            let input=StoreInput::entry(&super::super::resources::ResourceEntry {
+                kind:"capy.test/1",data:json!({}),raw_encoding:"capy.test/1",payload:Payload::Encoded(resource.clone()),
+            },&cancel).unwrap();
+            (resource,input)
+        };
+        for live_old_owner in [true,false] {
+            let (res_a,input_a)=make_input(&a_bytes);
+            store.store_inputs(vec![input_a],&cancel).wait().unwrap().commit().unwrap();
+            let location=store.index[&shared_id].location.clone();
+            location.read_source().evict();
+            let _keep=if live_old_owner {Some(res_a)}else {drop(res_a);None};
+            let (_res_b,input_b)=make_input(&b_bytes);
+            let error=store.store_inputs(vec![input_b],&cancel).wait().err().expect("readable differing bytes must conflict");
+            assert!(error.contains("Conflicting immutable recovery resource bytes"),"{error}");
+            store.index.clear();store.by_owner.clear();
+        }
+
+        let directory=Directory::new();
+        let mut store=open_store(&directory.0).wait().unwrap();
+        let budget=crate::MemoryBudget::with_facts(crate::MemoryFacts {total_bytes:Some(1<<30),available_bytes:Some(1<<30),override_bytes:Some(1<<30),..Default::default()});
+        let cache=ReadCache::new(budget);cache.set_scheduler(Arc::new(|_|{}));
+        store.reads=cache.clone();
+        let id=PortableId::random();
+        let (_e1,c1,_b1)=make_capture(id,&tile_bytes);
+        let first_gen=store.checkpoint(&c1,json!({"step":1}).into(),&cancel).wait().unwrap();
+        let old_location=store.index[&id].location.clone();
+        old_location.read_source().evict();
+        let state=control(&store);
+        state.lock().unwrap().hold_reads=true;
+        let (_e2,c2,_b2)=make_capture(id,&tile_bytes);
+        let cancelled=AtomicBool::new(false);
+        let result={
+            let mut fut=std::pin::pin!(store.checkpoint(&c2,json!({"step":2}).into(),&cancelled));
+            let mut cx=Context::from_waker(Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            cache.drive();
+            let (_,_,_,_,completion)=state.lock().unwrap().reads.pop_front().expect("verification read is in flight");
+            cancelled.store(true,Ordering::Relaxed);
+            completion.complete(Err("Injected pack read failure".into()));
+            cache.drive();
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(result)=>result,
+                Poll::Pending=>panic!("cancelled verification read should finish"),
+            }
+        };
+        state.lock().unwrap().hold_reads=false;
+        let error=result.expect_err("cancelled verification must fail as cancelled");
+        assert!(error.contains("cancelled"),"{error}");
+        assert_eq!(store.generation(),Some(first_gen));
+        assert!(Arc::ptr_eq(&store.index[&id].location,&old_location));
     }

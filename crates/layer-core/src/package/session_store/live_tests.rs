@@ -392,8 +392,66 @@ fn stored_tile_identity_checks_worker_payload_without_reading_the_cold_owner() {
     let mut different=bytes.to_vec();different[0]^=1;
     assert!(TileBlob::from_verified_resource_with_content_identity(cold.resource_id(),cold.descriptor,different.into(),identity).is_err());
     assert!(TileBlob::from_verified_resource_with_content_identity(cold.resource_id(),crate::color::PixelDescriptor::COVERAGE8,bytes.clone(),identity).is_err());
-    let unknown=TileBlob::from_verified_resource(cold.resource_id(),cold.descriptor,bytes).unwrap();assert!(!cold.same_content(&unknown));
+    let unknown=TileBlob::from_verified_resource(cold.resource_id(),cold.descriptor,bytes.clone()).unwrap();assert!(cold.same_content(&unknown));
+    let mut altered_bytes=bytes.to_vec();altered_bytes[0]^=1;
+    let altered=TileBlob::from_verified_resource(cold.resource_id(),cold.descriptor,altered_bytes.into()).unwrap();assert!(!cold.same_content(&altered));
     assert_eq!(cold.resident_bytes(),0);assert_eq!(reads.calls(),restored);
+}
+
+#[test]
+fn recovery_store_shares_pack_locations_across_equal_live_owners_and_rejects_crc_collisions() {
+    let directory=Directory::new();let cancel=AtomicBool::new(false);
+    let mut store=SessionStore::open(&directory.0).wait().unwrap();
+    let first=blob(91);
+    let bytes=first.memory_compressed().unwrap().unwrap();
+    let second=Arc::new(TileBlob::from_package(first.resource_id(),first.descriptor,bytes.clone()).unwrap());
+    let mut editor=document_editor(first.clone());
+    let first_capture=captured_editor(&editor);
+    store.checkpoint(&first_capture,serde_json::json!({}).into(),&cancel).wait().unwrap();
+
+    let stack=editor.document().composition().result;
+    let paint=crate::authored::RecordChange::insert(&editor.document().artwork.paint,crate::authored::PaintSource {
+        domain:[256,256],
+        raster:RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},RasterTile::backed_shared(second.clone()))].into(),..Default::default()}),
+        base:None,
+        operations:Arc::default(),
+    });
+    let occ=crate::authored::RecordChange::insert(&editor.document().artwork.occurrences,crate::authored::Occurrence::new(crate::authored::OccurrenceContent::Paint(paint.handle),"Pasted"));
+    let mut entries=editor.document().artwork.stacks.get(stack).unwrap().clone();
+    entries.entries.insert(0,occ.handle);
+    editor.perform(crate::Edit::Batch(vec![
+        crate::Edit::Paint(paint),
+        crate::Edit::Occurrence(occ),
+        crate::Edit::Stack(crate::authored::RecordChange::replace(&editor.document().artwork.stacks,stack,Some(entries)).unwrap()),
+    ])).unwrap();
+
+    let pack_bytes=|dir:&Path|fs::read_dir(dir.join("packs")).unwrap().map(|entry|entry.unwrap().metadata().unwrap().len()).sum::<u64>();
+    let before_bytes=pack_bytes(&directory.0);
+    let pasted_capture=captured_editor(&editor);
+    store.checkpoint(&pasted_capture,serde_json::json!({}).into(),&cancel).wait().unwrap();
+    assert_eq!(pack_bytes(&directory.0),before_bytes);
+    store.make_durable(&editor.retained_tiles(),&cancel).wait().unwrap();
+    assert_eq!(pack_bytes(&directory.0),before_bytes);
+    assert!(Arc::ptr_eq(&first.compressed.location().unwrap().unwrap(),&second.compressed.location().unwrap().unwrap()));
+
+    editor.undo().unwrap();
+    let undone_capture=captured_editor(&editor);
+    store.checkpoint(&undone_capture,serde_json::json!({}).into(),&cancel).wait().unwrap();
+    let mut restored=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
+    assert_eq!(restored.document().scene().order().len(),editor.document().scene().order().len());
+    assert!(restored.redo().unwrap());
+    assert_eq!(restored.document().scene().order().len(),pasted_capture.document.scene().order().len());
+
+    let shared_id=PortableId::random();
+    let a=crate::authored::Resource::<[u8]>::with_id(shared_id,Arc::from([78,56,72,77,180,220,248,124]));
+    let b=crate::authored::Resource::<[u8]>::with_id(shared_id,Arc::from([65,11,137,195,3,223,87,218]));
+    assert_eq!(crc32fast::hash(&a),crc32fast::hash(&b));
+    let entry=|r:crate::authored::Resource<[u8]>|StoreInput::entry(&super::super::resources::ResourceEntry {kind:"capy.test/1",data:serde_json::json!({}),raw_encoding:"capy.test/1",payload:Payload::Encoded(r)},&cancel).unwrap();
+    store.store_inputs(vec![entry(a)],&cancel).wait().unwrap().commit().unwrap();
+    match store.store_inputs(vec![entry(b)],&cancel).wait() {
+        Err(error)=>assert!(error.contains("Conflicting immutable recovery resource bytes"),"{error}"),
+        Ok(_)=>panic!("CRC32 collision with differing bytes must be refused"),
+    }
 }
 
 #[test]
