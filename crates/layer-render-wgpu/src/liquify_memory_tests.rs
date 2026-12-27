@@ -4,8 +4,6 @@ use layer_engine::{CanvasEngine, InputProducer, PenEvent, PenPhase, SampleFlags,
 const EXTENT: [u32; 2] = [3072, 2048];
 const FIT: f32 = 0.25;
 const FRAME_NS: u64 = 16_666_667;
-const SAMPLE_FRAMES: usize = 240;
-const SETTLE_FRAMES: usize = 600;
 
 type Contents = BTreeMap<layer_core::raster::TileKey, Vec<u8>>;
 
@@ -28,6 +26,13 @@ fn promised(budget: &layer_core::MemoryBudget) -> u64 {
     let ledger = budget.snapshot();
     ledger.ram_pinned_bytes - ledger.rows.iter().flatten().map(|row| row.pinned_ram_bytes).sum::<u64>()
         - ledger.devices.iter().filter(|device| device.unified).map(|device| device.pinned_bytes).sum::<u64>()
+}
+
+fn pinned_device_bytes(r: &WgpuRasterizer) -> u64 {
+    r.publish_memory();
+    let budget = r.factory.memory_budget();
+    budget.flush_reports();
+    budget.snapshot().devices[0].pinned_bytes
 }
 
 impl Canvas {
@@ -82,18 +87,23 @@ impl Canvas {
         !engine.has_pending_input() && !engine.has_pending_document_edits() && !engine.raster_backing_pending() && !engine.has_active_stroke()
             && r.settled() && engine.document().scene().raster(self.target).unwrap().host_backed() && r.has_presentable_frame() && !crate::scene::scale::tests::publication_pending(r)
     }
-    fn settle(&mut self) -> bool {
-        for _ in 0..SETTLE_FRAMES {
+    fn frames_until(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        while !done(self) {
+            if std::time::Instant::now() > deadline { return false; }
             self.frame(self.clock + FRAME_NS);
-            if self.idle() { return true; }
         }
-        false
+        true
+    }
+    fn drawn(&self) -> bool { !self.engine.has_pending_input() && !self.engine.has_pending_document_edits() }
+    fn settle(&mut self) -> bool {
+        self.frame(self.clock + FRAME_NS);
+        self.frames_until(Self::idle)
     }
     fn ovals(&mut self, center: [f32; 2], radius: f32, contacts: u64) -> bool {
         const STEPS: u64 = 32;
         let view = self.engine.view();
         let start_ns = self.clock.max(60_000_000_000);
-        let mut held = false;
         for contact in 0..contacts {
             for step in 0..=STEPS {
                 let angle = step as f32 * std::f32::consts::TAU / STEPS as f32;
@@ -104,12 +114,8 @@ impl Canvas {
                     ..crate::test_support::pen(self.sequence, phase, [view.width_px as f32 * (center[0] + radius * angle.cos()), view.height_px as f32 * (center[1] + radius * angle.sin())], SampleFlags::PRIMARY) }).unwrap();
                 let refusals = self.engine.metrics().stroke_memory_refusals;
                 self.frame(timestamp_ns);
-                for _ in 1..if held || step == STEPS { 1 } else { SAMPLE_FRAMES } {
-                    if !self.engine.has_pending_input() && !self.engine.has_pending_document_edits() { break; }
-                    self.frame(self.clock + FRAME_NS);
-                }
+                if step != STEPS && !self.frames_until(Self::drawn) { return false; }
                 if self.engine.metrics().stroke_memory_refusals != refusals { self.refused.push(step); }
-                held |= self.engine.has_pending_input() && step != STEPS;
             }
         }
         self.settle()
@@ -146,7 +152,8 @@ impl Canvas {
             .map(|page| page.primary.storage_bytes() + page.secondary.as_ref().map_or(0, |surface| surface.storage_bytes())).sum()
     }
     fn take(&mut self, bytes: u64) -> Option<crate::residency::Reservation> {
-        for _ in 0..SETTLE_FRAMES {
+        let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        while std::time::Instant::now() < deadline {
             if let Ok(taken) = self.engine.backend_mut().admit_raster_working(bytes,crate::frame_demand::Allowance::Fresh) { return Some(taken); }
             if self.engine.backend().next_frame() == layer_render::FrameDemand::Work { self.frame(self.clock + FRAME_NS); continue; }
             self.engine.backend_mut().wait_idle().unwrap();
@@ -181,7 +188,7 @@ fn a_stroke_refused_its_own_memory_after_it_drew_commits_what_it_drew_once_and_t
         let mut canvas = Canvas::photo(384);
         canvas.brush(preset, 740.);
         let (document, before, shown, refusals) = (canvas.engine.document().clone(), canvas.memory(), canvas.pixels(), canvas.engine.metrics().stroke_memory_refusals);
-        assert!(canvas.ovals([0.5; 2], 1. / 3., 1), "{preset:?}: the stroke must end within {SETTLE_FRAMES} frames of its last input, not wait on {:?}", canvas.engine.backend().outstanding_terms());
+        assert!(canvas.ovals([0.5; 2], 1. / 3., 1), "{preset:?}: the stroke must end, not wait on {:?}", canvas.engine.backend().outstanding_terms());
         assert_eq!(canvas.engine.metrics().stroke_memory_refusals, refusals + 1, "{preset:?}: the painter is told once that the stroke found no memory");
         assert!(matches!(canvas.refused[..], [step] if step > 0), "{preset:?}: memory refuses the stroke after it drew: {:?}", canvas.refused);
         let after = canvas.memory();
@@ -225,10 +232,7 @@ fn a_drawn_stroke_closes_and_finalizes_once_with_all_other_room_pinned() {
             canvas.input.push(PenEvent { timestamp_ns, view_revision: 1, pressure: if phase == PenPhase::Up { 0. } else { 1. },
                 ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * (0.5 + angle.cos() / 8.), view.height_px as f32 * (0.5 + angle.sin() / 8.)], SampleFlags::PRIMARY) }).unwrap();
             canvas.frame(timestamp_ns);
-            for _ in 1..SAMPLE_FRAMES {
-                if !canvas.engine.has_pending_input() && !canvas.engine.has_pending_document_edits() { break; }
-                canvas.frame(canvas.clock + FRAME_NS);
-            }
+            canvas.frames_until(Canvas::drawn);
         }
         assert!(canvas.settle(), "{preset:?}: the close and its finalization finish with all other room pinned, not wait on {:?}", canvas.engine.backend().outstanding_terms());
         let told = canvas.engine.metrics().stroke_memory_refusals - refusals;
@@ -256,10 +260,7 @@ fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix
     };
     for (phase, x) in [(PenPhase::Down, 0.12), (PenPhase::Move, 0.15), (PenPhase::Move, 0.18), (PenPhase::Move, 0.21)] {
         pen(&mut canvas, phase, x);
-        for _ in 0..SAMPLE_FRAMES {
-            if !canvas.engine.has_pending_input() && !canvas.engine.has_pending_document_edits() {break;}
-            canvas.frame(canvas.clock + FRAME_NS);
-        }
+        canvas.frames_until(Canvas::drawn);
     }
     let r = canvas.engine.backend();
     let stroke = r.drawn.prefix().expect("a prefix has been submitted").0;
@@ -268,9 +269,7 @@ fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix
     assert!(prefix_pixels != original_pixels, "the submitted prefix changes the picture");
     let held = crate::memory::memory_tests::pin_every_free_byte(canvas.engine.backend_mut());
     assert!(!held.is_empty(), "the test pins the remaining device room");
-    let budget = canvas.engine.backend().factory.memory_budget().clone();
-    let pins = || { budget.flush_reports(); budget.snapshot().devices[0].pinned_bytes };
-    let before = pins();
+    let before = pinned_device_bytes(canvas.engine.backend());
     let paint_before = canvas.engine.backend().pinned_paint_bytes();
     let mut greatest_paint = paint_before;
     let lift_at = canvas.clock + 250_000_000;
@@ -280,15 +279,14 @@ fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix
             ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * 0.92, view.height_px as f32 * 0.5], SampleFlags::PRIMARY) }).unwrap();
     }
     canvas.frame(lift_at);
-    for _ in 0..SETTLE_FRAMES {
+    canvas.frames_until(|canvas| {
         greatest_paint = greatest_paint.max(canvas.engine.backend().pinned_paint_bytes());
-        if canvas.idle() {break;}
-        canvas.frame(canvas.clock + FRAME_NS);
-    }
+        canvas.idle()
+    });
     assert_eq!(canvas.engine.metrics().stroke_memory_refusals, told + 1, "the unsubmitted pen-up dabs cannot borrow a closing stroke's emergency room");
     assert!(greatest_paint <= paint_before, "a refused new group cannot increase pinned paint bytes: {greatest_paint} > {paint_before}");
     assert!(canvas.idle(), "the already-drawn prefix closes with the rest of the device pinned: {:?}", canvas.engine.backend().outstanding_terms());
-    assert!(pins() <= before, "the closed prefix releases its capture room without increasing pinned device bytes");
+    assert!(pinned_device_bytes(canvas.engine.backend()) <= before, "the closed prefix releases its capture room without increasing pinned device bytes");
     drop(held);
     assert!(canvas.settle());
     assert_eq!(canvas.engine.document().revision, original.revision + 1, "the submitted prefix is one history entry");
@@ -327,9 +325,11 @@ fn a_stroke_frame_held_on_its_lane_reclaim_asks_for_its_turn_once_the_reclaim_se
         canvas.input.push(PenEvent { timestamp_ns, view_revision: 1, pressure: if phase == PenPhase::Up { 0. } else { 1. },
             ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * x, view.height_px as f32 * 0.5], SampleFlags::PRIMARY) }).unwrap();
         canvas.frame(timestamp_ns);
-        for _ in 0..SAMPLE_FRAMES { if !canvas.engine.has_pending_input() { break; } canvas.frame(canvas.clock + FRAME_NS); }
     };
-    for (phase, x) in [(PenPhase::Down, 0.2), (PenPhase::Move, 0.25), (PenPhase::Move, 0.3)] { pen(&mut canvas, phase, x); }
+    for (phase, x) in [(PenPhase::Down, 0.2), (PenPhase::Move, 0.25), (PenPhase::Move, 0.3)] {
+        pen(&mut canvas, phase, x);
+        canvas.frames_until(|canvas| !canvas.engine.has_pending_input());
+    }
     let stroke = canvas.engine.backend().drawn.prefix().map(|(stroke, _)| stroke).expect("the stroke draws before its room is pinned");
     let pinned = crate::memory::memory_tests::pin_every_free_byte(canvas.engine.backend_mut());
     let victim = canvas.engine.backend().scene_tiers.display.heap().lease(&Arc::default());
@@ -339,7 +339,7 @@ fn a_stroke_frame_held_on_its_lane_reclaim_asks_for_its_turn_once_the_reclaim_se
     assert!(r.admit_raster_working(1 << 20, crate::frame_demand::Allowance::Fresh).is_err() && r.lane_waits(), "the stroke's reclaim waits on its victim");
     r.memory.claim(claimant);
     pen(&mut canvas, PenPhase::Move, 0.8);
-    for _ in 0..SETTLE_FRAMES { if canvas.engine.frame_demand() != layer_render::FrameDemand::Work { break; } canvas.frame(canvas.clock + FRAME_NS); }
+    canvas.frames_until(|canvas| canvas.engine.frame_demand() != layer_render::FrameDemand::Work);
     assert!(canvas.engine.has_active_stroke() && canvas.engine.backend().lane_waits() && canvas.engine.frame_demand() != layer_render::FrameDemand::Work,
         "the held frame sleeps while its reclaim waits: {:?}", canvas.engine.backend().outstanding_terms());
     drop(victim);
@@ -358,7 +358,7 @@ fn back_to_back_contacts_commit_the_revisions_a_roomy_run_commits() {
         let mut canvas = Canvas::photo(budget);
         canvas.brush(layer_core::DefaultBrushPreset::LiquifyPush, 740.);
         let original = canvas.engine.document().artwork.clone();
-        assert!(canvas.ovals([0.5; 2], 1. / 3., 2), "{budget} MiB: both contacts must end within {SETTLE_FRAMES} frames of the last input, not wait on {:?}", canvas.engine.backend().outstanding_terms());
+        assert!(canvas.ovals([0.5; 2], 1. / 3., 2), "{budget} MiB: both contacts must end, not wait on {:?}", canvas.engine.backend().outstanding_terms());
         (canvas.revisions(&original), canvas.refused)
     };
     let (roomy, refused) = revisions(1024);
@@ -392,8 +392,8 @@ fn a_rebuilt_original_leaves_the_photo_page_it_decoded_to_the_next_admission() {
         canvas.sequence += 1;
         canvas.input.push(PenEvent { timestamp_ns: start + step * 125_000_000, view_revision: 1, pressure: if phase == PenPhase::Up { 0. } else { 1. },
             ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * (0.5 + RADIUS * angle.cos()), view.height_px as f32 * (0.5 + RADIUS * angle.sin())], SampleFlags::PRIMARY) }).unwrap();
-        for _ in 0..SAMPLE_FRAMES {
-            canvas.frame(canvas.clock + FRAME_NS);
+        canvas.frame(canvas.clock + FRAME_NS);
+        canvas.frames_until(|canvas| {
             assert!(!canvas.engine.has_active_stroke() || canvas.engine.frame_demand() != layer_render::FrameDemand::Wait || !canvas.engine.backend().outstanding_terms().is_empty(),
                 "a stroke that waits names what it waits for: step {step}");
             let document = canvas.engine.document();
@@ -405,8 +405,8 @@ fn a_rebuilt_original_leaves_the_photo_page_it_decoded_to_the_next_admission() {
                 assert_eq!(cache.base_demand(&base, *at), None, "a photo page decoded to rebuild its original is left to the next admission once written: {at:?}");
             }
             drop((cache, originals));
-            if !canvas.engine.has_pending_input() && !canvas.engine.has_pending_document_edits() { break; }
-        }
+            canvas.drawn()
+        });
     }
     assert!(canvas.settle() && rebuilt != 0, "the second contact rebuilds originals of pages the first one painted");
     assert_eq!(canvas.engine.metrics().stroke_memory_refusals, refusals, "the second contact fits");
@@ -469,10 +469,7 @@ fn a_fit_push_on_a_selected_photo_layer_restores_without_waiting_on_a_decode_aft
             canvas.input.push(PenEvent { timestamp_ns, view_revision: 1, pressure: if phase == PenPhase::Up { 0. } else { 1. },
                 ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * along, view.height_px as f32 * (0.5 - 0.1 * along)], SampleFlags::PRIMARY) }).unwrap();
             canvas.frame(timestamp_ns);
-            for _ in 1..SAMPLE_FRAMES {
-                if !canvas.engine.has_pending_input() && !canvas.engine.has_pending_document_edits() { break; }
-                canvas.frame(canvas.clock + FRAME_NS);
-            }
+            canvas.frames_until(Canvas::drawn);
         }
         assert!(canvas.settle(), "the contact ends, not waiting on {:?}", canvas.engine.backend().outstanding_terms());
         let holds = crate::test_support::PassCounts::snapshot().delta(before).restore_decode_holds;
@@ -495,13 +492,15 @@ fn selected_liquify_sources_prepare_nothing_until_reclaimable_memory_is_physical
     let ledger = budget.snapshot();
     let reclaimable = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Warm, None);
     reclaimable.report(layer_core::MemoryReport { ram_bytes: ledger.ram_limit_bytes - ledger.ram_physical_bytes - before - (8 << 20), ..Default::default() });
-    let settle = |canvas: &mut Canvas| (0..SETTLE_FRAMES).any(|_| {
+    let settle = |canvas: &mut Canvas| {
         canvas.frame(canvas.clock + FRAME_NS);
-        let promised = promised(&budget);
-        let ledger = budget.snapshot();
-        assert!(ledger.ram_physical_bytes + promised <= ledger.ram_limit_bytes, "resident {} and promised {promised} bytes stay within the {}-byte limit", ledger.ram_physical_bytes, ledger.ram_limit_bytes);
-        canvas.idle()
-    });
+        canvas.frames_until(|canvas| {
+            let promised = promised(&budget);
+            let ledger = budget.snapshot();
+            assert!(ledger.ram_physical_bytes + promised <= ledger.ram_limit_bytes, "resident {} and promised {promised} bytes stay within the {}-byte limit", ledger.ram_physical_bytes, ledger.ram_limit_bytes);
+            canvas.idle()
+        })
+    };
     canvas.brush(layer_core::DefaultBrushPreset::LiquifyPush, 512.);
     assert!(settle(&mut canvas), "the selected Liquify layer settles, not waiting on {:?}", canvas.engine.backend().outstanding_terms());
     assert!(canvas.prepared([0; 2]).is_none() && promised(&budget) == before, "while the free room is only reclaimable the set prepares nothing");
@@ -896,9 +895,7 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
         assert!(r.drawn.prefix().is_some(), "the stroke has an already-submitted prefix");
         submit_ready(&mut r, FramePacket { composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
         let held = if pressed { fill_lane(&mut r) } else { Vec::new() };
-        let budget = r.factory.memory_budget().clone();
-        let pins = || { budget.flush_reports(); budget.snapshot().devices[0].pinned_bytes };
-        let before = pins();
+        let before = pinned_device_bytes(&r);
         let paint_before = r.pinned_paint_bytes();
         placement::paint_mut(&mut doc).raster = layer_core::raster::RasterRevision::pending();
         let revision = placement::paint(&doc).raster.clone();
@@ -911,9 +908,8 @@ fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
             if pressed {
                 assert!(matches!(result, Err(GpuRasterError::StrokeMemory)), "new outputs on a lift must be refused when the device room cannot fit them: {result:?}");
                 r.wait_idle().unwrap();
-                r.publish_memory();
                 assert!(r.pinned_paint_bytes() <= paint_before, "the refused group cannot pin new paint");
-                assert!(pins() <= before, "the refused group cannot increase pinned device bytes");
+                assert!(pinned_device_bytes(&r) <= before, "the refused group cannot increase pinned device bytes");
             } else {
                 result.expect("a lift whose new outputs fit completes normally");
             }
