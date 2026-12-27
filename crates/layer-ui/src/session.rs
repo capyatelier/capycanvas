@@ -9067,6 +9067,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (!self.is_erasing() || !tool_settings::is_color_setting(id))
             && self.second_tip_setting_applies(id)
             && self.applies_to_paths(id)
+            && self.keeps_offering(id, self.engine.configured_brush())
+    }
+
+    pub(super) fn keeps_offering(&self, id: &str, brush: &layer_core::BrushSnapshot) -> bool {
+        tool_settings::offered(id, brush)
+            || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id))
     }
 
     pub(super) fn second_tip_setting_applies(&self, id: &str) -> bool {

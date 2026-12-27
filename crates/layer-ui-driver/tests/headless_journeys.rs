@@ -4818,11 +4818,12 @@ fn brush_settings_stamp_mixing_section_journey() {
                 v.section == BrushSettingsSection::Mixing
                     && v.shown.iter().any(|g| {
                         g.section == BrushSettingsSection::Mixing
-                            && g.rows.len() == 7
-                            && g.choices.iter().any(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", items, .. } if items.len() == 4))
+                            && g.rows.iter().map(|row| row.setting.id).eq(["dilution", "charge", "pull"])
+                            && g.choices.is_empty()
                     })
+                    && v.choice("color_mixing").is_some_and(|c| !c.enabled && matches!(&c.option, ToolOption::Choice { items, .. } if items.len() == 4))
             })
-        }), "{theme:?}: Mixing section did not show 7 sliders and 4 color mixing choices");
+        }), "{theme:?}: Mixing section did not show its 3 basic sliders with color mixing waiting in the fold");
 
         dispatch_offered(app, UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 });
         dispatch_offered(app, UiAction::SetToolSetting { id: "pull".into(), value: 0.7 });
@@ -4991,13 +4992,13 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         let mask = block().unwrap();
         assert_eq!(
             mask.rows,
-            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_scatter_along", "second_count", "second_rotation_jitter"].map(|id| (id, true)),
+            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_rotation_jitter"].map(|id| (id, true)),
             "{theme:?}: Mask rows after the image picker"
         );
         assert_eq!(mask.choices, ["second_mode"], "{theme:?}: Mask choices");
         let view = snap().brush_settings.clone().unwrap();
-        let more = view.more.as_ref().expect("More settings holds the detailed second tip settings");
-        assert_eq!(&*more.tooltip, "Second tip angle, Second tip roundness, Second tip follows stroke");
+        let folds = view.more.iter().map(|more| (&*more.label, &*more.tooltip)).collect::<Vec<_>>();
+        assert_eq!(folds, [("More on the round tip (5)", "Follows stroke, Scatter along, Tip angle, Roundness, Count")]);
         assert!(view.well(TipTarget::Second).is_some_and(|well| well.shape == layer_ui::BrushTipShape::Round), "{theme:?}: Mask starts with a round second tip");
         let body = [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75];
         let second_image = || headless.accessibility().latest_tree().and_then(|tree| tree.nodes.into_iter()

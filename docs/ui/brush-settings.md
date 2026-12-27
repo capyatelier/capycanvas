@@ -99,7 +99,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   and Dynamics (`BrushSettingsSection::Pen`, pressure icon), in that order.
   Each sidebar row, and each section pill in the narrow layout, shows a section
   icon (`BrushSettingsSection::icon`) before its label. Only sections the brush
-  can use appear. **Main** is the
+  can use appear, and the chosen pill scrolls fully into view with a part of the
+  next one. **Main** is the
   opening section and holds Size, Strength (which do not count as brush changes),
   every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
   and choice (including Taper) with no More fold, a Reset
@@ -121,7 +122,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   (`BrushSettingsAction::TogglePenInput`): inputs in use start folded with a
   muted summary of what they drive (such as "Brush size 99 %") and a chevron at
   the far right. Opening an input reveals its Curve menu (shared curve or one
-  setting's own curve, `curve_menu`), its 200 × 200 curve, Use shared curve
+  setting's own curve, `curve_menu`), its 200 × 200 curve over the range the
+  brush reads (such as 250 to 1800 px/s, `curve_range`), Use shared curve
   under a setting's own curve, an amount per setting it drives with its remove
   button centred at the right edge on the slider line, and Add a setting. An
   open input with no bindings or curve edits shows "Not used" in its heading,
@@ -129,38 +131,45 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   inputs without altering the user's fold state, which returns when search
   clears. A setting with its own curve reads "(own curve)" after its name, and
   resetting its amount resets its curve.
-- **Dimmed rows.** While Texture is None or Second tip is Off, their pages show
-  the rows a texture or second tip would use dimmed and inert
-  (`BrushSettingRow::enabled`), with the values they keep; choosing a source
-  turns them on. A row whose setting does nothing on the current brush dims the
-  same way in the Tool panel and on the settings bar
-  (`ToolSettingDetails::disabled`).
+- **Dimmed rows.** A row that can't work with the brush's other settings is
+  dimmed and inert, keeps its value and moves to the end of its page's fold
+  (`BrushSettingRow::enabled`). Its tooltip names the cause and the way out,
+  such as "Works when Texture mode is Contact" (`tool_settings::blocked`), for a
+  mouse, a hovering pen and a held finger. Dropdowns stay above the fold, and so
+  does a row that a pen input sets. It dims the same way in the Tool panel and
+  on the settings bar (`ToolSettingDetails::disabled`).
+- **Rows that come and go.** Fade steps shows once a setting follows Fade. Grows
+  with brush size and Keep texture size when tilted show only on a brush that
+  sets them (`tool_settings::offered`); the saved value works either way.
 - **Variations.** Strength variation, Opacity variation and Texture strength
   variation edit the Random pen mapping of their setting (`flow@random`,
   `opacity@random`, `grain_depth@random`) in place, so other mappings, their
   order and curves stay. The pen pop-up drops Random for those settings, and
   for Size, Tip angle and Spacing keeps it only while it is in use.
-- **More.** Each page lists its basic rows and every row in use; a quiet "More
-  settings (n)" row with a chevron at its end, starting at the label column,
-  opens the rest in place on that page until the editor closes, and then reads
-  "Fewer settings" (`BrushSettingsView::more`, toggled by
-  `BrushSettingsAction::More`). Its tooltip names the hidden settings.
+- **More.** Each page lists its basic rows and every row in use, in the order
+  of `tool_settings::LAYOUT`; a quiet "More settings (n)" row with a chevron at
+  its end, starting at the label column, opens the rest in place on that page
+  until the editor closes, and then reads "Fewer settings"
+  (`BrushSettingsView::more`, toggled by `BrushSettingsAction::More`). Texture
+  has two, More on paint and edges and More on picture and position, and Second
+  tip's names its tip. A closed one says how many of its settings are in use, and
+  its tooltip names them. A row changes place only when its page opens again.
 - **Form grid.** Each row starts with the eye column aligned with the label
   line (vertically centred on Taper's segmented control), then labels and
   dropdowns share one left edge, slider tracks start 36 px in from the label
   (sharing `GTK_TRACK_LEFT_INSET` with the Tool panel), values and
-  dropdowns end at the form's right edge, and switches follow a section's
-  sliders. Sliders, dropdowns, switches, colours and the More row share one
-  height and sit 12 px apart, so a page has one row pitch; headings have 24 px
-  above and 12 px below.
+  dropdowns end at the form's right edge, and rows stand in the order of
+  `tool_settings::LAYOUT`. Sliders, dropdowns, switches, colours and the More
+  row share one height and sit 12 px apart, so a page has one row pitch;
+  headings have 24 px above and 12 px below.
 - **Descriptions.** Every setting, choice and colour carries a one-line
-  description (`ToolSettingDetails::description`,
-  `BrushSettingsChoice::description`, `tool_settings::about`), shown as its row
-  tooltip in Brush Settings and the Tool panel; sections, shape buttons, pen
+  description, or the reason why it is dimmed
+  (`ToolSettingDetails::description`, `BrushSettingsChoice::description`,
+  `tool_settings::about`), shown as its row tooltip in Brush Settings and the Tool panel; sections, shape buttons, pen
   inputs and the Pen page's actions carry their own tooltips.
 - **Stamp brushes.** Brushes on the stamp engine add Texture (Apply texture to,
-  Texture mode, scale, rotation, brightness, contrast, how it grows and turns,
-  and three switches), Tip gradation, Stroke start in Angle follows, and
+  Texture mode, the Contact settings, scale, rotation, brightness, contrast and
+  the switches), Tip gradation, Stroke start in Angle follows, and
   Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual), Threshold
   and Smooth edges. Choices and switches are stored as their option's number
   with the brush's other settings.
@@ -217,7 +226,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
 - **Pen dynamics.** After a setting's label, glyphs name the pen inputs that
   drive it (pressure, tilt, twist, speed, direction, random, fade), up to three
   and then "+n", and a lighter band on the slider's track shows the range the
-  pen sweeps. In the editor the button has a 24 px tall hover box with wider
+  pen sweeps. Sliders whose range crosses zero, here and in the pop-up, fill from
+  zero. In the editor the button has a 24 px tall hover box with wider
   side padding (`EDITOR_PEN_HEIGHT`, `EDITOR_PEN_PAD_X`) while keeping the
   14 px glyphs, row height and slider touch area unchanged. The glyphs, or a
   faint pen where there are none, open a pop-up with
@@ -295,6 +305,8 @@ In `layer-ui`,
 `floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_narrow_phone_and_non_brush_tools`,
 `undo_escape_f5_and_canvas_shortcuts_follow_focus_with_floating_brush_settings`,
 `a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line`,
+`settings_that_cannot_work_wait_under_a_fold_with_their_reason`,
+`a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it`,
 `the_tool_set_brush_menu_offers_what_each_brush_allows_and_acts_on_that_brush`,
 `duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it`,
 `renaming_in_place_belongs_to_own_brushes_and_ends_with_the_brush`,

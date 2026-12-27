@@ -16,7 +16,7 @@ use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
 use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle, scroll_top_fade_opacity, with_scroll_top_fade};
 use super::field::FieldFrame;
-use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text};
+use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text, zero_fill};
 
 use crate::theme::{CapyCheckbox, CapySlider};
 use crate::components::curve::CurveEditor;
@@ -24,7 +24,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Action(usize), Grip(usize), Surface, Slider, Reset, Row, Label, Eye, Pen, Readout, Value }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Action(usize), Grip(usize), Surface, Slider, Reset, Row, Reason, Label, Eye, Pen, Readout, Value }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -394,7 +394,7 @@ pub enum FormBlock<'a, I> {
     Break,
     Setting(FormSetting<'a, I>),
     Number(FormNumberRow<'a, I>),
-    More { id: I, label: &'a str, open: bool, tooltip: &'a str },
+    More { id: I, label: &'a str, set: &'a str, open: bool, tooltip: &'a str },
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
     Choices { id: I, entries: Vec<FormEntry<'a>> },
@@ -475,7 +475,7 @@ pub struct FormBinding<'b, O, I> {
     pub top_fade: bool,
 }
 
-pub type StripScroll<'b, O> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, Rect, f32) -> ctk::ScrollGuard + 'b;
+pub type StripScroll<'b, O> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, Rect, f32, Option<(f32, f32)>) -> ctk::ScrollGuard + 'b;
 
 pub type FormBind<'b, I> = dyn FnMut(FormPart<I>, &str) -> (LocalHit, NodeId) + 'b;
 
@@ -1363,9 +1363,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Setting(setting) => {
                     let radii = Radii::new(if slot.edges[0] { radius } else { 0.0 }, if slot.edges[0] { radius } else { 0.0 },
                         if slot.edges[1] { radius } else { 0.0 }, if slot.edges[1] { radius } else { 0.0 });
-                    if m.brush_column && setting.row.enabled {
+                    if m.brush_column {
                         let full = Rect::new(rect.x, area.y, rect.width, area.height);
-                        ctx.hit(full, (binding.bind)(FormPart { item: setting.row.id, target: FormTarget::Row }, setting.row.description).0);
+                        ctx.hit(full, (binding.bind)(FormPart { item: setting.row.id, target: row_target(setting.row.enabled) }, setting.row.description).0);
                     }
                     let pad = if m.boxed && !setting.toggles.is_empty() { m.f.row_pad[0] } else { 0.0 };
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting) - pad, area.height);
@@ -1384,7 +1384,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
                 FormBlock::Number(num) => paint_number_row(ctx, theme, &m, num, area, binding),
-                FormBlock::More { id, label, open, tooltip } => paint_more_row(ctx, theme, &m, MoreRow { id: *id, label, open: *open, tooltip }, area, binding),
+                FormBlock::More { id, label, set, open, tooltip } => paint_more_row(ctx, theme, &m, MoreRow { id: *id, label, set, open: *open, tooltip }, area, binding),
                 FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Check),
                 FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
                 FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
@@ -1487,7 +1487,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                     let content = cells.last().map_or(0.0, |(cell, _)| cell.max_x());
                     let row = Rect::new(area.x, area.y, area.width, strip_h);
-                    match binding.strip.as_mut().map(|begin| begin(ctx, row, content)) {
+                    let selected = cells.iter().find(|(_, entry)| entry.selected).map(|(cell, _)| (cell.x - pill_h, cell.width + 2.0 * pill_h));
+                    match binding.strip.as_mut().map(|begin| begin(ctx, row, content, selected)) {
                         Some(scroll) => {
                             paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), cells);
                             ctx.end_scroll(scroll);
@@ -2226,7 +2227,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     });
                 }
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.track_rect.unwrap_or(layout.hit_rect), fill);
-                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform }, slider: m.slider,
+                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, zero: None, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
             FormControl::Number { numeric, value, field } => {
@@ -2519,14 +2520,13 @@ fn mount_bound<O: Copy + Eq + Hash, I>(
     }
 }
 
+fn row_target(enabled: bool) -> FormTarget { if enabled { FormTarget::Row } else { FormTarget::Reason } }
+
 fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, num: &FormNumberRow<'_, I>, area: Rect, binding: &mut FormBinding<'_, O, I>,
 ) {
     let part = |target| FormPart { item: num.id, target };
-    if num.enabled {
-        let (row_hit, _) = (binding.bind)(part(FormTarget::Row), num.description);
-        ctx.hit(area, row_hit);
-    }
+    ctx.hit(area, (binding.bind)(part(row_target(num.enabled)), num.description).0);
     let indent = if num.indent { m.indent() } else { 0.0 };
     let trailing_w = num.trailing.as_ref().map_or(0.0, |toggle| m.toggle_size(toggle.ink)[0] + m.f.cell_gap);
     let row_rect = Rect::new(area.x + indent, area.y, (area.width - indent - trailing_w).max(0.0), area.height);
@@ -2551,7 +2551,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), track, fill);
     NumberRow {
         layout, label: num.label, readout: &readout,
-        mode: NumberRowMode::Slider { fill, thumb_transform },
+        mode: NumberRowMode::Slider { fill, zero: zero_fill(num.numeric).filter(|_| m.brush_column), thumb_transform },
         slider: m.slider,
         row_state: slider_state, readout_state,
         editor: num.editor.map(|(field, _)| field), invalid: num.editor.is_some_and(|(_, bad)| bad),
@@ -2666,6 +2666,7 @@ pub fn paint_reorder_feedback<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTh
 struct MoreRow<'a, I> {
     id: I,
     label: &'a str,
+    set: &'a str,
     open: bool,
     tooltip: &'a str,
 }
@@ -2673,16 +2674,17 @@ struct MoreRow<'a, I> {
 fn paint_more_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, more: MoreRow<'_, I>, area: Rect, binding: &mut FormBinding<'_, O, I>,
 ) {
-    let MoreRow { id, label, open, tooltip } = more;
+    let MoreRow { id, label, set, open, tooltip } = more;
     let icon = if open { "layer-pan-up-symbolic" } else { "layer-chevron-down-symbolic" };
     let icon_size = theme.metrics.icon.md;
     let text_w = ctx.measure_text(label, m.label, None).width.ceil();
     let x = (area.x + m.indent() - BRUSH_MORE_PAD).max(area.x);
-    let w = (BRUSH_MORE_PAD * 2.0 + text_w + m.f.cell_gap + icon_size).min(area.max_x() - x).max(0.0);
+    let set_w = if set.is_empty() { 0.0 } else { ctx.measure_text(set, m.detail, None).width.ceil() + m.f.cell_gap };
+    let w = (BRUSH_MORE_PAD * 2.0 + text_w + set_w + m.f.cell_gap + icon_size).min(area.max_x() - x).max(0.0);
     let h = m.control.min(area.height);
     let button = Rect::new(x, area.y + (area.height - h) * 0.5, w, h);
     let state = bind_tipped_control(ctx, binding, FormPart { item: id, target: FormTarget::Activate }, button, true, MountedFocus::Button, tooltip, |r| {
-        let mut node = labeled_node(Role::Button, "", label, Some(r));
+        let mut node = labeled_node(Role::Button, set, label, Some(r));
         node.set_expanded(open);
         node
     });
@@ -2692,9 +2694,13 @@ fn paint_more_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         ctx.declare(button).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
     }
     let tx = button.x + BRUSH_MORE_PAD;
-    let text_r = Rect::new(tx, button.y + (button.height - m.label.line_height) * 0.5, text_w.min((button.max_x() - tx - icon_size - m.f.cell_gap).max(0.0)), m.label.line_height);
+    let text_r = Rect::new(tx, button.y + (button.height - m.label.line_height) * 0.5, text_w.min((button.max_x() - tx - set_w - icon_size - m.f.cell_gap).max(0.0)), m.label.line_height);
     ctx.declare(text_r).text(label, m.label, m.dim, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-    let ix = text_r.max_x() + m.f.cell_gap;
+    if !set.is_empty() {
+        let set_r = Rect::new(text_r.max_x() + m.f.cell_gap, button.y + (button.height - m.detail.line_height) * 0.5, set_w - m.f.cell_gap, m.detail.line_height);
+        ctx.declare(set_r).text(set, m.detail, m.fg, TextAlign::Start).max_lines(Some(1)).finish();
+    }
+    let ix = text_r.max_x() + set_w + m.f.cell_gap;
     ctx.declare(Rect::new(ix, button.y + (button.height - icon_size) * 0.5, icon_size, icon_size)).icon(icon, m.dim, Some(icon_size)).finish();
 }
 
@@ -3470,6 +3476,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
     pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
+    pub fn strip_scroll_mut(&mut self) -> &mut ScrollView { &mut self.strip_scroll }
     pub fn has_contact(&self) -> bool { self.contact.is_some_and(|c| !c.label) }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
@@ -4337,7 +4344,7 @@ mod tests {
                     blocks.push(FormBlock::Row(FormRow { id: 2u8, label: "Extra One", description: "", control: FormControl::Switch(false), enabled: true }));
                     blocks.push(FormBlock::Row(FormRow { id: 3u8, label: "Extra Two", description: "", control: FormControl::Switch(false), enabled: true }));
                 }
-                blocks.push(FormBlock::More { id: 9u8, label: if open { "Fewer settings" } else { "More settings" }, open, tooltip: "" });
+                blocks.push(FormBlock::More { id: 9u8, label: if open { "Fewer settings" } else { "More settings" }, set: "", open, tooltip: "" });
                 let form = Form { blocks };
                 let rect = Rect::new(0.0, 0.0, 320.0, 400.0);
                 let mount = out.mount_id(&1).unwrap();
@@ -4474,7 +4481,7 @@ mod tests {
                 let pool = &self.pool;
                 let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
                 let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
-                let mut begin = |ctx: &mut PaintCtx<'_, LocalHit, u8>, viewport: Rect, content: f32| ctx.begin_scroll(pool,
+                let mut begin = |ctx: &mut PaintCtx<'_, LocalHit, u8>, viewport: Rect, content: f32, _: Option<(f32, f32)>| ctx.begin_scroll(pool,
                     ctk::ScrollSpec { key: 7, viewport, content_height: content, offset_y: offset_x, axis: ctk::GestureAxis::Horizontal },
                     |_, _| LocalHit::probe(mount, 99));
                 form.paint(out, &self.theme, self.strip, FormStyle::BrushColumn, &mut FormBinding {

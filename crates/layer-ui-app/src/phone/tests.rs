@@ -14116,9 +14116,9 @@ fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() 
 
                 h.apply([
                     UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Blending } },
-                    UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Blending } },
+                    UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Blending, fold: layer_ui::BrushSettingsFold::More } },
                 ]);
-                let switch_item = h.snap.brush_settings.as_ref().expect("view").shown.iter().find_map(|group| {
+                let switch_item = h.snap.brush_settings.as_ref().expect("view").group(BrushSettingsSection::Blending).into_iter().find_map(|group| {
                     group.choices.iter().find_map(|c| match c.option {
                         ToolOption::Checklist { id, .. } => Some(BrushItem::Choice(id)),
                         _ => None,
@@ -19264,12 +19264,12 @@ fn dynamics_more_inputs_rows_put_icon_and_label_on_the_connected_input_column() 
             row.contains([w.x + w.width * 0.5, w.y + w.height * 0.5]).then_some(w.x)
         };
         let commands = &built.scene.display_list.commands;
-        let icon_x = commands.iter().find_map(|cmd| match cmd {
-            DrawCmd::Icon { icon: name, .. } if name.as_str() == icon => inside(cmd),
-            _ => None,
-        })?;
         let label_x = commands.iter().find_map(|cmd| match cmd {
             DrawCmd::TextRun(run) if run.text.as_ref() == label => inside(cmd),
+            _ => None,
+        })?;
+        let icon_x = commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { icon: name, .. } if name.as_str() == icon => inside(cmd).filter(|x| *x < label_x),
             _ => None,
         })?;
         Some([icon_x, label_x])

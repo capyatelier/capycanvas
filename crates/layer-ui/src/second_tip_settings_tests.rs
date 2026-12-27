@@ -331,7 +331,7 @@ fn turning_the_second_tip_off_in_the_editor_dims_its_controls_and_keeps_them() {
 }
 
 #[test]
-fn two_colors_on_a_wet_brush_borrow_the_tip_image_and_hide_placement() {
+fn two_colors_on_a_wet_brush_borrow_the_tip_image_and_fold_placement() {
     let mut s = open_second_tip_editor(dry_paint, wet);
     let id = s.state.brush.preset;
     let primary = s.tools.tip_of(id, crate::TipTarget::Primary).unwrap().assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into());
@@ -342,7 +342,7 @@ fn two_colors_on_a_wet_brush_borrow_the_tip_image_and_hide_placement() {
     let view = s.state.brush_settings.clone().unwrap();
     assert!(view.row("second_strength").is_some());
     assert!(["second_size", "second_spacing", "second_scatter_across", "second_scatter_along", "second_angle", "second_count", "second_roundness", "second_rotation_jitter"]
-        .iter().all(|id| view.row(id).is_none()) && view.choice("second_follow").is_none());
+        .iter().all(|id| view.row(id).is_some_and(|row| !row.enabled && row.setting.details.description.as_ref() == "Works when Mode isn't Two colors")));
     let well = view.second_tip_well.expect("Two colors shows the second tip image");
     assert!(well.shape_options.iter().all(|option| option.shape != crate::BrushTipShape::Round), "a mode that needs an image offers no round tip");
 }

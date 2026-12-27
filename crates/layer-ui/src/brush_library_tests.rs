@@ -1727,7 +1727,7 @@ fn main_section_holds_working_and_eye_marked_rows_deduplicates_changes_and_searc
     let view = s.state.brush_settings.as_ref().unwrap();
     assert_eq!(view.section, BrushSettingsSection::Main);
     assert_eq!(view.sections[0].section, BrushSettingsSection::Main);
-    assert!(view.more.is_none());
+    assert!(view.more.is_empty());
     let main_ids: Vec<_> = view.group(BrushSettingsSection::Main).unwrap().rows.iter().map(|r| r.setting.id).collect();
     assert_eq!(&main_ids[..2], &["size", "flow"]);
     let tip_ids: Vec<_> = view.group(BrushSettingsSection::Tip).unwrap().rows.iter().map(|r| r.setting.id).collect();

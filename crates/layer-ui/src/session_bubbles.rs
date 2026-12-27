@@ -1762,7 +1762,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let count = self.saved_ring(brush).map_or(shown.len(), |saved| saved.len());
         let rows = applicable
             .iter()
-            .filter(|c| shown.contains(&c.id) || tool_settings::shown(&controls, c.id).is_some())
+            .filter(|c| shown.contains(&c.id) || tool_settings::shown(&controls, c.id).is_some() && tool_settings::offered(c.id, &snapshot))
             .map(|c| {
                 let on = shown.contains(&c.id);
                 let mut item = ContextMenuItem::command(

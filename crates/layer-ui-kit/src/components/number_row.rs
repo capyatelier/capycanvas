@@ -39,6 +39,10 @@ pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f3
     }
 }
 
+pub fn zero_fill(numeric: &NumericControl) -> Option<f32> {
+    (numeric.soft_min < 0.0 && numeric.soft_max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0)
+}
+
 #[derive(Clone, Copy)]
 pub enum NumericNode {
     Slider { track: Rect, hit: ctk::LocalHit, index: u8 },
@@ -197,7 +201,7 @@ impl NumberFieldPolicy for NumericControlPolicy {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumberRowMode {
-    Slider { fill: f32, thumb_transform: TransformId },
+    Slider { fill: f32, zero: Option<f32>, thumb_transform: TransformId },
     Scale { fill: f32, thumb_transform: TransformId },
     Dial { degrees: f64 },
     Number,
@@ -210,10 +214,10 @@ impl NumberRowMode {
     pub fn for_control(style: ToolNumberStyle, numeric: &NumericControl, fill: f32, value: f32, thumb: TransformId) -> Self {
         match style {
             ToolNumberStyle::Compact { icon, .. } => Self::Compact { icon },
-            ToolNumberStyle::Inline => Self::Slider { fill, thumb_transform: thumb },
+            ToolNumberStyle::Inline => Self::Slider { fill, zero: None, thumb_transform: thumb },
             ToolNumberStyle::Bar { icon } => Self::Bar {
                 fill,
-                zero: (numeric.soft_min < 0.0 && numeric.soft_max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
+                zero: zero_fill(numeric),
                 thumb,
                 icon,
             },
@@ -223,7 +227,7 @@ impl NumberRowMode {
                 thumb,
             },
             ToolNumberStyle::Panel => match numeric.kind {
-                NumericKind::Slider => Self::Slider { fill, thumb_transform: thumb },
+                NumericKind::Slider => Self::Slider { fill, zero: None, thumb_transform: thumb },
                 NumericKind::Dial => Self::Dial { degrees: f64::from(value) * numeric.scale },
                 NumericKind::Number => Self::Number,
             },
@@ -261,7 +265,7 @@ pub fn paint_inline_slider<T, O>(
     }
     let travel = if scale { layout.scale_travel(theme) } else { layout.track_rect };
     let thumb_transform = thumb(ctx, travel.unwrap_or(layout.hit_rect), fill);
-    let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
+    let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, zero: None, thumb_transform } };
     NumberRow { layout, label: "", readout: &readout, mode, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
 
@@ -958,7 +962,7 @@ impl NumberRow<'_> {
         paint_numeric_readout(ctx, theme, layout.readout_rect, self.readout, self.readout_state, self.editor, self.invalid);
 
         match self.mode {
-            NumberRowMode::Slider { fill, thumb_transform } => {
+            NumberRowMode::Slider { fill, zero, thumb_transform } => {
                 if let Some(track) = layout.track_rect {
                     let style = theme.slider_style(self.slider, ctx.tone, self.row_state.with(Interaction::HOVER | Interaction::PRESSED, false));
                     let radii = Radii::capsule(track);
@@ -968,15 +972,18 @@ impl NumberRow<'_> {
                         .border(style.track_border)
                         .focus_ring(style.focus_ring)
                         .finish();
-                    let clamped = fill.clamp(0.0, 1.0);
-                    ctx.with_clip(track, radii, |ctx| {
-                        if track.width * clamped >= MIN_FILL_PX || !disabled {
-                            ctx.with_transform(thumb_transform, |ctx| {
-                                ctx.declare(Rect::new(track.x - track.width, track.y, track.width, track.height))
-                                    .radii(radii).fill(style.track_filled).finish();
-                            });
+                    let from = zero.unwrap_or(0.0);
+                    if track.width * (fill.clamp(0.0, 1.0) - from).abs() >= MIN_FILL_PX || !disabled {
+                        let end = track.height * 0.5;
+                        let split = track.x + track.width * from;
+                        let above = (Rect::new(split, track.y, track.max_x() - split, track.height), Radii::new(if zero.is_some() { 0.0 } else { end }, end, end, if zero.is_some() { 0.0 } else { end }), -track.width);
+                        let below = zero.map(|_| (Rect::new(track.x, track.y, split - track.x, track.height), Radii::new(end, 0.0, 0.0, end), 0.0));
+                        for (clip, corners, start) in std::iter::once(above).chain(below) {
+                            ctx.with_clip(clip, corners, |ctx| ctx.with_transform(thumb_transform, |ctx| {
+                                ctx.declare(track.translate(start, 0.0)).radii(radii).fill(style.track_filled).finish();
+                            }));
                         }
-                    });
+                    }
                 }
             }
             NumberRowMode::Scale { thumb_transform, .. } => {
@@ -1213,7 +1220,7 @@ mod tests {
                 layout: NumberRowLayout::panel(rect, &theme, NumericKind::Slider, 52.0),
                 label: "Size",
                 readout: "24 px",
-                mode: NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT },
+                mode: NumberRowMode::Slider { fill: 0.5, zero: None, thumb_transform: TransformId::ROOT },
                 row_state: Interaction::default(),
                 readout_state: Interaction::default(),
                 editor: None,

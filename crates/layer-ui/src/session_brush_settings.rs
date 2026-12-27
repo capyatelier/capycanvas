@@ -44,6 +44,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let was_brush_drawer = self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::is_brush);
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                session.settled = None;
                 let anchored = session.anchored && was_brush_drawer;
                 session.anchored = anchored;
                 if !was_brush_drawer {
@@ -90,13 +91,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::Section { section } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.section = section;
+                session.settled = None;
                 session.query.clear();
             }
-            BrushSettingsAction::More { section } => {
+            BrushSettingsAction::More { section, fold } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
-                match session.more.iter().position(|open| *open == section) {
+                match session.more.iter().position(|open| *open == (section, fold)) {
                     Some(index) => { session.more.remove(index); }
-                    None => session.more.push(section),
+                    None => session.more.push((section, fold)),
                 }
             }
             BrushSettingsAction::Search { query } => {
@@ -1579,6 +1581,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if viewport.is_none() && bounds.height <= 96. {
             bounds.height = scale.brush_dialog_height();
         }
+        if session.settled.as_ref().is_none_or(|(settled, _)| *settled != preset) {
+            session.settled = Some((preset, tool_settings::in_use(self.engine.configured_brush())));
+        }
         let Some(session) = self.brush_settings.as_ref() else { return };
         let space = self.engine.document().composition().color.space;
         let Ok(base_defaults) = self.tools.defaults_in(preset, space) else {
@@ -1607,6 +1612,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
         let choices_for = |brush: &layer_core::BrushSnapshot, defaults: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
+                && self.keeps_offering(choice.id, brush)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
                 && tool_settings::second_tip_shows(self.state.brush.base, choice.id, brush)
@@ -1619,7 +1625,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
             if choice.toggle {
-                ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
+                ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), tool_settings::switched_on(choice.id, current == 1))] }
             } else {
                 dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
                     .map(|(value, label)| {
@@ -1685,7 +1691,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let base_texture = brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref());
         let texture_dormant = tool_settings::takes_texture(brush) && brush.grain.is_none();
         let second_tip_dormant = tool_settings::waking_second_mode(self.state.brush.base, brush, stroke).is_some();
-        let probes = (texture_dormant || second_tip_dormant).then(|| {
+        let round_dormant = brush.is_stamp() && brush.tip != layer_core::BrushTip::AnalyticEllipse;
+        let probes = (texture_dormant || second_tip_dormant || round_dormant).then(|| {
             let mut probe = brush.clone();
             let mut probe_defaults = if texture_dormant { raw_defaults } else { defaults.clone() };
             if texture_dormant {
@@ -1695,9 +1702,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe, stroke);
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe_defaults, stroke);
+            if round_dormant {
+                (probe.tip, probe_defaults.tip) = (layer_core::BrushTip::AnalyticEllipse, layer_core::BrushTip::AnalyticEllipse);
+            }
             (probe, probe_defaults)
         });
-        let dormant_page = |id: &str, group: &str| matches!(
+        let dormant_page = |id: &str, group: &str| id == "hardness" || matches!(
             brush_settings::BrushSettingsSection::of_setting(id, group),
             brush_settings::BrushSettingsSection::Texture | brush_settings::BrushSettingsSection::SecondTip
         );

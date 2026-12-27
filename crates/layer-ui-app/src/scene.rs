@@ -1932,7 +1932,7 @@ pub(crate) fn build_scene_inner(
                 state.panels.shared.desired_waveform_key = Some(source.revision);
             }
         }
-        state.brush_settings.library.flush_reveals(state.phone.sheet.motion(ComponentKey::BrushSettings, now_ns));
+        state.brush_settings.flush_reveals(state.phone.sheet.motion(ComponentKey::BrushSettings, now_ns));
         for (&key, b, hit) in scroll_bindings.iter_routed() {
             let phase = state.phone.sheet.layout_phase(hit.owner, now_ns);
             let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b, phase); view.shown_offset_y() });

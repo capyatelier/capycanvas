@@ -556,6 +556,8 @@ pub struct FloatingToggleBar<'a, I> {
     pub status: Option<&'a str>,
 }
 
+pub type StripOffset<'a> = dyn Fn(f32, f32, f32, Option<(f32, f32)>) -> f32 + 'a;
+
 pub struct FloatingPanel<'a, I, K> {
     pub id: a11y::FloatingPanelId,
     pub bounds: Rect,
@@ -579,7 +581,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub form_style: FormStyle,
     pub scroll: &'a ScrollView,
     pub rail_scroll: Option<(&'a ScrollView, K)>,
-    pub strip: Option<(&'a ScrollView, K)>,
+    pub strip: Option<(&'a ScrollView, K, &'a StripOffset<'a>)>,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
@@ -759,7 +761,7 @@ struct PaneForms<'p, 'a, I, K> {
     page: Option<DialogPage>,
     rows: Option<ctk::ListMotion>,
     rail_scroll: Option<(&'p ScrollView, &'p K)>,
-    strip: Option<(&'p ScrollView, &'p K)>,
+    strip: Option<(&'p ScrollView, &'p K, &'p StripOffset<'p>)>,
     toggle_bar: Option<&'p FloatingToggleBar<'a, I>>,
     end_inset: f32,
 }
@@ -1147,7 +1149,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom + page.end_inset;
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let rail_target = page.rail_scroll.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
-    let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
+    let strip = page.strip.map(|(view, key, offset)| (view, key, offset, controls.hit(OverlayPart::DialogBody(view.key()))));
     let scroll_toggle = page.toggle_bar.map(|bar| {
         let toggle_overlay = OverlayPart::Form(bar.toggle);
         let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");
@@ -1202,9 +1204,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         }
     }
     if let Some((side, head)) = head {
-        let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content: f32| {
-            let (view, key, target) = strip.expect("strip binding comes with its scroll");
-            ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
+        let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content: f32, selected: Option<(f32, f32)>| {
+            let (view, key, offset, target) = strip.expect("strip binding comes with its scroll");
+            ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: offset(view.offset_y(), viewport.width, content, selected), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
         };
         let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
         side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: false });
@@ -1224,9 +1226,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
                 (rect.x, rect.y + toggle_h, rect.width)
             };
             let top = Rect::new(lx, ly, lw, height);
-            let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content_w: f32| {
-                let (view, key, target) = strip.expect("strip binding comes with its scroll");
-                ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content_w, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
+            let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content_w: f32, selected: Option<(f32, f32)>| {
+                let (view, key, offset, target) = strip.expect("strip binding comes with its scroll");
+                ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content_w, offset_y: offset(view.offset_y(), viewport.width, content_w, selected), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
             };
             let strip_scroll: Option<&mut StripScroll<'_, O>> = (brush_panel && strip.is_some()).then_some(&mut begin_strip as &mut StripScroll<'_, O>);
             side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: brush_panel });
@@ -1575,7 +1577,7 @@ pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style,
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
-        strip: panel.strip.as_ref().map(|(view, key)| (*view, key)),
+        strip: panel.strip.as_ref().map(|(view, key, offset)| (*view, key, *offset)),
         toggle_bar: None, end_inset: if panel.footer.buttons.is_empty() { panel.end_inset } else { 0.0 } };
     mount_panel_inner(out, owner, mount, theme, panel, host, true, |ctx, body_mount, content, style| {
         let mut pane = pane;

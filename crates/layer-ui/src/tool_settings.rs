@@ -808,7 +808,7 @@ pub(crate) fn shown_second_mode(preset: u32, brush: &BrushSnapshot, stroke: Stro
 }
 
 pub(crate) fn waking_second_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> Option<u8> {
-    if !brush.is_stamp() || shown_second_mode(preset, brush, stroke) != SECOND_MODE_OFF { return None }
+    if !brush.is_stamp() || is_second_brush_mode(shown_second_mode(preset, brush, stroke)) { return None }
     let modes = usable_second_modes(preset, brush, stroke);
     modes.iter().copied().find(|&mode| is_second_brush_mode(mode))
         .or_else(|| modes.iter().copied().find(|&mode| mode != SECOND_MODE_OFF))
@@ -1455,8 +1455,35 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
     ChoiceSetting { id: "grain_gaps_stay_empty", label: MessageId::BRUSH_SETTINGS_TEXTURE_GAPS_STAY_EMPTY, group: MessageId::TOOL_SETTING_GROUP_TEXTURE, toggle: true, applicable: textured, options: Vec::new, get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.gaps_stay_empty)), set: |b, v| b.grain.as_mut().map(|g| g.gaps_stay_empty = v == 1).is_some() },
 ];
 
+const LAYOUT: &[(&str, bool)] = &[
+    ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("count", false), ("count_jitter", false),
+    ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false),
+    ("watercolor_tip", true), ("angle_follow", true), ("hardness", true), ("roundness", true), ("squash_direction", false), ("angle", true),
+    ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
+    ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
+    ("grain_edge_softness", true), ("grain_contact_rim_relief", true), ("grain_paper_tooth", true), ("grain_texture_width", true),
+    ("grain_spread_with_pressure", false), ("grain_repeat_length", true), ("grain_scale", true), ("grain_contrast", true), ("grain_brightness", false),
+    ("grain_contact_gain", false), ("grain_contact_contrast", false), ("grain_contact_rim_fade", false), ("grain_depth@random", false),
+    ("grain_gaps_stay_empty", false), ("grain_rotation", false), ("grain_invert", false), ("grain_start_at_stroke_start", false),
+    ("grain_repeat_across", false), ("grain_new_position", false), ("grain_grows", false), ("grain_turns", false), ("grain_keep_size", false),
+    ("second_mode", true), ("second_strength", true), ("second_size", true), ("second_spacing", true), ("second_scatter_across", true),
+    ("second_rotation_jitter", true), ("second_follow", false), ("second_scatter_along", false), ("second_angle", false), ("second_roundness", false),
+    ("second_count", false),
+    (SECOND_COLOR_SOURCE, true), ("secondary_color", true), ("stamp_hue_jitter", true), ("stamp_saturation_jitter", true),
+    ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
+    ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false),
+    ("blend_mode", true), ("overlap", true), ("opacity", true), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
+    ("alpha_threshold", false), ("anti_aliasing", false),
+    (COLOR_MIXING, true), ("paint", true), ("pull", true), ("persistence", true), ("dilution", true), ("charge", true), ("charge_depletion", true),
+    ("wet_transparency", false), ("attack", false), ("blur", false), ("wetness_jitter", false), ("over_paint", false), ("average_pickup", false),
+];
+
+pub(crate) fn position(id: &str) -> usize {
+    LAYOUT.iter().position(|(listed, _)| *listed == id).unwrap_or(LAYOUT.len())
+}
+
 pub(crate) fn choice_basic(id: &str) -> bool {
-    matches!(id, SECOND_COLOR_SOURCE | "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | "second_mode" | TAPER | COLOR_MIXING)
+    id == TAPER || LAYOUT.iter().any(|&(listed, first)| listed == id && first)
 }
 
 pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1492,80 +1519,36 @@ pub(crate) fn editor_only(id: &str) -> bool {
 }
 
 pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
-    if matches!(
+    let first = LAYOUT.iter().find(|(listed, _)| *listed == id).map_or_else(|| matches!(
         id,
-        "size"
-            | "flow"
-            | "strength"
-            | "watercolor_strength"
-            | "hardness"
-            | "roundness"
-            | "thickness"
-            | "angle"
-            | "spacing"
-            | "spacing_jitter"
-            | "flow@random"
-            | "falloff_distance"
-            | "count_jitter"
-            | "size_jitter"
-            | "rotation_jitter"
-            | "flip_x"
-            | "flip_y"
-            | "grain_depth@random"
-            | "opacity@random"
-            | "wet_edge"
-            | "burnt_edge"
-            | "pressure_smoothing"
-            | "stamp_saturation_jitter"
-            | "stamp_lightness_jitter"
-            | "second_scatter_along"
-            | "second_count"
-            | "second_rotation_jitter"
-            | "count"
-            | "scatter_along"
-            | "scatter_across"
-            | "opacity"
-            | "grain_depth"
-            | "grain_fill_gaps"
-            | "grain_interior_streaks"
-            | "grain_edge_softness"
-            | "grain_texture_width"
-            | "grain_spread_with_pressure"
-            | "grain_repeat_length"
-            | "grain_paper_tooth"
-            | "grain_scale"
-            | "smoothing_strength"
-            | "taper_start"
-            | "taper_end"
-            | "taper_pointiness"
-            | "corner_sharpness"
-            | "stamp_hue_jitter"
-            | "stamp_secondary_jitter"
-            | "material_hardness"
-            | "edge_roughness"
-            | "edge_size"
-            | "paint"
-            | "pull"
-            | "dilution"
-            | "charge"
-            | "attack"
-            | "charge_depletion"
-            | "blur"
-            | "wetness_jitter"
-            | "water_load"
-            | "watercolor_character_scale"
-            | "watercolor_edge_softness"
-            | "watercolor_capacity"
-            | "distortion"
-            | "momentum"
-            | "second_strength"
-            | "second_size"
-            | "second_spacing"
-            | "second_scatter_across"
-    ) {
-        return true;
-    }
-    crate::tools::control_profile_for(preset, brush).primary_rank(id).is_some()
+        "size" | "flow" | "strength" | "watercolor_strength" | "thickness" | "pressure_smoothing" | "smoothing_strength" | "fade_steps"
+            | "taper_start" | "taper_end" | "taper_pointiness" | "corner_sharpness" | "material_hardness" | "edge_roughness" | "edge_size"
+            | "blend_rate" | "water_load" | "watercolor_character_scale" | "watercolor_edge_softness" | "watercolor_capacity"
+            | "distortion" | "momentum"
+    ), |&(_, first)| first && !(id == "grain_contrast" && brush.grain.as_ref().is_some_and(layer_core::BrushGrain::is_contact)));
+    first || crate::tools::control_profile_for(preset, brush).primary_rank(id).is_some()
+}
+
+pub(crate) fn stays_folded(id: &str) -> bool {
+    matches!(id, "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade")
+}
+
+fn shown_only_while_set(id: &str) -> bool { matches!(id, "grain_grows" | "grain_keep_size") }
+
+pub(crate) fn comes_and_goes(id: &str) -> bool { shown_only_while_set(id) || id == "fade_steps" }
+
+pub(crate) fn switched_on(id: &str, stored: bool) -> bool { stored != (id == "grain_keep_size") }
+
+pub(crate) fn in_use(brush: &BrushSnapshot) -> std::collections::BTreeSet<&'static str> {
+    DEFINITIONS.iter().filter(|d| is_in_use(d.id, brush)).map(|d| row(d.id))
+        .chain(CHOICES.iter().filter(|c| c.applies(brush) && choice_in_use(c.id, brush)).map(|c| c.id))
+        .chain(brush.mappings.iter().filter_map(|rule| crate::brush_settings::target_setting(rule.target)))
+        .collect()
+}
+
+pub(crate) fn offered(id: &str, brush: &BrushSnapshot) -> bool {
+    if id == "fade_steps" { return brush.senses(BrushSensor::FadeSteps); }
+    !shown_only_while_set(id) || if choice(id).is_some() { choice_in_use(id, brush) } else { is_in_use(id, brush) }
 }
 
 pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1595,51 +1578,119 @@ pub(crate) fn grain_choice_note(id: &str, brush: &BrushSnapshot) -> Option<Messa
     }
 }
 
-pub(crate) fn paper_tooth_note(
-    brush: &BrushSnapshot,
-    fallback_paper: bool,
-    localizer: &Localizer,
-) -> Arc<str> {
-    let eg = brush.stamp_grain_eligibility();
-    if eg.contact {
-        if fallback_paper {
+pub(crate) fn paper_tooth_fallback(localizer: &Localizer) -> Arc<str> {
+    let mut args = crate::localization::FluentArgs::new();
+    args.set("fallback", localizer.text(MessageId::RESOURCES_PAPER_DRAWING_PAPER).to_string());
+    localizer.format(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_FALLBACK, &args).into()
+}
+
+pub(crate) fn second_tip_label(id: &str) -> Option<MessageId> {
+    Some(match id {
+        "second_mode" => MessageId::BRUSH_SETTINGS_MODE,
+        "second_strength" => MessageId::BRUSH_SETTINGS_MODE_STRENGTH,
+        "second_size" => MessageId::BRUSH_SETTINGS_SIZE,
+        "second_follow" => MessageId::BRUSH_SETTINGS_TEXTURE_FOLLOWS_STROKE,
+        "second_spacing" => MessageId::TOOL_SETTING_SPACING,
+        "second_scatter_across" => MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
+        "second_scatter_along" => MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
+        "second_angle" => MessageId::TOOL_SETTING_ANGLE,
+        "second_count" => MessageId::BRUSH_SETTINGS_COUNT,
+        "second_roundness" => MessageId::BRUSH_SETTINGS_ROUNDNESS,
+        "second_rotation_jitter" => MessageId::TOOL_SETTING_ROTATION_JITTER,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Blocked {
+    Says(MessageId),
+    Is(MessageId, MessageId),
+    IsNot(MessageId, MessageId),
+    Above(MessageId, &'static str),
+    Below(MessageId, &'static str),
+    EitherAbove(MessageId, MessageId),
+    SetBy(crate::PenInput),
+}
+
+impl Blocked {
+    pub(crate) fn text(self, localizer: &Localizer) -> Arc<str> {
+        let filled = |message, values: &[(&'static str, &str)]| {
             let mut args = crate::localization::FluentArgs::new();
-            args.set("fallback", localizer.text(MessageId::RESOURCES_PAPER_DRAWING_PAPER).to_string());
-            localizer.format(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_FALLBACK, &args).into()
-        } else {
-            Arc::from("")
+            for &(name, value) in values { args.set(name, value.to_string()); }
+            localizer.format(message, &args).into()
+        };
+        let text = |id| localizer.text(id);
+        match self {
+            Self::Says(message) => text(message),
+            Self::Is(menu, choice) => filled(MessageId::BRUSH_SETTINGS_WORKS_WHEN_IS, &[("menu", &text(menu)), ("choice", &text(choice))]),
+            Self::IsNot(menu, choice) => filled(MessageId::BRUSH_SETTINGS_WORKS_WHEN_IS_NOT, &[("menu", &text(menu)), ("choice", &text(choice))]),
+            Self::Above(setting, value) => filled(MessageId::BRUSH_SETTINGS_WORKS_WHEN_ABOVE, &[("setting", &text(setting)), ("value", value)]),
+            Self::Below(setting, value) => filled(MessageId::BRUSH_SETTINGS_WORKS_WHEN_BELOW, &[("setting", &text(setting)), ("value", value)]),
+            Self::EitherAbove(first, second) => filled(MessageId::BRUSH_SETTINGS_WORKS_WHEN_EITHER, &[("first", &text(first)), ("second", &text(second))]),
+            Self::SetBy(input) => filled(MessageId::BRUSH_SETTINGS_SET_BY_PEN, &[("input", &text(input.label()))]),
         }
-    } else if !eg.native {
-        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_UNAVAILABLE)
-    } else if brush.grain.is_none() {
-        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_TEXTURE)
-    } else {
-        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT)
     }
 }
 
-fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> bool {
+fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<crate::PenInput> {
     brush.mappings.iter().take(layer_core::MAX_BRUSH_MAPPINGS)
-        .any(|m| m.combine == BrushCombine::Replace && crate::brush_settings::target_setting(m.target) == Some(id))
+        .find(|m| m.combine == BrushCombine::Replace && crate::brush_settings::target_setting(m.target) == Some(id))
+        .map(|m| crate::PenInput::of(m.sensor))
 }
 
-pub(crate) fn row_enabled(id: &str, brush: &BrushSnapshot) -> bool {
-    if replaced_by_pen(id, brush) { return false; }
-    if matches!(id, "wet_edge" | "burnt_edge") && brush.mixes_stamp_paint() {
-        return brush.wet_mix.lays_paint();
-    }
-    if brush.grain.is_none() { return true; }
-    let eg = brush.stamp_grain_eligibility();
+pub(crate) fn set_by_pen(id: &str, brush: &BrushSnapshot) -> bool { replaced_by_pen(id, brush).is_some() }
+
+fn senses(id: &str, brush: &BrushSnapshot) -> bool { !crate::brush_settings::pen_inputs(brush, id).is_empty() }
+
+pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
+    use Blocked::*;
+    if let Some(input) = replaced_by_pen(id, brush) { return Some(SetBy(input)); }
+    if !brush.is_stamp() { return blocked_texture(id, brush); }
+    let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
     match id {
-        "grain_depth" | "grain_depth@random" => !eg.contact && eg.restriction.is_none(),
-        "grain_fill_gaps" | "grain_edge_softness" | "grain_gaps_stay_empty" | "grain_paper_tooth" => eg.contact,
-        "grain_interior_streaks" => eg.contact && eg.ceiling_rule,
-        "grain_texture_width" | "grain_spread_with_pressure" | "grain_repeat_length"
-        | "grain_start_at_stroke_start" | "grain_repeat_across" => eg.follows_stroke(),
-        "grain_scale" | "grain_rotation" | "grain_grows" | "grain_turns" | "grain_new_position" | "grain_keep_size" => {
-            !eg.follows_stroke() && eg.restriction.is_none()
-        }
-        _ => true,
+        "hardness" if brush.tip != BrushTip::AnalyticEllipse => Some(Is(MessageId::BRUSH_SETTINGS_TIP_SHAPE, MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND)),
+        "flip_x" | "flip_y" if brush.tip == BrushTip::AnalyticEllipse => Some(IsNot(MessageId::BRUSH_SETTINGS_TIP_SHAPE, MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND)),
+        "count_jitter" if brush.shape.count <= 1 && !senses("count", brush) => Some(Above(MessageId::BRUSH_SETTINGS_COUNT, "1")),
+        "scatter_bias" | "scatter_radial" if zero("scatter_across") && zero("scatter_along") =>
+            Some(EitherAbove(MessageId::BRUSH_SETTINGS_SCATTER_ACROSS, MessageId::BRUSH_SETTINGS_SCATTER_ALONG)),
+        "wet_edge" | "burnt_edge" if brush.mixes_stamp_paint() && !brush.wet_mix.lays_paint() => Some(match &brush.wet_mix {
+            mix if mix.transparency != WetTransparency::Fill => Is(MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_FILL),
+            mix if mix.charge <= 0.0 => Above(MessageId::TOOL_SETTING_CHARGE, "0 %"),
+            _ => Below(MessageId::TOOL_SETTING_DILUTION, "100 %"),
+        }),
+        COLOR_MIXING | "wet_transparency" | "charge_depletion" | "blur" | "wetness_jitter" | "over_paint" | "average_pickup"
+            if !brush.mixes_stamp_paint() => Some(EitherAbove(MessageId::TOOL_SETTING_PULL, MessageId::TOOL_SETTING_DILUTION)),
+        _ => blocked_texture(id, brush),
+    }
+}
+
+fn blocked_texture(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
+    use Blocked::*;
+    use layer_core::StampGrainRestriction as R;
+    let grain = brush.grain.as_ref()?;
+    let eg = brush.stamp_grain_eligibility();
+    let (mode, placement) = (MessageId::BRUSH_SETTINGS_TEXTURE_MODE, MessageId::BRUSH_SETTINGS_TEXTURE_APPLY);
+    let (contact, follows) = (MessageId::BRUSH_SETTINGS_TEXTURE_CONTACT, MessageId::BRUSH_SETTINGS_TEXTURE_FOLLOWS_STROKE);
+    let ordered = eg.restriction == Some(R::OrderedModeNeedsNonFollows);
+    match id {
+        "grain_depth" | "grain_depth@random" => if grain.is_contact() { Some(IsNot(mode, contact)) } else { ordered.then_some(IsNot(placement, follows)) },
+        "grain_fill_gaps" | "grain_edge_softness" | "grain_gaps_stay_empty" | "grain_paper_tooth" | "grain_interior_streaks"
+        | "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_relief" | "grain_contact_rim_fade" => if eg.contact {
+            (id == "grain_interior_streaks" && !eg.ceiling_rule).then(|| IsNot(MessageId::BRUSH_SETTINGS_OVERLAP,
+                OVERLAPS.iter().find(|(overlap, _)| *overlap == brush.rendering.accumulation).map_or(MessageId::BRUSH_SETTINGS_OVERLAP_MAXIMUM, |(_, label)| *label)))
+        } else if !eg.native {
+            Some(Says(MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE))
+        } else if grain.is_contact() {
+            Some(IsNot(placement, MessageId::BRUSH_SETTINGS_TEXTURE_WHOLE_STROKE))
+        } else {
+            Some(Is(mode, contact))
+        },
+        "grain_texture_width" | "grain_spread_with_pressure" | "grain_repeat_length" | "grain_start_at_stroke_start" | "grain_repeat_across" =>
+            (!eg.follows_stroke()).then_some(if ordered { Says(MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE_NEEDS_NON_FOLLOWS) } else { Is(placement, follows) }),
+        "grain_scale" | "grain_rotation" | "grain_new_position" => (eg.follows_stroke() || ordered).then_some(IsNot(placement, follows)),
+        "grain_turns" | "grain_grows" | "grain_keep_size" =>
+            (grain.placement != GrainPlacement::Moving).then_some(Is(placement, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING)),
+        _ => None,
     }
 }
 
@@ -1680,6 +1731,11 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_fill_gaps" => MessageId::TOOL_SETTING_ABOUT_GRAIN_FILL_GAPS,
         "grain_interior_streaks" => MessageId::TOOL_SETTING_ABOUT_GRAIN_INTERIOR_STREAKS,
         "grain_edge_softness" => MessageId::TOOL_SETTING_ABOUT_GRAIN_EDGE_SOFTNESS,
+        "grain_contact_rim_relief" => MessageId::TOOL_SETTING_ABOUT_DRIER_EDGES,
+        "grain_contact_gain" => MessageId::TOOL_SETTING_ABOUT_FILL_SPEED,
+        "grain_contact_contrast" => MessageId::TOOL_SETTING_ABOUT_HIGH_SPOTS,
+        "grain_contact_rim_fade" => MessageId::TOOL_SETTING_ABOUT_DRIER_EDGE_WIDTH,
+        "blend_rate" => MessageId::TOOL_SETTING_ABOUT_BLEND_RATE,
         "grain_texture_width" => MessageId::TOOL_SETTING_ABOUT_GRAIN_TEXTURE_WIDTH,
         "grain_spread_with_pressure" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SPREAD_WITH_PRESSURE,
         "grain_repeat_length" => MessageId::TOOL_SETTING_ABOUT_GRAIN_REPEAT_LENGTH,
@@ -1809,7 +1865,6 @@ const V4_COMMON: &[&str] = &["min_size", "max_size", "min_opacity", "max_opacity
     "input_filter", "follow_direction", "follow_tilt", "follow_twist"];
 const V4_STAMP: &[&str] = &[
     "alpha_cutoff_mode", "count_law", "amplitude_law", "angle_law",
-    "grain_contact_gain", "grain_contact_contrast", "grain_contact_rim_relief", "grain_contact_rim_fade",
 ];
 
 pub(crate) fn is_stored_setting(id: &str) -> bool {
@@ -1857,10 +1912,6 @@ pub(crate) fn apply_stored(
         "follow_direction" if (-1.0..=1.0).contains(&value) => next.shape.follow_direction = value,
         "follow_tilt" if (0.0..=1.0).contains(&value) => next.shape.follow_tilt = value,
         "follow_twist" if (0.0..=1.0).contains(&value) => next.shape.follow_twist = value,
-        "grain_contact_gain" if stamp && (0.0..=4.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_gain = value; },
-        "grain_contact_contrast" if stamp && (0.0..=4.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_contrast = value; },
-        "grain_contact_rim_relief" if stamp && (0.0..=2.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_rim_relief = value; },
-        "grain_contact_rim_fade" if stamp && (0.01..=1.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_rim_fade = value; },
         _ => return Err("Invalid brush setting value".into()),
     }
     validate_settled(&next)?;
@@ -2234,7 +2285,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::custom(
         "flow@random",
         MessageId::BRUSH_SETTINGS_STRENGTH_VARIATION,
-        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        Some(MessageId::TOOL_SETTING_GROUP_BLENDING),
         NumericControl::percent,
         |b| variation(b, "flow@random"),
         |b, v| set_variation(b, "flow@random", v),
@@ -2281,10 +2332,14 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
     Definition::field("grain_fill_gaps", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_GAPS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { max: 4.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_fill)).editor().neutral(1.0),
     Definition::field("grain_interior_streaks", MessageId::BRUSH_SETTINGS_TEXTURE_INTERIOR_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.interior_streaks)).editor().neutral(0.0),
-    Definition::field("grain_edge_softness", MessageId::BRUSH_SETTINGS_TEXTURE_EDGE_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.005, soft_min: 0.005, max: 1.0, soft_max: 0.5, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.edge_softness)).editor().neutral(layer_core::DEFAULT_EDGE_SOFTNESS),
+    Definition::field("grain_edge_softness", MessageId::BRUSH_SETTINGS_TEXTURE_EDGE_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.005, soft_min: 0.005, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.edge_softness)).editor().neutral(layer_core::DEFAULT_EDGE_SOFTNESS),
+    Definition::field("grain_contact_rim_relief", MessageId::BRUSH_SETTINGS_TEXTURE_DRIER_EDGES, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { max: 2.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_rim_relief)).editor().neutral(layer_core::DEFAULT_CONTACT_RIM_RELIEF),
+    Definition::field("grain_contact_gain", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_SPEED, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), four_times, |b| grain(b, |g| &mut g.contact_gain)).editor().neutral(1.0),
+    Definition::field("grain_contact_contrast", MessageId::BRUSH_SETTINGS_TEXTURE_HIGH_SPOTS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), four_times, |b| grain(b, |g| &mut g.contact_contrast)).editor().neutral(1.0),
+    Definition::field("grain_contact_rim_fade", MessageId::BRUSH_SETTINGS_TEXTURE_DRIER_EDGE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.01, soft_min: 0.01, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_rim_fade)).editor().neutral(layer_core::DEFAULT_CONTACT_RIM_FADE),
     Definition::field("grain_texture_width", MessageId::BRUSH_SETTINGS_TEXTURE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.2, max: 16.0, soft_max: 4.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.texture_width)).editor().neutral(1.0),
     Definition::field("grain_spread_with_pressure", MessageId::BRUSH_SETTINGS_TEXTURE_SPREAD_WITH_PRESSURE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1.0, soft_min: -1.0, max: 2.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.spread_with_pressure)).editor().neutral(0.0),
-    Definition::field("grain_repeat_length", MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_LENGTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { soft_min: 1.0, soft_max: 24.0, ..NumericControl::number(0.25, 64.0, 0.5, 1).unit("×") }, |b| grain(b, |g| &mut g.repeat_length)).editor().neutral(layer_core::DEFAULT_REPEAT_LENGTH),
+    Definition::field("grain_repeat_length", MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_LENGTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { soft_min: 1.0, ..NumericControl::number(0.25, 64.0, 0.5, 1).unit("×") }, |b| grain(b, |g| &mut g.repeat_length)).editor().neutral(layer_core::DEFAULT_REPEAT_LENGTH),
     Definition::field("grain_paper_tooth", MessageId::BRUSH_SETTINGS_TEXTURE_PAPER_TOOTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.paper_tooth)).editor().neutral(0.0),
     Definition::custom("grain_depth@random", MessageId::BRUSH_SETTINGS_TEXTURE_STRENGTH_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent,
         |b| variation(b, "grain_depth@random"), |b, v| set_variation(b, "grain_depth@random", v)).editor().neutral(0.0),
@@ -2336,6 +2391,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
     Definition::custom("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, get_persistence, set_persistence).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |_| None).neutral(0.0),
+    Definition::field("blend_rate", MessageId::TOOL_SETTING_BLEND_RATE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blending_speed, |b| blender(b, |_| true).then_some(&mut b.blender.rate)),
     Definition::field("spread", MessageId::TOOL_SETTING_SPREAD, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach)),
     Definition::field("streaks", MessageId::TOOL_SETTING_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| matches!(kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife)).then_some(&mut b.blender.character)),
     Definition::field("sharpness", MessageId::TOOL_SETTING_SHARPNESS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| kind == BlenderKind::Sharpen).then_some(&mut b.blender.character)),
@@ -2398,7 +2454,7 @@ const DEFINITIONS: &[Definition] = &[
         "second_size",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SIZE,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.05, soft_min: 0.05, max: 10.0, soft_max: 2.0, ..NumericControl::percent() },
+        || NumericControl { min: 0.05, soft_min: 0.05, max: 10.0, soft_max: 7.0, ..NumericControl::percent() },
         get_second_size,
         set_second_size,
     ).editor(),
@@ -2468,6 +2524,10 @@ const DEFINITIONS: &[Definition] = &[
 
 fn blender(b: &BrushSnapshot, kind: fn(BlenderKind) -> bool) -> bool {
     b.execution == BrushExecution::Smudge && kind(b.blender.kind)
+}
+
+fn blending_speed() -> NumericControl {
+    NumericControl { kind: crate::NumericKind::Slider, soft_max: 100.0, mapping: crate::NumericMapping::LogMiddle { middle: 20.0 }, ..NumericControl::number(0.0, 1000.0, 1.0, 1).unit("×") }
 }
 
 fn four_times() -> NumericControl {

@@ -1972,7 +1972,7 @@ mod tests {
                 let track = layout.track_rect.expect("panel slider track");
                 let track_radii = Radii::uniform(track.height * 0.5);
                 let filled_rect = Rect::new(track.x - track.width, track.y, track.width, track.height);
-                let mode = NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT };
+                let mode = NumberRowMode::Slider { fill: 0.5, zero: None, thumb_transform: TransformId::ROOT };
                 let (_, on_cmds) = capture([240., 60.], |ctx| {
                     NumberRow { layout, label: "Flow", readout: "50 %", slider: class, mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium);
                 });

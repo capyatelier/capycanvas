@@ -14060,17 +14060,17 @@ fn node_bounds(host: &WorkspaceHost, node: accesskit::NodeId) -> ctk_scene::Rect
 }
 
 #[test]
-fn brush_settings_second_tip_switches_follow_its_sliders() {
+fn brush_settings_rows_stand_in_the_order_of_their_page() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui::{BrushSettingsAction, BrushSettingsFold, BrushSettingsSection};
     use layer_ui_kit::components::form::FormTarget as T;
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let mut session = test_session();
     session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
-    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip }] {
+    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip, fold: BrushSettingsFold::More }] {
         session.dispatch(UiAction::BrushSettings { action }).unwrap();
     }
     let mut host = WorkspaceHost::new();
@@ -14084,15 +14084,19 @@ fn brush_settings_second_tip_switches_follow_its_sliders() {
     let t = dialog_spring_ns(true) + 1_000_000;
     host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 5000.0], t);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 500_000_000);
-    let top = |item, target| node_bounds(&host, node(item, target)).y;
-    assert!(top(B::Choice("second_follow"), T::Activate) > top(B::Setting("second_angle"), T::Slider), "the second tip switches come after its sliders");
+    let tops = snap.brush_settings.as_ref().unwrap().more[0].page.items().into_iter().map(|item| match item {
+        layer_ui::BrushSettingsItem::Choice(choice) => node_bounds(&host, node(B::Choice(choice.id().unwrap()), T::Activate)).y,
+        layer_ui::BrushSettingsItem::Row(row) => node_bounds(&host, node(B::Setting(row.setting.id), T::Slider)).y,
+        layer_ui::BrushSettingsItem::Color(_) => unreachable!(),
+    }).collect::<Vec<_>>();
+    assert!(tops.len() == 5 && tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
 }
 
 #[test]
 fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection, BrushTipShape, TipTarget};
+    use layer_ui::{BrushSettingsAction, BrushSettingsFold, BrushSettingsSection, BrushTipShape, TipTarget};
     use layer_ui_kit::components::form::FormTarget as T;
     let node = |target| dialog_node(DialogItem::Brush(B::TipShape(TipTarget::Second)), target);
     let mut session = test_session();
@@ -14102,7 +14106,7 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: TipTarget::Second, shape: BrushTipShape::Images } }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 5.0 }).unwrap();
-    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip }] {
+    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip, fold: BrushSettingsFold::More }] {
         session.dispatch(UiAction::BrushSettings { action }).unwrap();
     }
     let well = session.state().brush_settings.as_ref().unwrap().second_tip_well.clone().unwrap();
@@ -14274,12 +14278,10 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + motion.emphasized.as_nanos() as u64), area));
 
     let view = session.state().brush_settings.clone().unwrap();
-    assert!(view.more.as_ref().is_some_and(|more| !more.open), "the section hides more settings");
-    let shown: Vec<_> = view.shown.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect();
-    click_dialog(&mut host, &mut session, node(B::More, T::Activate), &mut snap, 20 * ms);
+    assert!(view.more.iter().any(|more| !more.open), "the section hides more settings");
+    click_dialog(&mut host, &mut session, node(B::More(layer_ui::BrushSettingsFold::More), T::Activate), &mut snap, 20 * ms);
     let view = session.state().brush_settings.clone().unwrap();
-    let row = view.shown.iter().flat_map(|group| &group.rows).find(|row| !shown.contains(&row.setting.id))
-        .expect("More shows another row").clone();
+    let row = view.more[0].page.rows.first().expect("More shows another row").clone();
     let slot = node_bounds(&host, node(B::Setting(row.setting.id), T::Slider));
     let label = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
         DrawCmd::TextRun(run) if *run.text == *row.setting.label => Some(world_rect_of_cmd(&built.scene, run.rect, run.transform))
@@ -19025,8 +19027,9 @@ fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation(
     snap = snap_from(&mut session, Some(&snap), 4_300_000);
     host.update_snapshot(snap.clone(), 4_300_000);
     let _ = host.build_scene(narrow_vp, 1.0, Some(true), 4_300_000);
-    let after_strip = host.latest_layout().scroll_bindings.get(&strip_key).unwrap().built_offset_y;
-    assert!((after_strip - before_strip).abs() < 0.5);
+    let index = snap.brush_settings.as_ref().unwrap().sections.iter().position(|group| group.section == BrushSettingsSection::Color).unwrap();
+    let chip = node_bounds(&host, node(B::Sections, T::Option(index)));
+    assert!(chip.x >= strip_rect.x && chip.max_x() <= strip_rect.max_x(), "the chosen section scrolls into view: {chip:?} in {strip_rect:?}");
 }
 
 #[test]
@@ -19326,7 +19329,7 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
     let body_pt = [area.x + area.width * 0.75, area.y + area.height * 0.7];
     host.scroll_event(body_pt, [0.0, 5000.0], 1_075_000);
     host.build_scene(viewport, 1.0, Some(true), 600_000_000);
-    let more_node = node(B::More, T::Activate);
+    let more_node = node(B::More(layer_ui::BrushSettingsFold::More), T::Activate);
     host.set_focused_a11y_node_keyboard(Some(more_node));
     let space = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: KeyModifiers::default() }, 601_100_000);
     assert!(space.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::More { .. } })));
@@ -19406,7 +19409,7 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
     host.update_snapshot(snap.clone(), 1_203_100_000);
     let narrow_scene = host.build_scene(narrow_vp, 1.0, Some(true), 1_203_100_000);
     assert!(
-        narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-brush-stroke-symbolic")),
+        narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == layer_ui::BrushSettingsSection::Texture.icon())),
         "narrow strip chips carry their section icons"
     );
 }
@@ -19603,6 +19606,94 @@ fn every_momentum_user_decelerates_monotonically_from_the_release_frame_without_
             }
         }
         assert_monotonic("nav swipe back", last_x, &xs, 1.0);
+    }
+}
+
+#[test]
+fn a_dimmed_brush_setting_says_why_to_a_mouse_a_pen_and_a_held_finger() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsFold, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut h = A11yHarness::windows();
+    h.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    for action in [
+        BrushSettingsAction::Open,
+        BrushSettingsAction::Section { section: BrushSettingsSection::Texture },
+        BrushSettingsAction::More { section: BrushSettingsSection::Texture, fold: BrushSettingsFold::Paint },
+    ] {
+        h.session.dispatch(UiAction::BrushSettings { action }).unwrap();
+    }
+    h.sync(vec![]);
+    h.time_ns += dialog_spring_ns(true);
+    h.sync(vec![]);
+    let panel = h.snap.brush_settings.as_ref().unwrap().bounds;
+    let t = h.tick();
+    h.host.scroll_event([panel.x + panel.width * 0.75, panel.y + panel.height * 0.7], [0.0, 5000.0], t);
+    h.sync(vec![]);
+    h.time_ns += 1_000_000_000;
+    h.sync(vec![]);
+    let row = |h: &A11yHarness, item| h.host.latest_layout().hits.visible_rect(&[], |hit| {
+        h.host.latest_layout().parts.form_part(*hit) == Some(layer_ui_kit::components::form::FormPart { item: DialogItem::Brush(item), target: T::Reason })
+    });
+    let run_timers = |h: &mut A11yHarness, until: u64| while let Some(due) = h.host.next_timer_ns().filter(|due| *due <= until) { assert!(h.host.tick_timers(due).ui_actions().next().is_none()); };
+    let shown = |h: &A11yHarness| match h.host.active_tooltip_popup().map(|popup| popup.kind.clone()) {
+        Some(ctk::PopupKind::Tooltip(tip)) => tip.text.to_string(),
+        other => panic!("no tooltip: {other:?}"),
+    };
+    let viewport = h.host.latest_layout().viewport;
+    for item in [B::Setting("grain_fill_gaps"), B::Choice("grain_gaps_stay_empty")] {
+        let rect = row(&h, item).unwrap_or_else(|| panic!("{item:?} lies on the opened page"));
+        let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let t = h.tick();
+        h.host.pointer_hover(Some(at), t);
+        run_timers(&mut h, t + 2_000_000_000);
+        assert_eq!(shown(&h), "Works when Texture mode is Contact", "{item:?} under a mouse or a hovering pen");
+        let t = h.tick();
+        h.host.pointer_hover(None, t);
+        h.time_ns += 4_000_000_000;
+        let t = h.tick();
+        h.host.touch_event(1, ContactPhase::Down, at, viewport, t);
+        run_timers(&mut h, t + 2_000_000_000);
+        assert_eq!(shown(&h), "Works when Texture mode is Contact", "{item:?} under a held finger");
+        h.time_ns += 4_000_000_000;
+        let t = h.tick();
+        let up = h.host.touch_event(1, ContactPhase::Up, at, viewport, t);
+        assert!(up.ui_actions().next().is_none(), "{item:?} stays as it is");
+    }
+}
+
+#[test]
+fn the_chosen_brush_section_is_scrolled_fully_into_view() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [390.0, 844.0];
+    let mut session = test_session();
+    session.set_viewport(viewport, [390, 844]).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let mut now = dialog_spring_ns(true);
+    let panel = node_bounds(&host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
+    for section in [BrushSettingsSection::Texture, BrushSettingsSection::Pen, BrushSettingsSection::Color, BrushSettingsSection::Main] {
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
+        snap = snap_from(&mut session, Some(&snap), now);
+        host.update_snapshot(snap.clone(), now);
+        host.build_scene(viewport, 1.0, Some(true), now);
+        now += dialog_spring_ns(true);
+        host.build_scene(viewport, 1.0, Some(true), now);
+        let view = session.state().brush_settings.clone().unwrap();
+        assert!(view.narrow || view.phone);
+        let index = view.sections.iter().position(|group| group.section == section).unwrap();
+        let chip = node_bounds(&host, dialog_node(DialogItem::Brush(B::Sections), T::Option(index)));
+        assert!(chip.x >= panel.x && chip.max_x() <= panel.max_x(), "{section:?}: {chip:?} in {panel:?}");
+        now += 1_000_000;
     }
 }
 
@@ -28110,9 +28201,11 @@ fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
         let mut built_sw = None;
         for section in [BrushSettingsSection::Blending, BrushSettingsSection::Stroke, BrushSettingsSection::Tip, BrushSettingsSection::Texture, BrushSettingsSection::Main] {
             session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
-            let _ = session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::More { section } });
+            for more in session.state().brush_settings.clone().unwrap().more {
+                session.dispatch(UiAction::BrushSettings { action: more.action }).unwrap();
+            }
             let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
-            let has_switch = snap.brush_settings.as_ref().is_some_and(|v| v.shown.iter().any(|group| {
+            let has_switch = snap.brush_settings.as_ref().is_some_and(|v| v.shown.iter().chain(v.more.iter().map(|more| &more.page)).any(|group| {
                 group.choices.iter().any(|c| matches!(c.option, ToolOption::Checklist { .. }))
                     || group.actions.iter().any(|a| a.checkable)
             }));
@@ -28228,7 +28321,7 @@ fn pen_double_tap_survives_drifting_palm_touch_through_workspace_host() {
 }
 
 #[test]
-fn brush_settings_texture_paper_group_renders_in_light_and_dark_themes() {
+fn paper_tooth_slides_only_in_contact_mode_in_light_and_dark_themes() {
     use crate::brush_settings::BrushItem;
     use crate::dialogs::DialogItem;
     use layer_ui::{BrushSettingsAction, BrushSettingsSection, CommandId};
@@ -28239,6 +28332,7 @@ fn brush_settings_texture_paper_group_renders_in_light_and_dark_themes() {
     session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Texture, fold: layer_ui::BrushSettingsFold::Paint } }).unwrap();
     let mut host = WorkspaceHost::with_platform(Platform::Gtk);
     for (name, theme) in [
         ("light", layer_ui_kit::CapyTheme::light_default()),
@@ -28263,17 +28357,13 @@ fn brush_settings_texture_paper_group_renders_in_light_and_dark_themes() {
         };
         session.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 0.0 }).unwrap();
         let (texts, slider) = build(&mut session, 100_000_000);
-        assert!(texts.iter().any(|t| t == "Paper"), "{name}: Texture page renders Paper heading");
         assert!(texts.iter().any(|t| t == "Paper tooth"), "{name}: Texture page renders Paper tooth label");
-        assert!(texts.iter().any(|t| t.contains("Contact mode")), "{name}: inactive Paper tooth renders reason note");
         assert!(slider.is_none(), "{name}: dimmed Paper tooth slider is not interactive");
 
         session.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
         session.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
         let (texts, slider) = build(&mut session, 200_000_000);
-        assert!(texts.iter().any(|t| t == "Paper"), "{name}: active Texture page renders Paper heading");
         assert!(texts.iter().any(|t| t == "Paper tooth"), "{name}: active Texture page renders Paper tooth label");
-        assert!(!texts.iter().any(|t| t.contains("Contact mode")), "{name}: active Paper tooth clears reason note");
         assert!(slider.is_some_and(|r| r.width > 0.0 && r.height > 0.0), "{name}: active Paper tooth slider has hit rect");
     }
 }

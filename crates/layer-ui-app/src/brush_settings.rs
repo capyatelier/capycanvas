@@ -7,7 +7,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::{
     BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
-    BrushSettingsSection, BrushSettingsView, ContactId, ContactPhase, ContextMenu, ContextMenuItem,
+    BrushSettingsFold, BrushSettingsItem, BrushSettingsSection, BrushSettingsView, ContactId, ContactPhase, ContextMenu, ContextMenuItem,
     ControlInput, ControlSurface, BrushTipWellView, CurveEditorAction,
     LibraryPage, PenInput, TipTarget, ToolOption, UiAction, UiSnapshot,
 };
@@ -32,7 +32,7 @@ use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrushItem {
-    Grip, Name, Undo, Redo, Add, SearchToggle, ResetAll, Menu, Close, Type, Search, Sections, More,
+    Grip, Name, Undo, Redo, Add, SearchToggle, ResetAll, Menu, Close, Type, Search, Sections, More(BrushSettingsFold),
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
     ToolAction(layer_ui::CommandId),
@@ -56,6 +56,8 @@ pub(crate) struct BrushSettingsHost {
     dynamics_anchor: Rect,
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
+    last_section: Option<(u32, BrushSettingsSection, bool)>,
+    section_reveal: crate::drawers::ListReveal<()>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
     active_contact: crate::panels::ActiveContact<BrushItem>,
@@ -74,6 +76,10 @@ pub(crate) struct BrushSettingsRetainedKey {
 }
 
 impl BrushSettingsHost {
+    pub(crate) fn flush_reveals(&mut self, motion: crate::drawers::SheetMotion) {
+        self.library.flush_reveals(motion);
+        self.section_reveal.commit(self.form.strip_scroll_mut(), motion);
+    }
     pub(crate) fn has_brush_contact(&self) -> bool {
         self.form.has_contact() || self.form.has_slider_drag() || self.numeric.has_active_drag()
     }
@@ -215,6 +221,11 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         ctk::hash_key(("brush-settings", v.preset, std::mem::discriminant(&v.section), v.query.is_empty()))
     });
     let rail_page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |view| ctk::hash_key(("brush-settings-rail", view.preset)));
+    let section = current.filter(|v| v.page == LibraryPage::Brush).map(|v| (v.preset, v.section, v.narrow || v.phone));
+    if section != state.brush_settings.last_section {
+        state.brush_settings.last_section = section;
+        state.brush_settings.section_reveal.request((), ctk::widget::RevealAlign::Nearest);
+    }
     let form = &mut state.brush_settings.form;
     form.sync_with_rail((page, 0), rail_page, values, focused, font_size);
     let acked = snap.map_or(0, |snap| snap.acked_action_seq);
@@ -328,6 +339,22 @@ fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, t
     blocks.extend(tip.order.as_ref().and_then(choice_row));
 }
 
+fn push_items<'a>(host: &'a BrushSettingsHost, items: &[BrushSettingsItem<'a>], blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    for entry in items {
+        match *entry {
+            BrushSettingsItem::Row(row) => blocks.push(setting_row(host, row)),
+            BrushSettingsItem::Choice(choice) => push_choice(choice, blocks),
+            BrushSettingsItem::Color(color) => blocks.push(FormBlock::Setting(FormSetting {
+                row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
+                    control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
+                eye: None,
+                reset: color.changed.then_some(&*color.default_tooltip),
+                toggles: Vec::new(),
+            })),
+        }
+    }
+}
+
 fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a, DialogItem> {
     let form = &host.form;
     let mut blocks = Vec::new();
@@ -348,8 +375,6 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             reset: heading_reset,
             collapse: None,
         });
-        let (head, tail) = group.rows.split_at((group.leading_rows as usize).min(group.rows.len()));
-        blocks.extend(head.iter().map(|row| setting_row(host, row)));
         if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.tip_well {
             tip_well_blocks(host, tip, TipTarget::Primary, &mut blocks);
         }
@@ -371,46 +396,19 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                 multi_select: false,
             });
         }
-        let second = |id: Option<&str>| id.is_some_and(layer_ui::is_second_tip_setting);
-        let (second_choices, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| second(choice.id()));
-        let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
-        let (paper_rows, tail): (Vec<_>, Vec<_>) = tail.into_iter().partition(|row| {
-            group.section == BrushSettingsSection::Texture && row.setting.id == "grain_paper_tooth"
-        });
-        let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
-        let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
-        let push_colors = |blocks: &mut Vec<FormBlock<'a, DialogItem>>| {
-            blocks.extend(group.colors.iter().map(|color| FormBlock::Setting(FormSetting {
-                row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
-                    control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
-                eye: None,
-                reset: color.changed.then_some(&*color.default_tooltip),
-                toggles: Vec::new(),
-            })));
-        };
-        if group.section == BrushSettingsSection::Main {
-            push_colors(&mut blocks);
-            blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
-            for choice in choices { push_choice(choice, &mut blocks); }
-        } else {
-            for choice in choices { push_choice(choice, &mut blocks); }
-            push_colors(&mut blocks);
-            blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
-        }
-        let (second_toggles, second_choices): (Vec<_>, Vec<_>) = second_choices.into_iter().partition(toggle);
-        for choice in second_choices { push_choice(choice, &mut blocks); }
-        if group.section == BrushSettingsSection::SecondTip && group.show_well && let Some(tip) = &view.second_tip_well {
-            tip_well_blocks(host, tip, TipTarget::Second, &mut blocks);
-        }
-        blocks.extend(second_rows.into_iter().map(|row| setting_row(host, row)));
-        for choice in toggles.into_iter().chain(second_toggles) { push_choice(choice, &mut blocks); }
-        if !paper_rows.is_empty() {
-            if !group.paper_heading.is_empty() {
-                blocks.push(FormBlock::Heading(&group.paper_heading));
-            }
-            blocks.extend(paper_rows.into_iter().map(|row| setting_row(host, row)));
-            if !group.paper_note.is_empty() {
-                blocks.push(FormBlock::Note(&group.paper_note));
+        let second_tip = view.second_tip_well.as_ref().filter(|_| group.section == BrushSettingsSection::SecondTip && group.show_well);
+        let items = group.items();
+        let fade = group.section == BrushSettingsSection::Pen && group.show_well;
+        let mode = items.iter().take(usize::from(second_tip.is_some())).filter(|item| matches!(item, BrushSettingsItem::Choice(_))).count();
+        push_items(host, &items[..mode], &mut blocks);
+        if let Some(tip) = second_tip { tip_well_blocks(host, tip, TipTarget::Second, &mut blocks); }
+        push_items(host, if fade { &[] } else { &items[mode..] }, &mut blocks);
+        for more in view.more.iter().filter(|more| more.page.section == group.section) {
+            blocks.push(FormBlock::More { id: item(BrushItem::More(more.fold)), label: &more.label, set: &more.set, open: more.open, tooltip: &more.tooltip });
+            if more.open {
+                let (works, asleep): (Vec<_>, Vec<_>) = more.page.items().into_iter().partition(BrushSettingsItem::enabled);
+                push_items(host, &works, &mut blocks);
+                push_items(host, &asleep, &mut blocks);
             }
         }
         for action in &group.actions {
@@ -477,6 +475,9 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenSharedCurve(input.input)), label: "", description: "",
                         control: FormControl::FlatAction(&shared.label), enabled: true }));
                 }
+                if input.input == PenInput::Fade {
+                    push_items(host, &items, &mut blocks);
+                }
                 for binding in &input.bindings {
                     let brush_item = BrushItem::PenAmount(binding.dynamic_id);
                     let id = item(brush_item);
@@ -508,9 +509,6 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                 }).collect() });
             }
         }
-    }
-    if let Some(more) = &view.more {
-        blocks.push(FormBlock::More { id: item(BrushItem::More), label: &more.label, open: more.open, tooltip: &more.tooltip });
     }
     if view.shown.is_empty() { blocks.push(FormBlock::Note(&view.empty_message)); }
     Form { blocks }
@@ -775,6 +773,8 @@ fn paint_panel(
         class: CapyButton::Standard,
         enabled: true,
     });
+    let strip_offset = |offset, viewport, content, selected| crate::brush_library::reveal_scroll(
+        &state.brush_settings.section_reveal, offset, viewport, content, |()| selected);
     let panel = FloatingPanel {
         bounds, narrow: view.narrow || view.phone, modal: view.dialog.modal,
         start,
@@ -799,7 +799,7 @@ fn paint_panel(
         form_style: FormStyle::BrushColumn,
         scroll: form.scroll(),
         rail_scroll: view.available.then(|| (form.layer_scroll(), PropertyTarget::Scroll(OverlayScroll::BrushSettingsRail.key()))),
-        strip: Some((form.strip_scroll(), PropertyTarget::Scroll(OverlayScroll::BrushSettingsSections.key()))),
+        strip: Some((form.strip_scroll(), PropertyTarget::Scroll(OverlayScroll::BrushSettingsSections.key()), &strip_offset)),
         pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars: frame.scrollbars,
         pad: (view.available && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active)))
@@ -945,7 +945,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
             Some(Activation::Menu(ContextMenu { title: kind.label.to_string(), sections: vec![items] }))
         }
         (B::Sections, T::Option(index)) => action(BrushSettingsAction::Section { section: view.sections.get(index)?.section }),
-        (B::More, _) => view.more.as_ref().and_then(|more| action(more.action.clone())),
+        (B::More(fold), _) => view.more.iter().find(|more| more.fold == fold).and_then(|more| action(more.action.clone())),
         (B::Setting(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
         (B::ToolAction(command), _) => view.shown.iter().chain(&view.sections)
             .flat_map(|g| &g.actions)
@@ -1045,7 +1045,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Section(section), _) => &view.group(section)?.description,
         (B::PenHeading(pen), _) => &pen_input(view, pen)?.description,
         (B::Sections, T::Option(index)) => &view.sections.get(index)?.description,
-        (B::More, _) => &view.more.as_ref()?.tooltip,
+        (B::More(fold), _) => &view.more.iter().find(|more| more.fold == fold)?.tooltip,
         (B::Setting(id), T::Reset) => &view.row(id)?.default_tooltip,
         (B::Setting(id), T::Pen) => &view.row(id)?.setting.details.pen_tooltip,
         (B::Setting(id), T::Eye) => &view.row(id)?.panel_tooltip,
@@ -1095,6 +1095,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
 
 pub(crate) fn holds_row_menu(snap: &UiSnapshot, part: FormPart<DialogItem>) -> bool {
     let DialogItem::Brush(brush_item) = part.item else { return false };
+    if part.target == FormTarget::Reason { return false; }
     if let BrushItem::Library(lib_item) = brush_item {
         return crate::brush_library::holds_row_menu(snap, lib_item);
     }
@@ -1531,7 +1532,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         return blur_update;
     }
     update.merge(match (pressed, hit) {
-        (Some(part), Some(hit)) if !matches!(part.target, FormTarget::Field | FormTarget::Readout | FormTarget::Row | FormTarget::Label) => part_update(ctx, part, hit),
+        (Some(part), Some(hit)) if !matches!(part.target, FormTarget::Field | FormTarget::Readout | FormTarget::Row | FormTarget::Reason | FormTarget::Label) => part_update(ctx, part, hit),
         _ => Update::consumed(),
     });
     blur_update.merge(update);
@@ -1556,9 +1557,10 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
         return update;
     }
     let DialogItem::Brush(brush_item) = part.item else { return Update::consumed() };
-    match row_menu(view, brush_item) {
+    match row_menu(view, brush_item).filter(|_| pos.is_some() || part.target != FormTarget::Reason) {
         Some(model) => Update::intent(MenuSource::Frozen(AppPopupKey::BrushSettings { item: brush_item, preset: view.preset }, std::sync::Arc::new(scope_brush_menu(snap, model)))
             .open(rect, Some((hit.mount, None)))),
+        None if pos.is_none() => Update::ignored(),
         None => Update::consumed(),
     }
 }
@@ -1705,7 +1707,7 @@ pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
 fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
     parent: accesskit::NodeId, theme: &layer_ui_kit::CapyTheme, view: &BrushSettingsView) -> Option<Rect> {
     use layer_ui_kit::components::controls::ToolNumberStyle;
-    use layer_ui_kit::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsPopover, resolve_slider_fill_and_text};
+    use layer_ui_kit::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsPopover, resolve_slider_fill_and_text, zero_fill};
     let state = frame.state();
     let host = &state.brush_settings;
     let row = view.row(host.dynamics.open_key()?)?;
@@ -1738,7 +1740,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         let thumb_transform = out.slider_thumb(&state.allocator, thumb, track, false, fill);
         NumberRow {
             layout, label: "", readout: &readout,
-            mode: NumberRowMode::Slider { fill, thumb_transform },
+            mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
             slider: layer_ui_kit::CapySlider::Labeled,
             row_state: slider_state, readout_state,
             editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),

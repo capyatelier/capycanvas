@@ -21,9 +21,10 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(shown(&s), [BrushSettingsSection::Main], "without a query the page shows the chosen section");
     let order = view.sections.iter().map(|group| BrushSettingsSection::ALL.iter().position(|s| *s == group.section)).collect::<Vec<_>>();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
-    let listed: std::collections::BTreeSet<_> = view.sections.iter().flat_map(|group| &group.rows).filter(|row| row.enabled).map(|row| row.setting.id).collect();
-    assert_eq!(listed.len(), s.state.tool_settings.len());
-    assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
+    let offered: std::collections::BTreeSet<_> = s.state.tool_settings.iter().map(|setting| setting.id).collect();
+    let rows = || view.sections.iter().flat_map(|group| &group.rows);
+    assert!(rows().filter(|row| row.enabled).all(|row| offered.contains(row.setting.id)));
+    assert!(offered.iter().all(|id| rows().any(|row| row.setting.id == *id)));
     let size = view.row("size").unwrap();
     assert_eq!((size.setting.details.inputs.as_slice(), size.setting.details.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 50 px. Click to reset."));
     assert!(view.row("opacity").unwrap().setting.details.inputs.is_empty());
@@ -528,15 +529,15 @@ fn a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order
     assert_eq!(main_head(&view), ["size", "flow"]);
     assert!(view.sections.iter().filter(|g| g.section != S::Main).flat_map(|group| &group.rows).all(|row| !["size", "flow", "strength"].contains(&row.setting.id)), "working rows live only in Main");
     assert_eq!((view.section, view.shown.len()), (S::Main, 1));
-    assert!(view.more.is_none(), "Main never hides settings behind More");
+    assert!(view.more.is_empty(), "Main never hides settings behind More");
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: S::Tip } }).unwrap();
     let tip_view = s.state.brush_settings.clone().unwrap();
-    assert!(tip_view.more.is_some(), "Tip hides unused advanced settings behind More");
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::More { section: S::Tip } }).unwrap();
+    let [folded] = &tip_view.more[..] else { panic!("Tip hides unused advanced settings behind More") };
+    s.dispatch(UiAction::BrushSettings { action: folded.action.clone() }).unwrap();
     let expanded = s.state.brush_settings.clone().unwrap();
-    let fewer = expanded.more.clone().expect("an opened page offers Fewer settings");
-    assert_eq!((fewer.label.as_ref(), fewer.open, fewer.tooltip.as_ref()), ("Fewer settings", true, tip_view.more.as_ref().unwrap().tooltip.as_ref()));
-    assert_eq!(expanded.shown[0], *expanded.group(S::Tip).unwrap(), "an opened page holds every row of its section");
+    let [fewer] = &expanded.more[..] else { panic!("an opened page offers Fewer settings") };
+    assert_eq!((fewer.label.as_ref(), fewer.open, fewer.tooltip.as_ref()), ("Fewer settings", true, folded.tooltip.as_ref()));
+    assert_eq!((&expanded.shown, &fewer.page), (&tip_view.shown, &folded.page), "opening the fold moves nothing");
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80. }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
     assert!(!view.row("size").unwrap().changed && view.changes == 0 && view.sections.iter().all(|group| !group.changed));
@@ -582,32 +583,31 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
 
 #[test]
 fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
-    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    use crate::{BrushSettingsAction as A, BrushSettingsFold as F, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_none());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.is_empty());
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
     let localization = s.state.localization.clone();
-    let more = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
-    assert_eq!((more.label.as_ref(), more.tooltip.as_ref(), more.open, &more.action),
-        ("More settings (1)", "Tilt gradation", false, &A::More { section: S::Tip }),
-        "the row counts the hidden rows and its tooltip names them in page order");
-    s.dispatch(UiAction::BrushSettings { action: more.action.clone() }).unwrap();
-    let fewer = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
-    assert_eq!((fewer.label.as_ref(), fewer.open), ("Fewer settings", true));
-    s.dispatch(UiAction::BrushSettings { action: fewer.action }).unwrap();
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().more, Some(more), "Fewer settings folds the page again");
-    let mut tip = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Tip).unwrap().clone();
+    let more = s.state.brush_settings.as_ref().unwrap().more.clone();
+    assert_eq!((more[0].label.as_ref(), more[0].tooltip.as_ref(), more[0].open, &more[0].action),
+        ("More settings (2)", "Tilt gradation, Hardness", false, &A::More { section: S::Tip, fold: F::More }),
+        "the row counts the hidden rows and names them, the ones that work first");
+    s.dispatch(UiAction::BrushSettings { action: more[0].action.clone() }).unwrap();
+    let fewer = s.state.brush_settings.as_ref().unwrap().more.clone();
+    assert_eq!((fewer[0].label.as_ref(), fewer[0].open), ("Fewer settings", true));
+    s.dispatch(UiAction::BrushSettings { action: fewer[0].action.clone() }).unwrap();
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().more, more, "Fewer settings folds the page again");
+    let mut tip = s.state.brush_settings.as_ref().unwrap().group(S::Tip).unwrap().clone();
     assert!(tip.rows.len() >= 3);
     for choice in &mut tip.choices { choice.basic = true; }
-    for row in &mut tip.rows[1..] { row.basic = false; row.in_use = false; }
+    for row in &mut tip.rows { (row.basic, row.in_use, row.enabled) = (false, false, true); }
+    tip.rows[0].basic = true;
     tip.rows[2].in_use = true;
-    let hidden = tip.rows.iter().enumerate().filter(|(index, _)| *index != 0 && *index != 2).map(|(_, row)| row.setting.label.to_string()).collect::<Vec<_>>();
-    let (page, more) = tip.page(false, &localization);
-    assert_eq!(page.rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), [tip.rows[0].setting.id, tip.rows[2].setting.id], "basic and used rows stay");
-    let more = more.unwrap();
-    assert_eq!((more.label.to_string(), more.tooltip.to_string()), (format!("More settings ({})", hidden.len()), hidden.join(", ")));
-    let (open, more) = tip.page(true, &localization);
-    assert_eq!((open.rows.len(), more.map(|more| more.open)), (tip.rows.len(), Some(true)), "an opened page lists every row and offers Fewer settings");
+    let (page, more) = tip.page(&[], None, &localization);
+    assert_eq!(page.rows, tip.rows[..1]);
+    assert_eq!((more[0].label.to_string(), more[0].set.as_ref()), (format!("More settings ({})", tip.rows.len() - 1), "1 set"), "a closed fold says how many of its settings are in use");
+    let (same, open) = tip.page(&[(S::Tip, F::More)], None, &localization);
+    assert_eq!((same, open[0].open, open[0].set.as_ref(), &open[0].page), (page, true, "", &more[0].page));
 }
 
 #[test]
@@ -623,12 +623,12 @@ fn the_tip_order_choice_edits_through_the_hosts_toolbar_path() {
 
 #[test]
 fn opening_more_keeps_a_section_open_for_the_session() {
-    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    use crate::{BrushSettingsAction as A, BrushSettingsFold as F, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip, fold: F::More } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Stroke } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
-    assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
+    assert_eq!(s.brush_settings.as_ref().unwrap().more, [(S::Tip, F::More)]);
     s.dispatch(UiAction::BrushSettings { action: A::Close }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty(), "opened lines are not saved");
@@ -636,32 +636,32 @@ fn opening_more_keeps_a_section_open_for_the_session() {
 
 #[test]
 fn opening_more_closes_when_the_selected_brush_changes() {
-    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    use crate::{BrushSettingsAction as A, BrushSettingsFold as F, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
-    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
-    assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| more.open));
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().all(|more| !more.open));
+    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip, fold: F::More } }).unwrap();
+    assert_eq!(s.brush_settings.as_ref().unwrap().more, [(S::Tip, F::More)]);
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().any(|more| more.open));
 
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Stroke } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
-    assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| more.open));
+    assert_eq!(s.brush_settings.as_ref().unwrap().more, [(S::Tip, F::More)]);
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().any(|more| more.open));
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().all(|more| !more.open));
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().all(|more| !more.open));
 
-    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
-    assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
+    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip, fold: F::More } }).unwrap();
+    assert_eq!(s.brush_settings.as_ref().unwrap().more, [(S::Tip, F::More)]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
+    assert!(s.state.brush_settings.as_ref().unwrap().more.iter().all(|more| !more.open));
 }
 
 fn pad_session(preset: DefaultBrushPreset) -> UiSession<StampRecorder> {
@@ -833,7 +833,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     let view = s.state.brush_settings.clone().unwrap();
 
     assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "roundness" && r.basic && r.in_use));
-    assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "flip_x" && r.basic && !r.in_use));
+    assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "flip_x" && !r.basic && !r.in_use));
     assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|c| matches!(c.option, ToolOption::Choice { id: "angle_follow", .. }) && c.basic && c.in_use));
     assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|c| matches!(c.option, ToolOption::Choice { id: "squash_direction", .. })));
 
@@ -842,7 +842,6 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
         assert!(stroke.rows.iter().any(|r| r.setting.id == id), "Stroke missing {id}");
     }
     assert!(stroke.choices.iter().any(|c| matches!(c.option, ToolOption::Checklist { id: "scatter_radial", .. }) && !c.basic && !c.in_use));
-    assert!(view.group(BrushSettingsSection::Stroke).unwrap().rows.iter().any(|r| r.setting.id == "fade_steps" && !r.basic && !r.in_use));
 
     let color_group = view.group(BrushSettingsSection::Color).unwrap();
     assert!(color_group.choices.iter().any(|c| c.id() == Some("secondary_color_source") && c.basic));
@@ -1289,6 +1288,11 @@ fn style_only_setting(id: &str) -> bool {
             | "blend_lightness"
             | "grit"
             | "stretch"
+            | "blend_rate"
+            | "grain_contact_gain"
+            | "grain_contact_contrast"
+            | "grain_contact_rim_relief"
+            | "grain_contact_rim_fade"
             | "swirl"
             | "edge_keeping"
             | "detail"
@@ -2699,7 +2703,7 @@ fn short_multiwindow_viewport_fits_brush_settings_inside_work_area() {
 }
 
 #[test]
-fn tool_set_exposes_shared_tap_action_and_tip_leading_rows() {
+fn tool_set_exposes_shared_tap_action() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
     let pb = DefaultBrushPreset::Bright as u32;
@@ -2714,13 +2718,10 @@ fn tool_set_exposes_shared_tap_action_and_tip_leading_rows() {
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let main = s.state.brush_settings.as_ref().unwrap().shown.iter().find(|g| g.section == crate::BrushSettingsSection::Main).unwrap();
-    assert_eq!(main.leading_rows, 0);
     assert_eq!(
         main.rows[..2].iter().map(|r| r.setting.id).collect::<Vec<_>>(),
         vec!["size", "flow"]
     );
-    let tip = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Tip).unwrap();
-    assert_eq!(tip.leading_rows, 0);
 }
 
 #[test]
@@ -3874,11 +3875,11 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
         crate::tool_settings::grain_choice_note("grain_mode", &non_native_contact),
         Some(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE),
     );
-    assert!(!crate::tool_settings::row_enabled("grain_fill_gaps", &non_native_contact));
-    assert!(!crate::tool_settings::row_enabled("grain_depth", &non_native_contact));
+    assert!(crate::tool_settings::blocked("grain_fill_gaps", &non_native_contact).is_some());
+    assert!(crate::tool_settings::blocked("grain_depth", &non_native_contact).is_some());
     let mut restored_native = non_native_contact.clone();
     restored_native.stabilization.filter = layer_core::InputFilter::Causal;
-    assert!(crate::tool_settings::row_enabled("grain_fill_gaps", &restored_native));
+    assert!(crate::tool_settings::blocked("grain_fill_gaps", &restored_native).is_none());
     assert!((restored_native.grain.as_ref().unwrap().contact_fill - 1.45).abs() < 1e-5);
 
     let mut follows_ordered_mode = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
@@ -3894,8 +3895,8 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
         crate::tool_settings::grain_choice_note("grain_mode", &follows_ordered_mode),
         Some(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE_NEEDS_NON_FOLLOWS),
     );
-    assert!(!crate::tool_settings::row_enabled("grain_depth", &follows_ordered_mode));
-    assert!(!crate::tool_settings::row_enabled("grain_repeat_length", &follows_ordered_mode));
+    assert!(crate::tool_settings::blocked("grain_depth", &follows_ordered_mode).is_some());
+    assert!(crate::tool_settings::blocked("grain_repeat_length", &follows_ordered_mode).is_some());
     let switched_back = crate::tool_settings::edit_value(&follows_ordered_mode, "grain_placement", 0.0).unwrap();
     assert_eq!(switched_back.grain.as_ref().unwrap().mode, layer_core::GrainBlendMode::Normal);
     assert!((switched_back.grain.as_ref().unwrap().repeat_length - 11.0).abs() < 1e-5);
@@ -4069,27 +4070,23 @@ fn wet_edge_dims_while_a_brush_lays_no_paint_and_keeps_its_value() {
 }
 
 #[test]
-fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
+fn paper_tooth_says_why_it_sleeps_and_which_paper_it_uses() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
     let english = Localizer::shared(UiLanguage::English);
     let preset = DefaultBrushPreset::Paintbrush as u32;
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
 
-    let texture = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Texture).unwrap().clone();
     let paper_row = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("grain_paper_tooth").unwrap().clone();
+    let reason = |s: &UiSession<Recorder>| paper_row(s).setting.details.description;
 
-    assert_eq!(&*texture(&s).paper_heading, "Paper");
     assert!(!paper_row(&s).enabled, "Paper tooth starts dimmed outside Contact mode");
-    assert_eq!(
-        &*texture(&s).paper_note,
-        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT),
-    );
+    assert_eq!(&*reason(&s), "Works when Texture mode is Contact");
 
     s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
     assert!(paper_row(&s).enabled, "Paper tooth enables on Contact + CanvasFixed");
-    assert!(texture(&s).paper_note.is_empty(), "no fallback note while the drawing has paper texture");
+    assert_eq!(reason(&s), english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH), "no word of another paper while the drawing has one");
 
     s.dispatch(UiAction::SetToolSetting { id: "grain_paper_tooth".into(), value: 0.65 }).unwrap();
     assert!((s.engine.configured_brush().grain.as_ref().unwrap().paper_tooth - 0.65).abs() < 1e-5);
@@ -4097,10 +4094,7 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
 
     s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 1.0 }).unwrap();
     assert!(!paper_row(&s).enabled, "PerStroke+Contact dims Paper tooth");
-    assert_eq!(
-        &*texture(&s).paper_note,
-        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT),
-    );
+    assert_eq!(&*reason(&s), "Works when Apply texture to isn't Whole stroke");
     assert!((s.engine.configured_brush().grain.as_ref().unwrap().paper_tooth - 0.65).abs() < 1e-5, "stored value survives dimming");
 
     s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 3.0 }).unwrap();
@@ -4110,11 +4104,7 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture }).unwrap();
     assert!(!paper_row(&s).enabled, "Texture None dims Paper tooth");
     assert!((paper_row(&s).setting.value - 0.65).abs() < 1e-5, "dormant Paper tooth keeps stored value");
-    assert_eq!(
-        &*texture(&s).paper_note,
-        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_TEXTURE),
-        "missing brush texture must have its own reason distinct from needs Contact and drawing paper fallback",
-    );
+    assert_eq!(&*reason(&s), "Works when the brush has a texture");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: None } }).unwrap();
     assert!(paper_row(&s).enabled && (paper_row(&s).setting.value - 0.65).abs() < 1e-5);
 
@@ -4129,11 +4119,7 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
     s_none.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     s_none.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
     s_none.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
-    assert!(
-        texture(&s_none).paper_note.contains(&*english.text(crate::MessageId::RESOURCES_PAPER_DRAWING_PAPER)),
-        "Paper texture None shows Fine tooth fallback note: {:?}",
-        texture(&s_none).paper_note,
-    );
+    assert_eq!(&*reason(&s_none), "Uses Fine tooth when the drawing has no paper texture.");
 
     let no_paper_doc = s.engine.document().clone().without_paper().unwrap();
     let mut s_no_paper = crate::UiSession::from_project(Recorder::default(), no_paper_doc, None, [256, 256], Platform::Gtk).unwrap();
@@ -4141,11 +4127,7 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
     s_no_paper.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     s_no_paper.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
     s_no_paper.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
-    assert!(
-        texture(&s_no_paper).paper_note.contains(&*english.text(crate::MessageId::RESOURCES_PAPER_DRAWING_PAPER)),
-        "Missing Paper layer shows Fine tooth fallback note: {:?}",
-        texture(&s_no_paper).paper_note,
-    );
+    assert_eq!(reason(&s_no_paper), reason(&s_none));
 
     let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
     malformed["tools"]["overrides"][preset.to_string()]["grain_paper_tooth"] = serde_json::json!("rough");
@@ -4158,10 +4140,279 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
 
     let mut ordered = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
     ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+    ordered.grain.as_mut().unwrap().mode = layer_core::GrainBlendMode::Contact;
     assert_eq!(
-        &*crate::tool_settings::paper_tooth_note(&ordered, false, &english),
-        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_UNAVAILABLE),
+        crate::tool_settings::blocked("grain_paper_tooth", &ordered).unwrap().text(&english),
+        english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE),
     );
+}
+
+fn open_page(s: &mut UiSession<Recorder>, section: crate::BrushSettingsSection) -> crate::BrushSettingsView {
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section } }).unwrap();
+    s.state.brush_settings.clone().unwrap()
+}
+
+fn shown_ids(group: &crate::BrushSettingsGroup) -> Vec<&'static str> {
+    group.items().into_iter().map(|item| match item {
+        crate::BrushSettingsItem::Row(row) => row.setting.id,
+        crate::BrushSettingsItem::Choice(choice) => choice.id().unwrap(),
+        crate::BrushSettingsItem::Color(color) => color.id,
+    }).collect()
+}
+
+#[test]
+fn settings_that_cannot_work_wait_under_a_fold_with_their_reason() {
+    use crate::{BrushSettingsAction as A, BrushSettingsItem as Item};
+    let explained = |view: &crate::BrushSettingsView, preset: DefaultBrushPreset| {
+        let menu = |item: &Item| matches!(item, Item::Choice(choice) if matches!(choice.option, ToolOption::Choice { .. }));
+        for item in view.shown.iter().flat_map(|page| page.items()) {
+            let set_by_pen = matches!(item, Item::Row(row) if row.setting.details.description.contains("sets this"));
+            assert!(item.enabled() || menu(&item) || set_by_pen, "{preset:?}: {item:?}");
+        }
+        for fold in &view.more {
+            let items = fold.page.items();
+            assert!(!items.is_empty() && fold.label.contains(&format!("({})", items.len())), "{preset:?}: {}", fold.label);
+            for item in items.iter().filter(|item| !item.enabled()) {
+                let reason = match item {
+                    Item::Row(row) => &row.setting.details.description,
+                    Item::Choice(choice) => &choice.description,
+                    Item::Color(_) => continue,
+                };
+                assert!(reason.starts_with("Works when ") || reason.contains("unavailable") || reason.contains("sets this"), "{preset:?}: {reason}");
+            }
+        }
+    };
+    for preset in DefaultBrushPreset::ALL {
+        let mut s = open_brush_settings(preset);
+        for texture in [true, false] {
+            if !texture && s.dispatch(UiAction::BrushSettings { action: A::ClearTexture }).is_err() { continue; }
+            for section in s.state.brush_settings.as_ref().unwrap().sections.iter().map(|group| group.section).collect::<Vec<_>>() {
+                explained(&open_page(&mut s, section), preset);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dimmed_setting_names_its_cause_and_the_way_out() {
+    use layer_core::{BrushCombine, BrushMapping, BrushSensor, BrushTarget, GrainBlendMode, GrainPlacement};
+    let english = Localizer::shared(UiLanguage::English);
+    let paint = |edit: &dyn Fn(&mut layer_core::BrushSnapshot)| {
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        brush.tip = layer_core::BrushTip::AnalyticEllipse;
+        edit(&mut brush);
+        brush
+    };
+    let grain = |placement, mode| paint(&move |brush| {
+        let grain = brush.grain.as_mut().unwrap();
+        (grain.placement, grain.mode) = (placement, mode);
+    });
+    let reason = |id: &str, brush: &layer_core::BrushSnapshot| crate::tool_settings::blocked(id, brush).map(|blocked| blocked.text(&english).to_string());
+    let plain = paint(&|_| ());
+    let mixing = crate::tool_settings::edit_value(&plain, "pull", 0.5).unwrap();
+    let scattered = crate::tool_settings::edit_value(&plain, "scatter_along", 0.5).unwrap();
+    let pictured = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+    let contact = grain(GrainPlacement::CanvasFixed, GrainBlendMode::Contact);
+    let follows = grain(GrainPlacement::FollowsStroke, GrainBlendMode::Multiply);
+    let flat = grain(GrainPlacement::CanvasFixed, GrainBlendMode::Multiply);
+    for (id, brush, says) in [
+        ("hardness", &plain, None),
+        ("hardness", &pictured, Some("Works when Shape is Round")),
+        ("flip_x", &plain, Some("Works when Shape isn't Round")),
+        ("flip_x", &pictured, None),
+        ("count_jitter", &plain, Some("Works when Count is above 1")),
+        ("scatter_bias", &plain, Some("Works when Scatter across or Scatter along is above 0 %")),
+        ("scatter_bias", &scattered, None),
+        ("charge_depletion", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
+        ("charge_depletion", &mixing, None),
+        ("grain_depth", &contact, Some("Works when Texture mode isn't Contact")),
+        ("grain_contact_gain", &flat, Some("Works when Texture mode is Contact")),
+        ("grain_contact_gain", &contact, None),
+        ("grain_texture_width", &flat, Some("Works when Apply texture to is Follows stroke")),
+        ("grain_texture_width", &follows, None),
+        ("grain_scale", &follows, Some("Works when Apply texture to isn't Follows stroke")),
+        ("grain_turns", &flat, Some("Works when Apply texture to is Moves with brush")),
+    ] {
+        assert_eq!(reason(id, brush).as_deref(), says, "{id}");
+    }
+    let tilted = paint(&|brush| brush.mappings = [BrushMapping {
+        sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Aspect, combine: BrushCombine::Replace, ..BrushMapping::pressure_size()
+    }].into());
+    assert_eq!(reason("roundness", &tilted).as_deref(), Some("Tilt sets this. Remove it in Pen dynamics to set it by hand."));
+}
+
+#[test]
+fn contact_brushes_show_how_dry_their_edges_are_and_how_the_gaps_fill() {
+    use crate::{BrushSettingsFold as F, BrushSettingsSection as S};
+    let mut s = open_brush_settings(DefaultBrushPreset::Sumi);
+    let view = open_page(&mut s, S::Texture);
+    assert_eq!(shown_ids(&view.shown[0])[..6], ["grain_placement", "grain_mode", "grain_fill_gaps", "grain_interior_streaks", "grain_edge_softness", "grain_contact_rim_relief"]);
+    let paint = view.more.iter().find(|more| more.fold == F::Paint).unwrap();
+    let working: Vec<_> = shown_ids(&paint.page).into_iter().zip(paint.page.items()).filter(|(_, item)| item.enabled()).map(|(id, _)| id).collect();
+    assert_eq!(working, ["grain_contact_gain", "grain_contact_contrast", "grain_contact_rim_fade", "grain_gaps_stay_empty"]);
+    assert_eq!((paint.label.as_ref(), paint.set.as_ref()), ("More on paint and edges (6)", "2 set"));
+    assert_eq!(view.more.iter().map(|more| more.fold).collect::<Vec<_>>(), [F::Paint, F::Picture]);
+    for (id, value) in [("grain_contact_rim_relief", 1.1), ("grain_contact_gain", 2.5), ("grain_contact_contrast", 0.4), ("grain_contact_rim_fade", 0.3)] {
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().row(id).unwrap().changed, "{id}");
+    }
+    let read = |s: &UiSession<Recorder>| {
+        let grain = s.engine.configured_brush().grain.clone().unwrap();
+        [grain.contact_rim_relief, grain.contact_gain, grain.contact_contrast, grain.contact_rim_fade]
+    };
+    assert_eq!(read(&s), [1.1, 2.5, 0.4, 0.3]);
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(EditingState::restore(&serde_json::to_string(&s.editing_state()).unwrap(), &s.state.localization)).unwrap();
+    reopened.select_brush(DefaultBrushPreset::Sumi as u32).unwrap();
+    assert_eq!(read(&reopened), [1.1, 2.5, 0.4, 0.3]);
+    let numeric = |id: &str| s.state.brush_settings.as_ref().unwrap().row(id).unwrap().setting.numeric.clone();
+    assert_eq!((numeric("grain_repeat_length").soft_max, numeric("grain_edge_softness").soft_max), (64.0, 1.0));
+}
+
+#[test]
+fn rows_stay_where_they_are_until_the_page_opens_again() {
+    use crate::BrushSettingsSection as S;
+    let mut s = open_brush_settings(DefaultBrushPreset::Bright);
+    let above = |view: &crate::BrushSettingsView, id: &str| shown_ids(&view.shown[0]).contains(&id);
+    assert!(!above(&open_page(&mut s, S::Tip), "flip_x"));
+    s.dispatch(UiAction::SetToolSetting { id: "flip_x".into(), value: 0.5 }).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert!(!above(&view, "flip_x") && view.more[0].set.as_ref() == "1 set");
+    assert!(above(&open_page(&mut s, S::Tip), "flip_x"));
+    s.dispatch(UiAction::SetToolSetting { id: "flip_x".into(), value: 0.0 }).unwrap();
+    assert!(above(s.state.brush_settings.as_ref().unwrap(), "flip_x"));
+    assert!(!above(&open_page(&mut s, S::Tip), "flip_x"));
+}
+
+#[test]
+fn a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    let shows = |s: &UiSession<Recorder>, id: &str| {
+        let view = s.state.brush_settings.as_ref().unwrap();
+        view.row(id).is_some() || view.sections.iter().flat_map(|group| &group.choices).any(|choice| choice.id() == Some(id))
+    };
+    let released = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta/library.json")).unwrap();
+    let mut moving: serde_json::Value = serde_json::from_str(&released).unwrap();
+    for id in ["16777244", "16777245"] {
+        moving["tools"]["brushes"][id]["settings"]["grain_placement"] = f32::from(layer_core::GrainPlacement::Moving as u8).into();
+    }
+    let english = Localizer::shared(UiLanguage::English);
+    for (file, works) in [(released, false), (moving.to_string(), true)] {
+        let library = EditingState::restore(&file, &english);
+        for id in [16_777_244, 16_777_245] {
+            let grain = library.tools.brush(id).unwrap().grain;
+            let mut s = session(Platform::Gtk);
+            s.restore_editing(EditingState::restore(&file, &english)).unwrap();
+            let saved = |s: &UiSession<Recorder>| serde_json::to_value(s.editing_state()).unwrap()["tools"].clone();
+            s.select_brush(id).unwrap();
+            let (painted, before) = (s.engine.configured_brush().clone(), saved(&s));
+            s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+            let view = open_page(&mut s, S::Texture);
+            assert_eq!((s.engine.configured_brush(), saved(&s)), (&painted, before), "opening the editor changes nothing");
+            assert_eq!((&painted.grain, grain.as_ref().unwrap().scale_with_size), (&grain, f32::from(u8::from(works))));
+            assert_eq!(view.row("grain_grows").map(|row| (row.setting.value, row.enabled)), works.then_some((1.0, true)));
+            assert_eq!(s.paint_setting_applies("grain_grows"), works);
+            if !works { continue; }
+            s.dispatch(UiAction::SetToolSetting { id: "grain_grows".into(), value: 0.0 }).unwrap();
+            assert!(shows(&s, "grain_grows"), "the row stays while the page is open");
+            let view = open_page(&mut s, S::Texture);
+            assert!(!shows(&s, "grain_grows") && !s.paint_setting_applies("grain_grows"));
+            assert_eq!((view.changes, view.group(S::Texture).unwrap().changed), (1, true), "the change still counts");
+            assert_eq!(s.engine.configured_brush().grain.as_ref().unwrap().scale_with_size, 0.0);
+            assert_eq!(saved(&s)["overrides"][id.to_string()]["grain_grows"], 0.0);
+            s.dispatch(UiAction::BrushSettings { action: A::ResetAll }).unwrap();
+            assert!(shows(&s, "grain_grows"));
+            assert_eq!(s.engine.configured_brush(), &painted);
+        }
+    }
+
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::Moving as u8) }).unwrap();
+    open_page(&mut s, S::Texture);
+    for id in ["grain_grows", "grain_keep_size"] {
+        assert!(!shows(&s, id) && !s.paint_setting_applies(id), "{id}");
+    }
+    for query in ["Grows with brush size", "Keep texture size"] {
+        s.dispatch(UiAction::BrushSettings { action: A::Search { query: query.into() } }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().shown.is_empty(), "{query}");
+    }
+    s.dispatch(UiAction::SetToolSetting { id: "grain_keep_size".into(), value: 1.0 }).unwrap();
+    assert!(s.engine.configured_brush().grain.as_ref().unwrap().tilt_size_compression);
+    let view = open_page(&mut s, S::Texture);
+    let keep = view.sections.iter().flat_map(|group| &group.choices).find(|choice| choice.id() == Some("grain_keep_size")).unwrap();
+    let ToolOption::Checklist { items, .. } = &keep.option else { panic!("Keep texture size is a switch") };
+    assert!(!items[0].selected && keep.changed && keep.default_tooltip.contains("On"), "a texture squeezed by tilt reads as off: {}", keep.default_tooltip);
+    s.dispatch(items[0].action.clone()).unwrap();
+    assert!(!s.engine.configured_brush().grain.as_ref().unwrap().tilt_size_compression);
+}
+
+#[test]
+fn strength_variation_and_fade_steps_stand_where_they_act() {
+    use crate::BrushSettingsSection as S;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let view = s.state.brush_settings.clone().unwrap();
+    let blending = shown_ids(view.group(S::Blending).unwrap());
+    assert_eq!(blending.iter().position(|id| *id == "flow@random"), blending.iter().position(|id| *id == "opacity@random").map(|index| index + 1));
+    assert_eq!(shown_ids(view.group(S::Stroke).unwrap())[..4], ["spacing", "spacing_jitter", "scatter_across", "scatter_along"]);
+    assert!(view.row("fade_steps").is_none());
+    s.dispatch(UiAction::SetToolSetting { id: "size@fade".into(), value: 0.5 }).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert_eq!(shown_ids(view.group(S::Pen).unwrap()), ["fade_steps"]);
+    let wash = open_brush_settings(DefaultBrushPreset::WatercolorWash).state.brush_settings.unwrap();
+    assert!(wash.group(S::Stroke).is_none(), "a page with nothing on it goes away");
+}
+
+#[test]
+fn a_blender_leads_with_its_blending_speed() {
+    use crate::BrushSettingsSection as S;
+    let mut s = open_brush_settings(DefaultBrushPreset::ALL.into_iter().find(|preset| {
+        crate::tool_settings::value(&layer_core::default_brush(*preset), "blend_rate").is_some()
+    }).unwrap());
+    let view = open_page(&mut s, S::Blender);
+    let row = view.shown[0].rows.iter().find(|row| row.setting.id == "blend_rate").unwrap();
+    assert_eq!((row.setting.label.as_ref(), row.setting.value, row.enabled), ("Blending speed", s.engine.configured_brush().blender.rate, true));
+    s.dispatch(UiAction::SetToolSetting { id: "blend_rate".into(), value: 12.0 }).unwrap();
+    assert_eq!(s.engine.configured_brush().blender.rate, 12.0);
+}
+
+#[test]
+fn second_tip_labels_drop_the_name_of_their_own_page() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    let label = |item: &crate::BrushSettingsItem| match item {
+        crate::BrushSettingsItem::Row(row) => row.setting.label.to_string(),
+        crate::BrushSettingsItem::Choice(choice) => choice.name().unwrap().to_owned(),
+        crate::BrushSettingsItem::Color(color) => color.label.to_string(),
+    };
+    let mut s = open_brush_settings(DefaultBrushPreset::BulletTip);
+    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
+    let view = open_page(&mut s, S::SecondTip);
+    let page = view.shown.iter().chain(view.more.iter().map(|more| &more.page));
+    let labels: Vec<_> = page.flat_map(|page| page.items()).map(|item| label(&item)).collect();
+    assert_eq!(labels, ["Mode", "Mode strength", "Size", "Spacing", "Scatter across", "Rotation variation", "Follows stroke", "Scatter along", "Tip angle", "Roundness", "Count"]);
+    assert_eq!((&*view.more[0].label, &*view.more[0].tooltip), ("More on the round tip (5)", "Follows stroke, Scatter along, Tip angle, Roundness, Count"));
+    assert_eq!(view.second_tip_well.as_ref().unwrap().shape_label.as_ref(), "Shape");
+    s.dispatch(UiAction::BrushSettings { action: A::Search { query: "second tip".into() } }).unwrap();
+    let found = s.state.brush_settings.clone().unwrap();
+    assert!(found.shown.iter().flat_map(|page| page.items()).any(|item| label(&item) == "Second tip size"));
+    assert_eq!(found.second_tip_well.unwrap().shape_label.as_ref(), "Second tip shape");
+    assert_eq!(view.row("second_size").unwrap().setting.numeric.soft_max, 7.0);
+}
+
+#[test]
+fn a_pen_curve_names_the_range_it_covers() {
+    use crate::PenInput as P;
+    let ends = |preset: DefaultBrushPreset, input: P| {
+        let mut s = open_brush_settings(preset);
+        let view = open_page(&mut s, crate::BrushSettingsSection::Pen);
+        let axis = view.pen.active.iter().find(|active| active.input == input).unwrap().curve.controls.axes[0].clone();
+        (axis.minimum, axis.maximum)
+    };
+    let range = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+    assert_eq!(ends(DefaultBrushPreset::Sumi, P::Speed), range("0 px/s", "16000 px/s"));
+    assert_eq!(ends(DefaultBrushPreset::Sumi, P::Pressure), range("0%", "100%"));
+    assert_eq!(ends(DefaultBrushPreset::Scumble, P::Tilt), range("0°", "57°"));
+    let icons: std::collections::BTreeSet<_> = P::ALL.iter().map(|input| input.icon()).collect();
+    assert_eq!(icons.len(), P::ALL.len(), "every input has its own icon");
 }
 
 fn old_brush_file(base: DefaultBrushPreset, version: u32, brush: serde_json::Value) -> Result<crate::brush_pack::BrushArchiveManifest, crate::brush_pack::ManifestError> {

@@ -1045,7 +1045,7 @@ fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rec
     DialogScrollArea { pool: &frame_ctx.state().allocator, key: PropertyTarget::Scroll(key.key()), class: CapyClass, viewport, content_height, scrollbars: frame_ctx.frame().scrollbars }
 }
 
-fn reveal_scroll<T>(reveal: &ListReveal<T>, offset: f32, viewport: f32, content: f32, locate: impl FnOnce(&T) -> Option<(f32, f32)>) -> f32 {
+pub(crate) fn reveal_scroll<T>(reveal: &ListReveal<T>, offset: f32, viewport: f32, content: f32, locate: impl FnOnce(&T) -> Option<(f32, f32)>) -> f32 {
     if viewport <= 0.0 { return offset; }
     reveal.place(offset, viewport, content, locate).unwrap_or_else(|| offset.clamp(0.0, (content - viewport).max(0.0)))
 }

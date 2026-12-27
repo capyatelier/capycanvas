@@ -233,7 +233,7 @@ impl ScenePartTables {
                 | Some(Part::Overlay(OverlayPart::Form(FormPart {
                     item: DialogItem::Brush(crate::brush_settings::BrushItem::Type),
                     target: FormTarget::Row | FormTarget::Label,
-                })))
+                }) | OverlayPart::Form(FormPart { target: FormTarget::Reason, .. })))
             ),
         }
     }

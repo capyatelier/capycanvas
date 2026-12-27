@@ -77,17 +77,16 @@ fn stamp_brush_mixing_section_paint_round_trip_and_unknown_future_mix_fallback()
     assert!(!s.state.tool_actions.iter().any(|a| a.group() == Some(ToolActionGroup::ColorMixing)));
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: crate::BrushSettingsSection::Mixing } }).unwrap();
-    let mixing_group = s.state.brush_settings.as_ref().unwrap().shown.iter()
-        .find(|g| g.section == crate::BrushSettingsSection::Mixing)
-        .expect("stamp brush exposes Mixing section");
+    let mixing_group = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Mixing).expect("stamp brush exposes Mixing section");
     let row_ids: Vec<_> = mixing_group.rows.iter().map(|r| r.setting.id).collect();
-    assert_eq!(row_ids, ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter"]);
+    assert_eq!(row_ids, ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter", "over_paint", "average_pickup"]);
     let mixing_choice = mixing_group.choices.iter()
         .find(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", segmented: true, items, .. } if items.len() == 4))
         .expect("segmented 4-button color_mixing choice");
-    assert!(mixing_choice.note.contains("physical light"), "{}", mixing_choice.note);
+    assert_eq!((mixing_choice.enabled, &*mixing_choice.note, &*mixing_choice.description), (false, "", "Works when Color pickup or Dilution is above 0 %"));
 
     s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.45 }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().choice("color_mixing").unwrap().note.contains("physical light"));
     s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.6 }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
     assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Paint);
