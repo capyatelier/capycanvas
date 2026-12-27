@@ -125,7 +125,7 @@ texture	Velleia_Secondary_Grain.png	paper://rough_gesso_across
 texture	Waverley_Grain.png	paper://gesso_down
 texture	Waverley_Secondary_Grain.png	builtin:stroke-texture/dry-ink-v1
 texture	White_Jasmine_Grain.png	builtin:stroke-texture/dot-screen-v1
-texture	Winkleigh_Grain.png	paper://rough
+texture	Winkleigh_Grain.png	paper://torchon
 texture	Winkleigh_Secondary_Grain.png	builtin:stroke-texture/thrumpton-v1
 texture	Wintercress_Grain.png	builtin:stroke-texture/sumi-v1
 texture	Wolfe_Grain.png	builtin:stroke-texture/thrumpton-v1
@@ -135,7 +135,7 @@ texture	Zieria_Grain.png	paper://cold_press
 tip	Abalone_Secondary_Shape.png	builtin:brush-tip/paint-felt-natural-v1
 tip	Abalone_Shape.png	builtin:brush-tip/acrylic-round-r3v1-01-v1
 tip	Acacia_Shape.png	builtin:brush-tip/loaded-bristles-v1
-tip	Achilles_Shape.png	builtin:brush-tip/flat-charcoal-v1
+tip	Achilles_Shape.png	builtin:brush-tip/soft-charcoal-v1
 tip	Acrylic-Stamp-4.png	builtin:brush-tip/airbrush-misty-grain-03-v1
 tip	Alpine_Shape.png	builtin:brush-tip/oil-paint-r3v1-02-v1
 tip	Apsley_Shape.png	builtin:brush-tip/pa5-natural-grain-03-v1
@@ -233,7 +233,7 @@ tip	Nightjar_Shape.png	builtin:brush-tip/oil-fine-round-natural-01-v1
 tip	Nowhere_Else_Secondary_Shape.png	builtin:brush-tip/heavy-splash-natural-03-v1
 tip	Nowhere_Else_Shape.png	builtin:brush-tip/heavy-splash-natural-01-v1
 tip	Olive_Secondary_Shape.png	builtin:brush-tip/fan-physical-r2-02-v1
-tip	Orca_Secondary_Shape.png	builtin:brush-tip/smarden-crumb-01-v1
+tip	Orca_Secondary_Shape.png	builtin:brush-tip/uneven-tufts-v1
 tip	Orca_Shape.png	builtin:brush-tip/soot-natural-v1
 tip	Oystercatcher_Shape.png	builtin:brush-tip/powder-cake-v1
 tip	Pademelon_Secondary_Shape.png	builtin:brush-tip/small-dab-natural-v1
@@ -243,7 +243,7 @@ tip	Peacock_Secondary_Shape.png	builtin:brush-tip/chamois-v1
 tip	Penguin_Shape.png	builtin:brush-tip/cloth-pad-v1
 tip	Penzance_Shape.png	builtin:brush-tip/round-bristles-v1
 tip	Phoenix_Secondary_Shape.png	builtin:brush-tip/dusty-core-v1
-tip	Phoenix_Shape.png	builtin:brush-tip/ink-crumbs-v1
+tip	Phoenix_Shape.png	builtin:brush-tip/crumbled-disc-v1
 tip	Piermont_Shape.png	builtin:brush-tip/cloth-pad-natural-v1
 tip	Pipeline_Secondary_Shape.png	builtin:brush-tip/spray-mist-v1
 tip	Platypus_Shape.png	builtin:brush-tip/painting-knife-r3v2-02-v1

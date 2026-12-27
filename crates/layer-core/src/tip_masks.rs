@@ -273,6 +273,9 @@ image_tips! {
     DRY_SPECKS_TIP_ASSET = "dry-specks";
     CHALK_DUST_TIP_ASSET = "chalk-dust";
     POROUS_GOUACHE_TIP_ASSET = "porous-gouache";
+    CRUMBLED_DISC_TIP_ASSET = "crumbled-disc";
+    UNEVEN_TUFTS_TIP_ASSET = "uneven-tufts";
+    SOFT_CHARCOAL_TIP_ASSET = "soft-charcoal";
 }
 
 macro_rules! stroke_textures {
