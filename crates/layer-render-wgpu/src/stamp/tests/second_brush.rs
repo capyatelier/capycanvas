@@ -2255,3 +2255,26 @@ fn second_brush_at_tiny_strength_keeps_whole_stroke_height_texture_on_mixing_bru
         "LinearHeight on mixing brush without whole-stroke texture must still coat up: solo={solo_mid} boosted={boosted_mid}",
     );
 }
+
+fn breaks_along_a_rake_stroke(diameter: f32, pressure: f32) -> f32 {
+    let extent = [640, 160];
+    let mut brush = stamp_brush(DefaultBrushPreset::Rake);
+    brush.diameter = diameter;
+    let events = stroke(1, 80, |t| ([20.0 + 600.0 * t, 60.0 + 27.0 * t], pressure));
+    let pixels = paint_recipe_grouped(extent, BlendSpace::Perceptual, &brush, &events, 8);
+    let along: Vec<f32> = (90..590).map(|x| (0..extent[1]).map(|y| pixel_at(&pixels, extent[0], x, y)[3]).sum()).collect();
+    let (paint, breaks) = (12..along.len() - 12).map(|i| (along[i], along[i - 12..=i + 12].iter().sum::<f32>() / 25.0))
+        .fold((0.0, 0.0), |(paint, breaks), (here, around)| (paint + around, breaks + (here - around).abs()));
+    breaks / paint
+}
+
+#[test]
+fn the_hairs_of_rake_stay_unbroken_when_the_pen_lifts() {
+    for diameter in [24.0, 60.0] {
+        for touch in [0.0, 0.02, 0.04] {
+            let pressure = layer_core::PressureResponse::default().map(touch);
+            let breaks = breaks_along_a_rake_stroke(diameter, pressure);
+            assert!(breaks < 0.2, "the hairs of a {diameter} px stroke break by {breaks} at a touch of {touch}");
+        }
+    }
+}

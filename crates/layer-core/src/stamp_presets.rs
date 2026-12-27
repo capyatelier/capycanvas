@@ -1990,40 +1990,38 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..full_flow()
         }),
         P::Rake => in_own_frame(|| {
-            let strands = |brush: BrushSnapshot, grain: BrushGrain, mappings: Vec<BrushMapping>| BrushSnapshot {
+            let strands = |brush: BrushSnapshot, grain: BrushGrain, thickness: BrushMapping, own: Vec<BrushMapping>| BrushSnapshot {
                 angle_radians: FRAC_PI_2,
                 shape: along_stroke(0.),
                 rendering: strongest_stamp(),
-                grain: Some(BrushGrain { placement: GrainPlacement::FollowsStroke, brightness: 0.06, edge_softness: 0.15, contact_rim_relief: 0.4, ..grain }),
-                mappings: mappings.into(),
+                grain: Some(BrushGrain { placement: GrainPlacement::FollowsStroke, brightness: 0.06, edge_softness: 0.15, contact_gain: 4., contact_rim_relief: 0.4, ..grain }),
+                mappings: [
+                    thickness, between(BrushTarget::Diameter, 0.12, 1.), leaning(BrushTarget::Diameter, 1.55), within(flow(0.2, 1., 1.), 0., 0.3),
+                    within(pressure(BrushTarget::GrainFillGaps, 5., 1., 0.5), 0., 0.25), leaning(BrushTarget::GrainFillGaps, 0.35),
+                    within(between(BrushTarget::GrainEdgeSoftness, 5., 1.), 0.4, 1.),
+                ].into_iter().chain(own).collect(),
                 ..brush
             };
             let hairs = pressed_picture(HAIR_RUN_STROKE_TEXTURE, 1.);
             let lock = BrushSnapshot { tip: image(RAKE_LOCK_TIP_ASSET), diameter: 60., aspect: 0.6, spacing: 0.055, ..full_flow() };
-            let lock = strands(lock, BrushGrain { texture_width: 1.3, repeat_length: 24., contact_rim_fade: 0.3, ..hairs.clone() }, vec![
+            let lock = strands(lock, BrushGrain { texture_width: 1.3, repeat_length: 24., contact_rim_fade: 0.3, ..hairs.clone() },
                 wandering(BrushTarget::Diameter, 0.55, 1., [
                     0.729, 0.494, 0.33, 0.343, 0.464, 0.526, 0.436, 0.256, 0.124, 0.106, 0.152, 0.198, 0.263, 0.426, 0.697, 0.947, 1., 0.8, 0.477, 0.23, 0.157,
                     0.191, 0.218, 0.208, 0.225, 0.316, 0.427, 0.455, 0.384, 0.328, 0.42, 0.656, 0.876, 0.905, 0.716, 0.438, 0.222, 0.109, 0.044, 0., 0.033, 0.212,
                     0.497, 0.728, 0.763, 0.619, 0.462, 0.437, 0.538,
-                ]),
-                between(BrushTarget::Diameter, 0.12, 1.), leaning(BrushTarget::Diameter, 1.55), fill(0.5, 1.2), leaning(BrushTarget::GrainFillGaps, 0.35),
-            ]);
+                ]), vec![fill(0.65, 1.2)]);
             let taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
             let marks = BrushSnapshot { tip: image(RAKE_MARKS_TIP_ASSET), spacing: 0.07, taper, ..full_flow() };
-            paired(lock, SecondBrushJoin::Normal, 1., 0.85, strands(marks, BrushGrain { texture_width: 1.1, repeat_length: 20., contact_fill: 0.8, ..hairs }, vec![
+            paired(lock, SecondBrushJoin::Normal, 1., 0.85, strands(marks, BrushGrain { texture_width: 1.1, repeat_length: 20., contact_fill: 0.8, ..hairs },
                 wandering(BrushTarget::Diameter, 0.5, 1., [
                     0., 0.052, 0.228, 0.378, 0.437, 0.461, 0.519, 0.599, 0.625, 0.571, 0.512, 0.549, 0.676, 0.764, 0.678, 0.422, 0.144, 0.008, 0.048, 0.179, 0.31,
                     0.437, 0.602, 0.786, 0.885, 0.807, 0.59, 0.39, 0.342, 0.43, 0.516, 0.482, 0.347, 0.227, 0.199, 0.237, 0.276, 0.314, 0.424, 0.645, 0.893, 1.,
                     0.873, 0.586, 0.322, 0.205, 0.213, 0.245, 0.249,
-                ]),
-                between(BrushTarget::Diameter, 0.12, 1.), leaning(BrushTarget::Diameter, 1.55), leaning(BrushTarget::GrainFillGaps, 0.35),
-                leaning(BrushTarget::ShiftAcross, 1.5),
-                added(wandering(BrushTarget::ShiftAcross, -0.28, 0.28, [
+                ]), vec![leaning(BrushTarget::ShiftAcross, 1.5), added(wandering(BrushTarget::ShiftAcross, -0.28, 0.28, [
                     0.846, 1., 0.956, 0.78, 0.594, 0.446, 0.296, 0.128, 0.024, 0.1, 0.365, 0.671, 0.831, 0.785, 0.65, 0.585, 0.637, 0.718, 0.722, 0.648, 0.576,
                     0.546, 0.496, 0.347, 0.13, 0., 0.102, 0.414, 0.757, 0.946, 0.946, 0.857, 0.775, 0.699, 0.571, 0.397, 0.278, 0.306, 0.444, 0.539, 0.476, 0.307,
                     0.202, 0.288, 0.524, 0.758, 0.882, 0.909, 0.905,
-                ])),
-            ]))
+                ]))]))
         }),
         P::BroadCharcoal => in_own_frame(|| BrushSnapshot {
             tip: image(CHARCOAL_SIDE_TIP_ASSET),
