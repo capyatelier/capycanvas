@@ -24,6 +24,20 @@ impl Taps {
         })
     }
 }
+/// Taps over samples that each average `step` source pixels. Integral overlap
+/// on a common grid avoids rounding the area boundaries.
+fn area(source: u32, target: u32, index: u32, step: u32) -> Taps {
+    let start = u64::from(index) * u64::from(source);
+    let end = u64::from(index + 1) * u64::from(source);
+    let unit = u64::from(target) * u64::from(step);
+    let first = start / unit;
+    let last = (end - 1) / unit;
+    Taps {
+        first: first as usize,
+        len: (last - first + 1) as usize,
+        kernel: Kernel::Area { start, end, unit },
+    }
+}
 fn taps(source: u32, target: u32, index: u32) -> Taps {
     if source == target {
         return Taps {
@@ -33,17 +47,7 @@ fn taps(source: u32, target: u32, index: u32) -> Taps {
         };
     }
     if target < source {
-        // Integral overlap on a common grid avoids rounding the area boundaries.
-        let start = u64::from(index) * u64::from(source);
-        let end = u64::from(index + 1) * u64::from(source);
-        let unit = u64::from(target);
-        let first = start / unit;
-        let last = (end - 1) / unit;
-        return Taps {
-            first: first as usize,
-            len: (last - first + 1) as usize,
-            kernel: Kernel::Area { start, end, unit },
-        };
+        return area(source, target, index, 1);
     }
     let center = (f64::from(index) + 0.5) * f64::from(source) / f64::from(target) - 0.5;
     let base = center.floor() as i64;
@@ -178,6 +182,7 @@ mod tests;
 /// retains only a small presentation image, never a reduced editing source.
 pub struct AreaPreview {
     source: [u32; 2],
+    step: u32,
     extent: [u32; 2],
     horizontal: Vec<Taps>,
     pixels: Vec<[f64; 4]>,
@@ -186,7 +191,13 @@ pub struct AreaPreview {
 }
 impl AreaPreview {
     pub fn new(source: [u32; 2], bounds: [u32; 2]) -> Result<Self, String> {
-        if source.iter().any(|v| !(1..=layer_core::MAX_EXTENT).contains(v))
+        Self::reduced(source, bounds, 1)
+    }
+    /// A preview of `source` pushed as samples that each average the
+    /// `step` × `step` source pixels they cover, fewer at the far edges.
+    pub fn reduced(source: [u32; 2], bounds: [u32; 2], step: u32) -> Result<Self, String> {
+        if step == 0
+            || source.iter().any(|v| !(1..=layer_core::MAX_EXTENT).contains(v))
             || bounds.iter().any(|v| !(1..=1024).contains(v))
         {
             return Err("Invalid preview dimensions".into());
@@ -197,9 +208,10 @@ impl AreaPreview {
         let extent = source.map(|v| (f64::from(v) * scale).round().max(1.) as u32);
         Ok(Self {
             source,
+            step,
             extent,
             horizontal: (0..extent[0])
-                .map(|x| taps(source[0], extent[0], x))
+                .map(|x| area(source[0], extent[0], x, step))
                 .collect(),
             pixels: vec![[0.; 4]; (extent[0] * extent[1]) as usize],
             row: vec![[0.; 4]; extent[0] as usize],
@@ -207,8 +219,8 @@ impl AreaPreview {
         })
     }
     pub fn push(&mut self, pixels: &[[f32; 4]]) -> Result<(), String> {
-        if pixels.len() != self.source[0] as usize
-            || self.next >= self.source[1]
+        if pixels.len() != self.source[0].div_ceil(self.step) as usize
+            || self.next >= self.source[1].div_ceil(self.step)
             || pixels.iter().flatten().any(|v| !v.is_finite())
         {
             return Err("Invalid preview row".into());
@@ -221,9 +233,10 @@ impl AreaPreview {
                 }
             }
         }
-        let start = u64::from(self.next) * u64::from(self.extent[1]);
-        let end = u64::from(self.next + 1) * u64::from(self.extent[1]);
         let unit = u64::from(self.source[1]);
+        let first = u64::from(self.next) * u64::from(self.step);
+        let start = first * u64::from(self.extent[1]);
+        let end = (first + u64::from(self.step)).min(unit) * u64::from(self.extent[1]);
         for y in start / unit..=(end - 1) / unit {
             let weight = (end.min((y + 1) * unit) - start.max(y * unit)) as f64 / unit as f64;
             let offset = y as usize * self.extent[0] as usize;
@@ -240,7 +253,7 @@ impl AreaPreview {
         Ok(())
     }
     pub fn finish(self) -> Result<([u32; 2], Vec<[f32; 4]>), String> {
-        if self.next != self.source[1] {
+        if self.next != self.source[1].div_ceil(self.step) {
             return Err("Incomplete preview capture".into());
         }
         Ok((
@@ -251,6 +264,28 @@ impl AreaPreview {
 }
 
 #[cfg(test)]
+#[test]
+fn a_preview_of_averaged_samples_matches_the_preview_of_every_pixel() {
+    for (source, bounds, step) in [([513, 257], [127, 61], 4), ([1000, 3], [64, 64], 8), ([64, 48], [64, 64], 1)] {
+        let sample = |x: u32, y: u32| {
+            let a = ((x * 7 + y * 11) % 17) as f32 / 16.;
+            [(x % 5) as f32 / 4. * a, -0.1 * a, (y % 3) as f32 * a, a]
+        };
+        let mut full = AreaPreview::new(source, bounds).unwrap();
+        for y in 0..source[1] {
+            full.push(&(0..source[0]).map(|x| sample(x / step, y / step)).collect::<Vec<_>>()).unwrap();
+        }
+        let mut reduced = AreaPreview::reduced(source, bounds, step).unwrap();
+        for y in 0..source[1].div_ceil(step) {
+            reduced.push(&(0..source[0].div_ceil(step)).map(|x| sample(x, y)).collect::<Vec<_>>()).unwrap();
+        }
+        let ((size, expected), (extent, actual)) = (full.finish().unwrap(), reduced.finish().unwrap());
+        assert_eq!(size, extent);
+        for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-6, "{source:?} by {step}: {a} != {b}");
+        }
+    }
+}
 #[test]
 fn asynchronous_preview_matches_full_area_resampling() {
     for (source, bounds) in [

@@ -316,6 +316,56 @@ fn package_previews_of_masked_wet_and_object_layers_match_their_export() {
 }
 
 #[test]
+fn package_previews_of_layers_that_end_inside_a_page_match_their_export() {
+    let document = layered_painting([3072, 1926], 8, true);
+    let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+    let preview = gpu().package_preview(&document.artwork.capture(checkpoint).unwrap(), &AtomicBool::new(false)).expect("a preview within its memory budget");
+    assert_eq!(preview.preview.size(), [512, 321]);
+    let expected = capture(document).unwrap().preview_document([512; 2], RgbSpace::Srgb).unwrap().srgb_bytes().unwrap();
+    for (index, (actual, expected)) in preview.preview.pixels().as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).enumerate() {
+        assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1), "preview pixel {index}: {actual:?} != {expected:?}");
+    }
+}
+
+#[test]
+fn package_previews_cost_what_is_painted_not_the_size_of_the_canvas() {
+    let render = |side: u32, paper: bool, mark: &[[u32; 2]]| {
+        let mut document = Document::new(PortableId::random(), side, side, layer_core::DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
+        if !paper { hide_paper(&mut document); }
+        let color = document.composition().color;
+        let ink = [200, 30, 60, 255].repeat(65536);
+        let tiles = mark.iter().map(|page| (TileKey {plane:RasterPlane::Color,coordinate:*page},
+            RasterTile::backed(TileBlob::encode(color.paint_descriptor(), &ink).unwrap()))).collect();
+        paint_mut(&mut document).raster = RasterRevision::backed(RasterData {watercolor:None,tiles});
+        refresh(&mut document);
+        let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+        let saved = document.artwork.capture(checkpoint).unwrap();
+        let gpu = gpu();
+        let before = crate::test_support::PassCounts::snapshot();
+        let preview = gpu.package_preview(&saved, &AtomicBool::new(false)).unwrap();
+        (preview.preview, crate::test_support::PassCounts::snapshot().delta(before).submissions)
+    };
+    for paper in [true, false] {
+        let mut costs = Vec::new();
+        for side in [8192, 32000, layer_core::MAX_EXTENT] {
+            let last = side / PAGE_SIZE - 1;
+            let (preview, submissions) = render(side, paper, &[[0, 0], [last, last]]);
+            assert_eq!(preview.size(), [512; 2]);
+            let pixels = preview.pixels().as_chunks::<4>().0;
+            let backdrop = if paper { pixels[256 * 512 + 256] } else { [0; 4] };
+            for corner in [0, 512 * 512 - 1] { assert_eq!(pixels[corner], [200, 30, 60, 255], "a mark on {side} px"); }
+            for (index, pixel) in pixels.iter().enumerate() {
+                let pages = [index as u32 % 512, index as u32 / 512].map(|v| v * side / 512 / PAGE_SIZE..((v + 1) * side).div_ceil(512).div_ceil(PAGE_SIZE));
+                if [0, last].iter().all(|mark| !pages.iter().all(|pages| pages.contains(mark))) { assert_eq!(*pixel, backdrop, "pixel {index} of {side} px"); }
+            }
+            assert_eq!(paper, backdrop[3] == 255);
+            costs.push(submissions);
+        }
+        assert!(costs.iter().all(|cost| *cost == costs[0] && *cost <= 16), "submissions by canvas size: {costs:?}");
+    }
+}
+
+#[test]
 fn package_previews_of_many_layers_finish_under_a_tight_shared_ledger() {
     let extent = [2048, 1536];
     let document = layered_painting(extent, 32, true);

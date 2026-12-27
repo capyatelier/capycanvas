@@ -833,33 +833,6 @@ impl SnapshotRenderer {
         control.check()
     }
 
-    async fn prepare_region(&mut self, region: [u32; 4]) -> Result<RegionReadback, GpuRasterError> {
-        let [_, _, width, height] = region;
-        self.capture_region_gpu(region, 0, |device, target, encoder| {
-            let stride = (width * 16).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let size = stride as u64 * height as u64;
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("snapshot region readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            encoder.copy_texture_to_buffer(
-                target.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(stride),
-                        rows_per_image: None,
-                    },
-                },
-                target.size(),
-            );
-            RegionReadback { buffer, stride, width, height }
-        }).await
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_region(&mut self, region: [u32; 4]) -> Result<Vec<[f32; 4]>, GpuRasterError> {
         pollster::block_on(self.read_region_async(region))
@@ -873,25 +846,8 @@ impl SnapshotRenderer {
         region: [u32; 4],
     ) -> Result<Vec<[f32; 4]>, GpuRasterError> {
         self.prepare_effect_analysis_async(scene::Output::Artwork(None)).await.map_err(GpuRasterError::Effect)?;
-        let readback = self.prepare_region(region).await?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let (tx, rx) = mpsc::channel();
-        #[cfg(target_arch = "wasm32")]
-        let (tx, rx) = futures_channel::oneshot::channel();
-        readback
-            .buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
-                let _ = tx.send(result.map_err(|e| e.to_string()));
-            }; self.renderer.device.callback(callback)});
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::raster::wait_mapping(&self.renderer.device, &rx)
-            .map_err(GpuRasterError::MapFailed)?;
-        #[cfg(target_arch = "wasm32")]
-        rx.await
-            .map_err(|e| GpuRasterError::MapFailed(e.to_string()))?
-            .map_err(GpuRasterError::MapFailed)?;
-        self.finish_region(readback)
+        let readback = self.capture_region_gpu(region, 0, RegionReadback::copy).await?;
+        self.finish_region(readback).await
     }
 
     /// Capture complete tile rows when the dependency budget permits. Sixteen
@@ -935,7 +891,24 @@ impl SnapshotRenderer {
         }
     }
 
-    fn finish_region(&mut self, readback: RegionReadback) -> Result<Vec<[f32; 4]>, GpuRasterError> {
+    async fn finish_region(&mut self, readback: RegionReadback) -> Result<Vec<[f32; 4]>, GpuRasterError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let (tx, rx) = mpsc::channel();
+        #[cfg(target_arch = "wasm32")]
+        let (tx, rx) = futures_channel::oneshot::channel();
+        readback
+            .buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
+                let _ = tx.send(result.map_err(|e| e.to_string()));
+            }; self.renderer.device.callback(callback)});
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::raster::wait_mapping(&self.renderer.device, &rx)
+            .map_err(GpuRasterError::MapFailed)?;
+        #[cfg(target_arch = "wasm32")]
+        rx.await
+            .map_err(|e| GpuRasterError::MapFailed(e.to_string()))?
+            .map_err(GpuRasterError::MapFailed)?;
         let RegionReadback {
             buffer,
             stride,
@@ -971,6 +944,31 @@ struct RegionReadback {
     stride: u32,
     width: u32,
     height: u32,
+}
+impl RegionReadback {
+    fn copy(device: &PipelineDevice, target: &wgpu::Texture, encoder: &mut submission::CommandEncoder) -> Self {
+        let [width, height] = [target.width(), target.height()];
+        let stride = (width * 16).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot region readback"),
+            size: stride as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        Self { buffer, stride, width, height }
+    }
 }
 
 impl SnapshotRenderer {
