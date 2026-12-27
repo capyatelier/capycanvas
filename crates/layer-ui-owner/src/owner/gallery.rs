@@ -1,13 +1,13 @@
 use super::requests::psd_worker;
 use super::{OwnerRuntime, OwnerSender, SnapshotSource, drained_lane, wall_now_ms};
-use crate::capy_app::{CapyUiEvent, GalleryWatchGuard};
+use crate::capy_app::GalleryWatchGuard;
 use crate::owner_state::OwnerMsg;
 use ctk_runtime::platform::{JobLane, Outcome, TurnYielder, WorkerLane};
 use ctk_runtime::services::{
     FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile,
     PlatformServices, ReadSeek, ServiceError,
 };
-use ctk_runtime::state::{CompMsg, Delivery, TextureKey, TexturePoolSpec, UiMsg};
+use ctk_runtime::state::{CompMsg, TextureKey, TexturePoolSpec};
 use layer_core::PortableId;
 #[cfg(not(target_arch = "wasm32"))]
 use layer_core::package::ImmutableBacking;
@@ -748,7 +748,7 @@ pub(super) struct OwnerGallery {
     pub(super) pending_new: Option<(Option<String>, DrawingKey)>,
     slots: GallerySlotPool,
     next_flight_serial: u64,
-    flight: Option<GalleryFlight>,
+    pub(super) flight: Option<GalleryFlight>,
     close_borrow: Option<(DrawingKey, Option<(u64, u64)>)>,
     private_open: Option<u64>,
     opening_target: Option<GalleryRef>,
@@ -996,14 +996,6 @@ impl OwnerGallery {
 
     pub(super) fn awaits_launch_drawing(&self) -> bool {
         self.is_enabled() && self.launch_pending() && self.state.screen == ScreenMode::Canvas
-    }
-
-    pub(super) fn awaiting_open_reveal(&self) -> bool {
-        self.flight.as_ref().is_some_and(|flight| {
-            flight.direction == GalleryFlightDirection::Open
-                && flight.phase == GalleryFlightPhase::Adopted
-                && !flight.ready
-        })
     }
 
     pub(super) fn settle_launch(&mut self) {
@@ -1846,18 +1838,17 @@ impl OwnerRuntime {
         let mut flight = GalleryFlight::new(serial, dispatch_seq, GalleryFlightDirection::Open, target, phase);
         if phase == GalleryFlightPhase::Adopted {
             let doc = self.session.engine().document();
-            (flight.canvas_size, flight.paper_color, flight.instance, flight.ready) = (Some(doc.composition().size), active_document_paper_color(doc), Some(doc.owner), self.awaiting_document_frame.is_none() && self.session.engine().backend().drawing_complete());
+            (flight.canvas_size, flight.paper_color, flight.instance) = (Some(doc.composition().size), active_document_paper_color(doc), Some(doc.owner));
             (self.gallery.canvas_idle, self.gallery.state.select_mode, self.gallery.state.rename) = (false, false, None);
             self.gallery.state.clear_selection();
             self.show_screen(ScreenMode::Canvas);
         }
         self.gallery.set_flight(Some(flight));
-        if phase == GalleryFlightPhase::Adopted || self.awaiting_document_frame.is_some() {
+        if phase == GalleryFlightPhase::Adopted {
+            self.sync_open_flight_release(false);
             self.publish_gallery_transition_now();
-            if phase == GalleryFlightPhase::Adopted { self.maybe_reveal_gallery_canvas(); }
         } else {
             self.publish_gallery_snapshot();
-            if self.deferred_ui_snapshot { self.publish_gallery_transition_now(); }
             self.fill_gallery_thumbs();
         }
     }
@@ -1933,9 +1924,6 @@ impl OwnerRuntime {
         {
             self.drop_pending_new_reservation();
         }
-        if self.session.engine().has_active_stroke() {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SnapScreenSwitch, Delivery::Inline));
-        }
         let tab_id = self.drawing_tabs.selected();
         if self.gallery.canvas_idle || !self.session.state().document_file.origin.is_gallery() {
             return;
@@ -1974,33 +1962,29 @@ impl OwnerRuntime {
         }
     }
 
-    fn refresh_gallery_snapshot_gpu(&mut self) {
+    pub(super) fn refresh_gallery_snapshot_gpu(&mut self) {
         if let Ok(gpu) = self.session.engine().backend().snapshot_gpu() {
             self.gallery.snapshot_gpu = Some(gpu);
         }
     }
 
-    pub(super) fn note_gallery_canvas_frame_ready(&mut self) {
-        if self.gallery.is_enabled() {
-            self.refresh_gallery_snapshot_gpu();
-            if self.gallery.state.screen == ScreenMode::Canvas {
-                self.maybe_reveal_gallery_canvas();
-            }
+    pub(super) fn note_gallery_open_interrupted(&mut self) {
+        let instance = self.active_document_id().0;
+        if let Some(flight) = self.gallery.flight.as_mut().filter(|f| f.is_adopted_open_for(instance) && !f.interrupted) {
+            flight.interrupted = true;
+            self.sync_open_flight_release(false);
         }
     }
 
-    pub(super) fn maybe_reveal_gallery_canvas(&mut self) {
-        let instance = self.session.engine().document().owner;
-        if self.awaiting_document_frame.is_none()
-            && self.session.engine().backend().drawing_complete()
-            && let Some(flight) = self.gallery.flight.as_mut()
-            && flight.direction == GalleryFlightDirection::Open
-            && flight.phase == GalleryFlightPhase::Adopted
-            && !flight.ready
-            && flight.instance == Some(instance)
-        {
+    pub(super) fn sync_open_flight_release(&mut self, publish: bool) {
+        let (instance, receipt) = (self.active_document_id().0, self.matching_presented_receipt());
+        let Some(flight) = self.gallery.flight.as_mut().filter(|f| f.is_adopted_open_for(instance)) else { return; };
+        if self.awaiting_document_frame.is_none() && !flight.ready && receipt.is_some_and(|r| r.complete || flight.interrupted) {
             flight.ready = true;
-            self.publish_gallery_transition_now();
+        }
+        let (serial, ready, interrupted) = (flight.serial, flight.ready, flight.interrupted);
+        if publish && self.shown_snapshot.gallery.flight.as_ref().is_some_and(|s| s.serial == serial && (s.ready != ready || s.interrupted != interrupted)) {
+            self.publish_gallery_snapshot();
         }
     }
 
@@ -2590,7 +2574,7 @@ impl OwnerRuntime {
         })).flatten()));
         self.gallery.set_flight(Some(GalleryFlight {
             serial, dispatch_seq, direction: GalleryFlightDirection::Close, target, phase: GalleryFlightPhase::Adopted,
-            presented, whole, capture_pending, canvas_size, paper_color, instance: None, ready: false,
+            presented, whole, capture_pending, canvas_size, paper_color, instance: None, ready: false, interrupted: false,
         }));
         self.gallery.close_borrow = borrow;
         if changed { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
@@ -2811,7 +2795,7 @@ impl OwnerRuntime {
             f.capture_pending = false;
             publish = true;
         }
-        if publish { self.publish_gallery_transition_now(); }
+        if publish { self.publish_gallery_snapshot(); }
     }
 
     pub(super) fn reclaim_gallery_host_textures(&mut self, before_gen: u64) {
@@ -7876,6 +7860,8 @@ impl OwnerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capy_app::CapyUiEvent;
+    use ctk_runtime::state::UiMsg;
     use crate::owner::{ContactPhase, Demand, PointerButton, WindowCloseState};
     use crate::owner::fixture::OwnerFixture;
     use layer_core::package::codec::{OpenOutcome, open as open_package};
@@ -21739,6 +21725,7 @@ mod tests {
                 paper_color: None,
                 instance: Some(instance),
                 ready: true,
+                interrupted: false,
             });
             host.update_snapshot(Arc::new(fake), now_ns);
         };
@@ -21769,7 +21756,7 @@ mod tests {
         deliver_stale_ready(&mut host, &Arc::new(pre_ack), ext_serial, stale_key, ext_instance, now_ns);
         now_ns += 600_000_000;
         let still_waiting = host.build_scene(vp, 1.0, Some(true), now_ns);
-        assert!(still_waiting.animating && still_waiting.hides_live_canvas, "stale pre-ack readiness must not reveal canvas");
+        assert!(still_waiting.hides_live_canvas, "stale pre-ack readiness must not reveal canvas");
         assert!(scene_images(&still_waiting).contains(&b_thumb_tex), "B picture stays visible while awaiting own readiness");
 
         backend.set_hold_reads(false);
@@ -21788,11 +21775,12 @@ mod tests {
         deliver_stale_ready(&mut host, &adopted_snap, ext_serial, stale_key, ext_instance, now_ns);
         now_ns += 400_000_000;
         let awaiting_b = host.build_scene(vp, 1.0, Some(true), now_ns);
-        assert!(awaiting_b.animating, "B must wait for its own readiness");
+        assert!(awaiting_b.hides_live_canvas, "B must wait for its own readiness");
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
         now_ns += 16_000_000;
         let _ = pump_host(&mut owner, &mut host, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         now_ns += 1_000_000_000;
         let settled_b = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!settled_b.animating && !host.is_gallery_visible(), "B settles after own readiness");
@@ -21907,6 +21895,8 @@ mod tests {
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
         now_ns += 16_000_000;
         let _ = pump_host(&mut owner, &mut host, now_ns);
+        now_ns += 300_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         now_ns += 1_000_000_000;
         let settled_b2 = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!settled_b2.animating && !host.is_gallery_visible(), "B settles cleanly after own readiness");
@@ -21962,7 +21952,7 @@ mod tests {
         assert_eq!(canvas_serials.len(), 1, "web photo import must enter Canvas with one flight serial, got {canvas_serials:?}");
         now_ns += 500_000_000;
         let waiting = host.build_scene(vp, 1.0, Some(true), now_ns);
-        assert!(waiting.animating, "opening waits while first document frame is held");
+        assert!(waiting.hides_live_canvas, "opening waits while first document frame is held");
 
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
@@ -21974,6 +21964,7 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         now_ns += 1_000_000_000;
         let settled = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(
@@ -22192,7 +22183,7 @@ mod tests {
         host.update_snapshot(pre_ack_a, now_ns);
         now_ns += 600_000_000;
         let still_b = host.build_scene(vp, 1.0, Some(true), now_ns);
-        assert!(still_b.animating && still_b.hides_live_canvas, "pre-ack Canvas(A, ready=true) must not release B");
+        assert!(still_b.hides_live_canvas, "pre-ack Canvas(A, ready=true) must not release B");
         assert_eq!(host.gallery_transition_key(), Some(key_b.get()), "pre-ack Canvas(A) must not steal B key");
         assert!(still_b.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == b_thumb)));
 
@@ -22204,7 +22195,7 @@ mod tests {
         }
         now_ns += 400_000_000;
         let waiting_b = host.build_scene(vp, 1.0, Some(true), now_ns);
-        assert!(waiting_b.animating && waiting_b.hides_live_canvas, "adopted B must still wait for its own readiness");
+        assert!(waiting_b.hides_live_canvas, "adopted B must still wait for its own readiness");
 
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
@@ -22216,6 +22207,7 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         now_ns += 1_000_000_000;
         let settled_b = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!settled_b.animating && !host.is_gallery_visible(), "B settles cleanly once B is ready");
@@ -24681,7 +24673,7 @@ mod tests {
         let _ = drain(&mut owner, &mut host, now_ns);
 
         owner.set_hold_presented(false);
-        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.session().engine().backend().drawing_complete()));
+        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)));
         now_ns += 16_000_000;
         let _ = drain(&mut owner, &mut host, now_ns);
 
@@ -25192,7 +25184,7 @@ mod tests {
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| {
             o.runtime().awaiting_document_frame.is_none()
-                && o.session().engine().backend().drawing_complete()
+                && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)
         }));
         let c_flight = owner.runtime().gallery.flight.clone().expect("C adoption flight");
         assert!(
@@ -25779,7 +25771,7 @@ mod tests {
         assert_eq!(owner.session().engine().document().owner, c_instance);
 
         owner.set_hold_presented(false);
-        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.session().engine().backend().drawing_complete()));
+        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)));
         assert!(
             owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.serial > b_serial && f.instance == Some(c_instance) && f.ready),
             "refused background close of Crop tab C must publish C adoption and reach ready: b_serial={b_serial} c_instance={c_instance} flight={:?}",
@@ -25867,7 +25859,7 @@ mod tests {
         assert!(settle_until(&mut owner, |o| o.runtime().canvas_respawned && !o.canvas_stopped()), "automatic restart must respawn C worker");
 
         owner.set_hold_presented(false);
-        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.session().engine().backend().drawing_complete()));
+        assert!(settle_until(&mut owner, |o| o.runtime().awaiting_document_frame.is_none() && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)));
         assert!(
             owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.serial > b_serial && f.instance == Some(c_instance) && f.ready),
             "worker disconnect before Startup must still publish C adoption and reach ready after restart: b_serial={b_serial} c_instance={c_instance} flight={:?}",
@@ -25906,7 +25898,7 @@ mod tests {
         let painted = |o: &OwnerFixture, tab| {
             o.runtime().drawing_tabs.selected() == tab
                 && o.runtime().awaiting_document_frame.is_none()
-                && o.session().engine().backend().drawing_complete()
+                && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)
         };
 
         owner.disconnect_next_spawn_before_startup();
@@ -26201,7 +26193,7 @@ mod tests {
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| {
             o.runtime().awaiting_document_frame.is_none()
-                && o.session().engine().backend().drawing_complete()
+                && o.runtime().matching_presented_receipt().is_some_and(|r| r.complete)
         }));
         assert!(
             owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.instance == Some(replacement_instance) && f.ready),
@@ -26295,5 +26287,285 @@ mod tests {
         );
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn single_drawing_gallery_fixture(label: &str, name: &str) -> (PathBuf, OwnerFixture, GalleryRef) {
+        let (dir, roots) = temp_roots(label);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        write_capy(&primary.join(format!("{name}.capy")), [400, 300], true);
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)
+            && o.runtime().gallery.state.screen == ScreenMode::Gallery
+            && o.runtime().gallery.state.drawings.iter().any(|d| d.name == name)));
+        reveal_launch(&mut owner);
+        owner.settle(16);
+        let target = owner_drawing_ref(&owner, name);
+        let _ = owner.ui_messages();
+        (dir, owner, target)
+    }
+
+    #[test]
+    fn open_release_interrupts_only_on_real_paint_down_and_respects_withholding() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let (dir, mut owner, target) = single_drawing_gallery_fixture("open-interrupt-policy", "Slow");
+        owner.set_hold_presented(true);
+        owner.set_hold_whole(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().awaiting_document_frame.is_some()));
+        owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(8);
+        let _ = owner.ui_messages();
+
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut norm = ContactNormalizer::new();
+        let t0 = owner.clock.now_ns();
+        let sample = |phase, time_ns| Sample { position: [300.0, 240.0], pressure: 0.6, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns, phase, estimate: None };
+        for batch in norm.normalize_predicted(BatchMeta::new(Arc::clone(&device), 9, ToolKind::Pen, SampleFlags::PRIMARY, t0), &[sample(PenPhase::Down, t0)]) {
+            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+        }
+        owner.app_mut().rt.paint_contact(layer_engine::PenEvent {
+            device_id: 1, sequence: 99, timestamp_ns: t0, surface_position: layer_core::Point { x: 300.0, y: 240.0 },
+            pressure: 0.0, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase: PenPhase::Cancel, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY, view_revision: 0,
+        });
+        owner.turn();
+        assert!(owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.interrupted && !f.ready), "predicted and cancel inputs must not interrupt open");
+
+        for (phase, time_ns) in [(PenPhase::Down, t0 + 10_000_000), (PenPhase::Up, t0 + 26_000_000)] {
+            for batch in norm.normalize_real(BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, time_ns), &[sample(phase, time_ns)]) {
+                owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+            }
+        }
+        owner.turn();
+        assert!(owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.interrupted && !f.ready), "Down-Up before coverage marks interrupted while still awaiting coverage");
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().shown_snapshot.gallery.flight.as_ref().is_some_and(|f| f.ready && f.interrupted)), "Down-Up before first present must release at coverage while coarse");
+        assert!(owner.runtime().matching_presented_receipt().is_some_and(|r| !r.complete), "released while receipt is still coarse");
+
+        owner.set_hold_whole(false);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        let target2 = owner_drawing_ref(&owner, "Slow");
+        owner.set_hold_presented(true);
+        owner.set_hold_whole(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: target2 } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas
+            && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.direction == GalleryFlightDirection::Open && f.phase == GalleryFlightPhase::Adopted)));
+        owner.set_hold_presented(false);
+        for _ in 0..4 { owner.turn(); }
+        assert!(owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.interrupted && !f.ready), "same-card reopen starts un-interrupted and waits passively for complete");
+        owner.set_hold_whole(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().shown_snapshot.gallery.flight.as_ref().is_some_and(|f| f.ready && !f.interrupted)));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_or_back_before_first_present_reverses_opening_visual_across_delayed_capture() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).expect("GPU");
+        let (vp, alpha_thumb) = ([800.0_f32, 600.0_f32], 0xA000_0001u64);
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, at: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), at);
+                }
+            }
+        };
+        for with_tex in [true, false] {
+            let (dir, mut owner, alpha_ref) = single_drawing_gallery_fixture(if with_tex { "close-unready-tex" } else { "close-unready-none" }, "Alpha");
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            let mut now_ns = 1_000_000_000u64;
+            let mut snap = (*owner.runtime().shown_snapshot).clone();
+            snap.launch = layer_ui::LaunchView::SETTLED;
+            host.update_snapshot(Arc::new(snap), now_ns);
+            let d = host.snapshot().unwrap().gallery.items.iter().find_map(|i| match i {
+                layer_ui::gallery::GalleryItem::Drawing(d) if d.id == alpha_ref => Some(d), _ => None,
+            }).expect("Alpha drawing");
+            host.set_gallery_thumb(layer_ui_app::gallery_thumb_key(&alpha_ref), ctk::hash_key((d.modified_ms, d.bytes)), alpha_thumb, [400, 300]);
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+            owner.set_hold_presented(true);
+            owner.set_hold_whole(true);
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().awaiting_document_frame.is_some()));
+            now_ns += 40_000_000;
+            drain(&mut owner, &mut host, now_ns);
+            assert!(host.build_scene(vp, 1.0, Some(true), now_ns + 900_000_000).hides_live_canvas);
+            let closing_tab = owner.runtime().drawing_tabs.selected();
+            let _ = owner.ui_messages();
+
+            owner.send(OwnerMsg::CloseDrawingTab(closing_tab.to_string()));
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.capture_pending)));
+            let close_flight = owner.runtime().gallery.flight.clone().unwrap();
+            let close_key = close_flight.target.key().unwrap();
+            now_ns += 920_000_000;
+            drain(&mut owner, &mut host, now_ns);
+            let reversing = host.build_scene(vp, 1.0, Some(true), now_ns + 32_000_000);
+            assert!(reversing.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == alpha_thumb)),
+                "with_tex={with_tex}: closing only drawing before first present must reverse with opening preview immediately without awaiting capture");
+            for _ in 0..80 { now_ns += 16_000_000; let _ = host.build_scene(vp, 1.0, Some(true), now_ns); if host.is_gallery_settled() { break; } }
+            assert!(host.is_gallery_settled(), "with_tex={with_tex}: reversing close must settle into Gallery while capture is still pending");
+
+            let tex = with_tex.then(|| rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("delayed-close-capture"), size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            }));
+            let doc_id = owner.session().engine().document().scene().artwork().id;
+            owner.app_mut().rt.on_gallery_artwork_captured(close_flight.serial, close_key, closing_tab, doc_id, tex);
+            now_ns += 32_000_000;
+            drain(&mut owner, &mut host, now_ns);
+            let after_late = host.build_scene(vp, 1.0, Some(true), now_ns + 16_000_000);
+            assert!(host.is_gallery_settled() && !after_late.animating, "with_tex={with_tex}: late capture must never resurrect settled flight");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn startup_backdrop_stays_off_when_panning_into_unwritten_cells_before_floor() {
+        use layer_canvas_host::pacing::FrameFeedback;
+        use layer_canvas_host::platform::CanvasPlatform;
+        use layer_canvas_host::render_thread::{RenderWorker, WakeHost};
+        use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+        use layer_core::authored::SourceTarget;
+        use layer_render::{CanvasRenderer, FramePacket, ViewState};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingSurface { initial: AtomicBool, presents: Arc<AtomicUsize> }
+        impl CanvasSurface for CountingSurface {
+            fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { Some(wgpu::TextureFormat::Rgba8UnormSrgb) }
+            fn on_offscreen_present(&mut self, _: [u32; 2]) {
+                self.initial.store(true, Ordering::Release);
+                self.presents.fetch_add(1, Ordering::AcqRel);
+            }
+            fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+            fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+            fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> { Ok(None) }
+            fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+            fn describe_sdr(&mut self) -> Result<layer_canvas_host::display_color::ViewColor, String> { Ok(layer_canvas_host::display_color::ViewColor::Srgb) }
+            fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+            fn take_initial_commit(&mut self) -> bool { self.initial.swap(false, Ordering::AcqRel) }
+            fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+            fn feedback_pending(&self) -> bool { false }
+            fn watching_display(&self) -> bool { false }
+            fn set_clock(&mut self, _: Arc<layer_canvas_host::frame_clock::FrameClock>) {}
+            fn has_viewport(&self) -> bool { true }
+            fn geometry(&mut self, _: Geometry) -> bool { false }
+            fn initial_commit(&self) {}
+            fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+            fn feedback(&mut self, _: u64, _: FrameFeedback) {}
+            fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
+        }
+        struct CountingParent(Arc<AtomicUsize>);
+        impl CanvasParent for CountingParent {
+            fn create_surface(&self, _: Arc<layer_canvas_host::frame_clock::FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+                Ok(Box::new(CountingSurface { initial: AtomicBool::new(false), presents: Arc::clone(&self.0) }))
+            }
+        }
+        struct NoopWake;
+        impl WakeHost for NoopWake {
+            fn wake_canvas(&self) {}
+            fn chrome_ready(&self, _: u64) {}
+            fn brush_stamp(&self, _: u64) {}
+            fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+        }
+
+        let mut owner = OwnerFixture::new([1280, 800]);
+        let presents = Arc::new(AtomicUsize::new(0));
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 8192, 8192, layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let SourceTarget::Paint(p) = doc.scene().source_target(doc.scene().order()[0]).unwrap() else { unreachable!() };
+        doc.artwork.paint.get_mut(p).unwrap().base = Some(layer_core::PaintBase::new(layer_core::color::source::rgba8_source([64, 64], |_, _| [20, 190, 40, 255]).into()));
+        let doc_key = (doc.owner, doc.scene().artwork().id);
+        let mut gpu = RenderWorker::new_with_host(
+            owner.runtime().loop_host.as_ref(),
+            crate::owner::CONTENT_STAGE,
+            CanvasPlatform::test(),
+            CountingParent(Arc::clone(&presents)),
+            None,
+            Arc::new(NoopWake),
+            doc.composition().color,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+            None,
+            None,
+        ).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !gpu.ready().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        gpu.finish_startup_catalog().unwrap();
+        gpu.geometry = Some(Geometry { epoch: 1, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0.0 });
+        gpu.present_frames = true;
+        gpu.prepare_startup(doc.clone(), layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
+        while !gpu.startup.canvas_ready {
+            assert!(std::time::Instant::now() < deadline, "startup canvas_ready timed out");
+            let _ = gpu.ready().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        gpu.set_navigator(None).unwrap();
+        let _old = std::mem::replace(
+            &mut owner.app_mut().rt.session,
+            layer_ui::UiSession::new_localized_boxed(gpu, doc.clone(), [1280, 800], layer_ui::Platform::Gtk, layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),
+        );
+
+        let change = owner.app_mut().rt.session.set_workspace_attention(true);
+        owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        assert!(owner.runtime().snapshot.startup_backdrop, "suppressed startup without committed drawing projects startup_backdrop");
+
+        let corner = ViewState { width_px: 1280, height_px: 800, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let pan = ViewState { width_px: 1280, height_px: 800, document_to_surface: [1., 0., 0., 1., -6400., -6400.] };
+        let mut reset = true;
+        while owner.runtime().matching_presented_receipt().is_none() {
+            assert!(std::time::Instant::now() < deadline, "covered zoomed commit did not present");
+            let backend = owner.app_mut().rt.session.renderer_mut();
+            let _ = backend.ready().unwrap();
+            let _ = backend.grant_ready_chrome().unwrap();
+            if backend.submit_open() && backend.can_submit() {
+                backend.submit(FramePacket {
+                    time_seconds: 0.0, view: corner, document_extent: [8192, 8192], scene: doc.scene(),
+                    inspect_mask: None, selection_overlays: None, dabs: &[], dab_batches: &[], restore_rasters: &[],
+                    stamp_publication: None, reset_layers: reset, commit_rasters: true, composite_all: false, blend_space: Default::default(),
+                }).unwrap();
+                reset = false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let change = owner.app_mut().rt.session.set_workspace_attention(true);
+        owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        assert!(!owner.runtime().snapshot.startup_backdrop, "covered zoomed commit clears startup_backdrop");
+
+        let before_pan = presents.load(Ordering::Acquire);
+        let mut saw_partial = false;
+        while !saw_partial && std::time::Instant::now() < deadline {
+            let backend = owner.app_mut().rt.session.renderer_mut();
+            let _ = backend.ready().unwrap();
+            if backend.submit_open() && backend.can_submit() {
+                backend.submit(FramePacket {
+                    time_seconds: 0.0, view: pan, document_extent: [8192, 8192], scene: doc.scene(),
+                    inspect_mask: None, selection_overlays: None, dabs: &[], dab_batches: &[], restore_rasters: &[],
+                    stamp_publication: None, reset_layers: false, commit_rasters: true, composite_all: false, blend_space: Default::default(),
+                }).unwrap();
+            }
+            if presents.load(Ordering::Acquire) > before_pan {
+                let change = owner.app_mut().rt.session.set_workspace_attention(true);
+                owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+                assert!(!owner.runtime().snapshot.startup_backdrop, "uncovered pan after takeover must keep startup_backdrop off");
+                if owner.runtime().matching_presented_receipt() == Some(layer_canvas_host::render_thread::PresentedReceipt { document: doc_key, complete: false }) {
+                    saw_partial = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_partial, "expected uncovered pan commit before floor to keep document identity with complete=false");
     }
 }

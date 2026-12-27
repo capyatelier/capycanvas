@@ -6269,6 +6269,7 @@ mod tests {
             whole: None,
             capture_pending: false,
             ready: false,
+            interrupted: false,
             canvas_size: Some([800, 600]),
             paper_color: None,
         };
@@ -6351,6 +6352,7 @@ mod tests {
             whole: None,
             capture_pending: false,
             ready,
+            interrupted: false,
             canvas_size: Some([800, 600]),
             paper_color: None,
         };

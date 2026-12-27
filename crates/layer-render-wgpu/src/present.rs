@@ -375,6 +375,7 @@ struct SharpRailArtworkSource<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     surround_pipeline: &'a wgpu::RenderPipeline,
     artwork: crate::pixel_rect::PixelRect,
+    presentation: crate::DrawingPresentation,
     camera: [f32; CAMERA_FLOATS],
     stand_in: bool,
     lit: bool,
@@ -2140,39 +2141,60 @@ impl ViewportPresenter {
         }
     }
 
-    fn presentation_for_main(&self, renderer: &WgpuRasterizer) -> crate::DrawingPresentation {
+    fn presentation_for_main(&self, renderer: &WgpuRasterizer, page: Option<&crate::scene::scale::PresentedPage<'_>>) -> crate::DrawingPresentation {
         let mut presentation = renderer.presentation;
-        if self.overviews.is_empty() {
-            presentation.navigator = false;
-        }
+        presentation.whole = renderer.presentation.showing && page.is_some_and(|p| p.is_whole());
+        if self.overviews.is_empty() { presentation.navigator = false; }
         presentation
+    }
+
+    pub fn committed_main_document(&self) -> Option<(u64, layer_core::PortableId)> {
+        (!self.standalone_overview).then_some(self.presented_drawing?).filter(|d| d.showing).and_then(|d| d.document)
+    }
+
+    pub fn committed_main_whole(&self) -> bool {
+        !self.standalone_overview && self.presented_drawing.is_some_and(|d| d.showing && d.whole)
+    }
+
+    fn committed_artwork_current(&self, renderer: &WgpuRasterizer, page: Option<&crate::scene::scale::PresentedPage<'_>>) -> bool {
+        let [composite, coarse, next] = page.map_or([&renderer.empty_view; 3], |p| p.views(&renderer.empty_view));
+        let geometry = page.map_or(&self.disabled_local_buffer, |p| p.geometry());
+        let previous = &self.history;
+        previous.valid()
+            && self.presented_selection_overlay == renderer.selection_overlay
+            && self.presented_motion == renderer.display_motion().map(|(_, values, moved, revision)| (values, moved, revision))
+            && (previous.revision == renderer.composite_revision || previous.revision == renderer.presentable_revision)
+            && previous.selection_revision == renderer.selection_paint_revision
+            && previous.outline_revision == renderer.display_selection_revision
+            && self.fill_reveal == renderer.fill_reveal
+            && self.document_extent == renderer.document_extent
+            && self.composite_view.as_ref() == Some(composite) && self.coarse_view.as_ref() == Some(coarse)
+            && self.next_view.as_ref() == Some(next) && self.display_geometry.as_ref() == Some(geometry)
+    }
+
+    pub fn committed_matches_output(&self, renderer: &WgpuRasterizer, view: ViewState) -> bool {
+        let (doc, page) = (self.committed_main_document(), renderer.presentation_page(Some(view)));
+        doc.is_some() && doc == renderer.active_document()
+            && self.committed_main_whole() == (renderer.presentation.showing && page.as_ref().is_some_and(|p| p.is_whole()))
+            && self.presented_view.is_some_and(|(presented, ..)| presented == view)
+            && self.committed_document_extent == renderer.document_extent
+            && self.committed_artwork_current(renderer, page.as_ref())
     }
 
     pub fn needs_present(&self, renderer: &WgpuRasterizer, view: ViewState, surround_linear: [f32; 4]) -> bool {
         let page=renderer.presentation_page(Some(view));
-        let [composite,coarse,next] = match &page {
-            Some(page) => page.views(&renderer.empty_view),
-            None => [&renderer.empty_view; 3],
-        };
-        let geometry=page.as_ref().map_or(&self.disabled_local_buffer,|page|page.geometry());
         let previous = &self.history;
-        !previous.valid()
+        !self.committed_artwork_current(renderer, page.as_ref())
             || (self.held_alpha != self.transition_alpha(renderer, view))
-            || self.presented_drawing != Some(self.presentation_for_main(renderer))
+            || self.presented_drawing != Some(self.presentation_for_main(renderer, page.as_ref()))
             || self.presented_view != Some((view, surround_linear, self.quarter_turns, self.corner_radius))
-            || self.presented_selection_overlay != renderer.selection_overlay
-            || self.presented_motion != renderer.display_motion().map(|(_, values, moved, revision)| (values, moved, revision))
             || (renderer.presentation.showing && { let (stand_in, lit, _) = self.bound_viewport_for_page(renderer, page.as_ref()); self.presented_variant != Some((stand_in, lit)) })
-            || previous.revision != renderer.composite_revision && previous.revision != renderer.presentable_revision
-            || previous.selection_revision != renderer.selection_paint_revision
-            || previous.outline_revision != renderer.display_selection_revision
             || previous.hdr != self.hdr_options
             || previous.proof != self.proof_options
             || previous.screen != self.screen_options
             || self.overlays_changed
             || (renderer.presentation.showing && self.shade.changed(renderer))
             || self.picker.changed()
-            || self.fill_reveal!=renderer.fill_reveal
             || self.camera_data.is_none_or(|old| old[62..64] != renderer.clipping_preview.map(f32::from))
             || (!self.overviews.is_empty() && previous.navigator_revision != renderer.navigator.revision)
             || previous.overviews != self.drawn_overviews()
@@ -2181,11 +2203,6 @@ impl ViewportPresenter {
             || self.elevated_damage.iter().any(|d| !d.is_empty())
             || !self.retired_elevated_damage.is_empty()
             || self.bind_group.is_none()
-            || self.document_extent != renderer.document_extent
-            || self.composite_view.as_ref() != Some(composite)
-            || self.coarse_view.as_ref() != Some(coarse)
-            || self.next_view.as_ref() != Some(next)
-            || self.display_geometry.as_ref() != Some(geometry)
             || self.selection_buffer.as_ref() != Some(renderer.display_selection.as_ref().map_or(&renderer.unclipped, |(_, b)| b))
             || self.saved_selection_buffer.as_ref() != Some(renderer.selection_previews.texture.as_ref().unwrap_or(&self.empty_saved_selection))
     }
@@ -2801,7 +2818,7 @@ impl ViewportPresenter {
             held_generation: self.held_generation,
             has_artwork: artwork_source.is_some(),
             fill_reveal: artwork_source.and(renderer.fill_reveal),
-            presented_drawing: artwork_source.map(|_| self.presentation_for_main(renderer)),
+            presented_drawing: artwork_source.map(|s| s.presentation),
             variant: artwork_source.map_or((false, false), |s| (s.stand_in, s.lit)),
             has_still: self.still.is_some(),
             extent,
@@ -3348,6 +3365,7 @@ impl ViewportPresenter {
             self.invalidate_unsubmitted_uploads();
         }
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
+        let main_presentation = self.presentation_for_main(renderer, page.as_ref());
         let (stand_in, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
         let surround_pipeline = (*self.surround_pipeline).clone();
@@ -3588,7 +3606,7 @@ impl ViewportPresenter {
             let content = !previous.valid() || artwork.is_none()
                 || self.held_alpha != fade
                 || self.held_alpha != layer_render::CanvasFade::default() && self.held.is_none()
-                || self.presented_drawing != Some(self.presentation_for_main(renderer))
+                || self.presented_drawing != Some(main_presentation)
                 || previous.hdr != self.hdr_options
                 || previous.proof != self.proof_options
                 || previous.screen != self.screen_options
@@ -3736,6 +3754,7 @@ impl ViewportPresenter {
                     pipeline,
                     surround_pipeline: &surround_pipeline,
                     artwork,
+                    presentation: main_presentation,
                     camera: data,
                     stand_in,
                     lit,
@@ -3940,7 +3959,7 @@ impl ViewportPresenter {
             held_navigator_visible: draw_held_navigator && !self.overviews.is_empty(),
             fade,
             overview_buffer: self.overview_buffer.clone(),
-            drawing: if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) },
+            drawing: if overview_only { renderer.presentation } else { main_presentation },
             scene_preview: renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview),
             selection_overlay: renderer.selection_overlay,
             variant: (stand_in, lit),
@@ -4568,7 +4587,8 @@ mod tests {
         renderer.wait_idle().unwrap();
         assert!(pollster::block_on(scope.pop()).is_none());
         assert!(presenter.held_draw.is_some());
-        assert!(presenter.presented_drawing==presented);
+        assert_eq!(presenter.committed_main_document(), presented.and_then(|d| d.document));
+        assert!(!presenter.committed_main_whole());
         renderer.scale_display=cache;renderer.floor=floor;
         renderer.set_canvas_transition(Default::default());
         set_source(&mut document,layer_core::color::source::rgba8_source(extent,|_,_|[0,0,255,255]));

@@ -1592,12 +1592,23 @@ impl OwnerRuntime {
         !self.session.launch_state(self.launch_readiness()).finished && self.startup_shaders() > self.launch_progress
     }
 
-    fn canvas_ink_ready(&self) -> bool {
-        self.awaiting_document_frame.is_none() && !self.gallery.awaiting_open_reveal()
+    pub(super) fn active_document_id(&self) -> (u64, layer_core::PortableId) {
+        let doc = self.session.engine().document();
+        (doc.owner, doc.scene().artwork().id)
+    }
+
+    pub(super) fn matching_presented_receipt(&self) -> Option<layer_canvas_host::render_thread::PresentedReceipt> {
+        self.session.engine().backend().presented_receipt().filter(|r| r.document == self.active_document_id())
+    }
+
+    fn startup_backdrop(&self) -> bool {
+        let launch = self.session.launch_state(self.launch_readiness());
+        !launch.finished && !launch.visible && self.matching_presented_receipt().is_none()
     }
 
     fn effective_brush_loading(&self) -> Option<layer_ui::BrushLoadingView> {
-        self.session.brush_loading_when(self.canvas_ink_ready())
+        let open_awaiting = self.gallery.flight.as_ref().is_some_and(|f| f.is_adopted_open_for(self.active_document_id().0) && !f.ready);
+        self.session.brush_loading_when(self.awaiting_document_frame.is_none() && !open_awaiting)
     }
 
     fn brush_loading_due(&self) -> bool {
@@ -1605,8 +1616,12 @@ impl OwnerRuntime {
     }
 
     fn publish_launch_progress(&mut self) {
-        if self.launch_progress_due() {
-            self.launch_progress = self.startup_shaders();
+        let progress_due = self.launch_progress_due();
+        let backdrop_changed = self.startup_backdrop() != self.snapshot.startup_backdrop;
+        if progress_due || backdrop_changed {
+            if progress_due {
+                self.launch_progress = self.startup_shaders();
+            }
             let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() };
             self.publish_snapshot(change, SnapshotSource::Change);
         }
@@ -1783,6 +1798,7 @@ impl OwnerRuntime {
             snap.settings.theme,
         );
         snap.brush_loading = self.effective_brush_loading();
+        snap.startup_backdrop = self.startup_backdrop();
     }
 
     pub(super) fn publish_gallery_transition_now(&mut self) {
@@ -1918,18 +1934,21 @@ impl OwnerRuntime {
         let submitted = engine.metrics().frames.saturating_sub(baseline);
         if submitted <= backend.undrawn_frames()
             || !backend.startup.canvas_ready
-            || !backend.drawing_presented()
+            || self.matching_presented_receipt().is_none()
         {
             return;
         }
         self.set_awaiting_document_frame(None);
+        self.sync_open_flight_release(false);
         let full_change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::ALL | std::mem::take(&mut self.pending_regions),
             ..Default::default()
         };
         self.publish_snapshot(full_change, SnapshotSource::Action);
-        self.note_gallery_canvas_frame_ready();
+        if self.gallery.is_enabled() {
+            self.refresh_gallery_snapshot_gpu();
+        }
     }
 
     fn focus_canvas_if_needed(&self) {
@@ -2810,6 +2829,9 @@ impl OwnerRuntime {
 
     fn paint_contact(&mut self, event: PenEvent) {
         self.session.pen(event);
+        if event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION) {
+            self.note_gallery_open_interrupted();
+        }
         self.cursor_dirty = true;
         self.needs_present = true;
     }
@@ -2850,6 +2872,7 @@ impl OwnerRuntime {
         let change = self.session.suspend_renderer()?;
         self.session.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
         self.session.raise_message_notice(layer_ui::MessageId::COMMON_CANVAS_STOPPED);
+        if self.awaiting_document_frame.is_some() { self.set_awaiting_document_frame(None); }
         self.publish_snapshot(change, SnapshotSource::Action);
         if !std::mem::replace(&mut self.canvas_respawned, true)
             && let Err(respawn) = self.restart_canvas()
@@ -4772,7 +4795,7 @@ impl OwnerLoopState {
         self.rt.pump_live_edit_dabs();
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
-        self.rt.maybe_reveal_gallery_canvas();
+        self.rt.sync_open_flight_release(true);
         self.rt.publish_glass_prepared();
         let aim = match outcome {
             FrameOutcome::Sent(aim) | FrameOutcome::Drawn(aim) => aim,
@@ -4960,7 +4983,7 @@ impl ModelApp for OwnerLoopState {
         }
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
-        self.rt.maybe_reveal_gallery_canvas();
+        self.rt.sync_open_flight_release(true);
         self.rt.publish_glass_prepared();
         self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();
@@ -5869,6 +5892,37 @@ mod tests {
             seen.push(owner.runtime().snapshot.launch.progress);
         }
         assert_eq!(seen, [0.0, 0.25, 0.5, 0.5, 0.75, layer_ui::LAUNCH_PROGRESS_CAP]);
+    }
+
+    #[test]
+    fn startup_backdrop_covers_suppressed_launch_clears_on_live_commit_and_finishes_after_dismissal() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.worker.set_drawing_presented(false);
+        owner.turn();
+        assert!(owner.runtime().snapshot.launch.visible);
+        assert!(!owner.runtime().snapshot.startup_backdrop);
+
+        let change = owner.app_mut().rt.session.set_workspace_attention(true);
+        owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        assert!(!owner.runtime().snapshot.launch.visible && !owner.runtime().snapshot.launch.finished);
+        assert!(owner.runtime().snapshot.startup_backdrop, "suppressed launch without committed drawing projects startup_backdrop");
+        assert!(owner.runtime().shown_snapshot.startup_backdrop);
+
+        owner.worker.show_drawing();
+        owner.worker.set_drawing_presented(true);
+        owner.deliver();
+        owner.turn();
+        assert!(!owner.runtime().snapshot.launch.visible && !owner.runtime().snapshot.launch.finished);
+        assert!(!owner.runtime().snapshot.startup_backdrop, "live drawing commit clears startup_backdrop while attention persists");
+        assert!(!owner.runtime().shown_snapshot.startup_backdrop);
+
+        let change = owner.app_mut().rt.session.set_workspace_attention(false);
+        owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.present_launches();
+        owner.settle(64);
+        assert!(owner.runtime().snapshot.launch.finished);
+        assert!(!owner.runtime().snapshot.startup_backdrop);
     }
 
     #[test]
@@ -15856,6 +15910,24 @@ mod tests {
         assert!(owner.runtime().awaiting_document_frame.is_some());
         assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none()), "a playing filter always has another frame waiting");
         assert!(!owner.session().engine().backend().frames_drawn(), "the filter was still playing");
+    }
+
+    #[test]
+    fn canvas_stop_clears_awaiting_document_frame_and_publishes_stop_ui() {
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none() && owner.runtime().shared.model.snapshot.load().is_some()));
+        owner.set_hold_presented(true);
+        let names = layer_core::DocumentNames { paint: "Pending".into(), paper: "Paper".into() };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenProject(Box::new(layer_core::Document::new(layer_core::PortableId::random(), 400, 300, names)), reply_tx));
+        owner.deliver();
+        assert_eq!(reply_rx.recv().unwrap(), Ok([400, 300]));
+        assert!(owner.runtime().awaiting_document_frame.is_some());
+        owner.app_mut().rt.canvas_respawned = true;
+        owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+        assert!(owner.runtime().awaiting_document_frame.is_none(), "suspension must clear awaiting_document_frame");
+        assert!(owner.runtime().shown_snapshot.host.notice.is_some(), "suspension must publish stop UI through withholding");
     }
 
     #[test]

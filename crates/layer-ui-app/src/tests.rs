@@ -26665,7 +26665,6 @@ fn menu_action_text_commands_act_on_focused_text_fields_and_gallery_across_hosts
         let mut gallery_host = WorkspaceHost::with_platform(platform);
         gallery_host.update_snapshot(Arc::new(gallery_snap.clone()), 0);
         gallery_host.build_scene([1440.0, 900.0], 1.0, Some(true), 0);
-        gallery_host.snap_screen_switch_for_input();
         let gal_sel = gallery_host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 1_000);
         assert_eq!(
             gal_sel.into_ui_actions().collect::<Vec<_>>(),

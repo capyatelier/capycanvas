@@ -465,6 +465,7 @@ impl ClosingDocument {
         presented.host = self.latest.host.clone();
         presented.settings = self.latest.settings.clone();
         presented.launch = self.latest.launch;
+        presented.startup_backdrop = self.latest.startup_backdrop;
         presented.system_bars = self.latest.system_bars;
         presented.phone_edge_mask = self.latest.phone_edge_mask;
         presented.phone_android_exclusions = self.latest.phone_android_exclusions.clone();
@@ -584,9 +585,14 @@ impl HostState {
     pub(crate) fn has_layout_motion(&self) -> bool {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_morph.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
+    pub(crate) fn is_hidden_open_for(&self, key: Option<layer_ui::gallery::DrawingKey>) -> bool {
+        self.screen_switch.hides_live_canvas() && self.gallery_flight.is_some_and(|f| {
+            !f.settled && f.direction == layer_ui::gallery::GalleryFlightDirection::Open && f.key().zip(key).is_some_and(|(a, b)| a == b)
+        })
+    }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
-            || self.screen_switch.is_animating()
+            || self.screen_switch.needs_tick(layer_ui_kit::CAPY_METRICS.motion.shared_element())
             || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
             || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
@@ -1650,15 +1656,6 @@ impl WorkspaceHost {
         cleared || gen_changed
     }
 
-    pub fn snap_screen_switch_for_input(&mut self) -> bool {
-        let snapped = self.state.screen_switch.snap_for_input();
-        if snapped {
-            self.state.settle_gallery_flight();
-            self.state.pending_full_redraw = true;
-        }
-        snapped
-    }
-
     pub fn is_gallery_visible(&self) -> bool {
         self.state.snapshot.as_ref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery)
             || self.state.screen_switch.has_layout_motion()
@@ -1813,7 +1810,9 @@ impl WorkspaceHost {
         if !self.state.screen_switch.has_layout_motion() || self.state.pending_open().is_some() {
             return None;
         }
-        self.state.screen_switch.snap_for_input();
+        if !self.state.screen_switch.snap_for_input() {
+            return None;
+        }
         self.state.pending_full_redraw = true;
         let theme = self.state.resolved_theme(None);
         let (viewport, scale) = (self.state.last_viewport, self.state.last_scale);
@@ -1869,6 +1868,7 @@ impl WorkspaceHost {
                 false,
             ),
         ));
+        let hiding_live = self.state.screen_switch.hides_live_canvas();
         let blocks_gallery_scrub = self.gallery_is_screen()
             || self.popup_takes_keys()
             || self.text_input_active()
@@ -1910,16 +1910,21 @@ impl WorkspaceHost {
         };
         match gesture {
             BackGesture::Started | BackGesture::Progress(_) => {
+                let progress = match gesture {
+                    BackGesture::Started if !hiding_live && self.state.pending_open().is_none() => 0.0,
+                    BackGesture::Progress(p) if self.state.screen_switch.is_scrubbing() => p,
+                    _ => return UiEventOutcome::default(),
+                };
                 if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
-                let progress = match gesture { BackGesture::Progress(p) => p, _ => 0.0 };
                 let scrub_element = install_scrub_flight(&mut self.state);
                 self.state.screen_switch.scrub_close(scrub_element, bounds.hero_rect(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
             BackGesture::Cancelled => {
+                if !self.state.screen_switch.is_scrubbing() { return UiEventOutcome::default(); }
                 self.state.screen_switch.cancel_scrub(now_ns, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
@@ -1937,8 +1942,11 @@ impl WorkspaceHost {
                 if self.gallery_is_screen() {
                     return UiEventOutcome::default();
                 }
+                let reversing_open = !outside_file && self.state.is_hidden_open_for(active_key);
                 if !immediate && self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
+                } else if reversing_open && let Some(prev) = self.state.gallery_flight {
+                    self.state.screen_switch.begin_close(element, prev.canvas_bounds.hero_rect(prev.presented.is_some()), reduced || immediate, now_ns, motion);
                 } else {
                     let close_element = install_scrub_flight(&mut self.state);
                     self.state.screen_switch.begin_close(close_element, bounds.hero_rect(has_presented), reduced || immediate, now_ns, motion);
@@ -1951,7 +1959,7 @@ impl WorkspaceHost {
                     clean_fallback, paper_color, doc_aspect: hero_doc_aspect,
                     ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, bounds)
                 });
-                (flight.serial, flight.dispatch_seq, flight.direction, flight.phase, flight.target, flight.settled, flight.reduced) = (None, Some(dispatch_seq), layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, false, immediate);
+                (flight.serial, flight.dispatch_seq, flight.direction, flight.phase, flight.target, flight.settled, flight.capture_pending, flight.reduced) = (None, Some(dispatch_seq), layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, false, !reversing_open, immediate);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome {
                     ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],

@@ -86,17 +86,19 @@ impl Window {
 }
 pub(crate) struct PresentedPage<'a> {
     pub(super) holes: bool,
+    pub(super) whole: bool,
     pub(super) detail: Option<[&'a CommittedImage;2]>,
     pub(super) stand_in: Option<&'a CommittedImage>,
     pub(super) geometry: &'a wgpu::Buffer,
 }
 impl<'a> PresentedPage<'a> {
-    pub(super) fn floor(floor:&'a CommittedImage,geometry:&'a wgpu::Buffer)->Self {Self {holes:true,detail:None,stand_in:Some(floor),geometry}}
+    pub(super) fn floor(floor:&'a CommittedImage,geometry:&'a wgpu::Buffer)->Self {Self {holes:true,whole:false,detail:None,stand_in:Some(floor),geometry}}
     pub(super) fn with_floor(mut self,floor:&'a CommittedImage)->Self {
         if self.holes && self.stand_in.is_none_or(|image|floor.image.plan.level<image.image.plan.level && image.authored.is_some() && image.authored==floor.authored) {self.stand_in=Some(floor);}
         self
     }
     pub(crate) fn covers_view(&self)->bool {!self.holes || self.stand_in.is_some()}
+    pub(crate) fn is_whole(&self)->bool {self.whole}
     pub(super) fn images(&self)->impl Iterator<Item=&'a CommittedImage> {self.detail.into_iter().flatten().chain(self.stand_in)}
     pub fn views(&self,empty:&'a wgpu::TextureView)->[&'a wgpu::TextureView;3] {
         let [root,next]=self.detail.map_or([empty;2],|images|images.map(CommittedImage::view));
@@ -4155,6 +4157,21 @@ pub(super) mod query_tests {
         for shown in document.artwork.occurrences.iter().map(|(shown,..)|shown) {edited.artwork.occurrences.get_mut(shown).unwrap().opacity=0.5;}
         let mut again=edited.clone();again.revision+=1;
         let [edit,again]=[&edited,&again].map(|document|FramePacket {view,..display_frame(document,0)});
+        let commit_corner=|renderer:&mut WgpuRasterizer,cache:Cache,encoder:&mut submission::CommandEncoder| {
+            let written=std::mem::replace(encoder,submission::CommandEncoder::new(&renderer.device,&Default::default()));
+            renderer.uploads.finish(&written);written.submit(&renderer.queue);crate::test_support::complete(renderer);
+            renderer.document_extent=extent;
+            renderer.presentation.document=Some((edited.owner,edited.artwork.id));
+            renderer.presentation.showing=true;
+            renderer.scale_display=Some(cache);
+            let (corner,format)=(view_over(PixelRect::new(0,0,256,256)),wgpu::TextureFormat::Rgba8Unorm);
+            let mut presenter=crate::ViewportPresenter::for_renderer(renderer,format);
+            pollster::block_on(presenter.prepare(renderer)).unwrap();
+            let (_texture,target)=crate::create_target(renderer.device(),[256;2],format,"corner");
+            presenter.present(renderer,&target,corner,[0.,0.,0.,1.]).unwrap();
+            let committed=[presenter.committed_main_whole(),presenter.committed_matches_output(renderer,corner)];
+            (renderer.scale_display.take().unwrap(),committed)
+        };
         for (later,cells) in [(again,1),(edit,usize::MAX)] {
             let mut partial=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,1024)),evaluation:Evaluation::Display},document.scene().order().len());
             write_cells(frame,&mut partial,&mut renderer,&mut encoder,&mut commands,3);
@@ -4166,6 +4183,14 @@ pub(super) mod query_tests {
                 next.release_previous(&renderer,packet);
                 assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(shown),
                     "{cells} finer cells: the fuller picture, one edit behind, stays until the finer window shows as much or is edited");
+                if next.previous.is_some() {
+                    let committed;(next,committed)=commit_corner(&mut renderer,next,&mut encoder);
+                    assert!(!committed[0],"a corner both levels cover is not whole while the older picture shows");
+                }
+            }
+            if cells == usize::MAX {
+                let committed;(next,committed)=commit_corner(&mut renderer,next,&mut encoder);
+                assert_eq!(committed,[true;2],"the finished window shows the corner whole");
             }
             assert!(next.previous.is_none());
         }

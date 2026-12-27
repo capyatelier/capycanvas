@@ -80,6 +80,8 @@ impl DetachedWorker {
         self.report.has_live_edit_outcomes.store(true, Ordering::Release);
     }
     pub(super) fn finish_frame(&mut self, frame: Frame) {
+        let doc = (frame.scene.view().owner(), frame.scene.view().artwork().id);
+        *self.last_document.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(doc);
         if self.publishes_backing {
             for root in frame.pending_rasters.0.iter().map(|(root, _)| root).chain(frame.stamp_publication.iter().map(|(_, root)| root)) {
                 let _ = root.publish(Ok(Default::default()));
@@ -89,6 +91,7 @@ impl DetachedWorker {
             log.push(LoggedPacket::of(&frame));
         }
         self.reply_to_live_frame(&frame);
+        self.sync_presented_receipt();
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.wake.canvas_frames_submitted(1);
         self.frames += 1;

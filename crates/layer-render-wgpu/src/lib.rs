@@ -1861,7 +1861,12 @@ impl WgpuRasterizer {
             encoder.retire(charge);
         }
     }
+    pub fn active_document(&self) -> Option<(u64, layer_core::PortableId)> { self.presentation.document }
     pub fn has_presentable_frame(&self) -> bool { self.presentation_page(None).is_some() }
+    pub fn live_view_ready(&self, view: layer_render::ViewState, owns_surface: bool) -> bool {
+        self.presentation.showing
+            && self.presentation_page(Some(view)).is_some_and(|page| owns_surface || page.covers_view())
+    }
     pub fn showing_whole_drawing(&self) -> bool { self.presentation.whole }
     pub fn paper_lighting_ready(&self) -> bool {
         (self.paper_lighting.is_none() && self.paper_overlay.is_none()) || self.paper_shade().is_some()
@@ -4953,7 +4958,8 @@ impl WgpuRasterizer {
             let scene = Some((packet.scene.owner(), packet.scene.revision()));
             let published_picture = self.composite_revision != revision && self.has_presentable_frame()
                 || self.scale_display.as_ref().and_then(scene::scale::Cache::content_revision) == scene;
-            let covers_view = self.presentation_page(Some(packet.view)).is_some_and(|page| page.covers_view());
+            let page = self.presentation_page(Some(packet.view));
+            let (covers_view, page_whole) = page.as_ref().map_or((false, false), |p| (p.covers_view(), p.is_whole()));
             let settled = !self.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(self));
             if !self.presentation.showing
                 && (published_picture && (covers_view || settled)
@@ -4964,8 +4970,7 @@ impl WgpuRasterizer {
             if published_picture {
                 self.presentation.published = true;
             }
-            let visible=self.visible_bounds(Some(packet.view));
-            self.presentation.whole = self.presentation.showing && self.scale_display.as_ref().is_some_and(|cache| cache.shows_whole(visible));
+            self.presentation.whole = self.presentation.showing && page_whole;
             if self.presentation.showing && !self.presentation.navigator
                 && (self.navigator.revision != navigator_revision || self.navigator.content_revision() == scene) {
                 self.presentation.navigator = true;

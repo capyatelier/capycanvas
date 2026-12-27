@@ -1247,11 +1247,14 @@ pub(crate) fn update_snapshot(
             if !cont { state.retire_gallery_flight_serial(); }
             let key_val = (!live_fade).then(|| f.target.key()).flatten();
             let hero_key = key_val.map_or(0, layer_ui::gallery::DrawingKey::get);
+            let cont_close = !open && !live_fade && same_close && cont && state.screen_switch.hero_key() == Some(hero_key);
+            let picture_chosen = (!open && !live_fade && state.is_hidden_open_for(key_val)) || (cont_close && prev.is_some_and(|p| !p.capture_pending));
+            let kept = prev.filter(|p| picture_chosen || (cont_close && p.presented.is_some()));
             let departing = (!open).then(|| state.snapshot.clone().filter(|_| state.closing_document.is_some())).flatten();
             let source = departing.as_deref().unwrap_or(&next);
             let clean_fallback = !open && !state.snapshot.as_deref().unwrap_or(&next).document.document_file.modified && !source.document.document_file.modified;
-            let capture_pending = !open && !live_fade && f.capture_pending;
             let (presented, whole, pinned_thumb, retain_gen) = if live_fade { (None, None, None, 0) }
+                else if let Some(p) = kept { (p.presented, p.whole.or(f.whole.filter(|_| !picture_chosen)), state.gallery_flight_thumb.clone(), p.retain_gen) }
                 else if preserve && (open || same_close) && (open || (f.presented.is_none() && f.whole.is_none() && (cont || clean_fallback))) && let Some(p) = prev.filter(|p| p.presented.is_some() || p.whole.is_some()) {
                     (p.presented, p.whole, state.gallery_flight_thumb.clone(), p.retain_gen)
                 } else {
@@ -1264,15 +1267,19 @@ pub(crate) fn update_snapshot(
                     let rg = crate::gallery::ActiveGalleryFlight::retain_gen_for(presented.is_some(), whole.is_some(), pinned.is_some(), next.gallery.texture_gen);
                     (presented, whole, pinned, rg)
                 };
+            let capture_pending = !open && !live_fade && !picture_chosen && (f.capture_pending || (presented.is_some() && whole.is_none()));
             state.gallery_flight = None;
             let use_live = !open || live_fade || key_val.is_some_and(|k| has_open_tab(&next, k) && state.snapshot.as_deref().is_some_and(|p| has_open_tab(p, k)));
-            let bounds = gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, use_live);
-            let doc_aspect = f.canvas_size.or_else(|| active_document_size(state, Some(source))).filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32).or_else(|| prev.filter(|_| cont && (open || same_close)).and_then(|p| p.doc_aspect));
+            let bounds = kept.map_or_else(|| gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, use_live), |p| p.canvas_bounds);
+            let prev_cont = prev.filter(|_| cont && (open || same_close));
+            let doc_aspect = kept.and_then(|p| p.doc_aspect)
+                .or_else(|| f.canvas_size.or_else(|| active_document_size(state, Some(source))).filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32))
+                .or_else(|| prev_cont.and_then(|p| p.doc_aspect));
             state.gallery_flight_thumb = pinned_thumb;
             state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
-                serial: Some(f.serial), dispatch_seq: f.dispatch_seq, instance: f.instance, presented, whole, capture_pending, clean_fallback,
-                canvas_size: f.canvas_size.or_else(|| prev.filter(|_| cont && (open || same_close)).and_then(|p| p.canvas_size)),
-                paper_color: f.paper_color.or_else(|| prev.filter(|_| cont && (open || same_close)).and_then(|p| p.paper_color)), doc_aspect, retain_gen,
+                serial: Some(f.serial), dispatch_seq: f.dispatch_seq, presented, whole, capture_pending, clean_fallback,
+                canvas_size: kept.and_then(|p| p.canvas_size).or(f.canvas_size).or_else(|| prev_cont.and_then(|p| p.canvas_size)),
+                paper_color: kept.and_then(|p| p.paper_color).or(f.paper_color).or_else(|| prev_cont.and_then(|p| p.paper_color)), doc_aspect, retain_gen,
                 ..crate::gallery::ActiveGalleryFlight::new(f.direction, Phase::Adopted, f.target, bounds)
             });
             let hero_rect = bounds.hero_rect(presented.is_some());
@@ -1287,7 +1294,6 @@ pub(crate) fn update_snapshot(
                     let chrome_ready = HostState::glass_prepared(&next);
                     state.screen_switch.begin_open(element, hero_rect, reduced_motion, chrome_ready, now_ns, motion);
                 }
-                if f.ready { state.screen_switch.note_primary_ready(now_ns); }
             } else {
                 scroll_if_first(state, hero_key);
                 let element = (!live_fade).then(|| (hero_key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false)));
@@ -1295,7 +1301,7 @@ pub(crate) fn update_snapshot(
                     if let Some((_, tile_rect)) = element { state.screen_switch.retarget(tile_rect, hero_rect, now_ns, motion); }
                 } else {
                     state.screen_switch.begin_close(element, hero_rect, reduced_motion || prev.is_some_and(|p| cont && p.reduced), now_ns, motion);
-                    if capture_pending { state.screen_switch.await_close_hero(); }
+                    if capture_pending && presented.is_none() { state.screen_switch.await_close_hero(); }
                 }
             }
             state.pending_full_redraw = true;
@@ -1319,7 +1325,7 @@ pub(crate) fn update_snapshot(
                     state.retire_gallery_flight_serial();
                     if let Some(f) = next.gallery.flight.as_ref() { state.consumed_gallery_flight_serial = state.consumed_gallery_flight_serial.max(f.serial); }
                     let (key, canvas) = (state.gallery_flight.and_then(|f| f.key()).map_or(0, layer_ui::gallery::DrawingKey::get), state.gallery_flight.map_or_else(|| Rect::from_size(state.last_viewport), |f| f.canvas_bounds.hero_rect(f.presented.is_some())));
-                    if let Some(a) = state.gallery_flight.as_mut() { (a.serial, a.dispatch_seq, a.direction, a.phase, a.capture_pending, a.instance) = (None, None, Dir::Close, Phase::Adopted, false, None); }
+                    if let Some(a) = state.gallery_flight.as_mut() { (a.serial, a.dispatch_seq, a.direction, a.phase, a.capture_pending) = (None, None, Dir::Close, Phase::Adopted, false); }
                     state.screen_switch.begin_close(Some((key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, key, false, true))), canvas, reduced_motion, now_ns, motion);
                     state.pending_full_redraw = true;
                 }
@@ -1331,10 +1337,12 @@ pub(crate) fn update_snapshot(
                     if f.target != a.target { a.target = f.target; if let Some(k) = f.target.key() { state.screen_switch.rebind_open(k.get(), a.canvas_bounds.hero_rect(a.presented.is_some()), now_ns, motion); state.pending_full_redraw = true; } }
                 },
                 Some(f) if state.gallery_flight.is_some_and(|a| a.phase == Phase::Pending) => start_flight(state, components, f, true, true),
-                Some(f) if f.direction == Dir::Open => if state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
-                    let ready = state.gallery_flight.is_some_and(|a| a.serial == Some(f.serial) && a.instance == f.instance) && f.ready;
-                    if ready { state.screen_switch.note_primary_ready(now_ns); }
-                    if ready || state.snapshot.as_deref().is_some_and(|p| p.camera != next.camera) {
+                Some(f) if f.direction == Dir::Open => if state.screen_switch.is_animating() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
+                    let prev_flight = state.snapshot.as_deref().and_then(|p| p.gallery.flight.as_ref()).filter(|p| p.serial == f.serial);
+                    let edge = state.gallery_flight.is_some_and(|a| a.serial == Some(f.serial))
+                        && prev_flight.map_or(f.ready || f.interrupted, |p| p.ready != f.ready || p.interrupted != f.interrupted);
+                    if edge { state.pending_full_redraw = true; }
+                    if state.screen_switch.has_layout_motion() && (f.ready || state.snapshot.as_deref().is_some_and(|p| p.camera != next.camera)) {
                         let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, true);
                         let has_presented = state.gallery_flight.is_some_and(|a| a.presented.is_some());
                         if let Some(a) = state.gallery_flight.as_mut() { a.canvas_bounds = bounds; }
@@ -1346,8 +1354,11 @@ pub(crate) fn update_snapshot(
                     let (mut redraw, mut hero_ready, mut resolve_empty) = (false, false, None);
                     if let Some(a) = state.gallery_flight.as_mut() {
                         a.paper_color = f.paper_color.or(a.paper_color);
-                        if let Some(tex) = f.whole && a.whole != Some(tex) { (a.whole, state.gallery_flight_thumb, redraw) = (Some(tex), None, true); if a.presented.is_none() { a.retain_gen = next.gallery.texture_gen; } }
-                        if a.capture_pending && !f.capture_pending { (a.capture_pending, hero_ready, redraw) = (false, true, true); if a.presented.is_none() && a.whole.is_none() && a.clean_fallback { resolve_empty = a.key(); } }
+                        if a.capture_pending && let Some(tex) = f.whole && a.whole != Some(tex) {
+                            (a.whole, state.gallery_flight_thumb, redraw) = (Some(tex), None, true);
+                            if a.presented.is_none() { a.retain_gen = next.gallery.texture_gen; }
+                        }
+                        if a.capture_pending && !f.capture_pending && (a.presented.is_none() || a.whole.is_some()) { (a.capture_pending, hero_ready, redraw) = (false, true, true); if a.presented.is_none() && a.whole.is_none() && a.clean_fallback { resolve_empty = a.key(); } }
                     }
                     if let Some(k) = resolve_empty {
                         let (tex, thumb) = resolve_close_fallback(state, &next.gallery, k, true);
@@ -1382,7 +1393,7 @@ pub(crate) fn build_scene_inner(
 ) -> BuiltScene {
     let (viewport, scale) = ([viewport[0].max(1.0), viewport[1].max(1.0)], scale.max(0.5));
     let repaint = repaint_panel.filter(|_| viewport == state.last_viewport && scale == state.last_scale
-        && !state.pending_full_redraw && !state.is_animating(components) && inventory.is_none()
+        && !state.pending_full_redraw && !state.is_animating(components) && !state.screen_switch.is_animating() && inventory.is_none()
         && state.layout.resolved.is_some()
         && (state.layout.header_geometry.is_some() || state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())));
     let prev_viewport = state.last_viewport;
@@ -1408,7 +1419,14 @@ pub(crate) fn build_scene_inner(
     }
     let glass_prepared = !theme.uses_glass() || snapshot.as_deref().is_some_and(|s| s.glass_prepared);
     let switch_was_animating = state.screen_switch.is_animating();
-    let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
+    let (release_primary, interrupt_primary) = state.gallery_flight
+        .filter(|a| a.direction == layer_ui::gallery::GalleryFlightDirection::Open)
+        .map_or((true, false), |a| {
+            snapshot.as_deref().and_then(|s| s.gallery.flight.as_ref())
+                .filter(|f| f.direction == layer_ui::gallery::GalleryFlightDirection::Open && f.phase == layer_ui::gallery::GalleryFlightPhase::Adopted && a.serial == Some(f.serial))
+                .map_or((false, false), |f| (f.ready, f.interrupted))
+        });
+    let switch_sample = state.screen_switch.advance(now_ns, motion_tokens, release_primary, interrupt_primary);
     if !switch_sample.active {
         state.settle_gallery_flight();
         motion_settled |= switch_was_animating;
@@ -1440,17 +1458,6 @@ pub(crate) fn build_scene_inner(
         ),
         switch_sample.presence(ctk::ScreenTarget::Primary),
     );
-    let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
-    let transition_backdrop = if switch_sample.active
-        && (switch_sample.target == ctk::ScreenTarget::Secondary || state.pending_open().is_some())
-        && captured_owner != Some(ComponentKey::Gallery)
-    {
-        ctk::Presence::Live
-    } else if transition_backdrop_fill {
-        ctk::Presence::Inert
-    } else {
-        ctk::Presence::Hidden
-    };
     let gallery_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.secondary_opacity);
     let canvas_chrome_effect = if switch_sample.primary_chrome_opacity < 1.0 {
         assembly.effects.push(Some(EffectId::ROOT), switch_sample.primary_chrome_opacity)
@@ -1525,6 +1532,23 @@ pub(crate) fn build_scene_inner(
     motion_settled |= launch_was_covering && !state.launch.covers();
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
     let launch = launch.map(|frame| (launch_effect, frame));
+    let launch_opaque = launch.is_some_and(|(_, frame)| frame.takes_input && frame.opacity >= 1.0);
+    let startup_backdrop = snapshot.as_deref().is_some_and(|s| s.startup_backdrop)
+        && !switch_sample.active
+        && !switch_sample.hide_live_canvas
+        && switch_sample.secondary_opacity < 1.0
+        && !launch_opaque;
+    let transition_backdrop_fill = startup_backdrop || (switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0);
+    let transition_backdrop = if switch_sample.active
+        && (switch_sample.target == ctk::ScreenTarget::Secondary || state.pending_open().is_some())
+        && captured_owner != Some(ComponentKey::Gallery)
+    {
+        ctk::Presence::Live
+    } else if transition_backdrop_fill {
+        ctk::Presence::Inert
+    } else {
+        ctk::Presence::Hidden
+    };
     if let Some(snap) = snapshot.as_deref() {
         crate::host::sync_brush_loading_notice_in(state, components, snap, false, now_ns);
     }
@@ -1611,7 +1635,7 @@ pub(crate) fn build_scene_inner(
     let reveal_uncovers_rails = is_phone && theme.uses_glass() && !reduced
         && state.gallery_flight.is_none_or(|f| f.presented.is_none())
         && switch_sample.target == ctk::ScreenTarget::Primary && switch_sample.show_primary
-        && !switch_sample.has_layout_motion() && !switch_sample.awaits_primary && !switch_sample.hide_live_canvas
+        && !switch_sample.has_layout_motion() && !switch_sample.hide_live_canvas
         && switch_sample.hero_opacity <= POLICY_RAIL_REVEAL_HERO_OPACITY;
     let rail_covering = on_gallery || state.pending_open().is_some() || (switch_sample.active && !reveal_uncovers_rails)
         || launch.is_some();
@@ -1679,7 +1703,6 @@ pub(crate) fn build_scene_inner(
     });
     let brush_loading_bar = snapshot
         .as_deref()
-        .filter(|snap| crate::host::canvas_uncovered(state, snap, now_ns))
         .zip(state.brush_loading_notice.shown())
         .zip(resolved_owned.as_deref())
         .map(|((snap, loading), resolved)| {
@@ -1886,7 +1909,7 @@ pub(crate) fn build_scene_inner(
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
     let panels_blur = theme.uses_glass() && switch_sample.primary_chrome_opacity > 0.0;
-    let blurs_artwork = panels_blur && launch.is_none();
+    let blurs_artwork = panels_blur && launch.is_none() && !startup_backdrop;
     let glass_still = if panels_blur && switch_sample.hide_live_canvas {
         crate::gallery::glass_still(state, &theme, viewport, scale, hero_doc_aspect, hero_backing)
     } else {
@@ -2150,7 +2173,9 @@ pub(crate) fn build_scene_inner(
         scene,
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, glass_still, actions, effects, chrome: None,
+        animating: state.is_animating(components),
+        hides_live_canvas: switch_sample.hide_live_canvas || launch_opaque || startup_backdrop,
+        glass_still, actions, effects, chrome: None,
         blurs_artwork,
     }
 }

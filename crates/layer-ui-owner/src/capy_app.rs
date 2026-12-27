@@ -150,7 +150,6 @@ pub enum CapyUiEvent {
     MenuAction(UiAction),
     NavigatorReady { generation: u64, ready: bool },
     UploadsCancelled(Vec<TextureKey>),
-    SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -1643,10 +1642,6 @@ impl CtkApp for CapyCtkApp {
                         }
                         AppDirty { rebuild: true, ..Default::default() }
                     }
-                    CapyUiEvent::SnapScreenSwitch => AppDirty {
-                        rebuild: self.host.snap_screen_switch_for_input(),
-                        ..Default::default()
-                    },
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));
                         AppDirty::default()
@@ -5050,6 +5045,7 @@ mod tests {
             paper_color: None,
             instance: (screen == layer_ui::gallery::ScreenMode::Canvas).then_some(1),
             ready: false,
+            interrupted: false,
         });
         snap.gallery = Arc::new(layer_ui::gallery::GalleryView {
             screen,
@@ -5168,12 +5164,13 @@ mod tests {
         }
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(ready_snap.clone()), now_ns: 2_000_000_000 });
         let held = app.build_scene(viewport, 1.0, 3_000_000_000);
-        assert!(held.animating);
+        assert!(held.hides_content && !held.animating);
         assert_eq!(app.gallery_thumbs, grid);
         if let Some(f) = Arc::make_mut(&mut ready_snap.gallery).flight.as_mut() {
             f.ready = true;
         }
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(ready_snap), now_ns: 3_000_000_000 });
+        app.build_scene(viewport, 1.0, 3_016_000_000);
         app.build_scene(viewport, 1.0, 4_000_000_000);
         assert!(app.gallery_thumbs.is_empty());
     }
@@ -6842,7 +6839,6 @@ mod tests {
         let mut gal_app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), gal_owner, Arc::new(CapyChrome::default()));
         let _ = gal_app.notify(AppEvent::Snapshot { snapshot: Arc::new(gal_snap), now_ns: 5_000 });
         let _ = gal_app.build_scene(vp, 1.0, 5_000);
-        let _ = gal_app.notify(AppEvent::Custom { query: CapyUiEvent::SnapScreenSwitch, viewport: vp, scale: 1.0, now_ns: 5_100 });
         let gal_sel = menu(&mut gal_app, CommandId::SelectAll, 5_200);
         assert_eq!(ui_actions(&gal_sel.ops), vec![UiAction::Gallery { action: GalleryAction::SelectAll }]);
     }

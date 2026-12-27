@@ -27,7 +27,6 @@ pub struct ScreenSwitchSample {
     pub hero_radius: f32,
     pub hero_opacity: f32,
     pub hero_progress: f32,
-    pub awaits_primary: bool,
     pub hides_tile: bool,
     pub secondary_opacity: f32,
     pub secondary_scale: f32,
@@ -76,7 +75,6 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 0.0,
-                awaits_primary: false,
                 hides_tile: false,
                 secondary_opacity: 0.0,
                 secondary_scale: 1.0,
@@ -94,7 +92,6 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 1.0,
-                awaits_primary: false,
                 hides_tile: false,
                 secondary_opacity: 1.0,
                 secondary_scale: 1.0,
@@ -205,7 +202,6 @@ enum SwitchState {
         start_v: f32,
         start_ns: u64,
         start_fades: Fades,
-        stand_in_ready_ns: Option<u64>,
         chrome_shown_ns: Option<u64>,
         reduced_motion: bool,
     },
@@ -218,7 +214,6 @@ enum SwitchState {
         start_ns: u64,
         start_fades: Fades,
         awaiting_hero: bool,
-        awaits_primary: bool,
         reduced_motion: bool,
     },
     Scrubbing {
@@ -316,6 +311,21 @@ impl ScreenSwitch {
         !matches!(self.state, SwitchState::Settled(_))
     }
 
+    pub fn needs_tick(&self, motion: SharedElementMotion) -> bool {
+        match self.state {
+            SwitchState::Settled(_) | SwitchState::Closing { awaiting_hero: true, .. } => false,
+            SwitchState::Revealing(_) | SwitchState::Closing { awaiting_hero: false, .. } => true,
+            SwitchState::Scrubbing { .. } => self.glide.is_some(),
+            SwitchState::Opening { start_p, start_v, start_ns, chrome_shown_ns, reduced_motion, .. } => {
+                self.clock.motion_ns.is_none_or(|now_ns| {
+                    !travel(start_p, start_v, 1.0, start_ns, now_ns, reduced_motion, motion).1
+                        || self.glide.is_some_and(|g| now_ns < g.start_ns.saturating_add(dur_ns(motion.retarget_glide)))
+                        || chrome_shown_ns.is_some_and(|ns| now_ns < ns)
+                })
+            }
+        }
+    }
+
     pub fn has_layout_motion(&self) -> bool {
         matches!(
             self.state,
@@ -325,6 +335,16 @@ impl ScreenSwitch {
 
     pub fn is_scrubbing(&self) -> bool {
         matches!(self.state, SwitchState::Scrubbing { .. })
+    }
+
+    pub fn hides_live_canvas(&self) -> bool {
+        match self.state {
+            SwitchState::Settled(ScreenTarget::Secondary) => true,
+            SwitchState::Opening { element, .. }
+            | SwitchState::Closing { element, awaiting_hero: false, .. }
+            | SwitchState::Scrubbing { element, .. } => element.is_some(),
+            _ => false,
+        }
     }
 
     pub fn hero_key(&self) -> Option<u64> {
@@ -372,7 +392,6 @@ impl ScreenSwitch {
             start_v: if reduced_motion { 0.0 } else { start_v },
             start_ns,
             start_fades,
-            stand_in_ready_ns: element.is_none().then_some(now_ns),
             chrome_shown_ns: chrome_shown.then_some(0),
             reduced_motion,
         };
@@ -401,7 +420,8 @@ impl ScreenSwitch {
         } else {
             (1.0, 0.0, Fades::PRIMARY)
         };
-        self.glide = None;
+        self.glide = (continues && !reduced_motion && element.is_some() && self.glide.is_some_and(|g| now_ns < g.start_ns.saturating_add(dur_ns(motion.retarget_glide))))
+            .then_some(current.hero_rect).flatten().map(|from| Glide { from, start_ns: now_ns });
         self.state = SwitchState::Closing {
             element,
             canvas: canvas_rect,
@@ -410,7 +430,6 @@ impl ScreenSwitch {
             start_ns: now_ns,
             start_fades,
             awaiting_hero: false,
-            awaits_primary: current.awaits_primary,
             reduced_motion,
         };
     }
@@ -470,7 +489,6 @@ impl ScreenSwitch {
                 start_ns: now_ns,
                 start_fades,
                 awaiting_hero: false,
-                awaits_primary: false,
                 reduced_motion,
             };
         }
@@ -488,7 +506,6 @@ impl ScreenSwitch {
                 start_v: if reduced_motion { 0.0 } else { velocity },
                 start_ns: now_ns,
                 start_fades,
-                stand_in_ready_ns: Some(now_ns),
                 chrome_shown_ns: Some(0),
                 reduced_motion,
             };
@@ -552,15 +569,6 @@ impl ScreenSwitch {
         }
     }
 
-    pub fn note_primary_ready(&mut self, now_ns: u64) {
-        let now_ns = self.clock.at(now_ns);
-        if let SwitchState::Opening { stand_in_ready_ns, .. } = &mut self.state
-            && stand_in_ready_ns.is_none()
-        {
-            *stand_in_ready_ns = Some(now_ns);
-        }
-    }
-
     pub fn note_chrome_ready(&mut self, now_ns: u64) {
         let now_ns = self.clock.at(now_ns);
         if let SwitchState::Opening { chrome_shown_ns: shown @ None, .. } = &mut self.state {
@@ -569,11 +577,13 @@ impl ScreenSwitch {
     }
 
     pub fn snap_for_input(&mut self) -> bool {
-        self.glide = None;
+        let had_glide = self.glide.take().is_some();
         match &mut self.state {
-            SwitchState::Opening { .. } => {
-                self.state = SwitchState::Settled(ScreenTarget::Primary);
-                true
+            SwitchState::Opening { start_p, start_v, .. } => {
+                let moved = had_glide || *start_p < 1.0 || *start_v != 0.0;
+                *start_p = 1.0;
+                *start_v = 0.0;
+                moved
             }
             SwitchState::Revealing(_) => {
                 self.state = SwitchState::Settled(ScreenTarget::Primary);
@@ -583,7 +593,7 @@ impl ScreenSwitch {
                 self.state = SwitchState::Settled(ScreenTarget::Secondary);
                 true
             }
-            SwitchState::Settled(_) => false,
+            SwitchState::Settled(_) => had_glide,
         }
     }
 
@@ -616,16 +626,6 @@ impl ScreenSwitch {
         (travel_done && now_ns >= landed_ns).then_some(landed_ns)
     }
 
-    fn opening_done_ns(&self, now_ns: u64, motion: SharedElementMotion) -> Option<u64> {
-        let SwitchState::Opening { stand_in_ready_ns: Some(ready_ns), .. } = self.state else {
-            return None;
-        };
-        let landed_ns = self.opening_landed_ns(now_ns, motion)?;
-        let glide_end_ns = self.glide.map_or(0, |glide| glide.start_ns.saturating_add(dur_ns(motion.retarget_glide)));
-        let done_ns = ready_ns.max(landed_ns).max(glide_end_ns);
-        (now_ns >= done_ns).then_some(done_ns)
-    }
-
     pub fn primary_landed(&self, now_ns: u64, motion: SharedElementMotion) -> bool {
         match self.state {
             SwitchState::Settled(ScreenTarget::Primary) | SwitchState::Revealing(_) => true,
@@ -636,22 +636,31 @@ impl ScreenSwitch {
         }
     }
 
-    pub fn advance(&mut self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
+    pub fn advance(&mut self, now_ns: u64, motion: SharedElementMotion, release_primary: bool, interrupt_primary: bool) -> ScreenSwitchSample {
         let motion_ns = self.clock.advance(now_ns);
-        if let Some(done_ns) = self.opening_done_ns(motion_ns, motion)
-            && let SwitchState::Opening { element, canvas, reduced_motion, .. } = self.state
-        {
-            self.state = match element {
-                Some(el) => SwitchState::Revealing(RevealState {
-                    key: el.key,
-                    canvas,
-                    reveal_ns: done_ns,
-                    reduced_motion,
-                    hides_tile: el.on_screen,
-                }),
-                None => SwitchState::Settled(ScreenTarget::Primary),
-            };
-            self.glide = None;
+        if interrupt_primary && let SwitchState::Opening { element, start_p, start_v, .. } = &mut self.state {
+            (*start_p, *start_v, self.glide) = (1.0, 0.0, None);
+            if release_primary { *element = None; }
+        }
+        match self.state {
+            SwitchState::Opening { element, canvas, reduced_motion, .. }
+                if (element.is_none() || release_primary)
+                    && self.glide.is_none_or(|g| motion_ns >= g.start_ns.saturating_add(dur_ns(motion.retarget_glide)))
+                    && self.opening_landed_ns(motion_ns, motion).is_some() =>
+            {
+                self.state = match element {
+                    Some(el) => SwitchState::Revealing(RevealState {
+                        key: el.key, canvas, reveal_ns: motion_ns, reduced_motion, hides_tile: el.on_screen,
+                    }),
+                    None => SwitchState::Settled(ScreenTarget::Primary),
+                };
+                self.glide = None;
+            }
+            SwitchState::Revealing(_) if interrupt_primary && release_primary => {
+                self.state = SwitchState::Settled(ScreenTarget::Primary);
+                self.glide = None;
+            }
+            _ => {}
         }
         let sample = self.sample_at(motion_ns, motion);
         if !sample.active && !matches!(self.state, SwitchState::Settled(_)) {
@@ -685,39 +694,24 @@ impl ScreenSwitch {
                 start_v,
                 start_ns,
                 start_fades,
-                stand_in_ready_ns,
                 chrome_shown_ns,
                 reduced_motion,
             } => {
-                if let Some(done_ns) = self.opening_done_ns(now_ns, motion) {
-                    return match element {
-                        Some(el) => RevealState {
-                            key: el.key,
-                            canvas,
-                            reveal_ns: done_ns,
-                            reduced_motion,
-                            hides_tile: el.on_screen,
-                        }.sample(now_ns, motion),
-                        None => ScreenSwitchSample::settled(ScreenTarget::Primary),
-                    };
-                }
                 let (p, _, _) = travel(start_p, start_v, 1.0, start_ns, now_ns, reduced_motion, motion);
                 let chrome_ready = chrome_shown_ns.map_or(0.0, |shown_ns| smoothstep_01(1.0 - fraction(shown_ns.saturating_sub(now_ns), CHROME_FADE_NS)));
                 let fades_at = |p| Fades::at(p, ScreenTarget::Primary, reduced_motion, motion);
-                let now = fades_at(p);
-                let now = Fades { chrome: now.chrome.min(chrome_ready), ..now };
+                let mut fades = fades_at(p).continued_from(start_fades, fades_at(start_p), ScreenTarget::Primary);
+                fades.chrome = fades.chrome.min(chrome_ready);
                 ScreenSwitchSample {
                     target: ScreenTarget::Primary,
-                    awaits_primary: element.is_some() && stand_in_ready_ns.is_none(),
                     show_primary: true,
-                    ..Self::pose(element, canvas, p, now.continued_from(start_fades, fades_at(start_p), ScreenTarget::Primary), reduced_motion, motion)
+                    ..Self::pose(element, canvas, p, fades, reduced_motion, motion)
                 }
             }
             SwitchState::Revealing(reveal) => reveal.sample(now_ns, motion),
-            SwitchState::Closing { awaiting_hero: true, awaits_primary, .. } => ScreenSwitchSample {
+            SwitchState::Closing { awaiting_hero: true, .. } => ScreenSwitchSample {
                 active: true,
                 target: ScreenTarget::Secondary,
-                awaits_primary,
                 ..ScreenSwitchSample::settled(ScreenTarget::Primary)
             },
             SwitchState::Closing {
@@ -727,7 +721,6 @@ impl ScreenSwitch {
                 start_v,
                 start_ns,
                 start_fades,
-                awaits_primary,
                 reduced_motion,
                 ..
             } => {
@@ -740,7 +733,7 @@ impl ScreenSwitch {
                 }
                 let fades_at = |p| Fades::at(p, ScreenTarget::Secondary, reduced_motion, motion);
                 let fades = fades_at(p).continued_from(start_fades, fades_at(start_p), ScreenTarget::Secondary);
-                ScreenSwitchSample { awaits_primary, show_secondary: true, ..Self::pose(element, canvas, p, fades, reduced_motion, motion) }
+                ScreenSwitchSample { show_secondary: true, ..Self::pose(element, canvas, p, fades, reduced_motion, motion) }
             }
             SwitchState::Scrubbing { element, canvas, p, reduced_motion, .. } => {
                 let p = p.clamp(0.0, 1.0);
@@ -802,7 +795,6 @@ impl ScreenSwitch {
             hero_radius,
             hero_opacity,
             hero_progress,
-            awaits_primary: false,
             hides_tile,
             secondary_opacity,
             secondary_scale,
@@ -920,7 +912,6 @@ mod tests {
             let t0 = 1_000_000_000;
             if open {
                 switch.begin_open(Some((7, tile)), canvas, false, true, t0, motion);
-                switch.note_primary_ready(t0);
             } else {
                 switch.begin_close(Some((7, tile)), canvas, false, t0, motion);
             }
@@ -928,7 +919,7 @@ mod tests {
             let mut settled = None;
             for ms in (0..2_000).step_by(8) {
                 let now = t0 + ms * 1_000_000;
-                let sample = switch.advance(now, motion);
+                let sample = switch.advance(now, motion, true, false);
                 assert_ne!(sample.presence(start), Live, "{start:?} at {ms} ms: the screen being left takes no input: {sample:?}");
                 assert_eq!(sample.presence(end), Live, "{start:?} at {ms} ms: the screen it goes to takes input from the start");
                 if ms == 0 {
@@ -945,7 +936,12 @@ mod tests {
 
     fn frame(sw: &mut ScreenSwitch, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
         sw.note_frame_tick();
-        sw.advance(now_ns, motion)
+        sw.advance(now_ns, motion, false, false)
+    }
+
+    fn frame_ready(sw: &mut ScreenSwitch, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
+        sw.note_frame_tick();
+        sw.advance(now_ns, motion, true, false)
     }
 
     fn reporting_switch(target: ScreenTarget, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitch {
@@ -1020,14 +1016,14 @@ mod tests {
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
         let mut sw = reporting_switch(ScreenTarget::Secondary, 0, motion);
         sw.begin_open(Some((3, Some(tile))), canvas, false, true, 0, motion);
-        let first = sw.advance(0, motion);
+        let first = sw.advance(0, motion, false, false);
         let mut reference = reporting_switch(ScreenTarget::Secondary, 0, motion);
         reference.begin_open(Some((3, Some(tile))), canvas, false, true, 0, motion);
         assert_eq!(first, frame(&mut reference, 0, motion));
 
         for step in 1..=5 {
             let now_ns = step * 35_000_000;
-            assert_eq!(sw.advance(now_ns, motion), first, "cold-open unticked rebuild {step}");
+            assert_eq!(sw.advance(now_ns, motion, false, false), first, "cold-open unticked rebuild {step}");
             assert_eq!(sw.sample(now_ns + 1_000_000, motion), first, "cold-open sample {step}");
         }
 
@@ -1037,7 +1033,7 @@ mod tests {
 
         for step in 1..=5 {
             let now_ns = 200_000_000 + step * 35_000_000;
-            assert_eq!(sw.advance(now_ns, motion), one_step, "mid-flight unticked rebuild {step}");
+            assert_eq!(sw.advance(now_ns, motion, false, false), one_step, "mid-flight unticked rebuild {step}");
         }
 
         let after_second_tick = frame(&mut sw, 500_000_000, motion);
@@ -1054,23 +1050,21 @@ mod tests {
         let step_ns = 17_000_000u64;
         let mut steady = reporting_switch(ScreenTarget::Secondary, 1_000_000_000, motion);
         steady.begin_open(Some((7, Some(tile))), canvas, false, true, t0, motion);
-        let steady_first = frame(&mut steady, t0, motion);
-        steady.note_primary_ready(t0);
+        let steady_first = frame_ready(&mut steady, t0, motion);
         let expected_steps = (1..=120u64)
-            .find(|&step| !frame(&mut steady, t0 + step * step_ns, motion).active)
+            .find(|&step| !frame_ready(&mut steady, t0 + step * step_ns, motion).active)
             .expect("steady switch must settle");
 
         let mut sw = reporting_switch(ScreenTarget::Secondary, 1_000_000_000, motion);
         sw.begin_open(Some((7, Some(tile))), canvas, false, true, t0, motion);
-        let first = sw.advance(t0, motion);
+        let first = sw.advance(t0, motion, true, false);
         assert_eq!(first, steady_first);
-        assert_eq!(sw.advance(t0, motion), first, "same-now unticked rebuild holds first pose");
-        sw.note_primary_ready(t0);
+        assert_eq!(sw.advance(t0, motion, true, false), first, "same-now unticked rebuild holds first pose");
 
         let mut prev = first;
         let mut settled_step = None;
         for step in 1..=120u64 {
-            let next = frame(&mut sw, t0 + step * step_ns, motion);
+            let next = frame_ready(&mut sw, t0 + step * step_ns, motion);
             if !next.active {
                 settled_step = Some(step);
                 break;
@@ -1091,9 +1085,9 @@ mod tests {
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
         let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
         sw.begin_open(Some((3, Some(tile))), canvas, false, true, 0, motion);
-        sw.note_primary_ready(0);
-        sw.advance(0, motion);
-        assert!(!sw.advance(2_000_000_000, motion).active, "an unticked host never freezes the switch");
+        sw.advance(0, motion, true, false);
+        sw.advance(1_000_000_000, motion, true, false);
+        assert!(!sw.advance(2_000_000_000, motion, true, false).active, "an unticked host never freezes the switch");
     }
 
     #[test]
@@ -1106,22 +1100,23 @@ mod tests {
 
         let mut prev_w = tile.width;
         for step in 0..=52 {
-            let s = sw.advance(1_000_000 + step * 10_000_000, motion);
+            let s = sw.advance(1_000_000 + step * 10_000_000, motion, false, false);
             assert!(s.hide_live_canvas, "step {step}: live canvas stays hidden until ready");
             let rect = s.hero_rect.unwrap();
             assert!(rect.width >= prev_w - 0.001 && rect.width <= canvas.width + 0.001);
             prev_w = rect.width;
         }
 
-        let held = sw.advance(1_000_000 + 600_000_000, motion);
+        let held = sw.advance(1_000_000 + 600_000_000, motion, false, false);
         assert!(held.active, "hero stays pinned until primary canvas presents");
         assert!(held.hide_live_canvas);
         assert_eq!(held.hero_rect, Some(canvas));
         assert_eq!(held.hero_opacity, 1.0);
 
         let ready_ns = 1_000_000 + 600_000_000;
-        sw.note_primary_ready(ready_ns);
-        let mut previous = held.hero_opacity;
+        let first_reveal = sw.advance(ready_ns, motion, true, false);
+        assert!(first_reveal.active && !first_reveal.hide_live_canvas && first_reveal.hero_opacity == 1.0);
+        let mut previous = first_reveal.hero_opacity;
         for step in 1..60 {
             let fading = sw.sample(ready_ns + step * 8_000_000, motion);
             assert!(fading.active && !fading.hide_live_canvas && fading.hero_opacity <= previous, "{step}: {fading:?}");
@@ -1130,11 +1125,10 @@ mod tests {
         let mid_fade = sw.sample(ready_ns + 100_000_000, motion);
         assert!(mid_fade.hero_opacity > 0.2 && mid_fade.hero_opacity < 0.8, "the stand-in fades on the flight's clock: {mid_fade:?}");
 
-        let done = sw.advance(ready_ns + dur_ns(motion.open), motion);
+        let done = sw.advance(ready_ns + dur_ns(motion.open), motion, true, false);
         assert!(!done.active);
         assert!(!done.hide_live_canvas);
         assert_eq!(done.target, ScreenTarget::Primary);
-
     }
 
     #[test]
@@ -1150,40 +1144,41 @@ mod tests {
         };
 
         let mut early = opened();
-        early.note_primary_ready(1_000_000 + 80_000_000);
-        assert!(early.advance(1_000_000 + 120_000_000, motion).hide_live_canvas, "the canvas stays hidden while the preview flies");
-        let landed = early.advance(landing_ns, motion);
+        assert!(early.advance(1_000_000 + 120_000_000, motion, true, false).hide_live_canvas, "the canvas stays hidden while the preview flies");
+        let landed = early.advance(landing_ns, motion, true, false);
         assert!(landed.active && !landed.hide_live_canvas && landed.hero_rect == Some(canvas) && landed.hero_opacity > 0.9, "a canvas ready before landing dissolves in, never cuts: {landed:?}");
         let dissolving = early.sample(landing_ns + 100_000_000, motion);
-        assert!(dissolving.hero_opacity > 0.05 && dissolving.hero_opacity < 0.6, "{dissolving:?}");
+        assert!(dissolving.hero_opacity > 0.05 && dissolving.hero_opacity < 0.8, "{dissolving:?}");
 
         let mut pending = opened();
         let hold_ns = landing_ns + 2_000_000_000;
         for t in (landing_ns..hold_ns).step_by(FRAME_NS as usize) {
-            let held = pending.advance(t, motion);
+            let held = pending.advance(t, motion, false, false);
             assert!(held.active && held.hide_live_canvas && held.hero_opacity == 1.0 && held.hero_rect == Some(canvas), "the landed preview holds while tiles are pending at {t}: {held:?}");
         }
-        pending.note_primary_ready(hold_ns);
+        let start_reveal = pending.advance(hold_ns, motion, true, false);
+        assert!(start_reveal.active && !start_reveal.hide_live_canvas && start_reveal.hero_opacity == 1.0);
         let fading = pending.sample(hold_ns + 100_000_000, motion);
-        assert!(!fading.hide_live_canvas && fading.hero_opacity > 0.05 && fading.hero_opacity < 0.6, "{fading:?}");
-        assert!(!pending.advance(hold_ns + dur_ns(motion.open), motion).active);
+        assert!(!fading.hide_live_canvas && fading.hero_opacity > 0.05 && fading.hero_opacity < 0.8, "{fading:?}");
+        assert!(!pending.advance(hold_ns + dur_ns(motion.open), motion, true, false).active);
 
         let mut slow = opened();
         for t in (landing_ns..landing_ns + 6_000_000_000).step_by(FRAME_NS as usize) {
-            let held = slow.advance(t, motion);
+            let held = slow.advance(t, motion, false, false);
             assert!(held.active && held.hide_live_canvas && held.hero_opacity == 1.0, "a slow canvas keeps the preview over it until it is ready, at {t}: {held:?}");
         }
 
         let mut touched = opened();
-        touched.advance(landing_ns + 300_000_000, motion);
+        touched.advance(landing_ns + 300_000_000, motion, false, false);
         assert!(touched.snap_for_input());
-        let revealed = touched.advance(landing_ns + 300_000_000 + FRAME_NS, motion);
-        assert!(!revealed.active && !revealed.hide_live_canvas && revealed.target == ScreenTarget::Primary, "input during the hold reveals the canvas at once: {revealed:?}");
+        assert!(touched.advance(landing_ns + 300_000_000 + FRAME_NS, motion, false, false).hide_live_canvas);
+        let revealed = touched.advance(landing_ns + 300_000_000 + 2 * FRAME_NS, motion, true, true);
+        assert!(!revealed.active && !revealed.hide_live_canvas && revealed.target == ScreenTarget::Primary, "permitted interruption during the hold reveals the canvas at once: {revealed:?}");
 
         let mut back = opened();
-        back.advance(landing_ns + 300_000_000, motion);
+        back.advance(landing_ns + 300_000_000, motion, false, false);
         back.begin_close(Some((8, Some(tile))), canvas, false, landing_ns + 300_000_000, motion);
-        let returning = back.advance(landing_ns + 300_000_000 + 4 * FRAME_NS, motion);
+        let returning = back.advance(landing_ns + 300_000_000 + 4 * FRAME_NS, motion, false, false);
         assert!(returning.active && returning.target == ScreenTarget::Secondary && returning.hero_opacity == 1.0, "{returning:?}");
         assert!(returning.hero_rect.unwrap().width < canvas.width && returning.hero_rect.unwrap().width > tile.width, "Back during the hold flies the preview home: {returning:?}");
     }
@@ -1225,7 +1220,7 @@ mod tests {
         sw.await_close_hero();
         let at_rest = ScreenSwitchSample { active: true, target: ScreenTarget::Secondary, ..ScreenSwitchSample::settled(ScreenTarget::Primary) };
         for step in 0..40 {
-            assert_eq!(sw.advance(step * 10_000_000, motion), at_rest, "step {step}");
+            assert_eq!(sw.advance(step * 10_000_000, motion, false, false), at_rest, "step {step}");
         }
         let ready_ns = 400_000_000;
         sw.note_close_hero_ready(ready_ns);
@@ -1235,7 +1230,7 @@ mod tests {
             let now = ready_ns + step * 8_000_000;
             assert_eq!(sw.sample(now, motion), flying.sample(now, motion), "step {step}");
         }
-        assert!(!sw.advance(ready_ns + dur_ns(motion.close), motion).active);
+        assert!(!sw.advance(ready_ns + dur_ns(motion.close), motion, false, false).active);
 
         let mut reversing = ScreenSwitch::new(ScreenTarget::Secondary);
         reversing.begin_open(Some((11, Some(tile))), canvas, false, true, 0, motion);
@@ -1310,7 +1305,7 @@ mod tests {
         let after_rotate = sw.sample(rev_t + 100_000_000, motion);
         assert!(after_rotate.active);
 
-        let settled = sw.advance(rev_t + 700_000_000, motion);
+        let settled = sw.advance(rev_t + 700_000_000, motion, false, false);
         assert!(!settled.active);
         assert_eq!(settled.target, ScreenTarget::Secondary);
     }
@@ -1336,13 +1331,13 @@ mod tests {
         assert!(travel_end_ns > glide_ns, "close travel must outlast a late retarget window");
 
         let retarget_ns = travel_end_ns - glide_ns / 3;
-        let _ = sw.advance(retarget_ns, motion);
+        let _ = sw.advance(retarget_ns, motion, false, false);
         let before = sw.sample(retarget_ns, motion).hero_rect.expect("hero before retarget");
         sw.retarget(Some(slot_one), canvas, retarget_ns, motion);
         assert_eq!(sw.sample(retarget_ns, motion).hero_rect, Some(before), "retarget starts continuously where hero was");
 
         let repeat_ns = retarget_ns + glide_ns / 2;
-        let _ = sw.advance(repeat_ns, motion);
+        let _ = sw.advance(repeat_ns, motion, false, false);
         let mid_before_repeat = sw.sample(repeat_ns, motion);
         assert!(mid_before_repeat.active, "close must stay active past travel_end while glide finishes");
         let probe = sw;
@@ -1353,7 +1348,7 @@ mod tests {
             "unchanged repeat retarget must not alter glide trajectory"
         );
 
-        let before_glide_end = sw.advance(retarget_ns + glide_ns - 8_000_000, motion);
+        let before_glide_end = sw.advance(retarget_ns + glide_ns - 8_000_000, motion, false, false);
         assert!(before_glide_end.active, "must still be gliding just before glide deadline");
         let last_rect = before_glide_end.hero_rect.expect("hero rect near end of glide");
         assert!(
@@ -1361,7 +1356,7 @@ mod tests {
             "last hero frame {last_rect:?} must reach new slot {slot_one:?}"
         );
 
-        let settled = sw.advance(retarget_ns + glide_ns + 1_000_000, motion);
+        let settled = sw.advance(retarget_ns + glide_ns + 1_000_000, motion, false, false);
         assert!(!settled.active, "unchanged repeat retarget must not extend glide deadline");
         assert_eq!(settled.target, ScreenTarget::Secondary);
     }
@@ -1379,19 +1374,19 @@ mod tests {
         assert_eq!(sw.sample(ready_ns, motion).hero_rect, Some(stand_in));
 
         sw.retarget_open_canvas(loaded, ready_ns, motion);
-        sw.note_primary_ready(ready_ns);
         assert_eq!(sw.sample(ready_ns, motion).hero_rect, Some(stand_in), "the glide starts where the hero is");
         let mut previous = stand_in.width;
         for step in 1..(glide_ns / 8_000_000) {
-            let sample = sw.sample(ready_ns + step * 8_000_000, motion);
+            let sample = sw.advance(ready_ns + step * 8_000_000, motion, true, false);
             let width = sample.hero_rect.expect("hero stays up while it glides").width;
             assert!(width >= previous && width - previous <= (loaded.width - stand_in.width) * 0.5, "{previous} to {width}");
             assert!(sample.hide_live_canvas && sample.hero_opacity == 1.0, "{sample:?}");
             previous = width;
         }
-        let landed = sw.sample(ready_ns + glide_ns, motion);
+        let landed = sw.advance(ready_ns + glide_ns, motion, true, false);
         assert_eq!(landed.hero_rect, Some(loaded));
-        assert!(!sw.advance(ready_ns + glide_ns + dur_ns(motion.open), motion).active);
+        assert!(!landed.hide_live_canvas);
+        assert!(!sw.advance(ready_ns + glide_ns + dur_ns(motion.open), motion, true, false).active);
     }
 
     #[test]
@@ -1424,7 +1419,8 @@ mod tests {
         cancelled.cancel_scrub(10_000_000, motion);
         assert_eq!(cancelled.target(), ScreenTarget::Primary);
         cancelled.snap_for_input();
-        assert!(!cancelled.is_animating());
+        assert!(!cancelled.advance(10_000_000, motion, true, false).hide_live_canvas);
+        assert!(!cancelled.advance(10_000_000 + dur_ns(motion.open), motion, true, false).active);
 
         let mut reduced = ScreenSwitch::new(ScreenTarget::Secondary);
         reduced.begin_open(Some((5, Some(tile))), canvas, true, true, 0, motion);
@@ -1432,9 +1428,9 @@ mod tests {
         assert_eq!(mid.hero_rect, Some(canvas));
         assert_eq!(mid.secondary_scale, 1.0);
         assert_eq!(mid.primary_chrome_scale, 1.0);
-        reduced.note_primary_ready(0);
-        assert!(!reduced.sample(dur_ns(motion.reduced_fade), motion).hide_live_canvas);
-        assert!(!reduced.advance(2 * dur_ns(motion.reduced_fade), motion).active);
+        assert!(reduced.advance(dur_ns(motion.reduced_fade), motion, false, false).hide_live_canvas);
+        assert!(!reduced.advance(dur_ns(motion.reduced_fade), motion, true, false).hide_live_canvas);
+        assert!(!reduced.advance(2 * dur_ns(motion.reduced_fade), motion, true, false).active);
     }
 
     const FRAME_NS: u64 = 16_666_667;
@@ -1445,12 +1441,12 @@ mod tests {
         samples: Vec<(u64, f32, ScreenSwitchSample)>,
     }
 
-    fn timeline(sw: ScreenSwitch, opening: bool, motion: SharedElementMotion) -> Timeline {
+    fn timeline(mut sw: ScreenSwitch, opening: bool, motion: SharedElementMotion) -> Timeline {
         let mut samples = Vec::new();
         let mut landed_ns = None;
         for step in 0..=250 {
             let t = step * SAMPLE_NS;
-            let s = sw.sample(t, motion);
+            let s = sw.advance(t, motion, true, false);
             let travel = match (s.active, opening) {
                 (false, _) => 1.0,
                 (true, true) => 1.0 - s.hero_progress,
@@ -1492,7 +1488,6 @@ mod tests {
         for tile_rect in [Some(Rect::new(40.0, 80.0, 200.0, 150.0)), None] {
             let mut open = ScreenSwitch::new(ScreenTarget::Secondary);
             open.begin_open(Some((1, tile_rect)), canvas, false, true, 0, motion);
-            open.note_primary_ready(0);
             let open = timeline(open, true, motion);
             let mut close = ScreenSwitch::new(ScreenTarget::Primary);
             close.begin_close(Some((1, tile_rect)), canvas, false, 0, motion);
@@ -1537,13 +1532,12 @@ mod tests {
                     if !before.has_layout_motion() { continue; }
                     if opening {
                         sw.begin_open(Some((1, tile)), canvas, reduced, true, turn, motion);
-                        sw.note_primary_ready(turn);
                     } else {
                         sw.begin_close(Some((1, tile)), canvas, reduced, turn, motion);
                     }
                     let mut previous = fades(before);
                     for step in 0..90 {
-                        let next = fades(sw.sample(turn + step * FRAME_NS / 2, motion));
+                        let next = fades(sw.advance(turn + step * FRAME_NS / 2, motion, true, false));
                         let moved = (next[0] - previous[0]).abs().max((next[1] - previous[1]).abs());
                         assert!(moved < if step == 0 { 1e-5 } else { 0.35 },
                             "opening={opening} reduced={reduced} turned at {turn_ms} ms, step {step}: {previous:?} to {next:?}");
@@ -1563,19 +1557,16 @@ mod tests {
         for reduced in [false, true] {
             let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
             sw.begin_open(Some((1, tile)), canvas, reduced, false, 0, motion);
-            assert!(sw.sample(0, motion).awaits_primary);
-            sw.note_primary_ready(0);
-            assert!(!sw.sample(0, motion).awaits_primary);
             let late = 2_000_000_000;
             for t in (0..=late).step_by(FRAME_NS as usize) {
-                let s = sw.advance(t, motion);
+                let s = sw.advance(t, motion, true, false);
                 assert!(s.primary_chrome_opacity == 0.0 && s.hide_live_canvas, "reduced={reduced} at {t}: {s:?}");
             }
             sw.note_chrome_ready(late);
             sw.note_chrome_ready(late + CHROME_FADE_NS / 2);
             let half = sw.sample(late + CHROME_FADE_NS / 2, motion);
             assert!((half.primary_chrome_opacity - 0.5).abs() < 1e-5 && half.hide_live_canvas, "{half:?}");
-            let shown = sw.advance(late + CHROME_FADE_NS, motion);
+            let shown = sw.advance(late + CHROME_FADE_NS, motion, true, false);
             assert!(shown.primary_chrome_opacity == 1.0 && !shown.hide_live_canvas, "{shown:?}");
         }
     }
@@ -1593,8 +1584,7 @@ mod tests {
                 while sw.is_animating() && t < 3_000_000_000 {
                     if t >= 100_000_000 { sw.note_chrome_ready(t); }
                     if t == 30 * FRAME_NS { sw.rebind_open(2, canvas.scale_about_center(0.9), t, motion); }
-                    if t >= 900_000_000 { sw.note_primary_ready(t); }
-                    shown.push(sw.advance(t, motion).primary_chrome_opacity);
+                    shown.push(sw.advance(t, motion, t >= 900_000_000, false).primary_chrome_opacity);
                     t += FRAME_NS;
                 }
                 assert!(!sw.is_animating() && shown.windows(2).all(|w| w[1] >= w[0]), "reduced={reduced} ready={chrome_ready}: {shown:?}");
@@ -1614,7 +1604,6 @@ mod tests {
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
         let mut open = ScreenSwitch::new(ScreenTarget::Secondary);
         open.begin_open(Some((1, Some(tile))), canvas, true, true, 0, motion);
-        open.note_primary_ready(0);
         let mut close = ScreenSwitch::new(ScreenTarget::Primary);
         close.begin_close(Some((1, Some(tile))), canvas, true, 0, motion);
         for (line, opening) in [(timeline(open, true, motion), true), (timeline(close, false, motion), false)] {
@@ -1632,36 +1621,25 @@ mod tests {
     }
 
     #[test]
-    fn opening_and_revealing_handoff_produce_identical_samples() {
+    fn opening_and_revealing_handoff_starts_on_advance_without_backdating() {
         let motion = MotionTokens::DEFAULT.shared_element();
         let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
         for reduced in [false, true] {
-            let mut opening = ScreenSwitch::new(ScreenTarget::Secondary);
-            opening.begin_open(Some((9, Some(tile))), canvas, reduced, true, 0, motion);
-            opening.note_primary_ready(0);
-            let mut handoff_ns = None;
-            for step in 1..60u64 {
-                let t = step * FRAME_NS;
-                let s = opening.sample(t, motion);
-                if s.active && !s.has_layout_motion() {
-                    handoff_ns = Some(t);
-                    break;
-                }
+            let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+            sw.begin_open(Some((9, Some(tile))), canvas, reduced, true, 0, motion);
+            let stalled_t = 2_000_000_000u64;
+            assert!(sw.sample(stalled_t, motion).hide_live_canvas, "read-only sample never speculatively reveals");
+            let first = sw.advance(stalled_t, motion, true, false);
+            assert!(first.active && !first.hide_live_canvas && first.hero_opacity == 1.0, "reduced={reduced}: reveal begins at first permitted sample without backdating: {first:?}");
+            assert!(!sw.has_layout_motion() && sw.is_animating());
+            let mut prev = first.hero_opacity;
+            for delta_ms in [16u64, 48, 100, 180, 250, 320, 520] {
+                let s = sw.advance(stalled_t + delta_ms * 1_000_000, motion, true, false);
+                assert!(s.hero_opacity <= prev + 1e-6);
+                prev = s.hero_opacity;
             }
-            let t0 = handoff_ns.expect("handoff instant");
-            let mut revealing = opening;
-            let _ = revealing.advance(t0, motion);
-            assert!(opening.has_layout_motion(), "unadvanced Opening stays Opening");
-            assert!(!revealing.has_layout_motion(), "advanced copy transitioned to Revealing");
-            for delta_ms in [0u64, 1, 16, 48, 100, 180, 220, 250, 299, 300, 320, 520] {
-                let t = t0 + delta_ms * 1_000_000;
-                assert_eq!(
-                    opening.sample(t, motion),
-                    revealing.sample(t, motion),
-                    "reduced={reduced} delta_ms={delta_ms}: Opening and Revealing must match bit-for-bit"
-                );
-            }
+            assert!(!sw.is_animating());
         }
     }
 
@@ -1682,7 +1660,7 @@ mod tests {
                     sw.retarget(Some(first_card), resized, t, motion);
                     assert_eq!(sw.hero_key(), None);
                 }
-                let s = sw.advance(t, motion);
+                let s = sw.advance(t, motion, false, false);
                 if s.active {
                     saw_mid = true;
                     assert_eq!(s.hero_key, None);
@@ -1703,7 +1681,7 @@ mod tests {
             assert_eq!(sw.hero_key(), None);
             let mut reopened = false;
             for step in 0..=250 {
-                let s = sw.advance(2_000_000_000 + step * SAMPLE_NS, motion);
+                let s = sw.advance(2_000_000_000 + step * SAMPLE_NS, motion, false, false);
                 assert!(s.hero_rect.is_none() && !s.hides_tile && !s.hide_live_canvas);
                 if !s.active {
                     assert_eq!(s.target, ScreenTarget::Primary);
@@ -1722,7 +1700,7 @@ mod tests {
             cancelled.cancel_scrub(16_000_000, motion);
             let mut settled_primary = false;
             for step in 1..=250 {
-                let s = cancelled.advance(16_000_000 + step * SAMPLE_NS, motion);
+                let s = cancelled.advance(16_000_000 + step * SAMPLE_NS, motion, true, false);
                 assert!(s.hero_rect.is_none() && !s.hides_tile && !s.hide_live_canvas);
                 if !s.active {
                     assert_eq!(s.target, ScreenTarget::Primary);
@@ -1735,7 +1713,7 @@ mod tests {
             scrub.commit_scrub(16_000_000, motion);
             let mut settled_secondary = false;
             for step in 1..=250 {
-                let s = scrub.advance(16_000_000 + step * SAMPLE_NS, motion);
+                let s = scrub.advance(16_000_000 + step * SAMPLE_NS, motion, false, false);
                 if s.active {
                     assert!(s.hero_rect.is_none() && !s.hides_tile && !s.hide_live_canvas);
                 } else {
@@ -1763,27 +1741,89 @@ mod tests {
             let mut t = 0u64;
             for _ in 0..80 {
                 t += FRAME_NS;
-                let _ = sw.advance(t, motion);
+                let _ = sw.advance(t, motion, false, false);
                 assert!(!sw.primary_landed(t, motion), "reduced={reduced}: chrome not ready yet");
             }
 
             sw.note_chrome_ready(t);
             assert!(!sw.primary_landed(t, motion));
             t += CHROME_FADE_NS;
-            let _ = sw.advance(t, motion);
+            let _ = sw.advance(t, motion, false, false);
             assert!(sw.primary_landed(t, motion), "reduced={reduced}: landed once travel and chrome finish");
-            assert!(sw.is_animating(), "reduced={reduced}: still waiting for primary ready");
+            assert!(sw.is_animating() && !sw.needs_tick(motion), "reduced={reduced}: stationary hold stops ticking without retiring");
 
             sw.retarget_open_canvas(resized, t, motion);
             assert!(sw.primary_landed(t, motion), "reduced={reduced}: retarget glide must not un-land primary");
 
-            sw.note_primary_ready(t);
             t += FRAME_NS * 10;
-            let _ = sw.advance(t, motion);
+            let _ = sw.advance(t, motion, true, false);
             assert!(sw.primary_landed(t, motion), "reduced={reduced}: stays landed during reveal");
 
             sw.begin_close(Some((7, Some(tile))), resized, reduced, t, motion);
             assert!(!sw.primary_landed(t, motion), "reduced={reduced}: closing un-lands primary");
         }
+    }
+
+    #[test]
+    fn snap_and_interruption_preserve_unready_preview_and_cold_chrome_without_jumping() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 120.0, 220.0, 160.0);
+        let canvas = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        for reduced in [false, true] {
+            let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+            sw.begin_open(Some((7, Some(tile))), canvas, reduced, false, 0, motion);
+            let _ = sw.advance(60_000_000, motion, false, false);
+            assert!(sw.snap_for_input());
+            let snapped = sw.sample(60_000_000, motion);
+            assert!(snapped.active && snapped.hide_live_canvas, "reduced={reduced}: snap keeps preview covering canvas: {snapped:?}");
+            assert_eq!(snapped.primary_chrome_opacity, 0.0, "reduced={reduced}: cold chrome must not jump on snap: {snapped:?}");
+            assert!(!sw.snap_for_input(), "second snap at rest is a no-op");
+
+            let cut_unready = sw.advance(76_000_000, motion, false, true);
+            assert!(cut_unready.active && cut_unready.hide_live_canvas && cut_unready.primary_chrome_opacity == 0.0);
+
+            let exposed = sw.advance(92_000_000, motion, true, true);
+            assert!(exposed.active && !exposed.hide_live_canvas && exposed.hero_rect.is_none() && exposed.primary_chrome_opacity == 0.0, "reduced={reduced}: permitted interruption exposes live without jumping cold chrome: {exposed:?}");
+            sw.note_chrome_ready(100_000_000);
+            let half = sw.advance(100_000_000 + CHROME_FADE_NS / 2, motion, true, true);
+            assert!(half.active && !half.hide_live_canvas && (half.primary_chrome_opacity - 0.5).abs() < 1e-4);
+            let done = sw.advance(100_000_000 + CHROME_FADE_NS, motion, true, true);
+            assert!(!done.active && done.target == ScreenTarget::Primary && done.primary_chrome_opacity == 1.0);
+
+            let mut dissolving = ScreenSwitch::new(ScreenTarget::Secondary);
+            dissolving.begin_open(Some((7, Some(tile))), canvas, reduced, true, 0, motion);
+            let t_rev = 600_000_000u64;
+            let rev = dissolving.advance(t_rev, motion, true, false);
+            assert!(rev.active && !rev.hide_live_canvas && dissolving.needs_tick(motion));
+            let cut = dissolving.advance(t_rev + FRAME_NS, motion, true, true);
+            assert!(!cut.active && cut.target == ScreenTarget::Primary && !dissolving.is_animating(), "reduced={reduced}: interruption during dissolve settles at once");
+        }
+    }
+
+    #[test]
+    fn back_during_resize_glide_keeps_hero_rect_continuous() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 120.0, 220.0, 160.0);
+        let canvas_a = Rect::new(0.0, 0.0, 1000.0, 700.0);
+        let canvas_b = Rect::new(0.0, 0.0, 1400.0, 900.0);
+        let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+        sw.begin_open(Some((7, Some(tile))), canvas_a, false, true, 0, motion);
+        let hold_ns = 900_000_000u64;
+        let held = sw.advance(hold_ns, motion, false, false);
+        assert!(held.active && held.hide_live_canvas);
+        sw.retarget_open_canvas(canvas_b, hold_ns, motion);
+        let mid_ns = hold_ns + dur_ns(motion.retarget_glide) / 2;
+        let before = sw.advance(mid_ns, motion, false, false).hero_rect.expect("mid-glide hero rect");
+        assert!((before.width - canvas_b.width).abs() > 20.0, "must be halfway through resize glide: {before:?}");
+
+        sw.begin_close(Some((7, Some(tile))), canvas_b, false, mid_ns, motion);
+        let first_close = sw.advance(mid_ns, motion, true, false).hero_rect.expect("first closing hero rect");
+        assert!(
+            (first_close.x - before.x).abs() < 0.5
+                && (first_close.y - before.y).abs() < 0.5
+                && (first_close.width - before.width).abs() < 0.5
+                && (first_close.height - before.height).abs() < 0.5,
+            "first closing frame jumped from {before:?} to {first_close:?}"
+        );
     }
 }

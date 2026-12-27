@@ -976,14 +976,13 @@ impl Cache {
         let authored=frame.authored_revision(expression).ok()?;
         Some((frame,authored))
     }
-    pub fn presentation(&self)->Option<PresentedPage<'_>> {self.presentation_over(self.plan.bounds)}
-    pub(crate) fn presented_page(&self,visible:PixelRect)->Option<PresentedPage<'_>> {self.presentable()?.presentation_over(visible)}
-    pub(crate) fn shows_whole(&self,visible:PixelRect)->bool {self.presentation_over(visible).is_some_and(|page|!page.holes)}
-    fn presentation_over(&self,visible:PixelRect)->Option<PresentedPage<'_>> {
+    pub fn presentation(&self)->Option<PresentedPage<'_>> {self.presentation_over(self.plan.bounds,true)}
+    pub(crate) fn presented_page(&self,visible:PixelRect)->Option<PresentedPage<'_>> {self.presentable().and_then(|s|s.presentation_over(visible,std::ptr::eq(s,self)))}
+    fn presentation_over(&self,visible:PixelRect,current:bool)->Option<PresentedPage<'_>> {
         let root=self.pixels.committed_root()?;
         let next=self.pixels.committed_next().unwrap_or(root);
         let holes=!root.draws(visible);
-        Some(PresentedPage {holes,detail:Some([root,next]),stand_in:self.stand_in(visible).filter(|_|holes),geometry:&self.geometry})
+        Some(PresentedPage {holes,whole:current && !holes,detail:Some([root,next]),stand_in:self.stand_in(visible).filter(|_|holes),geometry:&self.geometry})
     }
     #[cfg(test)]
     pub fn view(&self) -> &wgpu::TextureView {&self.pixels.root().expect("composition target").view}

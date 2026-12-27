@@ -53,7 +53,7 @@ impl ComposedFrame {
     }
 
     pub fn self_contained_ui(&self) -> bool {
-        self.covers_canvas || self.hides_content || self.chrome.as_ref().is_some_and(|c| c.still.is_some())
+        self.covers_canvas || self.hides_content
     }
 
     pub fn needs_artwork_source(&self) -> bool {

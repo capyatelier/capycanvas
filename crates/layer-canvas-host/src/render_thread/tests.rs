@@ -2605,7 +2605,7 @@ fn a_frame_drawn_in_a_hidden_window_keeps_its_slot_until_the_gpu_finishes_it() {
     let mut harness = QuietWorker::start([256, 256], false);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let slots = |harness: &QuietWorker| harness.worker.in_flight.load(Ordering::Acquire);
-    while slots(&harness) != 0 || !harness.worker.drawing_presented() {
+    while slots(&harness) != 0 || harness.worker.presented_receipt().is_none() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -3301,23 +3301,6 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
 }
 
 #[test]
-fn composed_present_selector_routes_covered_gallery_to_ui_alone_and_preserves_flights_and_pending_work() {
-    let view = ViewState { width_px: 128, height_px: 128, document_to_surface: [1., 0., 0., 1., 0., 0.] };
-    assert_eq!(select_composed_present(true, false, false, false, Some(view), true), ComposedPresent::Ui { draw_held: false });
-    assert_eq!(select_composed_present(false, true, true, true, Some(view), true), ComposedPresent::Ui { draw_held: false });
-    assert_eq!(select_composed_present(false, true, true, true, Some(view), false), ComposedPresent::Ui { draw_held: false });
-    assert_eq!(select_composed_present(false, true, false, true, Some(view), true), ComposedPresent::Canvas(view));
-    assert_eq!(select_composed_present(false, true, false, true, Some(view), false), ComposedPresent::Wait);
-    assert_eq!(select_composed_present(false, false, true, true, Some(view), true), ComposedPresent::Canvas(view));
-    assert_eq!(select_composed_present(false, false, true, true, Some(view), false), ComposedPresent::Wait);
-    assert_eq!(select_composed_present(false, true, true, false, Some(view), true), ComposedPresent::Canvas(view));
-    assert_eq!(select_composed_present(false, true, true, false, Some(view), false), ComposedPresent::Wait);
-    assert_eq!(select_composed_present(false, true, false, true, None, true), ComposedPresent::Ui { draw_held: true });
-    assert_eq!(select_composed_present(false, false, true, true, None, true), ComposedPresent::Ui { draw_held: true });
-    assert_eq!(select_composed_present(false, true, true, false, None, true), ComposedPresent::Ui { draw_held: true });
-}
-
-#[test]
 fn a_covered_gallery_frame_presents_ui_alone_while_uncovered_and_pending_work_present_canvas() {
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
@@ -3407,7 +3390,7 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
     let chrome = Arc::new(PublishedLayer::default());
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
         platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), Arc::default()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
-    chrome.publish(&texture, 0);
+    chrome.publish_flags(&texture, 0, [96, 64], 1.0, false, true);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the launch cover presents before the canvas has a document");
     drop(worker.stop());
 }
@@ -3438,7 +3421,7 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
         platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Woken(woken)), Default::default(), localization, None, Some(chrome.clone())).unwrap();
     *chrome.fallbacks.lock().unwrap() = vec![(region, [0.5, 0.5, 0.5, 1.])];
-    chrome.publish(&texture, 0);
+    chrome.publish_flags(&texture, 0, [96, 64], 1.0, false, true);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the first UI frame presents before the canvas has a document");
     let [corner, inside] = texels.lock().unwrap().take().unwrap()[0];
     assert_eq!(corner[3], 0, "the first frame of a floating window leaves the area outside its rounded corner transparent: {corner:?}");
@@ -3459,7 +3442,7 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
     }));
     while presented_rx.try_recv().is_ok() {}
     *texels.lock().unwrap() = Some(Vec::new());
-    chrome.publish(&texture, 0);
+    chrome.publish_flags(&texture, 0, [96, 64], 1.0, false, true);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok());
     drop(worker.stop());
     let [_, glass] = *texels.lock().unwrap().take().unwrap().last().unwrap();
@@ -3523,7 +3506,7 @@ impl ArtworkGlassWorker {
             blurs_artwork: true, revision, surround: [0., 0., 0., 1.], backdrops: vec![self.region], elevated_backdrops: Vec::new(),
             style: Default::default(), still: still.then(|| (self.still.clone(), [0., 0., 96., 64.])),
         }));
-        self.chrome.publish(&self.ui, 0);
+        self.chrome.publish_flags(&self.ui, 0, Self::EXTENT, 1.0, false, still);
     }
 
     fn next_serial(&mut self) -> u64 {
@@ -3546,6 +3529,31 @@ impl ArtworkGlassWorker {
             assert!(std::time::Instant::now() < deadline, "pipelines did not compile");
             self.worker.renderer.drive_shader_compilation();
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn prepare_live(&mut self) {
+        pollster::block_on(self.worker.presenter.prepare(&self.worker.renderer)).unwrap();
+        self.compile_until(|w| w.presenter.prepare_chrome(&w.renderer));
+        self.worker.chrome.first = FirstChrome::Visible;
+    }
+
+    fn publish_mode(&self, revision: u64, opaque: bool, hides_content: bool) {
+        *self.chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+            blurs_artwork: !opaque, revision, surround: [0.025, 0.025, 0.025, 1.0],
+            backdrops: if opaque { Vec::new() } else { vec![self.region] }, elevated_backdrops: Vec::new(),
+            style: Default::default(), still: (!opaque && hides_content).then(|| (self.still.clone(), [0., 0., Self::EXTENT[0] as f32, Self::EXTENT[1] as f32])),
+        }));
+        self.chrome.publish_flags(&self.ui, 0, Self::EXTENT, 1.0, false, hides_content);
+    }
+
+    fn submit_until(&mut self, packet: FramePacket<'_>, done: impl Fn(&WgpuRasterizer) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "renderer did not reach expected state");
+            if self.worker.renderer.can_submit() { let _ = self.worker.renderer.submit_when_ready(packet, None); }
+            self.worker.renderer.wait_idle().unwrap();
+            if done(&self.worker.renderer) { break; }
         }
     }
 
@@ -3605,7 +3613,9 @@ fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_d
     glass.worker.presenter.prepare_chrome(&glass.worker.renderer);
     glass.publish(1, true);
     glass.next_serial();
-    assert_eq!(glass.worker.ui_alone_plan(&glass.chrome.latest().unwrap(), true), UiAlonePlan::WaitCompile);
+    let frame1 = glass.chrome.latest().unwrap();
+    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &frame1), ComposedRoute::Ui { draw_held_base: false });
+    assert_eq!(glass.worker.prepare_composed_route(glass.chrome.as_ref(), &frame1), ComposedRoute::Hold);
     assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a frame waiting for its pipelines leaves the browser frame to compilation");
     assert_eq!(glass.flush(), (0, 0, None), "a cold picture neither presents nor acknowledges its panels");
     drop(paused);
@@ -3621,12 +3631,28 @@ fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_d
     assert!(!compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "the next browser frame is kept for the new panels");
     assert_eq!(glass.flush().0, 1);
 
+    *glass.chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+        blurs_artwork: true, revision: 99, surround: [0., 0., 0., 1.], backdrops: vec![glass.region], elevated_backdrops: Vec::new(),
+        style: Default::default(), still: Some((glass.still.clone(), [0., 0., 96., 64.])),
+    }));
+    glass.chrome.publish_flags(&glass.ui, 0, ArtworkGlassWorker::EXTENT, 1.0, false, false);
+    glass.next_serial();
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a bare still with transparent UI must reserve no Web frame");
+    assert_eq!(glass.flush(), (0, 2, None), "a bare still without hides_content must hold instead of clearing outside glass");
+
+    *glass.chrome.chrome.lock().unwrap() = None;
+    glass.chrome.publish_flags(&glass.ui, 0, ArtworkGlassWorker::EXTENT, 1.0, false, false);
+    glass.next_serial();
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "genuinely transparent startup UI must reserve no Web frame");
+    assert_eq!(glass.flush(), (0, 2, None), "genuinely transparent startup UI must hold before a live base exists");
+
     glass.publish(3, false);
     glass.next_serial();
-    assert_eq!(glass.worker.ui_alone_plan(&glass.chrome.latest().unwrap(), true), UiAlonePlan::HoldSurface);
+    assert_eq!(glass.worker.select_composed_route(glass.chrome.as_ref(), &glass.chrome.latest().unwrap()), ComposedRoute::Hold);
     assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "panels with nothing to blur leave the browser frame to compilation");
     assert_eq!(glass.flush(), (0, 2, None), "panels with nothing to blur are neither drawn nor acknowledged");
     glass.publish(4, false);
+    let final_rev = glass.chrome.latest().unwrap().revision;
     glass.next_serial();
     assert_eq!(glass.flush(), (0, 2, None));
 
@@ -3646,7 +3672,7 @@ fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_d
     assert!(glass.worker.chrome.grant(glass.worker.chrome.requested));
     assert!(!compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "the granted canvas keeps its browser frame for the unchanged panels");
     let (presents, commits, texel) = glass.flush();
-    assert_eq!((presents, commits, glass.worker.shown_chrome), (1, 3, 4), "the held panels present once over the live canvas");
+    assert_eq!((presents, commits, glass.worker.shown_chrome), (1, 3, final_rev), "the held panels present once over the live canvas");
     assert!(close_to(texel, ArtworkGlassWorker::PAINT, 16), "the panels blur the live artwork: {texel:?}");
 }
 
@@ -3754,7 +3780,7 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
     let chrome = Arc::new(RecordingLayer { inner: PublishedLayer::default(), events: Arc::clone(&events) });
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
         platform, RecordingParent(Arc::clone(&events), presented), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
-    chrome.inner.publish_extent(&bucketed_texture, 1, [180, 100], 1.5);
+    chrome.inner.publish_flags(&bucketed_texture, 1, [180, 100], 1.5, false, true);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok());
     assert_eq!(
         *events.lock().unwrap(),
@@ -4000,7 +4026,7 @@ fn composed_first_frame_handoff_applies_resize_presentation_in_both_orders() {
 
     for ui_first in [true, false] {
         let chrome = Arc::new(PublishedLayer::default());
-        chrome.publish(&tex1, 1);
+        chrome.publish_flags(&tex1, 1, [129, 129], 1.0, false, true);
         let mut harness = QuietWorker::start_until_chrome_ready(
             [160, 129], [129, 129], false, CanvasPlatform::test(), 1, true, Some(chrome.clone()),
         );
@@ -4022,7 +4048,7 @@ fn composed_first_frame_handoff_applies_resize_presentation_in_both_orders() {
         };
 
         if ui_first {
-            chrome.publish(&tex2, 2);
+            chrome.publish_flags(&tex2, 2, [160, 120], 1.0, false, true);
             assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "ui_first: loading chrome must present ui-alone");
             while harness.presented_rx.try_recv().is_ok() {}
             chrome.committed.lock().unwrap().clear();
@@ -4044,7 +4070,7 @@ fn composed_first_frame_handoff_applies_resize_presentation_in_both_orders() {
             let _ = harness.worker.ready().unwrap();
             harness.worker.chrome_status().state() == visible
                 && harness.worker.in_flight.load(Ordering::Acquire) == 0
-                && harness.worker.drawing_presented()
+                && harness.worker.presented_receipt().is_some()
                 && harness.texels.lock().unwrap().as_ref().is_some_and(|samples| {
                     samples.iter().any(|&[_, center]| center[1] > 180 && center[0] < 80 && center[2] < 80)
                 })
@@ -4101,9 +4127,9 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
         Some(chrome.clone()),
         |_| {},
     );
+    let first_doc = (harness.document.owner, harness.document.artwork.id);
     assert!(harness.worker.showing_drawing());
-    assert!(harness.worker.drawing_presented());
-    assert!(harness.worker.drawing_complete(), "the whole first drawing is on screen");
+    assert_eq!(harness.worker.presented_receipt(), Some(PresentedReceipt { document: first_doc, complete: true }), "the whole first drawing is on screen");
 
     let mut second = layer_core::Document::new(
         layer_core::PortableId::random(),
@@ -4117,22 +4143,24 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     };
     let source = layer_core::color::source::rgba8_source([128, 128], |_, _| [200, 60, 40, 255]);
     second.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(source.into()));
+    let second_doc = (second.owner, second.artwork.id);
     harness.document = second;
     harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     harness.submit_doc(&[], true);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while harness.worker.drawing_presented() {
-        assert!(std::time::Instant::now() < deadline, "new document before matching chrome must clear drawing_presented");
+    while harness.worker.presented_receipt().is_some() {
+        assert!(std::time::Instant::now() < deadline, "new document before matching chrome must clear presented_receipt");
         let _ = harness.worker.ready().unwrap();
         let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
     }
-    assert!(!harness.worker.drawing_presented());
-    assert!(!harness.worker.drawing_complete(), "the outgoing drawing's whole picture never counts for the incoming one");
+    assert_eq!(harness.worker.presented_receipt(), None, "the outgoing drawing's receipt never counts for the incoming one");
 
     chrome.publish(&texture, 2);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !harness.worker.drawing_presented() {
+    while harness.worker.presented_receipt().is_none_or(|r| r.document != second_doc)
+        || !harness.worker.showing_drawing()
+    {
         assert!(std::time::Instant::now() < deadline, "new document must present once chrome matches geometry");
         let _ = harness.worker.ready().unwrap();
         if harness.worker.in_flight.load(Ordering::Acquire) == 0
@@ -4146,7 +4174,7 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     assert!(harness.worker.showing_drawing());
     assert!(harness.presented_rx.try_recv().is_ok());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !harness.worker.drawing_complete() {
+    while harness.worker.presented_receipt() != Some(PresentedReceipt { document: second_doc, complete: true }) {
         assert!(std::time::Instant::now() < deadline, "the incoming drawing reports complete once its visible tiles are presented");
         let _ = harness.worker.ready().unwrap();
         let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
@@ -4175,7 +4203,7 @@ fn a_composed_switch_keeps_the_outgoing_picture_until_the_incoming_drawing_prese
     let chrome = Arc::new(PublishedLayer::default());
     chrome.publish(&texture, 0);
     let mut outgoing = QuietWorker::start_with_first_present(extent, extent, false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
-    assert!(outgoing.worker.drawing_presented());
+    assert!(outgoing.worker.presented_receipt().is_some());
     let texels = outgoing.texels.clone();
     *texels.lock().unwrap() = Some(Vec::new());
     chrome.publish(&texture, 0);
@@ -4201,7 +4229,7 @@ fn a_composed_switch_keeps_the_outgoing_picture_until_the_incoming_drawing_prese
     incoming.prepare_startup(document.clone(), layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
     let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let mut reset = true;
-    while !incoming.drawing_presented() {
+    while incoming.presented_receipt().is_none() {
         assert!(std::time::Instant::now() < deadline, "the incoming drawing presents");
         let _ = incoming.ready().unwrap();
         incoming.grant_ready_chrome().unwrap();
@@ -4841,10 +4869,10 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
         loop {
             assert!(std::time::Instant::now() < deadline, "same-size doc switch did not present");
             let _ = harness.worker.ready().unwrap();
-            if presented_new && harness.worker.drawing_presented() && harness.worker.frames_idle() && harness.worker.next_frame() != FrameDemand::Work {
+            if presented_new && harness.worker.presented_receipt().is_some() && harness.worker.frames_idle() && harness.worker.next_frame() != FrameDemand::Work {
                 break;
             }
-            if harness.presented_rx.try_recv().is_ok() && harness.worker.drawing_presented() {
+            if harness.presented_rx.try_recv().is_ok() && harness.worker.presented_receipt().is_some() {
                 presented_new = true;
                 if harness.worker.frames_idle() && harness.worker.next_frame() != FrameDemand::Work { break; }
             }
@@ -5222,14 +5250,17 @@ fn browser_composed_chrome_defers_spent_serial_without_spinning_when_visible_or_
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
     });
     let chrome = Arc::new(PublishedLayer::default());
-    let push_chrome = |w: &mut BrowserWorker, s: &BrowserScene| { chrome.publish(&texture, 0); (w.body.render(), s.presents()) };
-    chrome.publish(&texture, 0);
+    let push_chrome = |w: &mut BrowserWorker, s: &BrowserScene, hides: bool| {
+        chrome.publish_flags(&texture, 0, [128, 128], 1.0, false, hides);
+        (w.body.render(), s.presents())
+    };
+    chrome.publish_flags(&texture, 0, [128, 128], 1.0, false, true);
     let mut w = s.spawn(None, Some(chrome.clone()));
     s.serial(true);
     w.drive_until("composed_init", |worker| worker.ready().unwrap());
     let _ = w.body.render();
     assert_eq!(s.presents(), 1, "initial UI-only chrome presents once");
-    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + 1), 0), "late UI-only chrome must not spin Runnable");
+    assert_eq!(push_chrome(&mut w, &s, true), (Some(s.now + 1), 0), "late UI-only chrome must not spin Runnable");
     assert!(matches!(s.render_next(&mut w, true), (wake, 1) if wake != ctk_loop::RUN_AGAIN));
 
     s.serial(true);
@@ -5238,11 +5269,11 @@ fn browser_composed_chrome_defers_spent_serial_without_spinning_when_visible_or_
     std::thread::sleep(Duration::from_millis(30));
     s.now += 30_000_000;
     s.serial(true);
-    assert_eq!(push_chrome(&mut w, &s).1, 1);
-    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + 1), 0), "expired chrome quiet deadline in spent serial must not spin Runnable");
+    assert_eq!(push_chrome(&mut w, &s, false).1, 1);
+    assert_eq!(push_chrome(&mut w, &s, false), (Some(s.now + 1), 0), "expired chrome quiet deadline in spent serial must not spin Runnable");
 
     assert_eq!(s.render_next(&mut w, false).1, 1);
-    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + BROWSER_PERIOD_NS), 0), "hidden spent serial must pace deferred chrome by one period");
+    assert_eq!(push_chrome(&mut w, &s, false), (Some(s.now + BROWSER_PERIOD_NS), 0), "hidden spent serial must pace deferred chrome by one period");
     assert_eq!(s.render_next(&mut w, true).1, 1);
     w.stop();
 }
@@ -6159,9 +6190,16 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
     );
 
     chrome.publish(&tex_full, 0);
-    assert!(
-        matches!(worker.ui_alone_plan(&chrome.latest().unwrap(), true), UiAlonePlan::WaitCompile),
-        "cold pipelines must select WaitCompile rather than HoldSurface or Draw"
+    let cold_frame = chrome.latest().unwrap();
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &cold_frame),
+        ComposedRoute::Ui { draw_held_base: true },
+        "compatible held canvas must select Ui(true)"
+    );
+    assert_eq!(
+        worker.prepare_composed_route(chrome.as_ref(), &cold_frame),
+        ComposedRoute::Hold,
+        "cold pipelines must turn Ui(true) into Hold"
     );
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(
@@ -6185,9 +6223,10 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
     );
 
     chrome.publish_extent(&tex_small, 1, [96, 64], 1.0);
-    assert!(
-        matches!(worker.ui_alone_plan(&chrome.latest().unwrap(), true), UiAlonePlan::HoldSurface),
-        "incompatible held extent on switch must select HoldSurface"
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &chrome.latest().unwrap()),
+        ComposedRoute::Hold,
+        "incompatible held extent on switch must select Hold"
     );
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(
@@ -6217,9 +6256,16 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
         elevated_backdrops: vec![vec![elevated]],
     }));
     chrome.publish(&tex_full, 0);
-    assert!(
-        matches!(worker.ui_alone_plan(&chrome.latest().unwrap(), true), UiAlonePlan::WaitCompile),
-        "uncompiled elevated layer must select WaitCompile"
+    let elevated_frame = chrome.latest().unwrap();
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &elevated_frame),
+        ComposedRoute::Ui { draw_held_base: true },
+        "elevated layer with held canvas selects Ui(true)"
+    );
+    assert_eq!(
+        worker.prepare_composed_route(chrome.as_ref(), &elevated_frame),
+        ComposedRoute::Hold,
+        "uncompiled elevated layer must turn Ui(true) into Hold"
     );
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(
@@ -6498,6 +6544,230 @@ fn switch_handoff_gates_partial_cold_coverage_delays_initial_completion_carries_
 }
 
 #[test]
+fn preview_then_transparent_revision_holds_until_live_across_glass_and_opaque() {
+    let doc = solid_paint_doc(ArtworkGlassWorker::EXTENT, [20, 210, 40, 255]);
+    let view = ViewState { width_px: ArtworkGlassWorker::EXTENT[0], height_px: ArtworkGlassWorker::EXTENT[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let scope = layer_core::SceneScope::Members(doc.scene().constant_backdrop().into());
+    let backdrop = FramePacket { scene: doc.scene().with_scope(&scope), ..solid_packet(&doc, view, ArtworkGlassWorker::EXTENT) };
+    let full = FramePacket { reset_layers: false, ..solid_packet(&doc, view, ArtworkGlassWorker::EXTENT) };
+    for opaque in [false, true] {
+        let mut g = Box::new(ArtworkGlassWorker::new());
+        g.prepare_live();
+        g.publish_mode(1, opaque, true);
+        g.compile_until(|w| w.presenter.ui_pipelines_ready(&w.renderer, !opaque, !opaque, false, false, false));
+        g.next_serial();
+        assert_eq!(g.flush().0, 1, "opaque={opaque}: self-contained preview must commit");
+
+        g.worker.last_view = Some(view);
+        g.submit_until(backdrop, |r| r.has_presentable_frame());
+        assert!(g.worker.renderer.has_presentable_frame() && !g.worker.renderer.showing_drawing());
+        g.publish_mode(2, opaque, false);
+        g.worker.pending_present = true;
+        g.next_serial();
+        assert!(!g.worker.present_blocked_for_compile(), "opaque={opaque}: transparent revision without showing drawing must not reserve Web frame");
+        assert_eq!(g.flush(), (0, 1, None), "opaque={opaque}: transparent revision after preview must hold without ack");
+
+        g.submit_until(full, |r| r.showing_drawing());
+        g.worker.pending_present = true;
+        g.next_serial();
+        let (presents, commits, px) = g.flush();
+        assert_eq!((presents, commits), (1, 2), "opaque={opaque}: live drawing commits once covering");
+        assert!(px.is_some_and(|p| p[1] > 150 && p[0] < 80), "opaque={opaque}: live pixels must be green, got {px:?}");
+    }
+}
+
+#[test]
+fn blocked_transparent_revision_commits_once_on_idle() {
+    let doc = solid_paint_doc(ArtworkGlassWorker::EXTENT, [20, 210, 40, 255]);
+    let view = ViewState { width_px: ArtworkGlassWorker::EXTENT[0], height_px: ArtworkGlassWorker::EXTENT[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let scope = layer_core::SceneScope::Members(doc.scene().constant_backdrop().into());
+    let mut g = Box::new(ArtworkGlassWorker::new());
+    g.prepare_live();
+    g.publish_mode(1, true, true);
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+
+    g.worker.last_view = Some(view);
+    g.submit_until(FramePacket { scene: doc.scene().with_scope(&scope), ..solid_packet(&doc, view, ArtworkGlassWorker::EXTENT) }, |r| r.has_presentable_frame());
+    g.publish_mode(2, true, false);
+    g.worker.pending_present = true;
+    g.next_serial();
+    assert!(!g.worker.present_blocked_for_compile());
+    assert_eq!(g.flush(), (0, 1, None));
+
+    g.chrome.idle.store(true, Ordering::Release);
+    g.next_serial();
+    assert_eq!(g.flush().0, 1, "going idle must commit the previously blocked transparent revision once");
+    assert_eq!(g.chrome.committed.lock().unwrap().len(), 2);
+    assert!(!g.worker.chrome_unshown());
+}
+
+#[test]
+fn post_takeover_uncovered_pan_zoom_and_stroke_present_while_second_document_waits() {
+    let big = [4096u32, 4096];
+    let make_big = |rgba| {
+        let mut d = layer_core::Document::new(layer_core::PortableId::random(), big[0], big[1], layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let SourceTarget::Paint(p) = d.scene().source_target(d.scene().order()[0]).unwrap() else { unreachable!() };
+        d.artwork.paint.get_mut(p).unwrap().base = Some(layer_core::PaintBase::new(layer_core::color::source::rgba8_source([64, 64], move |_, _| rgba).into()));
+        d
+    };
+    let (doc1, doc2) = (make_big([20, 210, 40, 255]), make_big([210, 40, 20, 255]));
+    let gpen = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    let mut g = Box::new(ArtworkGlassWorker::new());
+    g.prepare_live();
+    g.worker.renderer.prepare_startup(&doc1, &gpen, false).unwrap();
+    g.compile_until(|w| w.renderer.poll_startup().unwrap().brush_ready);
+
+    let view_at = |m| ViewState { width_px: ArtworkGlassWorker::EXTENT[0], height_px: ArtworkGlassWorker::EXTENT[1], document_to_surface: m };
+    let (corner, pan, zoom, stroke_v, partial2) = (
+        view_at([1., 0., 0., 1., 0., 0.]), view_at([1., 0., 0., 1., -3800., -3800.]),
+        view_at([2., 0., 0., 2., -4000., -4000.]), view_at([1., 0., 0., 1., -2048., -2048.]), view_at([1., 0., 0., 1., -3200., -3200.]),
+    );
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+    g.submit_until(solid_packet(&doc1, corner, big), |r| r.live_view_ready(corner, false));
+    assert!(!g.worker.renderer.live_view_ready(pan, false), "uncovered holes without a floor must not report live_view_ready");
+    g.worker.set_view(pan, geom).unwrap();
+    g.publish_mode(1, true, false);
+    g.next_serial();
+    assert!(!g.worker.present_blocked_for_compile(), "uncovered holes must reserve no Web frame");
+    assert_eq!(g.flush(), (0, 0, None), "pre-takeover uncovered holes must hold transparent revision");
+
+    g.worker.set_view(corner, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1, "covered view takes over the surface");
+    assert!(g.worker.owns_active_surface());
+
+    for (label, view) in [("pan", pan), ("zoom", zoom)] {
+        assert!(!g.worker.renderer.live_view_ready(view, false));
+        g.worker.set_view(view, geom).unwrap();
+        g.next_serial();
+        assert_eq!(g.flush().0, 1, "post-takeover {label} into uncovered cells without floor must present");
+    }
+
+    assert!(!g.worker.renderer.live_view_ready(stroke_v, false));
+    let dab = layer_render::Dab::second_tip(layer_core::Point { x: 2100., y: 2100. }, [6.; 2], [1., 0.], 0, 0.);
+    let batch = DabBatch {
+        preview_end: None, stroke_id: layer_core::StrokeId(1), target: doc1.working.target.unwrap(),
+        kind: layer_render::DabBatchKind::Persistent, stroke_start: true, stroke_end: false, held_preview: false,
+        first_dab: 0, dab_count: 1, first_stroke_dab: 0, style: layer_render::DabStyle::for_brush(&gpen, layer_core::StrokeTool::Brush), damage: Default::default(),
+    };
+    let (mut owner, cmds, _, _) = channels(layer_core::color::DocumentColor::default());
+    (owner.geometry, owner.initialized, owner.startup.canvas_ready) = (Some(geom), true, true);
+    owner.submit(FramePacket { dabs: &[dab], dab_batches: &[batch], reset_layers: false, composite_all: false, ..solid_packet(&doc1, stroke_v, big) }).unwrap();
+    let mut frame = loop {
+        match cmds.try_recv() {
+            Ok(Command::Frame(f, p)) => { if let Some(p) = p { g.worker.pending_presentation = Some(p); } break f; }
+            Ok(Command::Wake) => (),
+            _ => panic!("expected stroke Frame"),
+        }
+    };
+    let mut timing = crate::timing::Timing::new(g.worker.renderer.device(), Some(Arc::default()), CanvasPlatform::test());
+    g.next_serial();
+    assert!(g.worker.draw(&mut frame, 0, &g.report, &mut timing).unwrap());
+    assert_eq!(g.flush().0, 1, "post-takeover stroke into uncovered cells without floor must present");
+
+    assert!(!g.worker.renderer.live_view_ready(partial2, false));
+    g.worker.set_view(partial2, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1, "another post-takeover partial frame must keep presenting");
+
+    g.submit_until(solid_packet(&doc2, corner, big), |r| r.live_view_ready(corner, false));
+    assert!(!g.worker.owns_active_surface() && !g.worker.renderer.live_view_ready(pan, false));
+    g.worker.set_view(pan, geom).unwrap();
+    g.publish_mode(2, true, false);
+    g.next_serial();
+    assert_eq!(g.flush().0, 0, "new document takeover on same worker must wait for coverage");
+    g.worker.set_view(corner, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1, "new document takes over once covering its view");
+    assert!(g.worker.owns_active_surface());
+}
+
+#[test]
+fn presented_receipt_tracks_camera_quality_settlement_reused_id_and_blank_paper() {
+    let mut g = Box::new(ArtworkGlassWorker::new());
+    g.prepare_live();
+    let big = [4096u32, 4096];
+    let shared_id = layer_core::PortableId::random();
+    let make_doc = |id, rgba| {
+        let mut d = layer_core::Document::new(id, big[0], big[1], layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let SourceTarget::Paint(p) = d.scene().source_target(d.scene().order()[0]).unwrap() else { unreachable!() };
+        d.artwork.paint.get_mut(p).unwrap().base = Some(layer_core::PaintBase::new(layer_core::color::source::rgba8_source([64, 64], move |_, _| rgba).into()));
+        d
+    };
+    let doc1 = make_doc(shared_id, [20, 190, 40, 255]);
+    let mut doc2 = make_doc(shared_id, [190, 20, 40, 255]);
+    if doc2.owner == doc1.owner { doc2.owner += 1; }
+    let doc1_key = (doc1.owner, doc1.artwork.id);
+    let doc2_key = (doc2.owner, doc2.artwork.id);
+    let view_at = |m| ViewState { width_px: ArtworkGlassWorker::EXTENT[0], height_px: ArtworkGlassWorker::EXTENT[1], document_to_surface: m };
+    let (corner, pan, off_paper) = (
+        view_at([1., 0., 0., 1., 0., 0.]),
+        view_at([1., 0., 0., 1., -3800., -3800.]),
+        view_at([1., 0., 0., 1., 10_000., 10_000.]),
+    );
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+
+    g.submit_until(solid_packet(&doc1, corner, big), |r| r.live_view_ready(corner, false));
+    g.worker.presenter.commit_present(false);
+    g.worker.sync_presented_receipt(&g.worker.report, true);
+    assert_eq!(g.worker.report.presented_receipt(), None, "rejected present and settlement never install a receipt from None");
+
+    g.worker.set_view(corner, geom).unwrap();
+    g.publish_mode(1, true, false);
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc1_key, complete: true }));
+
+    assert!(!g.worker.renderer.live_view_ready(pan, false));
+    g.worker.set_view(pan, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+    assert!(g.worker.owns_active_surface(), "post-takeover uncovered commit keeps ownership");
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc1_key, complete: false }), "post-takeover uncovered commit keeps document identity with complete=false");
+
+    g.worker.set_view(corner, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc1_key, complete: true }));
+    let _ = g.worker.report.set_presented_receipt(Some(PresentedReceipt { document: doc1_key, complete: false }));
+    g.worker.last_view = Some(pan);
+    g.worker.sync_presented_receipt(&g.worker.report, true);
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc1_key, complete: false }), "settlement on a different camera never promotes");
+    g.worker.last_view = Some(corner);
+    g.worker.sync_presented_receipt(&g.worker.report, true);
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc1_key, complete: true }), "settlement on matching camera promotes without extra present");
+
+    g.worker.presenter.clear_held(true);
+    g.worker.sync_presented_receipt(&g.worker.report, true);
+    assert_eq!(g.worker.report.presented_receipt(), None, "discarded presenter clears receipt");
+
+    g.worker.set_view(corner, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+    assert_eq!(g.worker.report.presented_receipt().map(|r| r.document), Some(doc1_key));
+
+    g.submit_until(solid_packet(&doc2, corner, big), |r| r.live_view_ready(corner, false));
+    g.worker.sync_presented_receipt(&g.worker.report, true);
+    assert_eq!(g.worker.report.presented_receipt(), None, "reused artwork ID with new owner clears previous receipt");
+    g.worker.set_view(corner, geom).unwrap();
+    g.next_serial();
+    assert_eq!(g.flush().0, 1);
+    assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: doc2_key, complete: true }));
+
+    let blank = layer_core::Document::new(layer_core::PortableId::random(), 256, 256, layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+    let blank_key = (blank.owner, blank.artwork.id);
+    for (label, view) in [("blank paper", corner), ("off-paper", off_paper)] {
+        g.submit_until(solid_packet(&blank, view, [256, 256]), |r| r.live_view_ready(view, false));
+        assert!(g.worker.renderer.showing_whole_drawing(), "{label} must be whole");
+        g.worker.set_view(view, geom).unwrap();
+        g.next_serial();
+        assert_eq!(g.flush().0, 1, "{label} must present");
+        assert_eq!(g.worker.report.presented_receipt(), Some(PresentedReceipt { document: blank_key, complete: true }), "{label} receipt");
+    }
+}
+
+#[test]
 fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_waits() {
     use crate::composed::ComposedChromeState;
 
@@ -6541,7 +6811,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         backdrops: Vec::new(),
         elevated_backdrops: Vec::new(),
     }));
-    chrome.publish(&tex, 0);
+    chrome.publish_flags(&tex, 0, extent, 1.0, false, true);
 
     let mut worker = pollster::block_on(Worker::new(
         WorkerHost {
@@ -6564,7 +6834,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(presented_rx.try_recv().is_ok());
 
-    chrome.publish(&tex, 0);
+    chrome.publish_flags(&tex, 0, extent, 1.0, false, true);
     let final_rev = chrome.latest().unwrap().revision;
     let quiet = worker.canvas_quiet_after();
     worker.last_canvas_draw = Some(web_time::Instant::now() - quiet.saturating_sub(Duration::from_millis(4)));
@@ -6585,7 +6855,6 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     let after = worker.stamp();
     assert!(!worker.chrome_quiet_due_at(after) && worker.revisit(after, false).is_none());
 
-    worker.inherited_surface = true;
     worker.last_view = None;
     chrome.publish(&tex, 0);
     let held_rev = chrome.latest().unwrap().revision;
@@ -6599,7 +6868,6 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         "surface holds must not spin on expired chrome quiet timers"
     );
 
-    worker.inherited_surface = false;
     let _batch = worker.renderer.hold_compiles();
     worker.presenter = layer_render_wgpu::ViewportPresenter::for_surface_cold(
         &worker.renderer,
@@ -6620,7 +6888,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         backdrops: Vec::new(),
         elevated_backdrops: vec![vec![elevated_region]],
     }));
-    chrome.publish(&tex, 0);
+    chrome.publish_flags(&tex, 0, extent, 1.0, false, true);
     let compile_rev = chrome.latest().unwrap().revision;
     worker.last_canvas_draw = Some(web_time::Instant::now() - quiet - Duration::from_millis(5));
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
@@ -7384,13 +7652,14 @@ fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_
         .unwrap();
     assert!(!worker.renderer.showing_drawing());
     assert!(
-        !worker.canvas_handoff_ready(),
+        worker.live_view().is_none(),
         "temporary loss of showing_drawing mid-fade must block Canvas path to preserve blended surface"
     );
     let latest_chrome = chrome.latest().unwrap();
-    assert!(
-        matches!(worker.ui_alone_plan(&latest_chrome, true), UiAlonePlan::HoldSurface),
-        "temporary loss of readiness mid-fade must HoldSurface instead of flashing held A"
+    assert_eq!(
+        worker.select_composed_route(chrome.as_ref(), &latest_chrome),
+        ComposedRoute::Hold,
+        "temporary loss of readiness mid-fade must Hold instead of flashing held A"
     );
     assert_eq!(worker.revisit(worker.stamp(), false), None, "unready mid-fade must not arm timer");
 
@@ -7782,9 +8051,21 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
     let color = layer_core::color::DocumentColor::default();
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let extent = [64u32, 64];
-    let doc = solid_paint_doc(extent, [30, 120, 220, 255]);
-    let doc_a = solid_paint_doc(extent, [220, 40, 40, 255]);
-    let doc_b = solid_paint_doc(extent, [40, 200, 80, 255]);
+    let mut doc = layer_core::Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+    );
+    doc.set_paper_color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.12, 0.47, 0.86, 1.0]).unwrap());
+    let repaint = |base: &layer_core::Document, rgb: [f32; 3]| {
+        let mut next = base.clone();
+        next.set_paper_color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [rgb[0], rgb[1], rgb[2], 1.0]).unwrap());
+        next.revision += 1;
+        next
+    };
+    let doc_a = repaint(&doc, [0.86, 0.16, 0.16]);
+    let doc_b = repaint(&doc_a, [0.16, 0.78, 0.31]);
     let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
 
@@ -8005,7 +8286,7 @@ fn a_drawing_not_yet_on_screen_sends_no_more_frames_than_its_slots_until_the_gpu
     wait_for_slots(&owner, &mut worker);
 
     let shown = FramePacket { reset_layers: false, ..solid_packet(&doc, view, extent) };
-    while !worker.drawing_presented() {
+    while !worker.owns_active_surface() {
         send(&mut owner, &mut worker, shown);
         wait_for_slots(&owner, &mut worker);
     }
