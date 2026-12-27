@@ -602,14 +602,15 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
             work = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
             if RESOLVE_WET_EDGE {
                 work = add_coat(work, h_raw * load, shown * load, mode_flags);
-            } else if !sec_normal && shown > h_raw {
-                work = add_coat(work, h_raw * load, shown * load, mode_flags);
+            } else if !sec_normal && m_in > h_raw {
+                work = add_coat(work, h_raw * load, m_in * load, mode_flags);
             }
         }
         if sec_normal {
             s_eff = clamp(s_eff * selected, 0.0, 1.0);
         }
-        let coverage_scale = select(0.0, clamp(shown / max(h_raw, 1e-5), 0.0, 1.0), h_raw > 0.0);
+        let coverage_denom = select(h_raw, max(h_raw, m_in), !RESOLVE_WET_EDGE && !sec_normal);
+        let coverage_scale = select(0.0, clamp(shown / max(coverage_denom, 1e-5), 0.0, 1.0), h_raw > 0.0);
         let blend_t = clamp(coverage_scale * opacity * selected, 0.0, 1.0);
         if blend_t <= 0.0 && burn_w <= 0.0 && s_eff <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);

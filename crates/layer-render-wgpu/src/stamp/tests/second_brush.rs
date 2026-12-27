@@ -2200,3 +2200,55 @@ fn second_brush_normal_multipage_merge_keeps_second_marks_without_missing_pages(
     let hl_batch = make_batch(tid, 42, DabBatchKind::Persistent, true, true, 0, hl_dabs.len() as u32, hl_style, extent);
     submit_settled(&mut r_hl, FramePacket { reset_layers: true, dabs: &hl_dabs, dab_batches: &[hl_batch], ..packet(doc.scene(), extent) });
 }
+
+#[test]
+fn second_brush_at_tiny_strength_keeps_whole_stroke_height_texture_on_mixing_brush() {
+    let extent = [128, 128];
+    let events = stroke(1, 10, |t| ([24.0 + 80.0 * t, 64.0], 0.5));
+    let mut base = plain_dry_brush(32.0);
+    base.flow = 0.25;
+    base.spacing = 0.25;
+    base.rendering.accumulation = BrushAccumulation::Flow;
+    base.wet_mix = BrushWetMix { charge: 1.0, pull: 0.5, dilution: 0.0, ..Default::default() };
+    base.grain = Some(BrushGrain {
+        texture: Some(AssetId::from("test:sb-grain")),
+        placement: GrainPlacement::PerStroke,
+        mode: GrainBlendMode::Height,
+        depth: 0.65,
+        contrast: 0.4,
+        ..Default::default()
+    });
+
+    let solo = run_grouped(extent, BlendSpace::Linear, &base, &events, events.len());
+    assert!(solo.iter().any(|p| p[3] > 0.15 && p[3] < 0.85), "solo stroke must have mid-coverage pixels");
+
+    let mut sub = second_sub_brush();
+    sub.spacing = 0.15;
+    sub.flow = 1.0;
+    sub.path.jitter_across = 0.0;
+
+    for join in [SecondBrushJoin::Multiply, SecondBrushJoin::LinearHeight] {
+        let pair = with_second(base.clone(), sub.clone(), join, 0.01, 1.0, 0.0);
+        let got = run_grouped(extent, BlendSpace::Linear, &pair, &events, events.len());
+        let max_diff = solo.iter().zip(&got).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 3.0 / 255.0,
+            "{join:?} at strength 0.01 changed whole-stroke height mixing brush by {:.4} (> 3/255)",
+            max_diff,
+        );
+    }
+
+    let mut plain_mix = base;
+    plain_mix.grain = None;
+    let solo_plain = run_grouped(extent, BlendSpace::Linear, &plain_mix, &events, events.len());
+    let mut empty_sub = sub;
+    empty_sub.flow = 0.0;
+    let boosted = with_second(plain_mix, empty_sub, SecondBrushJoin::LinearHeight, 1.0, 1.0, 0.0);
+    let boosted_px = run_grouped(extent, BlendSpace::Linear, &boosted, &events, events.len());
+    let solo_mid = pixel_at(&solo_plain, extent[0], 64, 64)[3];
+    let boosted_mid = pixel_at(&boosted_px, extent[0], 64, 64)[3];
+    assert!(
+        boosted_mid > solo_mid + 0.15,
+        "LinearHeight on mixing brush without whole-stroke texture must still coat up: solo={solo_mid} boosted={boosted_mid}",
+    );
+}
