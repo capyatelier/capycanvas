@@ -3565,7 +3565,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[Rake], &["grain_fill_gaps", "second_strength"], &["opacity", "taper"]),
         (&[DryFlat], &["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
         (&[PorousGouache, WaterMarker, DryScript], &["grain_fill_gaps", "second_strength"], &["opacity"]),
-        (&[GranulatingWash], &["grain_fill_gaps", "second_strength"], &["wet_edge", "opacity"]),
+        (&[GranulatingWash], &["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
         (&[DraggedCharcoal], &["grain_fill_gaps", "second_strength"], &["grain_texture_width", "opacity"]),
         (&[CurlingSmoke], &["spacing", "size_jitter"], &["rotation_jitter", "opacity"]),
     ];

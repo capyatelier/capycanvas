@@ -321,6 +321,8 @@ image_tips! {
     TOOTHBRUSH_MIST_DROPS_03_TIP_ASSET = "toothbrush-mist-drops-03";
     TOOTHBRUSH_MIST_DROPS_04_TIP_ASSET = "toothbrush-mist-drops-04";
     TOOTHBRUSH_MIST_DROPS_05_TIP_ASSET = "toothbrush-mist-drops-05";
+    WORN_STICK_2_TIP_ASSET = "worn-stick-2";
+    WASH_PUDDLE_2_TIP_ASSET = "wash-puddle-2";
 }
 
 macro_rules! stroke_textures {
@@ -383,6 +385,9 @@ stroke_textures! {
     VEIL_TOOTH_STROKE_TEXTURE = "veil-tooth";
     THICK_OIL_BODY_2_STROKE_TEXTURE = "thick-oil-body-2";
     BRIGHTLING_LOOSE_FRINGE_2_STROKE_TEXTURE = "brightling-loose-fringe-2";
+    DRAG_LANES_2_STROKE_TEXTURE = "drag-lanes-2";
+    DRAG_PAPER_STROKE_TEXTURE = "drag-paper";
+    GRIT_IN_POOLS_STROKE_TEXTURE = "grit-in-pools";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

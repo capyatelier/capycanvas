@@ -894,7 +894,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 297] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 299] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1192,6 +1192,8 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 297] = [
     (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_03_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
     (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_04_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
     (layer_core::tip_masks::TOOTHBRUSH_MIST_DROPS_05_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::WORN_STICK_2_TIP_ASSET, MessageId::BRUSH_PRESET_DRAGGED_CHARCOAL),
+    (layer_core::tip_masks::WASH_PUDDLE_2_TIP_ASSET, MessageId::BRUSH_PRESET_GRANULATING_WASH),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

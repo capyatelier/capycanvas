@@ -224,6 +224,12 @@ measured on low and mid tiers:
   at Fit, updates/s, some repeats with late input): Painting Knife 52.6 → 70.3 and
   Paper Towel 58.5 → 60.2 reach the rate; Granulating Wash 55.2 → 57.0 and Flaky
   Spray 57.3 → 59.1 still miss it. GPU time per update falls by 4 to 26%.
+- Six brushes reworked (2026-12-27, before → after on `43c58e0d24`; TB336FU
+  standing in for the TCL, photo at Fit, updates/s, some repeats with late input):
+  512 px Sea Sponge 93.5 → 90.0, Toothbrush Spray 86.4 → 87.5, Dragged Charcoal
+  66.4 → 73.3, Thick Oil Paint 51.5 → 52.3, Brightling 49.3 → 51.5 and Granulating
+  Wash 51.8 → 54.8; the last three stay shared misses. 1024 px Sea Sponge 48.1 → 53.8,
+  Toothbrush Spray 38.1 → 39.7 and Dragged Charcoal 23.8 → 28.3 miss as before.
 - Sharper squashed tips (2026-12-27, before → after on `9ca2d30bdc`; SM-T878U,
   photo at Fit, updates/s): Chisel Marker 512 px 74.4 → 75.6, 768 px 39.2 → 40.7,
   1024 px 25.5 → 25.8; Paint Marker Chisel 1024 px 92.4 → 93.3; Slaidburn 512 px

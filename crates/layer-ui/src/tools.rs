@@ -583,7 +583,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Rake => p!(&["grain_fill_gaps", "second_strength"], &["opacity", T]),
             PorousGouache | WaterMarker | DryScript => p!(&["grain_fill_gaps", "second_strength"], &["opacity"]),
             DryFlat => p!(&["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
-            GranulatingWash => p!(&["grain_fill_gaps", "second_strength"], &["wet_edge", "opacity"]),
+            GranulatingWash => p!(&["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
             DraggedCharcoal => p!(&["grain_fill_gaps", "second_strength"], &["grain_texture_width", "opacity"]),
             CurlingSmoke => p!(&["spacing", "size_jitter"], &["rotation_jitter", "opacity"]),
             TexturedSmear => p!(&["pull", "grain_depth"], &["grain_scale", "spacing"]),
