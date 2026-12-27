@@ -1244,7 +1244,7 @@ pub struct WgpuRasterizer {
     wet_plan: watercolor::Plan,
     wet_reservation: Option<residency::Reservation>,
     wet_growth_reservation: Option<residency::Reservation>,
-    stamp_reservation: Option<(layer_core::StrokeId, residency::Reservation)>,
+    stamp_reservation: Option<(layer_core::StrokeId, residency::Reservation, u64)>,
     wet_legacy: Vec<watercolor::Legacy>,
     preview_requires_base: bool,
     preview_contribution: bool,
@@ -4216,7 +4216,7 @@ impl CanvasRenderer for WgpuRasterizer {
             self.live_edit_frame.map_or(layer_core::StrokeId(0), |frame| frame.attempt)
         };
         self.report_lane_end(Some(operation));
-        if self.stamp_reservation.as_ref().is_some_and(|(op, _)| *op != operation || packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty()) {
+        if self.stamp_reservation.as_ref().is_some_and(|(op, _, _)| *op != operation || packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty()) {
             self.release_stamp_reservation();
         }
         if self.lane_waits() && !self.close_steps_past_own_reclaim(packet) { self.held_frame = self.lane_hold(); return layer_render::SubmissionTurn::Held; }

@@ -3352,6 +3352,9 @@ struct BatchClass<'a> {
     second: Option<&'a layer_render::SecondBrushStyle>, reduced: Option<StorageMode>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct StampNeed { blocks: u64, merge: u64 }
+
 struct PageBits { pw: u32, ph: u32, stride: usize, words: Vec<u64> }
 
 impl PageBits {
@@ -3395,6 +3398,10 @@ impl PageBits {
     }
 
     fn count(&self) -> u32 { self.words.iter().map(|w| w.count_ones()).sum() }
+
+    fn contains(&self, p: [u32; 2]) -> bool {
+        p[0] < self.pw && p[1] < self.ph && self.words[p[1] as usize * self.stride + (p[0] / 64) as usize] & 1u64 << (p[0] & 63) != 0
+    }
 }
 
 fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
@@ -4548,25 +4555,26 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn release_stamp_reservation(&mut self) {
-        if let Some((_, reservation)) = self.stamp_reservation.take() { self.commit_raster_working(reservation); }
+        if let Some((_, reservation, _)) = self.stamp_reservation.take() { self.commit_raster_working(reservation); }
     }
 
     pub(crate) fn reserve_stamp(&mut self, packet: layer_render::FramePacket<'_>) -> bool {
-        let bytes = self.plan_stamp_extra_bytes(packet);
-        if bytes == 0 { self.release_stamp_reservation(); return true; }
+        let StampNeed { blocks: bytes, merge } = self.plan_stamp_need(packet);
+        if bytes == 0 && merge == 0 { self.release_stamp_reservation(); return true; }
         let op = { let p = packet.operation(); if p.0 != 0 { p } else { self.live_edit_frame.map_or(StrokeId(0), |f| f.attempt) } };
-        if let Some((_, held)) = &mut self.stamp_reservation { drop(held.split(held.bytes().saturating_sub(bytes))); }
-        if self.stamp_reservation.as_ref().is_none_or(|(id, held)| *id != op || held.bytes() < bytes) {
+        if let Some((_, held, _)) = &mut self.stamp_reservation { drop(held.split(held.bytes().saturating_sub(bytes))); }
+        if self.stamp_reservation.as_ref().is_none_or(|(id, held, merged)| *id != op || held.bytes() < bytes || *merged < merge) {
             self.stamp_reservation = None;
-            let admitted = self.admit_raster_working(bytes, crate::frame_demand::Allowance::Fresh);
+            let admitted = self.admit_raster_working(bytes.saturating_add(merge), crate::frame_demand::Allowance::Fresh);
             self.note_restore_admission(&admitted);
-            self.stamp_reservation = admitted.ok().map(|r| (op, r));
-            if self.stamp_reservation.is_none() { return false; }
+            let Ok(mut held) = admitted else { return false; };
+            drop(held.split(merge));
+            self.stamp_reservation = Some((op, held, merge));
         }
         true
     }
 
-    fn plan_stamp_extra_bytes(&mut self, packet: layer_render::FramePacket<'_>) -> u64 {
+    fn plan_stamp_need(&mut self, packet: layer_render::FramePacket<'_>) -> StampNeed {
         let (mut need_slots, mut max_reserve) = (0u32, 0u32);
         for b in packet.dab_batches {
             if b.kind != DabBatchKind::Persistent || !crate::is_stamp_batch(b) || b.dab_count == 0 { continue; }
@@ -4595,12 +4603,12 @@ impl WgpuRasterizer {
             }
             need_slots = need_slots.saturating_add(pages.saturating_mul(reserve));
         }
-        if need_slots == 0 { return 0; }
+        if need_slots == 0 { return StampNeed::default(); }
         let active_pages = self.stamp.active.as_ref().map_or(0, |a| a.page_blocks[a.storage.index()].len() as u32);
         let bound = need_slots.saturating_add(active_pages.saturating_mul(max_reserve));
         let cold_max = SlotPool::max_slots_for(&self.device, StorageMode::ColorF32);
         if self.stamp.pools.iter().all(|p| p.as_ref().map_or(bound <= cold_max, |pool| pool.first_reserved().saturating_add(bound) <= pool.block_max_slots())) {
-            return 0;
+            return StampNeed::default();
         }
         self.stamp.reconcile_pools();
         let reset = packet.reset_layers || packet.document_extent != self.document_extent;
@@ -4608,15 +4616,20 @@ impl WgpuRasterizer {
         let mut rooms: [Vec<u32>; StorageMode::COUNT] = StorageMode::ALL.map(|m| self.stamp.pools[m.index()].as_mut().map_or_else(|| vec![max_slots[m.index()]], BlockPool::extra_rooms));
         let active = self.stamp.active.as_ref().filter(|a| !reset && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target));
         struct StrokePages { target: SourceTarget, stroke_id: StrokeId, extent: [u32; 2], reduced: Option<StorageMode>, modes: [Option<(PageBits, u32, u32)>; StorageMode::COUNT] }
-        let (mut cur, mut total) = (None::<StrokePages>, 0u64);
-        let flush = |cur: &mut Option<StrokePages>, rooms: &mut [Vec<u32>; StorageMode::COUNT], total: &mut u64| {
+        let (mut cur, mut need) = (None::<StrokePages>, StampNeed::default());
+        let flush = |cur: &mut Option<StrokePages>, rooms: &mut [Vec<u32>; StorageMode::COUNT], need: &mut StampNeed| {
             let Some(st) = cur.take() else { return; };
+            let (mut touched, mut spills) = (PageBits::new(st.extent), false);
             for (i, slot) in st.modes.into_iter().enumerate() {
                 let Some((pb, init, res)) = slot else { continue; };
-                let mut pages = pb.count().saturating_sub(init);
+                touched.or_from(&pb);
+                let count = pb.count();
+                let mut pages = count.saturating_sub(init);
                 if pages == 0 { continue; }
                 let max = max_slots[i];
-                if res > max { *total = u64::MAX; return; }
+                if res > max { need.blocks = u64::MAX; return; }
+                let per = max / res;
+                spills |= count > per;
                 for r in &mut rooms[i] {
                     let take = pages.min(*r / res);
                     *r -= take * res;
@@ -4624,14 +4637,14 @@ impl WgpuRasterizer {
                     if pages == 0 { break; }
                 }
                 if pages > 0 {
-                    let per = max / res;
                     let extra = pages.div_ceil(per);
                     let rem = pages % per;
                     rooms[i].resize(rooms[i].len() + extra as usize, 0);
                     if rem != 0 { *rooms[i].last_mut().unwrap() = max - rem * res; }
-                    *total = total.saturating_add(u64::from(extra) * u64::from(max) * StorageMode::ALL[i].slot_bytes());
+                    need.blocks = need.blocks.saturating_add(u64::from(extra) * u64::from(max) * StorageMode::ALL[i].slot_bytes());
                 }
             }
+            if spills { need.merge = need.merge.saturating_add(self.merged_page_bytes(packet.scene, st.target, &touched)); }
         };
         let ensure = |st: &mut StrokePages, m: StorageMode, res: u32| {
             let i = m.index();
@@ -4647,8 +4660,8 @@ impl WgpuRasterizer {
         };
         let live_edit = self.live_edit_frame.is_some();
         self.stamp.walk_packet_batches(&packet, reset, self.device.working_space(), self.document_color.depth, live_edit, |c| {
-            if !c.continues { flush(&mut cur, &mut rooms, &mut total); }
-            if c.dabs.is_empty() { if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut total); } return; }
+            if !c.continues { flush(&mut cur, &mut rooms, &mut need); }
+            if c.dabs.is_empty() { if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut need); } return; }
             let empty_active = c.empty_stroke || active.is_some_and(|a| a.target == c.batch.target && a.stroke_id == c.batch.stroke_id && a.committed_slots.is_empty());
             let st = cur.get_or_insert_with(|| StrokePages {
                 target: c.batch.target, stroke_id: c.batch.stroke_id, extent: c.extent,
@@ -4690,16 +4703,26 @@ impl WgpuRasterizer {
                     st.modes[s_idx].as_mut().unwrap().0.mark_dab(second_hit_dab(&dab), ss, c.extent, 0);
                 }
             }
-            if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut total); }
+            if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut need); }
         });
-        flush(&mut cur, &mut rooms, &mut total);
-        if total > 0 && total < u64::MAX {
+        flush(&mut cur, &mut rooms, &mut need);
+        if need.blocks > 0 && need.blocks < u64::MAX {
             self.stamp.release_idle_preview_pools();
             let mut released = false;
             for pool in self.stamp.pools.iter_mut().flatten() { released |= pool.release_all_idle_blocks(); }
             if released { self.stamp.resolve_staging.bindings.clear(); }
         }
-        total
+        need
+    }
+
+    fn merged_page_bytes(&self, scene: layer_core::authored::SceneView<'_>, target: SourceTarget, touched: &PageBits) -> u64 {
+        let pages = u64::from(touched.count());
+        if target.is_coverage() { return pages * 2 * crate::SCALAR_PAGE_BYTES * 4; }
+        let under = if scene.paint_base(target).is_some() { pages } else {
+            self.raster.as_ref().and_then(|raster| raster.targets.get(&target)).map_or(0, |current| current.contents.data().tiles.keys()
+                .filter(|key| key.plane == layer_core::raster::RasterPlane::Color && touched.contains(key.coordinate)).count() as u64)
+        };
+        (pages + under) * crate::scene::sources::NORMALIZED_PAGE_BYTES
     }
 
     fn live_tile_grid(&self) -> Option<([u32; 4], u32)> {

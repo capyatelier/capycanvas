@@ -2922,7 +2922,7 @@ fn packet_fitting_block_zero_asks_zero_and_draws_with_under_512kib_room() {
             dab_batches: std::slice::from_ref(&batch),
             ..packet(doc.scene(), extent)
         };
-        assert_eq!(r.plan_stamp_extra_bytes(pkt), 0);
+        assert_eq!(r.plan_stamp_need(pkt), StampNeed::default());
         let before = crate::test_support::PassCounts::snapshot();
         submit_ready(&mut r, pkt).unwrap();
         let delta = crate::test_support::PassCounts::snapshot().delta(before);
@@ -3015,7 +3015,7 @@ fn extra_blocks_request_exact_n_blocks_wait_while_held_and_finish_completely() {
         ..packet(doc.scene(), wide)
     };
     let block_bytes = 16 * StorageMode::Scalar.slot_bytes();
-    assert_eq!(r.plan_stamp_extra_bytes(pkt), 3 * block_bytes);
+    assert_eq!(r.plan_stamp_need(pkt).blocks, 3 * block_bytes);
 
     let extent = [1024, 512];
     let page_bytes = u64::from(PAGE_SIZE) * u64::from(PAGE_SIZE) * 8;
@@ -3120,7 +3120,7 @@ fn reduced_stroke_second_batch_then_promotion_matches_single_block() {
                 let red_b = 16 * StorageMode::ReducedSingle.slot_bytes();
                 let sc_b = 16 * StorageMode::Scalar.slot_bytes();
                 let col_b = 16 * StorageMode::ColorSdr.slot_bytes();
-                let req = r.plan_stamp_extra_bytes(pkt);
+                let req = r.plan_stamp_need(pkt).blocks;
                 assert!(req >= 3 * red_b + 3 * sc_b + 7 * col_b, "expected extra blocks for reduced+scalar+promoted color, got {req}");
             }
             submit_settled(&mut r, pkt);
@@ -3204,6 +3204,97 @@ fn cancel_and_undo_while_waiting_release_stamp_reservation() {
     let _ = r.submission_turn(undo_pkt, None);
     assert!(r.stamp_reservation.is_none());
     assert_eq!(r.raster_tiers.admitted.used(), 0);
+}
+
+#[test]
+fn a_stroke_stops_growing_before_its_finished_pages_outgrow_the_budget() {
+    let extent = [2048, 1024];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let (mut eng, mut input, occ_a, _) = make_two_layer_engine(extent, sdr);
+    let (mut seq, mut clock) = (0u64, 1_000_000_000u64);
+    let mut brush = default_brush(DefaultBrushPreset::OpaqueGouache);
+    brush.diameter = 200.0;
+    brush.grain = None;
+    brush.color_rgba_linear = [0.9, 0.2, 0.15, 1.0];
+    eng.set_active_layer(occ_a).unwrap();
+    eng.set_brush(brush).unwrap();
+    drive_engine_idle(&mut eng, &mut clock);
+    push_engine_stroke(&mut input, &mut seq, &mut clock, &[[1900.0, 300.0], [1910.0, 300.0], [1920.0, 300.0]]);
+    drive_engine_idle(&mut eng, &mut clock);
+    eng.backend_mut().stamp.reclaim_completed();
+
+    set_block_caps(eng.backend_mut(), &[(StorageMode::ColorHdr16, 16), (StorageMode::ColorF32, 16), (StorageMode::Scalar, 16)]);
+    let room = 14 * crate::scene::sources::NORMALIZED_PAGE_BYTES;
+    let limit = eng.backend().raster_tiers.raster.used() + room;
+    eng.backend().raster_tiers.raster.set_limit(limit, 0);
+    let mut most = 0;
+    let points: Vec<_> = (0..8).map(|i| [128.0 + 256.0 * i as f32, 128.0]).chain((0..8).rev().map(|i| [128.0 + 256.0 * i as f32, 896.0])).collect();
+    let mut step = |eng: &mut layer_engine::CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+        *clock += 16_666_667;
+        eng.render_frame_at(*clock).unwrap();
+        most = most.max(eng.backend().raster_tiers.raster.used());
+        eng.backend_mut().wait_idle().unwrap();
+    };
+    for (i, &point) in points.iter().enumerate() {
+        seq += 1;
+        clock += 16_000_000;
+        let phase = if i == 0 { layer_engine::PenPhase::Down } else if i + 1 == points.len() { layer_engine::PenPhase::Up } else { layer_engine::PenPhase::Move };
+        input.push(layer_engine::PenEvent { timestamp_ns: clock, view_revision: 1, pressure: 1.0, ..crate::test_support::pen(seq, phase, point, layer_engine::SampleFlags::PRIMARY) }).unwrap();
+        for _ in 0..4 { step(&mut eng, &mut clock); }
+    }
+    for _ in 0..60 { step(&mut eng, &mut clock); }
+    drive_engine_idle(&mut eng, &mut clock);
+    assert_eq!(eng.metrics().stroke_memory_refusals, 1);
+    let saving = crate::scene::sources::NORMALIZED_PAGE_BYTES;
+    assert!(most <= limit + saving, "{} KiB of paint pages with room for {} KiB", most >> 10, limit >> 10);
+    let painted = |eng: &mut layer_engine::CanvasEngine<WgpuRasterizer>| canonical_pixels(eng.backend_mut()).iter().filter(|px| px[3] > 0.5 && px[2] < 0.5).count();
+    let kept = painted(&mut eng);
+    assert!(kept > 50_000, "the stroke keeps what it painted before the room ran out, {kept} pixels");
+    push_engine_stroke(&mut input, &mut seq, &mut clock, &[[1900.0, 512.0], [1910.0, 512.0], [1920.0, 512.0]]);
+    drive_engine_idle(&mut eng, &mut clock);
+    assert_eq!(eng.metrics().stroke_memory_refusals, 1);
+    assert!(painted(&mut eng) > kept, "the next stroke paints");
+}
+
+#[test]
+fn the_finished_pages_of_a_stroke_count_only_what_lies_under_it() {
+    let extent = [2048, 1024];
+    let mut doc = paint_document(extent, "stamp pages over a photo");
+    let color = doc.composition().color;
+    let id = target(&doc);
+    crate::layer_tests::placement::paint_mut(&mut doc).raster = crate::test_support::tiled_raster(color, &[[6, 0], [7, 0], [5, 3], [6, 3], [7, 3]]);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    let pages = |doc: &layer_core::Document, rect: [u32; 4]| {
+        let mut touched = PageBits::new(extent);
+        touched.mark_rect(rect[0], rect[1], rect[2], rect[3]);
+        r.merged_page_bytes(doc.scene(), id, &touched) / crate::scene::sources::NORMALIZED_PAGE_BYTES
+    };
+    assert_eq!(pages(&doc, [1024, 0, 1536, 256]), 2, "blank canvas needs the finished pages alone");
+    assert_eq!(pages(&doc, [1536, 0, 2048, 256]), 4, "stored paint is read under its pages");
+    let photo = layer_core::color::source::rgba8_source([512, 1024], |_, _| [90, 60, 30, 255]);
+    crate::layer_tests::placement::paint_mut(&mut doc).base = Some(layer_core::authored::PaintBase { offset: [512, 0], ..layer_core::authored::PaintBase::new(photo.into()) });
+    assert_eq!(pages(&doc, [0, 0, 1024, 256]), 8, "a layer that holds a photo reads every page under the stroke");
+}
+
+#[test]
+fn an_accepted_stroke_keeps_its_place_while_its_finished_pages_take_their_memory() {
+    let extent = [1024, 256];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    set_block_caps(&mut r, &[(StorageMode::Scalar, 16)]);
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs = [32.0, 288.0, 544.0, 800.0].map(|x| make_dab([x, 32.0], 12.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0));
+    let ask = |r: &mut WgpuRasterizer, count: u32| {
+        let batch = make_batch(target(&doc), 1, DabBatchKind::Persistent, true, false, 0, count, style.clone(), extent);
+        r.reserve_stamp(FramePacket { reset_layers: true, dabs: &dabs[..count as usize], dab_batches: std::slice::from_ref(&batch), ..packet(doc.scene(), extent) })
+    };
+    assert!(ask(&mut r, 3));
+    let used = r.raster_tiers.raster.used();
+    r.raster_tiers.raster.set_limit(used, 0);
+    assert!(ask(&mut r, 3), "the same stroke asks for nothing new");
+    assert!(!ask(&mut r, 4), "one more page asks again");
 }
 
 #[test]
