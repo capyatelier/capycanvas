@@ -4396,6 +4396,19 @@ fn eval_contacts(brush: &layer_core::BrushSnapshot, pressure: f32) -> Vec<layer_
     generator.cursor_contacts(point, brush)
 }
 
+fn stroke_dabs(brush: &layer_core::BrushSnapshot, points: Vec<layer_core::StrokePoint>) -> Vec<layer_render::Dab> {
+    let stroke = layer_core::Stroke::new(
+        layer_core::StrokeId(1),
+        layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush,
+        brush.clone(),
+        points,
+    ).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
 fn eval_stroke(brush: &layer_core::BrushSnapshot, pressure: f32) -> Vec<layer_render::Dab> {
     let down = layer_core::StrokePoint {
         position: layer_core::Point { x: 10.0, y: 10.0 },
@@ -4411,17 +4424,7 @@ fn eval_stroke(brush: &layer_core::BrushSnapshot, pressure: f32) -> Vec<layer_re
         twist: 0.0,
         elapsed_micros: 16_000,
     };
-    let stroke = layer_core::Stroke::new(
-        layer_core::StrokeId(1),
-        layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
-        layer_core::StrokeTool::Brush,
-        brush.clone(),
-        vec![down, moved],
-    )
-    .unwrap();
-    let mut dabs = Vec::new();
-    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
-    dabs
+    stroke_dabs(brush, vec![down, moved])
 }
 
 #[test]
@@ -4665,21 +4668,13 @@ fn clip_studio_tilt_runs_over_ninety_degrees_with_maximum_curves_and_targets() {
     let heavy_tilt = [(0.0, 1.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)];
 
     let probe = |brush: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32| -> layer_render::Dab {
-        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
-        generator.reset_for_stroke(layer_core::StrokeId(1), brush);
-        let mut dabs = Vec::new();
-        generator.append(
-            layer_core::StrokePoint {
-                position: layer_core::Point { x: 64.0, y: 64.0 },
-                pressure,
-                tilt: [lean_deg.to_radians(), 0.0],
-                twist: 0.0,
-                elapsed_micros: 0,
-            },
-            brush,
-            &mut dabs,
-        );
-        dabs[0]
+        stroke_dabs(brush, vec![layer_core::StrokePoint {
+            position: layer_core::Point { x: 64.0, y: 64.0 },
+            pressure,
+            tilt: [lean_deg.to_radians(), 0.0],
+            twist: 0.0,
+            elapsed_micros: 0,
+        }])[0]
     };
     let round_trip = |read: &ReadBrushArchive, idx: usize| -> (layer_core::BrushSnapshot, layer_core::BrushSnapshot) {
         let packed = &read.imported.pack.brushes[idx];
@@ -4859,27 +4854,13 @@ fn clip_studio_continuous_plot_emits_at_rest_except_on_tapered_brushes() {
     assert_eq!(tapered.taper.mode, TaperMode::Fixed);
 
     let hold_stamps = |brush: &layer_core::BrushSnapshot, hold_micros: u32| -> usize {
-        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
-        let points: Vec<layer_core::StrokePoint> = [0, hold_micros].into_iter().map(|elapsed_micros| layer_core::StrokePoint {
+        stroke_dabs(brush, [0, hold_micros].into_iter().map(|elapsed_micros| layer_core::StrokePoint {
             position: layer_core::Point { x: 64.0, y: 64.0 },
             pressure: 1.0,
             tilt: [0.0; 2],
             twist: 0.0,
             elapsed_micros,
-        }).collect();
-        let stroke = layer_core::Stroke::new(
-            layer_core::StrokeId(1),
-            layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
-            layer_core::StrokeTool::Brush,
-            brush.clone(),
-            points.clone(),
-        ).unwrap();
-        generator.reset_for_replay(&stroke);
-        let mut dabs = Vec::new();
-        for pt in points {
-            generator.append(pt, brush, &mut dabs);
-        }
-        dabs.len()
+        }).collect()).len()
     };
 
     assert_eq!(hold_stamps(&on, 60_000), 1);
@@ -4895,9 +4876,6 @@ fn flat_tips_keep_base_roundness_at_full_input_and_clamp_at_two_percent() {
     let heavy_tilt = [(0.0, 1.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)];
 
     let probe_roundness = |brush: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32, move_step: Option<(f32, u32)>| -> f32 {
-        let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
-        generator.reset_for_stroke(layer_core::StrokeId(1), brush);
-        let mut dabs = Vec::new();
         let pt = |x: f32, elapsed_micros: u32| layer_core::StrokePoint {
             position: layer_core::Point { x, y: 64.0 },
             pressure,
@@ -4905,12 +4883,11 @@ fn flat_tips_keep_base_roundness_at_full_input_and_clamp_at_two_percent() {
             twist: 0.0,
             elapsed_micros,
         };
-        generator.append(pt(64.0, 0), brush, &mut dabs);
+        let mut points = vec![pt(64.0, 0)];
         if let Some((dx, dt)) = move_step {
-            for k in 1..=6 {
-                generator.append(pt(64.0 + dx * k as f32, dt * k), brush, &mut dabs);
-            }
+            points.extend((1..=6).map(|k| pt(64.0 + dx * k as f32, dt * k)));
         }
+        let dabs = stroke_dabs(brush, points);
         let dab = dabs.last().expect("at least one dab");
         dab.radii[1] / dab.radii[0]
     };
@@ -5265,26 +5242,13 @@ fn clip_studio_textures_follow_clip_studio_laws() {
     let eff = make_effector(0x10, [25, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let (_, scaled_eff) = round_trip(&import_case(4, 80.0, 0.0, 0.0, false, false, false, 100.0, Some(eff.clone())));
     assert!((scaled_eff.grain.as_ref().unwrap().depth - 0.2).abs() < 1e-5);
-    let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
-    generator.reset_for_stroke(layer_core::StrokeId(99), &scaled_eff);
-    let mut dabs = Vec::new();
-    generator.append(
-        layer_core::StrokePoint { position: layer_core::Point { x: 20.0, y: 20.0 }, pressure: 0.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
-        &scaled_eff,
-        &mut dabs,
-    );
-    assert!((dabs[0].material[0] - 0.05).abs() < 1e-3, "scaled depth under pressure: {}", dabs[0].material[0]);
+    let scaled_depth = probe_texture_dab(&scaled_eff, 0.0, 0.0).material[0];
+    assert!((scaled_depth - 0.05).abs() < 1e-3, "scaled depth under pressure: {scaled_depth}");
 
     let (_, mode8_eff) = round_trip(&import_case(8, 33.0, -30.0, 4.0, true, false, false, 100.0, Some(eff)));
     assert!((mode8_eff.grain.as_ref().unwrap().depth - 0.25).abs() < 1e-5);
-    generator.reset_for_stroke(layer_core::StrokeId(100), &mode8_eff);
-    dabs.clear();
-    generator.append(
-        layer_core::StrokePoint { position: layer_core::Point { x: 20.0, y: 20.0 }, pressure: 0.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
-        &mode8_eff,
-        &mut dabs,
-    );
-    assert!((dabs[0].material[0] - 0.0625).abs() < 1e-3, "mode 8 depth under pressure: {}", dabs[0].material[0]);
+    let mode8_depth = probe_texture_dab(&mode8_eff, 0.0, 0.0).material[0];
+    assert!((mode8_depth - 0.0625).abs() < 1e-3, "mode 8 depth under pressure: {mode8_depth}");
 
     let plain_db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Plain".into()), SqlValue::Int(1)]]),
@@ -5306,34 +5270,13 @@ fn apply_contact_oracle(tip: f32, adj: f32, load: f32, contrast: f32, softness: 
 }
 
 fn probe_texture_dab(snap: &layer_core::BrushSnapshot, pressure: f32, lean_deg: f32) -> layer_render::Dab {
-    let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
-    generator.reset_for_stroke(layer_core::StrokeId(1), snap);
-    let mut dabs = Vec::new();
-    generator.append(
-        layer_core::StrokePoint {
-            position: layer_core::Point { x: 40.0, y: 40.0 },
-            pressure,
-            tilt: [lean_deg.to_radians(), 0.0],
-            twist: 0.0,
-            elapsed_micros: 0,
-        },
-        snap,
-        &mut dabs,
-    );
-    if dabs.is_empty() {
-        generator.append(
-            layer_core::StrokePoint {
-                position: layer_core::Point { x: 42.0, y: 40.0 },
-                pressure,
-                tilt: [lean_deg.to_radians(), 0.0],
-                twist: 0.0,
-                elapsed_micros: 1_000_000,
-            },
-            snap,
-            &mut dabs,
-        );
-    }
-    dabs[0]
+    stroke_dabs(snap, vec![layer_core::StrokePoint {
+        position: layer_core::Point { x: 40.0, y: 40.0 },
+        pressure,
+        tilt: [lean_deg.to_radians(), 0.0],
+        twist: 0.0,
+        elapsed_micros: 0,
+    }])[0]
 }
 
 fn painted_dab_with_grain(snap: &layer_core::BrushSnapshot, dab: &layer_render::Dab, tip: f32, g: f32) -> f32 {
