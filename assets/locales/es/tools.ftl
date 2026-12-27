@@ -675,6 +675,7 @@ tool-picker-set-shape = Forma
 brush-library-recent = Recientes
 brush-library-search = Buscar pinceles
 brush-library-new-set = Nuevo conjunto
+brush-library-imported-set = Pinceles importados
 brush-library-set-name-taken = Otro conjunto tiene este nombre
 brush-library-duplicate-set = Duplicar conjunto
 brush-library-delete-set = Eliminar conjunto

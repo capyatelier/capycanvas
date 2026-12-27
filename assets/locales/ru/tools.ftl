@@ -682,6 +682,7 @@ tool-picker-set-shape = Фигуры
 brush-library-recent = Недавние
 brush-library-search = Поиск кистей
 brush-library-new-set = Новый набор
+brush-library-imported-set = Импортированные кисти
 brush-library-set-name-taken = Набор с таким именем уже есть
 brush-library-duplicate-set = Дублировать набор
 brush-library-delete-set = Удалить набор

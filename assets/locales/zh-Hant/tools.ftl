@@ -673,6 +673,7 @@ tool-picker-set-shape = 形狀
 brush-library-recent = 最近使用
 brush-library-search = 搜尋筆刷
 brush-library-new-set = 新增筆刷組
+brush-library-imported-set = 已匯入的筆刷
 brush-library-set-name-taken = 已有同名的筆刷組
 brush-library-duplicate-set = 複製筆刷組
 brush-library-delete-set = 刪除筆刷組

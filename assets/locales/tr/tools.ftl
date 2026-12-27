@@ -675,6 +675,7 @@ tool-picker-set-shape = Şekil
 brush-library-recent = Son Kullanılanlar
 brush-library-search = Fırça ara
 brush-library-new-set = Yeni Set
+brush-library-imported-set = İçe Aktarılan Fırçalar
 brush-library-set-name-taken = Başka bir set bu adı kullanıyor
 brush-library-duplicate-set = Seti Çoğalt
 brush-library-delete-set = Seti Sil

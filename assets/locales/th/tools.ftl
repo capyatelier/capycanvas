@@ -672,6 +672,7 @@ tool-picker-set-shape = รูปร่าง
 brush-library-recent = ใช้ล่าสุด
 brush-library-search = ค้นหาแปรง
 brush-library-new-set = ชุดใหม่
+brush-library-imported-set = แปรงนำเข้า
 brush-library-set-name-taken = มีชุดอื่นใช้ชื่อนี้อยู่แล้ว
 brush-library-duplicate-set = ทำซ้ำชุด
 brush-library-delete-set = ลบชุด

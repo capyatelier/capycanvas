@@ -673,6 +673,7 @@ tool-picker-set-shape = Hình
 brush-library-recent = Gần đây
 brush-library-search = Tìm cọ
 brush-library-new-set = Bộ mới
+brush-library-imported-set = Cọ đã nhập
 brush-library-set-name-taken = Đã có bộ khác dùng tên này
 brush-library-duplicate-set = Nhân bản bộ
 brush-library-delete-set = Xóa bộ

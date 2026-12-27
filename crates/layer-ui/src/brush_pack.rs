@@ -1207,6 +1207,20 @@ fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, or
     allocate_own_set(tools, tool, desired, origin, uid, &mut taken)
 }
 
+fn name_order(name: &str) -> Vec<(String, u64)> {
+    let (mut runs, mut text, mut number) = (Vec::new(), String::new(), None::<u64>);
+    for c in name.trim().to_lowercase().chars() {
+        if let Some(digit) = c.to_digit(10) {
+            number = Some(number.unwrap_or(0).saturating_mul(10).saturating_add(digit.into()));
+        } else {
+            if let Some(number) = number.take() { runs.push((std::mem::take(&mut text), number)); }
+            text.push(c);
+        }
+    }
+    runs.push((text, number.unwrap_or(0)));
+    runs
+}
+
 pub(crate) struct ImportPackResult { pub created_sets: Vec<SetKey>, pub created_brushes: Vec<u32>, pub target_sets: Vec<SetKey> }
 
 pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFilePlan], l: &Localizer) -> Result<ImportPackResult, String> {
@@ -1217,16 +1231,23 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
     let default_set_name = l.text(MessageId::BRUSH_LIBRARY_NEW_SET);
     let mut taken_sets: Option<HashSet<String>> = None;
     let mut taken_by_set: HashMap<SetKey, HashSet<String>> = HashMap::new();
-    for ImportPackFilePlan { source_name, pack, .. } in plans {
+    let loose = |plan: &ImportPackFilePlan| plan.pack.sets.is_empty() && plan.pack.brushes.len() == 1;
+    let share = plans.iter().filter(|plan| loose(plan)).count() > 1;
+    let mut plans: Vec<_> = plans.iter().map(|plan| (share && loose(plan), plan)).collect();
+    plans.sort_by_cached_key(|(shared, plan)| shared.then(|| name_order(&plan.pack.brushes[0].name)));
+    let mut set_map = BTreeMap::new();
+    for (index, (shared, ImportPackFilePlan { source_name, pack, .. })) in plans.into_iter().enumerate() {
         let own_name = |name: &str| Some(name.trim()).filter(|name| !name.is_empty()).map(str::to_owned);
         let first = pack.sets.first();
-        let file_name = first.and_then(|set| own_name(&set.name)).or_else(|| own_name(pack.name.as_deref()?)).unwrap_or_else(|| file_stem_set_name(source_name, &default_set_name));
+        let file_name = if shared { l.text(MessageId::BRUSH_LIBRARY_IMPORTED_SET).to_string() } else {
+            first.and_then(|set| own_name(&set.name)).or_else(|| own_name(pack.name.as_deref()?)).unwrap_or_else(|| file_stem_set_name(source_name, &default_set_name))
+        };
         let file_set = (first.map_or(Tool::Brush, |set| set.tool), file_name, first.and_then(|set| set.origin));
-        let mut set_map = BTreeMap::new();
         for brush in &pack.brushes {
-            let place = brush.set.filter(|_| pack.sets.len() > 1);
+            let set_index = brush.set.filter(|_| pack.sets.len() > 1);
+            let place = ((!shared).then_some(index), set_index);
             let dest_set = if let Some(&set) = set_map.get(&place) { set } else {
-                let (tool, name, origin) = place.and_then(|index| pack.sets.get(index)).map_or_else(|| file_set.clone(), |set| (set.tool, set.name.clone(), set.origin));
+                let (tool, name, origin) = set_index.and_then(|index| pack.sets.get(index)).map_or_else(|| file_set.clone(), |set| (set.tool, set.name.clone(), set.origin));
                 let taken = taken_sets.get_or_insert_with(|| {
                     let resolved = ResolvedLibrary::of(tools);
                     resolved.all_sets().iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect()

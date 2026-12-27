@@ -835,6 +835,7 @@ tool-picker-set-shape = Bentuk
 brush-library-recent = Terbaru
 brush-library-search = Cari kuas
 brush-library-new-set = Set Baru
+brush-library-imported-set = Kuas Impor
 brush-library-set-name-taken = Set lain sudah memakai nama ini
 brush-library-duplicate-set = Duplikat Set
 brush-library-delete-set = Hapus Set

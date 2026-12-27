@@ -673,6 +673,7 @@ tool-picker-set-shape = 도형
 brush-library-recent = 최근 사용
 brush-library-search = 브러시 검색
 brush-library-new-set = 새 세트
+brush-library-imported-set = 가져온 브러시
 brush-library-set-name-taken = 같은 이름의 세트가 이미 있습니다
 brush-library-duplicate-set = 세트 복제
 brush-library-delete-set = 세트 삭제

@@ -5,7 +5,7 @@
 Parity means a brush imported from Photoshop (`.abr`), Clip Studio Paint
 (`.sut`, `.sutg`) or Procreate (`.brush`, `.brushset`) paints the way it did in
 that app. Imports go through `crates/layer-host/src/brush_files/` and land
-directly in Brushes, one new set per file, with an Undo toast. The readers
+directly in Brushes, in new sets, with an Undo toast. The readers
 record each known loss once per file (`BrushImportNote`). **Silent** marks
 losses no reader note records; a file can have both. Brush formats from other
 apps, such as Krita's `.kpp` and `.bundle`, don't import.

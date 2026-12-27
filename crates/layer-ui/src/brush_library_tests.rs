@@ -2183,44 +2183,59 @@ fn duplicate_brush_lands_beside_its_source() {
 }
 
 #[test]
-fn direct_import_makes_one_set_per_file_selects_it_and_shows_undo_toast() {
+fn direct_import_keeps_packs_gathers_loose_brushes_and_undoes_in_one_step() {
     use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
     use crate::{BrushLibraryAction, NoticeActionId, ResolvedLibrary};
 
     let loc = Localizer::shared(UiLanguage::English);
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
-    let make_pack = |name: &str| BrushArchiveManifest {
-        kind: BrushArchiveKind::Pack,
-        brushes: vec![PackBrush {
-            uid: PortableId::random(),
-            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-            name: name.into(),
-            set: None,
-            settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
-        }],
-        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    }.into_pack().unwrap();
-    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
-        files: vec![
-            ImportPackFilePlan { source_name: "Inkers.abr".into(), pack: make_pack("Ink Nib"), notes: Vec::new() },
-            ImportPackFilePlan { source_name: "Washed.brushset".into(), pack: make_pack("Wet Wash"), notes: Vec::new() },
-        ],
-        skipped: Vec::new(),
-    }).unwrap();
-    let resolved = ResolvedLibrary::of(&s.tools);
-    let own_labels: Vec<String> = resolved.all_sets().iter().copied()
-        .filter(|k| k.is_own())
-        .map(|k| resolved.set_label(&s.tools, k, &loc).to_string())
-        .collect();
-    assert!(own_labels.contains(&"Inkers".to_string()), "{own_labels:?}");
-    assert!(own_labels.contains(&"Washed".to_string()), "{own_labels:?}");
+    let file = |source_name: &str, brushes: &[&str]| ImportPackFilePlan {
+        source_name: source_name.into(),
+        pack: BrushArchiveManifest {
+            kind: BrushArchiveKind::Pack,
+            brushes: brushes.iter().map(|&name| PackBrush {
+                uid: PortableId::random(),
+                base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+                name: name.into(),
+                set: None,
+                settings: Default::default(), colors: Default::default(), curves: Default::default(),
+                tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
+            }).collect(),
+            ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+        }.into_pack().unwrap(),
+        notes: Vec::new(),
+    };
+    let own_sets = |tools: &ToolMemory| {
+        let resolved = ResolvedLibrary::of(tools);
+        resolved.all_sets().iter().filter(|set| set.is_own()).map(|&set| {
+            let brushes = resolved.brushes_of(set).iter().map(|&id| tools.label(id, &loc).unwrap().to_string()).collect::<Vec<_>>();
+            (resolved.set_label(tools, set, &loc).to_string(), brushes.join(", "))
+        }).collect::<Vec<_>>()
+    };
+    let set = |name: &str, brushes: &str| (name.to_string(), brushes.to_string());
+
+    let import = |s: &mut UiSession<Recorder>, files| brush_library(s, BrushLibraryAction::CommitImportPack { files, skipped: Vec::new() }).unwrap();
+    import(&mut s, vec![
+        file("c.sut", &["Reed 10"]),
+        file("Washes.brushset", &["Wet Wash", "Bloom"]),
+        file("a.sut", &["reed 2"]),
+        file("b.brush", &["Brush Pen"]),
+    ]);
+    let first = [set("Washes", "Wet Wash, Bloom"), set("Imported brushes", "Brush Pen, reed 2, Reed 10")];
+    assert_eq!(own_sets(&s.tools), first);
     let selected = library_view(&s).active_set().expect("first imported set selected");
-    assert_eq!(resolved.set_label(&s.tools, selected, &loc).as_ref(), "Inkers");
+    assert_eq!(ResolvedLibrary::of(&s.tools).set_label(&s.tools, selected, &loc).as_ref(), "Washes");
+
+    import(&mut s, vec![file("Halftone.sut", &["Halftone"]), file("Inks.abr", &["Nib", "Quill"])]);
+    let second = [first.as_slice(), &[set("Halftone", "Halftone"), set("Inks", "Nib, Quill")]].concat();
+    assert_eq!(own_sets(&s.tools), second);
+
+    import(&mut s, vec![file("d.sut", &["Sponge"]), file("e.sut", &["Sponge"])]);
+    assert_eq!(own_sets(&s.tools), [second.as_slice(), &[set("Imported brushes 2", "Sponge, Sponge 2")]].concat());
     let notice = s.state.notice.as_ref().expect("import undo toast");
     assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::Undo));
     s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
-    assert!(ResolvedLibrary::of(&s.tools).all_sets().iter().all(|k| !k.is_own()));
+    assert_eq!(own_sets(&s.tools), second);
 }
 
 #[test]

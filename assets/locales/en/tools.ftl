@@ -676,6 +676,7 @@ tool-picker-set-shape = Shape
 brush-library-recent = Recent
 brush-library-search = Search brushes
 brush-library-new-set = New Set
+brush-library-imported-set = Imported brushes
 brush-library-set-name-taken = Another set has this name
 brush-library-duplicate-set = Duplicate Set
 brush-library-delete-set = Delete Set
