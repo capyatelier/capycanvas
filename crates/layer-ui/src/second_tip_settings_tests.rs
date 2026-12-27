@@ -1182,3 +1182,135 @@ fn brush_with_second_color_and_second_brush_edits_only_second_brush_and_keeps_se
     assert_eq!(saved_recipe.main.tip.second_color, Some(orig_second_color));
     assert!(saved_recipe.second.is_none());
 }
+
+#[test]
+fn strength_scales_normal_second_tip_flow_across_slider_eraser_preview_live_edit_and_save_as_new() {
+    let emitted_flows = |brush: &layer_core::BrushSnapshot| -> (f32, f32) {
+        let mut b = brush.clone();
+        b.stabilization.strength = 0.0;
+        let stroke = layer_core::Stroke::new(
+            layer_core::StrokeId(99),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush,
+            b,
+            vec![
+                layer_core::StrokePoint { position: layer_core::Point { x: 20.0, y: 64.0 }, pressure: 0.8, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+                layer_core::StrokePoint { position: layer_core::Point { x: 180.0, y: 64.0 }, pressure: 0.8, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 20_000 },
+            ],
+        ).unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+        let main = dabs.iter().find(|d| !d.is_second_tip()).map_or(0.0, |d| d.flow);
+        let second = dabs.iter().find(|d| d.is_second_tip()).map_or(0.0, |d| d.flow);
+        (main, second)
+    };
+
+    let make_recipe = |combine: &str, main_flow: f64, sec_flow: f64| -> layer_core::recipe::Recipe {
+        let mut json: serde_json::Value = serde_json::from_str(include_str!("../../layer-engine/tests/fixtures/dual-complete.json")).unwrap();
+        json["parts"][0]["settings"]["flow"] = serde_json::json!(main_flow);
+        json["parts"][1]["combine"] = serde_json::json!(combine);
+        json["parts"][1]["strength"] = serde_json::json!(0.7);
+        json["parts"][1]["settings"]["flow"] = serde_json::json!(sec_flow);
+        let layer_core::recipe::Reading::Recipe(recipe) = layer_core::recipe::read(json.to_string().as_bytes()) else {
+            panic!("valid dual recipe");
+        };
+        *recipe
+    };
+
+    let normal_recipe = make_recipe("normal", 0.8, 0.6);
+    let mul_recipe = make_recipe("multiply", 0.8, 0.6);
+    let clamp_recipe = make_recipe("normal", 0.5, 0.8);
+
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let base = DefaultBrushPreset::Paintbrush as u32;
+    let own_normal = crate::tools::OWN_BRUSH_FIRST;
+    let own_mul = crate::tools::OWN_BRUSH_FIRST + 1;
+    let own_clamp = crate::tools::OWN_BRUSH_FIRST + 2;
+    s.try_mutate_session(|m| {
+        for (id, recipe) in [(own_normal, &normal_recipe), (own_mul, &mul_recipe), (own_clamp, &clamp_recipe)] {
+            m.tools.brushes.insert(id, crate::tools::OwnBrush::from_recipe(
+                base, recipe.name.clone(), layer_core::recipe::SavedRecipe::try_from(recipe).unwrap(),
+            ));
+        }
+        Ok(())
+    }).unwrap();
+
+    s.dispatch(UiAction::SelectBrush { id: own_normal }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+    let own_brush = s.engine.configured_brush().clone();
+    let (own_main, own_sec) = emitted_flows(&own_brush);
+    assert!(own_main > 0.1 && own_sec > 0.1);
+
+    draw_live_stroke(&mut s, 1_000_000_000);
+    invoke(&mut s, CommandId::EditLastStroke);
+    assert!(s.edit_last_stroke.enabled);
+    let flow_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "flow");
+    let cid = UiSession::<Recorder>::test_contact_id(7);
+    s.dispatch(ControlInput::down(flow_ref, cid, s.state.phone.turn_generation, test_setting_action("flow", ContactPhase::Down, 0.4))).unwrap();
+    s.dispatch(ControlInput::moved(cid, test_setting_action("flow", ContactPhase::Move, 0.0))).unwrap();
+    assert_eq!(emitted_flows(s.engine.configured_brush()), (0.0, 0.0));
+    s.dispatch(ControlInput::moved(cid, test_setting_action("flow", ContactPhase::Move, 0.4))).unwrap();
+    live_frame(&mut s, 1_200_000_000);
+    let (live_main, live_sec) = emitted_flows(s.engine.configured_brush());
+    assert!((live_main - own_main * 0.5).abs() < 1e-4 && (live_sec - own_sec * 0.5).abs() < 1e-4);
+    s.dispatch(ControlInput::up(cid, test_setting_action("flow", ContactPhase::Up, 0.4))).unwrap();
+    drain_live_settle(&mut s, 1_300_000_000);
+    invoke(&mut s, CommandId::EditLastStroke);
+    assert!(!s.edit_last_stroke.enabled);
+    let (half_main, half_sec) = emitted_flows(s.engine.configured_brush());
+    assert!((half_main - own_main * 0.5).abs() < 1e-4, "main half: {half_main} vs {}", own_main * 0.5);
+    assert!((half_sec - own_sec * 0.5).abs() < 1e-4, "second half: {half_sec} vs {}", own_sec * 0.5);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().row("second_strength").unwrap().setting.value, 0.7);
+
+    let preview_dabs = s.stamp_request().unwrap().0.dabs;
+    let preview_sec = preview_dabs.iter().find(|d| d.is_second_tip()).expect("preview second dab").flow;
+    assert!((preview_sec - 0.3).abs() < 0.05, "preview second dab must follow half strength: {preview_sec}");
+
+    set_second(&mut s, "flow", 0.0);
+    let (zero_main, zero_sec) = emitted_flows(s.engine.configured_brush());
+    assert_eq!((zero_main, zero_sec), (0.0, 0.0));
+    set_second(&mut s, "flow", 0.8);
+    assert_eq!(s.engine.configured_brush(), &own_brush);
+    assert_eq!(emitted_flows(s.engine.configured_brush()), (own_main, own_sec));
+
+    s.try_mutate_session(|m| m.tools.set_override_for(own_normal, "flow", 0.4, true, m.localization)).unwrap();
+    let eraser_brush = s.tools.brush_in_for(own_normal, layer_core::color::RgbSpace::Srgb, true).unwrap();
+    let (erase_main, erase_sec) = emitted_flows(&eraser_brush);
+    assert!((erase_main - own_main * 0.5).abs() < 1e-4 && (erase_sec - own_sec * 0.5).abs() < 1e-4);
+    assert_eq!(emitted_flows(&s.tools.brush_in_for(own_normal, layer_core::color::RgbSpace::Srgb, false).unwrap()), (own_main, own_sec));
+
+    set_second(&mut s, "flow", 0.4);
+    set_second(&mut s, "spacing", 0.3);
+    let before_save = emitted_flows(s.engine.configured_brush());
+    let pack = s.tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id: own_normal }, &english()).unwrap();
+    let exported = read_again(&pack).brushes[0].painted().unwrap();
+    assert_eq!(emitted_flows(&exported), before_save);
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SaveAsNew }).unwrap();
+    let saved_id = s.state.brush.preset;
+    assert_ne!(saved_id, own_normal);
+    assert!(!s.tools.overrides.contains_key(&saved_id));
+    assert_eq!(emitted_flows(&s.tools.brush(saved_id).unwrap()), before_save);
+
+    s.dispatch(UiAction::SelectBrush { id: own_normal }).unwrap();
+    set_second(&mut s, "flow", 0.4);
+    set_second(&mut s, "spacing", 0.35);
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::UpdateDefault }).unwrap();
+    assert_eq!(emitted_flows(&s.tools.defaults(own_normal).unwrap()), (own_main, own_sec));
+
+    s.dispatch(UiAction::SelectBrush { id: own_clamp }).unwrap();
+    let clamp_own = emitted_flows(s.engine.configured_brush());
+    set_second(&mut s, "flow", 1.0);
+    let (_, clamped_sec) = emitted_flows(s.engine.configured_brush());
+    assert!((clamped_sec - clamp_own.1 / 0.8).abs() < 1e-4, "second flow clamps at 1.0: {clamped_sec}");
+    set_second(&mut s, "flow", 0.5);
+    assert_eq!(emitted_flows(s.engine.configured_brush()), clamp_own);
+
+    s.dispatch(UiAction::SelectBrush { id: own_mul }).unwrap();
+    let (mul_main, mul_sec) = emitted_flows(s.engine.configured_brush());
+    set_second(&mut s, "flow", 0.4);
+    let (mul_half_main, mul_half_sec) = emitted_flows(s.engine.configured_brush());
+    assert!((mul_half_main - mul_main * 0.5).abs() < 1e-4);
+    assert_eq!(mul_half_sec, mul_sec, "Multiply join must leave second tip flow unchanged");
+}

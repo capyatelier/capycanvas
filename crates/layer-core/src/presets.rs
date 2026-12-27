@@ -904,6 +904,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     ) {
         brush.fixed_auto_taper = true;
     }
+    if let Some(second) = &mut brush.second_brush
+        && second.join.paints_outside_main()
+    {
+        second.main_flow = Some(brush.flow);
+    }
     brush
 }
 

@@ -331,6 +331,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .iter()
             .any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE)
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
+        let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
         let own_overrides = if reset_curve_keys.iter().any(|k| !k.is_setting()) {
             self.tools.own_curve_override_keys(preset)
         } else {
@@ -350,6 +351,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             if let Some(secondary) = synced_secondary {
                 next.color_dynamics.secondary_color_rgba_linear = secondary;
+            }
+            if let Some(second) = next.second_brush.as_mut() {
+                second.main_flow = synced_second_main_flow;
             }
             apply_matching_curves(&mut next, &reset_curve_keys, &own_overrides, &resolved_curves);
             Some(next)
@@ -555,6 +559,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let secondary_color_change = (!delta.overrides.colors.is_empty()
             || edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE))
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
+        let synced_second_main_flow = configured.second_brush.as_ref().and_then(|s| s.main_flow);
         let resolved_curves = mapping_curves_from(configured);
         let own_overrides = if curve_keys.iter().any(|k| !k.is_setting()) {
             self.tools.own_curve_override_keys(preset)
@@ -586,6 +591,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     second_tip_fallback.as_ref(),
                     &resolved_curves,
                 )?;
+            }
+            if let Some(second) = next.second_brush.as_mut() {
+                second.main_flow = synced_second_main_flow;
             }
             apply_matching_curves(&mut next, &curve_keys, &own_overrides, &resolved_curves);
             Some(next)

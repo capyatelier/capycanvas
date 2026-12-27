@@ -683,6 +683,8 @@ pub struct BrushSecond {
     pub size_ratio: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_size: Option<f64>,
+    #[serde(skip)]
+    pub main_flow: Option<f32>,
 }
 
 impl Default for BrushSecond {
@@ -704,6 +706,7 @@ impl Default for BrushSecond {
             size_offset: 0.0,
             size_ratio: 1.0,
             main_size: None,
+            main_flow: None,
         }
     }
 }
@@ -716,6 +719,7 @@ impl BrushSecond {
             || !self.size_offset.is_finite()
             || !(-MAX_SECOND_SIZE_OFFSET..=MAX_SECOND_SIZE_OFFSET).contains(&self.size_offset)
             || self.main_size.is_some_and(|s| !s.is_finite() || !(0.01..=f64::from(MAX_BRUSH_DIAMETER)).contains(&s))
+            || self.main_flow.is_some_and(|f| !f.is_finite() || !(0.0..=1.0).contains(&f))
             || self.brush.second_brush.is_some()
             || self.brush.second_color.is_some()
             || (self.join.is_active() && !ordered && self.brush.rendering.wet_edge > 0.0)
@@ -734,10 +738,25 @@ impl BrushSecond {
         Self::diameter_for(main, self.size_ratio, self.size_offset)
     }
 
+    pub fn resolved_flow(&self, main_flow: f32) -> f32 {
+        let own = self.brush.flow;
+        if !self.join.paints_outside_main() {
+            return own;
+        }
+        let Some(base) = self.main_flow else {
+            return own;
+        };
+        if !base.is_finite() || base <= 0.0 || main_flow == base {
+            return own;
+        }
+        (own * (main_flow / base)).clamp(0.0, 1.0)
+    }
+
     pub fn resolved_brush(&self, main: &BrushSnapshot) -> BrushSnapshot {
         let mut second = (*self.brush).clone();
         let diameter = self.resolved_diameter(main.resolved_diameter());
         second.diameter = diameter;
+        second.flow = self.resolved_flow(main.flow);
         if second.options.as_deref().is_none_or(|o| !o.spacing_caps_size) {
             second.bounds.minimum_size = second.bounds.minimum_size.min(diameter);
             second.bounds.maximum_size = second.bounds.maximum_size.max(diameter);
@@ -2089,6 +2108,15 @@ impl BrushSnapshot {
 
     pub fn second_brush_for(&self, _tool: StrokeTool, coverage: bool) -> Option<&BrushSecond> {
         self.active_second_brush().filter(|_| !coverage)
+    }
+
+    pub fn with_resolved_second_flow(&self) -> Self {
+        let mut brush = self.clone();
+        if let Some(second) = brush.second_brush.as_mut() {
+            second.brush.flow = second.resolved_flow(brush.flow);
+            second.main_flow = second.join.paints_outside_main().then_some(brush.flow);
+        }
+        brush
     }
 
     pub fn normalized_for_mask(&self) -> Self {

@@ -123,4 +123,18 @@ fn only_normal_widens_conservative_radius_and_size_map_uses_binary64() {
     let fixed = BrushSecond { size_ratio: 0.0, size_offset: 16.0, ..Default::default() };
     assert_eq!(fixed.resolved_diameter(80.0), 16.0);
     assert_eq!(fixed.resolved_diameter(200.0), 16.0);
+
+    let mut scaled = enabled(SecondBrushJoin::Normal);
+    scaled.brush.flow = 0.6;
+    scaled.main_flow = Some(0.8);
+    assert_eq!(scaled.resolved_flow(0.8), 0.6);
+    assert!((scaled.resolved_flow(0.4) - 0.3).abs() < 1e-6);
+    assert_eq!(scaled.resolved_flow(0.0), 0.0);
+    scaled.main_flow = Some(0.4);
+    assert_eq!(scaled.resolved_flow(1.0), 1.0);
+    for join in SecondBrushJoin::ALL.into_iter().filter(|j| !j.paints_outside_main()) {
+        let other = BrushSecond { join, ..scaled.clone() };
+        assert_eq!(other.resolved_flow(0.2), 0.6, "{join:?}");
+    }
+    assert!(serde_json::to_value(&scaled).unwrap().get("main_flow").is_none());
 }

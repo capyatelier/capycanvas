@@ -2492,7 +2492,12 @@ impl ToolMemory {
             Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
             None => brush,
         };
-        Self::apply_values(base_id, brush, values, colors, images, brush_type, options, space)
+        let own_flow = brush.flow;
+        let mut brush = Self::apply_values(base_id, brush, values, colors, images, brush_type, options, space)?;
+        if let Some(second) = brush.second_brush.as_mut() {
+            second.main_flow = second.join.paints_outside_main().then_some(own_flow);
+        }
+        Ok(brush)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_values(

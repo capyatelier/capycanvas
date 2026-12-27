@@ -5862,6 +5862,7 @@ mod tests {
                 size_ratio: 1.0,
                 size_offset: 0.0,
                 main_size: None,
+                main_flow: None,
             });
             let stroke = layer_core::Stroke::new(
                 StrokeId(201),
@@ -5908,6 +5909,7 @@ mod tests {
                 size_ratio: ratio,
                 size_offset: offset,
                 main_size: None,
+                main_flow: None,
             });
             let mut b80 = b40.clone();
             b80.diameter = 80.0;
@@ -5930,6 +5932,7 @@ mod tests {
                 size_ratio: 0.0,
                 size_offset: 16.0,
                 main_size: None,
+                main_flow: None,
             });
             let mut generator = DabGenerator::new(RgbSpace::Srgb);
             generator.reset_for_stroke(StrokeId(202), &brush);

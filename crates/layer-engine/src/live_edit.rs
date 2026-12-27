@@ -184,7 +184,7 @@ impl LiveEditDabJob {
             barrel_twist: self.stroke.barrel_twist,
             ordered_context: self.stroke.ordered_context,
             seed_stroke_id: self.seed_stroke_id.0,
-            brush_json: serde_json::to_vec(&self.brush).map_err(|e| e.to_string())?,
+            brush_json: serde_json::to_vec(&self.brush.with_resolved_second_flow()).map_err(|e| e.to_string())?,
             space: self.space,
             max_dabs: self.max_dabs,
         };
@@ -1655,5 +1655,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn live_edit_wire_round_trip_keeps_scaled_normal_second_tip_flow() {
+        let second = BrushSnapshot {
+            flow: 0.6,
+            spacing: 0.25,
+            mappings: Arc::from([]),
+            ..Default::default()
+        };
+        let own = BrushSnapshot {
+            flow: 0.8,
+            spacing: 0.25,
+            mappings: Arc::from([]),
+            second_brush: Some(layer_core::BrushSecond {
+                brush: Box::new(second),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 0.7,
+                size_ratio: 1.0,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: Some(0.8),
+            }),
+            ..Default::default()
+        };
+        let tenth = BrushSnapshot { flow: 0.08, ..own.clone() };
+        let stroke = rich_stroke(&own, true, false, &[]);
+        let job = LiveEditDabJob {
+            id: 91,
+            target_generation: 5,
+            is_settle: true,
+            stroke,
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(909),
+            brush: tenth,
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("normal_second_tip_ten_percent", job.clone());
+        let (dabs, _) = job.run().0.unwrap();
+        let main_flow = dabs.iter().find(|d| !d.is_second_tip()).expect("main dab").flow;
+        let second_flow = dabs.iter().find(|d| d.is_second_tip()).expect("second dab").flow;
+        assert!((main_flow - 0.08).abs() < 1e-4, "main flow {main_flow}");
+        assert!((second_flow - 0.06).abs() < 1e-4, "second flow {second_flow}");
     }
 }

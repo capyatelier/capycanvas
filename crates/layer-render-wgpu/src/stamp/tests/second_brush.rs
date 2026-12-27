@@ -64,6 +64,7 @@ fn with_second(
         size_ratio,
         size_offset: size_offset_px,
         main_size: None,
+        main_flow: None,
     });
     main
 }
@@ -452,6 +453,7 @@ fn second_brush_strength_zero_equals_solo_bit_for_bit() {
                         size_ratio: 1.0,
                         size_offset: 0.0,
                         main_size: None,
+                        main_flow: None,
                     });
                     let mut pair_style = DabStyle::for_brush(&b, StrokeTool::Brush);
                     let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);

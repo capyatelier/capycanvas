@@ -2416,7 +2416,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         serde_json::to_string(&crate::recording::Contact {
             stroke: stroke.0,
             tool: settings.tool,
-            brush: settings.brush.clone(),
+            brush: settings.brush.with_resolved_second_flow(),
             preset: settings.live_contact.map(|contact| contact.preset_id),
             pressure: settings.pressure.clone(),
             tilt: settings.tilt.clone(),

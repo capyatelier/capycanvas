@@ -22,6 +22,7 @@ pub struct Converted {
 }
 
 pub fn from_snapshot(brush: &BrushSnapshot, id: &str, name: &str, tool: Tool, picture: &dyn Fn(&AssetId) -> String) -> Converted {
+    let brush = &brush.with_resolved_second_flow();
     let engine = engine_of(brush);
     let mut left_out = Vec::new();
     let mut beyond = Vec::new();

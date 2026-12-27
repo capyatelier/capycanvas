@@ -160,6 +160,7 @@ fn a_second_brush_with_any_join_survives_conversion_and_compilation() {
             size_ratio: 1.25,
             size_offset: -6.0,
             main_size: None,
+            main_flow: None,
         });
         let (made, told) = through_text(&brush, Tool::Brush);
         assert!(made.left_out.is_empty(), "{join:?}: {:?}", made.left_out);

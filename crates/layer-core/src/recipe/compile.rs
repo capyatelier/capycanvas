@@ -26,13 +26,15 @@ pub fn compile(recipe: &Recipe, picture: &dyn Fn(PictureUse, &str) -> Option<Ass
         part.settings.insert("size", Value::Number(f64::from(diameter)));
         let mut sub = Compiler { view: View { recipe, part: &part }, place: "$.parts[1]", picture, refused: &mut refused }.brush();
         sub.seed = key(&[&part.id]);
+        let join = second.combine.as_brush_join();
         brush.second_brush = Some(BrushSecond {
             brush: Box::new(sub),
-            join: second.combine.as_brush_join(),
+            join,
             strength: second.strength as f32,
             size_ratio: second.size_ratio,
             size_offset: second.size_offset_px,
             main_size: (f64::from(main_size as f32) != main_size).then_some(main_size),
+            main_flow: join.paints_outside_main().then_some(brush.flow),
         });
         if refused.is_empty() && let Err(error) = brush.validate() {
             refused.push(Mistake::new("$.parts[1].settings", error.to_string()));
