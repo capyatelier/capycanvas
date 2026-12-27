@@ -191,7 +191,7 @@ impl RefineJob {
                     r.prepare_source_backing()?;
                 }
                 if !needs.require(&r.compilation, startup::BRUSH) {
-                    self.wait = UnitWait::Input(Producer::Compile(Arc::new(needs)), allowance);
+                    self.wait = UnitWait::Input(Producer::RequestCompile(Arc::new(needs)), allowance);
                     return Ok(false);
                 }
                 let mut masks = Vec::with_capacity(2);

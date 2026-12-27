@@ -911,6 +911,52 @@ fn comb_4096_tile_overflow_is_deterministic_and_falls_back_to_coarse_line() {
 }
 
 #[test]
+fn a_network_shader_that_fails_for_good_ends_the_stroke_and_refuses_snap() {
+    let extent = [64, 64];
+    let document = placement::paint_document(extent, "Failing network");
+    let source = RegionSource::Scene { snapshot: document.snapshot(), scope: SceneScope::All };
+    let first = |r: &WgpuRasterizer| pipelines(&r.device).snap(&r.device).all().first().unwrap().clone();
+    let last = |r: &WgpuRasterizer| pipelines(&r.device).snap(&r.device).all().last().unwrap().clone();
+    type Shader<'a> = &'a dyn Fn(&WgpuRasterizer) -> crate::deferred::Deferred<wgpu::ComputePipeline>;
+    let cases: [(&str, Shader, bool); 3] = [("reading", &first, true), ("edge", &last, true), ("background reading", &first, false)];
+    for (name, shader, stroke) in cases {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.load_object_weights(shipped_weights_bytes()).unwrap();
+        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+        assert!(r.snap_selection_available(extent));
+        shader(&r).fail("refused by the driver");
+        if stroke {
+            let footprint = selection_from_u8_mask(64, 64, &[1; 64 * 64]);
+            let request = SnapSelectionRequest {
+                request_id: 1,
+                source: source.clone(),
+                strokes: Arc::from([SnapStroke { footprint, adding: true }]),
+                points: Arc::from([SnapPoint { x: 32., y: 32., adding: true }]),
+                previous: None,
+                antialias: true,
+            };
+            assert!(r.request_region(RegionTask::Snap(Box::new(request))).unwrap());
+            let result = test_support::wait_until(name, || {
+                test_support::complete(&r);
+                r.take_region().ok_or(())
+            });
+            assert_eq!(result.err(), Some(crate::GpuRasterError::Effect("refused by the driver".into())), "{name}");
+        } else {
+            r.prepare_object_reading(Some(&source));
+            test_support::wait_until(name, || {
+                test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+                (!r.snap_selection_available(extent)).then_some(()).ok_or(())
+            });
+        }
+        assert!(!r.region_pending() && r.object_reading_info().is_none(), "{name}: nothing is left running");
+        assert!(!r.snap_selection_available(extent), "{name}");
+        r.prepare_object_reading(Some(&source));
+        test_support::submit_settled(&mut r, test_support::packet(document.scene(), extent));
+        assert!(!r.outstanding_terms().iter().any(|(term, _)| *term == "regions"), "{name}: nothing is left waiting");
+    }
+}
+
+#[test]
 fn snap_availability_is_static_headroom_drop_finishes_and_reading_reuses_across_unrelated_changes() {
     let extent = [64, 64];
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();

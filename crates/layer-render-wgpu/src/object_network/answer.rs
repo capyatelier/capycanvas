@@ -94,7 +94,7 @@ impl AnswerJob {
         self.run.in_flight()
     }
 
-    pub(super) fn pipelines_ready(&self, compilation: &crate::compile::Scope) -> bool {
+    pub(super) fn pipelines_ready(&self, compilation: &crate::compile::Scope) -> Result<bool, GpuRasterError> {
         self.run.pipelines_ready(compilation, crate::compile::Class::Visible)
     }
 
@@ -551,7 +551,7 @@ impl WgpuRasterizer {
                 crate::compile::Class::Visible,
                 &refs,
                 "object network answer",
-            )
+            )?
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;

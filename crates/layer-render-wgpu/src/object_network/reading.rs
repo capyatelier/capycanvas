@@ -403,7 +403,7 @@ impl ReadingJob {
         let total_passes = steps.iter().filter(|s| !matches!(s, Step::Clear { .. })).count();
         let mut run = StepRunner::new(device, weights, pipes.clone(), steps);
         let (small_accum, small_rgb) = if want_small_rgb {
-            run.needed_pipelines.extend(pipes.snap(device).small_rgb_pipes());
+            run.needs.compute.extend(pipes.snap(device).small_rgb_pipes());
             let rgb = buffer(device, u64::from(small_extent[0]) * u64::from(small_extent[1]) * 4, "object reading small rgb");
             let accum = (src_w.max(src_h) > WORKING_SIDE).then(|| {
                 buffer(device, u64::from(small_extent[0]) * u64::from(small_extent[1]) * 16, "object reading small accum")
@@ -649,6 +649,15 @@ impl WgpuRasterizer {
         self.object_reading.as_ref().map_or(0, Runner::storage_bytes)
     }
 
+    pub(crate) fn refuse_failed_object_network(&mut self) -> bool {
+        let failed = pipelines(&self.device).failed();
+        if failed {
+            self.object_reading = None;
+            self.factory.refuse_object_network();
+        }
+        failed
+    }
+
     pub fn step_object_reading(&mut self) -> Result<ReadingStatus, GpuRasterError> {
         self.step_object_reading_with(compile::Class::Visible)
     }
@@ -679,7 +688,7 @@ impl WgpuRasterizer {
         let progress = {
             let dummy = job.run.pipelines.dummy.clone();
             let bufs = reading_bufs(&job.scratch, &job.buf_emb, &job.buf_pe, &job.buf_skip4, &job.buf_skip8, &dummy);
-            job.run.step_work(&self.device, &self.queue, &self.compilation, class, &bufs, "object network reading")
+            job.run.step_work(&self.device, &self.queue, &self.compilation, class, &bufs, "object network reading")?
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;
@@ -695,7 +704,7 @@ impl WgpuRasterizer {
     }
 
     fn step_reading_tiles(&mut self, mut job: Box<ReadingJob>, class: compile::Class) -> Result<ReadingStatus, GpuRasterError> {
-        let Some(rate) = job.run.ready_to_step(&self.compilation, class) else {
+        let Some(rate) = job.run.ready_to_step(&self.compilation, class)? else {
             self.object_reading = Some(Runner(RunnerState::Running(job)));
             return Ok(ReadingStatus::Running);
         };
@@ -1043,7 +1052,7 @@ impl WgpuRasterizer {
             Some(runner) if runner.matches_source(self, &resolved, extent) => match &runner.0 {
                 RunnerState::Ready(_) => active.then_some(Outstanding::Runnable),
                 RunnerState::Running(job) => {
-                    if !job.run.pipelines_ready(&self.compilation, class) {
+                    if matches!(job.run.pipelines_ready(&self.compilation, class), Ok(false)) {
                         return Some(Outstanding::Blocked(Input::Compile));
                     }
                     if job.run.saturated() {
@@ -1078,7 +1087,10 @@ impl WgpuRasterizer {
             return Ok(());
         }
         match self.ensure_snap_reading_started(&prepared, self.document_extent) {
-            Ok(true) => self.step_object_reading_with(startup::OTHER).map(|_| ()),
+            Ok(true) => match self.step_object_reading_with(startup::OTHER) {
+                Err(_) if self.refuse_failed_object_network() => Ok(()),
+                result => result.map(|_| ()),
+            },
             Ok(false) => Ok(()),
             Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished | GpuRasterError::ExtentUnsupported) => Ok(()),
             Err(err) => Err(err),

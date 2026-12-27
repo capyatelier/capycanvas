@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 
 const MEMORY_SAMPLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,6 +19,7 @@ struct Factory {
     budget: layer_core::MemoryBudget,
     memory_device: layer_core::MemoryDevice,
     object_weights: Mutex<Option<Arc<object_network::Weights>>>,
+    object_network_refused: AtomicBool,
     #[cfg(target_arch = "wasm32")]
     memory_summary: Mutex<Option<Arc<layer_render::MemoryBudgetSummary>>>,
     #[cfg(target_arch = "wasm32")]
@@ -67,7 +68,7 @@ impl RendererFactory {
         let mut shared = pipeline_device::DeviceRecipes::from(device);
         shared.watercolor_carry = crate::watercolor::carry_variant_for_adapter(&adapter_info);
         shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
-        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device, object_weights: Mutex::new(None),
+        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device, object_weights: Mutex::new(None), object_network_refused: AtomicBool::new(false),
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
             #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
@@ -110,8 +111,10 @@ impl RendererFactory {
         let weights_bytes = self.0.object_weights.lock().unwrap().as_ref().map(|w| w.buffer_bytes());
         object_network::snap_working_bytes(extent, &limits, eb, weights_bytes)
     }
+    pub(super) fn refuse_object_network(&self) { self.0.object_network_refused.store(true, Ordering::Release); }
     pub fn snap_selection_available(&self, extent: [u32; 2]) -> bool {
-        if self.0.adapter.get_info().backend == wgpu::Backend::Gl {
+        if self.0.adapter.get_info().backend == wgpu::Backend::Gl
+            || self.0.object_network_refused.load(Ordering::Acquire) {
             return false;
         }
         let limits = self.0.device.limits();

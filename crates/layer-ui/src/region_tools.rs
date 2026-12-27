@@ -1002,6 +1002,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let request = layer_render::EdgeStripRequest { request_id: 0, source, strip: ask.strip.clone() };
         self.queue_region_task(RegionTask::EdgeStrip(request), Purpose::EdgeStrip(ask));
     }
+    fn region_refused(&mut self, cause: R::Error, snaps: bool) -> Result<u32, String> {
+        let reason = if R::is_memory_refusal(&cause) {
+            MessageId::DOCUMENTS_TOO_LARGE_MEMORY
+        } else {
+            self.snap_refusal().filter(|_| snaps).ok_or_else(|| error(cause))?
+        };
+        self.raise_message_notice(reason);
+        Ok(regions::COMMANDS)
+    }
     pub(super) fn poll_region_tool(&mut self) -> Result<u32, String> {
         if self.engine.backend_mut().take_object_weights_failure() {
             return Ok(self.fail_selection_model_load());
@@ -1022,10 +1031,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::RefineEdge)) { self.edge_job_failed(); }
                     let dropped = self.region_tools.lines.refused(target.as_ref().is_some_and(Target::reads_edges));
                     if target.is_some() {self.abandon_region();}
-                    if dropped || target.is_some_and(|t| t.snaps()) { self.selection_stroke_left_nothing(); }
-                    if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
-                    self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
-                    return Ok(regions::COMMANDS);
+                    let snaps = dropped || target.is_some_and(|t| t.snaps());
+                    if snaps { self.selection_stroke_left_nothing(); }
+                    return self.region_refused(cause, snaps);
                 }
             };
             let doc = self.engine.document();
@@ -1118,12 +1126,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Err(cause) => {
                     if self.region_tools.applying_transform() { self.discard_mode_actions(); }
                     let dropped = self.region_tools.lines.refused(self.region_tools.reading_edges());
+                    let snaps = dropped || self.region_tools.snapping();
                     self.abandon_region();
                     if dropped { self.selection_stroke_left_nothing(); }
                     self.edge_job_failed();
-                    if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
-                    self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
-                    return Ok(changed | regions::COMMANDS);
+                    return self.region_refused(cause, snaps).map(|refused| changed | refused);
                 }
             }
         }

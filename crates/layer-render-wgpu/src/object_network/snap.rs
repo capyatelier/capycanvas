@@ -810,7 +810,7 @@ impl SnapJob {
         }
         let mut needs = compile::Needs::default();
         needs.compute.extend(refiner.stage_pipelines([&stage], false).cloned());
-        if !needs.require(&r.compilation, startup::BRUSH) {
+        if !needs.admit(&r.compilation, startup::BRUSH)? {
             self.waiting_compile = true;
             self.stage = SnapStage::ReadyToRefine(Some(handoff));
             return Ok(None);
@@ -908,7 +908,7 @@ impl SnapJob {
         match &self.stage {
             SnapStage::WaitReading => r.snap_reading_demand(&self.request.source, self.extent),
             SnapStage::Answer { job, .. } => {
-                if !job.pipelines_ready(&r.compilation) {
+                if matches!(job.pipelines_ready(&r.compilation), Ok(false)) {
                     return Some(Outstanding::Blocked(Input::Compile));
                 }
                 Some(gpu_wait(!job.saturated()))
@@ -1006,7 +1006,7 @@ impl SnapJob {
                 needs.compute.extend(r.selection_clip.pipelines().into_iter().cloned());
                 needs.compute.extend(snap.all().iter().cloned());
                 needs.compute.extend(flood.marked_area_pipelines().cloned());
-                if !needs.require(&r.compilation, startup::BRUSH) {
+                if !needs.admit(&r.compilation, startup::BRUSH)? {
                     self.waiting_compile = true;
                     self.stage = SnapStage::PreparePrompts { small_rgb, small_extent };
                     return Ok(SnapAdvance::Pending);

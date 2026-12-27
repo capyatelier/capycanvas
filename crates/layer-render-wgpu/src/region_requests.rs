@@ -486,7 +486,7 @@ impl RegionRequests {
             },
             (_,needs)=>{
                 let allowance=if advanced {Allowance::Fresh}else {allowance};
-                needs.map(|needs|Producer::Compile(Arc::new(needs))).or(awaiting).map_or(UnitWait::Ready(allowance),|producer|UnitWait::Input(producer,allowance))
+                needs.map(|needs|Producer::RequestCompile(Arc::new(needs))).or(awaiting).map_or(UnitWait::Ready(allowance),|producer|UnitWait::Input(producer,allowance))
             },
         }
     }
@@ -1237,6 +1237,7 @@ impl WgpuRasterizer {
             };
             if res.is_err() {
                 regions.cancel();
+                self.refuse_failed_object_network();
             }
             self.keep_regions(regions);
             return res.err().map(Err);
@@ -1372,6 +1373,41 @@ pub(crate) mod tests {
         RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, source, reference_count: None, paper: None, enclosure: None,
             contiguous: true, selection: None, request_id: 91, position: [32, 32], tolerance: 0.,
             refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false }, limit: None }
+    }
+
+    #[test]
+    fn a_shader_that_fails_for_good_ends_each_waiting_request_with_an_error() {
+        let extent = [64, 64];
+        let document = placement::paint_document(extent, "Failing shader");
+        let area = Arc::new(layer_core::Selection::polygon([[8., 8.], [48., 8.], [48., 48.]].map(|[x, y]| layer_core::Point { x, y }).to_vec()).unwrap());
+        let source = RegionSource::Source(placement::target(&document));
+        let query = || reference_query(source.clone());
+        let strip = layer_render::EdgeStrip { rows: Arc::from([[32., 32., 0., 1.]]), spacing: 1., side: 2 };
+        let raw = |r: &WgpuRasterizer| r.regions.as_ref().unwrap().raw.pipelines().next().unwrap().clone();
+        let clip = |r: &WgpuRasterizer| r.selection_clip.pipelines()[0].clone();
+        let gather = |r: &WgpuRasterizer| r.regions.as_ref().unwrap().strip_pipelines.as_ref().unwrap().pipelines[1].clone();
+        type Shader<'a> = &'a dyn Fn(&WgpuRasterizer) -> crate::deferred::Deferred<wgpu::ComputePipeline>;
+        let cases: [(&str, RegionTask, Shader); 5] = [
+            ("wand", query().into(), &raw),
+            ("wand in a selection", RegionRequest { limit: Some(area.clone()), ..query() }.into(), &clip),
+            ("flat areas", RegionTask::FlatAreas(RegionRequest { contiguous: false, fill_areas: Some(layer_core::FillAreas::TransparentOrWhite), ..query() }), &raw),
+            ("lasso edge", RegionTask::EdgeStrip(layer_render::EdgeStripRequest { request_id: 1, source: source.clone(), strip: strip.clone() }), &gather),
+            ("refine edge", RegionTask::RefineEdge(Box::new(layer_render::RefineEdgeRequest { request_id: 1, source: source.clone(), opening: area.clone(), open: area.clone(), colors: false })), &clip),
+        ];
+        for (name, task, shader) in cases {
+            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            test_support::submit_ready(&mut r, test_support::packet(document.scene(), extent)).unwrap();
+            let held = r.compilation.batch();
+            assert!(r.request_region(task).unwrap());
+            assert!(r.take_region().is_none(), "{name}");
+            assert!(!r.region_step_runnable(), "{name}: waits for its shaders");
+            shader(&r).fail("refused by the driver");
+            assert!(r.region_step_runnable(), "{name}: the failure asks for a step");
+            let failure = r.take_region().unwrap_or_else(|| panic!("{name}: still waiting")).err();
+            assert_eq!(failure, Some(GpuRasterError::Effect("refused by the driver".into())), "{name}");
+            assert!(!r.region_pending() && r.take_region().is_none(), "{name}: nothing is left waiting");
+            drop(held);
+        }
     }
 
     #[test]

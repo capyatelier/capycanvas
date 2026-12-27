@@ -234,6 +234,11 @@ impl Pipelines {
         self.snap_pipelines.get_or_init(|| Arc::new(super::snap::SnapPipelines::new(device)))
     }
 
+    pub(crate) fn failed(&self) -> bool {
+        self.cache.lock().unwrap().values().any(|pipe| pipe.error().is_some())
+            || self.snap_pipelines.get().is_some_and(|snap| snap.all().iter().any(|pipe| pipe.error().is_some()))
+    }
+
     pub(super) fn elem_bytes(&self) -> u64 {
         if self.use_f16 { 2 } else { 4 }
     }
@@ -1060,7 +1065,7 @@ pub(super) fn encode_steps(
 pub(super) struct StepRunner {
     pub(super) weights: Arc<super::weights::Weights>,
     pub(super) pipelines: Arc<Pipelines>,
-    pub(super) needed_pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
+    pub(super) needs: compile::Needs,
     pub(super) steps: VecDeque<Step>,
     pub(super) rate: Arc<Mutex<RateTracker>>,
 }
@@ -1080,9 +1085,9 @@ impl StepRunner {
         pipelines: Arc<Pipelines>,
         steps: VecDeque<Step>,
     ) -> Self {
-        let needed_pipelines = collect_pipelines(device, &pipelines, &steps);
+        let needs = compile::Needs { compute: collect_pipelines(device, &pipelines, &steps), ..Default::default() };
         let rate = Arc::new(Mutex::new(RateTracker::new(pipelines.rate_cell())));
-        Self { weights, pipelines, needed_pipelines, steps, rate }
+        Self { weights, pipelines, needs, steps, rate }
     }
 
     pub(super) fn in_flight(&self) -> u32 {
@@ -1093,16 +1098,16 @@ impl StepRunner {
         self.in_flight() >= MAX_IN_FLIGHT
     }
 
-    pub(super) fn pipelines_ready(&self, compilation: &compile::Scope, class: compile::Class) -> bool {
-        compilation.require(&self.needed_pipelines, class)
+    pub(super) fn pipelines_ready(&self, compilation: &compile::Scope, class: compile::Class) -> Result<bool, GpuRasterError> {
+        self.needs.admit(compilation, class)
     }
 
-    pub(super) fn ready_to_step(&self, compilation: &compile::Scope, class: compile::Class) -> Option<f64> {
-        if !self.pipelines_ready(compilation, class) {
-            return None;
+    pub(super) fn ready_to_step(&self, compilation: &compile::Scope, class: compile::Class) -> Result<Option<f64>, GpuRasterError> {
+        if !self.pipelines_ready(compilation, class)? {
+            return Ok(None);
         }
         let tracker = self.rate.lock().unwrap();
-        (tracker.in_flight < MAX_IN_FLIGHT).then_some(tracker.rate)
+        Ok((tracker.in_flight < MAX_IN_FLIGHT).then_some(tracker.rate))
     }
 
     pub(super) fn submit(
@@ -1128,13 +1133,13 @@ impl StepRunner {
         class: compile::Class,
         bufs: &[&wgpu::Buffer],
         label: &'static str,
-    ) -> Option<StepProgress> {
-        let rate = self.ready_to_step(compilation, class)?;
+    ) -> Result<Option<StepProgress>, GpuRasterError> {
+        let Some(rate) = self.ready_to_step(compilation, class)? else { return Ok(None); };
         let mut encoder = CommandEncoder::new(device, &wgpu::CommandEncoderDescriptor { label: Some(label) });
         let ctx = EncodeCtx { device, pipelines: &self.pipelines, weights: &self.weights.buffer, bufs };
         let stats = encode_steps(&ctx, &mut self.steps, &mut encoder, rate);
         let done = self.steps.is_empty();
-        if encoder.has_work() {
+        Ok(if encoder.has_work() {
             let (submission, command_passes) = self.submit(queue, encoder, stats.work, stats.dispatches, true);
             Some(StepProgress {
                 submission,
@@ -1149,6 +1154,6 @@ impl StepRunner {
             Some(StepProgress { submission, command_passes: 0, completed_steps: 0, dispatches: 0, done: true })
         } else {
             None
-        }
+        })
     }
 }

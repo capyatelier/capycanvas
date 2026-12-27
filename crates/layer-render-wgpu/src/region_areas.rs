@@ -51,7 +51,7 @@ impl Steps {
         let awaiting=regions.awaiting.take();
         match (error,regions.compiling.take()) {
             (GpuRasterError::Waiting(waiting),_)=>match UnitWait::refused(waiting.need().clone(),allowance) {UnitWait::End(None)=>UnitWait::End(Some(error.clone())),wait=>wait},
-            (_,Some(needs))=>UnitWait::Input(Producer::Compile(Arc::new(needs)),allowance),
+            (_,Some(needs))=>UnitWait::Input(Producer::RequestCompile(Arc::new(needs)),allowance),
             _=>awaiting.map_or(UnitWait::Ready(allowance),|producer|UnitWait::Input(producer,allowance)),
         }
     }

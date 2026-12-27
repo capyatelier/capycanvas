@@ -368,6 +368,10 @@ impl Needs {
     pub fn require(&self, scope: &Scope, class: Class) -> bool {
         scope.require(&self.render, class) & scope.require(&self.compute, class)
     }
+    pub fn admit(&self, scope: &Scope, class: Class) -> Result<bool, GpuRasterError> {
+        let ready = self.require(scope, class);
+        self.error().map_or(Ok(ready), |error| Err(GpuRasterError::Effect(error)))
+    }
     pub fn require_generation(&self, scope: &Scope, class: Class, generation: u64) -> bool {
         scope.require_generation(&self.render, class, generation)
             & scope.require_generation(&self.compute, class, generation)

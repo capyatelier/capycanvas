@@ -1327,6 +1327,37 @@ mod painted_selection_checks {
     }
 
     #[test]
+    fn a_stroke_the_device_cannot_snap_ends_with_the_reason_and_the_next_one_selects_what_it_paints() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Up, 120.);
+        s.frame(1, 1).unwrap();
+        snap_footprint_reply(&mut s, 96, 96);
+        s.frame(2, 2).unwrap();
+        assert!(s.region_tools.snapping());
+
+        snap_reply(&mut s, 255);
+        s.engine.backend_mut().region_fails = true;
+        s.engine.backend_mut().snap_unavailable = true;
+        s.frame(3, 3).unwrap();
+        assert!(!s.painting_selection() && s.canvas_idle(), "nothing keeps the app waiting");
+        let reason = s.localization().text(MessageId::COMMANDS_SELECTION_SNAP_UNAVAILABLE).to_string();
+        assert_eq!(s.state.notice.as_ref().unwrap().text, reason);
+        assert_eq!(s.command_disabled_reason(CommandId::SelectionSnap), Some(reason));
+
+        let requests = s.engine.backend().snap_requests.len();
+        send(&mut s, PenPhase::Down, 140.);
+        send(&mut s, PenPhase::Up, 160.);
+        s.frame(4, 4).unwrap();
+        snap_footprint_reply(&mut s, 136, 96);
+        s.frame(5, 5).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+        assert_eq!(s.engine.backend().snap_requests.len(), requests);
+    }
+
+    #[test]
     fn snap_reads_only_while_paint_selection_with_snap_is_active() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::SelectionBrush);
