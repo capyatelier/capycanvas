@@ -7,6 +7,7 @@ fn version(recipe: &Recipe) -> u8 {
         .chain(recipe.second.as_ref().map(|second| &second.part))
         .flat_map(|part| part.settings.keys().filter_map(|id| table::setting_on(part.engine, id)))
         .map(|setting| setting.version)
+        .chain(recipe.second.as_ref().map(|second| second.combine.version()))
         .max()
         .unwrap_or(1)
 }

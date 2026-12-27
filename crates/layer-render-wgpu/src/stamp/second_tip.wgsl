@@ -10,6 +10,7 @@ const JOIN_OVERLAY: u32 = 13u;
 const JOIN_HARD_MIX: u32 = 14u;
 const JOIN_DIFFERENCE: u32 = 15u;
 const JOIN_DIVIDE: u32 = 16u;
+const JOIN_LINEAR_HEIGHT: u32 = 17u;
 
 fn damp_increase(m: f32, j: f32) -> f32 {
     return min(m, j) + enough_paint(m) * max(j - m, 0.0);
@@ -36,6 +37,7 @@ fn second_coverage(p_in: f32, s_in: f32, role: u32, k_in: f32) -> f32 {
         case 14u: { return mix(p, damp_increase(p, select(0.0, 1.0, p + s >= 1.0)), k); }
         case 15u: { return mix(p, damp_increase(p, apply_grain_ordered(p, s, 1.0, 14u)), k); }
         case 16u: { return mix(p, damp_increase(p, apply_grain_ordered(p, s, 1.0, 15u)), k); }
+        case 17u: { return mix(p, min(1.0, p * (2.0 - s)), k); }
         default: { return p; }
     }
 }

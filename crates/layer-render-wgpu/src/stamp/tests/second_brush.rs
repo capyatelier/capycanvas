@@ -247,6 +247,7 @@ fn join_expected(join: SecondBrushJoin, m: f32, s: f32, k: f32) -> f32 {
         SecondBrushJoin::HardMix => damp(if m + s >= 1.0 { 1.0 } else { 0.0 }),
         SecondBrushJoin::Difference => damp((m - s).abs()),
         SecondBrushJoin::Divide => damp((m / s.max(1.0 / 16384.0)).min(1.0)),
+        SecondBrushJoin::LinearHeight => (m * (2.0 - s)).min(1.0),
         SecondBrushJoin::Off | SecondBrushJoin::Normal => m,
     };
     m + (raw - m) * k
@@ -779,7 +780,7 @@ fn second_brush_mirror_symmetry_and_selection_run_once_after_accumulation() {
 }
 
 #[test]
-fn second_brush_all_twelve_joins_finish_second_and_two_colors() {
+fn second_brush_every_join_finish_second_and_two_colors() {
     use SecondBrushJoin::*;
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
@@ -803,17 +804,29 @@ fn second_brush_all_twelve_joins_finish_second_and_two_colors() {
         pixel_at(&paint_frames(&mut r, &doc, extent, &style, &[dabs]), extent[0], 64, 64)[3]
     };
 
-    let all_twelve = [
-        Multiply, Wash, Normal, Darken, Lighten, LinearBurn, ColorBurn, ColorDodge, Overlay,
-        HardMix, Difference, Divide,
-    ];
-    for join in all_twelve {
+    for join in SecondBrushJoin::ACTIVE {
         for (m, s, k) in [(0.6, 0.4, 1.0), (0.3, 0.75, 0.7)] {
             let got = eval_gpu(join, m, s, k);
             let exp = join_expected(join, m, s, k);
             assert!((got - exp).abs() < 3e-3, "{join:?} m={m} s={s} k={k}: got {got} expected {exp}");
         }
     }
+
+    for (m, s, k, want) in [
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, 1.0, 1.0, 0.0),
+        (2.0 / 255.0, 0.0, 1.0, 4.0 / 255.0),
+        (0.5, 0.0, 1.0, 1.0),
+        (0.5, 0.5, 1.0, 0.75),
+        (0.5, 1.0, 1.0, 0.5),
+        (0.8, 0.2, 1.0, 1.0),
+        (0.4, 0.0, 0.5, 0.6),
+        (0.7, 0.0, 0.5, 0.85),
+    ] {
+        let got = eval_gpu(LinearHeight, m, s, k);
+        assert!((got - want).abs() < 1e-3, "LinearHeight m={m} s={s} k={k}: got {got} expected {want}");
+    }
+    assert_eq!(eval_gpu(Wash, 0.5, 0.0, 1.0), 0.0, "Wash keeps zero on empty second mask");
 
     assert_eq!(eval_gpu(ColorBurn, 65534.0 / 65535.0, 0.0, 1.0), 0.0, "ColorBurn at s=0, m<1 must be 0");
     assert_eq!(eval_gpu(ColorBurn, 1.0, 0.0, 1.0), 1.0, "ColorBurn at s=0, m=1 must jump to 1");

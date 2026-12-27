@@ -258,6 +258,26 @@ fn corner_sharpness_raises_recipe_version_only_above_zero() {
 }
 
 #[test]
+fn linear_height_join_needs_version_2_and_leaves_wash_at_version_1() {
+    let mut pair: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
+    pair["version"] = json!(1);
+    pair["parts"][1]["combine"] = json!("wash");
+    let wash = opened(&pair.to_string());
+    let wash_json: Json = serde_json::from_str(&write(&wash)).unwrap();
+    assert_eq!((&wash_json["version"], &wash_json["parts"][1]["combine"]), (&json!(1), &json!("wash")));
+
+    pair["parts"][1]["combine"] = json!("linear_height");
+    assert_eq!(mistakes(&pair), ["$.parts[1].combine: \"linear_height\" is not one of the words here"]);
+
+    pair["version"] = json!(2);
+    let linear_height = opened(&pair.to_string());
+    let written = write(&linear_height);
+    let written_json: Json = serde_json::from_str(&written).unwrap();
+    assert_eq!((&written_json["version"], &written_json["parts"][1]["combine"]), (&json!(2), &json!("linear_height")));
+    assert_eq!(opened(&written), linear_height);
+}
+
+#[test]
 fn the_same_recipe_is_the_same_text_however_it_was_written() {
     let written = r#"{"version":1.0,"format":"capy.brush","tool":"brush","name":"A","id":"00000000000000000000000000000000","parts":[
         {"tip":{"shape":"round"},"settings":{"flow":0.50,"count":1,"size":2e1},"engine":"stamp","id":"main","rules":[

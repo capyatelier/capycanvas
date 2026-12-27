@@ -23,6 +23,11 @@ fn a_second_brush_reads_unknown_joins_aliases_and_absence_as_defaults() {
     assert_eq!(read, BrushSecond { size_ratio: 2.0, ..Default::default() });
     let alias: BrushSecond = serde_json::from_str(r#"{"join":"LinearHeight"}"#).unwrap();
     assert_eq!(alias.join, SecondBrushJoin::Wash);
+    let linear_height: BrushSecond = serde_json::from_str(r#"{"join":"linear_height"}"#).unwrap();
+    assert_eq!(linear_height.join, SecondBrushJoin::LinearHeight);
+    assert_eq!(serde_json::to_value(SecondBrushJoin::LinearHeight).unwrap(), "linear_height");
+    assert_eq!(SecondBrushJoin::from_code(17), Some(SecondBrushJoin::LinearHeight));
+    assert_eq!((SecondBrushJoin::Wash.version(), SecondBrushJoin::LinearHeight.version()), (1, 2));
     for join in ["Lightness", "Height", "Gloss", "Subtract"] {
         let mut saved = serde_json::to_value(stamp_with(enabled(SecondBrushJoin::Multiply))).unwrap();
         saved["second_brush"]["join"] = join.into();

@@ -71,6 +71,7 @@ closed_words! {
     pub enum Join {
         Normal "normal", Multiply "multiply", Darken "darken", Lighten "lighten", LinearBurn "linear_burn", ColorBurn "color_burn",
         ColorDodge "color_dodge", Overlay "overlay", HardMix "hard_mix", Difference "difference", Divide "divide", Wash "wash",
+        LinearHeight "linear_height",
     }
     pub enum ColorSpace { Srgb "srgb", SrgbLinear "srgb-linear", DisplayP3 "display-p3" }
 }
@@ -165,6 +166,8 @@ impl Input {
 }
 
 impl Join {
+    pub const fn version(self) -> u8 { self.as_brush_join().version() }
+
     pub const fn formula(self) -> &'static str {
         match self {
             Self::Normal => "m + s × (1 − m)",
@@ -179,6 +182,7 @@ impl Join {
             Self::Difference => "abs(m − s)",
             Self::Divide => "min(1, m ÷ max(s, 1/16384))",
             Self::Wash => "min(m, s, clamp(3 × m + s − 1, 0, 1))",
+            Self::LinearHeight => "min(1, m × (2 − s))",
         }
     }
 
@@ -196,6 +200,7 @@ impl Join {
             Self::Difference => "Where both paint, they cancel each other.",
             Self::Divide => "Where the second brush is faint, the main one gets denser.",
             Self::Wash => "The second brush shows in faint paint and fades as the main one gets dense.",
+            Self::LinearHeight => "Where the second brush is faint, the main one gets denser, up to twice as dense.",
         }
     }
 
@@ -213,6 +218,7 @@ impl Join {
             Self::Difference => crate::SecondBrushJoin::Difference,
             Self::Divide => crate::SecondBrushJoin::Divide,
             Self::Wash => crate::SecondBrushJoin::Wash,
+            Self::LinearHeight => crate::SecondBrushJoin::LinearHeight,
         }
     }
 
@@ -231,6 +237,7 @@ impl Join {
             crate::SecondBrushJoin::Difference => Some(Self::Difference),
             crate::SecondBrushJoin::Divide => Some(Self::Divide),
             crate::SecondBrushJoin::Wash => Some(Self::Wash),
+            crate::SecondBrushJoin::LinearHeight => Some(Self::LinearHeight),
         }
     }
 }

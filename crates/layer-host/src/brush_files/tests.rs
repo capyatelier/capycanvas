@@ -3174,7 +3174,6 @@ fn brush_import_notes_and_refusals_localize() {
     let all_notes = [
         BrushImportNote::TipsScaledDown,
         BrushImportNote::SecondBrushSettingsLeftOff { settings: vec![layer_core::recipe::table::MainOnly::Depth] },
-        BrushImportNote::SecondBrushLinearHeight,
         BrushImportNote::SecondBrushOlderNormal,
         BrushImportNote::SecondBrushUnknownJoin { brush: "A".into(), join: "3".into() },
         BrushImportNote::SecondBrushMissing { brush: "A".into() },

@@ -560,10 +560,12 @@ pub enum SecondBrushJoin {
     HardMix = 14,
     Difference = 15,
     Divide = 16,
+    #[serde(rename = "linear_height")]
+    LinearHeight = 17,
 }
 
 impl SecondBrushJoin {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Off,
         Self::Multiply,
         Self::Wash,
@@ -577,9 +579,10 @@ impl SecondBrushJoin {
         Self::HardMix,
         Self::Difference,
         Self::Divide,
+        Self::LinearHeight,
     ];
 
-    pub const ACTIVE: [Self; 12] = [
+    pub const ACTIVE: [Self; 13] = [
         Self::Multiply,
         Self::Wash,
         Self::Normal,
@@ -592,6 +595,7 @@ impl SecondBrushJoin {
         Self::HardMix,
         Self::Difference,
         Self::Divide,
+        Self::LinearHeight,
     ];
 
     pub fn is_active(self) -> bool {
@@ -600,6 +604,13 @@ impl SecondBrushJoin {
 
     pub fn paints_outside_main(self) -> bool {
         self == Self::Normal
+    }
+
+    pub const fn version(self) -> u8 {
+        match self {
+            Self::LinearHeight => 2,
+            _ => 1,
+        }
     }
 
     pub fn from_code(code: u8) -> Option<Self> {
@@ -617,6 +628,7 @@ impl SecondBrushJoin {
             14 => Some(Self::HardMix),
             15 => Some(Self::Difference),
             16 => Some(Self::Divide),
+            17 => Some(Self::LinearHeight),
             _ => None,
         }
     }

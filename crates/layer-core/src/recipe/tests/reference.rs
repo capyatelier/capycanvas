@@ -70,7 +70,7 @@ fn plain(rows: &[Setting]) -> String {
 
 fn page() -> String {
     let mut out = format!(
-        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nEach shipped version is final: its settings, defaults and rules never change. A new setting raises the version; a recipe writes the highest version among the settings it uses.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
+        "# Brush recipe, version {KNOWN_VERSION}\n\n[Technical documentation](../README.md)\n\nEach shipped version is final: its settings, defaults and rules never change. A new setting or join raises the version; a recipe writes the highest version among the settings and joins it uses.\n\nGenerated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. \
         The [JSON Schema](brush-recipe.schema.json) comes from the same table.\n\n\
         - A recipe lists the settings that differ from the default. A default never changes.\n\
         - *Per stamp*: a rule can change the setting for each stamp. *Per print*: a rule of one tip image can change it too.\n\
@@ -97,9 +97,10 @@ fn page() -> String {
     }));
     out += "`m` is the paint of the main brush at a pixel, `s` that of the second one, both from 0 to 1. `result = m × (1 − strength) + join × strength`. \
         A join with * gives less where `m` is faint: with `j` from the table, `join = min(m, j) + min(1, m ÷ (4/255)) × max(j − m, 0)`.\n\n";
-    out += &table_of(&["`combine`", "`join`", "What it does"], Join::ALL.iter().map(|join| {
+    out += &table_of(&["`combine`", "`join`", "What it does", "Needs"], Join::ALL.iter().map(|join| {
         let faint = matches!(join, Join::Lighten | Join::ColorDodge | Join::HardMix | Join::Difference | Join::Divide);
-        vec![format!("`{}`", join.id()), format!("`{}`{}", join.formula(), if faint { " *" } else { "" }), join.means().into()]
+        let needs = if join.version() > 1 { format!("version {}", join.version()) } else { String::new() };
+        vec![format!("`{}`", join.id()), format!("`{}`{}", join.formula(), if faint { " *" } else { "" }), join.means().into(), needs]
     }));
 
     out += &format!("## Rules\n\n`value = slider × every multiply rule + every add rule`. A `replace` rule takes the slider's place. A brush has at most {PART_RULES} rules and an image {IMAGE_RULES}. \

@@ -300,7 +300,7 @@ const fn joins(darken: i64) -> [(i64, Join); 12] {
     use Join::*;
     [
         (0, Normal), (1, Multiply), (darken, Darken), (4, Lighten), (8, LinearBurn), (10, ColorBurn),
-        (9, ColorDodge), (11, Overlay), (20, HardMix), (6, Difference), (26, Divide), (28, Wash),
+        (9, ColorDodge), (11, Overlay), (20, HardMix), (6, Difference), (26, Divide), (28, LinearHeight),
     ]
 }
 
@@ -1257,7 +1257,6 @@ fn joined(
                 let (part, left_off) = beside(&recipe.main, whole, join);
                 recipe.second = Some(part);
                 flags.second_left_off = left_off;
-                if join == Join::Wash { flags.pairs.push(BrushImportNote::SecondBrushLinearHeight); }
                 if join == Join::Normal && number_in(&main.original.values, "legacyNormalDual").is_some_and(|on| on >= 0.5) {
                     flags.pairs.push(BrushImportNote::SecondBrushOlderNormal);
                 }

@@ -780,7 +780,15 @@ impl BrushPack {
             brushes: self.brushes.iter().filter(|brush| brush.set == Some(index)).map(id).collect::<Result<_, _>>()?,
         }));
         let needs_v2 = library.as_ref().is_some_and(|lib| {
-            lib.brushes.values().any(|known| known.changes.settings.keys().any(|id| layer_core::recipe::table::version_of(id) > 1))
+            lib.brushes.values().any(|known| {
+                known.changes.settings.iter().any(|(id, value)| {
+                    layer_core::recipe::table::version_of(id) > 1
+                        || id == "second_mode"
+                            && value.fract() == 0.0
+                            && (0.0..=255.0).contains(value)
+                            && layer_core::SecondBrushJoin::from_code(*value as u8).is_some_and(|join| join.version() > 1)
+                })
+            })
         });
         let version = if needs_v2 { BRUSH_ARCHIVE_RECIPE_V2_VERSION } else { BRUSH_ARCHIVE_RECIPE_VERSION };
         let manifest = PackManifest {
@@ -903,11 +911,9 @@ impl fmt::Display for ImportPackSkipped {
 pub enum BrushImportNote {
     TipsScaledDown,
     SecondBrushSettingsLeftOff { settings: Vec<MainOnly> },
-    SecondBrushLinearHeight,
     SecondBrushOlderNormal,
     SecondBrushUnknownJoin { brush: String, join: String },
     SecondBrushMissing { brush: String },
-    AbrSecondBrushLinearHeight,
     AbrDamagedSections { file: String },
     AbrUnsupportedDynamics,
     AbrBristleTipsRound,
@@ -957,7 +963,6 @@ impl BrushImportNote {
                 a.set("settings", names.collect::<Vec<_>>().join(", "));
                 l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_SETTINGS, &a)
             }
-            Self::SecondBrushLinearHeight => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_LINEAR_HEIGHT).to_string(),
             Self::SecondBrushOlderNormal => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_OLDER_NORMAL).to_string(),
             Self::SecondBrushUnknownJoin { brush, join } => {
                 let mut a = fluent_bundle::FluentArgs::new();
@@ -970,7 +975,6 @@ impl BrushImportNote {
                 a.set("brush", brush.as_str());
                 l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_MISSING, &a)
             }
-            Self::AbrSecondBrushLinearHeight => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_SECOND_BRUSH_LINEAR_HEIGHT).to_string(),
             Self::AbrDamagedSections { file } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("file", file.as_str());

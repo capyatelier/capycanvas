@@ -62,13 +62,13 @@ fn imported_again(read: &ReadBrushArchive, recipe: &Recipe) -> Recipe {
 #[test]
 fn procreate_joins_have_one_list_for_new_brushes_and_one_for_older() {
     use Join::*;
-    let shared = [(0, Normal), (1, Multiply), (4, Lighten), (6, Difference), (8, LinearBurn), (9, ColorDodge), (10, ColorBurn), (11, Overlay), (20, HardMix), (26, Divide), (28, Wash)];
+    let shared = [(0, Normal), (1, Multiply), (4, Lighten), (6, Difference), (8, LinearBurn), (9, ColorDodge), (10, ColorBurn), (11, Overlay), (20, HardMix), (26, Divide), (28, LinearHeight)];
     let second = second_archive(&json!({ "name": "Second" }));
     for (key, own, other) in [("dualBlendModeExtended", 34, 19), ("dualBlendMode", 19, 34)] {
         for (code, join) in shared.into_iter().chain([(own, Darken)]) {
             let read = read_pair(&json!({ "name": "Main", key: code }), &second, &[]);
             assert_eq!(joins(&recipes(&read)), [Some(join)], "{key} {code}");
-            assert_eq!(read.notes.contains(&BrushImportNote::SecondBrushLinearHeight), join == Wash);
+            assert!(read.notes.is_empty(), "{key} {code}: {:?}", read.notes);
         }
         let read = read_pair(&json!({ "name": "Main", key: other }), &second, &[]);
         let recipe = recipes(&read).remove(0);
@@ -84,6 +84,38 @@ fn procreate_joins_have_one_list_for_new_brushes_and_one_for_older() {
 }
 
 #[test]
+fn procreate_and_photoshop_linear_height_import_as_version_2_linear_height_without_notices() {
+    let second = second_archive(&json!({ "name": "Second" }));
+    for key in ["dualBlendModeExtended", "dualBlendMode"] {
+        let read = read_pair(&json!({ "name": "Main", key: 28 }), &second, &[]);
+        assert!(read.notes.is_empty(), "{key}: {:?}", read.notes);
+        let written: Json = serde_json::from_str(read.imported.pack.brushes[0].recipe.text()).unwrap();
+        assert_eq!((&written["version"], &written["parts"][1]["combine"]), (&json!(2), &json!("linear_height")), "{key}");
+        assert!(written["parts"][1].get("strength").is_none(), "{key}");
+    }
+
+    let speckle = AbrSample { id: "speckle".into(), width: 16, height: 16, depth: 8, data: vec![90; 256] };
+    let preset = |name: &str, mode: &str, second: Descriptor| photoshop_round(name).with("dualBrush", Value::Descriptor(
+        Descriptor::new("dualBrush")
+            .with("useDualBrush", Value::Boolean(true))
+            .with("BlnM", en("BlnM", mode))
+            .with("Brsh", Value::Descriptor(second.with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Spcn", unit_f(b"#Prc", 40.0)))),
+    ));
+    let presets = [
+        preset("SampledLH", "linearHeight", Descriptor::new("sampledBrush").with("sampledData", txt("speckle"))),
+        preset("ComputedLH", "linearHeight", Descriptor::new("computedBrush").with("Hrdn", unit_f(b"#Prc", 25.0))),
+        preset("ActualCB", "CBrn", Descriptor::new("sampledBrush").with("sampledData", txt("speckle"))),
+    ];
+    let abr = write_v6_folders(2, &[speckle], &[], &presets, &vec![vec![]; presets.len()], true).unwrap();
+    let read = read_abr(&abr, "lh.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(read.notes.is_empty(), "{:?}", read.notes);
+    let parsed: Vec<Json> = read.imported.pack.brushes.iter().map(|b| serde_json::from_str(b.recipe.text()).unwrap()).collect();
+    assert_eq!((&parsed[0]["version"], &parsed[0]["parts"][1]["combine"], parsed[0]["parts"][1].get("strength")), (&json!(2), &json!("linear_height"), None));
+    assert_eq!((&parsed[1]["version"], &parsed[1]["parts"][1]["combine"], parsed[1]["parts"][1].get("strength")), (&json!(2), &json!("linear_height"), None));
+    assert_eq!((&parsed[2]["version"], &parsed[2]["parts"][1]["combine"], parsed[2]["parts"][1].get("strength")), (&json!(1), &json!("color_burn"), None));
+}
+
+#[test]
 fn a_procreate_pair_keeps_both_brushes_and_names_what_only_the_main_brush_can_have() {
     let picture = |level: u8| layer_core::tip_masks::encode_tip_png(8, 8, &[level; 64]).unwrap();
     let pictures = [picture(50), picture(100), picture(150)];
@@ -96,7 +128,7 @@ fn a_procreate_pair_keeps_both_brushes_and_names_what_only_the_main_brush_can_ha
     let read = read_pair(&main, &second_archive(&second), &[("Shape.png", &pictures[0]), ("Sub01/Shape.png", &pictures[1]), ("Sub01/Paper.png", &pictures[2])]);
     let recipe = recipes(&read).remove(0);
     let (part, told) = (&recipe.second.as_ref().unwrap(), &recipe.source.as_ref().unwrap());
-    assert_eq!((part.combine, part.strength, sizes(part)), (Join::Wash, 1.0, [0.5, 0.0]));
+    assert_eq!((part.combine, part.strength, sizes(part)), (Join::LinearHeight, 1.0, [0.5, 0.0]));
     assert_ne!(part.part.settings["spacing"], recipe.main.settings["spacing"]);
     assert_ne!(part.part.curves["size"], recipe.main.curves.get("size").cloned().unwrap_or_default());
     assert_ne!(part.part.tip.images[0].image, recipe.main.tip.images[0].image);
@@ -106,9 +138,9 @@ fn a_procreate_pair_keeps_both_brushes_and_names_what_only_the_main_brush_can_ha
     assert_eq!((&told.original.images, &told.second.as_ref().unwrap().images), (&named(&[("shape", 0)]), &named(&[("shape", 1), ("grain", 2)])));
     assert_eq!(recipe.info["author"], "Maker");
     let left_off = vec![MainOnly::Color, MainOnly::Edge, MainOnly::Mixing, MainOnly::Path, MainOnly::Picture];
-    assert_eq!(read.notes, [BrushImportNote::SecondBrushLinearHeight, BrushImportNote::SecondBrushSettingsLeftOff { settings: left_off }]);
+    assert_eq!(read.notes, [BrushImportNote::SecondBrushSettingsLeftOff { settings: left_off }]);
     assert_eq!(
-        read.notes[1].message(&Localizer::shared(UiLanguage::English)),
+        read.notes[0].message(&Localizer::shared(UiLanguage::English)),
         "In dual brushes, these settings of the second brush were left off: Color, Burnt edge, Mixing, Smoothing, Blend mode.",
     );
     let again = imported_again(&read, &recipe);
@@ -168,12 +200,12 @@ fn a_photoshop_dual_brush_keeps_its_second_brush() {
         preset("Wet", "CBrn", sampled("speckle"), 5000.0, [false, false]).with("toolOptions", wet),
         preset("Rough", "linearHeight", sampled("speckle"), 30.0, [false, false]),
     ]);
-    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (4, &[BrushImportNote::AbrSecondBrushLinearHeight][..]));
+    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (4, &[][..]));
     assert!(whole.manifest.brushes.iter().all(|brush| brush.second_tip.is_none() && !brush.settings.keys().any(|key| key.starts_with("second_"))));
     let pairs = recipes(&whole);
-    assert_eq!(joins(&pairs), [Some(Join::Multiply), Some(Join::ColorBurn), Some(Join::ColorBurn), Some(Join::ColorBurn)]);
+    assert_eq!(joins(&pairs), [Some(Join::Multiply), Some(Join::LinearHeight), Some(Join::ColorBurn), Some(Join::LinearHeight)]);
     assert_eq!(pairs.iter().map(|pair| sizes(pair.second.as_ref().unwrap())).collect::<Vec<_>>(), [[2.0, 0.0], [0.5, 0.0], [0.0, 5000.0], [1.0, 0.0]]);
-    assert_eq!(pairs.iter().map(|pair| pair.second.as_ref().unwrap().strength).collect::<Vec<_>>(), [1.0, 0.0, 1.0, 1.0]);
+    assert_eq!(pairs.iter().map(|pair| pair.second.as_ref().unwrap().strength).collect::<Vec<_>>(), [1.0, 1.0, 1.0, 1.0]);
     for (pair, (images, flip, along)) in pairs.iter().zip([(1, 0.5, 0.0), (0, 0.0, 0.75), (1, 0.0, 0.0), (1, 0.0, 0.0)]) {
         let second = &pair.second.as_ref().unwrap().part;
         let number = |id| if let Some(Set::Number(number)) = second.settings.get(id).copied().or_else(|| default_of(id)) { number } else { panic!("{id}") };

@@ -227,6 +227,18 @@ impl Place {
             others.push(("`engine` `retouch`".into(), Engine::Retouch.bit(), json!({}), table::RETOUCH_NEEDS));
             others.push(("`tool` `clone`, `heal` or `spot_heal`".into(), all, self.holds(&Fact::Tool(table::RETOUCH_TOOLS)), table::RETOUCH_TOOL_NEEDS));
         }
+        if self.0 == 1 {
+            for join in Join::ALL.iter().copied().filter(|join| join.version() > 1) {
+                out.push(json!({
+                    "title": format!("`combine` `{}` needs version {}", join.id(), join.version()),
+                    "if": {"allOf": [
+                        {"properties": {"parts": {"minItems": 2}}},
+                        self.part(json!({"required": ["combine"], "properties": {"combine": {"const": join.id()}}})),
+                    ]},
+                    "then": {"properties": {"version": {"minimum": join.version()}}},
+                }));
+            }
+        }
         for (title, mask, there, needs) in others { look(&mut out, title, mask, there, needs); }
         out
     }

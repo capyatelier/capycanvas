@@ -2,7 +2,7 @@
 
 [Technical documentation](../README.md)
 
-Each shipped version is final: its settings, defaults and rules never change. A new setting raises the version; a recipe writes the highest version among the settings it uses.
+Each shipped version is final: its settings, defaults and rules never change. A new setting or join raises the version; a recipe writes the highest version among the settings and joins it uses.
 
 Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo test -p layer-core --lib recipe::`. The [JSON Schema](brush-recipe.schema.json) comes from the same table.
 
@@ -264,20 +264,21 @@ These settings are the main brush's only.
 
 `m` is the paint of the main brush at a pixel, `s` that of the second one, both from 0 to 1. `result = m × (1 − strength) + join × strength`. A join with * gives less where `m` is faint: with `j` from the table, `join = min(m, j) + min(1, m ÷ (4/255)) × max(j − m, 0)`.
 
-| `combine` | `join` | What it does |
-|---|---|---|
-| `normal` | `m + s × (1 − m)` | The main brush lies over the second one, and both show. |
-| `multiply` | `m × s` | The main brush shows only where the second one also paints. |
-| `darken` | `min(m, s)` | The fainter of the two counts. |
-| `lighten` | `max(m, s)` * | The denser of the two counts. |
-| `linear_burn` | `max(0, m + s − 1)` | The second brush eats faint parts of the main one away. |
-| `color_burn` | `1 if m ≥ 1, else 0 if s = 0, else 1 − min(1, (1 − m) ÷ s)` | The same, and dense parts stay whole. |
-| `color_dodge` | `min(1, m ÷ max(1 − s, 1/16384))` * | The second brush makes the main one denser. |
-| `overlay` | `2 × m × s if m ≤ 0.5, else 1 − 2 × (1 − m) × (1 − s)` | Faint parts get fainter and dense parts denser. |
-| `hard_mix` | `1 if m + s ≥ 1, else 0` * | Paint is there in full or not at all. |
-| `difference` | `abs(m − s)` * | Where both paint, they cancel each other. |
-| `divide` | `min(1, m ÷ max(s, 1/16384))` * | Where the second brush is faint, the main one gets denser. |
-| `wash` | `min(m, s, clamp(3 × m + s − 1, 0, 1))` | The second brush shows in faint paint and fades as the main one gets dense. |
+| `combine` | `join` | What it does | Needs |
+|---|---|---|---|
+| `normal` | `m + s × (1 − m)` | The main brush lies over the second one, and both show. |  |
+| `multiply` | `m × s` | The main brush shows only where the second one also paints. |  |
+| `darken` | `min(m, s)` | The fainter of the two counts. |  |
+| `lighten` | `max(m, s)` * | The denser of the two counts. |  |
+| `linear_burn` | `max(0, m + s − 1)` | The second brush eats faint parts of the main one away. |  |
+| `color_burn` | `1 if m ≥ 1, else 0 if s = 0, else 1 − min(1, (1 − m) ÷ s)` | The same, and dense parts stay whole. |  |
+| `color_dodge` | `min(1, m ÷ max(1 − s, 1/16384))` * | The second brush makes the main one denser. |  |
+| `overlay` | `2 × m × s if m ≤ 0.5, else 1 − 2 × (1 − m) × (1 − s)` | Faint parts get fainter and dense parts denser. |  |
+| `hard_mix` | `1 if m + s ≥ 1, else 0` * | Paint is there in full or not at all. |  |
+| `difference` | `abs(m − s)` * | Where both paint, they cancel each other. |  |
+| `divide` | `min(1, m ÷ max(s, 1/16384))` * | Where the second brush is faint, the main one gets denser. |  |
+| `wash` | `min(m, s, clamp(3 × m + s − 1, 0, 1))` | The second brush shows in faint paint and fades as the main one gets dense. |  |
+| `linear_height` | `min(1, m × (2 − s))` | Where the second brush is faint, the main one gets denser, up to twice as dense. | version 2 |
 
 ## Rules
 

@@ -228,18 +228,18 @@ fn second_mode_entries(s: &UiSession<Recorder>) -> Option<Vec<(String, bool, boo
     Some(items.iter().map(|item| (item.label.to_string(), item.selected, item.enabled, item.disabled_reason.is_none())).collect())
 }
 
-const SECOND_BRUSH_MODE_NAMES: [&str; 13] = [
+const SECOND_BRUSH_MODE_NAMES: [&str; 14] = [
     "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
-    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height",
 ];
-const ALL_SECOND_MODE_NAMES: [&str; 14] = [
+const ALL_SECOND_MODE_NAMES: [&str; 15] = [
     "Off", "Mask", "Wash", "Normal", "Darken", "Lighten", "Linear Burn",
-    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Two colors",
+    "Color Burn", "Color Dodge", "Overlay", "Hard Mix", "Difference", "Divide", "Linear Height", "Two colors",
 ];
 
 fn second_mode_items(s: &UiSession<Recorder>) -> Option<Vec<(String, bool)>> {
     let entries = second_mode_entries(s)?;
-    assert_eq!(entries.len(), 14, "every mode stays listed");
+    assert_eq!(entries.len(), ALL_SECOND_MODE_NAMES.len(), "every mode stays listed");
     Some(entries.into_iter().filter(|(_, _, _, usable)| *usable).map(|(label, selected, _, _)| (label, selected)).collect())
 }
 

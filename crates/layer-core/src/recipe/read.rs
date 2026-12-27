@@ -230,7 +230,10 @@ impl Reader {
         let part = self.part(json, false)?;
         if main.is_some_and(|engine| engine != part.engine) { self.miss::<()>("$.parts[1].engine", "is not that of the main brush"); }
         let (members, settings) = (json.as_object()?, json["settings"].as_object()?);
-        let combine = members.get("combine").and_then(|v| self.word(v, "$.parts[1].combine", Join::from_id));
+        let version = self.version;
+        let combine = members.get("combine").and_then(|v| {
+            self.word(v, "$.parts[1].combine", |id| Join::from_id(id).filter(|join| join.version() <= version))
+        });
         let strength = self.amount(members, "$.parts[1]", &JOIN_STRENGTH);
         let [ratio, offset] = [&SIZE_RATIO, &SIZE_OFFSET].map(|setting| self.amount(settings, "$.parts[1].settings", setting));
         Some(Second { part, combine: combine?, strength: strength?, size_ratio: ratio?, size_offset_px: offset? })

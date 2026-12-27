@@ -787,5 +787,19 @@ mod tests {
         write_capybrushes(&mut sharp_bytes, &sharp_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
         let sharp_back = read(&sharp_bytes).unwrap();
         assert_eq!(restored(sharp_back.pack).brush(gpen).unwrap().corner_sharpness, 0.7);
+
+        let stamp = DefaultBrushPreset::Paintbrush as u32;
+        let wash: ToolMemory = serde_json::from_value(json!({"overrides": {stamp.to_string(): {"second_mode": layer_core::SecondBrushJoin::Wash as u8}}})).unwrap();
+        let wash_manifest: Json = serde_json::from_slice(&wash.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap().manifest().unwrap()).unwrap();
+        assert_eq!(wash_manifest["version"], json!(5));
+
+        let linear_height: ToolMemory = serde_json::from_value(json!({"overrides": {stamp.to_string(): {"second_mode": layer_core::SecondBrushJoin::LinearHeight as u8}}})).unwrap();
+        let linear_height_pack = linear_height.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+        let linear_height_manifest: Json = serde_json::from_slice(&linear_height_pack.manifest().unwrap()).unwrap();
+        assert_eq!(linear_height_manifest["version"], json!(6));
+        let mut linear_height_bytes = Vec::new();
+        write_capybrushes(&mut linear_height_bytes, &linear_height_pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let linear_height_back = read(&linear_height_bytes).unwrap();
+        assert_eq!(restored(linear_height_back.pack).brush(stamp).unwrap().second_brush.unwrap().join, layer_core::SecondBrushJoin::LinearHeight);
     }
 }
