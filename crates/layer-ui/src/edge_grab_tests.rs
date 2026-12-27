@@ -310,3 +310,19 @@ fn an_edge_waits_for_a_contact_moving_toward_it_and_never_moves_against_the_moti
     assert_eq!(grab.position([175., 100.], EDGE_GRAB_CATCH_UP_MS * 2.), [175., 100.], "then it follows");
     assert_eq!(grab.position([150., 100.], EDGE_GRAB_CATCH_UP_MS * 2.), [150., 100.], "and keeps following after reversing");
 }
+
+#[test]
+fn a_grab_stamp_survives_the_trip_through_physical_pixels_and_changes_with_its_edge() {
+    let r = WorkspacePreset::Illustrator.layout(Platform::Gtk).resolved(VIEW);
+    let edge = r.work_area.x;
+    let stamp = |r: &ResolvedLayout, point| r.edge_grab_at(point, PointerKind::Touch, EdgeContact::Free, true).unwrap().source_revision(7);
+    for scale in [1.25_f32, 160. / 120., 200. / 120., 1.75] {
+        for step in 0..400 {
+            let point = [edge + 3. + step as f32 * 0.07, 300. + step as f32 * 0.9];
+            assert_eq!(stamp(&r, point.map(|v| v * scale / scale)), stamp(&r, point), "{point:?} at {scale}");
+        }
+    }
+    let mut moved = r.clone();
+    for divider in &mut moved.dividers { divider.bounds.x += 1.; }
+    assert_ne!(stamp(&moved, [edge + 12., 400.]), stamp(&r, [edge + 12., 400.]));
+}

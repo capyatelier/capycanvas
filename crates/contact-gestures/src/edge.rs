@@ -88,7 +88,10 @@ impl<T: EdgeAxes> EdgeGrab<T> {
 
     pub fn source_revision(&self, revision: u64) -> u64 where T: Hash {
         let mut state = std::collections::hash_map::DefaultHasher::new();
-        let stamp = |r: EdgeReach<T>| (r.target, r.line.map(f32::to_bits), r.distance.to_bits());
+        let stamp = |r: EdgeReach<T>| {
+            let axes = r.target.axes();
+            (r.target, [0, 1].map(|i| axes[i].then(|| r.line[i].to_bits())))
+        };
         (revision, self.must_cross, self.edges.map(|r| r.map(stamp)), self.corner.map(stamp)).hash(&mut state);
         state.finish()
     }
