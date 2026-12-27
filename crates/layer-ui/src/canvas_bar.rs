@@ -897,14 +897,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let ruler = self.selected_ruler()?;
         let mut items = vec![PlanItem::Command(CommandId::SnapRulers)];
         match ruler.geometry.kind() {
-            RulerKind::Straight => items.push(PlanItem::Command(CommandId::StraightenToGuide)),
+            RulerKind::Straight => items.extend([
+                PlanItem::RulerToggle("straight-parallel", MessageId::TOOL_RULERS_PARALLEL, RulerAction::ToggleParallel, self.repeat_on(RulerKind::Straight)),
+                PlanItem::Command(CommandId::StraightenToGuide),
+            ]),
             RulerKind::Symmetry => items.push(PlanItem::Menu(CanvasBarMenu::Symmetry)),
             RulerKind::Perspective => items.push(PlanItem::Menu(CanvasBarMenu::Perspective)),
             RulerKind::Ellipse => items.extend([
                 PlanItem::RulerToggle("ellipse-circle", MessageId::TOOLBAR_1_1, RulerAction::ToggleEllipseCircle, self.rulers.ellipse_circle),
-                PlanItem::RulerToggle("ellipse-rings", MessageId::TOOL_RULER_RINGS, RulerAction::ToggleEllipseRings, ruler.geometry.ellipse_rings()),
+                PlanItem::RulerToggle("ellipse-rings", MessageId::TOOL_RULER_RINGS, RulerAction::ToggleEllipseRings, self.repeat_on(RulerKind::Ellipse)),
             ]),
-            RulerKind::Parallel | RulerKind::Radial => {}
+            RulerKind::Radial => {}
         }
         items.push(PlanItem::Command(CommandId::DeleteRuler));
         Some(Plan {
@@ -1411,7 +1414,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }),
             ellipse_flags: match self.selected_ruler().filter(|_| plan.kind == CanvasBarKind::Guide) {
-                Some(r) if r.geometry.kind() == RulerKind::Ellipse => [self.rulers.ellipse_circle, r.geometry.ellipse_rings()],
+                Some(r) if r.geometry.kind() == RulerKind::Ellipse => [self.rulers.ellipse_circle, self.repeat_on(RulerKind::Ellipse)],
+                Some(r) if r.geometry.kind() == RulerKind::Straight => [false, self.repeat_on(RulerKind::Straight)],
                 _ => [false; 2],
             },
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),

@@ -720,7 +720,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Straighten Image to Guide: crop with the selected straight guide level.
     pub(super) fn straighten_to_guide(&mut self) -> Result<(), String> {
         let ruler = self.selected_ruler().ok_or("Select a straight guide first")?;
-        let layer_core::RulerGeometry::Straight { start, end } = ruler.geometry else {
+        let layer_core::RulerGeometry::Straight { start, end, .. } = ruler.geometry else {
             return Err("Select a straight guide first".into());
         };
         let angle = tilt((end.y - start.y).atan2(end.x - start.x));

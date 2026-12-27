@@ -363,6 +363,11 @@ fn entry(
         } => Some(MessageId::COMMANDS_ALIAS_PAUSE_RULER),
         UiAction::Layer {
             action: LayerAction::Tool {
+                tool: LayerCanvasTool::Ruler { kind: RulerKind::Straight },
+            },
+        } => Some(MessageId::TOOL_RULERS_PARALLEL),
+        UiAction::Layer {
+            action: LayerAction::Tool {
                 tool: LayerCanvasTool::Ruler { kind: RulerKind::Symmetry },
             },
         } => Some(MessageId::COMMANDS_ALIAS_SYMMETRY),

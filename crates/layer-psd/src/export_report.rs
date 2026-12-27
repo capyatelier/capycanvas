@@ -377,7 +377,7 @@ fn count_dropped_guides(artwork: &Artwork) -> (usize, usize, usize) {
     for (_, _, guides) in artwork.guides.iter() {
         for ruler in &guides.rulers {
             let orthogonal = match &ruler.geometry {
-                RulerGeometry::Straight { start, end } => {
+                RulerGeometry::Straight { start, end, parallel: false } => {
                     ((start.x - end.x).abs() < 1e-3 && start.x.is_finite())
                         || ((start.y - end.y).abs() < 1e-3 && start.y.is_finite())
                 }

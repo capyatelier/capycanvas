@@ -54,6 +54,7 @@ pub enum RulerAction {
     StartAddLine { slot: u8 },
     DeletePerspectiveLine { index: u8 },
     DeletePerspectivePoint { slot: u8 },
+    ToggleParallel,
     ToggleEllipseCircle,
     ToggleEllipseRings,
     Select { guide: PortableId },
@@ -194,7 +195,9 @@ impl Drag {
             }
             if self.part == Grab::EllipseCreate {
                 let end = if exact { FigureShape::Ellipse.constrained_end(self.press, self.current) } else { self.current };
-                return RulerGeometry::from_drag(RulerKind::Ellipse, self.press, end);
+                let mut created = RulerGeometry::from_drag(RulerKind::Ellipse, self.press, end);
+                if let RulerGeometry::Ellipse { rings: r, .. } = &mut created { *r = rings; }
+                return created;
             }
             let hub = wall_center.unwrap_or(center);
             let to = caught_center(geometry, self.existing.then_some(hub), follow(hub), unit, page);
@@ -381,6 +384,8 @@ pub(super) struct RulerInteraction {
     pub(super) selected_line: Option<usize>,
     pub(super) face: Option<PerspectiveFace>,
     pub(super) station_point: bool,
+    pub(super) parallel: bool,
+    pub(super) rings: bool,
     pub(super) ellipse_circle: bool,
     pub visible: bool,
     pub snapping: bool,
@@ -403,6 +408,8 @@ impl Default for RulerInteraction {
             selected_line: None,
             face: None,
             station_point: false,
+            parallel: false,
+            rings: false,
             ellipse_circle: false,
             visible: true,
             snapping: true,
@@ -452,10 +459,26 @@ impl<B: CanvasRenderer> UiSession<B> {
         HIT_DISTANCE * scale / self.state.camera.zoom
     }
     pub(super) fn sync_ruler_snapping(&mut self) {
+        if let Some(id) = self.rulers.selected
+            && let Some(ruler) = self.engine.document().rulers().find(|r| r.id == id)
+        {
+            match ruler.geometry {
+                RulerGeometry::Straight { parallel, .. } => self.rulers.parallel = parallel,
+                RulerGeometry::Ellipse { rings, .. } => self.rulers.rings = rings,
+                _ => {}
+            }
+        }
         self.engine.set_ruler_snapping(
             (self.rulers.visible && self.rulers.snapping).then(|| self.ruler_reach()),
         );
         self.engine.set_active_guide(self.active_guide());
+    }
+    pub(super) fn repeat_on(&self, kind: RulerKind) -> bool {
+        match kind {
+            RulerKind::Straight => self.rulers.parallel,
+            RulerKind::Ellipse => self.rulers.rings,
+            _ => false,
+        }
     }
     pub(super) fn selected_ruler(&self) -> Option<Ruler> {
         let id = self.rulers.selected.filter(|_| self.rulers.visible)?;
@@ -480,11 +503,13 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn choose_ruler_kind(&mut self, kind: RulerKind) {
         self.rulers.kind = kind;
-        let selected = self.rulers.selected;
-        if !self.engine.document().rulers().any(|r| Some(r.id) == selected && r.geometry.kind() == kind) {
-            self.rulers.selected = None;
-            self.rulers.edge_target = None;
-            self.rulers.selected_line = None;
+        match self.find_guide(kind) {
+            Some(guide) => self.select_ruler(guide),
+            None => {
+                self.rulers.selected = None;
+                self.rulers.edge_target = None;
+                self.rulers.selected_line = None;
+            }
         }
     }
     pub(super) fn ruler_command(&mut self, command: CommandId) -> Result<(), String> {
@@ -592,8 +617,23 @@ impl<B: CanvasRenderer> UiSession<B> {
                 if self.rulers.edge_target == Some(slot) { self.rulers.edge_target = None; }
                 self.rulers.selected_line = None;
             }
+            RulerAction::ToggleParallel => {
+                let on = !self.repeat_on(RulerKind::Straight);
+                if self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Straight) {
+                    self.change_ruler(|r| if let RulerGeometry::Straight { parallel, .. } = &mut r.geometry { *parallel = on; })?;
+                } else {
+                    self.rulers.parallel = on;
+                }
+            }
             RulerAction::ToggleEllipseCircle => self.rulers.ellipse_circle = !self.rulers.ellipse_circle,
-            RulerAction::ToggleEllipseRings => self.change_ruler(|r| if let RulerGeometry::Ellipse { rings, .. } = &mut r.geometry { *rings = !*rings; })?,
+            RulerAction::ToggleEllipseRings => {
+                let on = !self.repeat_on(RulerKind::Ellipse);
+                if self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Ellipse) {
+                    self.change_ruler(|r| if let RulerGeometry::Ellipse { rings, .. } = &mut r.geometry { *rings = on; })?;
+                } else {
+                    self.rulers.rings = on;
+                }
+            }
             RulerAction::Select { guide } => {
                 let ruler = self.engine.document().rulers().find(|r| r.id == guide).ok_or("Select a guide first")?;
                 if !self.guide_bar_tool() {
@@ -701,7 +741,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.select_ruler(guide);
         Ok(())
     }
-    pub(super) fn choose_guide(&mut self, kind: RulerKind) -> Result<(), String> {
+    fn find_guide(&self, kind: RulerKind) -> Option<Ruler> {
         let doc = self.engine.document();
         let saved = || doc.rulers().filter(|r| r.geometry.kind() == kind);
         let working = match kind {
@@ -713,11 +753,13 @@ impl<B: CanvasRenderer> UiSession<B> {
                 .or_else(|| saved().find(|r| !r.paused)),
             _ => None,
         };
-        let found = working
+        working
             .or_else(|| saved().find(|r| Some(r.id) == self.rulers.selected))
             .or_else(|| self.recent_guide_of(kind))
-            .or_else(|| saved().next_back());
-        match found {
+            .or_else(|| saved().next_back())
+    }
+    pub(super) fn choose_guide(&mut self, kind: RulerKind) -> Result<(), String> {
+        match self.find_guide(kind) {
             Some(guide) => self.select_ruler(guide),
             None if kind == RulerKind::Symmetry => self.add_symmetry()?,
             None if kind == RulerKind::Perspective => self.add_perspective(None)?,
@@ -746,8 +788,13 @@ impl<B: CanvasRenderer> UiSession<B> {
         if ruler.geometry.kind() == RulerKind::Symmetry {
             return self.engine.document().leading_guide(RulerKind::Symmetry).is_none_or(|leader| leader.id == ruler.id);
         }
-        if self.rulers.drag.as_ref().is_some_and(|d| !d.existing && d.original.id == ruler.id) {
-            return true;
+        if let Some(drag) = self.rulers.drag.as_ref().filter(|d| !d.existing) {
+            if drag.original.id == ruler.id {
+                return true;
+            }
+            if drag.original.geometry.is_page_wide() && ruler.geometry.is_page_wide() {
+                return false;
+            }
         }
         if self.rulers.choice == GuideChoice::None {
             return false;
@@ -866,7 +913,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 Some(setting(GUIDE_OPACITY, MessageId::TOOL_SETTING_OPACITY, GuideLook::opacity_control(), look.opacity)),
                 Some(setting(GUIDE_THICKNESS, MessageId::BRUSH_SETTINGS_THICKNESS, GuideLook::thickness_control(), look.thickness)),
                 (geometry.and_then(|g| g.perspective()).is_some_and(|p| p.grid.is_none())
-                    || geometry.is_some_and(RulerGeometry::ellipse_rings))
+                    || geometry.is_some_and(RulerGeometry::has_repeat_lines))
                     .then(|| setting(GUIDE_LINES, MessageId::TOOL_CONTROL_RULER_LINES, GuideLook::lines_control(), f32::from(look.lines))),
             ].into_iter().flatten()
         });
@@ -964,8 +1011,10 @@ impl<B: CanvasRenderer> UiSession<B> {
             && !self.retouching()
             && self.state.tool_actions.iter().find(|a| a.command == CommandId::SnapRulers).and_then(|a| a.menu.as_deref())
                 != self.brush_guides_menu().as_ref();
+        let prev_repeat = (self.rulers.parallel, self.rulers.rings);
         self.sync_ruler_snapping();
-        if matching || prompt || preview || selected || switched || face_stale || brush_guides_stale { self.refresh_tools(); }
+        let repeat_changed = (self.rulers.parallel, self.rulers.rings) != prev_repeat;
+        if matching || prompt || preview || selected || switched || face_stale || brush_guides_stale || repeat_changed { self.refresh_tools(); }
     }
     fn follow_layer_guide(&mut self) -> bool {
         let Some(selected) = self.rulers.selected.and_then(|id| self.engine.document().rulers().find(|r| r.id == id)) else { return false };
@@ -999,7 +1048,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             .chain(ruler.then(|| self.perspective_edge_sets()).flatten())
             .chain(ruler.then(|| self.perspective_grid_options()).into_iter().flatten())
             .chain(self.ellipse_circle_option())
-            .chain(self.ellipse_rings_option())
+            .chain(self.repeat_option())
             .chain(self.guide_layers())
             .chain(ruler.then(|| self.guide_colors()))
             .collect()
@@ -1022,18 +1071,23 @@ impl<B: CanvasRenderer> UiSession<B> {
             }],
         })
     }
-    fn ellipse_rings_option(&self) -> Option<ToolOption> {
+    fn repeat_option(&self) -> Option<ToolOption> {
         if !matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) { return None; }
-        let ruler = self.selected_ruler().filter(|r| r.geometry.kind() == RulerKind::Ellipse)?;
+        let kind = self.selected_ruler().map_or(self.rulers.kind, |r| r.geometry.kind());
+        let (id, label, action) = match kind {
+            RulerKind::Straight => ("straight-parallel", MessageId::TOOL_RULERS_PARALLEL, RulerAction::ToggleParallel),
+            RulerKind::Ellipse => ("ellipse-rings", MessageId::TOOL_RULER_RINGS, RulerAction::ToggleEllipseRings),
+            _ => return None,
+        };
         Some(ToolOption::Checklist {
-            id: "ellipse-rings",
+            id,
             label: std::sync::Arc::from(""),
             before: Some(GUIDE_OPACITY),
             items: vec![ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None,
-                label: self.localization().text(MessageId::TOOL_RULER_RINGS), icon: "",
-                selected: ruler.geometry.ellipse_rings(),
-                action: UiAction::Ruler { action: RulerAction::ToggleEllipseRings },
+                label: self.localization().text(label), icon: "",
+                selected: self.repeat_on(kind),
+                action: UiAction::Ruler { action },
                 tap_action: None, preview: None, changed: false,
             }],
         })
@@ -1083,11 +1137,15 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.layer_interaction.tool == LayerCanvasTool::Paint && !self.retouching() && self.has_brush_guides()
     }
     fn guide_display_name(&self, ruler: &Ruler) -> String {
-        let kind = ruler.geometry.kind();
-        let of_kind = || self.engine.document().rulers().filter(move |other| other.geometry.kind() == kind);
-        let name = ToolVariant::Ruler { kind }.label(self.localization());
-        let place = of_kind().take_while(|other| other.id != ruler.id).count() + 1;
-        if of_kind().nth(1).is_none() { name.to_string() } else { format!("{name} {place}") }
+        let key = (ruler.geometry.kind(), ruler.geometry.is_parallel());
+        let same = || self.engine.document().rulers().filter(move |other| (other.geometry.kind(), other.geometry.is_parallel()) == key);
+        let name = if key.1 {
+            self.localization().text(MessageId::TOOL_RULERS_PARALLEL).to_string()
+        } else {
+            ToolVariant::Ruler { kind: key.0 }.label(self.localization())
+        };
+        let place = same().take_while(|other| other.id != ruler.id).count() + 1;
+        if same().nth(1).is_none() { name } else { format!("{name} {place}") }
     }
     fn adjust_target_guide(&self) -> Option<Ruler> {
         let doc = self.engine.document();
@@ -1159,10 +1217,10 @@ impl<B: CanvasRenderer> UiSession<B> {
         let resting = selected.is_some_and(|ruler| ruler.paused || !self.engine.document().ruler_reaches_active_layer(&ruler));
         let sole = selected.is_some() && self.engine.document().rulers().count() == 1;
         let items: Vec<_> = self.engine.document().rulers().map(|ruler| {
-            let variant = ToolVariant::Ruler { kind: ruler.geometry.kind() };
+            let icon = if ruler.geometry.is_parallel() { "ruler-parallel" } else { ToolVariant::Ruler { kind: ruler.geometry.kind() }.icon() };
             let name = self.guide_display_name(&ruler);
             ToolSetItem {
-                enabled: true, disabled_reason: None, tooltip: None, icon: variant.icon(),
+                enabled: true, disabled_reason: None, tooltip: None, icon,
                 label: match self.guide_rest(&ruler, sole) {
                     Some(rest) if sole => rest,
                     Some(rest) => format!("{rest} · {name}").into(),
@@ -1297,14 +1355,20 @@ impl<B: CanvasRenderer> UiSession<B> {
                     } else if self.rulers.kind == RulerKind::Perspective {
                         self.add_perspective(None)?;
                     } else if self.rulers.kind == RulerKind::Ellipse {
+                        let rings = self.repeat_on(RulerKind::Ellipse);
                         let start = if self.shape_perspective().is_some() { self.begin_shape_drag(p, false) } else { p };
-                        let guide = Ruler::new(PortableId::random(), RulerGeometry::from_drag(RulerKind::Ellipse, start, start));
+                        let mut geometry = RulerGeometry::from_drag(RulerKind::Ellipse, start, start);
+                        if let RulerGeometry::Ellipse { rings: on, .. } = &mut geometry { *on = rings; }
+                        let guide = Ruler::new(PortableId::random(), geometry);
                         self.start_ruler_drag(guide, false, Grab::EllipseCreate, start, self.rulers.shape_drag.is_none(), guide);
                     } else {
+                        let parallel = self.rulers.kind == RulerKind::Straight && self.repeat_on(RulerKind::Straight);
                         let start = if self.rulers.kind == RulerKind::Symmetry {
                             caught_center(RulerGeometry::Radial { center: p }, None, p, unit, self.page_size())
                         } else { p };
-                        let guide = Ruler::new(PortableId::random(), RulerGeometry::from_drag(self.rulers.kind, start, start));
+                        let mut geometry = RulerGeometry::from_drag(self.rulers.kind, start, start);
+                        if let RulerGeometry::Straight { parallel: on, .. } = &mut geometry { *on = parallel; }
+                        let guide = Ruler::new(PortableId::random(), geometry);
                         self.start_ruler_drag(guide, false, Grab::End, p, true, guide);
                     }
                 } else {
@@ -1420,9 +1484,11 @@ impl<B: CanvasRenderer> UiSession<B> {
                 |c0, c1, _| self.figure_options.shape(FigureShape::Ellipse, [c0.x.into(), c0.y.into()], [c1.x.into(), c1.y.into()]),
             );
             let original = self.rulers.drag.as_ref().unwrap().original;
-            self.rulers.preview = projected.and_then(|(_, live, wc)| live.map(|live| Ruler {
-                geometry: RulerGeometry::ellipse_from_live_shape_on_wall(live, wc),
-                ..original
+            let rings = original.geometry.ellipse_rings();
+            self.rulers.preview = projected.and_then(|(_, live, wc)| live.map(|live| {
+                let mut geometry = RulerGeometry::ellipse_from_live_shape_on_wall(live, wc);
+                if let RulerGeometry::Ellipse { rings: on, .. } = &mut geometry { *on = rings; }
+                Ruler { geometry, ..original }
             }));
             return true;
         }
@@ -1438,6 +1504,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !drag.existing { self.rulers.selected = None; }
     }
     pub(super) fn choose_tool_ruler(&self, point: Point, grid: bool) -> Option<RulerConstraint> {
+        if !self.rulers.visible || !self.rulers.snapping { return None; }
         let rulers: Vec<_> = self.engine.document().working_rulers_for(self.active_guide()).filter(|r| self.tool_uses_geometry(r.geometry)).collect();
         layer_core::choose_ruler(rulers, point, self.ruler_reach(), grid.then(|| (self.page_size().x, self.ruler_unit())))
     }
@@ -1445,7 +1512,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let tool = self.layer_interaction.tool;
         let uses_all = matches!(tool, LayerCanvasTool::Paint | LayerCanvasTool::Figure { shape: FigureShape::Line | FigureShape::Path, .. });
         let uses_face = self.shape_uses_perspective_face();
-        if !self.rulers.visible || (!uses_all && !uses_face) || !self.tool_uses_ruler(RulerKind::Perspective)
+        if !self.rulers.visible || !self.rulers.snapping || (!uses_all && !uses_face)
             || self.stroke_contact_held() || self.rulers.shape_drag.is_some()
             || self.selection_masks.target().is_some()
             || self.cursor_hidden(false, false, Self::draws_with_brush(tool))
@@ -1454,24 +1521,40 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         let event = self.cursor.event.filter(|e| e.phase == PenPhase::Hover)?;
         if tool.draws() && self.tool_cursor_blocked(&event) { return None; }
-        let point = self.vector_path_hover_point(self.state.camera.input_transform().map(event.surface_position))?;
+        let cursor = self.state.camera.input_transform().map(event.surface_position);
         let bounds = self.page_bounds();
-        if point.x < bounds.min.x || point.x > bounds.max.x || point.y < bounds.min.y || point.y > bounds.max.y { return None; }
+        if cursor.x < bounds.min.x || cursor.x > bounds.max.x || cursor.y < bounds.min.y || cursor.y > bounds.max.y { return None; }
         if uses_face {
-            if matches!(tool, LayerCanvasTool::Ruler { .. }) && (self.rulers.drag.is_some() || !self.rulers_at(point, false).is_empty()) {
+            if matches!(tool, LayerCanvasTool::Ruler { .. }) && (self.rulers.drag.is_some() || !self.rulers_at(cursor, false).is_empty()) {
                 return None;
             }
             let mut guide = self.shape_perspective()?;
             let eff = self.effective_face(guide);
-            let at = eff.map_or(point, |f| self.grid_crossing(guide, Some(f), point));
-            if let Some(face) = eff {
-                let [a, b] = face.slots();
-                for slot in 0..3 { if slot != a && slot != b { guide.off.set(slot, true); } }
+            let at = eff.map_or(cursor, |f| self.grid_crossing(guide, Some(f), cursor));
+            for slot in 0..layer_core::MAX_PERSPECTIVE_SLOTS {
+                if !Self::shape_plane_slots(eff).any(|s| s == slot) {
+                    guide.off.set(slot, true);
+                }
             }
             return guide.constraint(at, None, 0.);
         }
-        self.choose_tool_ruler(point, true)
-            .filter(|snap| snap.is_perspective())
+        match tool {
+            LayerCanvasTool::Figure { shape: FigureShape::Path, .. } => self.vector_path_ruler(cursor, event.tool),
+            LayerCanvasTool::Figure { shape: FigureShape::Line, .. } if self.interaction.modifiers.shift => None,
+            _ => self.choose_tool_ruler(cursor, true),
+        }
+    }
+    pub(super) fn append_striped_path(&self, segments: &mut Vec<CursorSegment>, path: layer_core::RulerPath, bounds: Rect) {
+        let map = self.document_to_logical();
+        let unit = self.ruler_unit();
+        for (from, to, distance) in path.striped_segments(bounds, unit, map) {
+            segments.push(CursorSegment { from, to, distance, marker: 0., scale: 1. });
+        }
+    }
+    pub(super) fn append_striped_constraint(&self, segments: &mut Vec<CursorSegment>, snap: RulerConstraint, bounds: Rect) {
+        for path in snap.paths() {
+            self.append_striped_path(segments, path, bounds);
+        }
     }
     pub(super) fn active_ruler_constraint(&self) -> Option<RulerConstraint> {
         self.held_perspective_constraint()
@@ -1494,10 +1577,10 @@ impl<B: CanvasRenderer> UiSession<B> {
             if let RulerGeometry::Perspective(perspective) = ruler.geometry {
                 self.append_perspective_overlay(segments, ruler, perspective, color, bounds, view);
             }
-            if ruler.geometry.ellipse_rings() {
+            if ruler.geometry.has_repeat_lines() && self.guide_works(ruler) {
                 let width = (look.thickness * 0.85).max(0.75);
                 let alpha = look.opacity * 0.25;
-                for [from, to] in ruler.geometry.ellipse_ring_lines(bounds, look.lines, unit) {
+                for [from, to] in ruler.geometry.repeat_lines(bounds, look.lines, unit) {
                     segments.push(CursorSegment::guide(map(from), map(to), color.0, alpha, width));
                 }
             }
@@ -1520,7 +1603,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         if !self.append_shape_drag_overlay(segments, bounds)
             && let Some(snap) = self.active_ruler_constraint().or_else(|| self.hover_ruler_constraint())
         {
-            for [from, to] in snap.clipped_lines(bounds, unit) { segments.push(line(map(from), map(to), look.color)); }
+            self.append_striped_constraint(segments, snap, bounds);
         }
         for ruler in rulers.iter().filter(|_| editing) {
             let selected = self.rulers.selected == Some(ruler.id);

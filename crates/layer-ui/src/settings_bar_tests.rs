@@ -51,19 +51,24 @@ fn bar_settings_omits_empty_storage_reads_leniently_and_preserves_unknown_keys()
 #[test]
 fn settings_bar_items_shares_ruler_and_gradient_keys_and_preserves_inactive_outline_width() {
     let mut s = session(Platform::Gtk);
-    for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry] {
+    for kind in [RulerKind::Straight, RulerKind::Radial, RulerKind::Symmetry] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } }).unwrap();
         let (key, entries) = s.state.settings_bar_items().expect("ruler settings");
         assert_eq!(key, "ruler");
         let visible: Vec<_> = entries.iter().filter(|e| e.visible).map(|e| e.id.as_str()).collect();
-        assert_eq!(visible, vec!["snap_rulers", "ellipse-circle", "ellipse-rings", "ruler-guide", "show_rulers", "delete_ruler"]);
+        assert_eq!(visible, vec!["snap_rulers", "straight-parallel", "ellipse-circle", "ellipse-rings", "ruler-guide", "show_rulers", "delete_ruler"]);
         let shown: Vec<_> = entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.as_str()).collect();
-        assert_eq!(shown, vec!["snap_rulers", "show_rulers", "delete_ruler"]);
+        let expected = if kind == RulerKind::Straight {
+            vec!["snap_rulers", "straight-parallel", "show_rulers", "delete_ruler"]
+        } else {
+            vec!["snap_rulers", "show_rulers", "delete_ruler"]
+        };
+        assert_eq!(shown, expected);
     }
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Ellipse } } }).unwrap();
     let (_, entries) = s.state.settings_bar_items().expect("ellipse ruler settings");
     let shown: Vec<_> = entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.as_str()).collect();
-    assert_eq!(shown, vec!["snap_rulers", "ellipse-circle", "ruler-guide", "show_rulers", "delete_ruler"]);
+    assert_eq!(shown, vec!["snap_rulers", "ellipse-circle", "ellipse-rings", "ruler-guide", "show_rulers", "delete_ruler"]);
     for shape in [layer_core::GradientShape::Linear, layer_core::GradientShape::Radial, layer_core::GradientShape::Reflected] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Gradient { shape } } }).unwrap();
         let (key, entries) = s.state.settings_bar_items().expect("gradient settings");
@@ -562,7 +567,7 @@ fn every_fill_shape_ruler_and_vector_eraser_option_is_named_by_its_table() {
         }
     }
 
-    for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry] {
+    for kind in [RulerKind::Straight, RulerKind::Radial, RulerKind::Symmetry] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } }).unwrap();
         assert_all_named(&s, &format!("ruler/{kind:?}"));
     }
@@ -757,6 +762,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
             }
             ToolOption::Choice { id, items, .. } => {
                 bar_choices.insert(id);
+                if items.len() == 1 { bar_checklists.insert(id); }
                 for item in items {
                     if let UiAction::Invoke { command } = item.action {
                         bar_commands.insert(command);
@@ -1296,7 +1302,7 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         }
     }
 
-    for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Ellipse] {
+    for kind in [RulerKind::Straight, RulerKind::Radial, RulerKind::Ellipse] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind } } }).unwrap();
         check_state(&s, "ruler", &format!("ruler/{kind:?}"));
     }

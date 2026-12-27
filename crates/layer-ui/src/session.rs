@@ -1938,24 +1938,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 editing,
                 divider,
             } => {
-                let previous_modifiers = self.interaction.modifiers;
-                self.interaction.modifiers = modifiers;
+                let mut next_modifiers = modifiers;
                 let primary = if self.state.platform.apple() { "meta" } else { "control" };
                 match KeyChord::modifier_name(&key.to_ascii_lowercase()) {
-                    Some("shift") => self.interaction.modifiers.shift = pressed,
-                    Some("alt") => self.interaction.modifiers.alt = pressed,
-                    Some(name) if name == primary => self.interaction.modifiers.command = pressed,
+                    Some("shift") => next_modifiers.shift = pressed,
+                    Some("alt") => next_modifiers.alt = pressed,
+                    Some(name) if name == primary => next_modifiers.command = pressed,
                     _ => {}
                 }
-                reply.change = self.refresh_selection_modifiers(previous_modifiers);
-                if (matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. } | LayerCanvasTool::Selection { .. })
-                    && !self.layer_interaction.path.is_empty())
-                    || self.update_ruler_preview()
-                    || self.update_transform_drag()?
-                    || self.update_crop_drag()
-                {
-                    reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH, true));
-                }
+                reply.change = self.apply_modifiers(next_modifiers)?;
                 // Native editors/IMEs own their text. Elsewhere in settings,
                 // printable keys start search with the original case intact.
                 if pressed
@@ -13364,7 +13355,7 @@ mod tests {
         s.frame(1, 1).unwrap();
         invoke(&mut s, CommandId::Ruler);
         assert!(s.state.tool_set.groups.is_empty());
-        assert_eq!(s.state.tool_set.subtools.len(), 6);
+        assert_eq!(s.state.tool_set.subtools.len(), 5);
         assert_eq!(s.state.tool_actions.len(), 3);
         assert!(s.command(CommandId::ShowRulers).checkable);
         assert!(s.command(CommandId::SnapRulers).checkable);
@@ -13374,9 +13365,13 @@ mod tests {
             s.frame(1, 1).unwrap();
             assert!(s.state.host_error.is_none(), "{:?}", s.state.host_error);
         };
-        for (index, y) in [(0, 100.), (1, 400.), (2, 700.)] {
-            s.dispatch(s.state.tool_set.subtools[index].action.clone())
+        for (index, subtool, parallel, y) in [(0, 0, false, 100.), (1, 0, true, 400.), (2, 1, false, 700.)] {
+            s.dispatch(s.state.tool_set.subtools[subtool].action.clone())
                 .unwrap();
+            if parallel {
+                s.rulers.selected = None;
+                s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+            }
             send(&mut s, PenPhase::Down, [100., y]);
             send(&mut s, PenPhase::Move, [300., y + 50.]);
             assert_eq!(

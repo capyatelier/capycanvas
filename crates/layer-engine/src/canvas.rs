@@ -11097,10 +11097,10 @@ mod tests {
     #[test]
     fn rulers_project_real_prediction_and_replay_without_repainting_guide_edits() {
         use layer_core::{Ruler, RulerGeometry};
-        for kind in [
-            layer_core::RulerKind::Straight,
-            layer_core::RulerKind::Parallel,
-            layer_core::RulerKind::Radial,
+        for geometry in [
+            RulerGeometry::Straight { start: Point { x: 0., y: 16. }, end: Point { x: 100., y: 16. }, parallel: false },
+            RulerGeometry::Straight { start: Point { x: 0., y: 16. }, end: Point { x: 100., y: 16. }, parallel: true },
+            RulerGeometry::Radial { center: Point { x: 0., y: 16. } },
         ] {
             let (mut producer, mut engine) = engine("ruler", 128, 128);
             engine
@@ -11111,11 +11111,7 @@ mod tests {
             let guide = Ruler {
                 paused: false, layer: None,
                 id: layer_core::authored::PortableId::random(),
-                geometry: RulerGeometry::from_drag(
-                    kind,
-                    Point { x: 0., y: 16. },
-                    Point { x: 100., y: 16. },
-                ),
+                geometry,
             };
             engine.apply_edit(rulers_edit(engine.document(), vec![guide])).unwrap();
             assert!(!engine.has_pending_document_edits());
@@ -11134,9 +11130,10 @@ mod tests {
                 .apply_edit(rulers_edit(engine.document(), vec![Ruler {
                     paused: false, layer: None,
                     id: layer_core::authored::PortableId::random(),
-                    geometry: RulerGeometry::Parallel {
+                    geometry: RulerGeometry::Straight {
                         start: Point { x: 0., y: 0. },
                         end: Point { x: 0., y: 100. },
+                        parallel: true,
                     },
                 }]))
                 .unwrap();
@@ -11486,6 +11483,7 @@ mod tests {
                 geometry: RulerGeometry::Straight {
                     start: Point { x: 0., y: 32. },
                     end: Point { x: 100., y: 32. },
+                    parallel: false,
                 },
             }]))
             .unwrap();
@@ -18834,7 +18832,7 @@ mod tests {
         ordered.stabilization.strength = 0.5;
         let mut tapered = default_brush(DefaultBrushPreset::GPen);
         tapered.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
-        let line = RulerGeometry::Straight { start: Point { x: 20., y: 120. }, end: Point { x: 220., y: 120. } };
+        let line = RulerGeometry::Straight { start: Point { x: 20., y: 120. }, end: Point { x: 220., y: 120. }, parallel: false };
         for (brush, ruler) in [
             (stamp, None),
             (ordered, None),

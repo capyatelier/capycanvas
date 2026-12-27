@@ -380,10 +380,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn begin_shape_drag(&mut self, p: Point, is_line: bool) -> Point {
         let (guide, line, start) = if is_line {
-            let snap = (self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight))
-                .then(|| self.choose_tool_ruler(p, true))
-                .flatten();
-            (None, snap, p)
+            (None, self.choose_tool_ruler(p, true), p)
         } else {
             let guide = self.shape_perspective().filter(|g| g.unbend_point(p).is_some());
             let start = guide.map_or(p, |g| self.effective_face(g).map_or(p, |f| self.grid_crossing(g, Some(f), p)));
@@ -486,30 +483,34 @@ impl<B: CanvasRenderer> UiSession<B> {
         })?;
         Some((face, guide.face(face, flat_start, page_w)?, guide))
     }
+    pub(super) fn shape_plane_slots(face: Option<PerspectiveFace>) -> impl Iterator<Item = usize> {
+        let pair = face.map(PerspectiveFace::slots);
+        (0..3).filter(move |slot| pair.is_none_or(|slots| slots.contains(slot)))
+    }
     pub(super) fn append_shape_drag_overlay(&self, segments: &mut Vec<CursorSegment>, bounds: Rect) -> bool {
         let Some(drag) = self.rulers.shape_drag else { return false };
-        let (map, look, unit) = (self.document_to_logical(), self.state.settings.guide_look, self.ruler_unit());
-        let mut emit = |from, to| segments.push(CursorSegment::guide(map(from), map(to), look.color.0, look.opacity, look.thickness));
         if let Some(line) = drag.line {
-            if !self.interaction.modifiers.shift { for [a, b] in line.clipped_lines(bounds, unit) { emit(a, b); } }
+            if !self.interaction.modifiers.shift { self.append_striped_constraint(segments, line, bounds); }
             return true;
         }
         let Some(guide) = drag.guide else { return false };
-        let targets = guide.targets();
         let mut emit_slot = |origin, slot| {
-            let o_flat = guide.unbend_clamped(origin);
-            if let Some(d) = Perspective::target_direction(targets[slot], o_flat) {
-                for [a, b] in guide.bend_piece(o_flat, d, Some(bounds), unit) { emit(a, b); }
+            if let Some(path) = guide.ray_path(origin, slot) {
+                self.append_striped_path(segments, path, bounds);
             }
         };
         let end = self.layer_interaction.path.last().copied().unwrap_or(drag.start);
         if self.shape_waiting() {
-            for slot in 0..3 { if !guide.off.contains(slot) { emit_slot(drag.start, slot); } }
+            for slot in Self::shape_plane_slots(self.effective_face(guide)) {
+                if !guide.off.contains(slot) { emit_slot(drag.start, slot); }
+            }
         } else if let FaceBend::Leg { first, elbow } = drag.bend && self.effective_face(guide).is_none() {
             emit_slot(drag.start, first);
-            for slot in 0..3 { if slot != first && !guide.off.contains(slot) { emit_slot(elbow, slot); } }
+            for slot in Self::shape_plane_slots(None) {
+                if slot != first && !guide.off.contains(slot) { emit_slot(elbow, slot); }
+            }
         } else if let Some((face, _, _)) = self.shape_face(drag.start, end, self.shape_drag_square()) {
-            for slot in face.slots() { emit_slot(drag.start, slot); }
+            for slot in Self::shape_plane_slots(Some(face)) { emit_slot(drag.start, slot); }
         }
         true
     }

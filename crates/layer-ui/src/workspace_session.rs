@@ -82,7 +82,9 @@ impl EditingState {
             if let Some(s) = slots { value["tool_slots"] = serde_json::to_value(s).unwrap(); }
             value["tools"] = serde_json::to_value(memory).unwrap();
         }
+        let canvas_parallel = value.pointer("/canvas_tool/ruler/kind").and_then(serde_json::Value::as_str) == Some("parallel");
         let mut restored = crate::saved_state::restore_fields(value, || Self::new_localized(localization), |state| state.validate().is_ok());
+        restored.tool_slots.ruler_parallel |= canvas_parallel;
         restored.version = 4;
         restored.tools.refresh_all_compiled_curves();
         restored
@@ -472,7 +474,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             preset: saved_preset,
             eraser_active: needs_fallback.then_some(preset),
             tools,
-            tool_slots: self.state.tool_slots.clone(),
+            tool_slots: ToolSlotMemory { ruler_parallel: self.rulers.parallel, ..self.state.tool_slots.clone() },
             colors: self.state.colors.clone(),
             mask_colors: self.selection_masks.colors.clone(),
             color_library: self.state.color_library.clone(),
@@ -557,6 +559,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.brush = BrushState { preset: active_preset, base, tool: resolved_tool,
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;
+        self.rulers.parallel = state.tool_slots.ruler_parallel;
+        if let LayerCanvasTool::Ruler { kind } = state.canvas_tool {
+            self.rulers.kind = kind;
+        }
         self.sync_restore_editing(state.tools, state.tool_slots);
         if prev_preset != active_preset || prev_tool != resolved_tool || prev_brush != next_brush {
             self.on_live_brush_switched();

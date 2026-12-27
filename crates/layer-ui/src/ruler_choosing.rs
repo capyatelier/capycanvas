@@ -242,10 +242,9 @@ impl<B: CanvasRenderer> UiSession<B> {
                     }
                 }
             }
-            let constraint = (self.rulers.visible && self.rulers.snapping).then(|| {
-                let origin = self.state.camera.input_transform().map(event.surface_position);
-                layer_core::choose_ruler(self.engine.document().working_rulers_for(self.active_guide()), origin, self.ruler_reach(), Some((self.page_size().x, self.ruler_unit())))
-            }).flatten().filter(|snap| snap.has_choices() || snap.has_grid_snap());
+            let origin = self.state.camera.input_transform().map(event.surface_position);
+            let constraint = self.choose_tool_ruler(origin, true)
+                .filter(|snap| snap.has_choices() || snap.has_grid_snap());
             let accepted = match target {
                 RechooseTarget::Paint => self.engine.stroke_refusal(&event).is_none(),
                 RechooseTarget::VectorLine => self.vector_drawing_layer().is_some_and(|l| !self.engine.document().is_locked(l)),
@@ -530,31 +529,34 @@ mod tests {
             s.cursor_input(Some(e));
             let mut segments = Vec::new();
             s.append_ruler_overlay(&mut segments);
-            let strong = segments.iter().filter(|seg| guide_alpha(seg) >= 0.99).count();
-            let faint = segments.iter().filter(|seg| guide_alpha(seg) < 0.5).count();
-            (strong, faint)
+            let guides = segments.iter().filter(|seg| seg.marker < 0. && guide_alpha(seg) >= 0.99).count();
+            let live = segments.iter().filter(|seg| seg.marker == 0.).count();
+            let faint = segments.iter().filter(|seg| seg.marker < 0. && guide_alpha(seg) < 0.5).count();
+            (guides, live, faint)
         };
-        let (strong, faint) = hover(&mut s, [400., 350.]);
-        assert_eq!(strong, 4, "horizon + 3 hover directions");
+        let (guides, live, faint) = hover(&mut s, [400., 350.]);
+        assert_eq!((guides, live), (1, 3), "horizon + 3 striped hover directions");
         assert!(faint >= 10, "fan lines are much fainter than lines at the pen");
 
         s.interaction.facts.popup_open = true;
-        assert_eq!(hover(&mut s, [400., 350.]).0, 1, "only horizon when cursor is hidden");
+        assert_eq!(hover(&mut s, [400., 350.]).1, 0, "no live hover lines when cursor is hidden");
         s.interaction.facts.popup_open = false;
 
         if let RulerGeometry::Perspective(ref mut p) = ruler.geometry {
             p.off.set(1, true);
         }
         s.layer_edit(s.engine.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
-        assert_eq!(hover(&mut s, [400., 350.]).0, 3, "horizon + 2 enabled directions");
+        assert_eq!(hover(&mut s, [400., 350.]).1, 2, "2 enabled striped directions");
 
         let straight = Ruler::new(
             layer_core::authored::PortableId::random(),
-            RulerGeometry::Straight { start: Point { x: 200., y: 350. }, end: Point { x: 800., y: 350. } },
+            RulerGeometry::Straight { start: Point { x: 200., y: 350. }, end: Point { x: 800., y: 350. }, parallel: false },
         );
         s.layer_edit(s.engine.document().ruler_edit(vec![ruler, straight]).unwrap()).unwrap();
-        assert_eq!(hover(&mut s, [400., 350.]).0, 2, "horizon + straight ruler with no duplicate hover line");
-        assert_eq!(hover(&mut s, [400., 650.]).0, 4, "away from straight ruler, perspective directions return");
+        let (guides_on, live_on, _) = hover(&mut s, [400., 350.]);
+        assert_eq!((guides_on, live_on), (2, 1), "horizon + straight ruler with 1 striped straight preview");
+        let (guides_away, live_away, _) = hover(&mut s, [400., 650.]);
+        assert_eq!((guides_away, live_away), (2, 2), "away from straight ruler, perspective directions return");
     }
 
     #[test]
@@ -612,7 +614,8 @@ mod tests {
 
         let mut overlay = Vec::new();
         s.append_ruler_overlay(&mut overlay);
-        assert_eq!(overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 4, "horizon + 3 held directions");
+        assert_eq!(overlay.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) >= 62).count(), 1, "horizon");
+        assert_eq!(overlay.iter().filter(|seg| seg.marker == 0.).count(), 3, "3 striped held directions");
 
         let dabs_before_other = canvas_dabs(&s);
         let mut other = pen_event_at(&s, 50, PenPhase::Down, [600., 600.], t0 + 200_000_000, 0.5, SampleFlags::PRIMARY);
@@ -736,7 +739,7 @@ mod tests {
                 0 => {
                     let straight = Ruler::new(
                         layer_core::authored::PortableId::random(),
-                        RulerGeometry::Straight { start: Point { x: 400., y: 200. }, end: Point { x: 400., y: 800. } },
+                        RulerGeometry::Straight { start: Point { x: 400., y: 200. }, end: Point { x: 400., y: 800. }, parallel: false },
                     );
                     s.layer_edit(s.engine.document().ruler_edit(vec![straight]).unwrap()).unwrap();
                     s.sync_ruler_snapping();
@@ -785,18 +788,19 @@ mod tests {
 
     #[test]
     fn vector_eraser_follows_every_ruler_kind() {
-        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Perspective] {
+        for (label, geometry) in [
+            ("straight", Some(RulerGeometry::Straight { start: Point { x: 100., y: 500. }, end: Point { x: 900., y: 500. }, parallel: false })),
+            ("parallel", Some(RulerGeometry::Straight { start: Point { x: 100., y: 500. }, end: Point { x: 900., y: 500. }, parallel: true })),
+            ("radial", Some(RulerGeometry::Radial { center: Point { x: 200., y: 500. } })),
+            ("perspective", None),
+        ] {
             let mut s = page_session();
             layer(&mut s, LayerAction::NewVector);
             let target = s.engine.document().working.occurrence.unwrap();
-            match kind {
-                RulerKind::Perspective => { put_perspective(&mut s, PerspectivePreset::OnePoint); }
-                RulerKind::Radial => {
-                    let r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Radial { center: Point { x: 200., y: 500. } });
-                    s.layer_edit(s.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
-                }
-                _ => {
-                    let r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::from_drag(kind, Point { x: 100., y: 500. }, Point { x: 900., y: 500. }));
+            match geometry {
+                None => { put_perspective(&mut s, PerspectivePreset::OnePoint); }
+                Some(geometry) => {
+                    let r = Ruler::new(layer_core::authored::PortableId::random(), geometry);
                     s.layer_edit(s.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
                 }
             }
@@ -817,7 +821,7 @@ mod tests {
             s.pen(pen_event_at(&s, 4, PenPhase::Up, [500., 260.], t0 + 30_000_000, 1., SampleFlags::PRIMARY));
             settle_frames(&mut s, t0 + 40_000_000);
             let remaining: Vec<_> = vector_paths_on(&s, target).into_iter().map(|p| p.id.0).collect();
-            assert_eq!(remaining, [2], "{kind:?}");
+            assert_eq!(remaining, [2], "{label}");
         }
     }
 

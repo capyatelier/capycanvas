@@ -339,7 +339,7 @@ fn straighten_levels_a_drawn_line_and_applies_one_resampling_step_on_locked_laye
     rectangle_selection(&mut s, [100., 100., 300., 250.]);
     let ruler = layer_core::Ruler::new(
         layer_core::authored::PortableId::random(),
-        layer_core::RulerGeometry::Straight { start: Point { x: 10., y: 20. }, end: Point { x: 400., y: 50. } },
+        layer_core::RulerGeometry::Straight { start: Point { x: 10., y: 20. }, end: Point { x: 400., y: 50. }, parallel: false },
     );
     s.layer_edit(s.engine.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
     s.frame(2, 2).unwrap();

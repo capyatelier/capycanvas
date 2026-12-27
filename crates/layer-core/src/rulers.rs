@@ -28,7 +28,15 @@ fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RulerKind { #[default] Straight, Parallel, Radial, Symmetry, Perspective, Ellipse }
+pub enum RulerKind {
+    #[default]
+    #[serde(alias = "parallel")]
+    Straight,
+    Radial,
+    Symmetry,
+    Perspective,
+    Ellipse,
+}
 impl RulerKind {
     pub fn exclusive(self) -> bool { self == Self::Symmetry }
 }
@@ -164,15 +172,14 @@ pub struct Perspective {
     pub fisheye: Option<PerspectiveFisheye>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[expect(clippy::large_enum_variant, reason = "Rulers are copied as plain values and a document holds only a few")]
-pub enum RulerGeometry {
+enum WireRulerGeometry {
     Straight { start: Point, end: Point },
     Parallel { start: Point, end: Point },
     Radial { center: Point },
     Symmetry { center: Point, end: Point, mode: SymmetryMode, sections: u8 },
-    Perspective(Perspective),
+    Perspective(Box<Perspective>),
     Ellipse {
         center: Point,
         axis_a: Point,
@@ -182,6 +189,49 @@ pub enum RulerGeometry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wall_center: Option<Point>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "WireRulerGeometry", into = "WireRulerGeometry")]
+#[expect(clippy::large_enum_variant, reason = "Rulers are copied as plain values and a document holds only a few")]
+pub enum RulerGeometry {
+    Straight { start: Point, end: Point, parallel: bool },
+    Radial { center: Point },
+    Symmetry { center: Point, end: Point, mode: SymmetryMode, sections: u8 },
+    Perspective(Perspective),
+    Ellipse {
+        center: Point,
+        axis_a: Point,
+        axis_b: Point,
+        rings: bool,
+        wall_center: Option<Point>,
+    },
+}
+
+impl From<WireRulerGeometry> for RulerGeometry {
+    fn from(wire: WireRulerGeometry) -> Self {
+        match wire {
+            WireRulerGeometry::Straight { start, end } => Self::Straight { start, end, parallel: false },
+            WireRulerGeometry::Parallel { start, end } => Self::Straight { start, end, parallel: true },
+            WireRulerGeometry::Radial { center } => Self::Radial { center },
+            WireRulerGeometry::Symmetry { center, end, mode, sections } => Self::Symmetry { center, end, mode, sections },
+            WireRulerGeometry::Perspective(p) => Self::Perspective(*p),
+            WireRulerGeometry::Ellipse { center, axis_a, axis_b, rings, wall_center } => Self::Ellipse { center, axis_a, axis_b, rings, wall_center },
+        }
+    }
+}
+
+impl From<RulerGeometry> for WireRulerGeometry {
+    fn from(geometry: RulerGeometry) -> Self {
+        match geometry {
+            RulerGeometry::Straight { start, end, parallel: false } => Self::Straight { start, end },
+            RulerGeometry::Straight { start, end, parallel: true } => Self::Parallel { start, end },
+            RulerGeometry::Radial { center } => Self::Radial { center },
+            RulerGeometry::Symmetry { center, end, mode, sections } => Self::Symmetry { center, end, mode, sections },
+            RulerGeometry::Perspective(p) => Self::Perspective(Box::new(p)),
+            RulerGeometry::Ellipse { center, axis_a, axis_b, rings, wall_center } => Self::Ellipse { center, axis_a, axis_b, rings, wall_center },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,6 +252,92 @@ pub struct Ruler {
 impl Ruler {
     pub fn new(id: crate::authored::PortableId, geometry: RulerGeometry) -> Self {
         Self { id, geometry, paused: false, layer: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RulerPath {
+    Ray { origin: Point, direction: Point },
+    Curve { origin: Point, curve: GuideCurve },
+}
+impl RulerPath {
+    pub fn striped_segments(
+        self,
+        bounds: Rect,
+        doc_per_px: f32,
+        map: impl Fn(Point) -> [f32; 2],
+    ) -> Vec<([f32; 2], [f32; 2], f32)> {
+        const PERIOD: f32 = 6.;
+        let len2 = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let phase = |d: f32| PERIOD + d.rem_euclid(PERIOD);
+        match self {
+            Self::Ray { origin, direction } => {
+                let Some([a, b]) = clip_ray(origin, direction, bounds) else { return Vec::new() };
+                let (la, lb, lo) = (map(a), map(b), map(origin));
+                let (dx, dy) = (lb[0] - la[0], lb[1] - la[1]);
+                let len = dx.hypot(dy);
+                if len <= 1e-4 { return Vec::new(); }
+                let d0 = ((la[0] - lo[0]) * dx + (la[1] - lo[1]) * dy) / len;
+                vec![(la, lb, phase(d0))]
+            }
+            Self::Curve { origin, curve } => {
+                let tol = GUIDE_LINE_TOLERANCE_PX * f64::from(doc_per_px.max(1e-4));
+                if let Some(limit) = curve.limit() {
+                    let n = curve.steps(-limit, limit, tol).min(4096);
+                    let t_anchor = curve.follow(None, origin).clamp(-limit, limit);
+                    let mut pts = Vec::with_capacity(n + 1);
+                    let mut cums = Vec::with_capacity(n + 1);
+                    let mut prev = map(curve.at(-limit));
+                    pts.push(prev);
+                    cums.push(0.0_f32);
+                    let mut cum_anchor = None;
+                    for i in 1..=n {
+                        let t = -limit + 2. * limit * (i as f64 / n as f64);
+                        let next = map(curve.at(t));
+                        let prev_cum = *cums.last().unwrap();
+                        if cum_anchor.is_none() && t >= t_anchor {
+                            cum_anchor = Some(prev_cum + len2(prev, map(curve.at(t_anchor))));
+                        }
+                        cums.push(prev_cum + len2(prev, next));
+                        pts.push(next);
+                        prev = next;
+                    }
+                    let anchor_d = cum_anchor.unwrap_or(0.);
+                    return (0..n)
+                        .filter(|&i| len2(pts[i], pts[i + 1]) > 1e-4)
+                        .map(|i| (pts[i], pts[i + 1], phase(cums[i] - anchor_d)))
+                        .collect();
+                }
+                if let GuideCurve::Ellipse { center, axis_a, axis_b } = curve {
+                    let (rx, ry) = (axis_a.x.abs() + axis_b.x.abs(), axis_a.y.abs() + axis_b.y.abs());
+                    if center.x + rx < bounds.min.x || center.x - rx > bounds.max.x
+                        || center.y + ry < bounds.min.y || center.y - ry > bounds.max.y
+                    {
+                        return Vec::new();
+                    }
+                }
+                let t0 = curve.follow(None, origin);
+                let n = curve.steps(t0, t0 + std::f64::consts::TAU, tol).min(4096);
+                let mut out = Vec::with_capacity(n);
+                let mut prev = curve.at(t0);
+                let mut prev_l = map(prev);
+                let mut cum = 0.0_f32;
+                for i in 1..=n {
+                    let next = curve.at(t0 + std::f64::consts::TAU * (i as f64 / n as f64));
+                    let next_l = map(next);
+                    if let Some([c0, c1]) = clip_segment([prev, next], bounds) {
+                        let (l0, l1) = (map(c0), map(c1));
+                        if len2(l0, l1) > 1e-4 {
+                            out.push((l0, l1, phase(cum + len2(prev_l, l0))));
+                        }
+                    }
+                    cum += len2(prev_l, next_l);
+                    prev = next;
+                    prev_l = next_l;
+                }
+                out
+            }
+        }
     }
 }
 
@@ -996,7 +1132,8 @@ impl Perspective {
                     (d <= reach).then_some((d, RulerConstraint { fisheye: Some((self.place, fe)), ..RulerConstraint::curved(on, curve, Some(t)) }))
                 } else {
                     let d = cross(sub(flat_point, pt), dir).abs();
-                    (d <= reach).then_some((d, RulerConstraint::single(pt, Some(dir))))
+                    let on = add(pt, dir, dot(sub(flat_point, pt), dir));
+                    (d <= reach).then_some((d, RulerConstraint::single(on, Some(dir))))
                 }
             }).min_by(|a, b| a.0.total_cmp(&b.0))
         {
@@ -1046,6 +1183,15 @@ impl Perspective {
             choices, choice_origins, choice_count: choice_count as u8, on_point,
             curve, progress: curve.map(|c| c.follow(None, point)), fisheye: curved_fe.map(|fe| (self.place, fe)),
         })
+    }
+    pub fn ray_path(self, origin: Point, slot: usize) -> Option<RulerPath> {
+        let flat = self.unbend_clamped(origin);
+        let dir = Self::target_direction(self.target(slot)?, flat)?;
+        if self.active_fisheye().is_some_and(|fe| fe.bend > 1e-5) {
+            Some(RulerPath::Curve { origin, curve: self.curve_for_ray(flat, dir)? })
+        } else {
+            Some(RulerPath::Ray { origin, direction: dir })
+        }
     }
     pub fn snap_grid_crossing(self, point: Point, page_width: f32, doc_per_px: f32) -> Option<Point> {
         let frame = self.grid.filter(|g| g.snap).and_then(|_| self.grid_frame(page_width, doc_per_px))?;
@@ -2063,11 +2209,18 @@ impl EllipseWall {
     }
 }
 
+fn repeat_stride(base_gap: f32, min_gap: f32) -> i32 {
+    let mut stride = 1i32;
+    while base_gap * (stride as f32) < min_gap && stride < (1 << 20) {
+        stride *= 2;
+    }
+    stride
+}
+
 impl RulerGeometry {
     pub fn kind(self) -> RulerKind {
         match self {
             Self::Straight { .. } => RulerKind::Straight,
-            Self::Parallel { .. } => RulerKind::Parallel,
             Self::Radial { .. } => RulerKind::Radial,
             Self::Symmetry { .. } => RulerKind::Symmetry,
             Self::Perspective(_) => RulerKind::Perspective,
@@ -2076,7 +2229,7 @@ impl RulerGeometry {
     }
     pub fn handles(self) -> (Point, Option<Point>) {
         match self {
-            Self::Straight { start, end } | Self::Parallel { start, end } => (start, Some(end)),
+            Self::Straight { start, end, .. } => (start, Some(end)),
             Self::Radial { center } => (center, None),
             Self::Symmetry { center, end, .. } => (center, Some(end)),
             Self::Perspective(p) => (p.origin(), None),
@@ -2103,13 +2256,19 @@ impl RulerGeometry {
         let Self::Ellipse { center, axis_a, axis_b, .. } = self else { return None };
         Some((center, axis_a, axis_b))
     }
+    pub fn is_parallel(self) -> bool {
+        matches!(self, Self::Straight { parallel: true, .. })
+    }
     pub fn ellipse_rings(self) -> bool {
         matches!(self, Self::Ellipse { rings: true, .. })
+    }
+    pub fn has_repeat_lines(self) -> bool {
+        self.is_parallel() || self.ellipse_rings()
     }
     pub fn is_page_wide(self) -> bool {
         matches!(
             self,
-            Self::Parallel { .. }
+            Self::Straight { parallel: true, .. }
                 | Self::Radial { .. }
                 | Self::Perspective(_)
                 | Self::Ellipse { rings: true, .. }
@@ -2143,58 +2302,79 @@ impl RulerGeometry {
         }
         wall.curve(r)
     }
-    pub fn ellipse_ring_lines(self, bounds: Rect, count: u8, doc_per_px: f32) -> Vec<[Point; 2]> {
+    pub fn repeat_lines(self, bounds: Rect, count: u8, doc_per_px: f32) -> Vec<[Point; 2]> {
         if count == 0 { return Vec::new(); }
-        let Self::Ellipse { center, axis_a, axis_b, rings: true, wall_center } = self else { return Vec::new() };
-        let Some(wall) = EllipseWall::new(center, axis_a, axis_b, wall_center) else { return Vec::new() };
         let min_gap = ELLIPSE_RING_MIN_GAP_PX * doc_per_px.max(1e-4);
-        let horizon_cap = if wall.s > 0.0 { (ELLIPSE_RING_HORIZON_CUTOFF - 1e-4) / wall.s } else { f64::INFINITY };
-        let mut max_r = 1.0_f64;
-        for corner in bounds.corners() {
-            match wall.radius(corner) {
-                Some(r) => max_r = max_r.max(r),
-                None if wall.s > 0.0 => max_r = horizon_cap,
-                None => {}
+        match self {
+            Self::Straight { start, end, parallel: true } => {
+                let Some(d) = unit(sub(end, start)) else { return Vec::new() };
+                let across = Point { x: -d.y, y: d.x };
+                let [min, max] = bounds.corners().iter()
+                    .map(|&c| dot(sub(c, start), across))
+                    .fold([f32::INFINITY, f32::NEG_INFINITY], |[a, b], v| [a.min(v), b.max(v)]);
+                let span = max - min;
+                if !(span > 0. && span.is_finite()) { return Vec::new(); }
+                let base_gap = span / f32::from(count + 2);
+                let step = base_gap * repeat_stride(base_gap, min_gap) as f32;
+                let (m0, m1) = ((min / step).ceil() as i32, (max / step).floor() as i32);
+                (m0..=m1)
+                    .filter(|&m| m != 0)
+                    .filter_map(|m| clip_ray(add(start, across, m as f32 * step), d, bounds))
+                    .filter(|&[a, b]| a.distance(b) > 1e-3)
+                    .collect()
             }
-        }
-        max_r = max_r.min(horizon_cap);
-        let n = f64::from(count);
-        let dr = if max_r <= n { 1.0 / (n / max_r).round().max(1.0) } else { (max_r / n).ceil().max(1.0) };
-        let mut radii = Vec::new();
-        let inner_dr = dr.min(0.5);
-        let mut last = 1.0;
-        let hub_min = min_gap.max(ELLIPSE_RING_DEAD_ZONE_PX * doc_per_px);
-        let mut k = 1u32;
-        while k <= 64 {
-            let r = 1.0 - f64::from(k) * inner_dr;
-            if r <= ELLIPSE_RING_DEAD_ZONE_FRAC { break; }
-            if wall.ring_gap(r, last) >= min_gap && wall.ring_gap(0.0, r) >= hub_min {
-                radii.push(r);
-                last = r;
+            Self::Ellipse { center, axis_a, axis_b, rings: true, wall_center } => {
+                let Some(wall) = EllipseWall::new(center, axis_a, axis_b, wall_center) else { return Vec::new() };
+                let horizon_cap = if wall.s > 0.0 { (ELLIPSE_RING_HORIZON_CUTOFF - 1e-4) / wall.s } else { f64::INFINITY };
+                let mut max_r = 1.0_f64;
+                for corner in bounds.corners() {
+                    match wall.radius(corner) {
+                        Some(r) => max_r = max_r.max(r),
+                        None if wall.s > 0.0 => max_r = horizon_cap,
+                        None => {}
+                    }
+                }
+                max_r = max_r.min(horizon_cap);
+                let dr = if max_r > 1.0 + 1e-3 {
+                    (max_r - 1.0) / f64::from(count + 1)
+                } else {
+                    1.0 / f64::from(count + 1)
+                };
+                let inner_dr = dr.min(1.0 / f64::from(count + 1).min(2.0));
+                let hub_min = min_gap.max(ELLIPSE_RING_DEAD_ZONE_PX * doc_per_px);
+                let mut radii = Vec::new();
+                for k in 1i32..=64 {
+                    let r = 1.0 - f64::from(k) * inner_dr;
+                    if r <= ELLIPSE_RING_DEAD_ZONE_FRAC { break; }
+                    let local_gap = wall.ring_gap(r, r + inner_dr);
+                    let stride = repeat_stride(local_gap, min_gap);
+                    if k % stride == 0 && wall.ring_gap(0.0, r) >= hub_min {
+                        radii.push(r);
+                    }
+                }
+                for k in 1i32..=64 {
+                    let r = 1.0 + f64::from(k) * dr;
+                    if r > max_r + 1e-6 || r * wall.s >= ELLIPSE_RING_HORIZON_CUTOFF { break; }
+                    let local_gap = wall.ring_gap(r - dr, r);
+                    let stride = repeat_stride(local_gap, min_gap);
+                    if k % stride == 0 {
+                        radii.push(r);
+                    }
+                }
+                let mut out = Vec::new();
+                for r in radii {
+                    if let Some(curve) = wall.curve(r) {
+                        out.extend(curve.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px));
+                    }
+                }
+                out
             }
-            k += 1;
+            _ => Vec::new(),
         }
-        let mut last = 1.0;
-        for k in 1u32..=64 {
-            let r = 1.0 + f64::from(k) * dr;
-            if r > max_r + 1e-6 || r * wall.s >= ELLIPSE_RING_HORIZON_CUTOFF { break; }
-            if wall.ring_gap(last, r) >= min_gap {
-                radii.push(r);
-                last = r;
-            }
-        }
-        let mut out = Vec::new();
-        for r in radii {
-            if let Some(curve) = wall.curve(r) {
-                out.extend(curve.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px));
-            }
-        }
-        out
     }
     pub fn from_drag(kind: RulerKind, start: Point, end: Point) -> Self {
         match kind {
-            RulerKind::Straight => Self::Straight { start, end },
-            RulerKind::Parallel => Self::Parallel { start, end },
+            RulerKind::Straight => Self::Straight { start, end, parallel: false },
             RulerKind::Radial => Self::Radial { center: start },
             RulerKind::Symmetry => Self::Symmetry { center: start, end, mode: SymmetryMode::Mirror, sections: 2 },
             RulerKind::Perspective => Self::Perspective(Perspective::new(Affine::translation(start), PerspectivePoints::One { depth: 0. })),
@@ -2209,6 +2389,7 @@ impl RulerGeometry {
     }
     pub fn with_handles(self, start: Point, end: Point) -> Self {
         match self {
+            Self::Straight { parallel, .. } => Self::Straight { start, end, parallel },
             Self::Symmetry { mode, sections, .. } => Self::Symmetry { center: start, end, mode, sections },
             Self::Perspective(p) => Self::Perspective(p.transformed(Affine::translation(sub(start, p.origin())))),
             Self::Ellipse { center, axis_a, axis_b, rings, wall_center } => {
@@ -2455,19 +2636,37 @@ impl RulerConstraint {
         [d.x * x, d.y * x, d.x * y, d.y * y, t.x, t.y]
     }
     pub fn clipped(self, bounds: Rect) -> Option<[Point; 2]> { clip_ray(self.origin, self.direction?, bounds) }
-    pub fn clipped_lines(self, bounds: Rect, doc_per_px: f32) -> Vec<[Point; 2]> {
-        if let Some(c) = self.curve {
-            return match c.limit() {
-                Some(l) => c.sample_segments(-l, l, doc_per_px),
-                None => c.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px),
-            };
+    pub fn paths(self) -> Vec<RulerPath> {
+        if let Some(curve) = self.curve {
+            return vec![RulerPath::Curve { origin: self.origin, curve }];
         }
         if let Some((place, fe)) = self.fisheye {
-            return (0..self.choice_count as usize).filter_map(|i| fisheye_curve_from_bent(place, fe, self.choice_origins[i], self.choices[i]))
-                .flat_map(|c| c.limit().map_or_else(Vec::new, |l| c.sample_segments(-l, l, doc_per_px))).collect();
+            return (0..self.choice_count as usize)
+                .filter_map(|i| {
+                    let origin = self.choice_origins[i];
+                    let curve = fisheye_curve_from_bent(place, fe, origin, self.choices[i])?;
+                    Some(RulerPath::Curve { origin, curve })
+                })
+                .collect();
         }
-        if let Some(d) = self.direction { return clip_ray(self.origin, d, bounds).into_iter().collect(); }
-        (0..self.choice_count as usize).filter_map(|i| clip_ray(self.choice_origins[i], self.choices[i], bounds)).collect()
+        if let Some(direction) = self.direction {
+            return vec![RulerPath::Ray { origin: self.origin, direction }];
+        }
+        (0..self.choice_count as usize)
+            .map(|i| RulerPath::Ray { origin: self.choice_origins[i], direction: self.choices[i] })
+            .collect()
+    }
+    pub fn clipped_lines(self, bounds: Rect, doc_per_px: f32) -> Vec<[Point; 2]> {
+        self.paths()
+            .into_iter()
+            .flat_map(|path| match path {
+                RulerPath::Ray { origin, direction } => clip_ray(origin, direction, bounds).into_iter().collect(),
+                RulerPath::Curve { curve, .. } => match curve.limit() {
+                    Some(l) => curve.sample_segments(-l, l, doc_per_px),
+                    None => curve.sample_segments_clipped(0., std::f64::consts::TAU, bounds, doc_per_px),
+                },
+            })
+            .collect()
     }
 }
 
@@ -2489,13 +2688,15 @@ where
         let (a, b) = r.geometry.handles();
         let delta = sub(point, a);
         match r.geometry {
-            RulerGeometry::Straight { .. } => {
+            RulerGeometry::Straight { parallel: false, .. } => {
                 let distance = r.geometry.distance(point);
                 if distance <= reach
                     && local.is_none_or(|(best, _)| distance < best)
                     && let Some(b) = b
+                    && let Some(d) = unit(sub(b, a))
                 {
-                    local = Some((distance, RulerConstraint::single(a, unit(sub(b, a)))));
+                    let on = add(a, d, dot(sub(point, a), d));
+                    local = Some((distance, RulerConstraint::single(on, Some(d))));
                 }
             }
             RulerGeometry::Ellipse { center, axis_a, axis_b, rings: false, .. } => {
@@ -2507,7 +2708,7 @@ where
                     local = Some((distance, RulerConstraint::curved(on, curve, Some(t))));
                 }
             }
-            RulerGeometry::Parallel { .. } if !saw_wide => {
+            RulerGeometry::Straight { parallel: true, .. } if !saw_wide => {
                 saw_wide = true;
                 if let Some(b) = b {
                     wide = Some(RulerConstraint::single(point, unit(sub(b, a))));
@@ -2524,7 +2725,7 @@ where
                         ..RulerConstraint::single(point, None)
                     }
                 } else {
-                    RulerConstraint::single(a, unit(delta))
+                    RulerConstraint::single(point, unit(delta))
                 };
                 wide = Some(constraint);
             }
@@ -2674,11 +2875,11 @@ mod tests {
     }
     #[test]
     fn constraints_are_local_stable_and_compose_with_affine_views() {
-        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
+        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.), parallel: false });
         assert!(choose_ruler([line], p(30., 40.), 12., None).is_none());
         let snap = choose_ruler([line], p(30., 14.), 12., None).unwrap();
         near(snap.project(p(200., 60.)), p(200., 10.));
-        let parallel = Ruler::new(identity(2), RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) });
+        let parallel = Ruler::new(identity(2), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 10.), parallel: true });
         let snap = choose_ruler([parallel, line], p(30., 40.), 12., None).unwrap();
         near(snap.project(p(40., 40.)), p(35., 45.));
         let snap = choose_ruler([parallel, line], p(30., 14.), 12., None).unwrap();
@@ -2714,7 +2915,7 @@ mod tests {
     }
     #[test]
     fn a_symmetry_guide_never_steers_a_stroke() {
-        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
+        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.), parallel: false });
         let mirror = Ruler::new(identity(2), RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 0.)));
         assert!(choose_ruler([mirror], p(50., 50.), 12., None).is_none());
         assert!(choose_ruler([line, mirror], p(50., 10.), 12., None).is_some());
@@ -2728,7 +2929,7 @@ mod tests {
         assert_eq!(turned.center(), Some(p(50., 50.)));
         near(turned.handles().1.unwrap(), p(80., 50.));
         assert_eq!(turned.symmetry().unwrap().sections, 5);
-        let line = RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) }.turned_to(std::f32::consts::FRAC_PI_2, p(50., 10.));
+        let line = RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.), parallel: false }.turned_to(std::f32::consts::FRAC_PI_2, p(50., 10.));
         near(line.handles().0, p(50., -40.));
         near(line.handles().1.unwrap(), p(50., 60.));
         let mirror = RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 20.));
@@ -2747,7 +2948,7 @@ mod tests {
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
         let paint = editor.document().artwork.paint.clone();
-        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) });
+        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.), parallel: false });
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         assert!(editor.next_history_edit(false).is_some_and(|e| !e.changes_image(editor.document())));
         editor.undo().unwrap();
@@ -2759,7 +2960,7 @@ mod tests {
         for bad in [
             vec![ruler, ruler],
             vec![Ruler { id: identity(0), ..ruler }],
-            vec![Ruler::new(identity(2), RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.) })],
+            vec![Ruler::new(identity(2), RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.), parallel: false })],
             vec![Ruler::new(identity(2), RulerGeometry::Radial { center: p(f32::NAN, 0.) })],
             vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Mirror, sections: 5 })],
             vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Rotate, sections: 17 })],
@@ -2788,7 +2989,7 @@ mod tests {
             PortableId::random(), 128, 128,
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
-        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) });
+        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.), parallel: false });
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         let guides = editor.document().artwork.guides.clone();
         editor.perform(editor.document().ruler_edit(Vec::new()).unwrap()).unwrap();
@@ -2967,7 +3168,7 @@ mod tests {
         for slot in 0..3 { all_off.off.set(slot, true); }
         assert!(choose_ruler([Ruler::new(identity(3), RulerGeometry::Perspective(all_off))], start, 12., None).is_none());
 
-        let straight = Ruler::new(identity(4), RulerGeometry::Straight { start: p(0., 400.), end: p(800., 400.) });
+        let straight = Ruler::new(identity(4), RulerGeometry::Straight { start: p(0., 400.), end: p(800., 400.), parallel: false });
         let beat = choose_ruler([r1, straight], p(200., 403.), 12., None).unwrap();
         assert!(!beat.is_perspective() && !beat.has_choices() && beat.direction == Some(p(1., 0.)));
 
@@ -3009,11 +3210,11 @@ mod tests {
     #[test]
     fn page_wide_guides_use_last_chosen_and_local_guides_win_within_reach() {
         let mut doc = Document::new(PortableId::random(), 800, 600, crate::DocumentNames { paint: "A".into(), paper: "Paper".into() });
-        let p_horiz = Ruler::new(identity(1), RulerGeometry::Parallel { start: p(200., 200.), end: p(250., 200.) });
-        let p_vert = Ruler::new(identity(2), RulerGeometry::Parallel { start: p(700., 500.), end: p(700., 550.) });
+        let p_horiz = Ruler::new(identity(1), RulerGeometry::Straight { start: p(200., 200.), end: p(250., 200.), parallel: true });
+        let p_vert = Ruler::new(identity(2), RulerGeometry::Straight { start: p(700., 500.), end: p(700., 550.), parallel: true });
         let radial = Ruler::new(identity(3), RulerGeometry::Radial { center: p(100., 100.) });
         let ring = Ruler::new(identity(4), RulerGeometry::Ellipse { center: p(400., 300.), axis_a: p(80., 0.), axis_b: p(0., 50.), rings: true, wall_center: None });
-        let straight = Ruler::new(identity(5), RulerGeometry::Straight { start: p(0., 350.), end: p(800., 350.) });
+        let straight = Ruler::new(identity(5), RulerGeometry::Straight { start: p(0., 350.), end: p(800., 350.), parallel: false });
         let oval = Ruler::new(identity(6), RulerGeometry::Ellipse { center: p(400., 120.), axis_a: p(60., 0.), axis_b: p(0., 40.), rings: false, wall_center: None });
         let mirror = Ruler::new(identity(7), RulerGeometry::from_drag(RulerKind::Symmetry, p(400., 300.), p(400., 100.)));
         assert!(p_horiz.geometry.is_page_wide() && radial.geometry.is_page_wide() && ring.geometry.is_page_wide());
@@ -3896,7 +4097,7 @@ mod tests {
         assert!(!c_neg.is_perspective() && !c_pos.is_perspective(), "added line catches on both sides like a Straight ruler");
         assert!(on_page.constraint(p(100., 500.), None, 12.).unwrap().is_perspective(), "away from line uses perspective directions");
 
-        let straight = Ruler::new(crate::authored::PortableId::random(), RulerGeometry::Straight { start: p(200., 204.), end: p(600., 204.) });
+        let straight = Ruler::new(crate::authored::PortableId::random(), RulerGeometry::Straight { start: p(200., 204.), end: p(600., 204.), parallel: false });
         let persp = Ruler::new(crate::authored::PortableId::random(), RulerGeometry::Perspective(on_page));
         let chosen_straight = choose_ruler([persp, straight], p(305., 204.), 12., None).unwrap();
         assert!(chosen_straight.direction.unwrap().y.abs() < 1e-4, "closer Straight ruler beats added line");
@@ -4003,7 +4204,7 @@ mod tests {
         }
 
         let r_ellipse = Ruler::new(identity(1), ellipse);
-        let r_straight = Ruler::new(identity(2), RulerGeometry::Straight { start: p(100., 246.), end: p(300., 246.) });
+        let r_straight = Ruler::new(identity(2), RulerGeometry::Straight { start: p(100., 246.), end: p(300., 246.), parallel: false });
         assert!(choose_ruler([r_ellipse], p(200., 200.), 12., None).is_none());
         let near_oval = choose_ruler([r_ellipse, r_straight], p(200., 241.), 12., None).unwrap();
         assert!(near_oval.is_curved());
@@ -4128,7 +4329,7 @@ mod tests {
         assert!(at_back.distance(p(400., 480.)) < 1.0);
 
         let with_line = fish.add_line(0, p(400., 420.)).unwrap();
-        let straight = Ruler::new(identity(9), RulerGeometry::Straight { start: p(100., 428.), end: p(700., 428.) });
+        let straight = Ruler::new(identity(9), RulerGeometry::Straight { start: p(100., 428.), end: p(700., 428.), parallel: false });
         let persp = Ruler::new(identity(10), RulerGeometry::Perspective(with_line));
         let bent_hit = choose_ruler([persp, straight], with_line.bend_point(p(400., 420.)), 12., None).unwrap();
         assert!(bent_hit.is_curved() && !bent_hit.is_perspective());
@@ -4392,9 +4593,9 @@ mod tests {
         assert!(wall_ellipse.ellipse_ring_curve(near_pt, 1.).is_some(), "r*s < 0.995 snaps");
 
         let bounds = Rect { min: p(0., 0.), max: page };
-        assert!(wall_ellipse.ellipse_ring_lines(bounds, 0, 1.).is_empty());
-        let fine = wall_ellipse.ellipse_ring_lines(bounds, 10, 1.);
-        let coarse = wall_ellipse.ellipse_ring_lines(bounds, 10, 4.);
+        assert!(wall_ellipse.repeat_lines(bounds, 0, 1.).is_empty());
+        let fine = wall_ellipse.repeat_lines(bounds, 10, 1.);
+        let coarse = wall_ellipse.repeat_lines(bounds, 10, 4.);
         assert!(!fine.is_empty());
         assert!(coarse.len() < fine.len(), "zooming out skips crowded faint rings");
         for [a, b] in &fine {
@@ -4418,5 +4619,134 @@ mod tests {
             rings: true, wall_center: Some(p(160., 100.)),
         };
         assert!(bad_wc.validate().is_err(), "wall_center outside ellipse is invalid");
+    }
+
+    #[test]
+    fn parallel_and_rings_repeat_lines_work_at_low_counts_and_stay_fixed_while_zooming() {
+        let bounds = Rect { min: p(0., 0.), max: p(1000., 1000.) };
+        let par = RulerGeometry::Straight { start: p(100., 500.), end: p(900., 500.), parallel: true };
+        assert!(par.repeat_lines(bounds, 0, 1.).is_empty());
+        for count in [1u8, 2, 10, 24] {
+            let base = par.repeat_lines(bounds, count, 1.);
+            assert!(!base.is_empty(), "parallel count={count} must show lines");
+            for &[a, b] in &base {
+                assert!((a.y - 500.).abs() > 1., "never duplicates the placed guide line");
+                assert!((a.y - b.y).abs() < 1e-3);
+            }
+            for zoom in [2.0f32, 4.0, 8.0, 16.0] {
+                let zoomed = par.repeat_lines(bounds, count, zoom);
+                assert!(zoomed.len() <= base.len());
+                for &[a, _] in &zoomed {
+                    assert!(
+                        base.iter().any(|&[ba, _]| (ba.y - a.y).abs() < 1e-3),
+                        "parallel count={count} zoom={zoom}: line y={} moved off base positions",
+                        a.y
+                    );
+                }
+            }
+        }
+        assert!(par.repeat_lines(bounds, 24, 8.).len() < par.repeat_lines(bounds, 24, 1.).len());
+
+        let ring = RulerGeometry::Ellipse { center: p(500., 500.), axis_a: p(50., 0.), axis_b: p(0., 35.), rings: true, wall_center: None };
+        let radii_of = |segs: &[[Point; 2]]| -> Vec<f32> {
+            let inside = |pt: Point| pt.x > 1. && pt.x < 999. && pt.y > 1. && pt.y < 999.;
+            let mut rs: Vec<f32> = segs
+                .iter()
+                .flat_map(|&[a, b]| [a, b])
+                .filter(|&pt| inside(pt))
+                .map(|a| ((a.x - 500.) / 50.).hypot((a.y - 500.) / 35.))
+                .collect();
+            rs.sort_by(f32::total_cmp);
+            rs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+            rs
+        };
+        for count in [1u8, 2, 10, 24] {
+            let base = radii_of(&ring.repeat_lines(bounds, count, 1.));
+            assert!(!base.is_empty(), "rings count={count} must show rings");
+            for zoom in [2.0f32, 4.0, 8.0] {
+                let zoomed = radii_of(&ring.repeat_lines(bounds, count, zoom));
+                assert!(zoomed.len() <= base.len());
+                for r in &zoomed {
+                    assert!(
+                        base.iter().any(|br| (br - r).abs() < 1e-3),
+                        "rings count={count} zoom={zoom}: ring r={r} moved off base radii {base:?}"
+                    );
+                }
+            }
+        }
+        assert!(radii_of(&ring.repeat_lines(bounds, 24, 8.)).len() < radii_of(&ring.repeat_lines(bounds, 24, 1.)).len());
+    }
+
+    #[test]
+    fn ruler_kind_and_geometry_keep_parallel_wire_format() {
+        assert_eq!(serde_json::from_str::<RulerKind>("\"parallel\"").unwrap(), RulerKind::Straight);
+        assert_eq!(serde_json::to_string(&RulerKind::Straight).unwrap(), "\"straight\"");
+        let par = RulerGeometry::Straight { start: p(1., 2.), end: p(3., 4.), parallel: true };
+        let str_g = RulerGeometry::Straight { start: p(1., 2.), end: p(3., 4.), parallel: false };
+        let par_json = serde_json::to_string(&par).unwrap();
+        let str_json = serde_json::to_string(&str_g).unwrap();
+        assert!(par_json.contains("\"kind\":\"parallel\""), "{par_json}");
+        assert!(str_json.contains("\"kind\":\"straight\""), "{str_json}");
+        assert_eq!(serde_json::from_str::<RulerGeometry>(&par_json).unwrap(), par);
+        assert_eq!(serde_json::from_str::<RulerGeometry>(&str_json).unwrap(), str_g);
+        let moved = par.with_handles(p(10., 20.), p(30., 40.));
+        assert_eq!(moved, RulerGeometry::Straight { start: p(10., 20.), end: p(30., 40.), parallel: true });
+    }
+
+    #[test]
+    fn striped_paths_are_continuous_across_ring_and_fisheye_and_anchored_at_origin() {
+        let bounds = Rect { min: p(0., 0.), max: p(1000., 1000.) };
+        let id_map = |pt: Point| [pt.x, pt.y];
+        let len2 = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+
+        let ray = RulerPath::Ray { origin: p(300., 250.), direction: p(1., 0.) };
+        let segs = ray.striped_segments(bounds, 1., id_map);
+        assert_eq!(segs.len(), 1);
+        let (a, b, d0) = segs[0];
+        assert!((6. ..12.).contains(&d0));
+        let along_origin = 300. - a[0];
+        assert!(((along_origin + d0).rem_euclid(6.)).min(6. - (along_origin + d0).rem_euclid(6.)) < 1e-3);
+        assert!((b[0] - 1000.).abs() < 1e-3);
+
+        let ring = RulerPath::Curve {
+            origin: p(620., 500.),
+            curve: GuideCurve::Ellipse { center: p(500., 500.), axis_a: p(120., 0.), axis_b: p(0., 80.) },
+        };
+        let rsegs = ring.striped_segments(bounds, 1., id_map);
+        assert!(rsegs.len() > 20);
+        assert!((rsegs[0].2 - 6.).abs() < 1e-3, "ring starts anchored at origin: {}", rsegs[0].2);
+        for w in rsegs.windows(2) {
+            assert!((6. ..12.).contains(&w[0].2));
+            if len2(w[0].1, w[1].0) < 1e-3 {
+                let expected = 6. + (w[0].2 + len2(w[0].0, w[0].1)).rem_euclid(6.);
+                let diff = (expected - w[1].2).rem_euclid(6.);
+                assert!(diff < 1e-3 || (6. - diff) < 1e-3, "ring joint discontinuity: {} vs {}", expected, w[1].2);
+            }
+        }
+
+        let clipped_ring = RulerPath::Curve {
+            origin: p(500., 200.),
+            curve: GuideCurve::Ellipse { center: p(500., 500.), axis_a: p(600., 0.), axis_b: p(0., 300.) },
+        };
+        let csegs = clipped_ring.striped_segments(bounds, 1., id_map);
+        assert!(!csegs.is_empty());
+        for w in csegs.windows(2) {
+            if len2(w[0].1, w[1].0) < 1e-3 {
+                let expected = 6. + (w[0].2 + len2(w[0].0, w[0].1)).rem_euclid(6.);
+                let diff = (expected - w[1].2).rem_euclid(6.);
+                assert!(diff < 1e-3 || (6. - diff) < 1e-3);
+            }
+        }
+
+        let persp = Perspective::preset(PerspectivePreset::TwoPoint, p(1000., 800.), None).toggle_fisheye(p(1000., 800.));
+        let fe_path = persp.ray_path(p(450., 450.), 0).expect("fisheye ray path");
+        let fsegs = fe_path.striped_segments(bounds, 1., id_map);
+        assert!(fsegs.len() > 8);
+        for w in fsegs.windows(2) {
+            assert!((6. ..12.).contains(&w[0].2));
+            let expected = 6. + (w[0].2 + len2(w[0].0, w[0].1)).rem_euclid(6.);
+            let diff = (expected - w[1].2).rem_euclid(6.);
+            assert!(diff < 1e-3 || (6. - diff) < 1e-3, "fisheye joint discontinuity: {} vs {}", expected, w[1].2);
+        }
     }
 }

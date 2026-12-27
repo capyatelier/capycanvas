@@ -212,6 +212,7 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
                             RulerGeometry::Straight {
                                 start: Point { x: 4.0, y: 0.0 },
                                 end: Point { x: 4.0, y: 8.0 },
+                                parallel: false,
                             },
                         ),
                         Ruler::new(
@@ -219,6 +220,7 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
                             RulerGeometry::Straight {
                                 start: Point { x: 0.0, y: 3.0 },
                                 end: Point { x: 8.0, y: 3.0 },
+                                parallel: false,
                             },
                         ),
                     ],
@@ -2178,6 +2180,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
                 RulerGeometry::Straight {
                     start: Point { x: 4.0, y: 0.0 },
                     end: Point { x: 4.0, y: 16.0 },
+                    parallel: false,
                 },
             ),
             Ruler::new(
@@ -2185,6 +2188,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
                 RulerGeometry::Straight {
                     start: Point { x: 0.0, y: 0.0 },
                     end: Point { x: 16.0, y: 16.0 },
+                    parallel: false,
                 },
             ),
         ],
@@ -2275,6 +2279,59 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
     assert!(analysis.report.items.iter().any(|i| {
         i.kind == ExportChangeKind::NonOrthogonalGuidesDropped { dropped: 1 }
     }));
+    let mut parallel_art = Artwork::new([16, 16]).unwrap();
+    parallel_art
+        .guides
+        .insert(
+            PortableId::random(),
+            Guides {
+                rulers: vec![
+                    Ruler::new(
+                        PortableId::random(),
+                        RulerGeometry::Straight {
+                            start: Point { x: 4.0, y: 0.0 },
+                            end: Point { x: 4.0, y: 16.0 },
+                            parallel: false,
+                        },
+                    ),
+                    Ruler::new(
+                        PortableId::random(),
+                        RulerGeometry::Straight {
+                            start: Point { x: 8.0, y: 0.0 },
+                            end: Point { x: 8.0, y: 16.0 },
+                            parallel: true,
+                        },
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    let parallel_analysis = analyze_psd_export(&parallel_art).unwrap();
+    assert!(parallel_analysis.report.items.iter().any(|i| {
+        i.kind == ExportChangeKind::NonOrthogonalGuidesDropped { dropped: 1 }
+    }));
+    let mut bakes = PsdBakedAssets {
+        composite: solid_source_image([16, 16], RgbSpace::Srgb, SampleDepth::U8, [0.0, 0.0, 0.0, 1.0]),
+        layers: BTreeMap::new(),
+    };
+    let (bytes, _) = export_psd_bytes(
+        &parallel_art,
+        &parallel_analysis,
+        &mut bakes,
+        &PsdExportOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let imported = import_psd_bytes(
+        &bytes,
+        "parallel.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let imported_guides: Vec<_> = imported.document.rulers().collect();
+    assert_eq!(imported_guides.len(), 1);
+    assert!(!imported_guides[0].geometry.is_parallel());
     assert!(analysis.report.items.iter().any(|i| {
         i.kind == ExportChangeKind::MaskInversionBaked
             && i.layer_name.as_deref() == Some("GrayLayer")

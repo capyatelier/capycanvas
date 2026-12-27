@@ -48,7 +48,7 @@ fn fixture_with(newer:bool)->Editor {
     let stack=art.compositions.get(art.root).unwrap().result;
     let mut entries=art.stacks.get(stack).unwrap().entries.clone();entries.extend([lookup_occurrence,selection]);
     *art.stacks.get_mut(stack).unwrap()=Stack {entries};
-    art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Parallel {start:Point{x:1.,y:2.},end:Point{x:9.,y:3.}})]}).unwrap();
+    art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Straight {start:Point{x:1.,y:2.},end:Point{x:9.,y:3.},parallel:true})]}).unwrap();
     art.metadata=Arc::new(PhotoMetadata {exif:Some(Resource::from(vec![11;53])),xmp:Some(Resource::from(vec![13;67])),iptc:Some(Resource::from(vec![17;31]))});
     let mut document=Document::from_artwork(art).unwrap();
     document.working=WorkingState {generation:0,selection:Some(pixels()),selection_overlays:SelectionOverlays {

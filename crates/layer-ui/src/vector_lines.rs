@@ -308,11 +308,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let document = self.engine.document();
                 let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let offset = document.scene().occurrence_offset64(layer);
-                let ruler = override_ruler.or_else(|| {
-                    (self.rulers.visible && self.rulers.snapping)
-                        .then(|| layer_core::choose_ruler(document.working_rulers_for(self.active_guide()), raw, self.ruler_reach(), None))
-                        .flatten()
-                });
+                let ruler = override_ruler.or_else(|| self.choose_tool_ruler(raw, false));
                 let p = ruler.map_or(raw, |r| r.project(raw));
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
                 let mode = self.state.settings.vector_eraser.mode();

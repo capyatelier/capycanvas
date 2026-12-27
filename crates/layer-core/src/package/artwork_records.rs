@@ -304,7 +304,7 @@ fn encode_guides(guides:&Guides)->Result<Value,String> {
     let mut seen=BTreeSet::new(); let mut rulers=Vec::new();
     for crate::Ruler {id,geometry,paused,layer} in &guides.rulers {
         if !seen.insert(*id) {return Err("Duplicate ruler identity".into());} geometry.validate().map_err(|e|e.to_string())?;
-        let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
+        let geometry=match *geometry {RulerGeometry::Straight {start,end,parallel}=>json!({"kind":if parallel {"parallel"} else {"straight"},"start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
             RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections}),
             RulerGeometry::Perspective(perspective)=>encode_perspective(perspective)?,
             RulerGeometry::Ellipse {center,axis_a,axis_b,rings,wall_center}=>{
@@ -325,7 +325,7 @@ fn decode_guides(value:&Value)->DecodeResult<Guides> {
         let ruler=fields(ruler,&["id","geometry","paused","layer"])?; let id=v::string(v::required(ruler,"id")?)?.parse::<PortableId>()?;
         if !seen.insert(id) {return Err("Duplicate ruler identity".into());}
         let geometry=v::required(ruler,"geometry")?; let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"kind")?)?;
-        let geometry=match kind {"straight"|"parallel"=> {let data=fields(geometry,&["kind","start","end"])?; let start=v::parse_point(v::required(data,"start")?)?; let end=v::parse_point(v::required(data,"end")?)?; if kind=="straight" {RulerGeometry::Straight {start,end}} else {RulerGeometry::Parallel {start,end}}},"radial"=> {let data=fields(geometry,&["kind","center"])?; RulerGeometry::Radial {center:v::parse_point(v::required(data,"center")?)?}},
+        let geometry=match kind {"straight"|"parallel"=> {let data=fields(geometry,&["kind","start","end"])?; let start=v::parse_point(v::required(data,"start")?)?; let end=v::parse_point(v::required(data,"end")?)?; RulerGeometry::Straight {start,end,parallel:kind=="parallel"}},"radial"=> {let data=fields(geometry,&["kind","center"])?; RulerGeometry::Radial {center:v::parse_point(v::required(data,"center")?)?}},
             "symmetry"=> {let data=fields(geometry,&["kind","center","end","mode","sections"])?;
                 let mode=match v::string(v::required(data,"mode")?)? {"mirror"=>SymmetryMode::Mirror,"rotate"=>SymmetryMode::Rotate,name=>return Err(DecodeError::Unsupported(format!("Unknown symmetry mode {name}")))};
                 let sections=v::required(data,"sections")?.as_u64().ok_or("Expected a whole number of symmetry sections")?;
@@ -803,7 +803,7 @@ mod tests {
         art.paint.insert(PortableId::random(),PaintSource {domain:[3,5],raster:RasterRevision::default(),base:None,operations:Arc::default()}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::full(),}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::empty(),}).unwrap();
-        art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Parallel {start:Point {x:1.,y:2.},end:Point {x:3.,y:4.}})]}).unwrap();
+        art.guides.insert(PortableId::random(),Guides {rulers:vec![crate::Ruler::new(PortableId::random(),RulerGeometry::Straight {start:Point {x:1.,y:2.},end:Point {x:3.,y:4.},parallel:true})]}).unwrap();
         let program=crate::bundled_effect_catalog().filters()[0].program();let values=crate::EffectInstance::new(program.clone()).values;
         let effect=art.effects.insert(PortableId::random(),EffectApplication::new(program,values,[37,29])).unwrap();
         let output=art.outputs.get_mut(art.default_output).unwrap();output.context.phases=vec![(effect,0.75)].into();output.name="Export".into();output.sdr.exposure=0.625;
@@ -968,6 +968,36 @@ mod tests {
         let unplaced=art.paint.iter().last().unwrap().1;
         manifest.objects.get_mut(&unplaced).unwrap()["data"]["domain"]["size"]=json!([3,0]);
         assert!(matches!(reopen(&manifest,&backing),Err(DecodeError::Invalid(_))));
+    }
+    #[test]
+    fn straight_and_parallel_guides_match_old_package_bytes() {
+        let mut art = Artwork::new([64, 64]).unwrap();
+        let gid = PortableId::from_bytes([1; 16]);
+        let r_straight = PortableId::from_bytes([2; 16]);
+        let r_parallel = PortableId::from_bytes([3; 16]);
+        art.guides.insert(gid, Guides {
+            rulers: vec![
+                crate::Ruler::new(r_straight, RulerGeometry::Straight { start: Point { x: 10., y: 20. }, end: Point { x: 50., y: 20. }, parallel: false }),
+                crate::Ruler::new(r_parallel, RulerGeometry::Straight { start: Point { x: 5., y: 15. }, end: Point { x: 45., y: 35. }, parallel: true }),
+            ],
+        }).unwrap();
+        let (mut old_manifest, backing) = captured(&art);
+        let old_record = json!({
+            "rulers": [
+                { "id": r_straight.to_string(), "geometry": { "kind": "straight", "start": [10.0, 20.0], "end": [50.0, 20.0] } },
+                { "id": r_parallel.to_string(), "geometry": { "kind": "parallel", "start": [5.0, 15.0], "end": [45.0, 35.0] } }
+            ]
+        });
+        assert_eq!(old_manifest.objects[&gid]["data"], old_record);
+        old_manifest.objects.get_mut(&gid).unwrap()["data"] = old_record;
+        let old_bytes = serde_json::to_vec(&old_manifest.objects[&gid]).unwrap();
+        let reopened = reopen(&old_manifest, &backing).unwrap();
+        let saved_rulers = &reopened.guides.get(reopened.guides.resolve(gid).unwrap()).unwrap().rulers;
+        assert!(!saved_rulers[0].geometry.is_parallel());
+        assert!(saved_rulers[1].geometry.is_parallel());
+        let (new_manifest, _) = captured(&reopened);
+        let new_bytes = serde_json::to_vec(&new_manifest.objects[&gid]).unwrap();
+        assert_eq!(new_bytes, old_bytes);
     }
 
 }

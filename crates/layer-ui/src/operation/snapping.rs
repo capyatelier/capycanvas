@@ -158,7 +158,7 @@ impl Snapping {
         let candidate = held.or_else(|| {
             self.rulers.iter().filter_map(|ruler| {
                 if neighbours.is_some() && ruler.geometry.perspective().is_some() { return None; }
-                let at = if matches!(ruler.geometry, RulerGeometry::Straight { .. }) { position } else { origin };
+                let at = if matches!(ruler.geometry, RulerGeometry::Straight { parallel: false, .. }) { position } else { origin };
                 let mut constraint = layer_core::choose_ruler(std::slice::from_ref(ruler), at, 6. * units, None)?;
                 constraint.resolve_at(position, 1. / units.max(1e-6));
                 constraint.direction?;
@@ -216,7 +216,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         assert!(snap.guides.is_empty());
     }
     #[test] fn ruler_intersection_respects_the_motion_constraint() {
-        let ruler=Ruler::new(layer_core::authored::PortableId::random(),RulerGeometry::Straight{start:Point{x:0.,y:0.},end:Point{x:0.,y:100.}});
+        let ruler=Ruler::new(layer_core::authored::PortableId::random(),RulerGeometry::Straight{start:Point{x:0.,y:0.},end:Point{x:0.,y:100.},parallel:false});
         let mut snap=Snapping::new(vec![],vec![ruler]);
         let bounds=Rect{min:Point{x:-8.,y:30.},max:Point{x:12.,y:50.}};
         let offset=snap.correction(bounds,Point::default(),Some(Point{x:1.,y:1.}),None,1.);

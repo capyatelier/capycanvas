@@ -20253,10 +20253,10 @@ fn fill_and_shape_sheet_fits_longest_tab_without_changing_brush_picker() {
             .max_scroll_y
     };
 
-    for (label, preset, insets, expected_h, expected_scroll) in [
-        ("360x740/Sketch/zero", WorkspacePreset::Painter, ctk::WindowInsets::default(), 429.0, 0.0),
-        ("360x740/Sketch/note10", WorkspacePreset::Painter, note10, 452.0, 0.0),
-        ("360x740/Paint/note10", WorkspacePreset::Illustrator, note10, 416.0, 36.0),
+    for (label, preset, insets, expected_h) in [
+        ("360x740/Sketch/zero", WorkspacePreset::Painter, ctk::WindowInsets::default(), 429.0),
+        ("360x740/Sketch/note10", WorkspacePreset::Painter, note10, 452.0),
+        ("360x740/Paint/note10", WorkspacePreset::Illustrator, note10, 416.0),
     ] {
         let mut h = PhoneHarness::new(Platform::Android, [360.0, 740.0], 1.0, preset);
         h.set_insets(insets);
@@ -20268,7 +20268,7 @@ fn fill_and_shape_sheet_fits_longest_tab_without_changing_brush_picker() {
             let _ = h.frame();
             assert!((sheet_h(&h) - expected_h).abs() < 0.5, "{label}/{slot:?}: switching tabs must not resize sheet ({} vs {expected_h})", sheet_h(&h));
         }
-        assert!((rows_max_scroll(&h) - expected_scroll).abs() < 0.5, "{label}: Ruler scroll {} vs {expected_scroll}", rows_max_scroll(&h));
+        assert!(rows_max_scroll(&h) < 0.5, "{label}: Ruler scroll {}", rows_max_scroll(&h));
     }
 
     for (label, insets) in [("zero", ctk::WindowInsets::default()), ("note10", note10)] {

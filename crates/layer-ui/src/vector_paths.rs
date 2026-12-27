@@ -42,38 +42,62 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn vector_path_paint(&self) -> Option<FigurePaint> {
         if let LayerCanvasTool::Figure { shape: FigureShape::Path, paint } = self.layer_interaction.tool { Some(paint) } else { None }
     }
-    pub(super) fn vector_path_hover_point(&self, cursor: Point) -> Option<Point> {
-        let Some(draft) = &self.vector_paths.draft else { return Some(cursor) };
-        if draft.dragging || self.interaction.modifiers.shift { return None; }
-        let last = draft.anchors.last()?;
-        (last.out_handle() == [0., 0.]).then(|| Point {
-            x: (last.point()[0] + draft.origin[0]) as f32,
-            y: (last.point()[1] + draft.origin[1]) as f32,
-        })
+    fn vector_path_close_target(&self, doc: Point, tool: layer_engine::ToolKind) -> Option<([f64; 2], [f64; 2])> {
+        let draft = self.vector_paths.draft.as_ref().filter(|d| d.anchors.len() >= 2)?;
+        let raw = [f64::from(doc.x) - draft.origin[0], f64::from(doc.y) - draft.origin[1]];
+        let reach = self.vector_pick_reach(tool);
+        let near = |p: [f64; 2]| (p[0] - raw[0]).hypot(p[1] - raw[1]) <= reach;
+        if draft.continues.is_some() {
+            let line = self
+                .selected_open_lines(draft.layer, draft.anchors[0].point(), super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel())
+                .find(|line| near(line.far))?;
+            Some((line.far, line.far))
+        } else {
+            let p = draft.anchors[0].point();
+            near(p).then_some((p, draft.anchors[0].incoming()))
+        }
     }
-    fn snap_vector_path_point(&self, raw: [f64; 2], origin: [f64; 2], last: Option<&Anchor>) -> [f64; 2] {
+    fn vector_path_continues_at(&self, doc: Point, tool: layer_engine::ToolKind) -> bool {
+        if self.vector_paths.draft.is_some() { return false; }
+        let Some((layer, None, [ox, oy])) = self.vector_path_target() else { return false };
+        let raw = [f64::from(doc.x) - ox, f64::from(doc.y) - oy];
+        self.selected_open_lines(layer, raw, self.vector_pick_reach(tool)).next().is_some()
+    }
+    pub(super) fn vector_path_ruler(&self, doc: Point, tool: layer_engine::ToolKind) -> Option<layer_core::RulerConstraint> {
+        if self.interaction.modifiers.shift { return None; }
+        if let Some(draft) = &self.vector_paths.draft {
+            if draft.dragging || self.vector_path_close_target(doc, tool).is_some() { return None; }
+            let last = draft.anchors.last()?;
+            if last.out_handle() != [0., 0.] { return None; }
+            let prev_doc = Point {
+                x: (last.point()[0] + draft.origin[0]) as f32,
+                y: (last.point()[1] + draft.origin[1]) as f32,
+            };
+            let mut snap = self.choose_tool_ruler(prev_doc, false)?;
+            snap.origin = prev_doc;
+            return Some(snap);
+        }
+        if self.vector_path_continues_at(doc, tool) { return None; }
+        let snap = self.choose_tool_ruler(doc, false)?;
+        if snap.is_perspective() && let Some(g) = self.working_perspective() {
+            return g.constraint(self.grid_crossing(g, None, doc), None, 0.);
+        }
+        Some(snap)
+    }
+    fn snap_vector_path_point(&self, raw: [f64; 2], origin: [f64; 2], last: Option<&Anchor>, tool: layer_engine::ToolKind) -> [f64; 2] {
         let raw_doc = Point { x: (raw[0] + origin[0]) as f32, y: (raw[1] + origin[1]) as f32 };
         let to_local = |p: Point| [f64::from(p.x) - origin[0], f64::from(p.y) - origin[1]];
         if let Some(prev) = last {
             let prev_doc = Point { x: (prev.point()[0] + origin[0]) as f32, y: (prev.point()[1] + origin[1]) as f32 };
             if self.interaction.modifiers.shift { return to_local(FigureShape::Line.constrained_end(prev_doc, raw_doc)); }
-            if prev.out_handle() != [0., 0.] { return raw; }
-            if self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
-                && let Some(mut snap) = self.choose_tool_ruler(prev_doc, false)
-            {
-                snap.origin = prev_doc;
+            if let Some(mut snap) = self.vector_path_ruler(raw_doc, tool) {
                 snap.resolve_at(raw_doc, 1. / self.ruler_unit());
                 return to_local(self.grid_crossing_along(snap, prev_doc, snap.project(raw_doc)));
             }
             return raw;
         }
-        if !self.interaction.modifiers.shift && self.rulers.visible && self.tool_uses_ruler(RulerKind::Straight)
-            && let Some(snap) = self.choose_tool_ruler(raw_doc, false)
-        {
-            if snap.is_perspective() && let Some(g) = self.working_perspective() {
-                return to_local(self.grid_crossing(g, None, raw_doc));
-            }
-            return to_local(snap.project(raw_doc));
+        if let Some(snap) = self.vector_path_ruler(raw_doc, tool) {
+            return to_local(if snap.is_perspective() { snap.origin } else { snap.project(raw_doc) });
         }
         raw
     }
@@ -126,7 +150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.layer_interaction.changed = true;
                     return Ok(true);
                 }
-                let snapped = self.snap_vector_path_point(point, [ox, oy], self.vector_paths.draft.as_ref().and_then(|draft| draft.anchors.last()));
+                let snapped = self.snap_vector_path_point(point, [ox, oy], self.vector_paths.draft.as_ref().and_then(|draft| draft.anchors.last()), event.tool);
                 let press = if self.interaction.modifiers.shift { snapped } else { point };
                 let draft = self.vector_paths.draft.get_or_insert(Draft { layer, paint, origin: [ox, oy], anchors: Vec::new(), press, dragging: false, handle_drag: false, continues: None, symmetry });
                 draft.anchors.push(Anchor::corner(snapped));
@@ -269,15 +293,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let (Some(last), false, Some(event)) = (draft.anchors.last(), draft.dragging, self.cursor.event) {
             let to = self.state.camera.input_transform().map(event.surface_position);
             let raw = [f64::from(to.x) - ox, f64::from(to.y) - oy];
-            let reach = self.vector_pick_reach(event.tool);
-            let close_target = (draft.anchors.len() >= 2).then(|| {
-                draft.continues.as_ref().map_or((draft.anchors[0].point(), draft.anchors[0].incoming()), |line| (line.far, line.far))
-            });
-            let closing = close_target.filter(|(p, _)| (p[0] - raw[0]).hypot(p[1] - raw[1]) <= reach);
+            let closing = self.vector_path_close_target(to, event.tool);
             let (end_pt, end_in) = match closing {
                 Some(target) => target,
                 None => {
-                    let p = self.snap_vector_path_point(raw, draft.origin, Some(last));
+                    let p = self.snap_vector_path_point(raw, draft.origin, Some(last), event.tool);
                     (p, p)
                 }
             };

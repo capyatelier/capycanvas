@@ -79,7 +79,7 @@ pub use rulers::{
     PERSPECTIVE_CHOOSE_PX, PERSPECTIVE_LENS_MAX_MM, PERSPECTIVE_LENS_MIN_MM, Perspective,
     PerspectiveCamera, PerspectiveDirection, PerspectiveFace, PerspectiveFisheye, PerspectiveGrid, PerspectiveLine,
     PerspectiveOff, PerspectivePoints, PerspectivePreset, PerspectiveTarget, Ruler,
-    RulerConstraint, RulerGeometry, RulerKind, choose_ruler, match_edges_coincide, match_pair,
+    RulerConstraint, RulerGeometry, RulerKind, RulerPath, choose_ruler, match_edges_coincide, match_pair,
 };
 mod symmetry;
 pub use symmetry::{MAX_SYMMETRY_SECTIONS, Symmetry, SymmetryCopy, SymmetryMode};

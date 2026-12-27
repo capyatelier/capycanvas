@@ -3338,11 +3338,13 @@ fn parse_guides(file: &PsdFile) -> (Vec<Ruler>, u32) {
             RulerGeometry::Straight {
                 start: Point { x: pos, y: 0.0 },
                 end: Point { x: pos, y: h.max(1.0) },
+                parallel: false,
             }
         } else {
             RulerGeometry::Straight {
                 start: Point { x: 0.0, y: pos },
                 end: Point { x: w.max(1.0), y: pos },
+                parallel: false,
             }
         };
         if geom.validate().is_ok() {

@@ -160,8 +160,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn apply_modifiers(&mut self, next: Modifiers) -> Result<UiChange, String> {
+        let previous = self.interaction.modifiers;
+        if next == previous { return Ok(UiChange::default()); }
+        let mut before = Vec::new();
+        self.append_layer_overlay(&mut before);
+        let before_cursor = self.canvas_system_cursor();
+        self.interaction.modifiers = next;
+        let mut change = self.refresh_selection_modifiers(previous);
+        let drag = self.update_ruler_preview() || self.update_transform_drag()? || self.update_crop_drag();
+        let mut after = Vec::new();
+        self.append_layer_overlay(&mut after);
+        if drag || after != before || self.canvas_system_cursor() != before_cursor {
+            change = change.merged(self.changed(regions::DOCUMENT | regions::BRUSH, true));
+        }
+        Ok(change)
+    }
+
     pub(super) fn release_keys(&mut self) -> Result<UiChange, String> {
-        let previous_modifiers = self.interaction.modifiers;
         let had_straight_line = self.navigation_mode() == Some(NavigationMode::StraightLine);
         if self.interaction.navigation.as_ref().is_some_and(|(key, _)| self.interaction.pressed.contains(key)) {
             self.interaction.navigation = None;
@@ -170,8 +186,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.keys.clear();
         self.interaction.pressed.clear();
         self.interaction.secondary_pointer = None;
-        self.interaction.modifiers = Modifiers::default();
-        let (mut change, _) = self.sync_modifier_keys(false)?;
+        let mut change = self.apply_modifiers(Modifiers::default())?;
+        let (mod_change, _) = self.sync_modifier_keys(false)?;
+        change = change.merged(mod_change);
         if had_straight_line {
             change = change.merged(self.changed(0, true));
         }
@@ -184,7 +201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.objects.placing() && self.objects.nudging() && self.finish_object_gesture(true)? {
             change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
         }
-        Ok(change.merged(self.refresh_selection_modifiers(previous_modifiers)))
+        Ok(change)
     }
 
     /// Put the modifier keys that are fully held into effect; more specific

@@ -1567,6 +1567,7 @@ fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
         bar_items(&bar.items),
         [
             (CommandId::SnapRulers, "", true),
+            (CommandId::SearchCommands, "Parallel", false),
             (CommandId::StraightenToGuide, "Straighten", false),
             (CommandId::DeleteRuler, "", false),
         ]

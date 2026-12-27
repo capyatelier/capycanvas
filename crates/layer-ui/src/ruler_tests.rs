@@ -263,7 +263,7 @@ fn turning_a_guide_catches_every_eighth_turn_and_shift_is_exact() {
 fn repeated_taps_reach_every_guide_under_the_pointer() {
     let mut s = page_session();
     let guides_here: Vec<_> = [([20., 100.], [180., 100.]), ([100., 20.], [100., 180.]), ([20., 20.], [180., 180.])].map(|([ax, ay], [bx, by])| {
-        layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Straight { start: Point { x: ax, y: ay }, end: Point { x: bx, y: by } })
+        layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Straight { start: Point { x: ax, y: ay }, end: Point { x: bx, y: by }, parallel: false })
     }).into();
     s.layer_edit(s.engine.document().ruler_edit(guides_here.clone()).unwrap()).unwrap();
     invoke(&mut s, CommandId::Ruler);
@@ -286,7 +286,7 @@ fn a_tapped_guide_is_the_one_the_tool_shows_and_its_commands_change() {
     let mut stacked = guides(&s);
     stacked.push(layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Radial { center: middle }));
     stacked.push(layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Straight {
-        start: Point { x: 20., y: middle.y }, end: Point { x: 500., y: middle.y },
+        start: Point { x: 20., y: middle.y }, end: Point { x: 500., y: middle.y }, parallel: false,
     }));
     s.layer_edit(s.engine.document().ruler_edit(stacked.clone()).unwrap()).unwrap();
     let mut paused = Vec::new();
@@ -304,7 +304,7 @@ fn a_tapped_guide_is_the_one_the_tool_shows_and_its_commands_change() {
     let held = s.selected_ruler().unwrap().geometry.kind();
     pick_ruler(&mut s, held);
     assert!(s.selected_ruler().is_some(), "the same row keeps its guide");
-    pick_ruler(&mut s, RulerKind::Parallel);
+    pick_ruler(&mut s, RulerKind::Ellipse);
     assert!(s.selected_ruler().is_none() && !s.command(CommandId::DeleteRuler).enabled, "another row lets go of it");
 }
 
@@ -654,8 +654,7 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()
     };
     for (kind, own, rest) in [
-        (RulerKind::Straight, vec!["Straighten"], vec!["Pause guide", "Show guides"]),
-        (RulerKind::Parallel, vec![], vec!["Pause guide", "Show guides"]),
+        (RulerKind::Straight, vec!["Parallel", "Straighten"], vec!["Pause guide", "Show guides"]),
         (RulerKind::Radial, vec![], vec!["Pause guide", "Center on page", "Show guides"]),
         (RulerKind::Symmetry, vec!["Mirror ×2"], vec!["Pause guide", "Center on page", "Show guides"]),
         (RulerKind::Perspective, vec!["1 point"], vec!["Pause guide", "Center on page", "Show guides"]),
@@ -694,7 +693,7 @@ fn delete_never_lands_where_snap_was() {
         };
         let idle = s.state.settings_bar.clone().unwrap();
         let idle_layout = measured_bar_layout_in(&mut s, CanvasBarSlot::Settings, measure(&idle, 40.)).unwrap();
-        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective, RulerKind::Ellipse] {
+        for kind in [RulerKind::Straight, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective, RulerKind::Ellipse] {
             pick_ruler(&mut s, kind);
             if !matches!(kind, RulerKind::Symmetry | RulerKind::Perspective) { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
             let bar = s.state.canvas_bar.clone().unwrap();
@@ -746,7 +745,7 @@ fn a_phone_reaches_rulers_from_its_menu_when_the_grid_has_no_button_for_them() {
         let drawer = s.state.customization.drawer.clone().unwrap();
         assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape), "{preset:?}");
         s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Ruler } } }).unwrap();
-        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective", "Ellipse"], "{preset:?} lists all six rulers");
+        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Radial", "Symmetry", "Perspective", "Ellipse"], "{preset:?} lists all five rulers");
         let picker = s.state.brush_settings.as_ref().unwrap().drawer_picker.clone().unwrap();
         let symmetry = picker.rows.iter().find(|row| row.item.label.as_ref() == "Symmetry").unwrap();
         s.dispatch(symmetry.item.action.clone()).unwrap();
@@ -1498,7 +1497,7 @@ fn selected_perspective(s: &UiSession<Recorder>) -> layer_core::Perspective {
 #[test]
 fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_search() {
     let mut s = page_session();
-    assert_eq!(ToolSlotId::Ruler.variants()[4], ToolVariant::Ruler { kind: RulerKind::Perspective });
+    assert_eq!(ToolSlotId::Ruler.variants()[3], ToolVariant::Ruler { kind: RulerKind::Perspective });
     assert_eq!(ToolSlotId::Ruler.variants().last().copied(), Some(ToolVariant::Ruler { kind: RulerKind::Ellipse }));
 
     for (query, found) in [("perspective", "Perspective"), ("vanishing point", "Perspective")] {
@@ -1882,10 +1881,11 @@ fn paused_unsnapped_hidden_and_hidden_layer_perspective_guides() {
         s.cursor_input(Some(e));
         let mut segs = Vec::new();
         s.append_ruler_overlay(&mut segs);
-        let strong = segs.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count();
-        let faint = segs.iter().filter(|seg| (seg.distance as u32 & 63) < 40).count();
-        let colors: Vec<_> = segs.iter().map(|seg| (seg.distance as u32) >> 6).collect();
-        (segs.len(), strong, faint, colors)
+        let strong = segs.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) >= 62).count();
+        let live = segs.iter().filter(|seg| seg.marker == 0.).count();
+        let faint = segs.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) < 40).count();
+        let colors: Vec<_> = segs.iter().filter(|seg| seg.marker < 0.).map(|seg| (seg.distance as u32) >> 6).collect();
+        (segs.len(), strong + live, faint, colors)
     };
 
     let (_, strong, faint, colors) = inspect(&mut s);
@@ -2125,14 +2125,14 @@ fn perspective_shape_bend_vs_start_hook_and_return_to_start() {
     shape_pen_at(&mut s, 3, PenPhase::Move, [elbow.x, elbow.y], 30_000_000);
     let mut leg_overlay = Vec::new();
     s.append_ruler_overlay(&mut leg_overlay);
-    let strong_leg = leg_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count();
-    assert_eq!(strong_leg, 4, "horizon + first leg + 2 remaining lines at elbow");
+    let strong_leg = leg_overlay.iter().filter(|seg| seg.marker == 0.).count();
+    assert_eq!(strong_leg, 3, "first leg + 2 remaining striped lines at elbow");
 
     shape_pen_at(&mut s, 4, PenPhase::Move, [bent_end.x, bent_end.y], 40_000_000);
     assert_eq!(s.shape_face(start, bent_end, false).map(|(f, _, _)| f), Some(layer_core::PerspectiveFace::Floor));
     let mut face_overlay = Vec::new();
     s.append_ruler_overlay(&mut face_overlay);
-    assert_eq!(face_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 3, "horizon + 2 face lines");
+    assert_eq!(face_overlay.iter().filter(|seg| seg.marker == 0.).count(), 2, "2 striped face lines");
 
     let t_back = 100_000_000u64;
     shape_pen_at(&mut s, 5, PenPhase::Move, [start.x + 2. * unit, start.y], t_back);
@@ -2142,7 +2142,7 @@ fn perspective_shape_bend_vs_start_hook_and_return_to_start() {
     assert!(s.current_figure().is_none(), "ReturnToStart clears shape preview");
     let mut reset_overlay = Vec::new();
     s.append_ruler_overlay(&mut reset_overlay);
-    assert_eq!(reset_overlay.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count(), 4, "horizon + 3 directions after ReturnToStart");
+    assert_eq!(reset_overlay.iter().filter(|seg| seg.marker == 0.).count(), 3, "3 striped directions after ReturnToStart");
 
     let wall_end = Point { x: start.x + d_right.x * 50. * unit, y: start.y - 60. * unit };
     shape_pen_at(&mut s, 6, PenPhase::Move, [wall_end.x, wall_end.y], t_back + 210_000_000);
@@ -2308,11 +2308,11 @@ fn perspective_face_setting_labels_flip_hover_shared_rule_and_flat_fallback() {
     let count_strong = |s: &UiSession<Recorder>| {
         let mut segs = Vec::new();
         s.append_ruler_overlay(&mut segs);
-        segs.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count()
+        segs.iter().filter(|seg| seg.marker == 0.).count()
     };
-    assert_eq!(count_strong(&s), 4, "hover with shape tool shows horizon + 3 directions");
+    assert_eq!(count_strong(&s), 3, "hover with shape tool shows 3 striped directions");
     s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
-    assert_eq!(count_strong(&s), 3, "locked Face hover shows horizon + 2 face lines");
+    assert_eq!(count_strong(&s), 2, "locked Face hover shows 2 striped face lines");
 
     let guide = s.working_perspective().unwrap();
     let horizon_y = guide.origin().y;
@@ -2356,36 +2356,35 @@ fn line_and_path_follow_every_ruler_and_snapped_tap_stays_a_corner() {
         s.sync_ruler_snapping();
     };
 
-    for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Perspective] {
+    for case in ["straight", "parallel", "radial", "perspective"] {
         let mut s = page_session();
-        match kind {
-            RulerKind::Straight => put_single(&mut s, layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 400. }, end: Point { x: 900., y: 400. } }),
-            RulerKind::Parallel => put_single(&mut s, layer_core::RulerGeometry::Parallel { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. } }),
-            RulerKind::Radial => put_single(&mut s, layer_core::RulerGeometry::Radial { center: Point { x: 200., y: 400. } }),
-            RulerKind::Perspective => { setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint); }
-            RulerKind::Symmetry | RulerKind::Ellipse => unreachable!(),
+        match case {
+            "straight" => put_single(&mut s, layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 400. }, end: Point { x: 900., y: 400. }, parallel: false }),
+            "parallel" => put_single(&mut s, layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. }, parallel: true }),
+            "radial" => put_single(&mut s, layer_core::RulerGeometry::Radial { center: Point { x: 200., y: 400. } }),
+            _ => { setup_perspective(&mut s, layer_core::PerspectivePreset::OnePoint); }
         }
         pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
-        let start = if kind == RulerKind::Straight { [300., 404.] } else { [400., 400.] };
+        let start = if case == "straight" { [300., 404.] } else { [400., 400.] };
         let end = [600., 430.];
         drag_shape(&mut s, &[start, end]);
         let layer_core::RasterOperationKind::Figure(fig) = &s.engine.backend().pending_operations.last().unwrap().1.kind else { panic!("expected Figure") };
-        if kind == RulerKind::Straight {
+        if case == "straight" {
             assert!((fig.start.y - 400.).abs() < 1e-3 && (fig.end.y - 400.).abs() < 1e-3, "Straight puts both ends on the ruler: {fig:?}");
         } else {
-            assert!((fig.start.y - 400.).abs() < 1e-3 && (fig.end.y - 400.).abs() < 1e-3, "{kind:?} snaps Line along direction: {fig:?}");
+            assert!((fig.start.y - 400.).abs() < 1e-3 && (fig.end.y - 400.).abs() < 1e-3, "{case} snaps Line along direction: {fig:?}");
         }
 
         s.interaction.modifiers.shift = true;
         drag_shape(&mut s, &[[400., 400.], [520., 515.]]);
         let layer_core::RasterOperationKind::Figure(shifted) = &s.engine.backend().pending_operations.last().unwrap().1.kind else { panic!() };
-        assert!(((shifted.end.x - shifted.start.x).abs() - (shifted.end.y - shifted.start.y).abs()).abs() < 1e-2, "{kind:?}: Shift 45° wins");
+        assert!(((shifted.end.x - shifted.start.x).abs() - (shifted.end.y - shifted.start.y).abs()).abs() < 1e-2, "{case}: Shift 45° wins");
         s.interaction.modifiers.shift = false;
 
         s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
         let vec_layer = s.engine.document().working.occurrence.unwrap();
         pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
-        let p0 = if kind == RulerKind::Straight { [300., 404.] } else { [400., 400.] };
+        let p0 = if case == "straight" { [300., 404.] } else { [400., 400.] };
         let p1 = [600., 460.];
         shape_pen_at(&mut s, 10, PenPhase::Down, p0, 10_000_000);
         shape_pen_at(&mut s, 11, PenPhase::Up, p0, 11_000_000);
@@ -2399,12 +2398,12 @@ fn line_and_path_follow_every_ruler_and_snapped_tap_stays_a_corner() {
         let path = s.engine.document().scene().vector_layer(vec_layer).unwrap().paths().next().unwrap().1.clone();
         let a0 = path.geometry.subpaths()[0].anchor(0);
         let a1 = path.geometry.subpaths()[0].anchor(1);
-        assert_eq!(a1.in_handle(), [0., 0.], "{kind:?}: snapped tap stays a corner (in)");
-        assert_eq!(a1.out_handle(), [0., 0.], "{kind:?}: snapped tap stays a corner (out)");
-        if kind == RulerKind::Straight { assert!((a0.point()[1] - 400.).abs() < 1e-3); }
-        assert!((a1.point()[1] - a0.point()[1]).abs() < 1e-3, "{kind:?}: Path follows ruler direction: {a0:?} -> {a1:?}");
+        assert_eq!(a1.in_handle(), [0., 0.], "{case}: snapped tap stays a corner (in)");
+        assert_eq!(a1.out_handle(), [0., 0.], "{case}: snapped tap stays a corner (out)");
+        if case == "straight" { assert!((a0.point()[1] - 400.).abs() < 1e-3); }
+        assert!((a1.point()[1] - a0.point()[1]).abs() < 1e-3, "{case}: Path follows ruler direction: {a0:?} -> {a1:?}");
         let placed_logical = s.document_to_logical()(Point { x: a1.point()[0] as f32, y: a1.point()[1] as f32 });
-        assert!((preview_to[0] - placed_logical[0]).hypot(preview_to[1] - placed_logical[1]) < 1., "{kind:?}: hover preview matches placed anchor");
+        assert!((preview_to[0] - placed_logical[0]).hypot(preview_to[1] - placed_logical[1]) < 1., "{case}: hover preview matches placed anchor");
     }
 
     let mut s = page_session();
@@ -3568,8 +3567,9 @@ fn perspective_grid_snap_strokes_zero_hook_tap_rechoose_shapes_selections_line_p
     assert!(hover.has_grid_snap(), "hover snaps grid directions to nearest visible grid lines");
     let mut hover_segs = Vec::new();
     s.append_ruler_overlay(&mut hover_segs);
-    let strong_count = hover_segs.iter().filter(|seg| seg.marker < 0. && ((seg.distance as u32 & 63) as f32 / 63.) >= 0.99).count();
-    assert_eq!(strong_count, 4, "horizon + 3 strong hover lines");
+    let horizon_count = hover_segs.iter().filter(|seg| seg.marker < 0. && ((seg.distance as u32 & 63) as f32 / 63.) >= 0.99).count();
+    let live_count = hover_segs.iter().filter(|seg| seg.marker == 0.).count();
+    assert_eq!((horizon_count, live_count), (1, 3), "horizon + 3 striped hover lines");
 
     let dir0 = layer_core::Perspective::target_direction(guide.targets()[0], press).unwrap();
     s.engine.backend_mut().recorded_dabs.clear();
@@ -4899,7 +4899,8 @@ fn choosing_a_guide_works_without_undo_or_dirty_state_and_undo_removes_only_crea
     let quiet_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x77, 0x76, 0x7b], 1., 1.).distance as u32) >> 6;
     let active_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x1c, 0x71, 0xd8], 1., 1.).distance as u32) >> 6;
 
-    pick_ruler(&mut s, RulerKind::Parallel);
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
     guide_drag(&mut s, &[[100., 120.], [220., 120.]]);
     let guide_a = s.selected_ruler().unwrap();
     s.rulers.selected = None;
@@ -5001,7 +5002,8 @@ fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
     let mut s = page_session();
     let paint_stroke = paint_straight_stroke;
 
-    pick_ruler(&mut s, RulerKind::Parallel);
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
     guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
     let parallel = s.selected_ruler().unwrap();
 
@@ -5025,15 +5027,17 @@ fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
     assert!(!ellipse_single.geometry.ellipse_rings());
     assert!(s.guide_works(&radial) && s.guide_works(&ellipse_single) && !s.guide_works(&parallel));
 
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.rulers.selected = None;
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    guide_drag(&mut s, &[[100., 450.], [500., 450.]]);
+    let straight = s.selected_ruler().unwrap();
+
     pick_ruler(&mut s, RulerKind::Perspective);
     let persp = s.selected_ruler().unwrap();
     assert!(s.guide_works(&persp) && !s.guide_works(&radial) && !s.guide_works(&parallel));
-    assert!(guides(&s).iter().all(|r| !r.paused));
-
-    pick_ruler(&mut s, RulerKind::Straight);
-    guide_drag(&mut s, &[[100., 450.], [500., 450.]]);
-    let straight = s.selected_ruler().unwrap();
     assert!(s.guide_works(&straight) && s.guide_works(&persp));
+    assert!(guides(&s).iter().all(|r| !r.paused));
 
     pick_ruler(&mut s, RulerKind::Symmetry);
     let sym = s.selected_ruler().unwrap();
@@ -5118,7 +5122,8 @@ fn brush_guides_appear_last_before_more_never_save_into_bar_settings_and_keep_pr
     assert!(s.brush_guides_menu().is_none());
     assert!(!s.state().tool_actions.iter().any(|a| a.command == CommandId::SnapRulers));
 
-    pick_ruler(&mut s, RulerKind::Parallel);
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
     guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
     let parallel = s.selected_ruler().unwrap();
     let layer1 = s.engine.document().working.occurrence.and_then(|at| s.engine.document().artwork.occurrences.id(at));
@@ -5227,7 +5232,8 @@ fn brush_guides_menu_switches_guides_none_perspective_directions_and_returns_to_
     s.dispatch(UiAction::SelectBrush { id: chosen_brush }).unwrap();
     assert_eq!(s.state().brush.preset, chosen_brush);
 
-    pick_ruler(&mut s, RulerKind::Parallel);
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
     guide_drag(&mut s, &[[80., 80.], [180., 80.]]);
     let parallel = s.selected_ruler().unwrap();
     pick_ruler(&mut s, RulerKind::Perspective);
@@ -5335,4 +5341,696 @@ fn brush_guides_menu_switches_guides_none_perspective_directions_and_returns_to_
     s.dispatch(UiAction::PreviousTool).unwrap();
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint);
     assert_eq!(s.state().brush.preset, chosen_brush);
+}
+
+#[test]
+fn parallel_and_rings_switches_control_next_guide_faint_lines_names_search_straighten_and_move() {
+    let mut s = page_session();
+    let switch_selected = |s: &UiSession<Recorder>, id: &str| {
+        s.state.tool_extra.iter().find_map(|o| match o {
+            ToolOption::Checklist { id: opt, items, .. } if *opt == id => items.first().map(|i| i.selected),
+            _ => None,
+        })
+    };
+    let bar_selected = |s: &UiSession<Recorder>, id: &str| {
+        s.state.canvas_bar.as_ref().and_then(|b| {
+            b.items.iter().find_map(|i| match &i.option {
+                ToolOption::Choice { id: opt, items, .. } if *opt == id => items.first().map(|item| item.selected),
+                _ => None,
+            })
+        })
+    };
+
+    pick_ruler(&mut s, RulerKind::Straight);
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(false));
+    let (_, entries) = s.state.settings_bar_items().unwrap();
+    assert!(entries.iter().any(|e| e.id == "straight-parallel" && e.visible && e.item.is_some()));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(true));
+    guide_drag(&mut s, &[[100., 200.], [400., 200.]]);
+    let p1 = s.selected_ruler().unwrap();
+    assert!(p1.geometry.is_parallel());
+    assert_eq!(bar_selected(&s, "straight-parallel"), Some(true));
+    assert!(s.state.tool_settings.iter().any(|c| c.id == rulers::GUIDE_LINES));
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+    assert_eq!(bar_selected(&s, "straight-parallel"), Some(false));
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.selected_ruler().unwrap().geometry.is_parallel());
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(true));
+    guide_drag(&mut s, &[[100., 350.], [400., 350.]]);
+    let p2 = s.selected_ruler().unwrap();
+    assert!(p2.geometry.is_parallel());
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(guides(&s).len(), 1);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: p1.id } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(false));
+    guide_drag(&mut s, &[[100., 450.], [400., 450.]]);
+    let s1 = s.selected_ruler().unwrap();
+    assert!(!s1.geometry.is_parallel());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    let p_active = s.selected_ruler().unwrap();
+    assert!(p_active.geometry.is_parallel());
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: p1.id } }).unwrap();
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(false));
+    guide_drag(&mut s, &[[100., 550.], [400., 550.]]);
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: p_active.id } }).unwrap();
+    assert_eq!(switch_selected(&s, "straight-parallel"), Some(true));
+    guide_drag(&mut s, &[[100., 650.], [400., 650.]]);
+    let p_second = s.selected_ruler().unwrap();
+    assert!(p_second.geometry.is_parallel());
+
+    let menu_names: Vec<_> = s.brush_guides_menu_sections()[0]
+        .iter()
+        .take(4)
+        .map(|item| item.label.clone())
+        .collect();
+    assert_eq!(menu_names, vec!["Straight 1", "Parallel 1", "Straight 2", "Parallel 2"]);
+
+    let faint_count = |s: &UiSession<Recorder>| {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.iter().filter(|seg| seg.marker < 0. && ((seg.distance as u32) & 63) < 32).count()
+    };
+    let with_two = faint_count(&s);
+    assert!(with_two > 0);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: p_active.id } }).unwrap();
+    assert_eq!(faint_count(&s), with_two);
+
+    invoke(&mut s, CommandId::SearchCommands);
+    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "parallel".into() } }).unwrap();
+    let hits: Vec<_> = s.state.command_search.as_ref().unwrap().results.iter().map(|d| d.label.clone()).collect();
+    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
+    assert!(hits.iter().any(|label| label.contains("Straight")), "parallel search finds Straight: {hits:?}");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: p_second.id } }).unwrap();
+    assert!(s.command(CommandId::StraightenToGuide).enabled);
+    invoke(&mut s, CommandId::StraightenToGuide);
+    assert!(s.cropping());
+    invoke(&mut s, CommandId::CancelTransform);
+
+    let mut snap_straight = operation::Snapping::new(
+        vec![],
+        vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Straight { start: Point { x: 0., y: 200. }, end: Point { x: 800., y: 200. }, parallel: false })],
+    );
+    let bounds_far = layer_core::Rect { min: Point { x: 100., y: 400. }, max: Point { x: 120., y: 420. } };
+    assert_eq!(snap_straight.correction(bounds_far, Point::default(), None, None, 1.), Point::default());
+    let mut snap_parallel = operation::Snapping::new(
+        vec![],
+        vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Straight { start: Point { x: 0., y: 200. }, end: Point { x: 800., y: 200. }, parallel: true })],
+    );
+    let offset = snap_parallel.correction(bounds_far, Point { x: 110., y: 408. }, None, None, 1.);
+    assert!((offset.y + 2.).abs() < 1e-5);
+
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    assert_eq!(switch_selected(&s, "ellipse-rings"), Some(false));
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert_eq!(switch_selected(&s, "ellipse-rings"), Some(true));
+    guide_drag(&mut s, &[[700., 250.], [820., 330.]]);
+    let e1 = s.selected_ruler().unwrap();
+    assert!(e1.geometry.ellipse_rings());
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings());
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+    guide_drag(&mut s, &[[700., 400.], [820., 480.]]);
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+    invoke(&mut s, CommandId::Undo);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: e1.id } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings());
+    guide_drag(&mut s, &[[700., 400.], [820., 480.]]);
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings());
+
+    let mut wall = page_session();
+    let mid = page_middle(&wall);
+    setup_perspective(&mut wall, layer_core::PerspectivePreset::TwoPoint);
+    pick_ruler(&mut wall, RulerKind::Ellipse);
+    wall.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+    wall.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    guide_drag(&mut wall, &[[mid.x - 60., mid.y + 80.], [mid.x + 60., mid.y + 180.]]);
+    let wall_ellipse = wall.selected_ruler().unwrap();
+    assert!(wall_ellipse.geometry.ellipse_rings());
+    assert!(wall_ellipse.geometry.ellipse_wall_center().is_some());
+}
+
+#[test]
+fn saved_parallel_workspace_opens_as_straight_with_switch_on() {
+    let english = Localizer::shared(UiLanguage::English);
+    let default_json = serde_json::to_value(EditingState::default()).unwrap();
+    assert!(default_json["tool_slots"].get("ruler_parallel").is_none());
+
+    for (case, patch) in [
+        ("choices.ruler", serde_json::json!({ "tool_slots": { "choices": { "ruler": { "type": "ruler", "kind": "parallel" } } } })),
+        ("fill_and_shape", serde_json::json!({ "tool_slots": { "choices": {}, "fill_and_shape": { "type": "ruler", "kind": "parallel" } } })),
+        ("canvas_tool", serde_json::json!({ "canvas_tool": { "ruler": { "kind": "parallel" } } })),
+    ] {
+        let mut raw = serde_json::to_value(EditingState::default()).unwrap();
+        for (k, v) in patch.as_object().unwrap() {
+            raw[k] = v.clone();
+        }
+        let saved_text = serde_json::to_string(&raw).unwrap();
+        let loaded = EditingState::restore(&saved_text, &english);
+
+        loaded.validate().unwrap();
+        assert!(loaded.tool_slots.ruler_parallel, "{case}");
+        if case == "choices.ruler" {
+            assert_eq!(loaded.tool_slots.choices.get(&ToolSlotId::Ruler), Some(&ToolVariant::Ruler { kind: RulerKind::Straight }));
+        } else if case == "fill_and_shape" {
+            assert_eq!(loaded.tool_slots.fill_and_shape, Some(ToolVariant::Ruler { kind: RulerKind::Straight }));
+        } else {
+            assert_eq!(loaded.canvas_tool, LayerCanvasTool::Ruler { kind: RulerKind::Straight });
+        }
+
+        let mut s = page_session();
+        s.restore_editing(loaded).unwrap();
+        invoke(&mut s, CommandId::Ruler);
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Straight }, "{case}");
+        assert!(s.repeat_on(RulerKind::Straight), "{case}: opens with Parallel switch on");
+        guide_drag(&mut s, &[[100., 200.], [300., 200.]]);
+        assert!(s.selected_ruler().unwrap().geometry.is_parallel(), "{case}: dragged guide is parallel");
+
+        let resaved = serde_json::to_string(&s.editing_state()).unwrap();
+        let reloaded = EditingState::restore(&resaved, &english);
+        reloaded.validate().unwrap();
+        assert!(reloaded.tool_slots.ruler_parallel, "{case}: persists after save");
+        let mut reopened = page_session();
+        reopened.restore_editing(reloaded).unwrap();
+        assert!(reopened.repeat_on(RulerKind::Straight), "{case}: reopened session keeps switch on");
+    }
+}
+
+#[test]
+fn hover_preview_matches_pen_down_for_every_guide_and_tool_and_uses_stable_stripes() {
+    let put = |s: &mut UiSession<Recorder>, list: Vec<layer_core::Ruler>| {
+        s.layer_edit(s.engine.document().ruler_edit(list).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+    };
+    let hover_at = |s: &mut UiSession<Recorder>, doc: Point| {
+        let mut e = event(s, 1, PenPhase::Hover, 0.);
+        e.device_id = 1;
+        e.surface_position = on_surface(s, doc);
+        e.timestamp_ns = 1_000_000;
+        e.flags = layer_engine::SampleFlags::PRIMARY;
+        s.cursor_input(Some(e));
+    };
+    let live_segments = |s: &UiSession<Recorder>| -> Vec<layer_render::CursorSegment> {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.into_iter().filter(|seg| seg.marker == 0.).collect()
+    };
+    let assert_same_stripes = |a: &[layer_render::CursorSegment], b: &[layer_render::CursorSegment], label: &str| {
+        assert_eq!(a.len(), b.len(), "{label}: segment count differs");
+        for (sa, sb) in a.iter().zip(b) {
+            assert!((sa.from[0] - sb.from[0]).hypot(sa.from[1] - sb.from[1]) < 1e-2, "{label}: from differs");
+            assert!((sa.to[0] - sb.to[0]).hypot(sa.to[1] - sb.to[1]) < 1e-2, "{label}: to differs");
+            let diff = (sa.distance - sb.distance).rem_euclid(6.);
+            assert!(diff < 1e-2 || (6. - diff) < 1e-2, "{label}: distance differs ({} vs {})", sa.distance, sb.distance);
+        }
+    };
+
+    let page = page_session().page_size();
+    let persp_2pt = layer_core::Perspective::preset(layer_core::PerspectivePreset::TwoPoint, page, None);
+    let persp_fe = persp_2pt.toggle_fisheye(page);
+    let wall_ellipse = {
+        let mut w = page_session();
+        let mid = page_middle(&w);
+        setup_perspective(&mut w, layer_core::PerspectivePreset::TwoPoint);
+        pick_ruler(&mut w, RulerKind::Ellipse);
+        w.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+        w.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+        guide_drag(&mut w, &[[mid.x - 60., mid.y + 80.], [mid.x + 60., mid.y + 180.]]);
+        w.selected_ruler().unwrap().geometry
+    };
+
+    let guide_cases: Vec<(&str, layer_core::RulerGeometry, Point, Point)> = vec![
+        ("straight", layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 400. }, end: Point { x: 900., y: 400. }, parallel: false }, Point { x: 350., y: 404. }, Point { x: 460., y: 404. }),
+        ("parallel", layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. }, parallel: true }, Point { x: 350., y: 480. }, Point { x: 470., y: 480. }),
+        ("radial", layer_core::RulerGeometry::Radial { center: Point { x: 200., y: 400. } }, Point { x: 420., y: 400. }, Point { x: 540., y: 400. }),
+        ("perspective", layer_core::RulerGeometry::Perspective(persp_2pt), Point { x: 420., y: 520. }, Point { x: 420., y: 440. }),
+        ("fisheye", layer_core::RulerGeometry::Perspective(persp_fe), Point { x: 460., y: 440. }, Point { x: 460., y: 380. }),
+        ("ellipse", layer_core::RulerGeometry::Ellipse { center: Point { x: 500., y: 400. }, axis_a: Point { x: 140., y: 0. }, axis_b: Point { x: 0., y: 90. }, rings: false, wall_center: None }, Point { x: 643., y: 400. }, Point { x: 600., y: 460. }),
+        ("rings_flat", layer_core::RulerGeometry::Ellipse { center: Point { x: 500., y: 400. }, axis_a: Point { x: 120., y: 0. }, axis_b: Point { x: 0., y: 80. }, rings: true, wall_center: None }, Point { x: 680., y: 400. }, Point { x: 630., y: 490. }),
+        ("rings_wall", wall_ellipse, Point { x: page.x * 0.5 + 80., y: page.y * 0.5 + 150. }, Point { x: page.x * 0.5 + 30., y: page.y * 0.5 + 170. }),
+    ];
+
+    for (name, geometry, at, move_to) in &guide_cases {
+        for mode in ["raster_paint", "vector_pen", "vector_eraser"] {
+            let mut s = page_session();
+            if mode != "raster_paint" {
+                layer(&mut s, LayerAction::NewVector);
+            }
+            put(&mut s, vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), *geometry)]);
+            match mode {
+                "raster_paint" => { invoke(&mut s, CommandId::Pen); }
+                "vector_pen" => { s.select_brush(layer_core::DefaultBrushPreset::GPen as u32).unwrap(); }
+                _ => {
+                    invoke(&mut s, CommandId::Eraser);
+                    invoke(&mut s, CommandId::EraseWholePaths);
+                }
+            }
+            hover_at(&mut s, *at);
+            let hover_snap = s.hover_ruler_constraint().unwrap_or_else(|| panic!("{name}/{mode}: expected hover snap"));
+            let hover_segs = live_segments(&s);
+            assert!(!hover_segs.is_empty(), "{name}/{mode}: expected striped hover");
+            if *name == "straight" {
+                assert_eq!(hover_segs.len(), 1, "no extra tick on single Straight");
+            }
+            assert!(hover_segs.iter().all(|seg| seg.marker == 0. && (6. ..12.).contains(&seg.distance)));
+
+            let mut down = event(&s, 10, PenPhase::Down, 0.8);
+            down.device_id = 1;
+            down.surface_position = on_surface(&s, *at);
+            down.timestamp_ns = 10_000_000;
+            down.flags = layer_engine::SampleFlags::PRIMARY;
+            s.pen(down);
+            s.frame(12_000_000, 12_000_000).unwrap();
+            let active_snap = s.active_ruler_constraint().unwrap_or_else(|| panic!("{name}/{mode}: expected active snap"));
+            assert_eq!(hover_snap.clipped_lines(s.page_bounds(), s.ruler_unit()), active_snap.clipped_lines(s.page_bounds(), s.ruler_unit()), "{name}/{mode}: hover equals pen-down");
+            let down_segs = live_segments(&s);
+            assert_same_stripes(&hover_segs, &down_segs, &format!("{name}/{mode} down"));
+
+            if !hover_snap.has_choices() {
+                let mut mv = event(&s, 11, PenPhase::Move, 0.8);
+                mv.device_id = 1;
+                mv.surface_position = on_surface(&s, *move_to);
+                mv.timestamp_ns = 20_000_000;
+                mv.flags = layer_engine::SampleFlags::PRIMARY;
+                s.pen(mv);
+                s.frame(22_000_000, 22_000_000).unwrap();
+                let moved_segs = live_segments(&s);
+                assert_same_stripes(&down_segs, &moved_segs, &format!("{name}/{mode} still while drawing"));
+            }
+
+            if *name == "rings_flat" && mode == "raster_paint" {
+                let len2 = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+                for w in hover_segs.windows(2) {
+                    if len2(w[0].to, w[1].from) < 1e-2 {
+                        let expected = 6. + (w[0].distance + len2(w[0].from, w[0].to)).rem_euclid(6.);
+                        let diff = (expected - w[1].distance).rem_euclid(6.);
+                        assert!(diff < 1e-2 || (6. - diff) < 1e-2, "ring stripe continuity broken");
+                    }
+                }
+            }
+            if *name == "perspective" && mode == "raster_paint" {
+                let mut m1 = event(&s, 13, PenPhase::Move, 0.8);
+                m1.device_id = 1;
+                m1.surface_position = on_surface(&s, Point { x: at.x, y: at.y - 30. });
+                m1.timestamp_ns = 20_000_000;
+                m1.flags = layer_engine::SampleFlags::PRIMARY;
+                s.pen(m1);
+                s.frame(22_000_000, 22_000_000).unwrap();
+                let resolved_segs = live_segments(&s);
+                assert_eq!(resolved_segs.len(), 1, "resolved perspective shows only chosen striped line");
+                let mut m2 = m1;
+                m2.sequence = 14;
+                m2.surface_position = on_surface(&s, Point { x: at.x, y: at.y - 90. });
+                m2.timestamp_ns = 30_000_000;
+                s.pen(m2);
+                s.frame(32_000_000, 32_000_000).unwrap();
+                assert_same_stripes(&resolved_segs, &live_segments(&s), "resolved perspective stays still");
+            }
+
+            let mut cancel = event(&s, 12, PenPhase::Cancel, 0.);
+            cancel.device_id = 1;
+            cancel.surface_position = on_surface(&s, *move_to);
+            cancel.timestamp_ns = 30_000_000;
+            s.pen(cancel);
+        }
+    }
+
+    for (name, geometry, at, _) in &guide_cases {
+        if matches!(*name, "ellipse" | "rings_flat" | "rings_wall" | "fisheye") { continue; }
+        let mut s = page_session();
+        put(&mut s, vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), *geometry)]);
+        pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+        hover_at(&mut s, *at);
+        let hover_segs = live_segments(&s);
+        assert!(!hover_segs.is_empty(), "{name}/line: expected hover");
+
+        s.interaction.modifiers.shift = true;
+        assert!(s.hover_ruler_constraint().is_none(), "{name}/line: Shift hides hover");
+        assert!(live_segments(&s).is_empty(), "{name}/line: Shift hides striped overlay");
+        shape_pen_at(&mut s, 2, PenPhase::Down, [at.x, at.y], 2_000_000);
+        assert!(live_segments(&s).is_empty(), "{name}/line: Shift hides overlay at pen-down");
+        shape_pen_at(&mut s, 3, PenPhase::Cancel, [at.x, at.y], 3_000_000);
+        s.interaction.modifiers.shift = false;
+
+        hover_at(&mut s, *at);
+        let before = live_segments(&s);
+        shape_pen_at(&mut s, 4, PenPhase::Down, [at.x, at.y], 4_000_000);
+        let at_down = live_segments(&s);
+        assert_same_stripes(&before, &at_down, &format!("{name}/line hover vs down"));
+        shape_pen_at(&mut s, 5, PenPhase::Cancel, [at.x, at.y], 5_000_000);
+
+        layer(&mut s, LayerAction::NewVector);
+        pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+        hover_at(&mut s, *at);
+        let path_hover = s.hover_ruler_constraint().unwrap_or_else(|| panic!("{name}/path: expected hover"));
+        s.interaction.modifiers.shift = true;
+        assert!(s.hover_ruler_constraint().is_none(), "{name}/path: Shift hides hover before first anchor");
+        s.interaction.modifiers.shift = false;
+
+        shape_pen_at(&mut s, 10, PenPhase::Down, [at.x, at.y], 10_000_000);
+        shape_pen_at(&mut s, 11, PenPhase::Up, [at.x, at.y], 11_000_000);
+        let next = Point { x: at.x + 120., y: at.y + 40. };
+        hover_at(&mut s, next);
+        assert!(s.hover_ruler_constraint().is_some(), "{name}/path: hover shows line from placed anchor");
+        s.interaction.modifiers.shift = true;
+        assert!(s.hover_ruler_constraint().is_none(), "{name}/path: Shift hides hover while drafting");
+        s.interaction.modifiers.shift = false;
+
+        shape_pen_at(&mut s, 12, PenPhase::Down, [next.x, next.y], 12_000_000);
+        shape_pen_at(&mut s, 13, PenPhase::Up, [next.x, next.y], 13_000_000);
+        let anchor0 = if path_hover.is_perspective() { path_hover.origin } else { path_hover.project(*at) };
+        hover_at(&mut s, anchor0);
+        assert!(s.hover_ruler_constraint().is_none(), "{name}/path: closing path hides ruler preview");
+        hover_at(&mut s, Point { x: -40., y: at.y });
+        assert!(s.hover_ruler_constraint().is_none(), "{name}/path: outside page hides ruler preview");
+    }
+
+    let mut s = page_session();
+    let straight_id = layer_core::authored::PortableId::random();
+    let parallel_id = layer_core::authored::PortableId::random();
+    let mut paused_parallel = layer_core::Ruler::new(
+        parallel_id,
+        layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. }, parallel: true },
+    );
+    put(&mut s, vec![
+        paused_parallel,
+        layer_core::Ruler::new(straight_id, layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 400. }, end: Point { x: 900., y: 400. }, parallel: false }),
+    ]);
+    invoke(&mut s, CommandId::Pen);
+    hover_at(&mut s, Point { x: 300., y: 403. });
+    let near_hover = s.hover_ruler_constraint().unwrap();
+    assert!((near_hover.origin.y - 400.).abs() < 1e-2, "near local Straight beats Parallel");
+    hover_at(&mut s, Point { x: 300., y: 550. });
+    let far_hover = s.hover_ruler_constraint().unwrap();
+    assert!((far_hover.origin.y - 550.).abs() < 1e-2, "away from Straight uses Parallel");
+
+    hover_at(&mut s, Point { x: -20., y: 550. });
+    assert!(s.hover_ruler_constraint().is_none(), "outside page hides hover");
+
+    paused_parallel.paused = true;
+    put(&mut s, vec![paused_parallel]);
+    hover_at(&mut s, Point { x: 300., y: 550. });
+    assert!(s.hover_ruler_constraint().is_none(), "paused guide hides hover");
+
+    put(&mut s, vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Radial { center: Point { x: 400., y: 400. } })]);
+    hover_at(&mut s, Point { x: 402., y: 401. });
+    assert!(live_segments(&s).is_empty(), "within 6px of Radial center hides preview");
+
+    put(&mut s, vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Ellipse { center: Point { x: 400., y: 400. }, axis_a: Point { x: 120., y: 0. }, axis_b: Point { x: 0., y: 80. }, rings: true, wall_center: None })]);
+    hover_at(&mut s, Point { x: 401., y: 401. });
+    assert!(s.hover_ruler_constraint().is_none(), "inside Rings dead zone hides preview");
+
+    let mut rect_s = page_session();
+    setup_perspective(&mut rect_s, layer_core::PerspectivePreset::TwoPoint);
+    pick_figure(&mut rect_s, FigureShape::Rectangle, FigurePaint::Outline);
+    let p_rect = Point { x: 420., y: 620. };
+    hover_at(&mut rect_s, p_rect);
+    let hover_rect = live_segments(&rect_s);
+    assert_eq!(hover_rect.len(), 3);
+    shape_pen_at(&mut rect_s, 2, PenPhase::Down, [p_rect.x, p_rect.y], 2_000_000);
+    let down_rect = live_segments(&rect_s);
+    assert_same_stripes(&hover_rect, &down_rect, "rectangle perspective hover vs down");
+    shape_pen_at(&mut rect_s, 3, PenPhase::Cancel, [p_rect.x, p_rect.y], 3_000_000);
+}
+
+#[test]
+fn shift_refreshes_striped_preview_and_modifier_overlays_without_moving() {
+    let hover_at = |s: &mut UiSession<Recorder>, doc: Point| {
+        let mut e = event(s, 1, PenPhase::Hover, 0.);
+        e.device_id = 1;
+        e.surface_position = on_surface(s, doc);
+        e.timestamp_ns = 1_000_000;
+        e.flags = layer_engine::SampleFlags::PRIMARY;
+        s.cursor_input(Some(e));
+    };
+    let live_count = |s: &UiSession<Recorder>| {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.into_iter().filter(|seg| seg.marker == 0.).count()
+    };
+
+    let mut s = page_session();
+    let parallel = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 200. }, end: Point { x: 900., y: 200. }, parallel: true },
+    );
+    s.layer_edit(s.engine.document().ruler_edit(vec![parallel]).unwrap()).unwrap();
+    s.sync_ruler_snapping();
+
+    pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+    hover_at(&mut s, Point { x: 350., y: 480. });
+    assert!(s.layer_interaction.path.is_empty());
+    assert_eq!(live_count(&s), 1);
+    assert!(key(&mut s, "Shift_L", true, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 0);
+    assert!(key(&mut s, "Shift_L", false, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 1);
+
+    layer(&mut s, LayerAction::NewVector);
+    pick_figure(&mut s, FigureShape::Path, FigurePaint::Outline);
+    hover_at(&mut s, Point { x: 350., y: 480. });
+    assert!(s.layer_interaction.path.is_empty());
+    assert_eq!(live_count(&s), 1);
+    assert!(key(&mut s, "Shift_L", true, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 0);
+    assert!(key(&mut s, "Shift_L", false, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 1);
+
+    shape_pen_at(&mut s, 10, PenPhase::Down, [350., 480.], 10_000_000);
+    shape_pen_at(&mut s, 11, PenPhase::Up, [350., 480.], 11_000_000);
+    hover_at(&mut s, Point { x: 520., y: 515. });
+    assert!(s.layer_interaction.path.is_empty());
+    assert_eq!(live_count(&s), 1);
+    let mut path_before = Vec::new();
+    s.append_vector_path_overlay(&mut path_before);
+    assert!(key(&mut s, "Shift_L", true, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 0);
+    let mut path_shifted = Vec::new();
+    s.append_vector_path_overlay(&mut path_shifted);
+    assert_ne!(path_before, path_shifted);
+    assert!(key(&mut s, "Shift_L", false, false, false).change.canvas_wake);
+    assert_eq!(live_count(&s), 1);
+    s.finish_vector_path(false).unwrap();
+
+    s.layer_edit(s.engine.document().ruler_edit(Vec::new()).unwrap()).unwrap();
+    s.sync_ruler_snapping();
+    pick_figure(&mut s, FigureShape::Line, FigurePaint::Outline);
+    hover_at(&mut s, Point { x: 350., y: 480. });
+    assert!(!key(&mut s, "Shift_L", true, false, false).change.canvas_wake);
+    assert!(!key(&mut s, "Shift_L", false, false, false).change.canvas_wake);
+
+    invoke(&mut s, CommandId::Zoom);
+    assert_eq!(s.canvas_system_cursor(), crate::CanvasSystemCursor::ZoomIn);
+    assert!(key(&mut s, "Alt_L", true, false, false).change.canvas_wake);
+    assert_eq!(s.canvas_system_cursor(), crate::CanvasSystemCursor::ZoomOut);
+    assert!(key(&mut s, "Alt_L", false, false, false).change.canvas_wake);
+    assert_eq!(s.canvas_system_cursor(), crate::CanvasSystemCursor::ZoomIn);
+}
+
+#[test]
+fn remembered_parallel_and_rings_switches_follow_selected_ruler_undo_redo_and_save() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Straight);
+    guide_drag(&mut s, &[[100., 200.], [300., 200.]]);
+    let g1 = s.selected_ruler().unwrap();
+    assert!(!g1.geometry.is_parallel());
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.is_parallel());
+    assert!(s.editing_state().tool_slots.ruler_parallel);
+    invoke(&mut s, CommandId::Undo);
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.selected_ruler().is_none());
+    assert!(!s.repeat_on(RulerKind::Straight));
+    assert!(!s.editing_state().tool_slots.ruler_parallel);
+    guide_drag(&mut s, &[[100., 350.], [300., 350.]]);
+    let g2 = s.selected_ruler().unwrap();
+    assert!(!g2.geometry.is_parallel());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.is_parallel());
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: g1.id } }).unwrap();
+    key(&mut s, "Escape", true, false, false);
+    assert!(!s.repeat_on(RulerKind::Straight));
+    assert!(!s.editing_state().tool_slots.ruler_parallel);
+    guide_drag(&mut s, &[[100., 500.], [300., 500.]]);
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: g2.id } }).unwrap();
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.repeat_on(RulerKind::Straight));
+    assert!(s.editing_state().tool_slots.ruler_parallel);
+    guide_drag(&mut s, &[[100., 650.], [300., 650.]]);
+    assert!(s.selected_ruler().unwrap().geometry.is_parallel());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Redo);
+    key(&mut s, "Escape", true, false, false);
+    assert!(!s.repeat_on(RulerKind::Straight));
+    assert!(!s.editing_state().tool_slots.ruler_parallel);
+    guide_drag(&mut s, &[[100., 760.], [300., 760.]]);
+    assert!(!s.selected_ruler().unwrap().geometry.is_parallel());
+
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    guide_drag(&mut s, &[[650., 200.], [770., 280.]]);
+    let e1 = s.selected_ruler().unwrap();
+    assert_eq!(e1.geometry.kind(), RulerKind::Ellipse);
+    assert!(!e1.geometry.ellipse_rings());
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+    invoke(&mut s, CommandId::Undo);
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings());
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.selected_ruler().is_none());
+    assert!(!s.repeat_on(RulerKind::Ellipse));
+    guide_drag(&mut s, &[[650., 360.], [770., 440.]]);
+    let e2 = s.selected_ruler().unwrap();
+    assert!(!e2.geometry.ellipse_rings());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: e1.id } }).unwrap();
+    key(&mut s, "Escape", true, false, false);
+    assert!(!s.repeat_on(RulerKind::Ellipse));
+    guide_drag(&mut s, &[[650., 520.], [770., 600.]]);
+    assert!(!s.selected_ruler().unwrap().geometry.ellipse_rings());
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: e2.id } }).unwrap();
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.repeat_on(RulerKind::Ellipse));
+    guide_drag(&mut s, &[[650., 680.], [770., 760.]]);
+    assert!(s.selected_ruler().unwrap().geometry.ellipse_rings());
+}
+
+#[test]
+fn first_entry_to_ruler_tool_via_command_selects_existing_parallel_guide() {
+    let mut s = page_session();
+    let parallel = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Straight { start: Point { x: 100., y: 260. }, end: Point { x: 860., y: 260. }, parallel: true },
+    );
+    s.layer_edit(s.engine.document().ruler_edit(vec![parallel]).unwrap()).unwrap();
+    assert!(s.selected_ruler().is_none());
+    assert!(!s.repeat_on(RulerKind::Straight));
+
+    invoke(&mut s, CommandId::Ruler);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Ruler { kind: RulerKind::Straight });
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(parallel.id));
+    assert!(s.repeat_on(RulerKind::Straight));
+    assert!(s.editing_state().tool_slots.ruler_parallel);
+    let parallel_selected = s.state.tool_extra.iter().find_map(|o| match o {
+        ToolOption::Checklist { id: "straight-parallel", items, .. } => items.first().map(|i| i.selected),
+        _ => None,
+    });
+    assert_eq!(parallel_selected, Some(true));
+}
+
+#[test]
+fn dragging_new_repeating_ruler_hides_old_faint_lines_during_drag() {
+    let faint_segments = |s: &UiSession<Recorder>| -> Vec<layer_render::CursorSegment> {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.into_iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) < 40).collect()
+    };
+
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Straight);
+    s.dispatch(UiAction::Ruler { action: RulerAction::ToggleParallel }).unwrap();
+    guide_drag(&mut s, &[[100., 200.], [900., 200.]]);
+    let guide_a = s.selected_ruler().unwrap();
+    let before_faint = faint_segments(&s);
+    assert!(!before_faint.is_empty());
+    assert!(before_faint.iter().all(|seg| (seg.from[1] - seg.to[1]).abs() < 1e-2));
+
+    shape_pen_at(&mut s, 1, PenPhase::Down, [600., 300.], 1_000_000);
+    shape_pen_at(&mut s, 2, PenPhase::Move, [600., 540.], 2_000_000);
+    assert!(!s.guide_works(&guide_a));
+    let during_faint = faint_segments(&s);
+    assert!(!during_faint.is_empty());
+    assert!(during_faint.iter().all(|seg| (seg.from[0] - seg.to[0]).abs() < 1e-2));
+    shape_pen_at(&mut s, 3, PenPhase::Cancel, [600., 540.], 3_000_000);
+    assert!(s.guide_works(&guide_a));
+    let restored_faint = faint_segments(&s);
+    assert!(!restored_faint.is_empty());
+    assert!(restored_faint.iter().all(|seg| (seg.from[1] - seg.to[1]).abs() < 1e-2));
+
+    let mut e = page_session();
+    pick_ruler(&mut e, RulerKind::Ellipse);
+    e.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    guide_drag(&mut e, &[[200., 200.], [320., 320.]]);
+    let rings_a = e.selected_ruler().unwrap();
+    assert!(!faint_segments(&e).is_empty());
+    shape_pen_at(&mut e, 1, PenPhase::Down, [660., 560.], 1_000_000);
+    shape_pen_at(&mut e, 2, PenPhase::Move, [780., 680.], 2_000_000);
+    assert!(!e.guide_works(&rings_a));
+    let drag_faint = faint_segments(&e);
+    assert!(!drag_faint.is_empty());
+    let mut single_b = page_session();
+    pick_ruler(&mut single_b, RulerKind::Ellipse);
+    single_b.dispatch(UiAction::Ruler { action: RulerAction::ToggleEllipseRings }).unwrap();
+    shape_pen_at(&mut single_b, 1, PenPhase::Down, [660., 560.], 1_000_000);
+    shape_pen_at(&mut single_b, 2, PenPhase::Move, [780., 680.], 2_000_000);
+    assert_eq!(drag_faint, faint_segments(&single_b));
+    shape_pen_at(&mut e, 3, PenPhase::Cancel, [780., 680.], 3_000_000);
+    assert!(e.guide_works(&rings_a));
+}
+
+#[test]
+fn perspective_shape_hover_hides_extra_vanishing_points_in_auto_and_locked_face() {
+    let hover_at = |s: &mut UiSession<Recorder>, doc: Point| {
+        let mut e = event(s, 1, PenPhase::Hover, 0.);
+        e.device_id = 1;
+        e.surface_position = on_surface(s, doc);
+        e.timestamp_ns = 1_000_000;
+        e.flags = layer_engine::SampleFlags::PRIMARY;
+        s.cursor_input(Some(e));
+    };
+    let live_segments = |s: &UiSession<Recorder>| -> Vec<layer_render::CursorSegment> {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.into_iter().filter(|seg| seg.marker == 0.).collect()
+    };
+
+    let mut s = page_session();
+    let mut guide = setup_perspective(&mut s, layer_core::PerspectivePreset::TwoPoint);
+    let id = s.selected_ruler().unwrap().id;
+    guide.extra[0] = Some(Point { x: 850., y: 120. });
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(guide))).unwrap();
+
+    let at = Point { x: 420., y: 620. };
+    invoke(&mut s, CommandId::Pen);
+    hover_at(&mut s, at);
+    assert_eq!(live_segments(&s).len(), 4);
+
+    pick_figure(&mut s, FigureShape::Rectangle, FigurePaint::Outline);
+    for (face, expected) in [
+        (None, 3usize),
+        (Some(layer_core::PerspectiveFace::Floor), 2),
+        (Some(layer_core::PerspectiveFace::Left), 2),
+    ] {
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveFace { face } }).unwrap();
+        hover_at(&mut s, at);
+        let hover = live_segments(&s);
+        assert_eq!(hover.len(), expected, "face={face:?}");
+        shape_pen_at(&mut s, 2, PenPhase::Down, [at.x, at.y], 2_000_000);
+        let down = live_segments(&s);
+        assert_eq!(hover, down, "face={face:?}: hover equals pen-down");
+        shape_pen_at(&mut s, 3, PenPhase::Cancel, [at.x, at.y], 3_000_000);
+    }
 }

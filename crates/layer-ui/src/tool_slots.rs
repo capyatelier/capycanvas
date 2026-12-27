@@ -474,9 +474,6 @@ impl ToolSlotId {
                             kind: RulerKind::Straight,
                         },
                         V::Ruler {
-                            kind: RulerKind::Parallel,
-                        },
-                        V::Ruler {
                             kind: RulerKind::Radial,
                         },
                         V::Ruler {
@@ -614,7 +611,6 @@ impl ToolVariant {
             },
             Self::Ruler { kind } => match kind {
                 RulerKind::Straight => "ruler",
-                RulerKind::Parallel => "ruler-parallel",
                 RulerKind::Radial => "ruler-radial",
                 RulerKind::Symmetry => "ruler-symmetry",
                 RulerKind::Perspective => "ruler-perspective",
@@ -669,9 +665,6 @@ impl ToolVariant {
             Self::Ruler {
                 kind: RulerKind::Straight,
             } => MessageId::TOOL_RULERS_STRAIGHT,
-            Self::Ruler {
-                kind: RulerKind::Parallel,
-            } => MessageId::TOOL_RULERS_PARALLEL,
             Self::Ruler {
                 kind: RulerKind::Radial,
             } => MessageId::TOOL_RULERS_RADIAL,
@@ -743,12 +736,41 @@ impl ToolVariant {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ToolSlotMemory {
-    #[serde(deserialize_with = "crate::lenient::map")]
     pub choices: BTreeMap<ToolSlotId, ToolVariant>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_and_shape: Option<ToolVariant>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ruler_parallel: bool,
+}
+fn value_is_parallel_ruler(value: &serde_json::Value) -> bool {
+    value.get("type").and_then(serde_json::Value::as_str) == Some("ruler")
+        && value.get("kind").and_then(serde_json::Value::as_str) == Some("parallel")
+}
+impl<'de> Deserialize<'de> for ToolSlotMemory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default, deserialize_with = "crate::lenient::map")]
+            choices: BTreeMap<ToolSlotId, serde_json::Value>,
+            #[serde(default)]
+            fill_and_shape: serde_json::Value,
+            #[serde(default, deserialize_with = "crate::lenient::or_default")]
+            ruler_parallel: bool,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let ruler_parallel = raw.ruler_parallel
+            || raw.choices.get(&ToolSlotId::Ruler).is_some_and(value_is_parallel_ruler)
+            || value_is_parallel_ruler(&raw.fill_and_shape);
+        let choices = raw
+            .choices
+            .into_iter()
+            .filter_map(|(slot, value)| serde_json::from_value(value).ok().map(|variant| (slot, variant)))
+            .collect();
+        let fill_and_shape = serde_json::from_value::<Option<ToolVariant>>(raw.fill_and_shape).ok().flatten();
+        Ok(Self { choices, fill_and_shape, ruler_parallel })
+    }
 }
 impl ToolSlotMemory {
     fn get(&self, slot: ToolSlotId) -> Option<ToolVariant> { self.choices.get(&slot).copied() }
