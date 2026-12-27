@@ -224,6 +224,11 @@ measured on low and mid tiers:
   at Fit, updates/s, some repeats with late input): Painting Knife 52.6 → 70.3 and
   Paper Towel 58.5 → 60.2 reach the rate; Granulating Wash 55.2 → 57.0 and Flaky
   Spray 57.3 → 59.1 still miss it. GPU time per update falls by 4 to 26%.
+- Sharper squashed tips (2026-12-27, before → after on `9ca2d30bdc`; SM-T878U,
+  photo at Fit, updates/s): Chisel Marker 512 px 74.4 → 75.6, 768 px 39.2 → 40.7,
+  1024 px 25.5 → 25.8; Paint Marker Chisel 1024 px 92.4 → 93.3; Slaidburn 512 px
+  52.0 → 51.2. TB336FU standing in for the TCL, one round each with some late
+  input: Chisel Marker 512 px 78.7 → 90.8, Paint Marker Chisel 512 px 98.1 → 94.4.
 - Still guides and handles on screen (2026-12-25, `3412811b42` → `781eeee886`;
   TB336FU standing in for the TCL, 12 MP at Fit): GPU time with a Symmetry guide,
   G-Pen 32 px 3.8 → 2.6 ms per frame and Round Watercolor 13.0 → 11.7 ms, the

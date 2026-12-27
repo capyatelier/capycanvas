@@ -836,6 +836,7 @@ fn live_stamp_resolves_over_watercolor_wetness_and_matches_merged() {
 
 mod ink_box;
 mod ordered_tip;
+mod squashed_tip;
 
 #[test]
 fn alpha_threshold_smooth_with_aa_and_hard_without_aa_on_paint_and_mask() {

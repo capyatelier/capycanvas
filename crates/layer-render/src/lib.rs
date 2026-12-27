@@ -1338,13 +1338,27 @@ pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> Orde
     }
 }
 
+pub const STAMP_TIP_THIN_LIMIT: f32 = 2.3;
+
+pub fn stamp_squashed_tip_lod(thin_texels_per_px: f32, long_texels_per_px: f32) -> f32 {
+    long_texels_per_px
+        .log2()
+        .max((thin_texels_per_px / STAMP_TIP_THIN_LIMIT).log2())
+        .max(0.0)
+}
+
 pub fn stamp_tip_lod(dab: &Dab, style: &DabStyle, tip_side: u32, display_shift: u32) -> f32 {
     if style.ordered_stamp { return ordered_dab_geom(dab, style, display_shift).tip_lod(style, tip_side); }
     if !style.is_stamp() { return 0.0; }
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let thinnest = (dab.radii[0] * inv_scale).max(0.005).min((dab.radii[1] * inv_scale).max(0.005));
+    let [rx, ry] = dab.radii.map(|r| (r * inv_scale).max(0.005));
+    let (thinnest, longest) = (rx.min(ry), rx.max(ry));
     if thinnest <= 1.0 { return -1.0; }
-    (tip_side.max(1) as f32 / (thinnest * 2.0)).log2().max(0.0)
+    let side = tip_side.max(1) as f32;
+    if !matches!(style.tip, BrushTip::AnalyticEllipse) && rx.is_finite() && ry.is_finite() && rx != ry {
+        return stamp_squashed_tip_lod(side / (thinnest * 2.0), side / (longest * 2.0));
+    }
+    (side / (thinnest * 2.0)).log2().max(0.0)
 }
 
 fn clamp_pixel_box(cx: f32, cy: f32, hx: f32, hy: f32, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
@@ -2988,6 +3002,70 @@ mod tests {
                 crate::panel_geometry::panel_profiles(),
                 crate::panel_profile::generate(crate::CAPY_CORNER_CURVE).as_slice(),
             );
+        }
+
+        #[test]
+        fn squashed_tip_lod_and_bounds_follow_long_and_capped_thin_axis() {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            brush.tip = BrushTip::Mask(AssetId::from("test:squashed-tip"));
+            let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            let corner = TipBounds { extent: [256, 256], min: [180, 16], max: [232, 64] };
+            let empty = TipBounds { extent: [256, 256], min: [0, 0], max: [0, 0] };
+            style.tip_bounds = [corner].into();
+            let make = |radii: [f32; 2]| Dab {
+                center: Point { x: 200.0, y: 200.0 },
+                radii,
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow: 1.0,
+                dilution: 0.0,
+                color_rgba_linear: [1.0; 4],
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, 0.0, 1.0],
+                previous_contact: [0.0; 4],
+                material: [0.0; 4],
+            };
+            let round = make([32.0, 32.0]);
+            let round_small = make([8.0, 8.0]);
+            let wide = make([32.0, 8.0]);
+            let tall = make([8.0, 32.0]);
+            let mild_oval = make([32.0, 16.0]);
+            let past_crossing = make([512.0, 55.0]);
+            let at_crossing = make([512.0, 56.0]);
+            let near_round_plain = make([96.0, 56.0]);
+            let both_over = make([512.0, 150.0]);
+            let thin = make([4.0, 1.0]);
+            let shifted_thin = make([8.0, 2.0]);
+
+            assert_eq!(stamp_tip_lod(&round, &style, 256, 0), 2.0);
+            assert_eq!(stamp_tip_lod(&round_small, &style, 256, 0), 4.0);
+            for t in [1.0f32, 2.3, 4.0, 10.0, 16.0] {
+                assert_eq!(stamp_squashed_tip_lod(t, t), t.log2().max(0.0));
+            }
+            assert_eq!(stamp_tip_lod(&wide, &style, 256, 0), (16.0f32 / STAMP_TIP_THIN_LIMIT).log2());
+            assert_eq!(stamp_tip_lod(&tall, &style, 256, 0), (16.0f32 / STAMP_TIP_THIN_LIMIT).log2());
+            assert_eq!(stamp_tip_lod(&mild_oval, &style, 256, 0), 2.0);
+            assert_eq!(stamp_tip_lod(&past_crossing, &style, 256, 0), ((256.0f32 / 110.0) / STAMP_TIP_THIN_LIMIT).log2());
+            assert_eq!(stamp_tip_lod(&at_crossing, &style, 256, 0), 0.0);
+            assert_eq!(stamp_tip_lod(&near_round_plain, &style, 256, 0), (256.0f32 / 192.0).log2());
+            assert_eq!(stamp_tip_lod(&both_over, &style, 256, 0), 0.0);
+            assert_eq!(stamp_tip_lod(&both_over, &style, 256, 1), 0.0);
+            assert_eq!(stamp_tip_lod(&both_over, &style, 256, 2), ((256.0f32 / 75.0) / STAMP_TIP_THIN_LIMIT).log2());
+            assert_eq!(stamp_tip_lod(&thin, &style, 256, 0), -1.0);
+            assert_eq!(stamp_tip_lod(&shifted_thin, &style, 256, 1), -1.0);
+
+            assert_eq!(empty.local_rect(2.0), None);
+            for dab in [&wide, &tall, &past_crossing, &at_crossing, &round, &both_over] {
+                let reach = style.tip_reach(dab, 0).unwrap();
+                assert!(reach[0] < 1.0 || reach[1] < 1.0);
+            }
+
+            let ordered = DabStyle { ordered_stamp: true, ..style.clone() };
+            assert_eq!(stamp_tip_lod(&wide, &ordered, 256, 0), ordered_dab_geom(&wide, &ordered, 0).tip_lod(&ordered, 256));
+            let analytic = DabStyle { tip: BrushTip::AnalyticEllipse, ..style.clone() };
+            assert_eq!(stamp_tip_lod(&wide, &analytic, 256, 0), 4.0);
         }
     }
 
