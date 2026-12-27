@@ -40,6 +40,16 @@ impl Film {
         self.ask(json!({"do": "play", "cues": cues, "until_s": 1.0, "fps": 30, "frames": directory}))
     }
 
+    fn close_brushes(&mut self) {
+        let controls = self.ask(json!({"do": "tree"}));
+        let close = controls.as_array().unwrap().iter().filter(|control| control["label"] == "Close")
+            .map(|control| [0, 1, 2, 3].map(|side| control["rect"][side].as_f64().unwrap()))
+            .max_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
+        let at = [close[0] + close[2] / 2.0, close[1] + close[3] / 2.0];
+        let cues: Vec<_> = [(0.0, "down"), (0.1, "up")].map(|(time, phase)| json!({"at": time, "touch": {"phase": phase, "at": at, "slot": 0}})).into();
+        self.ask(json!({"do": "play", "cues": cues, "until_s": 1.0, "fps": 30}));
+    }
+
     fn close(mut self) {
         drop(self.child.stdin.take());
         assert!(self.child.wait().unwrap().success());
@@ -104,6 +114,34 @@ fn an_opened_file_is_the_active_drawing_before_the_next_request_runs() {
     }
     film.close();
     std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn an_imported_brush_with_its_own_tip_paints() {
+    let folder = std::env::temp_dir().join(format!("capy-film-brushes-{}", std::process::id()));
+    let pack = concat!(env!("CARGO_MANIFEST_DIR"), "/../layer-host/tests/compat/1.2.0-beta/version-2.capybrushes");
+    let mut film = Film::launch_with(&["--storage", folder.join("storage").to_str().unwrap()]);
+    let imported = 0x0100_0000;
+    let asked = std::time::Instant::now();
+    let until = |film: &mut Film, done: &mut dyn FnMut(&mut Film) -> bool| while !done(film) {
+        assert!(asked.elapsed().as_secs() < 30, "the imported brush never painted: {}", film.ask(json!({"do": "tree"})));
+        film.ask(json!({"do": "play", "cues": [], "until_s": 0.1, "fps": 30}));
+    };
+    assert_eq!(film.ask(json!({"do": "choose", "files": [pack]})), json!({"ok": true}));
+    assert_eq!(film.ask(json!({"do": "act", "action": {"type": "invoke", "command": "import_brushes"}})), json!({"ok": true}));
+    until(&mut film, &mut |film| {
+        film.ask(json!({"do": "act", "action": {"type": "select_brush", "id": imported}}));
+        film.ask(json!({"do": "state"}))["brush"]["preset"] == imported
+    });
+    film.close_brushes();
+    film.ask(json!({"do": "act", "action": {"type": "set_brush_size", "value": 60.0}}));
+    until(&mut film, &mut |film| {
+        film.half_second_stroke(&folder.join("frames"));
+        let [blank, painted] = [0, 29].map(|frame| picture(&folder.join(format!("frames/{frame:05}.png"))));
+        blank.chunks(4).zip(painted.chunks(4)).filter(|(before, after)| before != after).count() > 1000
+    });
+    film.close();
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

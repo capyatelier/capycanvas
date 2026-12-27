@@ -11,7 +11,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] [--hdr] [--live] < requests.jsonl";
+const USAGE: &str = "usage: capy-film WIDTH HEIGHT SCALE [REFRESH_HZ] [--hdr] [--live] [--storage FOLDER] < requests.jsonl";
 const PATIENCE: Duration = Duration::from_secs(120);
 const OPENING: Duration = Duration::from_secs(30);
 
@@ -82,7 +82,10 @@ fn main() {
     let [hdr, live] = ["--hdr", "--live"].map(|option| std::env::args().any(|word| word == option));
     config = if live { config.with_live_clock() } else { config.with_stepped_loops() };
     config.hdr = hdr;
-    let film = match HeadlessApp::launch(config).and_then(|app| app.wait_ready(PATIENCE).map(|_| app)) {
+    let storage = std::env::args_os().skip_while(|word| word != "--storage").nth(1);
+    if let Some(folder) = &storage { config = config.with_storage_roots(layer_ui_owner::StorageRoots::within(folder.as_ref())); }
+    let started = |app: &HeadlessApp| if storage.is_some() { app.open_new_drawing_from_gallery(PATIENCE) } else { app.wait_ready(PATIENCE) };
+    let film = match HeadlessApp::launch(config).and_then(|app| started(&app).map(|_| app)) {
         Ok(app) => Film { app, pictures: PngFrames::default(), live },
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };

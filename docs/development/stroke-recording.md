@@ -186,6 +186,9 @@ as a screen recorder does, so a frame the app didn't finish in time repeats the
 one before. Its answer lists in `presents` how many pictures the canvas had shown by
 each frame, and in `late_s` the longest a frame was saved after its time.
 
+Add `--storage FOLDER` to let the app keep files in that folder. Brushes imported
+from a file need it: their tip pictures are stored there before they can paint.
+
 Each input line is one JSON request, and each gets one JSON line back, with
 an `error` when the app refuses it:
 
