@@ -132,6 +132,8 @@ struct PrintProofInputs {
     language: crate::UiLanguage,
 }
 
+pub const JOB_SHOW_DELAY_NS: u64 = 1_000_000_000;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestProgress {
     pub job: u64,

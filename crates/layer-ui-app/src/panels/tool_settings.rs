@@ -6059,7 +6059,7 @@ mod tests {
             assert_eq!(rig.loading_texts(&base), 0, "{label}: ready brush shows no loading bar");
             assert_eq!(a11y_bounds(&mut rig.host, "settings-bar").is_some(), bar_on, "{label}: initial bar visibility");
 
-            let (show, min_shown, settled) = (layer_ui::LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS, 300_000_000);
+            let (show, min_shown, settled) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS, 300_000_000);
             let t0 = 100_000_000u64;
             rig.s.renderer_mut().unready = true;
             let quick = rig.publish(t0);
@@ -6127,7 +6127,7 @@ mod tests {
 
     #[test]
     fn brush_loading_bar_waits_for_launch_fade_and_open_flight_and_resets_on_switches() {
-        let (show, min_shown) = (layer_ui::LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
+        let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
         let launch_fade = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;
 
         for reduced in [false, true] {
@@ -6256,7 +6256,7 @@ mod tests {
 
     #[test]
     fn brush_loading_bar_shows_after_card_open_lands_while_drawing_is_not_yet_ready() {
-        let show = layer_ui::LOADING_SHOW_DELAY_NS;
+        let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
         let min_shown = layer_ui::LOADING_MIN_SHOWN_NS;
         let key = layer_ui::gallery::DrawingKey::new(7).unwrap();
         let make_flight = |serial: u64, ready: bool| layer_ui::gallery::GalleryFlight {
@@ -6574,7 +6574,7 @@ mod tests {
             assert_morphing(&frame, fill_r, back_r, elapsed, &format!("fill->brush +{elapsed}"));
         }
 
-        let (show, min_shown) = (layer_ui::LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
+        let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
         for ready_after in [600_000_000u64, 1_200_000_000] {
             let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
             let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
@@ -6813,7 +6813,7 @@ mod tests {
 
     #[test]
     fn morphing_bar_keeps_new_controls_live_blocks_canvas_under_surface_updates_a11y_and_respects_reduced_motion() {
-        let show = layer_ui::LOADING_SHOW_DELAY_NS;
+        let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
         let min_shown = layer_ui::LOADING_MIN_SHOWN_NS;
         let t0 = 1_000_000_000;
         let tap = |rig: &mut BarRig, p: [f32; 2], t: u64| -> Vec<UiAction> {
@@ -6970,7 +6970,7 @@ mod tests {
                 let _ = fresh.dispatch(UiAction::Invoke { command: CommandId::Brush }, 2_600_000_000);
                 let _ = fresh.settled_bar(2_900_000_000);
 
-                let show = layer_ui::LOADING_SHOW_DELAY_NS;
+                let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
                 morphed.s.renderer_mut().unready = true;
                 let _ = morphed.publish(3_000_000_000);
                 let _ = morphed.host.tick_timers(3_000_000_000 + show);

@@ -346,14 +346,14 @@ pub(crate) fn sync_brush_loading_notice_in(
 }
 
 #[derive(Default)]
-pub(crate) enum LoadingNotice<T> {
+pub(crate) enum LoadingNotice<T, const SHOW_DELAY_NS: u64> {
     #[default]
     Idle,
     Pending { since_ns: u64, key: u64 },
     Visible { since_ns: u64, key: u64, loading: T, settled: bool },
 }
 
-impl<T: Clone> LoadingNotice<T> {
+impl<T: Clone, const SHOW_DELAY_NS: u64> LoadingNotice<T, SHOW_DELAY_NS> {
     fn step(&mut self, key: u64, loading: Option<T>, complete: impl FnOnce(T) -> T, uncovered: bool, due: bool, now_ns: u64) -> Option<u64> {
         *self = if !uncovered {
             Self::Idle
@@ -373,7 +373,7 @@ impl<T: Clone> LoadingNotice<T> {
             }
         };
         match *self {
-            Self::Pending { since_ns, .. } => Some(since_ns.saturating_add(layer_ui::LOADING_SHOW_DELAY_NS)),
+            Self::Pending { since_ns, .. } => Some(since_ns.saturating_add(SHOW_DELAY_NS)),
             Self::Visible { since_ns, settled: false, .. } => Some(since_ns.saturating_add(layer_ui::LOADING_MIN_SHOWN_NS)),
             _ => None,
         }
@@ -507,9 +507,9 @@ pub(crate) struct HostState {
     pub(crate) reports: SessionReports,
     pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) command_bar_settle: BarSettle,
-    pub(crate) brush_loading_notice: LoadingNotice<layer_ui::BrushLoadingView>,
+    pub(crate) brush_loading_notice: LoadingNotice<layer_ui::BrushLoadingView, { layer_ui::BRUSH_LOADING_SHOW_DELAY_NS }>,
     running_job: Option<Arc<layer_ui::snapshot::RequestProgress>>,
-    job_notice: LoadingNotice<Arc<layer_ui::snapshot::RequestProgress>>,
+    job_notice: LoadingNotice<Arc<layer_ui::snapshot::RequestProgress>, { layer_ui::snapshot::JOB_SHOW_DELAY_NS }>,
     pub(crate) settings_bar_morph: ctk::SurfaceMorph<SettingsBarFace>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
