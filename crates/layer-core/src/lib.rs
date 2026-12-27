@@ -3896,9 +3896,7 @@ impl Editor {
             Some(prospective)
         }else{None};
         if self.admission_charge(&self.document, &forward) > budget || self.admission_charge(&candidate, &inverse) > budget {
-            return Err(DocumentError::InvalidLayerOperation(
-                "This edit exceeds the Undo/Redo memory limit",
-            ));
+            return Err(DocumentError::MemoryBudgetExceeded);
         }
         if let Some(inventory)=inventory {candidate.memory.cache_preview(inventory);}
         Ok((candidate, inverse))
@@ -4037,9 +4035,7 @@ impl Editor {
         let (candidate, _) = self.prepare_history_edit(edit, self.document.memory.history_bytes())?;
         if self.admission_charge(&candidate, previous) > self.document.memory.history_bytes()
         {
-            return Err(DocumentError::InvalidLayerOperation(
-                "This edit exceeds the Undo/Redo memory limit",
-            ));
+            return Err(DocumentError::MemoryBudgetExceeded);
         }
         let next = if matches!(target, SelectionTarget::Saved(_)) {
             Some(self.next_checkpoint.checked_add(1).ok_or(

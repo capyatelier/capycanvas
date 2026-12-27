@@ -200,7 +200,7 @@ fn over_budget_source_changes_reject_atomically_in_both_directions() {
         let error = editor
             .perform_with_history_budget(edit.clone(), 8192)
             .unwrap_err();
-        assert!(error.to_string().contains("Undo/Redo memory limit"));
+        assert_eq!(error, DocumentError::MemoryBudgetExceeded);
         assert_eq!(editor.document, before);
         assert_eq!(editor.checkpoint(), checkpoint);
         assert_eq!(editor.next_checkpoint, next);

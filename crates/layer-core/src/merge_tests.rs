@@ -454,7 +454,7 @@ fn a_merge_is_refused_whole_only_where_undo_history_cannot_hold_it() {
             assert_eq!(result, Ok(()), "{facts:?}");
             assert!(editor.can_undo());
         } else {
-            assert_eq!(result, Err(DocumentError::InvalidLayerOperation("This edit exceeds the Undo/Redo memory limit")), "{facts:?}");
+            assert_eq!(result, Err(DocumentError::MemoryBudgetExceeded), "{facts:?}");
             assert_eq!(editor.document(), &doc);
         }
     }
