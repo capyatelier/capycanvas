@@ -4099,7 +4099,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             (self.pending_frame, self.pending_up) = (None, None);
             self.liquify_preview.clear();
             self.pending_chunk_dabs.clear();
-            layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
             if let Some(stroke) = self.active_stroke.as_mut().filter(|_| active) {
                 let saved_taper_cuts: Vec<u32> = stroke
                     .taper
@@ -4130,6 +4129,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.stamp_journal.finalize_seal(id);
                 }
             }
+            layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
             self.rebuild_completed = false;
         }
         if !keep_pending_stamp {
@@ -6946,8 +6946,9 @@ mod tests {
 
     #[test]
     fn a_stroke_refused_after_it_drew_commits_exactly_what_it_drew_once_with_one_notice() {
-        for lifted in [false, true] {
+        for (lifted, preset) in [false, true].into_iter().flat_map(|lifted| [DefaultBrushPreset::GPen, DefaultBrushPreset::OpaqueGouache].map(|preset| (lifted, preset))) {
             let (mut input, mut canvas) = engine("Refused drawn stroke", 128, 128);
+            canvas.set_brush(BrushSnapshot { diameter: 6., ..default_brush(preset) }).unwrap();
             canvas.render_frame().unwrap();
             let checkpoint = canvas.checkpoint();
             input.push(event(1, PenPhase::Down, 20.)).unwrap();
