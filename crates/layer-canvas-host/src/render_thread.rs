@@ -1350,6 +1350,10 @@ struct FrameReport {
 #[derive(Clone, Copy)]
 struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, hits: u64, steps: bool }
 impl FrameReport {
+    fn send(&self, commands: &ChannelSender<Command>, command: Command) -> Result<(), BackendError> {
+        commands.send_noted(command, || { self.sent.fetch_add(1, Ordering::AcqRel); }).map_err(|_| BackendError("GPU worker stopped"))
+    }
+
     fn refuse(&self, refusal: Refusal) {
         let mut refusals = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let number = self.memory_refusals.load(Ordering::Acquire) + 1;
@@ -1731,7 +1735,7 @@ impl RenderWorker {
         renderer.transition = transition.clone();
         if let Some(chrome) = &chrome {
             let (commands, report) = (renderer.commands.clone(), renderer.report.clone());
-            chrome.present_with(Arc::new(move || if commands.send(Command::Wake).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
+            chrome.present_with(Arc::new(move || { let _ = report.send(&commands, Command::Wake); }));
         }
         #[cfg(any(test, feature = "test-support"))]
         { renderer.startup_pause = NEXT_STARTUP_PAUSE.lock().unwrap().take(); }
@@ -1958,11 +1962,7 @@ impl RenderWorker {
         (renderer, receiver, chrome_requests, reply)
     }
     fn send(&self, command: Command) -> Result<(), BackendError> {
-        self.commands
-            .send(command)
-            .map_err(|_| BackendError("GPU worker stopped"))?;
-        self.report.sent.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.report.send(&self.commands, command)
     }
     pub fn finish_startup_catalog(&self) -> Result<(), String> {
         self.send(Command::FinishStartupCatalog).map_err(error)

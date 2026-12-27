@@ -171,7 +171,12 @@ impl<T> ChannelSender<T> {
     }
 
     pub fn send(&self, msg: T) -> Result<(), mpsc::SendError<T>> {
+        self.send_noted(msg, || {})
+    }
+
+    pub fn send_noted(&self, msg: T, queued: impl FnOnce()) -> Result<(), mpsc::SendError<T>> {
         self.tx.send(msg)?;
+        queued();
         self.waker.wake();
         Ok(())
     }

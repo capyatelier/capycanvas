@@ -174,6 +174,21 @@ fn preparation_waits_without_ready_work_and_prioritizes_queued_commands() {
     assert!(matches!(preparation_command(&receiver, false, &FrameReport::default()), PreparationCommand::Closed));
 }
 
+#[test]
+fn a_command_the_worker_drains_during_its_wake_counts_as_handled() {
+    struct EagerWorker(std::sync::Mutex<CommandInbox>, Arc<FrameReport>);
+    impl LoopWaker for EagerWorker {
+        fn wake(&self) { while matches!(preparation_command(&self.0.lock().unwrap(), false, &self.1), PreparationCommand::Command(_)) {} }
+        fn wait_until(&self, _: Option<u64>) {}
+    }
+    let (tx, receiver) = mpsc::channel();
+    let report = Arc::new(FrameReport::default());
+    let inbox = CommandInbox::new(receiver, Arc::new(PreparationSignal::new(test_waker())));
+    let commands = ChannelSender::new(tx, Arc::new(EagerWorker(std::sync::Mutex::new(inbox), report.clone())) as Arc<dyn LoopWaker>);
+    report.send(&commands, Command::Wake).unwrap();
+    assert_eq!((report.sent.load(Ordering::Acquire), report.handled.load(Ordering::Acquire)), (1, 1));
+}
+
 struct CountingWaker(AtomicUsize);
 impl LoopWaker for CountingWaker {
     fn wake(&self) { self.0.fetch_add(1, Ordering::AcqRel); }
