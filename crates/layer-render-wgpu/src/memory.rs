@@ -547,7 +547,7 @@ impl WgpuRasterizer {
     pub(crate) fn close_steps_past_own_reclaim(&self,packet:FramePacket<'_>)->bool {
         let operation=packet.operation();
         let own={let lane=self.memory.lane.borrow();lane.owner.is_some_and(|(owner,_)|owner==Some(operation)) && matches!(&lane.wait,crate::frame_demand::UnitWait::Reclaim(need,_) if !need.external())};
-        if !own || !self.close_generation(packet).is_some_and(|(generation,finishes)|self.presented(generation,finishes,packet)) {return false;}
+        if !own || packet.dab_batches.iter().any(|batch|batch.dab_count!=0) || !self.close_generation(packet).is_some_and(|(generation,finishes)|self.presented(generation,finishes,packet)) {return false;}
         self.end_lane_wait();
         self.memory.lane.borrow_mut().wait=crate::frame_demand::UnitWait::Ready(crate::frame_demand::Allowance::Spent);
         true

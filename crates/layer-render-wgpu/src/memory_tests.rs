@@ -638,6 +638,9 @@ fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_
     assert!(r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh).is_err() && r.lane_waits(), "the stroke's lane sleeps on its own reclaim");
     r.memory.claim(None);
     let end = DabBatch {stroke_id: stroke, stroke_start: false, stroke_end: true, dab_count: 0, ..batch};
+    let lift = DabBatch {dab_count: 1, ..end.clone()};
+    assert!(matches!(r.submission_turn(FramePacket {dab_batches: std::slice::from_ref(&lift), ..packet(doc.scene(), [512; 2])}, None), layer_render::SubmissionTurn::Held) && r.lane_waits(),
+        "a lift that still brings paint waits for the room its reclaim frees");
     let close = FramePacket {dab_batches: std::slice::from_ref(&end), ..packet(doc.scene(), [512; 2])};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let ready = loop {
