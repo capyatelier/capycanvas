@@ -8150,6 +8150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.touch.reset_rotation();
         }
         self.state.settings = settings;
+        self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);
         self.sync_tilt_curves();
         self.refresh_tilt_calibration();
         if mask_mode_changed { self.refresh_document(); }

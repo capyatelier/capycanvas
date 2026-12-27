@@ -1455,7 +1455,7 @@ impl CtkApp for CapyCtkApp {
                 out.needs_rebuild |= self.host.set_window_active(focused);
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if focused {
-                    outcome.push_action(CapyAction(OwnerMsg::GalleryWatched));
+                    outcome.push_action(CapyAction(OwnerMsg::WindowActivated));
                 } else {
                     self.owner_keys.clear();
                     self.owner_repeat = None;
@@ -7556,5 +7556,13 @@ mod tests {
             tex_rect(&phone_after_gen, navigator_live_texture_id(next_gen)).is_some(),
             "phone drawer must update its live texture ID when navigator_generation advances"
         );
+    }
+
+    #[test]
+    fn window_focus_emits_window_activated() {
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let outcome = app.handle_input(AppInput::WindowFocus { focused: true, now_ns: 1_000_000 });
+        assert!(outcome.ops.iter().any(|op| matches!(op, OutcomeOp::Action(CapyAction(OwnerMsg::WindowActivated)))));
     }
 }

@@ -230,6 +230,7 @@ pub enum OwnerMsg {
     RequestGalleryThumbs(Arc<[layer_ui::gallery::GalleryThumb]>),
     Gallery(crate::owner::GalleryReply),
     GalleryWatched,
+    WindowActivated,
     GalleryArtworkCaptured {
         flight_serial: u64,
         key: layer_ui::gallery::DrawingKey,

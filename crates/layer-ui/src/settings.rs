@@ -2632,7 +2632,7 @@ impl PreferencesState {
         self.capture_key = Some(chord);
         self.refresh_capture(settings, platform, localizer);
     }
-    fn refresh_capture(&mut self, settings: &Settings, platform: Platform, localizer: &Localizer) {
+    pub(crate) fn refresh_capture(&mut self, settings: &Settings, platform: Platform, localizer: &Localizer) {
         if let Some(capture) = &mut self.capture {
             let modifier = capture.id == crate::shortcuts::MODIFIER_CAPTURE;
             capture.label = if modifier {

@@ -5,7 +5,7 @@ use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_st
     import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
 use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest,
     SessionReadError, SessionRecovery};
-use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::{Duration, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::UNIX_EPOCH};
 
 const SET_ASIDE: &str = "preserved-";
 
@@ -60,10 +60,7 @@ struct NativeRoot { packed: PathBuf, registry: PathBuf, layout: SessionLayout }
 
 impl NativeRoot {
     fn gate(&self) -> Result<OwnerLock, String> {
-        loop {
-            if let Some(gate) = OwnerLock::claim(&self.packed.join(".gc.lock"))? { return Ok(gate); }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        OwnerLock::wait(&self.packed.join(".gc.lock"))
     }
 
     fn shared_gate(&self) -> Result<Option<OwnerLock>, String> {

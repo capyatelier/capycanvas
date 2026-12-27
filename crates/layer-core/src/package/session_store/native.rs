@@ -41,6 +41,13 @@ impl OwnerLock {
         if !owned {return Ok(None);}
         Ok(Some(Self { _file:file }))
     }
+
+    pub fn wait(path: &Path) -> Result<Self, String> {
+        loop {
+            if let Some(lock) = Self::claim(path)? { return Ok(lock); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }
 impl Drop for OwnerLock {
     fn drop(&mut self) {
@@ -126,11 +133,10 @@ impl From<&str> for Move {
     fn from(error: &str) -> Self { Self::Window(error.into()) }
 }
 fn cleanup_gate(path: &Path, wait: bool) -> Result<OwnerLock, SessionImportError> {
-    loop {
-        if let Some(gate) = OwnerLock::claim(path)? { return Ok(gate); }
-        if !wait { return Err(SessionImportError::Busy); }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    if wait {
+        return OwnerLock::wait(path).map_err(SessionImportError::Failed);
     }
+    OwnerLock::claim(path)?.ok_or(SessionImportError::Busy)
 }
 pub(super) fn import_with_owner_using<Owner>(root: &Path, manifest: &str, lock: &str, mut claim: impl FnMut(&Path) -> Result<Option<Owner>, String>, wait: bool, mut boundary: impl FnMut(&str) -> Result<(), String>) -> Result<(PathBuf, SkippedSessions), SessionImportError> {
     if !matches!((manifest, lock), ("session.json", "owner.lock") | ("window.json", ".lock") | (".json", ".lock")) {

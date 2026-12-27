@@ -2386,10 +2386,14 @@ impl OwnerRuntime {
                 ..
             }
         );
+        let restores_settings = matches!(action, UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. });
         let result = self.session.dispatch_user_action_with_seq(action, seq);
         self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
         match result {
             Ok(mut change) => {
+                if restores_settings {
+                    self.requests.note_settings_restored(&self.session.state().settings);
+                }
                 self.dispatch_host_requests(&mut change);
                 self.pending_regions |= change.regions;
                 if change.needs_present() {
@@ -2764,6 +2768,7 @@ impl OwnerRuntime {
         self.needs_present |= state.presents();
         if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {
             self.on_gallery_watched();
+            self.requests.reload_saved_settings(&self.drawing_tabs, &self.session);
         }
         if let Some(background) = background_change(self.backgrounded, state) {
             self.backgrounded = background;
@@ -3846,8 +3851,9 @@ impl OwnerRuntime {
         let pixel_work = init.loop_host.job_lane("capy-pixels")?;
         let file_work = init.loop_host.job_lane("capy-file-requests")?;
         let status_lane = init.loop_host.job_lane("capy-status")?;
-        let requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
+        let mut requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
             init.platform.clone(), init.memory_budget.clone())?;
+        requests.note_settings_restored(&session.state().settings);
         let proof_worker = init.loop_host.worker_lane("capy-live-edit");
         let live_edit_worker = if cfg!(target_arch = "wasm32") {
             proof_worker.as_ref().ok().cloned()
@@ -4294,8 +4300,12 @@ impl OwnerLoopState {
                 self.rt.flush_batch_snapshot();
                 let now_ns = self.rt.now_ns();
                 self.rt.note_action_continuity(&action, now_ns);
+                let restores_settings = matches!(action, UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. });
                 let res = match self.rt.session.dispatch_user_action(action) {
                     Ok(mut change) => {
+                        if restores_settings {
+                            self.rt.requests.note_settings_restored(&self.rt.session.state().settings);
+                        }
                         self.rt.pending_regions |= change.regions;
                         if change.needs_present() {
                             self.rt.needs_present = true;
@@ -4384,6 +4394,12 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::GalleryWatched => self.rt.on_gallery_watched(),
+            OwnerMsg::WindowActivated => {
+                self.rt.on_gallery_watched();
+                if self.rt.close_state == WindowCloseState::Open {
+                    self.rt.requests.reload_saved_settings(&self.rt.drawing_tabs, &self.rt.session);
+                }
+            }
             OwnerMsg::GalleryArtworkCaptured { flight_serial, key, tab_id, document_id, texture } => {
                 self.rt.on_gallery_artwork_captured(flight_serial, key, tab_id, document_id, texture);
             }
@@ -7490,6 +7506,98 @@ mod tests {
     }
 
     #[test]
+    fn two_windows_keep_each_others_settings_and_reload_when_activated() {
+        use layer_ui::{KeyChord, Modifiers, PreferenceAction, Settings, SettingsPage, Theme};
+        let dir = std::env::temp_dir().join(format!("capy-two-windows-settings-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut a = super::fixture::OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        let mut b = super::fixture::OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        a.turn();
+        b.turn();
+
+        let chord = KeyChord::new("k", Modifiers { command: false, shift: true, alt: true });
+        a.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: "command.Brush".into() } });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: chord.clone() } });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } });
+        a.finish_host_requests(|_| {});
+        let after_a = Settings::restore(&layer_host::storage::read_saved_settings(&roots.settings()).unwrap());
+        assert_eq!(after_a.shortcuts.get("command.Brush"), Some(&vec![chord.clone()]), "window A saved its key");
+
+        b.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
+        b.finish_host_requests(|_| {});
+
+        let saved = Settings::restore(&layer_host::storage::read_saved_settings(&roots.settings()).unwrap());
+        assert_eq!(saved.theme, Some(Theme::Dark), "window B's theme is saved");
+        assert_eq!(saved.shortcuts.get("command.Brush"), Some(&vec![chord.clone()]), "window A's key survives window B's save");
+        assert_eq!(b.state().settings.shortcuts.get("command.Brush"), Some(&vec![chord.clone()]), "window B adopts the merged shortcuts");
+
+        let half_recorded = KeyChord::new("j", Modifiers { command: false, shift: true, alt: true });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: "command.Eraser".into() } });
+        a.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: half_recorded.clone() } });
+        a.turn();
+        let disk_before_reload = std::fs::read(roots.settings()).unwrap();
+
+        a.hold_storage(true);
+        a.send(OwnerMsg::WindowActivated);
+        a.turn();
+        assert_eq!(a.state().settings.theme, None, "window activation reloads on the worker lane, not the UI thread");
+        assert!(a.host_requests_busy(), "reload waits on the file worker");
+        a.hold_storage(false);
+        a.finish_host_requests(|_| {});
+        assert_eq!(a.state().settings.theme, Some(Theme::Dark), "window A picks up window B's theme when activated");
+        assert_eq!(a.state().settings.shortcuts.get("command.Brush"), Some(&vec![chord.clone()]));
+        assert_eq!(std::fs::read(roots.settings()).unwrap(), disk_before_reload, "reloading on activation never writes the file");
+        assert!(a.state().settings_open && a.state().preferences.page == SettingsPage::Shortcuts, "reloading keeps Preferences open on its page");
+        assert_eq!(a.state().preferences.capture.as_ref().and_then(|c| c.chord.as_ref()), Some(&half_recorded), "reloading keeps a half-recorded key");
+
+        a.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) });
+        a.finish_host_requests(|_| {});
+        b.send(OwnerMsg::WindowActivated);
+        b.finish_host_requests(|_| {});
+        assert_eq!(b.state().settings.theme, Some(Theme::Light), "window B picks up window A's later theme change");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_settings_save_keeps_the_existing_file_and_reports_the_save_error() {
+        use layer_ui::{KeyChord, Modifiers, PreferenceAction, Settings, SettingsPage, Theme};
+        let dir = std::env::temp_dir().join(format!("capy-oversized-settings-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+
+        let base = Settings { theme: Some(Theme::Dark), ..Default::default() };
+        let mut raw = serde_json::to_value(&base).unwrap();
+        let probe = serde_json::to_string_pretty(&raw).unwrap();
+        let pad_len = Settings::MAX_FILE_BYTES - probe.len() - 32;
+        raw["pad"] = serde_json::Value::String("x".repeat(pad_len));
+        let original = serde_json::to_string_pretty(&raw).unwrap();
+        assert!(original.len() <= Settings::MAX_FILE_BYTES && original.len() + 64 > Settings::MAX_FILE_BYTES);
+        std::fs::write(roots.settings(), &original).unwrap();
+
+        let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        owner.turn();
+        assert_eq!(owner.state().settings.theme, Some(Theme::Dark));
+
+        let chord = KeyChord::new("k", Modifiers { command: false, shift: true, alt: true });
+        owner.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts });
+        owner.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: "command.Brush".into() } });
+        owner.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord } });
+        owner.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } });
+        owner.finish_host_requests(|_| {});
+
+        assert_eq!((owner.pending_requests(), owner.host_error()), (0, None));
+        let notice = owner.notice().expect("oversized save shows the save error notice");
+        assert!(notice.contains("Cannot save preferences"), "unexpected notice: {notice}");
+        assert_eq!(std::fs::read_to_string(roots.settings()).unwrap(), original, "existing settings file stays intact");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settings_change_reaches_the_snapshot_when_a_workspace_tick_follows() {
         let language_choice = |lang: layer_ui::UiLanguage| {
             layer_ui::UiLanguage::ALL.iter().position(|shipped| *shipped == lang).unwrap() as u32 + 1
@@ -8034,7 +8142,8 @@ mod tests {
         let saved = session.state().requests.iter().rev().find_map(|request| match &request.kind {
             HostRequestKind::SaveSettings { settings } => Some(settings.clone()), _ => None,
         }).expect("a preference edit asks the host to save settings");
-        store.write(&saved).unwrap();
+        let base = Settings::restore_localized(&released, &localization);
+        store.write_changes(&base, &saved).unwrap();
         let written = store.read().unwrap();
         assert_eq!(Settings::restore_localized(&written, &localization), *saved);
         assert_ne!(*saved, Settings::restore_localized(&released, &localization));

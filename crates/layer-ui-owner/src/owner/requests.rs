@@ -40,6 +40,8 @@ struct RequestId {
 
 enum ResultKind {
     Action(Result<(), String>),
+    SettingsSaved { attempted: Box<layer_ui::Settings>, result: Result<String, String> },
+    SettingsLoaded { generation: u64, saved: Option<String> },
     Reused(Option<SaveDestination>, Chooser),
     Picked(Result<FileChoice, ServiceError>),
     Cancelled,
@@ -582,6 +584,10 @@ pub(super) struct HostRequests {
     next_brush_stage: u64,
     staged_backup: Option<(u64, ReadBrushes)>,
     kept: HashMap<u64, KeptFile>,
+    settings_base: layer_ui::Settings,
+    settings_saving: Option<RequestId>,
+    settings_gen: u64,
+    settings_reload_in_flight: bool,
 }
 
 pub(super) async fn stage_brush_handles(
@@ -624,7 +630,8 @@ impl HostRequests {
         Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_probes: Arc::new(()),
             export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, worker_jobs: HashMap::new(), owner, comp, services, platform, memory_budget,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
-            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new() })
+            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new(),
+            settings_base: layer_ui::Settings::default(), settings_saving: None, settings_gen: 0, settings_reload_in_flight: false })
     }
 
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
@@ -771,12 +778,51 @@ impl HostRequests {
     }
 
     fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
+        if self.settings_saving == Some(*id) {
+            self.settings_saving = None;
+        }
         self.worker_jobs.remove(id);
         self.progress.remove(id);
         self.running.remove(id)
     }
 
-    pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
+    pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() || self.settings_reload_in_flight }
+
+    pub(super) fn note_settings_restored(&mut self, settings: &layer_ui::Settings) {
+        self.settings_base = settings.clone();
+        self.settings_gen = self.settings_gen.wrapping_add(1);
+    }
+
+    fn has_pending_settings_save(&self, tabs: &Tabs, active: &Session) -> bool {
+        let queued = |session: &Session| {
+            session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. }))
+        };
+        queued(active) || tabs.entries.values().any(|entry| entry.parked.as_deref().is_some_and(queued))
+    }
+
+    pub(super) fn reload_saved_settings(&mut self, tabs: &Tabs, active: &Session) {
+        if self.settings_reload_in_flight || self.settings_saving.is_some() || self.has_pending_settings_save(tabs, active) {
+            return;
+        }
+        self.settings_reload_in_flight = true;
+        let generation = self.settings_gen;
+        let services = self.services.clone();
+        let owner = self.owner.clone();
+        self.worker.request(
+            || false,
+            move || services.settings_store().ok().flatten().and_then(|store| store.read()),
+            move |outcome| {
+                let saved = match outcome {
+                    Outcome::Done(saved) => saved,
+                    Outcome::Cancelled | Outcome::Failed(_) => None,
+                };
+                owner.send(OwnerMsg::HostCompleted(HostCompletion {
+                    id: RequestId { tab: 0, drawing: 0, request: 0 },
+                    result: ResultKind::SettingsLoaded { generation, saved },
+                }));
+            },
+        );
+    }
 
     pub(super) fn retire_lanes(&mut self) {
         (self.worker, self.previews) = (ctk_runtime::platform::stopped_lane(), ctk_runtime::platform::stopped_lane());
@@ -1505,12 +1551,24 @@ impl HostRequests {
             let services = self.services.clone();
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
-                    let (settings, localization) = (settings.clone(), session.localization().clone());
-                    self.submit(id, move || ResultKind::Action(services.settings_store().and_then(|store| store
-                        .ok_or_else(|| layer_ui::DocumentDeliveryMessage::SavePreferences {
-                            detail: localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string(),
-                        }.message(&localization))?
-                        .write(&settings))));
+                    if self.settings_saving.is_some() {
+                        continue;
+                    }
+                    self.settings_saving = Some(id);
+                    self.settings_gen = self.settings_gen.wrapping_add(1);
+                    let (base, next, localization) = (self.settings_base.clone(), (**settings).clone(), session.localization().clone());
+                    let attempted = Box::new(next.clone());
+                    self.submit(id, move || {
+                        let result = services
+                            .settings_store()
+                            .and_then(|store| {
+                                store
+                                    .ok_or_else(|| localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string())?
+                                    .write_changes(&base, &next)
+                            })
+                            .map_err(|detail| layer_ui::DocumentDeliveryMessage::SavePreferences { detail }.message(&localization));
+                        ResultKind::SettingsSaved { attempted, result }
+                    });
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
@@ -1795,6 +1853,48 @@ impl HostRequests {
     pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
+        if let ResultKind::SettingsLoaded { generation, saved } = completion.result {
+            self.settings_reload_in_flight = false;
+            if generation != self.settings_gen || self.settings_saving.is_some() || self.has_pending_settings_save(tabs, active) {
+                return Ok(None);
+            }
+            let Some(text) = saved else { return Ok(None) };
+            let loaded = layer_ui::Settings::restore_for(active.state().platform, &text, active.localization());
+            self.settings_base = loaded.clone();
+            if loaded == active.state().settings {
+                return Ok(None);
+            }
+            return Ok(Some(active.dispatch(UiAction::RestoreSettings { settings: Box::new(loaded) })?));
+        }
+        if let ResultKind::SettingsSaved { attempted, result } = completion.result {
+            let Some(_) = self.retire(&id) else { return Ok(None) };
+            let (error, merged_text) = match result {
+                Ok(text) => (None, Some(text)),
+                Err(error) => (Some(error), None),
+            };
+            let mut change = UiChange::default();
+            if let Some((session, selected)) = requester(tabs, active, id) {
+                let done = session.dispatch(UiAction::CompleteRequest { id: id.request, error })?;
+                if selected { change = done; }
+            }
+            if let Some(text) = merged_text {
+                if self.has_pending_settings_save(tabs, active) {
+                    self.settings_base = *attempted;
+                } else {
+                    let merged = layer_ui::Settings::restore_for(active.state().platform, &text, active.localization());
+                    self.settings_base = merged.clone();
+                    if merged != active.state().settings {
+                        let restored = active.dispatch(UiAction::RestoreSettings { settings: Box::new(merged) })?;
+                        change = change.merged(restored);
+                    }
+                }
+            }
+            if change.regions == 0 && change.revision == 0 && active.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })) {
+                change.regions = layer_ui::regions::HOST;
+                change.revision = active.state().revision;
+            }
+            return Ok((change.regions != 0 || change.revision != 0).then_some(change));
+        }
         if let ResultKind::PaperLibrary(task, papers, tips) = completion.result {
             let papers = task.adopt(active, papers, false)?;
             return Ok(task.adopt(active, tips, false)?.or(papers));
@@ -2130,7 +2230,7 @@ impl HostRequests {
                 }
                 Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             },
-            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) | ResultKind::BrushPicked { .. } | ResultKind::BrushBackupStaged { .. } | ResultKind::BrushAssetsAdmitted(_) | ResultKind::ExportBytesChosen { .. } | ResultKind::ExportPackageDone(_) => unreachable!(),
+            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) | ResultKind::SettingsSaved { .. } | ResultKind::SettingsLoaded { .. } | ResultKind::BrushPicked { .. } | ResultKind::BrushBackupStaged { .. } | ResultKind::BrushAssetsAdmitted(_) | ResultKind::ExportBytesChosen { .. } | ResultKind::ExportPackageDone(_) => unreachable!(),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
