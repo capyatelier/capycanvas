@@ -1622,6 +1622,7 @@ fn deferred_transform_preview_navigator_preserves_coarse_artwork() {
             bounds: [0., 0., size[0] as f32, size[1] as f32], clip: None,
             work_area: [[-1000.; 2]; 4], outline_linear: [0.; 3], scale: 1., opacity: 1.,
         }]);
+        pollster::block_on(presenter.prepare(r)).unwrap();
         let (texture, target) = create_color_target(&r.device, size, "placement navigator oracle");
         presenter.present_overviews(r, &target, size).unwrap();
         pixels(r, &texture)
