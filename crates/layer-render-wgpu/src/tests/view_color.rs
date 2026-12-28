@@ -227,7 +227,7 @@ fn the_color_glass_and_its_ring_take_the_radius_they_are_given() {
             if distance > radius + 1. {
                 assert_eq!(pixel, &bare[at..at + 4], "{radius}: nothing {distance} from the center");
             } else if (6. ..inner - 1.).contains(&distance) {
-                close(pixel, bare[at..at + 4].try_into().unwrap(), &format!("{radius}: the artwork {distance} from the center"));
+                close(pixel, [66, 175, 19, 255], &format!("{radius}: the artwork {distance} from the center"));
             } else if (inner + 2. ..radius - 2.).contains(&distance) {
                 close(pixel, if y < 128 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }, &format!("{radius}: the ring {distance} from the center"));
             }
