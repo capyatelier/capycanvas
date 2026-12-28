@@ -5,7 +5,6 @@
 //! undo step.
 use super::*;
 use layer_core::{RetouchLayerRefusal, SeparationFilters};
-use layer_engine::ScenePreview;
 use layer_core::authored::*;
 
 /// The radius Frequency Separation opens with.
@@ -107,12 +106,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let index = stack.entries.iter().position(|h| *h == draft.target).ok_or("The preview layer was removed")?;
             stack.entries.insert(index, handle);
             let preview = super::selection_pixels::derived_document(doc, artwork)?;
-            #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
-            let scene = std::sync::Arc::new(preview.scene().snapshot());
-            self.claim_scene_preview(
-                super::filter_trial::ScenePreviewOwner::FrequencySeparation,
-                ScenePreview { above: draft.target, scene, full_replace: false },
-            );
+            self.claim_scene_preview(super::filter_trial::ScenePreviewOwner::FrequencySeparation, draft.target, preview.scene().snapshot());
         }
         self.state.layer_tools.frequency_separation = self.frequency_separation_view();
         Ok(())

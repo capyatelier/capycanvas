@@ -1051,11 +1051,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             let handle = candidate.scene().vector_handle(*layer)?;
             let object = candidate.artwork.vectors.get_mut(handle)?;
             *object = laid.written_to(object, *item).ok()?;
-            Some(layer_engine::ScenePreview { above: *layer, scene: Arc::new(candidate.scene().snapshot()), full_replace: false })
+            Some((*layer, candidate.scene().snapshot()))
         });
         self.typing.over_picture = wanted.map(|(_, laid)| (stamp, laid));
         match preview {
-            Some(preview) => self.claim_scene_preview(ScenePreviewOwner::OpenText, preview),
+            Some((above, scene)) => self.claim_scene_preview(ScenePreviewOwner::OpenText, above, scene),
             None => self.release_scene_preview(ScenePreviewOwner::OpenText),
         }
         self.layer_interaction.changed = true;

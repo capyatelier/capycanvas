@@ -541,9 +541,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if edge.view == EdgeView::Original { return self.hide_edge_view(); }
         match self.edge_view_scene() {
             Ok((scene, above, preview)) => {
-                #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
-                let scene = Arc::new(scene);
-                self.claim_scene_preview(ScenePreviewOwner::RefineEdge, layer_engine::ScenePreview { above, scene, full_replace: false });
+                self.claim_scene_preview(ScenePreviewOwner::RefineEdge, above, scene);
                 self.engine.set_fill_preview(preview);
             }
             Err(cause) => self.notify(cause),

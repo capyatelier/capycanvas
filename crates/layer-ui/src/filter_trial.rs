@@ -282,14 +282,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn claim_scene_preview(
         &mut self,
         owner: ScenePreviewOwner,
-        preview: layer_engine::ScenePreview,
+        above: OccurrenceHandle,
+        scene: layer_core::SceneSnapshot,
     ) {
         if owner != ScenePreviewOwner::FilterTrial && self.filter_trial.is_some() {
             let _ = self.discard_filter_trial_internal();
         }
         if owner != ScenePreviewOwner::OpenText { self.typing.preview_replaced(); }
         self.scene_preview_owner = Some(owner);
-        self.engine.set_scene_preview(Some(preview));
+        #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
+        let scene = Arc::new(scene);
+        self.engine.set_scene_preview(Some(layer_engine::ScenePreview { above, scene, full_replace: owner == ScenePreviewOwner::ImportCompare }));
     }
 
     pub(crate) fn release_scene_preview(&mut self, owner: ScenePreviewOwner) {
@@ -351,14 +354,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .map(|(target, operation)| (MASK_PREVIEW_TAG | trial.plan_generation, target, operation))
                 })
                 .flatten();
-            #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared scene ownership includes single-threaded Wasm Liquify fields"))]
-            let scene = Arc::new(trial.candidate.scene().snapshot());
-            (trial.plan.occurrence, scene, mask_preview)
+            (trial.plan.occurrence, trial.candidate.scene().snapshot(), mask_preview)
         };
-        self.claim_scene_preview(
-            ScenePreviewOwner::FilterTrial,
-            layer_engine::ScenePreview { above, scene, full_replace: false },
-        );
+        self.claim_scene_preview(ScenePreviewOwner::FilterTrial, above, scene);
         if install_mask {
             let preview = mask_preview.map(|(transaction, target, operation)| {
                 layer_render::FillPreview { transaction, revision: 0, target, operations: vec![operation] }

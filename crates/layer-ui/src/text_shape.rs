@@ -2,7 +2,6 @@ use super::*;
 use super::{filter_handles::{append_handle_marker, filter_handle_contains}, filter_trial::{FilterTrialBase, ScenePreviewOwner}, text_layout_queue::{TextChange, TextEditMode}, transform_frame::translation};
 use layer_core::{Document, Perspective, Point, PerspectiveFace, authored::{Affine64, text::{FrameKind, ResultMode, StepOp, TextItem, TextState}, vector::{BEND_STYLES, ItemId, VectorObject, map::{PlaneMap, bend_limits}}}};
 use layer_render::CursorSegment;
-use std::sync::Arc;
 
 pub(crate) const TEXT_BEND: &str = "text_bend";
 const OPENING_BEND: f64 = 0.3;
@@ -238,8 +237,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(handle) = draft.candidate.scene().vector_handle(draft.layer) else { return };
         let Some(slot) = draft.candidate.artwork.vectors.get_mut(handle) else { return };
         *slot = draft.shown.clone();
-        let preview = layer_engine::ScenePreview { above: draft.layer, scene: Arc::new(draft.candidate.scene().snapshot()), full_replace: false };
-        self.claim_scene_preview(ScenePreviewOwner::TextShape, preview);
+        let (above, scene) = (draft.layer, draft.candidate.scene().snapshot());
+        self.claim_scene_preview(ScenePreviewOwner::TextShape, above, scene);
         self.layer_interaction.changed = true;
     }
 
