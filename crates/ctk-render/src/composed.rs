@@ -243,12 +243,10 @@ pub type ChromeAcceptance = Box<dyn FnOnce() + Send + 'static>;
 pub type ChromeAcceptance = Box<dyn FnOnce() + 'static>;
 
 #[derive(Clone)]
-struct AcceptanceSlot(
-    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Wasm chrome is single-threaded"))]
-    Arc<Mutex<Option<ChromeAcceptance>>>,
-);
+struct AcceptanceSlot(Arc<Mutex<Option<ChromeAcceptance>>>);
 
 impl AcceptanceSlot {
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Wasm chrome is single-threaded"))]
     fn new(accept: ChromeAcceptance) -> Self {
         Self(Arc::new(Mutex::new(Some(accept))))
     }
