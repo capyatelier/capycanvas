@@ -405,6 +405,8 @@ fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut f
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 pub(super) const IN_FLIGHT: usize = 16;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+const STILL_IN_FLIGHT: usize = 2;
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 const QUIET_TURNS_FOR_IDLE_ADMIT: u8 = 2;
 pub(super) const QUIET: Duration = Duration::from_millis(200);
 pub(super) const BACKGROUND_QUIET: Duration = Duration::from_secs(1);
@@ -474,6 +476,8 @@ struct Queue<W> {
     finished: u64,
     #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
     present_count: u64,
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    still_from: Option<Instant>,
     last_activity: Option<Instant>,
     required: usize,
     ordered: usize,
@@ -491,6 +495,8 @@ impl<W> Queue<W> {
             finished: 0,
             #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
             present_count: 0,
+            #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+            still_from: None,
             last_activity: None,
             required: 0,
             ordered: 0,
@@ -501,8 +507,13 @@ impl<W> Queue<W> {
         }
     }
     #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
-    fn note_present(&mut self) {
+    fn note_present(&mut self, now: Instant) {
         self.present_count = self.present_count.saturating_add(1);
+        self.still_from = Some(now + BACKGROUND_QUIET);
+    }
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    fn note_input(&mut self, now: Instant) {
+        self.still_from = self.still_from.map(|still| still.max(now + QUIET));
     }
     #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
     fn await_next_present(&mut self, queued_after: u64) {
@@ -524,7 +535,16 @@ impl<W> Queue<W> {
         id
     }
     fn input(&mut self) {
+        #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+        self.note_input(Instant::now());
+        self.active();
+    }
+    fn active(&mut self) {
         self.last_activity = Some(Instant::now());
+    }
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    fn still(&self, now: Instant) -> bool {
+        self.still_from.is_some_and(|still| still <= now)
     }
     fn remaining(&self, class: Class, now: Instant) -> Duration {
         let quiet = if class == Class::Visible {
@@ -693,7 +713,7 @@ impl<W> Queue<W> {
         if class.required() {
             self.required -= 1;
             self.ordered -= usize::from(!independent);
-            self.input();
+            self.active();
         } else {
             self.optional -= 1;
         }
@@ -702,7 +722,7 @@ impl<W> Queue<W> {
             .get(&key)
             .is_some_and(|entry| entry.class.required())
         {
-            self.input();
+            self.active();
         }
         let error = match result {
             Ok(()) => None,
@@ -867,18 +887,21 @@ impl FramePacer {
         }
         true
     }
-    fn note_present<W>(&mut self, queue: &mut Queue<W>) {
-        queue.note_present();
+    fn note_present<W>(&mut self, queue: &mut Queue<W>, now: Instant) {
+        queue.note_present(now);
         self.quiet_turns = 0;
     }
     fn has_new_present<W>(&self, queue: &Queue<W>, key: Key) -> bool {
         queue.present_count > self.admitted_present
             && queue.present_count > queue.entries[&key].queued_present
     }
+    fn slots<W>(queue: &Queue<W>, key: Key, now: Instant) -> usize {
+        if queue.entries[&key].class.required() && queue.still(now) { STILL_IN_FLIGHT } else { 1 }
+    }
     fn can_advance<W>(&self, queue: &Queue<W>, now: Instant) -> bool {
         queue
             .admissible(now, true)
-            .is_some_and(|key| queue.in_flight() == 0 || self.has_new_present(queue, key))
+            .is_some_and(|key| queue.in_flight() < Self::slots(queue, key, now) || self.has_new_present(queue, key))
     }
     fn wake_delay<W>(&self, queue: &Queue<W>, now: Instant) -> Option<Duration> {
         (queue.in_flight() == 0).then(|| queue.wake_in(now)).flatten()
@@ -904,11 +927,13 @@ impl FramePacer {
             self.quiet_turns = 0;
             return None;
         };
+        let slots = Self::slots(queue, key, now);
         if !self.has_new_present(queue, key) {
-            if present_pending || queue.in_flight() != 0 {
+            if present_pending || slots == 1 && queue.in_flight() != 0 {
                 self.quiet_turns = 0;
                 return None;
             }
+            if queue.in_flight() >= slots { return None; }
             self.last_frame_serial = Some(serial);
             self.quiet_turns = self.quiet_turns.saturating_add(1);
             if self.quiet_turns < QUIET_TURNS_FOR_IDLE_ADMIT {
@@ -918,7 +943,7 @@ impl FramePacer {
         let job = queue.take(now, allow_optional)?;
         self.last_frame_serial = Some(serial);
         self.admitted_present = queue.present_count;
-        self.quiet_turns = 0;
+        if slots == 1 { self.quiet_turns = 0; }
         Some(job)
     }
     fn next_frame_wake<W>(&self, queue: &Queue<W>, now: Instant, now_ns: u64) -> CompileFrameWake {
@@ -971,9 +996,11 @@ pub mod web_pacer {
         }
 
         pub fn note_present(&mut self, now: Instant) {
-            self.pacer.note_present(&mut self.queue);
+            self.pacer.note_present(&mut self.queue, now);
             self.wake_if_needed(now);
         }
+
+        pub fn input(&mut self, now: Instant) { self.queue.note_input(now); }
 
         pub fn declare_required(&mut self, recipe: usize, now: Instant) {
             let demand = Demand { owner: self.owner, generation: None, class: Class::Required, wait: true };

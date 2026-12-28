@@ -849,9 +849,6 @@ impl WgpuRasterizer {
         generation: u64,
     ) -> Result<(), GpuRasterError> {
         let mut current = Needs::default();
-        if let Some(native) = &self.native_edit {
-            current.compute.extend(native.required_pipelines(document.composition().color.depth).cloned());
-        }
         if transform {
             current.transform(self);
         }
@@ -879,6 +876,11 @@ impl WgpuRasterizer {
             strokes.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, reach, mask, true);
         }
         strokes.require_generation(&startup.compiler, STARTUP_BRUSH, generation);
+        if let Some(native) = &self.native_edit {
+            let saving: Vec<_> = native.required_pipelines(document.composition().color.depth).cloned().collect();
+            startup.compiler.require(&saving, VALIDATION);
+            current.compute.extend(saving);
+        }
         let mut eraser = Needs::default();
         eraser.stroke(self, erasing, reach, mask, true);
         for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {

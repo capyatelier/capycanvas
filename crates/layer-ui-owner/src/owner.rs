@@ -15283,6 +15283,8 @@ mod tests {
         }
 
         struct Harness {
+            clock: Arc<BrowserClock>,
+            opened: web_time::Instant,
             owner: super::fixture::OwnerFixture,
             app: crate::capy_app::CapyCtkApp,
             scheduler: WebCompileScheduler,
@@ -15304,6 +15306,12 @@ mod tests {
             content_waker: Option<Arc<dyn LoopWaker>>,
             ui_waker: Option<Arc<dyn LoopWaker>>,
             comp_waker: Option<Arc<dyn LoopWaker>>,
+        }
+
+        impl Harness {
+            fn now(&self) -> web_time::Instant {
+                self.opened + std::time::Duration::from_nanos(self.clock.now_ns())
+            }
         }
 
         thread_local! {
@@ -15339,6 +15347,8 @@ mod tests {
 
         HARNESS.with(|slot| {
             *slot.borrow_mut() = Some(Harness {
+                clock: clock.clone(),
+                opened: web_time::Instant::now(),
                 owner,
                 app,
                 scheduler: pacer,
@@ -15405,7 +15415,7 @@ mod tests {
             fn render(&mut self) -> Option<u64> {
                 let frame = self.0.host_frame();
                 with_harness(|h| {
-                    let now = web_time::Instant::now();
+                    let now = h.now();
                     if let Some(frame) = frame {
                         for job in h.scheduler.set_hidden(!frame.visible, now) {
                             h.log.push(Event::CompileStart { serial: frame.serial, recipe: job.recipe });
@@ -15502,7 +15512,7 @@ mod tests {
                 let frame = self.0.host_frame()?;
                 let now_ns = self.0.now_ns();
                 with_harness(|h| {
-                    let now = web_time::Instant::now();
+                    let now = h.now();
                     if !frame.visible {
                         for job in h.scheduler.set_hidden(true, now) {
                             h.log.push(Event::CompileStart { serial: frame.serial, recipe: job.recipe });
@@ -15615,7 +15625,7 @@ mod tests {
             with_harness(|h| {
                 let running = h.in_flight.remove(0);
                 let before_len = h.log.len();
-                assert!(h.scheduler.finish(running, web_time::Instant::now()).is_empty());
+                assert!(h.scheduler.finish(running, h.now()).is_empty());
                 assert_eq!(h.log.len(), before_len);
             });
             let first_idle_wake = run_frame(true);
@@ -15645,7 +15655,7 @@ mod tests {
         let pencil_preset = DefaultBrushPreset::Pencil as u32;
         let next_serial = clock.host_frame().unwrap().serial + 1;
         with_harness(|h| {
-            let now = web_time::Instant::now();
+            let now = h.now();
             for job in std::mem::take(&mut h.in_flight) {
                 assert!(h.scheduler.finish(job, now).is_empty());
             }
@@ -15684,7 +15694,7 @@ mod tests {
         let paintbrush_preset = DefaultBrushPreset::Paintbrush as u32;
         let defer_serial = clock.host_frame().unwrap().serial + 1;
         with_harness(|h| {
-            let now = web_time::Instant::now();
+            let now = h.now();
             for job in std::mem::take(&mut h.in_flight) {
                 assert!(h.scheduler.finish(job, now).is_empty());
             }
@@ -15722,7 +15732,7 @@ mod tests {
 
         let watercolor_preset = DefaultBrushPreset::WatercolorWash as u32;
         with_harness(|h| {
-            let now = web_time::Instant::now();
+            let now = h.now();
             for job in std::mem::take(&mut h.in_flight) {
                 assert!(h.scheduler.finish(job, now).is_empty());
             }
@@ -15761,7 +15771,7 @@ mod tests {
         let _ = run_frame(false);
         with_harness(|h| {
             assert_eq!(h.in_flight.len(), 4, "hidden tab must admit remaining compiles unpaced: {:?}", h.log);
-            let now = web_time::Instant::now();
+            let now = h.now();
             for job in std::mem::take(&mut h.in_flight) {
                 assert!(h.scheduler.finish(job, now).is_empty());
             }

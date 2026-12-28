@@ -45,7 +45,7 @@ pub(crate) fn ordered_demands(scope: &Scope, class: Class) -> Vec<usize> {
 }
 
 #[test]
-fn startup_admits_glass_display_and_edit_before_brush_in_both_lighting_states() {
+fn startup_admits_glass_and_display_then_the_brush_then_the_edit_in_both_lighting_states() {
     let color = Default::default();
     let reference = crate::WgpuRasterizer::new_native_headless(color).unwrap();
     for lit in [false, true] {
@@ -74,9 +74,12 @@ fn startup_admits_glass_display_and_edit_before_brush_in_both_lighting_states() 
             entries.into_iter().map(|(key, entry)| (*key, entry.class)).collect::<Vec<_>>()
         });
         let first_brush = ordered.iter().position(|(_, c)| *c == Class::StartupBrush).expect("startup brush work queued");
-        assert!(first_brush > 0, "lit={lit}: glass, display and edit precede brush");
+        assert!(first_brush > 0, "lit={lit}: glass and display precede brush");
         assert!(ordered[..first_brush].iter().all(|(_, c)| *c == Class::Required));
-        assert!(ordered[first_brush..].iter().all(|(_, c)| *c == Class::StartupBrush));
+        let edit: Vec<_> = renderer.native_edit.as_ref().unwrap().required_pipelines(document.composition().color.depth)
+            .map(|pipe| (Key::Recipe(pipe.identity()), Class::Validation)).collect();
+        assert!(!edit.is_empty() && ordered.ends_with(&edit), "lit={lit}: the edit follows the brush");
+        assert!(ordered[first_brush..ordered.len() - edit.len()].iter().all(|(_, c)| *c == Class::StartupBrush));
         let backdrop = presenter.backdrop.as_ref().unwrap();
         for pipe in backdrop.pipelines().chain(backdrop.quarter_pipelines()) {
             assert!(requested(&renderer.compilation, pipe, Class::Required));

@@ -71,7 +71,7 @@ impl Coordinator {
         if self.pacer.borrow_mut().set_hidden(&self.queue.borrow(), hidden) { self.notify(); }
     }
     fn note_present(&self) {
-        self.pacer.borrow_mut().note_present(&mut self.queue.borrow_mut());
+        self.pacer.borrow_mut().note_present(&mut self.queue.borrow_mut(), Instant::now());
         self.wake_frame_if_needed();
     }
     fn step_frame(self: &Arc<Self>, serial: u64, now_ns: u64, present_pending: bool) -> CompileFrameWake {

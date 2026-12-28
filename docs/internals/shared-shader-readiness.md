@@ -22,13 +22,12 @@ Every host declares startup dependencies in one batch and generation advance:
 full presenter glass (base plus quarters for glass themes; base Required with
 quarters warmed at Ordered for opaque or high-contrast themes), then the drawing display set (scene,
 display effects, paper lighting and the current lit/unlit viewport pipeline),
-then edit commit pipelines (`current`: native writeback, live transform and
-retouch), and finally the selected brush's stroke kernels, helpers, masks and
-brush papers in a generation-scoped startup-brush class behind Required and
-ahead of Validation. A later Required demand (HDR or presenter replacement,
-open transform, paper lighting or document switch) preempts queued brush work,
-and a brush switch drops unstarted demands from the older generation. The
-physical eraser's own kernels compile at Visible priority and deferred
+then live transform and retouch, then the selected brush's stroke kernels,
+helpers, masks and brush papers in a generation-scoped startup-brush class
+behind Required, and finally native writeback at Validation. A later Required
+demand (HDR or presenter replacement, open transform, paper lighting or document
+switch) preempts queued brush work, and a brush switch drops unstarted demands
+from the older generation. The physical eraser's own kernels compile at Visible priority and deferred
 watercolor kernels at Ordered priority. The launch cover waits for the drawing
 and glass, not the brush. Native document dependencies include the display
 hierarchy's reduction kernels. Transform, warp, region tools and other brushes
@@ -132,10 +131,12 @@ resample pipelines the Move drag draws with, before capturing pixels; a frame
 skips standby until those handles are ready. Selecting pixels on a reduced view
 does not compile pipelines on the render owner or block the current canvas.
 
-The browser admits one optional pipeline per task. It keeps up to 16 required
-pipelines in flight, and each one frees its slot when it resolves, so the next
-starts without waiting for the rest. Requested brush masks publish
-when their generation jobs finish. Brush readiness includes their upload. Startup
+The browser starts one optional pipeline at a time and one required pipeline
+after each presented frame, with up to 16 in flight. While no frame waits to be
+presented, one required pipeline runs at a time, and two once a second has passed
+since the last presented frame and 200 ms since the last input: WebKit holds back
+a frame until every pipeline in flight is ready. Requested brush masks publish when
+their generation jobs finish. Brush readiness includes their upload. Startup
 completion describes current dependencies and host catalog admission, not the entire
 tool catalog.
 Retouch shader handles survive tool changes; unused source pixels and healing

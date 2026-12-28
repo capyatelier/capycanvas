@@ -741,3 +741,45 @@ fn web_compile_pacer_quiet_turns_wait_until_in_flight_settles() {
     assert!(scheduler.finish(last, now).is_empty());
     assert_eq!(scheduler.pending_required(), 0);
 }
+
+#[test]
+fn web_compile_pacer_starts_two_at_once_when_neither_the_picture_nor_the_pointer_moves() {
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(|| {}));
+    let start = Instant::now();
+    for recipe in 0..9 {
+        scheduler.declare_required(recipe, start);
+    }
+    let (mut serial, mut running) = (0, Vec::new());
+    let mut starts = |scheduler: &mut web_pacer::WebCompileScheduler, now: Instant, pending: [bool; 3]| {
+        while scheduler.in_flight() > 1 {
+            scheduler.finish(running.remove(0), now);
+        }
+        pending.map(|present_pending| {
+            serial += 1;
+            let (started, _) = scheduler.step_frame(serial, now, 0, present_pending);
+            running.extend(started);
+            started.map(|job| job.recipe)
+        })
+    };
+    let turns = [false; 3];
+
+    let mut now = start + BACKGROUND_QUIET;
+    assert_eq!(starts(&mut scheduler, now, turns), [None, Some(0), None]);
+    scheduler.input(now);
+    now += BACKGROUND_QUIET;
+    assert_eq!(starts(&mut scheduler, now, turns), [None; 3], "one at a time until a picture is shown");
+
+    scheduler.note_present(now);
+    assert_eq!(starts(&mut scheduler, now, turns), [Some(1), None, None]);
+    now += BACKGROUND_QUIET - Duration::from_millis(1);
+    assert_eq!(starts(&mut scheduler, now, turns), [None; 3], "the picture may still move");
+    now += Duration::from_millis(1);
+    assert_eq!(starts(&mut scheduler, now, [true, true, true]), [None; 3], "a frame that waits to be shown goes first");
+    assert_eq!(starts(&mut scheduler, now, turns), [None, Some(2), None]);
+    assert_eq!(starts(&mut scheduler, now, turns), [Some(3), None, None], "a free place is taken on the next turn");
+
+    scheduler.input(now);
+    assert_eq!(starts(&mut scheduler, now, turns), [None; 3], "after input nothing starts beside a running compile");
+    now += QUIET;
+    assert_eq!(starts(&mut scheduler, now, turns), [None, Some(4), None]);
+}
