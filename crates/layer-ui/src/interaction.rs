@@ -324,11 +324,15 @@ pub enum NavigationMode {
     Rotate,
     BrushSize,
     BrushSizeFromSmallest,
+    BrushDiameter,
+    BrushDiameterFromSmallest,
     PickLayer,
     StraightLine,
 }
 impl NavigationMode {
-    pub(crate) const fn resizes_brush(self) -> bool { matches!(self, Self::BrushSize | Self::BrushSizeFromSmallest) }
+    pub(crate) const fn resizes_brush(self) -> bool { matches!(self, Self::BrushSize | Self::BrushSizeFromSmallest) || self.drags_diameter() }
+    pub(crate) const fn drags_diameter(self) -> bool { matches!(self, Self::BrushDiameter | Self::BrushDiameterFromSmallest) }
+    pub(crate) const fn starts_from_smallest(self) -> bool { matches!(self, Self::BrushSizeFromSmallest | Self::BrushDiameterFromSmallest) }
 }
 
 #[derive(Clone, Copy)]

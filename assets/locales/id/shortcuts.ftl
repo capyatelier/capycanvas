@@ -65,7 +65,14 @@ shortcut-shift = Shift
 shortcut-space = Spasi
 
 shortcut-brush-size = Ukuran kuas { $value }
-shortcut-brush-size-from-smallest = Ukuran kuas (mulai dari yang terkecil)
+shortcut-brush-radius = Ukuran kuas menurut radius
+shortcut-brush-radius-apps = Seperti di Photoshop dan Clip Studio Paint
+shortcut-brush-diameter = Ukuran kuas menurut diameter
+shortcut-brush-diameter-apps = Seperti di Krita
+shortcut-brush-radius-from-smallest = Ukuran kuas menurut radius (mulai dari yang terkecil)
+shortcut-brush-radius-from-smallest-apps = Salah satu opsi di Clip Studio Paint dan GIMP
+shortcut-brush-diameter-from-smallest = Ukuran kuas menurut diameter (mulai dari yang terkecil)
+shortcut-brush-diameter-from-smallest-apps = Seperti di PaintTool SAI dan GIMP
 
 shortcut-brush-opacity = Opasitas kuas { $value }%
 

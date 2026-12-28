@@ -417,7 +417,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     self.navigation_gesture(center, center, 1., delta, true)
                 }
-                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest | NavigationMode::PickLayer | NavigationMode::StraightLine => Ok(UiChange::default()),
+                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest | NavigationMode::BrushDiameter
+                | NavigationMode::BrushDiameterFromSmallest | NavigationMode::PickLayer | NavigationMode::StraightLine => Ok(UiChange::default()),
             };
         }
         if phase != ContactPhase::Up { return Ok(UiChange::default()); }

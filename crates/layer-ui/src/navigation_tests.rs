@@ -221,7 +221,7 @@ mod navigation_controls {
             let mut settings = s.state.settings.clone();
             crate::keymaps::select(&mut settings, "krita").unwrap();
             s.apply_settings(settings).unwrap();
-            for (zoom, expected) in [(1., 150.), (2., 100.)] {
+            for (zoom, expected) in [(0.25, 150.), (0.5, 150.), (1., 150.), (2., 100.)] {
                 s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 50. }).unwrap();
                 s.state.camera.zoom = zoom;
                 modifier_keys(&mut s, held, true);
@@ -235,36 +235,98 @@ mod navigation_controls {
 
     fn brush_size(s: &UiSession<Recorder>, id: &str) -> f32 { crate::tool_settings::shown(&s.state.tool_settings, id).unwrap().value }
 
+    fn choose_ctrl_alt(s: &mut UiSession<Recorder>, id: &str) -> String {
+        let key = crate::KeyChord { key: "alt".into(), command: true, shift: false, alt: false };
+        invoke(s, CommandId::KeyboardShortcuts);
+        preference(s, crate::PreferenceAction::OpenModifierPicker { key: key.clone(), category: None });
+        preference(s, crate::PreferenceAction::ChooseAction { id: id.into() });
+        let row = s.preferences().unwrap().shortcut_page.modifiers.into_iter().find(|row| row.key == key).unwrap();
+        s.dispatch(UiAction::CloseSettings).unwrap();
+        row.action
+    }
+
     #[test]
-    fn a_size_drag_chosen_to_start_from_the_smallest_scales_with_distance_and_zoom() {
+    fn each_brush_size_drag_sets_the_radius_or_diameter_and_places_its_circle() {
+        let to = [[500., 500.], [300., 500.], [400., 600.], [460., 420.]];
         for platform in Platform::ALL {
-            let mut s = session(platform);
-            let held = Modifiers { command: true, alt: true, shift: false };
-            let key = crate::KeyChord { key: "alt".into(), command: true, shift: false, alt: false };
-            invoke(&mut s, CommandId::KeyboardShortcuts);
-            preference(&mut s, crate::PreferenceAction::OpenModifierPicker { key, category: None });
-            preference(&mut s, crate::PreferenceAction::ChooseAction { id: "canvas.brush_size_from_smallest".into() });
-            let row = s.preferences().unwrap().shortcut_page.modifiers.into_iter().find(|row| row.modified).unwrap();
-            assert_eq!(row.action, "Brush size (start from smallest)");
-            s.dispatch(UiAction::CloseSettings).unwrap();
-            let at = [400., 500.];
-            for (before, zoom, expected_100, expected_50) in [(50., 1., 200., 100.), (900., 0.5, 400., 200.)] {
-                s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before }).unwrap();
-                s.state.camera.zoom = zoom;
-                modifier_keys(&mut s, held, true);
-                pointer(&mut s, ContactPhase::Down, at);
-                assert_eq!(brush_size(&s, "size"), 0.5, "{platform:?}: the drag starts from the smallest size");
-                for to in [[500., 500.], [300., 500.], [400., 600.], [460., 420.]] {
-                    pointer(&mut s, ContactPhase::Move, to);
-                    assert_eq!(brush_size(&s, "size"), expected_100, "{platform:?} {before} {zoom} {to:?}");
+            for (id, label, from_smallest, stretches, sizes) in [
+                ("canvas.brush_size", "Brush size by radius", false, false, [[250., 0.5, 50., 170.], [1300., 500., 900., 1140.]]),
+                ("canvas.brush_diameter", "Brush size by diameter", false, false, [[150., 0.5, 50., 110.], [1000., 800., 900., 960.]]),
+                ("canvas.brush_size_from_smallest", "Brush size by radius (start from smallest)", true, false, [[200.; 4], [400.; 4]]),
+                ("canvas.brush_diameter_from_smallest", "Brush size by diameter (start from smallest)", true, true, [[100.; 4], [200.; 4]]),
+            ] {
+                let mut s = session(platform);
+                let held = Modifiers { command: true, alt: true, shift: false };
+                assert_eq!(choose_ctrl_alt(&mut s, id), label);
+                let at = [400., 500.];
+                for ((before, zoom), expected) in [(50., 1.), (900., 0.5)].into_iter().zip(sizes) {
+                    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before }).unwrap();
+                    s.state.camera.zoom = zoom;
+                    modifier_keys(&mut s, held, true);
+                    pointer(&mut s, ContactPhase::Down, at);
+                    assert_eq!(brush_size(&s, "size"), if from_smallest { 0.5 } else { before }, "{platform:?} {id}: press");
+                    for (to, expected) in to.into_iter().zip(expected) {
+                        pointer(&mut s, ContactPhase::Move, to);
+                        assert_eq!(brush_size(&s, "size"), expected, "{platform:?} {id} {before} {zoom} {to:?}");
+                        let mut cursor = CanvasCursor::default();
+                        s.cursor_input(Some(PenEvent { surface_position: layer_core::Point { x: to[0], y: to[1] }, ..event(&s, 1, PenPhase::Move, 1.) }));
+                        s.update_canvas_cursor(&mut cursor);
+                        assert!(!cursor.segments.is_empty());
+                        let center = if stretches { [0, 1].map(|axis| (at[axis] + to[axis]) * 0.5) } else { at };
+                        assert_eq!(cursor.center, center.map(|v| v / s.surface_scale()), "{platform:?} {id} {to:?}: circle");
+                    }
+                    pointer(&mut s, ContactPhase::Cancel, at);
+                    assert_eq!(brush_size(&s, "size"), before, "{platform:?} {id}: a cancelled drag restores the size");
+                    modifier_keys(&mut s, held, false);
                 }
-                pointer(&mut s, ContactPhase::Cancel, at);
-                assert_eq!(brush_size(&s, "size"), before, "{platform:?}: a cancelled drag restores the size");
-                pointer(&mut s, ContactPhase::Down, at);
-                pointer(&mut s, ContactPhase::Up, [430., 540.]);
-                modifier_keys(&mut s, held, false);
-                assert_eq!(brush_size(&s, "size"), expected_50, "{platform:?} {before} {zoom}");
             }
+        }
+    }
+
+    #[test]
+    fn each_shortcut_style_resizes_the_brush_like_its_app() {
+        use NavigationMode::{BrushDiameter, BrushDiameterFromSmallest, BrushSize};
+        for platform in Platform::ALL {
+            for (style, mode) in [
+                ("capy", BrushSize),
+                ("photoshop", BrushSize),
+                ("clip-studio", BrushSize),
+                ("krita", BrushDiameter),
+                ("gimp", BrushDiameterFromSmallest),
+            ] {
+                let mut s = session(platform);
+                let mut settings = s.state.settings.clone();
+                crate::keymaps::select(&mut settings, style).unwrap();
+                s.apply_settings(settings).unwrap();
+                modifier_keys(&mut s, Modifiers { command: true, alt: true, shift: false }, true);
+                assert_eq!(s.navigation_mode(), Some(mode), "{platform:?} {style}");
+            }
+        }
+    }
+
+    #[test]
+    fn brush_size_actions_are_found_by_the_apps_they_match() {
+        let mut s = session(Platform::Gtk);
+        let key = crate::KeyChord { key: "alt".into(), command: true, shift: false, alt: false };
+        invoke(&mut s, CommandId::KeyboardShortcuts);
+        let trigger = "pen.button.primary".to_string();
+        for opening in [
+            vec![crate::PreferenceAction::OpenModifierPicker { key, category: None }],
+            vec![crate::PreferenceAction::EditPenButton { trigger: trigger.clone() }, crate::PreferenceAction::OpenPenButtonPicker { trigger, category: None }],
+        ] {
+            for action in opening { preference(&mut s, action); }
+            for (query, expected) in [
+                ("krita", vec!["canvas.brush_diameter"]),
+                ("sai", vec!["canvas.brush_diameter_from_smallest"]),
+                ("clip studio", vec!["canvas.brush_size", "canvas.brush_size_from_smallest"]),
+                ("gimp", vec!["canvas.brush_size_from_smallest", "canvas.brush_diameter_from_smallest"]),
+            ] {
+                preference(&mut s, crate::PreferenceAction::SearchActionPicker { query: query.into() });
+                let picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
+                let found: Vec<_> = picker.sections.iter().flat_map(|section| &section.actions).map(|action| action.id.as_str()).collect();
+                assert_eq!(found, expected, "{} {query}", picker.title);
+            }
+            preference(&mut s, crate::PreferenceAction::CloseActionPicker);
         }
     }
 

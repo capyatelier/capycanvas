@@ -1333,7 +1333,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let straight_line = self.navigation_mode() == Some(NavigationMode::StraightLine);
         if resizing {
             event.phase = PenPhase::Hover;
-            if let Some([x, y]) = self.interaction.pointer.and_then(|p| p.navigation).map(|contact| contact.origin) {
+            if let Some([x, y]) = self.brush_size_circle_center() {
                 event.surface_position = layer_core::Point { x, y };
             }
         }

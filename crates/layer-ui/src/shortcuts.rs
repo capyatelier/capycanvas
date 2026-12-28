@@ -451,10 +451,23 @@ pub struct HoldKey {
     pub actions: std::collections::BTreeMap<ToolCategory, String>,
 }
 const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
-const BRUSH_SIZE_FROM_SMALLEST: &str = "canvas.brush_size_from_smallest";
 pub(crate) const PICK_LAYER: &str = "canvas.pick_layer";
 pub(crate) const STRAIGHT_LINE: &str = "canvas.straight_line";
-pub(crate) const BRUSH_SIZE_DRAGS: [&str; 2] = [BRUSH_SIZE_DRAG, BRUSH_SIZE_FROM_SMALLEST];
+pub(crate) struct BrushSizeDragAction {
+    id: &'static str,
+    mode: crate::NavigationMode,
+    label: MessageId,
+    pub similar_apps: MessageId,
+}
+static BRUSH_SIZE_DRAGS: [BrushSizeDragAction; 4] = [
+    BrushSizeDragAction { id: BRUSH_SIZE_DRAG, mode: crate::NavigationMode::BrushSize, label: MessageId::SHORTCUT_BRUSH_RADIUS, similar_apps: MessageId::SHORTCUT_BRUSH_RADIUS_APPS },
+    BrushSizeDragAction { id: "canvas.brush_diameter", mode: crate::NavigationMode::BrushDiameter, label: MessageId::SHORTCUT_BRUSH_DIAMETER, similar_apps: MessageId::SHORTCUT_BRUSH_DIAMETER_APPS },
+    BrushSizeDragAction { id: "canvas.brush_size_from_smallest", mode: crate::NavigationMode::BrushSizeFromSmallest, label: MessageId::SHORTCUT_BRUSH_RADIUS_FROM_SMALLEST, similar_apps: MessageId::SHORTCUT_BRUSH_RADIUS_FROM_SMALLEST_APPS },
+    BrushSizeDragAction { id: "canvas.brush_diameter_from_smallest", mode: crate::NavigationMode::BrushDiameterFromSmallest, label: MessageId::SHORTCUT_BRUSH_DIAMETER_FROM_SMALLEST, similar_apps: MessageId::SHORTCUT_BRUSH_DIAMETER_FROM_SMALLEST_APPS },
+];
+pub(crate) fn brush_size_drag(id: &str) -> Option<&'static BrushSizeDragAction> {
+    BRUSH_SIZE_DRAGS.iter().find(|drag| drag.id == id)
+}
 pub(crate) const BRUSH_SHIFT_CONTEXTS: [ToolCategory; 6] = [
     ToolCategory::Drawing,
     ToolCategory::Erasing,
@@ -467,7 +480,7 @@ fn hold_key_contexts<'a>(definition: &'a ShortcutDefinition, key: &KeyChord) -> 
     let bare = !key.command && !key.shift && !key.alt;
     match (definition.id.as_str(), key.key.as_str(), bare) {
         ("hold.eyedropper", RIGHT_MOUSE_BUTTON, _) => (&crate::shortcut_page::CONTEXTS, None),
-        (BRUSH_SIZE_DRAG | STRAIGHT_LINE, "shift", true) => (&BRUSH_SHIFT_CONTEXTS, None),
+        (id, "shift", true) if id == STRAIGHT_LINE || brush_size_drag(id).is_some() => (&BRUSH_SHIFT_CONTEXTS, None),
         (PICK_LAYER, "control", true) => (&[ToolCategory::MoveTransform], Some("command.Move")),
         _ => match &definition.scope {
             BindingScope::Tools { categories } => (categories.as_slice(), None),
@@ -492,7 +505,8 @@ pub const ERASER_END_TOOLS: [CommandId; 6] =
 /// The held variant of a press action, if it has one.
 pub fn hold_id(target: &str) -> Option<String> {
     match target {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER | STRAIGHT_LINE => Some(target.into()),
+        PICK_LAYER | STRAIGHT_LINE => Some(target.into()),
+        _ if brush_size_drag(target).is_some() => Some(target.into()),
         "command.Eyedropper" => Some("hold.eyedropper".into()),
         "command.Eraser" => Some("hold.eraser".into()),
         "command.Move" => Some("hold.move".into()),
@@ -506,7 +520,8 @@ pub fn hold_id(target: &str) -> Option<String> {
 /// The press action a held binding belongs to.
 pub fn hold_target(id: &str) -> Option<String> {
     match id {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER | STRAIGHT_LINE => Some(id.into()),
+        PICK_LAYER | STRAIGHT_LINE => Some(id.into()),
+        _ if brush_size_drag(id).is_some() => Some(id.into()),
         "hold.eyedropper" => Some("command.Eyedropper".into()),
         "hold.eraser" => Some("command.Eraser".into()),
         "hold.move" => Some("command.Move".into()),
@@ -1055,12 +1070,10 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     }));
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
-    rows.extend([
-        (BRUSH_SIZE_DRAG, MessageId::TOOL_SETTING_SIZE, crate::NavigationMode::BrushSize, ShortcutSection::Painting),
-        (BRUSH_SIZE_FROM_SMALLEST, MessageId::SHORTCUT_BRUSH_SIZE_FROM_SMALLEST, crate::NavigationMode::BrushSizeFromSmallest, ShortcutSection::Painting),
+    rows.extend(BRUSH_SIZE_DRAGS.iter().map(|drag| (drag.id, drag.label, drag.mode, ShortcutSection::Painting)).chain([
         (PICK_LAYER, MessageId::SHORTCUT_SELECT_LAYER, crate::NavigationMode::PickLayer, ShortcutSection::Layer),
         (STRAIGHT_LINE, MessageId::SHORTCUT_STRAIGHT_LINE, crate::NavigationMode::StraightLine, ShortcutSection::Painting),
-    ].map(|(id, label, mode, section)| (
+    ]).map(|(id, label, mode, section)| (
         ShortcutDefinition {
             id: id.into(),
             label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(label))),

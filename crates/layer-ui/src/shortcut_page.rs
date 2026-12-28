@@ -751,7 +751,8 @@ pub(crate) fn view_localized(
         let query = crate::search::normalize(query.trim());
         matches(&query, &nothing_label) || matches(&query, &canonical_nothing)
     };
-    let brush = |d: &ShortcutDefinition| brush_tool(d, l).filter(|tool| !tool.is_empty()).map(|tool| shortcut_brush_detail(l, tool));
+    let about = |d: &ShortcutDefinition| crate::shortcuts::brush_size_drag(&d.id).map(|drag| l.text(drag.similar_apps).to_string())
+        .or_else(|| brush_tool(d, l).filter(|tool| !tool.is_empty()).map(|tool| shortcut_brush_detail(l, tool)));
     let modifier_picker = state.modifier_picker.as_ref().zip(state.picker.as_ref()).map(|((key, category), (_, picker_query))| {
         let hold = settings.hold_keys(platform).into_iter().find(|h| h.key == *key);
         let current = hold
@@ -778,7 +779,7 @@ pub(crate) fn view_localized(
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: held_label(all, &d.id, l),
-                    detail: brush(d).unwrap_or_default(),
+                    detail: about(d).unwrap_or_default(),
                     selected: d.id == current,
                 })
             }),
@@ -806,7 +807,7 @@ pub(crate) fn view_localized(
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: target_label(all, &d.id, l),
-                    detail: brush(d).into_iter().chain(detail).collect::<Vec<_>>().join(" · "),
+                    detail: about(d).into_iter().chain(detail).collect::<Vec<_>>().join(" · "),
                     selected: d.id == current,
                 })
             }),
@@ -837,7 +838,7 @@ pub(crate) fn view_localized(
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: d.label.resolve(l),
-                    detail: brush(d).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
+                    detail: about(d).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
                     selected: d.id == current || held.as_deref() == Some(current),
                 })
             }),

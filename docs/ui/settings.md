@@ -197,11 +197,14 @@ pans, Ctrl+Space zooms, Alt+Space or Ctrl+Alt+Space zooms out, and Shift+Space
 rotates ([canvas navigation](shared-ui.md#drawing-and-navigation)). With a tool that has a
 brush size, dragging with Ctrl+Alt held resizes the brush from its current size:
 right makes it larger, left smaller, and the outline stays where the drag began.
-The outline edge follows the pointer, changing the brush diameter by twice the
-horizontal drag divided by the zoom (one times the drag divided by the zoom in
-Krita Style). Brush size (start from smallest) starts from the smallest size and
-uses the straight drag distance in any direction at the same zoom-scaled rate.
-Escape puts the size back. Holding Ctrl+Shift and clicking picks the topmost
+Four actions resize the brush, all scaled by the zoom. By radius, the default,
+adds twice the horizontal drag to the diameter like Photoshop and Clip Studio
+Paint; by diameter adds it once like Krita, whose style uses it, and scales only
+above 100% zoom. The two (start from smallest) actions use the straight drag distance in any direction instead of
+the current size: by radius keeps the circle's edge under the pointer, and by
+diameter stretches the circle from the press to the pointer like PaintTool SAI
+and GIMP, whose style uses it. Escape puts the size back. Holding Ctrl+Shift and
+clicking picks the topmost
 visible layer whose pixels cover that point by at least 5% (Ctrl while using Move
 in Photoshop Style and Affinity Style; R in Krita Style, where Shift+Space still
 rotates). With a brush-painting tool, holding Shift (V in Krita Style) previews

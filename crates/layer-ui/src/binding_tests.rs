@@ -29,7 +29,7 @@ fn every_tool_brush_and_mode_can_be_held_by_a_button_or_modifier_key() {
         ("Alt", "Depends on the tool", "Set source · Sample color"),
         ("Alt+Space", "Zoom out", ""),
         ("Ctrl+Alt+Space", "Zoom out", ""),
-        ("Ctrl+Alt", "Brush size", ""),
+        ("Ctrl+Alt", "Brush size by radius", ""),
         ("Ctrl+Shift", "Select layer", ""),
         ("Shift", "Straight line", "With drawing, erasing, blending, warping, fill and gradient and retouching tools"),
     ]);

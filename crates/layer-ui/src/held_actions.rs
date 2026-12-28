@@ -230,7 +230,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .into_iter()
                 .filter_map(|hold| {
                     let target = hold.actions.get(&category)?.clone();
-                    if crate::shortcuts::BRUSH_SIZE_DRAGS.contains(&target.as_str()) && !self.can_drag_brush_size() { return None; }
+                    if crate::shortcuts::brush_size_drag(&target).is_some() && !self.can_drag_brush_size() { return None; }
                     if target == crate::shortcuts::PICK_LAYER && self.cropping() { return None; }
                     if target == crate::shortcuts::STRAIGHT_LINE && !self.can_draw_straight_line() { return None; }
                     let keys = parts(&hold.key);

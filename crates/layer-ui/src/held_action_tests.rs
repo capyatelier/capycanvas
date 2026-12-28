@@ -636,7 +636,7 @@ fn right_mouse_button_runs_modifier_actions_and_falls_back_to_pan() {
         select_keymap(&mut s, "krita");
         let size_before = s.state.brush.diameter;
         held_key(&mut s, "Shift_L", true, Modifiers::default());
-        assert_eq!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?}: Krita Shift resizes brush");
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::BrushDiameter), "{platform:?}: Krita Shift resizes brush");
         mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [300., 300.]);
         mouse(&mut s, ContactPhase::Move, PointerButton::Primary, [420., 300.]);
         mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [420., 300.]);
@@ -1458,7 +1458,7 @@ fn straight_line_works_across_brush_tools_targets_and_keymaps() {
         ks.dispatch(UiAction::Preferences { action: PreferenceAction::SelectKeymap { id: "krita".into() } }).unwrap();
         ks.dispatch(UiAction::CloseSettings).unwrap();
         held_key(&mut ks, "Shift_L", true, Modifiers::default());
-        assert_eq!(ks.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?}: Krita Shift keeps brush size");
+        assert_eq!(ks.navigation_mode(), Some(NavigationMode::BrushDiameter), "{platform:?}: Krita Shift keeps brush size");
         held_key(&mut ks, "Shift_L", false, shift);
         held_key(&mut ks, "v", true, Modifiers::default());
         assert_eq!(ks.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: Krita V holds StraightLine");

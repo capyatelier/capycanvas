@@ -29,6 +29,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(BrushSizeDrag { setting, before, gesture_id: self.edit_last_stroke.alloc_gesture_id() })
     }
 
+    pub(super) fn brush_size_circle_center(&self) -> Option<[f32; 2]> {
+        let pointer = self.interaction.pointer?;
+        let contact = pointer.navigation?;
+        Some(if contact.mode == NavigationMode::BrushDiameterFromSmallest {
+            [0, 1].map(|axis| (contact.origin[axis] + pointer.position[axis]) * 0.5)
+        } else {
+            contact.origin
+        })
+    }
+
     pub(super) fn drag_brush_size(&mut self, contact: &NavigationContact, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
         let Some(drag) = contact.brush_size else { return Ok(UiChange::default()) };
         let value = match phase {
@@ -36,15 +46,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContactPhase::Down | ContactPhase::Move | ContactPhase::Up => {
                 let Some(field) = self.brush_size_setting().filter(|field| field.id == drag.setting) else { return Ok(UiChange::default()) };
                 let [x, y] = [0, 1].map(|axis| f64::from(position[axis] - contact.origin[axis]));
-                let rate = self.state.settings.keymap_preset()
-                    .map_or(crate::keymaps::KEYMAP_PRESETS[0].brush_size_drag_rate, |p| p.preset.brush_size_drag_rate);
+                let from_smallest = contact.mode.starts_from_smallest();
+                let rate = if contact.mode.drags_diameter() { 1. } else { 2. };
                 let zoom = f64::from(self.state.camera.zoom);
-                let (start, travel) = if contact.mode == NavigationMode::BrushSizeFromSmallest {
-                    (0., x.hypot(y))
-                } else {
-                    (f64::from(drag.before), x)
-                };
-                if contact.mode == NavigationMode::BrushSize && travel == 0. {
+                let zoom = if contact.mode == NavigationMode::BrushDiameter { zoom.max(1.) } else { zoom };
+                let (start, travel) = if from_smallest { (0., x.hypot(y)) } else { (f64::from(drag.before), x) };
+                if !from_smallest && travel == 0. {
                     drag.before
                 } else {
                     field.numeric.on_slider(start + rate * travel / zoom) as f32
