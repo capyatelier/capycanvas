@@ -1360,10 +1360,24 @@ impl Store {
             self.version_slots+=(page.versions.capacity()-before) as u64;
         }
         self.victims.compact(&self.pages);
-        if let Some(inputs)=self.inputs.get_mut(&key) {
-            inputs.retain(|input|input.region.intersect(area)!=input.region
-                || input_level.is_none_or(|level|input.accepted.recorded.input_level<level));
-            if inputs.is_empty() {self.inputs.remove(&key);}
+        if let Some(inputs) = self.inputs.get_mut(&key) {
+            let mut released = Vec::new();
+            inputs.retain(|input| {
+                let keep = input.region.intersect(area) != input.region
+                    || input_level.is_none_or(|level| input.accepted.recorded.input_level < level);
+                if !keep && key.source.is_none() {
+                    released.extend(input.pages.iter().filter(|(page, ..)| page.source.is_some()).map(|(page, ..)| page.clone()));
+                }
+                keep
+            });
+            if inputs.is_empty() {
+                self.inputs.remove(&key);
+            }
+            for source in released {
+                if self.pages.contains_key(&source) {
+                    self.set_optional(&source);
+                }
+            }
         }
     }
     fn retire(&mut self,image:Arc<Image>) {

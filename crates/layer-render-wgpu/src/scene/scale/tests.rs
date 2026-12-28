@@ -3762,3 +3762,184 @@ fn direct_live_edits_preserve_filters_blends_clips_masks_groups_untouched_and_un
         ) < 2e-5, "{label}: navigator mismatch");
     }
 }
+
+#[test]
+fn a_tight_display_limit_after_pen_up_finishes_every_view_cell() {
+    use layer_core::{DefaultBrushPreset, Point};
+    use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let extent = [6144u32, 4096];
+    let viewport = [700u32, 500];
+    let zoom = 0.10f32;
+    let mut doc = Document::new(
+        PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let working = doc.scene().order()[0];
+    doc.working.occurrence = Some(working);
+    doc.working.target = doc.scene().source_target(working);
+    let color = doc.composition().color;
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    r.set_navigator_visible(false);
+    let woken = Arc::new(AtomicBool::new(false));
+    let wf = woken.clone();
+    r.set_preparation_wake(Arc::new(move || { wf.store(true, Ordering::Release); }));
+    let mut view = crate::test_support::view(viewport);
+    view.document_to_surface = [zoom, 0., 0., zoom, 0., 0.];
+    let inv = ViewTransform { revision: 0, surface_to_document: [1. / zoom, 0., 0., 1. / zoom, 0., 0.] };
+    let (mut input, consumer) = input_queue(128);
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::OpaqueGouache);
+    brush.diameter = 1600.;
+    brush.color_rgba_linear = [0.22, 0.22, 0.22, 1.];
+    engine.set_brush(brush).unwrap();
+
+    let drive = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64, max_frames: usize| {
+        let mut frames = 0usize;
+        let mut quiet = 0usize;
+        let mut last_rev = engine.backend().presentable_revision;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while frames < max_frames && Instant::now() < deadline {
+            let _ = engine.backend().device.poll(wgpu::PollType::Poll);
+            if engine.backend().has_pending_submission() {
+                let _ = engine.backend_mut().poll_pending(view);
+                if engine.backend().presentable_revision != last_rev {
+                    last_rev = engine.backend().presentable_revision;
+                    engine.backend_mut().after_present();
+                }
+            }
+            let published = engine.poll_stamp_publication().unwrap_or(false);
+            let demand = engine.frame_demand();
+            let wake = woken.swap(false, Ordering::AcqRel);
+            let need = published || wake || matches!(
+                demand,
+                layer_render::FrameDemand::Animate
+                    | layer_render::FrameDemand::Work
+                    | layer_render::FrameDemand::WaitUntil(_)
+            );
+            if need {
+                quiet = 0;
+                *clock += 16_000_000;
+                engine.render_frame_at(*clock).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                engine.backend().device.retirement_handle().flush().unwrap();
+                if engine.backend().presentable_revision != last_rev {
+                    last_rev = engine.backend().presentable_revision;
+                    engine.backend_mut().after_present();
+                }
+                frames += 1;
+                continue;
+            }
+            if !engine.backend().has_pending_submission()
+                && !engine.raster_backing_pending()
+                && !engine.backend().compiling_shaders()
+                && !engine.backend().image_decode_waiting()
+            {
+                quiet += 1;
+                if quiet >= 5 { break; }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        frames
+    };
+
+    let mut clock = 100_000_000u64;
+    drive(&mut engine, &mut clock, 200);
+
+    let points = [
+        (PenPhase::Down, 1200.0f32, 1200.0f32),
+        (PenPhase::Move, 3100.0f32, 2048.0f32),
+        (PenPhase::Move, 4900.0f32, 2900.0f32),
+        (PenPhase::Up, 4900.0f32, 2900.0f32),
+    ];
+    for (idx, &(phase, x, y)) in points.iter().enumerate() {
+        clock += 25_000_000;
+        input.push(PenEvent {
+            device_id: 1,
+            sequence: idx as u64 + 1,
+            timestamp_ns: clock,
+            view_revision: 0,
+            phase,
+            tool: ToolKind::Pen,
+            surface_position: Point { x: x * zoom, y: y * zoom },
+            pressure: if phase == PenPhase::Up { 0. } else { 0.9 },
+            tilt_radians: [0.; 2],
+            twist_radians: 0.,
+            distance: 0.,
+            flags: SampleFlags::PRIMARY,
+        }).unwrap();
+        if phase == PenPhase::Up {
+            let r = engine.backend();
+            let used = r.scene_tiers.display.used();
+            r.scene_tiers.display.update_limit(used.saturating_add(9 << 20));
+        }
+        if idx == 0 {
+            for _ in 0..400 {
+                engine.render_frame_at(clock).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                if !engine.backend().compiling_shaders() { break; }
+                std::thread::sleep(Duration::from_millis(5));
+                clock += 16_000_000;
+            }
+        } else {
+            engine.render_frame_at(clock).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+
+    let settled_frames = drive(&mut engine, &mut clock, 120);
+    let r = engine.backend();
+    let cache = r.scale_display.as_ref().unwrap();
+    let committed = cache.pixels.committed_root().expect("committed display window");
+    let actual = window_pixels(r, committed.image(), cache.plan);
+    let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut frame = packet(engine.document().scene(), extent);
+    frame.view = view;
+    submit_published(&mut fresh, frame);
+    let expected = display_pixels(&fresh);
+    let [width, height] = cache.plan.size;
+    let cols = width.div_ceil(PAGE_SIZE);
+    let rows = height.div_ceil(PAGE_SIZE);
+    let mut mismatched = Vec::new();
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let mut max_err = 0.0f32;
+            let x0 = cx * PAGE_SIZE;
+            let y0 = cy * PAGE_SIZE;
+            let x1 = (x0 + PAGE_SIZE).min(width);
+            let y1 = (y0 + PAGE_SIZE).min(height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * width + x) as usize;
+                    for c in 0..4 {
+                        max_err = max_err.max((actual[i][c] - expected[i][c]).abs());
+                    }
+                }
+            }
+            if max_err > 1e-2 {
+                mismatched.push(([cx, cy], max_err));
+            }
+        }
+    }
+    let (store_bytes, store_pin) = {
+        let store = cache.pages.lock().unwrap();
+        (store.bytes(), store.pinned_bytes())
+    };
+    assert!(
+        mismatched.is_empty(),
+        "stale view cells after pen-up ({settled_frames} frames, terms={:?}, staged={}, disp={}/{}, store={store_bytes}/pin={store_pin}, \
+         yield={}): {mismatched:?}",
+        r.outstanding_terms(),
+        cache.staged.len(),
+        r.scene_tiers.display.used(),
+        r.scene_tiers.display.limit(),
+        r.scene_tiers.display.yielding(),
+    );
+    assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "terms={:?}", r.outstanding_terms());
+    assert!(r.outstanding_terms().is_empty(), "terms={:?}", r.outstanding_terms());
+    assert!(cache.staged.is_empty(), "staged={}", cache.staged.len());
+}
